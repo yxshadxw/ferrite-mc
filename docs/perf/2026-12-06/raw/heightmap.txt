@@ -1,4 +1,0 @@
-| probe | time |
-|---|---:|
-| full-block swap, same heightmaps | 35.0 ns/set |
-| floating block remove+restore | 1254 ns/pair |

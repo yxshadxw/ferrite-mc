@@ -236,6 +236,15 @@ fn resolve_data_entity(
     Ok(DataEntityTarget::Entity(entity))
 }
 
+/// Vanilla's `commands.data.entity.invalid` ("Unable to modify player data"): `/data` reads a
+/// player's data but never writes it.
+fn player_data_error() -> CommandError {
+    CommandError::failed(super::feedback::render(
+        "commands.data.entity.invalid",
+        &[],
+    ))
+}
+
 fn missing(path: &NbtPath) -> CommandError {
     CommandError::failed(super::feedback::render(
         "commands.data.get.unknown",
@@ -707,30 +716,8 @@ fn merge(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandErr
             )
         }
         Target::Entity => match resolve_data_entity(ctx, "target")? {
-            DataEntityTarget::Player(uuid) => {
-                let mut state = ctx.source().state.lock().unwrap();
-                let Some(index) = state.players.iter().position(|p| p.uuid == uuid) else {
-                    return Err(CommandError::failed("No player was found"));
-                };
-                let mut root = player_tag(&state.players[index]);
-                let changed = NbtPath::parse("")
-                    .unwrap()
-                    .merge(&mut root, &data)
-                    .map_err(CommandError::failed)?;
-                if !changed {
-                    return Err(CommandError::failed(super::feedback::render(
-                        "commands.data.merge.failed",
-                        &[],
-                    )));
-                }
-                let name = state.players[index].name.clone();
-                apply_player_tag(&mut state.players[index], &root);
-                drop(state);
-                send(
-                    ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![name])),
-                )
-            }
+            // Vanilla refuses to write a player's data (`commands.data.entity.invalid`).
+            DataEntityTarget::Player(_) => Err(player_data_error()),
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
                 let mut entities = state.entities.lock().unwrap();
@@ -803,21 +790,8 @@ fn modify(
             )
         }
         Target::Entity => match resolve_data_entity(ctx, "target")? {
-            DataEntityTarget::Player(uuid) => {
-                let mut state = ctx.source().state.lock().unwrap();
-                let Some(index) = state.players.iter().position(|p| p.uuid == uuid) else {
-                    return Err(CommandError::failed("No player was found"));
-                };
-                let mut root = player_tag(&state.players[index]);
-                apply_op(&mut root, &path, &op)?;
-                let name = state.players[index].name.clone();
-                apply_player_tag(&mut state.players[index], &root);
-                drop(state);
-                send(
-                    ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![name])),
-                )
-            }
+            // Vanilla refuses to write a player's data (`commands.data.entity.invalid`).
+            DataEntityTarget::Player(_) => Err(player_data_error()),
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
                 let mut entities = state.entities.lock().unwrap();
@@ -925,7 +899,7 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Tag, Co
         }
         SourceKind::Block => {
             let pos = block_position(ctx, "source")?;
-            let Some(world) = &ctx.source().world else {
+            let Some(world) = ctx.source().block_world() else {
                 return Err(CommandError::failed("World storage is unavailable"));
             };
             let entity = world
@@ -968,21 +942,8 @@ fn remove(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandEr
             )
         }
         Target::Entity => match resolve_data_entity(ctx, "target")? {
-            DataEntityTarget::Player(uuid) => {
-                let mut state = ctx.source().state.lock().unwrap();
-                let Some(index) = state.players.iter().position(|p| p.uuid == uuid) else {
-                    return Err(CommandError::failed("No player was found"));
-                };
-                let mut root = player_tag(&state.players[index]);
-                path.remove(&mut root).map_err(CommandError::failed)?;
-                let name = state.players[index].name.clone();
-                apply_player_tag(&mut state.players[index], &root);
-                drop(state);
-                send(
-                    ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![name])),
-                )
-            }
+            // Vanilla refuses to write a player's data (`commands.data.entity.invalid`).
+            DataEntityTarget::Player(_) => Err(player_data_error()),
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
                 let mut entities = state.entities.lock().unwrap();
@@ -1151,6 +1112,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,
@@ -1213,12 +1175,23 @@ mod tests {
             action,
             Action::Feedback(feedback) if feedback.text.contains("Alice")
         )));
-        tree.execute(
-            "data modify entity @s Tags append value \"op\"",
-            source.clone(),
-        )
-        .unwrap();
-        assert!(source.state.lock().unwrap().players[0].tags.contains("op"));
+        // Vanilla refuses to write a player's data; reading still works.
+        let error = tree
+            .execute(
+                "data modify entity @s Tags append value \"op\"",
+                source.clone(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Unable to modify player data"));
+        assert!(!source.state.lock().unwrap().players[0].tags.contains("op"));
+        let error = tree
+            .execute("data merge entity @s {Tags:[\"op\"]}", source.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("Unable to modify player data"));
+        let error = tree
+            .execute("data remove entity @s Tags", source.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("Unable to modify player data"));
         let error = tree.execute("data get entity @s Nope", source).unwrap_err();
         assert!(error.to_string().contains("tag doesn't exist"));
     }

@@ -153,7 +153,7 @@ pub enum WorldCommand {
 }
 
 /// A source position and rotation, used to resolve `~` and `^` coordinates.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Origin {
     pub pos: [f64; 3],
     pub yaw: f32,
@@ -335,9 +335,28 @@ pub fn register(tree: &mut CommandDispatcher<Source>) {
 }
 
 fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, CommandError> {
+    // `execute in <dimension>` moved the source to another dimension: the write must run on
+    // that dimension's region, not on the sender's.
+    let elsewhere = source
+        .world
+        .as_ref()
+        .is_some_and(|world| world.dimension() != source.dimension);
+    let action = if elsewhere {
+        Action::WorldIn {
+            dimension: source.dimension,
+            origin: Origin {
+                pos: source.origin,
+                yaw: source.yaw,
+                pitch: source.pitch,
+            },
+            command,
+        }
+    } else {
+        Action::World(command)
+    };
     source
         .actions
-        .send(Action::World(command))
+        .send(action)
         .map_err(|_| CommandError::failed("command target unavailable"))?;
     Ok(1)
 }
@@ -1466,6 +1485,7 @@ mod tests {
             anchor: ferrite_command::EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             tree: None,
             function_depth: 0,
@@ -2044,6 +2064,41 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// `execute in <dimension>` sends the write to that dimension's region; without it the
+    /// write stays on the sender's own world.
+    #[test]
+    fn execute_in_routes_block_writes_to_the_named_dimension() {
+        let tree = super::super::commands::dispatcher();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut operator = source(2, tx);
+        operator.world = Some(super::super::anvil::AnvilChunkSource::new_memory());
+        assert_eq!(
+            tree.execute("setblock 0 0 0 minecraft:stone", operator.clone())
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::World(WorldCommand::SetBlock { .. })
+        ));
+        assert_eq!(
+            tree.execute(
+                "execute in minecraft:the_nether run setblock 0 0 0 minecraft:stone",
+                operator
+            )
+            .unwrap(),
+            1
+        );
+        match rx.try_recv().unwrap() {
+            Action::WorldIn {
+                dimension,
+                command: WorldCommand::SetBlock { .. },
+                ..
+            } => assert_eq!(dimension, super::super::Dimension::Nether),
+            other => panic!("expected a cross-dimension write, got {other:?}"),
+        }
     }
 
     #[test]

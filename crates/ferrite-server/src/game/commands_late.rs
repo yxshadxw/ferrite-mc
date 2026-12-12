@@ -1123,6 +1123,7 @@ mod tests {
             actions: tx,
             state: state.clone(),
             world: None,
+            dimensions: None,
             admin: None,
             tree: None,
             function_depth: 0,

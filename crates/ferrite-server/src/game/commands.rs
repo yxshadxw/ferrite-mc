@@ -1060,6 +1060,13 @@ pub enum Action {
         args: Vec<String>,
     },
     World(super::commands_world::WorldCommand),
+    /// `/setblock`-style command after `execute in <dimension>`: the write belongs to another
+    /// dimension's region.
+    WorldIn {
+        dimension: super::Dimension,
+        origin: super::commands_world::Origin,
+        command: super::commands_world::WorldCommand,
+    },
     /// A clientbound packet for the given players, or every player when `targets` is empty.
     Packets {
         targets: Vec<Uuid>,
@@ -1120,6 +1127,8 @@ pub struct Source {
     pub dimension: super::Dimension,
     /// Chunk source when the command runs inside a world (block tests, `/data block`).
     pub world: Option<Arc<super::anvil::AnvilChunkSource>>,
+    /// Every dimension's chunk source, so `execute in <dimension>` can move `world` with it.
+    pub dimensions: Option<Arc<super::dimension::DimensionRegistry>>,
     /// The server's admin lists and profile cache, when a data directory exists.
     pub admin: Option<Arc<AdminLists>>,
     pub state: Arc<Mutex<GameState>>,
@@ -1136,6 +1145,17 @@ pub struct Source {
 pub const SELECTOR_PERMISSION: u8 = 2;
 
 impl Source {
+    /// The chunk source block reads use. `execute in <dimension>` leaves `world` on the
+    /// sender's own world, so the registry supplies the named dimension's source instead.
+    pub fn block_world(&self) -> Option<&Arc<super::anvil::AnvilChunkSource>> {
+        if let Some(world) = &self.world
+            && world.dimension() == self.dimension
+        {
+            return Some(world);
+        }
+        self.dimensions.as_ref().map(|d| d.source(self.dimension))
+    }
+
     fn sender_name(&self) -> String {
         self.name.clone().unwrap_or_else(|| SERVER_NAME.into())
     }
@@ -2910,6 +2930,7 @@ mod tests {
             anchor: ferrite_command::EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             tree: None,
             function_depth: 0,
@@ -4265,6 +4286,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,
@@ -4602,6 +4624,7 @@ mod tests {
             anchor: EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             state: Arc::new(Mutex::new(GameState::default())),
             actions: tx,
@@ -4785,6 +4808,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,

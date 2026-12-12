@@ -1425,6 +1425,8 @@ struct BlockCommands<'a> {
     tracking: &'a Tracking,
     state: &'a Arc<Mutex<super::commands::GameState>>,
     dimension: super::dimension::Dimension,
+    /// Every dimension's source, so `execute in` moves the block reads with it.
+    dimensions: Option<Arc<super::DimensionRegistry>>,
     tree: &'a SharedCommandTree,
     /// Blocks the commands changed (strict edits excluded), for the region to wake redstone and
     /// fluids around.
@@ -1454,6 +1456,7 @@ impl super::command_block::Runner for BlockCommands<'_> {
             anchor: ferrite_command::EntityAnchor::Feet,
             dimension: self.dimension,
             world: Some(Arc::clone(self.source)),
+            dimensions: self.dimensions.clone(),
             admin: None,
             state: Arc::clone(self.state),
             actions,
@@ -20532,6 +20535,7 @@ impl Region {
             tracking: &ctx.tracking,
             state: &ctx.state,
             dimension: ctx.dimension,
+            dimensions: None,
             tree,
             changes: Vec::new(),
         };
@@ -20631,6 +20635,7 @@ impl Region {
             tracking: &ctx.tracking,
             state: &ctx.state,
             dimension: ctx.dimension,
+            dimensions: None,
             tree,
             changes: Vec::new(),
         };
@@ -35206,8 +35211,9 @@ mod event_policy_tests {
             source: &source,
             tracking: &tracking,
             state: &state,
-            dimension: super::super::Dimension::Overworld,
-            tree: &tree,
+                            dimension: super::super::Dimension::Overworld,
+                dimensions: None,
+                tree: &tree,
             changes: Vec::new(),
         };
         runner
@@ -35232,6 +35238,7 @@ mod event_policy_tests {
                 tracking: &tracking,
                 state: &state,
                 dimension: super::super::Dimension::Overworld,
+                dimensions: None,
                 tree: shared,
                 changes: Vec::new(),
             }

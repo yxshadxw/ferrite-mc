@@ -127,7 +127,7 @@ pub(super) fn conditions(execute: NodeId, unless: bool) -> Vec<NodeBuilder<Sourc
 }
 
 fn condition_biome(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
-    let Some(world) = &ctx.source().world else {
+    let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
     let pos = block_position(ctx, "pos")?;
@@ -270,7 +270,7 @@ fn condition_container(
     unless: bool,
     with_items: bool,
 ) -> Result<Source, CommandError> {
-    let Some(world) = &ctx.source().world else {
+    let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
     let pos = block_position(ctx, "source")?;
@@ -464,8 +464,7 @@ pub(super) fn positioned_over(execute: NodeId) -> NodeBuilder<Source> {
                     .ok_or_else(|| CommandError::failed(format!("Unknown heightmap '{raw}'")))?;
                 let mut source = ctx.source().clone();
                 let world = source
-                    .world
-                    .as_ref()
+                    .block_world()
                     .ok_or_else(|| CommandError::failed("That position is not loaded"))?;
                 let x = source.origin[0].floor() as i32;
                 let z = source.origin[2].floor() as i32;
@@ -771,6 +770,7 @@ mod tests {
             anchor: EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             tree: None,
             function_depth: 0,
@@ -1393,6 +1393,49 @@ mod tests {
             0
         );
         assert_eq!(hit("execute if loaded 0 200 0 run say x"), 1);
+    }
+
+    /// `execute in <dimension>` moves the world the block tests read: the same position holds
+    /// different blocks in each dimension.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_in_switches_the_world_block_conditions_read() {
+        let tree = super::super::commands::dispatcher();
+        let mut source = world_source().await;
+        let world = source.world.clone().unwrap();
+        let dimensions = crate::game::DimensionRegistry::with_source(
+            crate::game::Dimension::Overworld,
+            world,
+            [0, 64, 0],
+        );
+        source.dimensions = Some(dimensions.clone());
+        let nether = dimensions.source(crate::game::Dimension::Nether).clone();
+        while nether.get(0, 0, 0).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let state = |name: &str| u32::from(ferrite_data::blocks::default_state(name).unwrap());
+        nether.set_block(0, 200, 0, state("minecraft:dirt")).unwrap();
+        assert_eq!(
+            tree.execute(
+                "execute in minecraft:the_nether if block 0 200 0 minecraft:dirt run say x",
+                source.clone()
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            tree.execute(
+                "execute in minecraft:the_nether if block 0 200 0 minecraft:stone run say x",
+                source.clone()
+            )
+            .unwrap(),
+            0
+        );
+        // Without `in`, the sender's own world is still the one read.
+        assert_eq!(
+            tree.execute("execute if block 0 200 0 minecraft:stone run say x", source)
+                .unwrap(),
+            1
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

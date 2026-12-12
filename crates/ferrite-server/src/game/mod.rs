@@ -3743,7 +3743,7 @@ async fn run(
                        let _ = outbound.send(cmd_packet.clone());
                    } else if let Some(registry) = &parser_registry {
                        let (actions, _) = mpsc::unbounded_channel();
-                       if let Ok(tree) = command_tree.serialize_commands(&commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 }, registry) {
+                       if let Ok(tree) = command_tree.serialize_commands(&commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 }, registry) {
                            let mut packet = Vec::with_capacity(tree.body.len() + 2); VarInt(16).encode(&mut packet); packet.extend(tree.body);
                            let raw: Arc<[u8]> = packet.into();
                            let msg = match &join_shared_encoder {
@@ -3911,7 +3911,7 @@ async fn run(
                       let (actions, mut received) = mpsc::unbounded_channel();
                       let (origin, yaw, pitch) = online.get(&uuid).map_or(([0.0; 3], 0.0, 0.0), |player| (player.pos, player.yaw, player.pitch));
                       let name = command_state.lock().unwrap_or_else(|e| e.into_inner()).players.iter().find(|p| p.uuid == uuid).map(|p| p.name.clone());
-                      let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                      let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       if let Err(error) = command_tree.execute(command.trim_start_matches('/'), command_source) {
                           if let Some(plugins) = settings.plugins.clone() {
@@ -4047,6 +4047,31 @@ async fn run(
                               Err(error) => chat(outbound, &error),
                           },
                           commands::Action::World(command) => { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::World(command)); },
+                          commands::Action::WorldIn { dimension, origin, command } => {
+                              // `execute in <dimension>`: write on that dimension's region.
+                              let world = WorldId::Vanilla(dimension);
+                              let chunk = commands_world::command_chunk(&command, &origin);
+                              let Some(target) = world_source(&dimensions, &runtime_world_catalog, world) else {
+                                  chat(outbound, "Chunk not loaded");
+                                  continue;
+                              };
+                              let tracking = tracking.clone();
+                              // Nobody in that dimension may hold the chunk, so load it first,
+                              // then write it, like the same-world fallback does.
+                              let message = tokio::task::spawn_blocking(move || {
+                                  if target.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
+                                      match commands_world::apply_world_result(&command, &origin, &*target, &tracking) {
+                                          Ok(outcome) => outcome.message,
+                                          Err(error) => error,
+                                      }
+                                  } else {
+                                      "Chunk not loaded".to_owned()
+                                  }
+                              })
+                              .await
+                              .unwrap_or_else(|_| "Chunk not loaded".to_owned());
+                              chat(outbound, &message);
+                          }
                           commands::Action::Clear { targets, item, max_count } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
                           commands::Action::Give { targets, item, count, item_name, components } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
                           commands::Action::Experience { operation, targets, amount, unit } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
@@ -4194,7 +4219,7 @@ async fn run(
                       let capture = console_capture.take_for(&command);
                       let say = |text: &str| { tracing::info!("{text}"); if let Some(capture) = &capture { capture.push(text); } };
                       let (actions, mut received) = mpsc::unbounded_channel();
-                      let command_source = commands::Source { permission: 4, origin: [0.0; 3], yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                      let command_source = commands::Source { permission: 4, origin: [0.0; 3], yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       let result = match command_tree.execute(command.trim().trim_start_matches('/'), command_source) {
                           Ok(v) => Ok(v),
@@ -4977,7 +5002,7 @@ async fn run(
                             if let (Some(registry), Some(op)) = (&parser_registry, online.get(&player)) {
                                 let (actions, _) = mpsc::unbounded_channel();
                                 let permission = *permissions.get(&player).unwrap_or(&0);
-                                let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                                let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                                 if let Ok(tree) = command_tree.serialize_commands(&source_for, registry) {
                                     let mut packet = Vec::new();
                                     VarInt(16).encode(&mut packet);
@@ -6799,6 +6824,7 @@ impl CommandRuntime<'_> {
                     anchor: ferrite_command::EntityAnchor::Feet,
                     dimension: op.dimension,
                     world: self.source.clone(),
+                    dimensions: Some(Arc::clone(self.dimensions)),
                     admin: self.admin.clone(),
                     state: self.state.clone(),
                     actions,
@@ -6839,6 +6865,37 @@ impl CommandRuntime<'_> {
             | Action::Enchant { .. } => false,
             // Plugin commands run in the dispatch loops, which own the plugin hooks.
             Action::Plugin { .. } => false,
+            // `execute in <dimension>`: the write runs on that dimension's region.
+            Action::WorldIn { dimension, origin, command } => {
+                let world = WorldId::Vanilla(dimension);
+                let chunk = commands_world::command_chunk(&command, &origin);
+                let Some(source) = world_source(self.dimensions, self.catalog, world) else {
+                    self.reply.text("Chunk not loaded");
+                    return false;
+                };
+                let tracking = Arc::clone(self.tracking);
+                // Nobody in that dimension may hold the chunk, so load it first, then write
+                // it, like the same-world fallback does.
+                let message = tokio::task::spawn_blocking(move || {
+                    if source.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
+                        match commands_world::apply_world_result(
+                            &command,
+                            &origin,
+                            &*source,
+                            &tracking,
+                        ) {
+                            Ok(outcome) => outcome.message,
+                            Err(error) => error,
+                        }
+                    } else {
+                        "Chunk not loaded".to_owned()
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| "Chunk not loaded".to_owned());
+                self.reply.text(&message);
+                false
+            }
             Action::World(command) => {
                 let origin = commands_world::Origin {
                     pos: self.origin,
