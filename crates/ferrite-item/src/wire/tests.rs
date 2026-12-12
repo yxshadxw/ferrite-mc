@@ -1092,3 +1092,44 @@ fn opaque_gameplay_components_encode_and_decode_on_wire() {
     let pot = stack_with_raw(ids::POT_DECORATIONS, pot_bytes);
     assert!(ItemStack::decode_network(&pot.encode_network().unwrap()).is_ok());
 }
+
+#[test]
+fn a_hashed_slot_reads_what_the_vanilla_client_writes() {
+    // present, item 1, one item; a map of one added component, then a set of one removed one.
+    let bytes = [
+        1,
+        1,
+        1,
+        1,
+        ids::DAMAGE as u8,
+        0,
+        0,
+        0,
+        7,
+        1,
+        ids::FOOD as u8,
+    ];
+    let slot = HashedSlot::decode_network(&bytes).unwrap().unwrap();
+    assert_eq!(slot.added, vec![(ids::DAMAGE, 7)]);
+    assert_eq!(slot.removed, vec![ids::FOOD]);
+    assert_eq!(slot.encode_network().unwrap(), bytes);
+}
+
+#[test]
+fn a_creative_stack_has_length_prefixed_components() {
+    // one of item 1, damaged by 300: the value is preceded by its two-byte length.
+    let bytes = [1, 1, 1, 0, ids::DAMAGE as u8, 2, 0xac, 0x02];
+    let (stack, used) = ItemStack::decode_untrusted_prefix(&bytes).unwrap();
+    assert_eq!(used, bytes.len());
+    assert_eq!(
+        stack.components.added().next(),
+        Some((ids::DAMAGE, &Component::Damage(300)))
+    );
+    let mut out = Vec::new();
+    stack.encode_untrusted_into(&mut out).unwrap();
+    assert_eq!(out, bytes);
+    // A length that disagrees with the value is refused.
+    assert!(
+        ItemStack::decode_untrusted_prefix(&[1, 1, 1, 0, ids::DAMAGE as u8, 3, 1, 0, 0]).is_err()
+    );
+}

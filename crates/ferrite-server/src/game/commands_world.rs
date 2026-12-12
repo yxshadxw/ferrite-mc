@@ -209,7 +209,21 @@ impl WorldBlocks for super::anvil::AnvilChunkSource {
         super::anvil::AnvilChunkSource::block(self, x, y, z)
     }
     fn set_block(&self, x: i32, y: i32, z: i32, state: u32) -> bool {
-        super::anvil::AnvilChunkSource::set_block(self, x, y, z, state).is_ok()
+        let name = |state: u32| {
+            u16::try_from(state)
+                .ok()
+                .and_then(ferrite_data::blocks::state)
+                .map(|(name, _)| name)
+        };
+        let old = super::anvil::AnvilChunkSource::block(self, x, y, z);
+        if super::anvil::AnvilChunkSource::set_block(self, x, y, z, state).is_err() {
+            return false;
+        }
+        // Another block takes its own data: the old block entity goes with the old block.
+        if old.and_then(name) != name(state) && self.block_entity(x, y, z).is_some() {
+            let _ = self.update_block_entity(x, y, z, |entity| (entity.take().is_some(), ()));
+        }
+        true
     }
     fn block_entity_at(&self, pos: [i32; 3]) -> Option<ferrite_nbt::Compound> {
         self.block_entity(pos[0], pos[1], pos[2])
@@ -2655,5 +2669,24 @@ mod tests {
             assert_eq!(source.block(9, 70, 9), before, "the block was not placed");
             assert!(source.block_entity(9, 70, 9).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod replaced_entity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn another_block_does_not_inherit_the_old_block_entity() {
+        let source = super::super::anvil::AnvilChunkSource::new_memory();
+        while source.get(0, 0, 0).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let state = |name| u32::from(ferrite_data::blocks::default_state(name).unwrap());
+        let world: &dyn WorldBlocks = source.as_ref();
+        assert!(world.set_block(1, 70, 1, state("command_block")));
+        assert!(world.place_block_entity([1, 70, 1], state("command_block"), None));
+        assert!(world.set_block(1, 70, 1, state("chest")));
+        assert!(source.block_entity(1, 70, 1).is_none());
     }
 }

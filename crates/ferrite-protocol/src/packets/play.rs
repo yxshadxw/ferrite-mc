@@ -889,7 +889,48 @@ impl Packet for ShowDialogInline {
 }
 // Vanilla `ServerboundSetCommandBlockPacket`: the command, the command block mode
 // (0 = impulse, 1 = chain, 2 = repeat) and the three editor toggles.
-packet!(SetCommandBlock,55,Serverbound,{location:i64,command:String,mode:VarInt,track_output:bool,conditional:bool,automatic:bool});
+#[derive(Debug, Clone, PartialEq)]
+pub struct SetCommandBlock {
+    pub location: i64,
+    pub command: String,
+    pub mode: VarInt,
+    pub track_output: bool,
+    pub conditional: bool,
+    pub automatic: bool,
+}
+/// The three switches share one byte: 1 track output, 2 conditional, 4 always active.
+impl Encode for SetCommandBlock {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.location.encode(out);
+        self.command.encode(out);
+        self.mode.encode(out);
+        (u8::from(self.track_output)
+            | u8::from(self.conditional) << 1
+            | u8::from(self.automatic) << 2)
+            .encode(out);
+    }
+}
+impl Decode for SetCommandBlock {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        let location = i64::decode(buf)?;
+        let command = String::decode(buf)?;
+        let mode = VarInt::decode(buf)?;
+        let flags = u8::decode(buf)?;
+        Ok(Self {
+            location,
+            command,
+            mode,
+            track_output: flags & 1 != 0,
+            conditional: flags & 2 != 0,
+            automatic: flags & 4 != 0,
+        })
+    }
+}
+impl Packet for SetCommandBlock {
+    const ID: i32 = 55;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Serverbound;
+}
 packet!(AcknowledgeBlockChange,4,Clientbound,{sequence:VarInt});
 packet!(OpenBook,59,Clientbound,{hand:VarInt});
 /// One 26.3 `MapDecoration`: a registry decoration type, signed map-relative position, a
@@ -994,7 +1035,7 @@ packet!(SetHeldItem,54,Serverbound,{slot:i16});
 // Vanilla `ServerboundAttackPacket`: left-click on an entity, by network id.
 packet!(ServerboundAttack,1,Serverbound,{entity_id:VarInt});
 // Vanilla `ServerboundInteractPacket`: use or attack an entity at a point in its box.
-packet!(ServerboundInteract,26,Serverbound,{entity_id:VarInt,hand:VarInt,x:f64,y:f64,z:f64,using_secondary_action:bool});
+packet!(ServerboundInteract,26,Serverbound,{entity_id:VarInt,hand:VarInt,location:LpVec3,using_secondary_action:bool});
 // Vanilla `ClientboundHurtAnimationPacket`: `yaw` is the hurt direction in degrees.
 packet!(HurtAnimation,43,Clientbound,{id:VarInt,yaw:f32});
 // Vanilla `ClientboundAnimatePacket`: 4 = critical hit, 5 = magic critical hit.
@@ -1011,7 +1052,46 @@ macro_rules! item_packet {($name:ident<$g:ident $(= $d:ty)?>,$id:expr,$bound:ide
     impl<$g: Decode> Decode for $name<$g> {fn decode(buf:&mut &[u8])->Result<Self,DecodeError>{Ok(Self{$($f:<$t>::decode(buf)?),*})}}
     impl<$g: Encode + Decode> Packet for $name<$g> {const ID:i32=$id;const STATE:State=State::Play;const BOUND:Bound=Bound::$bound;}
 };}
-item_packet!(CreativeSlot<I = ItemStack>,57,Serverbound,{slot:i16,item:I});
+/// The stack form a client is trusted least with: every added component carries its byte length
+/// (vanilla `ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`).
+pub trait UntrustedItem: Sized {
+    fn encode_untrusted(&self, out: &mut Vec<u8>);
+    fn decode_untrusted(buf: &mut &[u8]) -> Result<Self, DecodeError>;
+}
+/// The minimal stack has no components, so both forms are the same bytes.
+impl UntrustedItem for ItemStack {
+    fn encode_untrusted(&self, out: &mut Vec<u8>) {
+        self.encode(out);
+    }
+    fn decode_untrusted(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        Self::decode(buf)
+    }
+}
+/// Vanilla `ServerboundSetCreativeModeSlotPacket`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CreativeSlot<I = ItemStack> {
+    pub slot: i16,
+    pub item: I,
+}
+impl<I: UntrustedItem> Encode for CreativeSlot<I> {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.slot.encode(out);
+        self.item.encode_untrusted(out);
+    }
+}
+impl<I: UntrustedItem> Decode for CreativeSlot<I> {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self {
+            slot: i16::decode(buf)?,
+            item: I::decode_untrusted(buf)?,
+        })
+    }
+}
+impl<I: UntrustedItem> Packet for CreativeSlot<I> {
+    const ID: i32 = 57;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Serverbound;
+}
 item_packet!(ContainerContent<I = ItemStack>,18,Clientbound,{window:VarInt,state:VarInt,slots:Vec<I>,carried:I});
 item_packet!(ContainerSlot<I = ItemStack>,20,Clientbound,{window:VarInt,state:VarInt,slot:i16,item:I});
 /// Vanilla `ClientboundSetEquipmentPacket`: the entity id, then `(slot, item)` pairs where every slot
@@ -1907,6 +1987,17 @@ mod chat_tests {
             target_name: None,
         }
     }
+    /// The vanilla client writes the clicked point as a packed `LpVec3`; reading it as three
+    /// doubles dropped every entity interaction.
+    #[test]
+    fn interact_reads_what_the_vanilla_client_writes() {
+        // Entity 9, main hand, the zero vector (one byte), sneaking.
+        let mut wire: &[u8] = &[9, 0, 0, 1];
+        let packet = ServerboundInteract::decode(&mut wire).unwrap();
+        assert_eq!(packet.entity_id, VarInt(9));
+        assert!(packet.using_secondary_action);
+        assert!(wire.is_empty());
+    }
     #[test]
     fn chat_packets_roundtrip() {
         roundtrip(ServerboundChat {
@@ -2400,9 +2491,7 @@ mod interaction_tests {
         roundtrip(ServerboundInteract {
             entity_id: VarInt(9),
             hand: VarInt(0),
-            x: 0.25,
-            y: 1.5,
-            z: -0.5,
+            location: LpVec3::ZERO,
             using_secondary_action: true,
         });
         roundtrip(PlaceRecipe {
@@ -3449,23 +3538,26 @@ pub struct SignUpdate {
 impl Encode for SignUpdate {
     fn encode(&self, out: &mut Vec<u8>) {
         self.location.encode(out);
-        self.is_front_text.encode(out);
         for line in &self.lines {
             line.encode(out);
         }
+        // Vanilla `SignTextSlot`: 0 is the back, 1 the front.
+        VarInt(i32::from(self.is_front_text)).encode(out);
     }
 }
 impl Decode for SignUpdate {
     fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        let location = i64::decode(buf)?;
+        let lines = [
+            String::decode(buf)?,
+            String::decode(buf)?,
+            String::decode(buf)?,
+            String::decode(buf)?,
+        ];
         Ok(Self {
-            location: i64::decode(buf)?,
-            is_front_text: bool::decode(buf)?,
-            lines: [
-                String::decode(buf)?,
-                String::decode(buf)?,
-                String::decode(buf)?,
-                String::decode(buf)?,
-            ],
+            location,
+            lines,
+            is_front_text: VarInt::decode(buf)?.0 == 1,
         })
     }
 }
@@ -4682,5 +4774,35 @@ mod refusal_tests {
             },
             SetGameRule
         );
+    }
+}
+
+#[cfg(test)]
+mod vanilla_layout_tests {
+    use super::*;
+
+    #[test]
+    fn set_command_block_packs_its_switches_into_one_byte() {
+        let bytes = [0, 0, 0, 0, 0, 0, 0, 5, 2, b'h', b'i', 1, 0b101];
+        let mut input = bytes.as_slice();
+        let packet = SetCommandBlock::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        assert!(packet.track_output && !packet.conditional && packet.automatic);
+        let mut out = Vec::new();
+        packet.encode(&mut out);
+        assert_eq!(out, bytes);
+    }
+
+    #[test]
+    fn sign_update_names_the_side_after_the_lines() {
+        let bytes = [0, 0, 0, 0, 0, 0, 0, 5, 1, b'a', 0, 0, 0, 1];
+        let mut input = bytes.as_slice();
+        let packet = SignUpdate::decode(&mut input).unwrap();
+        assert!(input.is_empty());
+        assert!(packet.is_front_text);
+        assert_eq!(packet.lines[0], "a");
+        let mut out = Vec::new();
+        packet.encode(&mut out);
+        assert_eq!(out, bytes);
     }
 }

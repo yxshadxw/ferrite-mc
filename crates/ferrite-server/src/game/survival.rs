@@ -314,6 +314,8 @@ pub struct Survival {
     pub sent_entity_flags: u8,
     /// Last synced `Entity` frozen ticks (index 7).
     pub sent_freeze_ticks: i32,
+    /// The absorption the client was last told, which draws its yellow hearts.
+    pub sent_absorption: f32,
     /// Ticks spent continuously asleep in a bed (vanilla skips night at 100 ticks).
     pub sleep_ticks: u16,
     /// Distance fallen since leaving the ground (`Entity.fallDistance`).
@@ -421,6 +423,7 @@ impl Default for Survival {
             freeze_ticks: 0,
             sent_entity_flags: 0,
             sent_freeze_ticks: 0,
+            sent_absorption: 0.0,
             sleep_ticks: 0,
             fall_distance: 0.0,
             fall_reset: false,

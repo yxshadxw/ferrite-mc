@@ -946,7 +946,7 @@ impl AnvilChunkSource {
             };
             (read(&light.sky), read(&light.block))
         };
-        let sky = match stored_sky {
+        let sky = match stored_sky.filter(|_| self.stored_sky_is_current()) {
             Some(sky) => sky,
             // Dimensions without sky light (the Nether and the End) must stay dark above
             // ground, so only the overworld falls back to the open-sky scan.
@@ -994,13 +994,21 @@ impl AnvilChunkSource {
                 _ => None,
             }
         };
-        if let Some(value) = stored {
+        if let Some(value) = stored.filter(|_| self.stored_sky_is_current()) {
             return Some(value);
         }
         if !self.dimension.has_skylight() {
             return Some(0);
         }
         self.open_sky_light(x, y, z)
+    }
+    /// The flat world has no terrain generator, and its stored sky light is only what the client
+    /// was sent: without the lighting pool nothing updates it when blocks change, so queries
+    /// look at the blocks instead.
+    fn stored_sky_is_current(&self) -> bool {
+        !self.dimension.has_skylight()
+            || self.terrain.is_some()
+            || self.lighting_pool.load(Ordering::Relaxed)
     }
     /// Sky light for a chunk with no stored sky data: walk up from `y` to the build ceiling. A
     /// column open to the sky is 15; a block above the sampled cell makes it 0. The scan clamps
@@ -3196,6 +3204,15 @@ fn load_or_generate_column(
                     None => None,
                 }
             };
+            // Older builds saved flat columns with every sky section dark.
+            let loaded = loaded.map(|(chunk, light)| {
+                if source.terrain.is_none() && saved_without_sky(source.dimension, &light) {
+                    let light = flat_light(source.dimension, &chunk);
+                    (chunk, light)
+                } else {
+                    (chunk, light)
+                }
+            });
             let generated = loaded.is_none() && (source.path.is_some() || source.fworld.is_some());
             let (chunk, light) = match loaded {
                 Some(column) => column,
@@ -3220,19 +3237,10 @@ fn load_or_generate_column(
                         if let Some(column) = flat.get(&biome) {
                             column.clone()
                         } else {
-                            let column = (
-                                flat_chunk(&source.registry, biome, source.dimension)?,
-                                LightData {
-                                    sky: vec![
-                                        LightSection::Empty;
-                                        source.dimension.light_sections()
-                                    ],
-                                    block: vec![
-                                        LightSection::Empty;
-                                        source.dimension.light_sections()
-                                    ],
-                                },
-                            );
+                            // Every flat column is the same, so one light pass serves them all.
+                            let chunk = flat_chunk(&source.registry, biome, source.dimension)?;
+                            let light = flat_light(source.dimension, &chunk);
+                            let column = (chunk, light);
                             flat.insert(biome, column.clone());
                             column
                         }
@@ -3504,6 +3512,35 @@ pub fn read_spawn(world: &Path) -> anyhow::Result<[i32; 3]> {
     Ok([pos[0], pos[1], pos[2]])
 }
 
+/// What the client is told a flat column is lit like. Sky sections above the last shaded one are
+/// left out, as vanilla does: the client reads them as open sky, and sending them would add
+/// 2 KiB per section to every chunk.
+fn flat_light(dimension: Dimension, chunk: &Chunk) -> LightData {
+    let mut light = super::lighting::compute_initial_light(dimension, 0, 0, chunk);
+    let full = LightSection::full_sky();
+    if let Some(shaded) = light.sky.iter().rposition(|section| *section != full) {
+        for section in &mut light.sky[shaded + 1..] {
+            *section = LightSection::Unknown;
+        }
+    }
+    light
+}
+
+/// Whether a column that has a sky carries stored sky light that is nothing but darkness.
+fn saved_without_sky(dimension: Dimension, light: &LightData) -> bool {
+    let dark = |section: &LightSection| match section {
+        LightSection::Unknown => true,
+        LightSection::Empty => true,
+        LightSection::Data(bytes) => bytes.iter().all(|&byte| byte == 0),
+    };
+    dimension.has_skylight()
+        && light.sky.iter().all(dark)
+        && light
+            .sky
+            .iter()
+            .any(|section| *section != LightSection::Unknown)
+}
+
 pub(super) fn flat_chunk(
     registry: &RuntimeRegistry,
     _biome: i32,
@@ -3668,13 +3705,28 @@ mod tests {
         panic!("chunk ({x}, {z}) never loaded");
     }
 
+    #[test]
+    fn only_an_all_dark_saved_sky_is_recomputed() {
+        let light = |sky| LightData {
+            sky,
+            block: Vec::new(),
+        };
+        let lit = LightSection::full_sky();
+        let dark = LightSection::Empty;
+        let unknown = LightSection::Unknown;
+        let over = Dimension::Overworld;
+        assert!(saved_without_sky(
+            over,
+            &light(vec![dark.clone(), unknown.clone()])
+        ));
+        assert!(!saved_without_sky(over, &light(vec![dark, lit])));
+        assert!(!saved_without_sky(over, &light(vec![unknown])));
+    }
+
     /// What a caller that skipped the cache would build for a flat chunk.
     fn encode_uncached(source: &AnvilChunkSource, x: i32, z: i32, biome: i32) -> Vec<u8> {
         let chunk = flat_chunk(&source.registry, biome, source.dimension).unwrap();
-        let light = LightData {
-            sky: vec![LightSection::Empty; 26],
-            block: vec![LightSection::Empty; 26],
-        };
+        let light = flat_light(source.dimension, &chunk);
         let body = encode_chunk_packet(x, z, &chunk, &light).unwrap();
         let mut packet = Vec::new();
         VarInt(ChunkData::ID).encode(&mut packet);
@@ -3886,6 +3938,27 @@ mod tests {
             &*before, &*after,
             "a light change must re-encode the chunk packet"
         );
+    }
+
+    /// Flat columns used to go out with every sky section empty, so the world was black under an
+    /// open sky.
+    #[tokio::test]
+    async fn a_flat_column_is_lit_by_the_sky() {
+        let source = AnvilChunkSource::new_memory();
+        ready(&source, 2, 2, 0).await;
+        // The grass is at y 64, in light section 9: that one is sent, the open ones above are
+        // left to the client.
+        {
+            let shard = source.shard(2, 2).read();
+            let sky = &shard.ready_column(2, 2).unwrap().light.sky;
+            assert!(matches!(sky[9], LightSection::Data(_)));
+            assert!(sky[10..].iter().all(|s| *s == LightSection::Unknown));
+        }
+        // The server keeps looking at the blocks themselves, so a roof still shades.
+        assert_eq!(source.sky_light(40, 69, 40), Some(15));
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(40, 70, 40, stone).unwrap();
+        assert_eq!(source.sky_light(40, 69, 40), Some(0));
     }
 
     fn sign_entity(pos: [i32; 3], text: &str) -> ferrite_world::BlockEntity {

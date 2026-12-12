@@ -982,9 +982,7 @@ async fn placing_a_frame_and_a_stand_and_naming_a_mob_reach_the_client() {
     bot.send(&ServerboundInteract {
         entity_id: pig.id,
         hand: VarInt(0),
-        x: 0.0,
-        y: 0.5,
-        z: 0.0,
+        location: ferrite_protocol::types::LpVec3([0.0, 0.5, 0.0]),
         using_secondary_action: false,
     })
     .await;

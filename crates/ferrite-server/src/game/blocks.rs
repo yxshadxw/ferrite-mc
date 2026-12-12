@@ -300,12 +300,42 @@ fn use_sign(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
     if !is_sign(state) || (player.gamemode != 1 && !player.inventory.selected_item().is_empty()) {
         return false;
     }
-    player.editing_sign = Some((pos, true));
-    let _ = player.outbound.send(packet(&OpenSignEditor {
-        location: BlockPos::new(pos[0], pos[1], pos[2]).pack(),
-        is_front_text: true,
-    }));
-    true
+    // `SignBlock.useWithoutItem`: waxed signs stay as they are.
+    if is_waxed(player, pos) {
+        return true;
+    }
+    let front = faces_front(state, pos, player.pos);
+    open_sign_editor(player, pos, front)
+}
+
+fn is_waxed(player: &Player, pos: [i32; 3]) -> bool {
+    player
+        .source
+        .as_ref()
+        .and_then(|source| source.block_entity(pos[0], pos[1], pos[2]))
+        .is_some_and(|entity| entity.data.get("is_waxed") == Some(&ferrite_nbt::Tag::Byte(1)))
+}
+
+/// Vanilla `SignBlock.isFacingFrontText`: whether `viewer` stands on the side the sign faces.
+fn faces_front(state: u16, pos: [i32; 3], viewer: [f64; 3]) -> bool {
+    // A plain wall sign has a block behind it, so only its front can be reached.
+    if name(state)
+        .is_some_and(|name| name.ends_with("_wall_sign") && !name.ends_with("_wall_hanging_sign"))
+    {
+        return true;
+    }
+    let yaw = match (property(state, "rotation"), property(state, "facing")) {
+        (Some(rotation), _) => rotation.parse::<f64>().unwrap_or(0.0) * 22.5,
+        (None, Some("west")) => 90.0,
+        (None, Some("north")) => 180.0,
+        (None, Some("east")) => 270.0,
+        _ => 0.0,
+    };
+    let dx = viewer[0] - (f64::from(pos[0]) + 0.5);
+    let dz = viewer[2] - (f64::from(pos[2]) + 0.5);
+    let toward = dz.atan2(dx).to_degrees() - 90.0;
+    let difference = (toward - yaw).rem_euclid(360.0);
+    difference.min(360.0 - difference) <= 90.0
 }
 
 /// `Player#openSign`: opens the editor for the sign at `pos` on the given side. `false` when
@@ -1180,13 +1210,10 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
     } else {
         "back_text"
     };
-    let mut text = ferrite_nbt::Compound::new();
-    text.insert(
-        "messages".into(),
-        ferrite_nbt::Tag::List(ferrite_nbt::List::String(messages)),
-    );
-    text.insert("color".into(), ferrite_nbt::Tag::String("black".into()));
-    text.insert("has_glowing_text".into(), ferrite_nbt::Tag::Byte(0));
+    if is_waxed(player, pos) {
+        player.editing_sign = None;
+        return;
+    }
     let result = source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
         let entity = entity.get_or_insert_with(|| {
             let mut data = ferrite_nbt::Compound::new();
@@ -1199,13 +1226,28 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
             data.insert("z".into(), ferrite_nbt::Tag::Int(pos[2]));
             ferrite_world::BlockEntity { type_id, data }
         });
+        // Only the lines change; colour and glow stay as they were.
+        let mut text = match entity.data.get(side) {
+            Some(ferrite_nbt::Tag::Compound(text)) => text.clone(),
+            _ => {
+                let mut text = ferrite_nbt::Compound::new();
+                text.insert("color".into(), ferrite_nbt::Tag::String("black".into()));
+                text.insert("has_glowing_text".into(), ferrite_nbt::Tag::Byte(0));
+                text
+            }
+        };
+        text.insert(
+            "messages".into(),
+            ferrite_nbt::Tag::List(ferrite_nbt::List::String(messages.clone())),
+        );
         entity
             .data
             .insert(side.into(), ferrite_nbt::Tag::Compound(text));
         (true, ())
     });
-    if let Err(error) = result {
-        tracing::warn!(%error, "could not store sign text");
+    match result {
+        Ok(()) => player.sync_block_entity(pos),
+        Err(error) => tracing::warn!(%error, "could not store sign text"),
     }
     player.editing_sign = None;
 }
@@ -1485,5 +1527,21 @@ mod tests {
             with_props(fence_wet, &[("waterlogged", "false")]),
             Some(fence_dry)
         );
+    }
+}
+
+#[cfg(test)]
+mod sign_side_tests {
+    use super::*;
+
+    #[test]
+    fn a_standing_sign_is_edited_on_the_side_its_reader_stands_on() {
+        // Rotation 0 faces south, toward growing z.
+        let state = ferrite_data::blocks::default_state("oak_sign").unwrap();
+        let state = with_props(state, &[("rotation", "0")]).unwrap();
+        assert!(faces_front(state, [0, 64, 0], [0.5, 64.0, 3.0]));
+        assert!(!faces_front(state, [0, 64, 0], [0.5, 64.0, -3.0]));
+        let turned = with_props(state, &[("rotation", "8")]).unwrap();
+        assert!(faces_front(turned, [0, 64, 0], [0.5, 64.0, -3.0]));
     }
 }

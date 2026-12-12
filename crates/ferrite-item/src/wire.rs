@@ -150,12 +150,13 @@ impl HashedSlot {
         let mut out = vec![1];
         write_varint(i32::from(self.item), &mut out);
         write_varint(self.count, &mut out);
+        // A map and then a set, each behind its own length (vanilla `HashedPatchMap`).
         write_varint(len_i32(self.added.len())?, &mut out);
-        write_varint(len_i32(self.removed.len())?, &mut out);
         for (id, hash) in &self.added {
             write_varint(i32::from(*id), &mut out);
             out.extend_from_slice(&hash.to_be_bytes());
         }
+        write_varint(len_i32(self.removed.len())?, &mut out);
         for id in &self.removed {
             write_varint(i32::from(*id), &mut out);
         }
@@ -190,12 +191,12 @@ fn decode_hashed_body(reader: &mut Reader<'_>) -> Result<HashedSlot, WireError> 
     let item = reader.item_id()?;
     let count = reader.count()?;
     let added_len = reader.count_len(MAX_HASHES)?;
-    let removed_len = reader.count_len(MAX_HASHES)?;
     let mut added = Vec::with_capacity(added_len.min(256));
     for _ in 0..added_len {
         let id = reader.component_id()?;
         added.push((id, reader.i32()?));
     }
+    let removed_len = reader.count_len(MAX_HASHES)?;
     let mut removed = Vec::with_capacity(removed_len.min(256));
     for _ in 0..removed_len {
         removed.push(reader.component_id()?);
@@ -238,6 +239,64 @@ impl ItemStack {
         write_varint(self.count, out);
         write_varint(i32::from(self.item), out);
         write_patch(added, removed, out)
+    }
+
+    /// Appends the form a client sends from the creative inventory: a network slot whose added
+    /// component values each carry their byte length.
+    pub fn encode_untrusted_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if self.is_empty() {
+            write_varint(0, out);
+            return Ok(());
+        }
+        let (added, removed) = encode_patch_parts(&self.components)?;
+        write_varint(self.count, out);
+        write_varint(i32::from(self.item), out);
+        write_varint(len_i32(added.len())?, out);
+        write_varint(len_i32(removed.len())?, out);
+        for (id, payload) in added {
+            write_varint(i32::from(id), out);
+            write_varint(len_i32(payload.len())?, out);
+            out.extend_from_slice(&payload);
+        }
+        for id in removed {
+            write_varint(i32::from(id), out);
+        }
+        Ok(())
+    }
+
+    /// Reads [`Self::encode_untrusted_into`]'s form from the start of `bytes`.
+    pub fn decode_untrusted_prefix(bytes: &[u8]) -> Result<(Self, usize), WireError> {
+        let mut reader = Reader::new(bytes);
+        let count = reader.varint()?;
+        if count <= 0 {
+            return Ok((Self::empty(), reader.pos));
+        }
+        if count > MAX_COUNT {
+            return Err(WireError::InvalidCount(count));
+        }
+        let item = reader.item_id()?;
+        let added = reader.count_len(MAX_LIST)?;
+        let removed = reader.count_len(MAX_LIST)?;
+        let mut components = ComponentPatch::new();
+        for _ in 0..added {
+            let id = reader.component_id()?;
+            let len = reader.count_len(bytes.len())?;
+            let mut value = Reader::new(reader.take(len)?);
+            let payload = value.component_payload(id, 0)?;
+            if value.remaining() != 0 {
+                return Err(WireError::TrailingBytes(value.remaining()));
+            }
+            components.insert(id, decode_component_payload(id, payload)?);
+        }
+        for _ in 0..removed {
+            components.remove(reader.component_id()?);
+        }
+        let stack = Self {
+            item,
+            count,
+            components,
+        };
+        Ok((stack, reader.pos))
     }
 
     /// Appends the stack as an item template (item id, count, component patch), the form
@@ -2397,6 +2456,19 @@ mod protocol_impl {
     impl Decode for ItemStack {
         fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
             let (stack, consumed) = ItemStack::decode_network_prefix(buf)
+                .map_err(|_| DecodeError::Invalid("invalid item stack"))?;
+            *buf = &buf[consumed..];
+            Ok(stack)
+        }
+    }
+
+    impl ferrite_protocol::packets::play::UntrustedItem for ItemStack {
+        fn encode_untrusted(&self, out: &mut Vec<u8>) {
+            self.encode_untrusted_into(out)
+                .expect("item stack cannot be encoded to the network form");
+        }
+        fn decode_untrusted(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+            let (stack, consumed) = ItemStack::decode_untrusted_prefix(buf)
                 .map_err(|_| DecodeError::Invalid("invalid item stack"))?;
             *buf = &buf[consumed..];
             Ok(stack)

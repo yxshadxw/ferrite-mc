@@ -1397,6 +1397,29 @@ fn lock_game_state<'a>(
 /// applied immediately (that is what command blocks exist for); actions that belong to the
 /// world loop (give, teleport, chat, ...) are dropped, so command block output never reaches
 /// players, as in vanilla.
+/// Sends a block entity's NBT to every player that has its chunk (vanilla
+/// `ClientboundBlockEntityDataPacket`).
+pub(super) fn broadcast_block_entity(
+    source: &super::anvil::AnvilChunkSource,
+    tracking: &Tracking,
+    dimension: super::dimension::Dimension,
+    pos: [i32; 3],
+) {
+    let Some(entity) = source.block_entity(pos[0], pos[1], pos[2]) else {
+        return;
+    };
+    let chunk = (pos[0].div_euclid(16), pos[2].div_euclid(16));
+    let ferrite_world::BlockEntity { type_id, mut data } = entity;
+    data.shift_remove("x");
+    data.shift_remove("y");
+    data.shift_remove("z");
+    let update = packet(&BlockEntityData {
+        location: ferrite_protocol::types::BlockPos::new(pos[0], pos[1], pos[2]).pack(),
+        block_type: VarInt(i32::try_from(type_id).unwrap_or(0)),
+        nbt: data,
+    });
+    broadcast_tracked_chunk(&tracking.lock().unwrap(), dimension, chunk, &update);
+}
 struct BlockCommands<'a> {
     source: &'a Arc<super::anvil::AnvilChunkSource>,
     tracking: &'a Tracking,
@@ -1464,7 +1487,17 @@ impl super::command_block::Runner for BlockCommands<'_> {
                 }
                 super::commands::Action::Data(command) => {
                     match super::commands_data::apply_block(Some(&**self.source), &command) {
-                        Ok(feedback) => output = feedback.text,
+                        Ok(feedback) => {
+                            output = feedback.text;
+                            if let Some(pos) = command.changed_pos() {
+                                broadcast_block_entity(
+                                    self.source,
+                                    self.tracking,
+                                    self.dimension,
+                                    pos,
+                                );
+                            }
+                        }
                         Err(error) => {
                             success = false;
                             output = error;
@@ -1705,6 +1738,10 @@ pub struct Player {
     pub recipe_state: Arc<Mutex<super::commands::GameState>>,
     /// `LivingEntity.activeEffects`: the region owns the authoritative effect store.
     pub effects: ActiveEffects,
+    /// What the command state was last told about `effects`, which `/effect clear` reads.
+    pub(super) mirrored_effects: BTreeMap<i32, i32>,
+    /// Whether this player holds any lead, as of the region's last look at them.
+    pub(super) leads_mob: bool,
     /// Dimension type id from `CommonPlayerSpawnInfo`, echoed in `respawn`.
     pub dimension_type: i32,
     pub seed: i64,
@@ -1835,6 +1872,8 @@ pub struct Region {
     pub moving_pistons: super::piston::Animations,
     /// The stack of every trident in flight, by entity uuid, so it can drop as it was thrown.
     pub thrown_tridents: HashMap<Uuid, (Uuid, ferrite_item::ItemStack)>,
+    /// The game time each armor stand was last hit; a second hit soon after breaks it.
+    stand_hits: HashMap<Uuid, i64>,
     /// The bottle each splash potion in flight was thrown from, keyed by projectile uuid.
     pub thrown_potions: HashMap<Uuid, ferrite_item::ItemStack>,
     /// Clouds left by landed lingering potions and dragon breath. Each has an `area_effect_cloud`
@@ -2056,6 +2095,7 @@ impl RegionData for Region {
             delayed_updates,
             moving_pistons,
             thrown_tridents: HashMap::new(),
+            stand_hits: HashMap::new(),
             thrown_potions: HashMap::new(),
             pending_swings: Vec::new(),
             pending_hurts: Vec::new(),
@@ -3106,28 +3146,9 @@ impl Player {
     /// Sends one command block's NBT to every player that has its chunk loaded (vanilla
     /// `ClientboundBlockEntityDataPacket` when a command block opens or is edited).
     pub(super) fn sync_block_entity(&self, pos: [i32; 3]) {
-        let Some(source) = &self.source else {
-            return;
-        };
-        let Some(entity) = source.block_entity(pos[0], pos[1], pos[2]) else {
-            return;
-        };
-        let chunk = (pos[0].div_euclid(16), pos[2].div_euclid(16));
-        let ferrite_world::BlockEntity { type_id, mut data } = entity;
-        data.shift_remove("x");
-        data.shift_remove("y");
-        data.shift_remove("z");
-        let update = packet(&BlockEntityData {
-            location: ferrite_protocol::types::BlockPos::new(pos[0], pos[1], pos[2]).pack(),
-            block_type: VarInt(i32::try_from(type_id).unwrap_or(0)),
-            nbt: data,
-        });
-        broadcast_tracked_chunk(
-            &self.tracking.lock().unwrap(),
-            self.dimension,
-            chunk,
-            &update,
-        );
+        if let Some(source) = &self.source {
+            broadcast_block_entity(source, &self.tracking, self.dimension, pos);
+        }
     }
 
     /// `ServerboundSetCommandBlockPacket`: an operator's editor writes the block entity
@@ -3460,7 +3481,8 @@ impl Player {
                     self.menus.spilled.push((pos, stack));
                 }
             }
-            if name == Some("minecraft:beacon") {
+            // Whatever the block still held goes with it, so the next block here starts clean.
+            if source.block_entity(pos[0], pos[1], pos[2]).is_some() {
                 let _ = source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
                     (entity.take().is_some(), ())
                 });
@@ -3676,11 +3698,16 @@ impl Player {
         }
         // `FenceBlock.useWithoutItem`: the mobs the player leads are tied to the fence.
         let in_hand = self.inventory.get(self.hand_slot(p.hand.0));
-        if (in_hand.is_empty() || in_hand.name() == Some("minecraft:lead"))
+        let plain_hand = in_hand.is_empty() || in_hand.name() == Some("minecraft:lead");
+        if (plain_hand || self.leads_mob)
             && ferrite_data::blocks::state(clicked_state)
                 .is_some_and(|(name, _)| ferrite_data::tags::contains("block", "fences", name))
         {
             self.menus.tied.push([clicked.x, clicked.y, clicked.z]);
+            // Tying uses the click up: whatever is held is not also placed.
+            if !plain_hand {
+                return;
+            }
         }
         // A painting goes on the side of a block; the region picks a variant that fits.
         if held.name() == Some("minecraft:painting") {
@@ -4072,6 +4099,10 @@ impl Player {
                         block: name,
                         props,
                     });
+            }
+            // Vanilla `SignItem.updateCustomBlockEntityTag`: the editor opens on placement.
+            if ferrite_data::blocks::state(state).is_some_and(|(name, _)| name.ends_with("_sign")) {
+                super::blocks::open_sign_editor(self, [target.x, target.y, target.z], true);
             }
             // Block entities are created with the block, so the menu, /data and the chunk save
             // all find the state they expect.
@@ -5333,6 +5364,14 @@ impl Player {
             meta_updates.push(MetaEntry {
                 index: 7,
                 value: MetaValue::Int(self.survival.freeze_ticks),
+            });
+        }
+        if self.survival.absorption != self.survival.sent_absorption {
+            self.survival.sent_absorption = self.survival.absorption;
+            // `Player.DATA_PLAYER_ABSORPTION_ID`.
+            meta_updates.push(MetaEntry {
+                index: 17,
+                value: MetaValue::Float(self.survival.absorption),
             });
         }
         if !meta_updates.is_empty() {
@@ -10044,7 +10083,11 @@ impl Region {
         if has_leashes {
             self.refresh_leash_ids(ctx, &holders);
         }
+        for player in self.players.values_mut() {
+            player.leads_mob = holders.contains_key(&player.uuid);
+        }
         if self.tick_clock % 20 == 0 {
+            self.drop_unsupported_hangings(ctx);
             self.drop_idle_knots(ctx);
         }
         let mut holder_positions = std::mem::take(&mut self.scratch_holder_positions);
@@ -13364,6 +13407,30 @@ impl Region {
             }
         };
         ferrite_entity::variant::name(kind, index)
+    }
+
+    /// Tells the command state which effects each player has. Food, potions and beacons add
+    /// them here, and `/effect clear` found nothing while only `/effect give` recorded them.
+    fn mirror_effects(&mut self, ctx: &TickContext) {
+        for (&uuid, player) in &mut self.players {
+            let current = || {
+                player
+                    .effects
+                    .iter()
+                    .map(|instance| (instance.effect, instance.amplifier))
+            };
+            if player.effects.len() == player.mirrored_effects.len()
+                && current().all(|(id, level)| player.mirrored_effects.get(&id) == Some(&level))
+            {
+                continue;
+            }
+            let effects: BTreeMap<i32, i32> = current().collect();
+            let mut state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+            if let Some(entry) = state.players.iter_mut().find(|entry| entry.uuid == uuid) {
+                entry.effects.clone_from(&effects);
+                player.mirrored_effects = effects;
+            }
+        }
     }
 
     fn resolve_uses(&mut self, ctx: &TickContext) {
@@ -16762,6 +16829,8 @@ impl Region {
             let mut hurt_keys = Vec::new();
             let mut pvp_hits: Vec<(Uuid, f32, i32, i32)> = Vec::new();
             let mut crystals = Vec::new();
+            let mut punched = Vec::new();
+            let gamemode = p.gamemode;
             let spear = combat::is_spear(&stack);
             let mut spear_hits: Vec<ferrite_entity::EntityKey> = Vec::new();
             // `minecraft:minimum_attack_charge`: a spear thrust below full charge does nothing.
@@ -16859,6 +16928,13 @@ impl Region {
                         continue;
                     };
                     hit_damage = ferrite_entity::dragon::damage_on_part(part, hit_damage);
+                }
+                if self.is_placed_entity(key) {
+                    // Adventure mode cannot break what it could not place.
+                    if gamemode != 2 {
+                        punched.push(key);
+                    }
+                    continue;
                 }
                 if ferrite_entity::dragon::is_crystal(&self.entities, key) {
                     // Any hit breaks an end crystal; it blows up (`EndCrystal.hurt`).
@@ -17174,6 +17250,9 @@ impl Region {
                     2
                 };
                 p.wear_slot_by(selected, cost, false);
+            }
+            for key in punched {
+                self.punch_placed(ctx, key, gamemode == 1);
             }
             // A broken end crystal explodes with power 6 and no fire.
             for at in crystals {
@@ -19980,6 +20059,66 @@ impl Region {
         true
     }
 
+    /// Vanilla `HangingEntity.survives`: a painting or frame whose wall was taken away falls
+    /// off as its item.
+    fn drop_unsupported_hangings(&mut self, ctx: &TickContext) {
+        let Some(source) = ctx.source.clone() else {
+            return;
+        };
+        let mut fallen = Vec::new();
+        for &key in self.entities.keys() {
+            let (Some(data), Some(pos)) = (self.entities.data(key), self.entities.pos(key)) else {
+                continue;
+            };
+            let origin = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
+            let facing = data.spawn_data;
+            let Some(&direction) = usize::try_from(facing)
+                .ok()
+                .and_then(|i| ferrite_math::Direction::ALL.get(i))
+            else {
+                continue;
+            };
+            let cells = match ferrite_data::entity_props::get(data.kind).key {
+                "minecraft:item_frame" | "minecraft:glow_item_frame" => vec![origin],
+                "minecraft:painting" => {
+                    let Some(MetaValue::PaintingVariant(id)) =
+                        data.metadata.get(super::painting::VARIANT_INDEX)
+                    else {
+                        continue;
+                    };
+                    let Some(variant) = super::painting::variants().get(*id as usize) else {
+                        continue;
+                    };
+                    super::painting::cells(origin, facing, variant.width, variant.height)
+                        .into_iter()
+                        .collect()
+                }
+                _ => continue,
+            };
+            let (dx, dy, dz) = direction.step();
+            // A wall in an unloaded chunk proves nothing.
+            let unsupported = cells.iter().any(|&[x, y, z]| {
+                source
+                    .block(x - dx, y - dy, z - dz)
+                    .and_then(|state| u16::try_from(state).ok())
+                    .is_some_and(|state| {
+                        !ferrite_entity::spawn::is_solid(state)
+                            && !ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
+                                matches!(name, "minecraft:repeater" | "minecraft:comparator")
+                            })
+                    })
+            });
+            if unsupported {
+                fallen.push(key);
+            }
+        }
+        for key in fallen {
+            // Once for a framed item, once for the frame itself.
+            self.punch_placed(ctx, key, false);
+            self.punch_placed(ctx, key, false);
+        }
+    }
+
     /// Removes knots whose fence is gone (their leads then break) or that hold nothing.
     fn drop_idle_knots(&mut self, ctx: &TickContext) {
         let Some(source) = ctx.source.as_ref() else {
@@ -20071,6 +20210,118 @@ impl Region {
                         item: p.inventory.get(slot).clone(),
                     },
                 );
+            }
+        }
+    }
+
+    fn is_placed_entity(&self, key: ferrite_entity::EntityKey) -> bool {
+        self.entities.data(key).is_some_and(|data| {
+            matches!(
+                ferrite_data::entity_props::get(data.kind).key,
+                "minecraft:painting"
+                    | "minecraft:item_frame"
+                    | "minecraft:glow_item_frame"
+                    | "minecraft:armor_stand"
+                    | "minecraft:leash_knot"
+            )
+        })
+    }
+
+    /// `HangingEntity.hurtServer`, `ItemFrame.hurtServer` and `ArmorStand.hurtServer`: what a
+    /// player's hit does to something placed. Nothing is dropped in creative mode.
+    fn punch_placed(&mut self, ctx: &TickContext, key: ferrite_entity::EntityKey, creative: bool) {
+        use ferrite_entity::non_mob::ITEM_FRAME_ITEM_INDEX;
+        let (Some(data), Some(pos)) = (self.entities.data(key), self.entities.pos(key)) else {
+            return;
+        };
+        if self
+            .entities
+            .flags(key)
+            .is_some_and(|flags| flags.has(Flags::REMOVED))
+        {
+            return;
+        }
+        let kind = ferrite_data::entity_props::get(data.kind).key;
+        let uuid = data.uuid;
+        let framed = match data.metadata.get(ITEM_FRAME_ITEM_INDEX) {
+            Some(MetaValue::ItemStack(item))
+                if matches!(kind, "minecraft:item_frame" | "minecraft:glow_item_frame")
+                    && item.count > 0 =>
+            {
+                Some(item.item_id)
+            }
+            _ => None,
+        };
+        let mut drops = Vec::new();
+        let mut broken = true;
+        if let Some(item) = framed {
+            // The first hit takes the item out and leaves the frame.
+            broken = false;
+            if let Some(data) = self.entities.data_mut(key) {
+                data.metadata.set(
+                    ITEM_FRAME_ITEM_INDEX,
+                    MetaValue::ItemStack(ferrite_protocol::packets::play::ItemStack {
+                        count: 0,
+                        item_id: 0,
+                    }),
+                );
+            }
+            if let Ok(item) = u16::try_from(item) {
+                drops.push(ferrite_item::ItemStack::with_count(item, 1));
+            }
+        } else {
+            if kind == "minecraft:armor_stand" && !creative {
+                let now = ctx.state.lock().map_or(0, |state| state.game_time);
+                let again = self
+                    .stand_hits
+                    .insert(uuid, now)
+                    .is_some_and(|last| now - last <= 5);
+                if !again {
+                    self.play_sound_near(pos, "minecraft:entity.armor_stand.hit", 0.3, 1.0);
+                    return;
+                }
+                drops.extend(
+                    [
+                        ferrite_entity::EquipmentSlot::Feet,
+                        ferrite_entity::EquipmentSlot::Legs,
+                        ferrite_entity::EquipmentSlot::Chest,
+                        ferrite_entity::EquipmentSlot::Head,
+                        ferrite_entity::EquipmentSlot::MainHand,
+                    ]
+                    .into_iter()
+                    .filter_map(|slot| self.entities.data(key)?.equipment.get(slot).cloned()),
+                );
+            }
+            // A knot gives nothing itself: the leads go back to the mobs' own drop.
+            let own = match kind {
+                "minecraft:leash_knot" => None,
+                other => ferrite_item::item_id(other),
+            };
+            drops.extend(own.map(|item| ferrite_item::ItemStack::with_count(item, 1)));
+        }
+        let sound = match (kind, broken) {
+            ("minecraft:painting", _) => "minecraft:entity.painting.break",
+            ("minecraft:item_frame", true) => "minecraft:entity.item_frame.break",
+            ("minecraft:item_frame", false) => "minecraft:entity.item_frame.remove_item",
+            ("minecraft:glow_item_frame", true) => "minecraft:entity.glow_item_frame.break",
+            ("minecraft:glow_item_frame", false) => "minecraft:entity.glow_item_frame.remove_item",
+            ("minecraft:armor_stand", _) => "minecraft:entity.armor_stand.break",
+            _ => "minecraft:item.lead.untied",
+        };
+        self.play_sound_near(pos, sound, 1.0, 1.0);
+        if broken {
+            self.stand_hits.remove(&uuid);
+            if let Some(flags) = self.entities.flags_mut(key) {
+                flags.set(Flags::REMOVED, true);
+            }
+        }
+        if creative {
+            return;
+        }
+        let block = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
+        for stack in drops {
+            for record in item::drop_from_container_stack(block, &stack, &mut self.rng) {
+                self.entities.insert(record);
             }
         }
     }
@@ -23384,6 +23635,7 @@ impl Region {
         stage!("entities");
         let owner_attacks = self.resolve_attacks(ctx);
         self.resolve_uses(ctx);
+        self.mirror_effects(ctx);
         self.tick_kinetic_weapons(ctx);
         if entities_run {
             self.tick_weather_lightning(ctx);
@@ -27291,6 +27543,8 @@ mod tests {
             rules: ctx.rules.clone(),
             recipe_state: ctx.state.clone(),
             effects: Default::default(),
+            mirrored_effects: Default::default(),
+            leads_mob: false,
             dimension_type: ctx.dimension.dimension_type_id(),
             seed: 0,
             flat: true,
@@ -30842,6 +31096,127 @@ mod tests {
     }
 
     #[test]
+    fn a_painting_falls_when_its_wall_is_gone() {
+        let mut ctx = tick_context();
+        let source = super::super::anvil::AnvilChunkSource::new_memory();
+        ctx.source = Some(source.clone());
+        while source.get(0, 0, 0).is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut region = Region::default();
+        let at = ferrite_math::Vec3::new(1.5, 70.0, 2.5);
+        let frame = region
+            .entities
+            .insert(ferrite_entity::non_mob::new_non_mob("minecraft:item_frame", at, 0.0).unwrap());
+        // Facing south: the wall is one block to the north.
+        region.entities.data_mut(frame).unwrap().spawn_data = 3;
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(1, 70, 1, stone).unwrap();
+        let gone = |region: &Region| {
+            region
+                .entities
+                .flags(frame)
+                .is_some_and(|flags| flags.has(Flags::REMOVED))
+        };
+        region.drop_unsupported_hangings(&ctx);
+        assert!(!gone(&region));
+        source.set_block(1, 70, 1, 0).unwrap();
+        region.drop_unsupported_hangings(&ctx);
+        assert!(gone(&region));
+    }
+
+    #[test]
+    fn a_punch_breaks_what_players_placed() {
+        use ferrite_entity::non_mob::{ITEM_FRAME_ITEM_INDEX, new_non_mob};
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let at = ferrite_math::Vec3::new(1.5, 65.0, 2.5);
+        let place = |region: &mut Region, kind| {
+            region
+                .entities
+                .insert(new_non_mob(kind, at, 0.0).expect("a known kind"))
+        };
+        let gone = |region: &Region, key| {
+            region
+                .entities
+                .flags(key)
+                .is_some_and(|flags| flags.has(Flags::REMOVED))
+        };
+        let dropped = |region: &Region| {
+            region
+                .entities
+                .keys()
+                .iter()
+                .filter(|&&key| {
+                    region
+                        .entities
+                        .data(key)
+                        .is_some_and(|data| data.item.is_some())
+                })
+                .count()
+        };
+
+        // Through the attack path, which used to ignore everything that is not a mob.
+        let painting = place(&mut region, "minecraft:painting");
+        let id = region.entities.data(painting).unwrap().id;
+        let uuid = Uuid::from_u128(0x907);
+        let mut player = test_player(uuid, 3007, [1.5, 64.0, 0.5], 0, &ctx);
+        player.attacks.push(id);
+        region.players.insert(uuid, player);
+        region.resolve_attacks(&ctx);
+        assert!(gone(&region, painting));
+        assert_eq!(dropped(&region), 1);
+
+        let frame = place(&mut region, "minecraft:item_frame");
+        region.entities.data_mut(frame).unwrap().metadata.set(
+            ITEM_FRAME_ITEM_INDEX,
+            MetaValue::ItemStack(ferrite_protocol::packets::play::ItemStack {
+                count: 1,
+                item_id: i32::from(ferrite_item::item_id("minecraft:apple").unwrap()),
+            }),
+        );
+        region.punch_placed(&ctx, frame, false);
+        assert!(!gone(&region, frame), "the item comes out first");
+        assert_eq!(dropped(&region), 2);
+        region.punch_placed(&ctx, frame, false);
+        assert!(gone(&region, frame));
+        assert_eq!(dropped(&region), 3);
+
+        let stand = place(&mut region, "minecraft:armor_stand");
+        region.punch_placed(&ctx, stand, false);
+        assert!(!gone(&region, stand), "one tap only shakes it");
+        region.punch_placed(&ctx, stand, false);
+        assert!(gone(&region, stand));
+        assert_eq!(dropped(&region), 4);
+
+        let creative = place(&mut region, "minecraft:armor_stand");
+        region.punch_placed(&ctx, creative, true);
+        assert!(gone(&region, creative));
+        assert_eq!(dropped(&region), 4);
+    }
+
+    /// `/effect clear` reads the command state, which only knew what `/effect give` had put
+    /// there: food and potion effects could not be cleared.
+    #[test]
+    fn the_command_state_hears_about_every_effect() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0x908);
+        ctx.state.lock().unwrap().join(uuid, "Tester".into(), 0, 20);
+        let mut player = test_player(uuid, 3008, [1.5, 64.0, 0.5], 0, &ctx);
+        player.apply_effect(MobEffectInstance::new(Effect::Speed.id(), 200, 0));
+        region.players.insert(uuid, player);
+
+        let known = |ctx: &TickContext| ctx.state.lock().unwrap().players[0].effects.clone();
+        region.mirror_effects(&ctx);
+        assert_eq!(known(&ctx), BTreeMap::from([(Effect::Speed.id(), 0)]));
+
+        region.players.get_mut(&uuid).unwrap().clear_effects();
+        region.mirror_effects(&ctx);
+        assert!(known(&ctx).is_empty());
+    }
+
+    #[test]
     fn command_block_changes_reach_the_redstone_tick() {
         let ctx = tick_context();
         let mut region = Region::default();
@@ -32039,6 +32414,8 @@ mod tests {
             source: ctx.source.clone(),
             playerdata: None,
             effects: Default::default(),
+            mirrored_effects: Default::default(),
+            leads_mob: false,
             pos,
             yaw: 0.0,
             pitch: 0.0,

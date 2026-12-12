@@ -28,6 +28,7 @@ use std::collections::{HashSet, VecDeque};
 use super::anvil::AnvilChunkSource;
 
 /// The three command block blocks, in vanilla `CommandBlockEntity.Mode` order.
+#[cfg(test)]
 pub const BLOCKS: [&str; 3] = [
     "minecraft:command_block",
     "minecraft:chain_command_block",
@@ -63,23 +64,29 @@ impl Mode {
 
     /// The block this mode is stored as.
     pub fn block(self) -> &'static str {
-        BLOCKS[self.id() as usize]
+        match self {
+            Self::Impulse => "minecraft:command_block",
+            Self::Chain => "minecraft:chain_command_block",
+            Self::Repeat => "minecraft:repeating_command_block",
+        }
     }
 
-    /// The protocol id of `ServerboundSetCommandBlockPacket`.
+    /// The protocol id of `ServerboundSetCommandBlockPacket`: the order of vanilla's
+    /// `CommandBlockEntity.Mode` (`SEQUENCE`, `AUTO`, `REDSTONE`).
+    #[cfg(test)]
     pub fn id(self) -> i32 {
         match self {
-            Self::Impulse => 0,
-            Self::Chain => 1,
-            Self::Repeat => 2,
+            Self::Chain => 0,
+            Self::Repeat => 1,
+            Self::Impulse => 2,
         }
     }
 
     pub fn from_id(id: i32) -> Option<Self> {
         match id {
-            0 => Some(Self::Impulse),
-            1 => Some(Self::Chain),
-            2 => Some(Self::Repeat),
+            0 => Some(Self::Chain),
+            1 => Some(Self::Repeat),
+            2 => Some(Self::Impulse),
             _ => None,
         }
     }
@@ -103,6 +110,9 @@ pub struct State {
     pub failure_count: u32,
     /// Non-vanilla latch set after [`MAX_FAILURES`] consecutive failures.
     pub disabled: bool,
+    /// An impulse block just switched to "always active": it runs once on the next tick
+    /// (vanilla `CommandBlockEntity.onAutomatic`).
+    pub triggered: bool,
 }
 
 fn boolean(data: &Compound, key: &str, default: bool) -> bool {
@@ -131,6 +141,7 @@ impl State {
             success_count: 0,
             failure_count: 0,
             disabled: false,
+            triggered: false,
         }
     }
 
@@ -143,6 +154,7 @@ impl State {
         state.auto = boolean(data, "auto", false);
         state.condition_met = boolean(data, "conditionMet", false);
         state.powered = boolean(data, "powered", false);
+        state.triggered = boolean(data, "ferriteTriggered", false);
         state.track_output = boolean(data, "TrackOutput", true);
         state.update_last_execution = boolean(data, "UpdateLastExecution", true);
         state.last_execution = match data.get("LastExecution") {
@@ -170,6 +182,11 @@ impl State {
         data.insert("auto".into(), Tag::Byte(self.auto as i8));
         data.insert("conditionMet".into(), Tag::Byte(self.condition_met as i8));
         data.insert("powered".into(), Tag::Byte(self.powered as i8));
+        if self.triggered {
+            data.insert("ferriteTriggered".into(), Tag::Byte(1));
+        } else {
+            data.shift_remove("ferriteTriggered");
+        }
         data.insert("TrackOutput".into(), Tag::Byte(self.track_output as i8));
         data.insert(
             "UpdateLastExecution".into(),
@@ -365,6 +382,7 @@ pub fn edit(
         || State::new(new_mode),
         |entity| State::load(new_mode, &entity.data),
     );
+    state.triggered = packet.automatic && !state.auto && !state.powered && new_mode != Mode::Chain;
     state.mode = new_mode;
     state.command = packet.command.clone();
     state.track_output = packet.track_output;
@@ -517,7 +535,8 @@ impl CommandBlocks {
                     let powered = power(pos) != 0;
                     let rising = powered && !state.powered;
                     state.powered = powered;
-                    if rising && !state.disabled {
+                    let triggered = std::mem::take(&mut state.triggered);
+                    if (rising || triggered) && !state.disabled {
                         self.execute(source, runner, game_time, pos, props, &mut state);
                     }
                 }
@@ -722,9 +741,12 @@ mod tests {
         for (id, block) in BLOCKS.iter().enumerate() {
             let mode = Mode::of_block(block).unwrap();
             assert_eq!(mode.block(), *block);
-            assert_eq!(mode.id(), id as i32);
-            assert_eq!(Mode::from_id(id as i32), Some(mode));
+            assert_eq!(Mode::from_id(mode.id()), Some(mode), "{id}");
         }
+        // Vanilla `CommandBlockEntity.Mode`: SEQUENCE, AUTO, REDSTONE.
+        assert_eq!(Mode::from_id(0), Some(Mode::Chain));
+        assert_eq!(Mode::from_id(1), Some(Mode::Repeat));
+        assert_eq!(Mode::from_id(2), Some(Mode::Impulse));
         assert_eq!(Mode::of_block("minecraft:stone"), None);
         assert_eq!(Mode::from_id(3), None);
     }

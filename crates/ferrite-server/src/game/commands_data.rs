@@ -45,6 +45,18 @@ pub enum BlockData {
     },
 }
 
+impl BlockData {
+    /// The block whose entity the operation rewrites, so its viewers can be told.
+    pub fn changed_pos(&self) -> Option<[i32; 3]> {
+        match self {
+            Self::Get { .. } => None,
+            Self::Merge { pos, .. } | Self::Modify { pos, .. } | Self::Remove { pos, .. } => {
+                Some(*pos)
+            }
+        }
+    }
+}
+
 /// Where a `/data` subcommand points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
