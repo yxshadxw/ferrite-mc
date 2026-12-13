@@ -9,6 +9,7 @@ use super::nbt_path::{NbtPath, append, prepend};
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, argument, literal,
 };
+use ferrite_entity::effect::Effect;
 use ferrite_nbt::{Compound, List, Tag, snbt};
 
 /// What to do to a block entity's NBT.
@@ -103,6 +104,55 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
         "Tags".to_owned(),
         Tag::List(List::String(player.tags.iter().cloned().collect())),
     );
+    map.insert("AbsorptionAmount".to_owned(), Tag::Float(player.absorption));
+    map.insert(
+        "foodSaturationLevel".to_owned(),
+        Tag::Float(player.saturation),
+    );
+    map.insert("XpP".to_owned(), Tag::Float(player.xp_progress));
+    map.insert("XpTotal".to_owned(), Tag::Int(player.xp_total));
+    // `Air` and `Fire` are shorts in vanilla's player save format.
+    map.insert(
+        "Air".to_owned(),
+        Tag::Short(player.air.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+    );
+    map.insert(
+        "Fire".to_owned(),
+        Tag::Short(player.fire.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+    );
+    map.insert(
+        "SelectedItemSlot".to_owned(),
+        Tag::Int(player.selected_slot),
+    );
+    if !player.effects.is_empty() {
+        let mut list = Vec::with_capacity(player.effects.len());
+        for (&id, &(amplifier, duration)) in &player.effects {
+            let mut effect = Compound::new();
+            effect.insert(
+                "id".to_owned(),
+                Tag::String(format!("minecraft:{}", Effect::from_id(id).name())),
+            );
+            effect.insert("amplifier".to_owned(), Tag::Byte(amplifier as i8));
+            effect.insert("duration".to_owned(), Tag::Int(duration));
+            list.push(effect);
+        }
+        map.insert("active_effects".to_owned(), Tag::List(List::Compound(list)));
+    }
+    if !player.inventory.is_empty() {
+        map.insert(
+            "Inventory".to_owned(),
+            Tag::List(List::Compound(
+                player
+                    .inventory
+                    .iter()
+                    .filter_map(|tag| match tag {
+                        Tag::Compound(compound) => Some(compound.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+        );
+    }
     Tag::Compound(map)
 }
 
@@ -1191,6 +1241,48 @@ mod tests {
         assert!(error.to_string().contains("Unable to modify player data"));
         let error = tree.execute("data get entity @s Nope", source).unwrap_err();
         assert!(error.to_string().contains("tag doesn't exist"));
+    }
+
+    /// `/data get entity` on a player answers the fields vanilla exposes: vitals from the
+    /// save, effects with their ticks left, and the inventory.
+    #[test]
+    fn player_data_includes_vitals_effects_and_inventory() {
+        let tree = super::super::commands::dispatcher();
+        let (source, _received) = source();
+        {
+            let mut state = source.state.lock().unwrap();
+            let player = &mut state.players[0];
+            player.absorption = 2.0;
+            player.saturation = 3.5;
+            player.xp_progress = 0.5;
+            player.xp_total = 42;
+            player.air = 200;
+            player.fire = 10;
+            player.selected_slot = 3;
+            player.effects.insert(0, (1, 120));
+            let mut stone = ferrite_item::ItemStack::from_name("minecraft:stone")
+                .unwrap()
+                .to_nbt()
+                .unwrap();
+            stone.insert("Slot".to_owned(), Tag::Byte(0));
+            player.inventory.push(Tag::Compound(stone));
+        }
+        let run = |command: &str| tree.execute(command, source.clone());
+        assert_eq!(run("data get entity @s foodSaturationLevel").unwrap(), 3);
+        assert_eq!(run("data get entity @s AbsorptionAmount").unwrap(), 2);
+        assert_eq!(run("data get entity @s XpTotal").unwrap(), 42);
+        assert_eq!(run("data get entity @s Air").unwrap(), 200);
+        assert_eq!(run("data get entity @s Fire").unwrap(), 10);
+        assert_eq!(run("data get entity @s SelectedItemSlot").unwrap(), 3);
+        assert_eq!(
+            run("data get entity @s active_effects[0].duration").unwrap(),
+            120
+        );
+        assert_eq!(
+            run("data get entity @s active_effects[0].amplifier").unwrap(),
+            1
+        );
+        assert_eq!(run("data get entity @s Inventory[0].count").unwrap(), 1);
     }
 
     #[test]

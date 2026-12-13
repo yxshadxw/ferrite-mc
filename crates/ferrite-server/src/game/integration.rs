@@ -2033,6 +2033,7 @@ fn entities_follow_region_merges_splits_and_hand_offs() {
         positions: Default::default(),
         source: None,
         dimension: super::Dimension::Overworld,
+        dimensions: None,
         world_id: super::WorldId::Vanilla(super::Dimension::Overworld),
         raining: false,
         rules: Default::default(),

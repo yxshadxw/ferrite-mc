@@ -2897,6 +2897,7 @@ async fn run(
             positions: positions.clone(),
             source: Some(Arc::clone(&descriptor.source)),
             dimension: descriptor.dimension,
+            dimensions: Some(Arc::clone(&dimensions)),
             world_id: WorldId::Runtime(descriptor.id),
             spawn: [
                 descriptor.spawn[0] as f64 + 0.5,
@@ -2971,6 +2972,7 @@ async fn run(
                 dimension_spawn[2] as f64 + 0.5,
             ],
             dimension,
+            dimensions: Some(Arc::clone(&dimensions)),
             world_id: WorldId::Vanilla(dimension),
             raining: settings.raining && dimension == Dimension::Overworld,
             command_entities: command_entities.clone(),
@@ -3248,6 +3250,17 @@ async fn run(
                           let read = read.clone();
                           worlds.schedule_at_world_chunk(clone.source_world, chunk, move |_region| {
                               let _ = commands_world::apply_clone_clear(&read, &*origin, &tracking);
+                          });
+                      }
+                  },
+                  Signal::WorldIn{dimension,origin,command}=>{
+                      let chunk = commands_world::command_chunk(&command, &origin);
+                      if let Some(source) = world_source(&dimensions, &runtime_world_catalog, WorldId::Vanilla(dimension)) {
+                          let tracking = Arc::clone(&tracking);
+                          tokio::task::spawn_blocking(move || {
+                              if source.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
+                                  let _ = commands_world::apply_world_result(&command, &origin, &*source, &tracking);
+                              }
                           });
                       }
                   },

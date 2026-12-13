@@ -342,6 +342,10 @@ Real-client plugin UI checks remain manual.
 - Chat and command rate limits are in (`ferrite-net/src/rate_limit.rs`, `ServerConfig::rate_limits`,
   vanilla spam-threshold defaults), configured by the `[rate-limits]` table of `ferrite.toml`.
   The 30 s read timeout is in (`ferrite-net/src/lib.rs`, `DEFAULT_READ_TIMEOUT`).
+- Inbound packet coverage is audited against the 26.3 report: 56 of 69 serverbound play packets
+  are decoded, and the 13 that are not (F3+I queries, structure/test/jigsaw block editors, seen
+  advancements, spectator actions, dialogs) are listed in `docs/PACKETS-STATUS.md`. Re-run
+  `python tools/audit-packets.py` after changing the decoder.
 - Connection/storage hardening: `ServerConfig::max_connections` (`--max-connections`, default 4096),
   per-IP TCP connect throttling (`IpConnectionLimiter` in `rate_limit.rs`), `max_players` login
   capacity enforcement (`GameMessage::Joined` in `game/mod.rs`), `.fworld` decompression-bomb,

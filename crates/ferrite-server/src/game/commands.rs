@@ -40,6 +40,25 @@ impl Weather {
     }
 }
 
+/// The player NBT values a region publishes for `/data` and `nbt=` selectors.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayerVitals {
+    pub health: f32,
+    pub food: i32,
+    pub xp_level: i32,
+    pub absorption: f32,
+    pub saturation: f32,
+    pub xp_progress: f32,
+    pub xp_total: i32,
+    /// `Air`: ticks of breath left.
+    pub air: i32,
+    /// `Fire`: ticks the player still burns.
+    pub fire: i32,
+    pub selected_slot: i32,
+    /// Vanilla `Inventory` entries (`{Slot, id, count, components}`), non-empty slots only.
+    pub inventory: Vec<Tag>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerEntry {
     pub uuid: Uuid,
@@ -49,8 +68,8 @@ pub struct PlayerEntry {
     pub game_mode: i32,
     /// `/spawnpoint`: block position, yaw and pitch; `None` until the player sets one.
     pub spawn: Option<([i32; 3], f32, f32)>,
-    /// Active mob effects (`/effect`), effect id -> amplifier.
-    pub effects: BTreeMap<i32, i32>,
+    /// Active mob effects (`/effect`), effect id -> `(amplifier, ticks left)`.
+    pub effects: BTreeMap<i32, (i32, i32)>,
     /// `/tag` names on this player.
     pub tags: BTreeSet<String>,
     /// `/team join` membership, if any.
@@ -66,6 +85,22 @@ pub struct PlayerEntry {
     /// Health and food as the player's region last reported them, for `/data` and `nbt=`.
     pub health: f32,
     pub food: i32,
+    /// `AbsorptionAmount`.
+    pub absorption: f32,
+    /// `foodSaturationLevel`.
+    pub saturation: f32,
+    /// `XpP`: progress to the next level, `0.0..1.0`.
+    pub xp_progress: f32,
+    /// `XpTotal`.
+    pub xp_total: i32,
+    /// `Air`: ticks of breath left.
+    pub air: i32,
+    /// `Fire`: ticks the player still burns.
+    pub fire: i32,
+    /// `SelectedItemSlot`.
+    pub selected_slot: i32,
+    /// Vanilla `Inventory`: `{Slot, id, count, components}` for each non-empty slot.
+    pub inventory: Vec<Tag>,
 }
 
 /// A `/scoreboard objectives` entry.
@@ -278,6 +313,14 @@ impl GameState {
             xp_level: 0,
             health: 20.0,
             food: 20,
+            absorption: 0.0,
+            saturation: 5.0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            air: 300,
+            fire: 0,
+            selected_slot: 0,
+            inventory: Vec::new(),
         });
         self.max_players = max_players;
         self.touch(uuid);
@@ -297,12 +340,20 @@ impl GameState {
         }
     }
 
-    /// Records the vitals a player's region reported after they changed.
-    pub fn set_vitals(&mut self, uuid: Uuid, health: f32, food: i32, xp_level: i32) {
+    /// Records the player view a region reported after it changed.
+    pub fn set_vitals(&mut self, uuid: Uuid, vitals: &PlayerVitals) {
         if let Some(player) = self.players.iter_mut().find(|player| player.uuid == uuid) {
-            player.health = health;
-            player.food = food;
-            player.xp_level = xp_level;
+            player.health = vitals.health;
+            player.food = vitals.food;
+            player.xp_level = vitals.xp_level;
+            player.absorption = vitals.absorption;
+            player.saturation = vitals.saturation;
+            player.xp_progress = vitals.xp_progress;
+            player.xp_total = vitals.xp_total;
+            player.air = vitals.air;
+            player.fire = vitals.fire;
+            player.selected_slot = vitals.selected_slot;
+            player.inventory.clone_from(&vitals.inventory);
         }
     }
 

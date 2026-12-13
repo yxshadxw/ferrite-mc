@@ -440,7 +440,7 @@ fn effect_give(ctx: &CommandContext<Source>, duration: i32) -> Result<i32, Comma
                 .iter_mut()
                 .find(|player| player.uuid == *target)
             {
-                player.effects.insert(effect, amplifier);
+                player.effects.insert(effect, (amplifier, duration));
             }
         }
     }

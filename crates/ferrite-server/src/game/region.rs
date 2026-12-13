@@ -973,6 +973,13 @@ pub enum Signal {
     CrossClone(Box<super::commands_world::CrossClone>),
     /// The `move` half of a cross-dimension clone, after the destination was written.
     CrossCloneClear(Box<super::commands_world::CrossClone>),
+    /// A command block's `execute in <dimension>` write. The target chunk may be unloaded
+    /// and belongs to another dimension, so the world loop loads it and writes it there.
+    WorldIn {
+        dimension: super::Dimension,
+        origin: super::commands_world::Origin,
+        command: super::commands_world::WorldCommand,
+    },
     Transfer {
         to: ChunkPos,
         player: Box<Player>,
@@ -1162,6 +1169,9 @@ pub struct TickContext {
     pub source: Option<Arc<super::anvil::AnvilChunkSource>>,
     /// The dimension this world runs, for bed and fire rules.
     pub dimension: super::Dimension,
+    /// Every dimension's chunk source, so a command block's `execute in` reads and writes
+    /// through the named dimension; `None` in tests that do not need it.
+    pub dimensions: Option<Arc<super::DimensionRegistry>>,
     /// Identity of the independently ticking world.
     pub world_id: super::WorldId,
     /// Current weather, for fire and cauldron rules.
@@ -1424,6 +1434,8 @@ struct BlockCommands<'a> {
     source: &'a Arc<super::anvil::AnvilChunkSource>,
     tracking: &'a Tracking,
     state: &'a Arc<Mutex<super::commands::GameState>>,
+    /// Region-to-world-loop channel, for `execute in <dimension>` writes.
+    signals: &'a UnboundedSender<Signal>,
     dimension: super::dimension::Dimension,
     /// Every dimension's source, so `execute in` moves the block reads with it.
     dimensions: Option<Arc<super::DimensionRegistry>>,
@@ -1506,6 +1518,19 @@ impl super::command_block::Runner for BlockCommands<'_> {
                             output = error;
                         }
                     }
+                }
+                // `execute in <dimension>`: the target chunk may be unloaded and belongs to
+                // another dimension, so the world loop loads it and applies the write.
+                super::commands::Action::WorldIn {
+                    dimension,
+                    origin,
+                    command,
+                } => {
+                    let _ = self.signals.send(Signal::WorldIn {
+                        dimension,
+                        origin,
+                        command,
+                    });
                 }
                 super::commands::Action::Feedback(feedback)
                 | super::commands::Action::Broadcast(feedback) => output = feedback.text,
@@ -1632,13 +1657,30 @@ impl SpawnEnv for TickBlocks<'_> {
 /// How many queued chunks to request ahead of the batch being sent.
 const PREFETCH_CHUNKS: usize = 1200;
 
+/// The scalar half of the `/data` player view last copied into the command state, plus the
+/// inventory revision. Compared every tick, so a quiet player costs only this compare.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct PublishedVitals {
+    health: u32,
+    food: i32,
+    xp_level: i32,
+    absorption: u32,
+    saturation: u32,
+    xp_progress: u32,
+    xp_total: i32,
+    air: i32,
+    fire: i32,
+    selected: i32,
+    inventory: u64,
+}
+
 pub struct Player {
     pub uuid: Uuid,
     /// The boss bars this client is showing, as (bar id, progress). They live on the player so
     /// that a region merge, split or hand-off cannot forget a bar the client still draws.
     pub(super) dragon_bar: Option<(Uuid, f32)>,
-    /// (health bits, food, xp level) last copied into the command state.
-    pub(super) published_vitals: Option<(u32, i32, i32)>,
+    /// The player view last copied into the command state.
+    pub(super) published_vitals: Option<PublishedVitals>,
     /// `/spawnpoint` sets a respawn point that needs no bed or anchor under it.
     pub(super) spawn_forced: bool,
     pub(super) wither_bar: Option<(Uuid, f32)>,
@@ -1742,7 +1784,7 @@ pub struct Player {
     /// `LivingEntity.activeEffects`: the region owns the authoritative effect store.
     pub effects: ActiveEffects,
     /// What the command state was last told about `effects`, which `/effect clear` reads.
-    pub(super) mirrored_effects: BTreeMap<i32, i32>,
+    pub(super) mirrored_effects: BTreeMap<i32, (i32, i32)>,
     /// Whether this player holds any lead, as of the region's last look at them.
     pub(super) leads_mob: bool,
     /// Dimension type id from `CommonPlayerSpawnInfo`, echoed in `respawn`.
@@ -2652,6 +2694,22 @@ impl Player {
             return true;
         }
         false
+    }
+
+    /// Vanilla `Inventory`: every non-empty slot as `{Slot, id, count, components}`. Ferrite's
+    /// slot numbering is vanilla's, so the index goes straight into `Slot`.
+    fn inventory_nbt(&self) -> Vec<ferrite_nbt::Tag> {
+        (0..ferrite_inventory::SIZE)
+            .filter_map(|slot| {
+                let stack = self.inventory.get(slot);
+                if stack.is_empty() {
+                    return None;
+                }
+                let mut tag = stack.to_nbt().ok()?;
+                tag.insert("Slot".to_owned(), ferrite_nbt::Tag::Byte(slot as i8));
+                Some(ferrite_nbt::Tag::Compound(tag))
+            })
+            .collect()
     }
 
     /// Health, hunger and experience as the data file keeps them.
@@ -8287,24 +8345,51 @@ impl Region {
         self.scratch_inhabited = delta;
     }
 
+    /// Copies each player's `/data` view into the command state when it changed. Only a change
+    /// is written, so a quiet region costs one compare per player, not an NBT build.
+    fn publish_player_data(&mut self, state: &mut super::commands::GameState) {
+        for player in self.players.values_mut() {
+            let key = PublishedVitals {
+                health: player.survival.health.to_bits(),
+                food: player.survival.food.food,
+                xp_level: player.experience_level,
+                absorption: player.survival.absorption.to_bits(),
+                saturation: player.survival.food.saturation.to_bits(),
+                xp_progress: player.experience_progress.to_bits(),
+                xp_total: player.experience_total,
+                air: player.survival.air,
+                fire: player.survival.fire_ticks,
+                selected: player.inventory.selected_slot() as i32,
+                inventory: player.inventory.revision(),
+            };
+            if player.published_vitals == Some(key) {
+                continue;
+            }
+            player.published_vitals = Some(key);
+            let vitals = super::commands::PlayerVitals {
+                health: player.survival.health,
+                food: player.survival.food.food,
+                xp_level: player.experience_level,
+                absorption: player.survival.absorption,
+                saturation: player.survival.food.saturation,
+                xp_progress: player.experience_progress,
+                xp_total: player.experience_total,
+                air: player.survival.air,
+                fire: player.survival.fire_ticks,
+                selected_slot: player.inventory.selected_slot() as i32,
+                inventory: player.inventory_nbt(),
+            };
+            state.set_vitals(player.uuid, &vitals);
+        }
+    }
+
     /// Works out which held chunks are inside the simulation distance (vanilla's entity and block
     /// ticking levels) and tells clients whose simulation distance changed. Runs once per tick;
     /// the sets are only rebuilt when a player changes chunk, a hold changes or the distance does.
     fn refresh_ticking(&mut self, ctx: &TickContext, spectator_chunks: bool) {
         let (simulation, mut forced) = {
             let mut state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
-            // Only a change is written, so a quiet region costs no search of the player list.
-            for player in self.players.values_mut() {
-                let vitals = (
-                    player.survival.health.to_bits(),
-                    player.survival.food.food,
-                    player.experience_level,
-                );
-                if player.published_vitals != Some(vitals) {
-                    player.published_vitals = Some(vitals);
-                    state.set_vitals(player.uuid, player.survival.health, vitals.1, vitals.2);
-                }
-            }
+            self.publish_player_data(&mut state);
             let key = ctx.dimension.key();
             let mut forced = std::mem::take(&mut self.scratch_forced);
             forced.clear();
@@ -13414,20 +13499,21 @@ impl Region {
 
     /// Tells the command state which effects each player has. Food, potions and beacons add
     /// them here, and `/effect clear` found nothing while only `/effect give` recorded them.
+    /// The ticks left ride along, so `/data get entity <player> active_effects` stays true.
     fn mirror_effects(&mut self, ctx: &TickContext) {
         for (&uuid, player) in &mut self.players {
             let current = || {
                 player
                     .effects
                     .iter()
-                    .map(|instance| (instance.effect, instance.amplifier))
+                    .map(|instance| (instance.effect, (instance.amplifier, instance.duration)))
             };
             if player.effects.len() == player.mirrored_effects.len()
-                && current().all(|(id, level)| player.mirrored_effects.get(&id) == Some(&level))
+                && current().all(|(id, value)| player.mirrored_effects.get(&id) == Some(&value))
             {
                 continue;
             }
-            let effects: BTreeMap<i32, i32> = current().collect();
+            let effects: BTreeMap<i32, (i32, i32)> = current().collect();
             let mut state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
             if let Some(entry) = state.players.iter_mut().find(|entry| entry.uuid == uuid) {
                 entry.effects.clone_from(&effects);
@@ -20534,8 +20620,9 @@ impl Region {
             source,
             tracking: &ctx.tracking,
             state: &ctx.state,
+            signals: &ctx.signals,
             dimension: ctx.dimension,
-            dimensions: None,
+            dimensions: ctx.dimensions.clone(),
             tree,
             changes: Vec::new(),
         };
@@ -20634,8 +20721,9 @@ impl Region {
             source,
             tracking: &ctx.tracking,
             state: &ctx.state,
+            signals: &ctx.signals,
             dimension: ctx.dimension,
-            dimensions: None,
+            dimensions: ctx.dimensions.clone(),
             tree,
             changes: Vec::new(),
         };
@@ -26530,6 +26618,7 @@ mod tests {
             positions: Default::default(),
             source: None,
             dimension: super::super::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -30352,6 +30441,7 @@ mod tests {
             positions: Default::default(),
             source: Some(source.clone()),
             dimension: super::super::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -30449,6 +30539,7 @@ mod tests {
             positions: Default::default(),
             source: Some(source.clone()),
             dimension: super::super::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -30697,6 +30788,7 @@ mod tests {
             positions: Default::default(),
             source: Some(source),
             dimension: super::super::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -30963,6 +31055,7 @@ mod tests {
             positions: Default::default(),
             source: None,
             dimension: crate::game::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(crate::game::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -30993,6 +31086,7 @@ mod tests {
             positions: Default::default(),
             source: None,
             dimension: crate::game::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(crate::game::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -31214,11 +31308,39 @@ mod tests {
 
         let known = |ctx: &TickContext| ctx.state.lock().unwrap().players[0].effects.clone();
         region.mirror_effects(&ctx);
-        assert_eq!(known(&ctx), BTreeMap::from([(Effect::Speed.id(), 0)]));
+        assert_eq!(
+            known(&ctx),
+            BTreeMap::from([(Effect::Speed.id(), (0, 200))])
+        );
 
         region.players.get_mut(&uuid).unwrap().clear_effects();
         region.mirror_effects(&ctx);
         assert!(known(&ctx).is_empty());
+    }
+
+    /// `/data get entity <player>` reads the vitals and inventory the region last published.
+    #[test]
+    fn the_command_state_hears_the_player_inventory_and_vitals() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0x909);
+        ctx.state.lock().unwrap().join(uuid, "Tester".into(), 0, 20);
+        let mut player = test_player(uuid, 3009, [1.5, 64.0, 0.5], 0, &ctx);
+        let mut stone = ferrite_item::ItemStack::from_name("minecraft:stone").unwrap();
+        stone.count = 5;
+        player.inventory.set(3, stone);
+        player.experience_total = 42;
+        region.players.insert(uuid, player);
+        {
+            let mut state = ctx.state.lock().unwrap();
+            region.publish_player_data(&mut state);
+        }
+        let state = ctx.state.lock().unwrap();
+        let entry = &state.players[0];
+        assert_eq!(entry.xp_total, 42);
+        let text = ferrite_nbt::snbt::format(&super::super::commands_data::player_tag(entry));
+        assert!(text.contains("Slot:3b"), "{text}");
+        assert!(text.contains("count:5"), "{text}");
     }
 
     #[test]
@@ -31287,6 +31409,7 @@ mod tests {
             positions: Default::default(),
             source: None,
             dimension: super::super::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -34012,6 +34135,7 @@ mod neighbor_ownership_tests {
             positions: Default::default(),
             source: Some(source.clone()),
             dimension: super::super::Dimension::Overworld,
+            dimensions: None,
             world_id: crate::game::WorldId::Vanilla(super::super::Dimension::Overworld),
             raining: false,
             rules: Default::default(),
@@ -34987,6 +35111,7 @@ mod event_policy_tests {
                 positions: Default::default(),
                 source: Some(source.clone()),
                 dimension: crate::game::Dimension::Overworld,
+                dimensions: None,
                 world_id: crate::game::WorldId::Vanilla(crate::game::Dimension::Overworld),
                 raining: false,
                 rules: Default::default(),
@@ -35207,10 +35332,12 @@ mod event_policy_tests {
         let tracking: Tracking = Default::default();
         let state = Arc::new(Mutex::new(super::super::commands::GameState::new(0, 0, 10)));
         let tree = SharedCommandTree::new(Arc::new(super::super::commands::dispatcher()));
+        let (signals, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut runner = BlockCommands {
             source: &source,
             tracking: &tracking,
             state: &state,
+            signals: &signals,
             dimension: super::super::Dimension::Overworld,
             dimensions: None,
             tree: &tree,
@@ -35220,6 +35347,55 @@ mod event_policy_tests {
             .run([0, 64, 0], "/setblock 1 64 1 redstone_block")
             .expect("setblock");
         assert_eq!(runner.changes.len(), 1);
+    }
+
+    /// A command block's `execute in <dimension>` write goes to the world loop: the target
+    /// chunk may be unloaded and another dimension's region owns it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn command_block_execute_in_hands_the_write_to_the_world_loop() {
+        use super::super::command_block::Runner;
+        let source = Arc::new(super::super::anvil::AnvilChunkSource::new_memory());
+        while source.get(0, 0, 0).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let dimensions = super::super::DimensionRegistry::with_source(
+            super::super::Dimension::Overworld,
+            Arc::clone(&source),
+            [0, 64, 0],
+        );
+        let tracking: Tracking = Default::default();
+        let state = Arc::new(Mutex::new(super::super::commands::GameState::new(0, 0, 10)));
+        let tree = SharedCommandTree::new(Arc::new(super::super::commands::dispatcher()));
+        let (signals, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let mut runner = BlockCommands {
+            source: &source,
+            tracking: &tracking,
+            state: &state,
+            signals: &signals,
+            dimension: super::super::Dimension::Overworld,
+            dimensions: Some(dimensions),
+            tree: &tree,
+            changes: Vec::new(),
+        };
+        runner
+            .run(
+                [0, 64, 0],
+                "/execute in minecraft:the_nether run setblock 3 64 3 stone",
+            )
+            .expect("execute in");
+        let signal = received.try_recv().expect("a world-loop write");
+        assert!(matches!(
+            signal,
+            Signal::WorldIn {
+                dimension: super::super::Dimension::Nether,
+                command: super::super::commands_world::WorldCommand::SetBlock { .. },
+                ..
+            }
+        ));
+        assert!(
+            runner.changes.is_empty(),
+            "the other dimension owns the write"
+        );
     }
 
     /// A plugin attaches after the loop started and rebuilds the command tree; command blocks
@@ -35232,11 +35408,13 @@ mod event_policy_tests {
         let state = Arc::new(Mutex::new(super::super::commands::GameState::new(0, 0, 10)));
         let startup_tree = Arc::new(super::super::commands::dispatcher());
         let shared = SharedCommandTree::new(Arc::clone(&startup_tree));
+        let (signals, _rx) = tokio::sync::mpsc::unbounded_channel();
         let run = |shared: &SharedCommandTree| {
             BlockCommands {
                 source: &source,
                 tracking: &tracking,
                 state: &state,
+                signals: &signals,
                 dimension: super::super::Dimension::Overworld,
                 dimensions: None,
                 tree: shared,
