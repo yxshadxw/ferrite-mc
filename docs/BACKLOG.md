@@ -503,3 +503,22 @@ release checks below are the evidence for this release; they do not certify real
 - Component-aware item predicates: `execute if|unless items|slots` supports `[component=value,...]`
   filters reusing `parse_item_components` and `ferrite_item::Component` NBT.
 - Remaining limitation: no real Minecraft client was attached during these checks.
+
+## 11. Entity physics & survival parity follow-ups
+
+Remaining vanilla gaps identified during the 2026-12-13/14 entity physics audit:
+
+- **Primed TNT fluid push** (`crates/ferrite-entity/src/tnt.rs`): `tick_primed_tnt` does not apply
+  `physics::fluid_push`, so flowing water does not push lit TNT (needed for TNT cannons).
+- **Boat fluid push** (`crates/ferrite-entity/src/vehicle.rs`): `tick_boat` applies `boat_buoyancy`
+  without `physics::fluid_push`, so boats do not drift downstream in flowing water.
+- **Fishing bobber fluid push** (`crates/ferrite-entity/src/bobber.rs`): `Phase::Bobbing` does not
+  drift with flowing water.
+- **Falling block impact damage** (`crates/ferrite-entity/src/falling.rs`): falling `*anvil` and
+  `pointed_dripstone` entities do not deal vanilla impact damage (2.0 per block fallen, capped at
+  40.0) to mobs they land on.
+- **Helmet durability on undead daylight burn** (`crates/ferrite-entity/src/sun.rs`): helmets
+  currently prevent ignition without losing durability on sunlit burn ticks.
+- **Server-side player survival parity** (`crates/ferrite-server/src/game/`): audit player fall
+  mitigation (`hay_block`, `honey_block`, `*_bed`), hazard blocks (`wither_rose`, `campfire`,
+  `magma_block`), and fluid push consistency against the updated `ferrite-entity` rules.

@@ -225,11 +225,12 @@ fn tick_orb(
     let blocked = !physics::no_collision(blocks, bbox.deflate_all(1.0E-7));
     let mut vel = store.vel(key).unwrap();
     if physics::fluid_height(blocks, bbox, false) > 0.1 {
-        // `setUnderwaterMovement`: slow drag and a little buoyancy.
+        // `setUnderwaterMovement`: slow drag, a little buoyancy, and flowing-water push.
+        let push = physics::fluid_push(blocks, bbox, false);
         vel = Vec3::new(
-            vel.x * 0.99,
+            vel.x * 0.99 + push.x * 0.014,
             vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.99,
+            vel.z * 0.99 + push.z * 0.014,
         );
     } else if !blocked {
         vel.y -= GRAVITY;

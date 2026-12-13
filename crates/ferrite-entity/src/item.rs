@@ -415,17 +415,20 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
         return;
     }
-    if physics::fluid_height(blocks, bbox, false) > 0.1 {
+    let in_water = physics::fluid_height(blocks, bbox, false) > 0.1;
+    if in_water {
+        let push = physics::fluid_push(blocks, bbox, false);
         vel = Vec3::new(
-            vel.x * 0.99,
+            vel.x * 0.99 + push.x * 0.014,
             vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.99,
+            vel.z * 0.99 + push.z * 0.014,
         );
     } else if in_lava {
+        let push = physics::fluid_push(blocks, bbox, true);
         vel = Vec3::new(
-            vel.x * 0.95,
+            vel.x * 0.95 + push.x * 0.002_333_333_333_333_333_5,
             vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.95,
+            vel.z * 0.95 + push.z * 0.002_333_333_333_333_333_5,
         );
     } else if !no_gravity {
         vel.y -= GRAVITY;
@@ -440,6 +443,8 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     let on_ground = store.flags(key).unwrap().has(Flags::ON_GROUND);
     let vel = store.vel(key).unwrap();
     let resting = on_ground
+        && !in_water
+        && !in_lava
         && vel.horizontal_distance_sqr() <= f64::from(1.0E-5_f32)
         && (tick_count as i64 + i64::from(id)) % 4 != 0;
     if !resting {
@@ -990,5 +995,33 @@ mod tests {
         assert!(store.flags(k_cobble).unwrap().has(Flags::REMOVED));
         assert!(!store.flags(k_netherite).unwrap().has(Flags::REMOVED));
         assert!(store.flags(k_cactus).unwrap().has(Flags::REMOVED));
+    }
+
+    #[test]
+    fn flowing_water_pushes_dropped_items_downstream() {
+        let mut world = TestWorld::flat(64);
+        let w0 = ferrite_data::blocks::state_id("minecraft:water", &[("level", "0")]).unwrap();
+        let w2 = ferrite_data::blocks::state_id("minecraft:water", &[("level", "2")]).unwrap();
+        let w4 = ferrite_data::blocks::state_id("minecraft:water", &[("level", "4")]).unwrap();
+        world.blocks.insert((0, 64, 0), w0);
+        world.blocks.insert((1, 64, 0), w2);
+        world.blocks.insert((2, 64, 0), w4);
+        let mut store = EntityStore::default();
+        let mut rng = Rng::new(3);
+        let stack = ferrite_item::ItemStack::from_name("minecraft:cobblestone").unwrap();
+        let key = store.insert(new_item_stack(
+            Vec3::new(0.5, 64.2, 0.5),
+            Vec3::ZERO,
+            &stack,
+            &mut rng,
+        ));
+        for _ in 0..20 {
+            tick_items(&mut store, &world, &mut rng);
+        }
+        assert!(
+            store.pos(key).unwrap().x > 0.7,
+            "flowing water should carry dropped items downstream: {:?}",
+            store.pos(key)
+        );
     }
 }

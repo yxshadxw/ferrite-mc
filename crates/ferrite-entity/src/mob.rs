@@ -1060,6 +1060,10 @@ pub struct MobState {
     pub panic: u16,
     /// Where the panic flee goal runs from.
     pub panic_from: Option<Vec3>,
+    /// Current destination of `PanicGoal` (`DefaultRandomPos.getPos(mob, 5, 4)` or nearby water).
+    pub panic_target: Option<Vec3>,
+    /// Ticks spent freezing inside powder snow (`Entity.ticksFrozen`, caps at 140).
+    pub ticks_frozen: u16,
     /// Creeper swell counter (`Creeper.swell`).
     pub swell: u16,
     /// Held and worn item ids in vanilla `EquipmentSlot` order: main hand, off hand, feet,
@@ -1395,6 +1399,8 @@ impl MobState {
             friend_timer: 0,
             panic: 0,
             panic_from: None,
+            panic_target: None,
+            ticks_frozen: 0,
             swell: 0,
             cube_size: 1,
             equipment: if kind.is_bow_skeleton() {
@@ -2537,6 +2543,11 @@ pub fn hurt_with(
     } else {
         amount
     };
+    // Vanilla `LivingEntity.getDamageAfterMagicAbsorb`: Resistance reduces damage by 20%/level.
+    let resistance = store
+        .data(key)
+        .map_or(0.0, |data| data.effects.attributes().damage_reduction);
+    let amount = amount * (1.0 - resistance) as f32;
     let health = (state.health - amount).max(0.0);
     {
         let mob = state_mut(store, key)?;
@@ -2551,22 +2562,30 @@ pub fn hurt_with(
             mob.friend_timer = crate::silverfish::WAKE_DELAY_TICKS;
         }
     }
-    if let Some(source) = source {
+    // Vanilla `LivingEntity.hurtServer`: follow-up hits during the invulnerability window
+    // (`!full_hit`) apply the damage difference without re-triggering knockback or hurt sounds.
+    if full_hit && let Some(source) = source {
         knockback(store, key, source);
     }
-    // Passive mobs panic and flee from the attacker (vanilla `PanicGoal`); monsters, wolves,
-    // iron golems, and unstung bees retaliate instead of fleeing.
-    if let Some(source) = source
+    // Passive mobs panic on danger damage (vanilla `PanicGoal` / `#minecraft:panic_causes`);
+    // monsters, wolves, iron golems, unstung bees, and adult polar bears retaliate instead.
+    if health > 0.0
         && let Some(mob) = state_mut(store, key)
         && !mob.kind.is_hostile()
         && !matches!(mob.kind, MobKind::Wolf | MobKind::IronGolem)
         && !(mob.kind == MobKind::Bee && !mob.has_stung)
+        && !(mob.kind == MobKind::PolarBear && mob.age >= 0)
     {
         mob.panic = PANIC_TICKS;
-        mob.panic_from = Some(source);
+        if source.is_some() {
+            mob.panic_from = source;
+        }
+        mob.panic_target = None;
     }
-    // `LivingEntity.hurtServer`: a lethal hit plays the death sound, any other the hurt sound.
-    if let Some(pos) = store.pos(key) {
+    // `LivingEntity.hurtServer`: a lethal hit plays the death sound, a full hit the hurt sound.
+    if (full_hit || health <= 0.0)
+        && let Some(pos) = store.pos(key)
+    {
         let baby = state.age < 0;
         store.push_mob_sound(crate::store::MobSound {
             pos,
@@ -2669,8 +2688,19 @@ pub fn add_effect(
 ) -> Option<crate::effect::MobEffectInstance> {
     let mob_kind = state(store, key)?.kind;
     let kind = instance.kind();
-    // Vanilla `LivingEntity.canBeAffected`: undead mobs are immune to Poison and Regeneration;
+    // Vanilla `LivingEntity.canBeAffected` / `EnderDragon.addEffect` / `WitherBoss.canBeAffected`:
+    // Ender Dragon is immune to all effects; Wither is immune to non-instant effects;
+    // Wither Skeletons are immune to Wither; undead are immune to Poison/Regeneration;
     // spiders are immune to Poison.
+    if mob_kind == MobKind::EnderDragon {
+        return None;
+    }
+    if mob_kind == MobKind::Wither && !kind.is_instant() {
+        return None;
+    }
+    if mob_kind == MobKind::WitherSkeleton && kind == crate::effect::Effect::Wither {
+        return None;
+    }
     if mob_kind.is_undead()
         && matches!(
             kind,
@@ -2701,6 +2731,9 @@ pub fn apply_instant_scaled(
     scale: f64,
 ) {
     if let Some(mob_kind) = state(store, key).map(|s| s.kind) {
+        if mob_kind == MobKind::EnderDragon {
+            return;
+        }
         let effective = invert_instant_for_undead(mob_kind, instance);
         let events = crate::effect::ActiveEffects::instant_events(effective, scale);
         apply_effect_events(store, key, events);
@@ -3127,9 +3160,27 @@ pub fn knockback_with(
     }
 }
 
-/// Vanilla `LivingEntity.checkFallDamage`, applied with the type's `safe_fall_distance` and
-/// per-mob fall-damage immunity or reduction (`IronGolem`, `SnowGolem`, `Bee`, `Goat`, `Frog`).
+/// Vanilla `LivingEntity.checkFallDamage`, applied with the type's `safe_fall_distance`,
+/// `JumpBoost` safe-distance bonus, and per-mob fall-damage immunity or reduction.
 pub fn apply_fall_damage(store: &mut EntityStore, key: EntityKey, distance: f32) -> Option<Hurt> {
+    apply_fall_damage_scaled(store, key, distance, 1.0)
+}
+
+/// Like [`apply_fall_damage`], scaling the final damage by `multiplier` (e.g. `0.2` for hay/honey
+/// blocks, `0.5` for beds).
+pub fn apply_fall_damage_scaled(
+    store: &mut EntityStore,
+    key: EntityKey,
+    distance: f32,
+    multiplier: f32,
+) -> Option<Hurt> {
+    if multiplier <= 0.0
+        || store
+            .data(key)
+            .is_some_and(|data| data.effects.slow_falling())
+    {
+        return None;
+    }
     let kind = state(store, key)?.kind;
     if matches!(
         kind,
@@ -3151,12 +3202,15 @@ pub fn apply_fall_damage(store: &mut EntityStore, key: EntityKey, distance: f32)
     }
     let safe = entity_props::default_attribute(kind.entity_type(), "safe_fall_distance")
         .unwrap_or(3.0) as f32;
+    let jump_bonus = store
+        .data(key)
+        .map_or(0.0, |data| data.effects.attributes().jump_boost as f32);
     let reduction = match kind {
         MobKind::Goat => 10.0,
         MobKind::Frog => 5.0,
         _ => 0.0,
     };
-    let damage = (distance - safe - reduction).floor();
+    let damage = ((distance - safe - jump_bonus - reduction) * multiplier).floor();
     if damage <= 0.0 {
         return None;
     }
@@ -3179,12 +3233,18 @@ pub fn tick_clock(store: &mut EntityStore, key: EntityKey) {
         }
     }
     if burn {
-        if let Some(mob) = state_mut(store, key)
-            && mob.kind == MobKind::Witch
-        {
-            mob.last_damage_fire = true;
+        let fire_immune = store.data(key).is_some_and(|d| {
+            d.mob.is_some_and(|m| m.kind.is_fire_immune()) || d.effects.fire_resistance()
+        });
+        if !fire_immune {
+            if let Some(mob) = state_mut(store, key)
+                && mob.kind == MobKind::Witch
+            {
+                mob.last_damage_fire = true;
+            }
+            // Vanilla `DamageTypes.ON_FIRE` is in `DamageTypeTags.BYPASSES_ARMOR`.
+            hurt_with(store, key, 1.0, None, true);
         }
-        hurt(store, key, 1.0, None);
     }
 }
 
@@ -4324,5 +4384,34 @@ mod projectile_metadata_tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn boss_and_wither_skeleton_effect_immunities_match_vanilla() {
+        use crate::effect::{Effect, MobEffectInstance};
+        let mut store = EntityStore::default();
+        let dragon = store.insert(new_mob(MobKind::EnderDragon, Vec3::ZERO, &mut Rng::new(1)));
+        let wither = store.insert(new_mob(MobKind::Wither, Vec3::ZERO, &mut Rng::new(2)));
+        let wskel = store.insert(new_mob(
+            MobKind::WitherSkeleton,
+            Vec3::ZERO,
+            &mut Rng::new(3),
+        ));
+        let slow = MobEffectInstance::new(Effect::Slowness.id(), 100, 0);
+        let wither_eff = MobEffectInstance::new(Effect::Wither.id(), 100, 0);
+        let instant_dmg = MobEffectInstance::new(Effect::InstantDamage.id(), 1, 0);
+
+        assert!(add_effect(&mut store, dragon, slow).is_none());
+        apply_instant_scaled(&mut store, dragon, instant_dmg, 1.0);
+        assert_eq!(
+            state(&store, dragon).unwrap().health,
+            MobKind::EnderDragon.max_health()
+        );
+
+        assert!(add_effect(&mut store, wither, slow).is_none());
+        assert!(add_effect(&mut store, wither, wither_eff).is_none());
+
+        assert!(add_effect(&mut store, wskel, wither_eff).is_none());
+        assert!(add_effect(&mut store, wskel, slow).is_some());
     }
 }

@@ -177,6 +177,77 @@ pub fn fluid_height(blocks: &impl BlockGetter, area: AABB, lava: bool) -> f64 {
     height
 }
 
+/// Horizontal flow direction pushed onto an entity intersecting flowing water (or lava),
+/// matching vanilla `FlowingFluid.getFlow` averaged across overlapping fluid cells.
+pub fn fluid_push(blocks: &impl BlockGetter, area: AABB, lava: bool) -> Vec3 {
+    let fluid_level = |x: i32, y: i32, z: i32| -> Option<f64> {
+        let state = blocks.block_state(x, y, z)?;
+        if state == 0 {
+            return None;
+        }
+        let (kind, amount, _) = state_props(Some(state))?.fluid?;
+        let matches = match kind {
+            FluidKind::Water | FluidKind::FlowingWater => !lava,
+            FluidKind::Lava | FluidKind::FlowingLava => lava,
+            FluidKind::Other(_) => false,
+        };
+        if !matches {
+            return None;
+        }
+        let above_same = blocks
+            .block_state(x, y + 1, z)
+            .and_then(|s| state_props(Some(s)))
+            .and_then(|p| p.fluid)
+            .is_some_and(|(k, _, _)| match k {
+                FluidKind::Water | FluidKind::FlowingWater => !lava,
+                FluidKind::Lava | FluidKind::FlowingLava => lava,
+                FluidKind::Other(_) => false,
+            });
+        Some(if above_same {
+            1.0
+        } else {
+            f64::from(amount) / 9.0
+        })
+    };
+    let mut sum_x = 0.0;
+    let mut sum_z = 0.0;
+    let (x0, y0, z0) = block_pos(area.min);
+    let (x1, y1, z1) = block_pos(area.max);
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                let Some(my_h) = fluid_level(x, y, z) else {
+                    continue;
+                };
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let (nx, nz) = (x + dx, z + dz);
+                    if let Some(nb_h) = fluid_level(nx, y, nz) {
+                        let diff = my_h - nb_h;
+                        if diff != 0.0 {
+                            sum_x += f64::from(dx) * diff;
+                            sum_z += f64::from(dz) * diff;
+                        }
+                    } else if blocks
+                        .block_state(nx, y, nz)
+                        .is_none_or(|s| !ferrite_data::block_props::get(s).blocks_motion)
+                        && let Some(below_h) = fluid_level(nx, y - 1, nz)
+                    {
+                        let diff = my_h - (below_h - 1.0);
+                        sum_x += f64::from(dx) * diff;
+                        sum_z += f64::from(dz) * diff;
+                    }
+                }
+            }
+        }
+    }
+    let len = sum_x.hypot(sum_z);
+    if len > 1e-6 {
+        Vec3::new(sum_x / len, 0.0, sum_z / len)
+    } else {
+        Vec3::ZERO
+    }
+}
+
 /// How much of its fall speed an entity keeps when it lands at `pos`
 /// (`Block.updateEntityMovementAfterFallOn` of the block 0.2 below the feet): a slime block
 /// rebounds it (`SlimeBlock.bounceUp`, 1.0 for a living entity and 0.8 otherwise), a bed at

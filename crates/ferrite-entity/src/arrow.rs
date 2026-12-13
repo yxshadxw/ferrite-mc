@@ -559,22 +559,34 @@ pub fn tick_thrown(
                 vel.z *= DRAG;
             }
             Kind::SplashPotion | Kind::LingeringPotion => {
+                let in_water = store
+                    .bbox(key)
+                    .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+                let drag = if in_water { 0.8 } else { DRAG };
                 vel.y -= POTION_GRAVITY;
-                vel.x *= DRAG;
-                vel.y *= DRAG;
-                vel.z *= DRAG;
+                vel.x *= drag;
+                vel.y *= drag;
+                vel.z *= drag;
             }
             Kind::ExperienceBottle => {
+                let in_water = store
+                    .bbox(key)
+                    .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+                let drag = if in_water { 0.8 } else { DRAG };
                 vel.y -= EXPERIENCE_BOTTLE_GRAVITY;
-                vel.x *= DRAG;
-                vel.y *= DRAG;
-                vel.z *= DRAG;
+                vel.x *= drag;
+                vel.y *= drag;
+                vel.z *= drag;
             }
             _ => {
+                let in_water = store
+                    .bbox(key)
+                    .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+                let drag = if in_water { 0.8 } else { DRAG };
                 vel.y -= THROWN_GRAVITY;
-                vel.x *= DRAG;
-                vel.y *= DRAG;
-                vel.z *= DRAG;
+                vel.x *= drag;
+                vel.y *= drag;
+                vel.z *= drag;
             }
         }
         store.set_vel(key, vel);
@@ -899,11 +911,27 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             remove(store, key);
             continue;
         }
+        let in_water = store
+            .bbox(key)
+            .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+        // Vanilla `AbstractArrow`: water extinguishes flame arrows and applies 0.6x drag
+        // (tridents keep 0.99x inertia underwater).
+        if in_water && arrow.flame {
+            arrow.flame = false;
+            if let Some(data) = store.data_mut(key) {
+                data.arrow = Some(arrow);
+            }
+        }
+        let drag = if in_water && kind != Kind::Trident {
+            0.6
+        } else {
+            DRAG
+        };
         let mut vel = store.vel(key).unwrap_or_default();
         vel.y -= GRAVITY;
-        vel.x *= DRAG;
-        vel.y *= DRAG;
-        vel.z *= DRAG;
+        vel.x *= drag;
+        vel.y *= drag;
+        vel.z *= drag;
         store.set_vel(key, vel);
         physics::move_entity(store, key, vel, blocks);
         // An arrow sticks in the first block it touches (vanilla `AbstractArrow`), keeping its
@@ -2217,6 +2245,53 @@ mod tests {
         assert!(
             b_vel.x > 0.05 && b_vel.z.abs() < 1.0e-9,
             "shulker bullet must steer along dominant +X axis toward player: {b_vel:?}"
+        );
+    }
+
+    #[test]
+    fn water_drags_arrows_extinguishes_flame_and_spares_trident_inertia() {
+        let mut world = TestWorld::flat(64);
+        let water = ferrite_data::blocks::default_state("minecraft:water").unwrap();
+        for x in 0..=4 {
+            world.blocks.insert((x, 65, 0), water);
+        }
+        let mut store = EntityStore::default();
+        let mut arrow_rec = new_arrow(
+            Vec3::new(0.5, 65.5, 0.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            2.0,
+            None,
+            &mut Rng::new(1),
+        );
+        arrow_rec.data.arrow.as_mut().unwrap().flame = true;
+        let arrow = store.insert(arrow_rec);
+
+        let mut trident_rec = new_arrow(
+            Vec3::new(0.5, 65.5, 0.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            8.0,
+            None,
+            &mut Rng::new(2),
+        );
+        trident_rec.data.kind = ferrite_data::entity_props::by_name("minecraft:trident")
+            .unwrap()
+            .id;
+        let trident = store.insert(trident_rec);
+
+        tick_arrows(&mut store, &world, &[]);
+        assert!(
+            !store.data(arrow).unwrap().arrow.unwrap().flame,
+            "water extinguishes flame arrows"
+        );
+        assert!(
+            (store.vel(arrow).unwrap().x - 0.6).abs() < 1e-6,
+            "water applies 0.6x drag to arrows: {:?}",
+            store.vel(arrow)
+        );
+        assert!(
+            (store.vel(trident).unwrap().x - DRAG).abs() < 1e-6,
+            "tridents keep 0.99x inertia underwater: {:?}",
+            store.vel(trident)
         );
     }
 }
