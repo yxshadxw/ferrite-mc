@@ -6866,7 +6866,11 @@ impl CommandRuntime<'_> {
             // Plugin commands run in the dispatch loops, which own the plugin hooks.
             Action::Plugin { .. } => false,
             // `execute in <dimension>`: the write runs on that dimension's region.
-            Action::WorldIn { dimension, origin, command } => {
+            Action::WorldIn {
+                dimension,
+                origin,
+                command,
+            } => {
                 let world = WorldId::Vanilla(dimension);
                 let chunk = commands_world::command_chunk(&command, &origin);
                 let Some(source) = world_source(self.dimensions, self.catalog, world) else {
@@ -6877,12 +6881,13 @@ impl CommandRuntime<'_> {
                 // Nobody in that dimension may hold the chunk, so load it first, then write
                 // it, like the same-world fallback does.
                 let message = tokio::task::spawn_blocking(move || {
-                    if source.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
+                    if source.ensure_chunk_loaded(
+                        chunk.0,
+                        chunk.1,
+                        std::time::Duration::from_secs(5),
+                    ) {
                         match commands_world::apply_world_result(
-                            &command,
-                            &origin,
-                            &*source,
-                            &tracking,
+                            &command, &origin, &*source, &tracking,
                         ) {
                             Ok(outcome) => outcome.message,
                             Err(error) => error,

@@ -239,10 +239,7 @@ fn resolve_data_entity(
 /// Vanilla's `commands.data.entity.invalid` ("Unable to modify player data"): `/data` reads a
 /// player's data but never writes it.
 fn player_data_error() -> CommandError {
-    CommandError::failed(super::feedback::render(
-        "commands.data.entity.invalid",
-        &[],
-    ))
+    CommandError::failed(super::feedback::render("commands.data.entity.invalid", &[]))
 }
 
 fn missing(path: &NbtPath) -> CommandError {

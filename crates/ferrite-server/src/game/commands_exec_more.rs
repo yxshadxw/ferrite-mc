@@ -1413,7 +1413,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let state = |name: &str| u32::from(ferrite_data::blocks::default_state(name).unwrap());
-        nether.set_block(0, 200, 0, state("minecraft:dirt")).unwrap();
+        nether
+            .set_block(0, 200, 0, state("minecraft:dirt"))
+            .unwrap();
         assert_eq!(
             tree.execute(
                 "execute in minecraft:the_nether if block 0 200 0 minecraft:dirt run say x",
