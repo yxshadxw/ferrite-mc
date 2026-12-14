@@ -1415,7 +1415,6 @@ pub fn tick_full_with_scratch(
     player_positions.clear();
     player_positions.extend(players.iter().map(|target| target.pos));
     owners.clear();
-    owners.extend(players.iter().map(|target| (target.uuid, target.pos)));
     cats.clear();
     wolves.clear();
     llamas.clear();
@@ -1437,6 +1436,7 @@ pub fn tick_full_with_scratch(
     // One walk over the dense columns collects every animal and threat position the goals below
     // read; nothing has moved yet, so dense order is the order of `keys`.
     let mut has_sulfur_cube = false;
+    let mut has_tamed = false;
     for ((&k, data), &p) in store
         .keys()
         .iter()
@@ -1446,6 +1446,7 @@ pub fn tick_full_with_scratch(
         if let Some(s) = data.mob.as_ref()
             && s.health > 0.0
         {
+            has_tamed |= s.owner.is_some();
             if s.kind == MobKind::Cat {
                 cats.push(p);
             } else if s.kind == MobKind::Wolf {
@@ -1458,6 +1459,9 @@ pub fn tick_full_with_scratch(
                 has_sulfur_cube = true;
             }
         }
+    }
+    if has_tamed {
+        owners.extend(players.iter().map(|target| (target.uuid, target.pos)));
     }
     static BOW_AND_CROSSBOW: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
     let &(bow_item_id, crossbow_item_id) = BOW_AND_CROSSBOW.get_or_init(|| {

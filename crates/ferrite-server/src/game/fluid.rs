@@ -91,6 +91,45 @@ impl ChunkReadCache {
     }
 
     #[inline]
+    pub(super) fn blocks_y3(
+        &mut self,
+        source: &AnvilChunkSource,
+        x: i32,
+        y0: i32,
+        y1: i32,
+        y2: i32,
+        z: i32,
+    ) -> (Option<u16>, u16, u16) {
+        let cx = x >> 4;
+        let cz = z >> 4;
+        let Some(chunk) = self.chunk_arc(source, cx, cz) else {
+            return (None, 0, 0);
+        };
+        let lx = (x & 15) as u8;
+        let lz = (z & 15) as u8;
+        let b0 = chunk.block(lx, y0, lz).and_then(|s| u16::try_from(s).ok());
+        let b1 = if y1 == y0 {
+            b0.unwrap_or(0)
+        } else {
+            chunk
+                .block(lx, y1, lz)
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(0)
+        };
+        let b2 = if y2 == y0 {
+            b0.unwrap_or(0)
+        } else if y2 == y1 {
+            b1
+        } else {
+            chunk
+                .block(lx, y2, lz)
+                .and_then(|s| u16::try_from(s).ok())
+                .unwrap_or(0)
+        };
+        (b0, b1, b2)
+    }
+
+    #[inline]
     pub(super) fn heightmap_y(
         &mut self,
         source: &AnvilChunkSource,

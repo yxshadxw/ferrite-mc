@@ -705,7 +705,7 @@ fn run_tracking_chunk(
             let cell_key = cell_of(observer);
             fill_near_cells(input, scratch, cell_key);
             let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
-                seen.len().min(scratch.near_total_targets) * 18
+                seen.len().min(scratch.near_total_targets) * 24
             } else {
                 0
             };
@@ -848,7 +848,7 @@ fn run_tracking_chunk(
             let prev_seen_len = seen.len();
             let mut kept_seen = 0usize;
             let reserve_hint = if shared_encoder.is_some() && prev_seen_len >= 8 {
-                prev_seen_len.min(scratch.near_total_targets) * 18
+                prev_seen_len.min(scratch.near_total_targets) * 24
             } else {
                 0
             };

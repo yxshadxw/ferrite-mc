@@ -1505,6 +1505,16 @@ impl<H: std::hash::BuildHasher> ferrite_entity::falling::FallingWorld for Fallin
     }
 }
 
+impl TickBlocks<'_> {
+    #[inline]
+    fn blocks_y3(&self, x: i32, y0: i32, y1: i32, y2: i32, z: i32) -> (Option<u16>, u16, u16) {
+        let Some(source) = self.source else {
+            return (None, 0, 0);
+        };
+        self.seen.borrow_mut().blocks_y3(source, x, y0, y1, y2, z)
+    }
+}
+
 impl BlockGetter for TickBlocks<'_> {
     fn brightness(&self, x: i32, y: i32, z: i32) -> Option<u8> {
         self.source?;
@@ -5035,12 +5045,13 @@ impl Player {
         super::recipe_unlock::push_plain(self.uuid, event);
     }
 
-    fn survival_tick_with_feet(
+    fn survival_tick_with_feet_and_eye(
         &mut self,
         blocks: &TickBlocks,
         rules: &SurvivalRules,
         feet: [i32; 3],
         feet_state: u16,
+        eye_state: u16,
     ) {
         if self.survival.dead {
             // A dead player's zero health is synced by the death processing, after the combat
@@ -5050,12 +5061,6 @@ impl Player {
             }
             return;
         }
-        let eye_y = (self.pos[1] + 1.62).floor() as i32;
-        let eye_state = if eye_y == feet[1] {
-            feet_state
-        } else {
-            blocks.block_state(feet[0], eye_y, feet[2]).unwrap_or(0)
-        };
         let feet_fluid = if feet_state == 0 {
             ferrite_fluid::FluidKind::Empty
         } else {
@@ -5429,6 +5434,7 @@ impl Player {
             && (*HONEY_BLOCK.get_or_init(|| ferrite_data::blocks::default_state("honey_block")))
                 .is_some_and(|honey| {
                     [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dz)| {
+                        let eye_y = (self.pos[1] + 1.62).floor() as i32;
                         [feet[1], eye_y].iter().any(|&y| {
                             blocks.block_state(feet[0] + dx, y, feet[2] + dz) == Some(honey)
                         })
@@ -5862,18 +5868,6 @@ impl Player {
     /// Vanilla `Entity.handleNetherPortal`/`ServerPlayer.changeDimension`: after four seconds
     /// in a portal block, find the paired dimension's portal (searching 128 blocks, creating
     /// a frame when none exists) and travel there.
-    fn tick_portal_with_feet(
-        &mut self,
-        gateway_blocked: bool,
-        blocks: &TickBlocks,
-        rules: &SurvivalRules,
-        feet: [i32; 3],
-    ) -> u16 {
-        let inside = blocks.block_state(feet[0], feet[1], feet[2]);
-        self.tick_portal_inner(gateway_blocked, rules, feet, inside);
-        inside.unwrap_or(0)
-    }
-
     fn tick_portal_inner(
         &mut self,
         gateway_blocked: bool,
@@ -11983,10 +11977,11 @@ impl Region {
     fn trample_turtle_eggs_for_player(
         &mut self,
         p: &mut Player,
-        blocks: &TickBlocks,
         ctx: &TickContext,
         feet: [i32; 3],
         feet_state: &mut u16,
+        below_y: i32,
+        below_state: u16,
     ) -> Option<([i32; 3], f32)> {
         if p.gamemode == 3 {
             return None;
@@ -12001,13 +11996,7 @@ impl Region {
             return None;
         }
         let mut egg = None;
-        let below_y = (p.pos[1] - 0.1).floor() as i32;
-        for y in [feet[1], below_y] {
-            let block = if y == feet[1] {
-                *feet_state
-            } else {
-                blocks.block_state(feet[0], y, feet[2]).unwrap_or(0)
-            };
+        for (y, block) in [(feet[1], *feet_state), (below_y, below_state)] {
             if block == 0 {
                 continue;
             }
@@ -22428,17 +22417,26 @@ impl Region {
                     p.pos[1].floor() as i32,
                     p.pos[2].floor() as i32,
                 ];
+                let below_y = (p.pos[1] - 0.1).floor() as i32;
+                let eye_y = (p.pos[1] + 1.62).floor() as i32;
+                let (feet_opt, below_state, eye_state) =
+                    blocks.blocks_y3(feet[0], feet[1], below_y, eye_y, feet[2]);
                 let gateway_blocked =
                     p.dimension == super::Dimension::End && !self.gateway_accepts_teleport(feet);
-                let mut feet_state =
-                    p.tick_portal_with_feet(gateway_blocked, &blocks, &rules, feet);
-                if let Some(sound) =
-                    self.trample_turtle_eggs_for_player(p, &blocks, ctx, feet, &mut feet_state)
-                {
+                p.tick_portal_inner(gateway_blocked, &rules, feet, feet_opt);
+                let mut feet_state = feet_opt.unwrap_or(0);
+                if let Some(sound) = self.trample_turtle_eggs_for_player(
+                    p,
+                    ctx,
+                    feet,
+                    &mut feet_state,
+                    below_y,
+                    below_state,
+                ) {
                     deferred_trample_sounds.push(sound);
                 }
                 self.tick_riding_advancements(p, &blocks);
-                p.survival_tick_with_feet(&blocks, &rules, feet, feet_state);
+                p.survival_tick_with_feet_and_eye(&blocks, &rules, feet, feet_state, eye_state);
                 self.spyglass_look(p);
                 if p.survival.dead {
                     deferred_deaths.push(id);
@@ -22866,9 +22864,10 @@ impl Region {
             mut has_dragon,
             mut has_wither,
             mut has_horse,
+            mut has_bee,
         ) = (
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false,
         );
         if !self.entities.is_empty() {
             for data in self.entities.tracking_slices_mut().3.iter() {
@@ -22897,6 +22896,7 @@ impl Region {
                     .is_some_and(|m| m.kind == MobKind::EnderDragon);
                 has_wither |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Wither);
                 has_horse |= data.mob.as_ref().is_some_and(|m| m.kind.is_equine());
+                has_bee |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Bee);
             }
         }
         let pre_redstone_entities = self.entities.len();
@@ -23172,7 +23172,7 @@ impl Region {
         self.tick_beacons(ctx);
         self.tick_conduits(ctx);
         self.tick_campfires(ctx);
-        self.tick_beehives_at(ctx, day_time);
+        self.tick_beehives_at_with_bee(ctx, day_time, Some(has_bee));
         for p in self.players.values_mut() {
             p.tick_containers();
         }
@@ -23316,7 +23316,17 @@ impl Region {
         self.tick_beehives_at(ctx, day_time);
     }
 
+    #[cfg(test)]
     fn tick_beehives_at(&mut self, ctx: &TickContext, day_time: i64) {
+        self.tick_beehives_at_with_bee(ctx, day_time, None);
+    }
+
+    fn tick_beehives_at_with_bee(
+        &mut self,
+        ctx: &TickContext,
+        day_time: i64,
+        has_bee: Option<bool>,
+    ) {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
@@ -23386,11 +23396,12 @@ impl Region {
         for pos in &hives {
             self.tick_hive_occupants(ctx, *pos, stay_in_hive);
         }
-        if !hives.is_empty()
-            || self.entities.keys().iter().any(|&k| {
+        let any_bee = has_bee.unwrap_or_else(|| {
+            self.entities.keys().iter().any(|&k| {
                 mob::state(&self.entities, k).is_some_and(|m| m.kind == mob::MobKind::Bee)
             })
-        {
+        });
+        if !hives.is_empty() || any_bee {
             self.tick_bee_citizens(ctx, &hives, stay_in_hive);
         }
     }
@@ -23888,14 +23899,16 @@ impl Region {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
-        let Some(block) = ferrite_data::registries::id("minecraft:block", "minecraft:beacon")
-        else {
-            return;
-        };
         self.refresh_block_entity_cache(source);
         if self.block_entity_cache.beacons.is_empty() {
             return;
         }
+        static BEACON_BLOCK: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+        let Some(block) = *BEACON_BLOCK
+            .get_or_init(|| ferrite_data::registries::id("minecraft:block", "minecraft:beacon"))
+        else {
+            return;
+        };
         let beacons = self.filter_block_ticking(&self.block_entity_cache.beacons);
         for pos in beacons {
             let mut data = super::beacon::load(source, pos);
@@ -23958,14 +23971,14 @@ impl Region {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
-        let raining = ctx
-            .state
-            .lock()
-            .is_ok_and(|s| s.weather != super::commands::Weather::Clear);
         self.refresh_block_entity_cache(source);
         if self.block_entity_cache.conduits.is_empty() {
             return;
         }
+        let raining = ctx
+            .state
+            .lock()
+            .is_ok_and(|s| s.weather != super::commands::Weather::Clear);
         let conduits = self.filter_block_ticking(&self.block_entity_cache.conduits);
         for pos in conduits {
             let frame = super::conduit::scan_frame(source, pos);
