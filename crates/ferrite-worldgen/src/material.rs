@@ -691,16 +691,28 @@ struct JitterMemo {
     data: Vec<[f64; 3]>,
 }
 
+thread_local! {
+    static JITTER_POOL: std::cell::RefCell<Vec<Vec<[f64; 3]>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl JitterMemo {
     const WIDTH: i32 = 6;
 
     fn new(min_x: i32, min_y: i32, min_z: i32, height: usize) -> Self {
+        let len = height * (Self::WIDTH * Self::WIDTH) as usize;
+        let data = JITTER_POOL.with(|cell| {
+            let mut v = cell.borrow_mut().pop().unwrap_or_default();
+            v.clear();
+            v.resize(len, [f64::NAN; 3]);
+            v
+        });
         Self {
             min_x,
             min_y,
             min_z,
             height,
-            data: vec![[f64::NAN; 3]; height * (Self::WIDTH * Self::WIDTH) as usize],
+            data,
         }
     }
 
@@ -722,6 +734,18 @@ impl JitterMemo {
         } else {
             corner_fiddle(seed, x, y, z)
         }
+    }
+}
+
+impl Drop for JitterMemo {
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        JITTER_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(data);
+            }
+        });
     }
 }
 

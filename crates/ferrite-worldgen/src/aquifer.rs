@@ -168,6 +168,33 @@ pub struct Aquifer<'a> {
     use_avx2: bool,
 }
 
+#[derive(Default)]
+struct AquiferPool {
+    status: Vec<Vec<Option<Status>>>,
+    location: Vec<Vec<Option<[i32; 3]>>>,
+}
+
+thread_local! {
+    static AQUIFER_SCRATCH: std::cell::RefCell<AquiferPool> =
+        const { std::cell::RefCell::new(AquiferPool { status: Vec::new(), location: Vec::new() }) };
+}
+
+impl Drop for Aquifer<'_> {
+    fn drop(&mut self) {
+        let s = std::mem::take(&mut self.status_cache);
+        let l = std::mem::take(&mut self.location_cache);
+        AQUIFER_SCRATCH.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.status.len() < 4 {
+                pool.status.push(s);
+            }
+            if pool.location.len() < 4 {
+                pool.location.push(l);
+            }
+        });
+    }
+}
+
 impl<'a> Aquifer<'a> {
     /// Creates the aquifer for the block volume `min..=max` (all inclusive).
     pub fn new(
@@ -205,8 +232,20 @@ impl<'a> Aquifer<'a> {
             min_grid_z,
             grid_size_x,
             grid_size_z,
-            status_cache: vec![None; total],
-            location_cache: vec![None; total],
+            status_cache: AQUIFER_SCRATCH.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                let mut v = pool.status.pop().unwrap_or_default();
+                v.clear();
+                v.resize(total, None);
+                v
+            }),
+            location_cache: AQUIFER_SCRATCH.with(|cell| {
+                let mut pool = cell.borrow_mut();
+                let mut v = pool.location.pop().unwrap_or_default();
+                v.clear();
+                v.resize(total, None);
+                v
+            }),
             last_anchor: [i32::MIN; 3],
             last_cand_idx: [0; 12],
             last_cand_x: [0; 12],

@@ -332,35 +332,47 @@ pub struct CarvingMask {
     min_y: i32,
     max_y: i32,
     height: usize,
-    bits: Vec<bool>,
+    words: Vec<u64>,
+    any: bool,
 }
 
 impl CarvingMask {
     fn new(min_y: i32, max_y: i32) -> Self {
         let height = (max_y - min_y + 1) as usize;
+        let word_len = (256 * height).div_ceil(64);
         Self {
             min_y,
             max_y,
             height,
-            bits: vec![false; 256 * height],
+            words: vec![0u64; word_len],
+            any: false,
         }
     }
 
+    #[inline]
     fn index(&self, x: usize, y: i32, z: usize) -> usize {
         (y - self.min_y) as usize + (z + (x << 4)) * self.height
     }
 
+    #[inline]
     fn carve(&mut self, x: usize, y: i32, z: usize) {
         let i = self.index(x, y, z);
-        self.bits[i] = true;
+        self.words[i >> 6] |= 1u64 << (i & 63);
+        self.any = true;
     }
 
+    #[inline]
     pub fn is_carved(&self, x: usize, y: i32, z: usize) -> bool {
-        y >= self.min_y && y <= self.max_y && self.bits[self.index(x, y, z)]
+        if y < self.min_y || y > self.max_y {
+            return false;
+        }
+        let i = self.index(x, y, z);
+        (self.words[i >> 6] >> (i & 63)) & 1 != 0
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        !self.bits.iter().any(|&b| b)
+        !self.any
     }
 
     pub fn min_y(&self) -> i32 {
@@ -780,11 +792,11 @@ mod tests {
         let a = carve_chunk(&carvers, 777, 3, -2, 0, 128);
         let b = carve_chunk(&carvers, 777, 3, -2, 0, 128);
         assert!(!a.is_empty());
-        assert_eq!(a.bits, b.bits);
+        assert_eq!(a.words, b.words);
         assert_eq!(a.min_y(), 1);
         assert_eq!(a.max_y(), 120);
         let c = carve_chunk(&carvers, 778, 3, -2, 0, 128);
-        assert_ne!(a.bits, c.bits);
+        assert_ne!(a.words, c.words);
     }
 
     #[test]

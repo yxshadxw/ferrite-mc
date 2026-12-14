@@ -1260,17 +1260,17 @@ impl NoiseChunkGenerator {
         let aquifer_skip_y = aquifer
             .as_ref()
             .map_or(i32::MIN, |a| a.skip_sampling_above_y);
+        let material_bedrock = self.settings.material.is_some();
         // The bedrock floor (and the nether's roof) are `vertical_gradient` surface rules.
-        let bedrock_floor = (dim != DimensionKind::End).then(|| {
+        let bedrock_floor = (!material_bedrock && dim != DimensionKind::End).then(|| {
             GradientRandom::new(
                 self.seed,
                 dim == DimensionKind::Nether,
                 "minecraft:bedrock_floor",
             )
         });
-        let bedrock_roof = (dim == DimensionKind::Nether)
+        let bedrock_roof = (!material_bedrock && dim == DimensionKind::Nether)
             .then(|| GradientRandom::new(self.seed, true, "minecraft:bedrock_roof"));
-        let material_bedrock = self.settings.material.is_some();
         let is_bedrock = |wx: i32, wy: i32, wz: i32| -> bool {
             if material_bedrock {
                 return false;
