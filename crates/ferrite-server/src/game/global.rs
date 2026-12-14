@@ -279,7 +279,7 @@ struct TickInput {
     /// nothing to add, remove, or re-send and can skip its tracking pass entirely.
     moved_any: bool,
     /// Viewer/target pairs hidden via Bukkit `hidePlayer`.
-    hidden: std::collections::HashSet<(Uuid, Uuid)>,
+    hidden: super::fx::FxSet<(Uuid, Uuid)>,
     /// The player count changed, so the old visible maps cannot be updated incrementally.
     full_scan: bool,
     /// Single contiguous pre-framed wire buffer for all moved targets this tick (when
@@ -1101,7 +1101,7 @@ pub struct GlobalRegion {
     /// Number of `Some` entries in `last_poses`.
     last_pose_count: usize,
     /// Viewer/target pairs hidden via Bukkit `hidePlayer`.
-    hidden: std::collections::HashSet<(Uuid, Uuid)>,
+    hidden: super::fx::FxSet<(Uuid, Uuid)>,
     hidden_dirty: bool,
     #[cfg(test)]
     tracking_passes: u64,
@@ -1122,7 +1122,7 @@ impl Default for GlobalRegion {
             workers: None,
             last_poses: Vec::new(),
             last_pose_count: 0,
-            hidden: std::collections::HashSet::new(),
+            hidden: super::fx::FxSet::default(),
             hidden_dirty: false,
             #[cfg(test)]
             tracking_passes: 0,

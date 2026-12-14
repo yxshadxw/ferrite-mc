@@ -111,10 +111,11 @@ pub fn store(source: &AnvilChunkSource, [x, y, z]: [i32; 3], data: &HopperData) 
 
 /// Updates only `TransferCooldown` on the hopper block entity without re-encoding `Items`.
 fn store_cooldown(source: &AnvilChunkSource, [x, y, z]: [i32; 3], cooldown: i32) {
-    let Some(type_id) =
+    static HOPPER_TYPE_ID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let Some(type_id) = *HOPPER_TYPE_ID.get_or_init(|| {
         ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:hopper")
             .and_then(|id| u32::try_from(id).ok())
-    else {
+    }) else {
         return;
     };
     let result = source.update_block_entity(x, y, z, |entity| {

@@ -1954,6 +1954,8 @@ struct TickBlockEntityCache {
     beacons: Vec<[i32; 3]>,
     conduits: Vec<[i32; 3]>,
     mob_spawners: Vec<[i32; 3]>,
+    creaking_hearts: Vec<[i32; 3]>,
+    sculk_blocks: Vec<[i32; 3]>,
 }
 impl RegionData for Region {
     fn merge(&mut self, mut other: Self) {
@@ -23218,23 +23220,6 @@ impl Region {
         self.update_wither_bar(has_wither);
     }
 
-    /// Positions of the block entities in held chunks that satisfy `predicate`, limited to the
-    /// block-ticking chunks: vanilla ticks block entities at block-ticking level, so one outside
-    /// the simulation distance does nothing until a player comes close.
-    fn ticking_block_entities(
-        &self,
-        source: &super::anvil::AnvilChunkSource,
-        predicate: impl FnMut([i32; 3], &ferrite_world::BlockEntity) -> bool,
-    ) -> Vec<[i32; 3]> {
-        let mut positions = source.block_entity_positions_in_held(&self.held_chunks, predicate);
-        if let Some(set) = self.ticking.block_set() {
-            positions.retain(|pos| {
-                set.contains(&ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16)))
-            });
-        }
-        positions
-    }
-
     /// Refreshes the cached positions of ticking block entities in held chunks whenever either
     /// `source.block_entity_rev()` or `self.held_epoch` changed.
     fn refresh_block_entity_cache(&mut self, source: &super::anvil::AnvilChunkSource) {
@@ -23251,6 +23236,8 @@ impl Region {
         self.block_entity_cache.beacons.clear();
         self.block_entity_cache.conduits.clear();
         self.block_entity_cache.mob_spawners.clear();
+        self.block_entity_cache.creaking_hearts.clear();
+        self.block_entity_cache.sculk_blocks.clear();
         let spawner_type_id =
             ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:mob_spawner")
                 .map(|id| id as u32);
@@ -23265,6 +23252,13 @@ impl Region {
                     s if s == super::beehive::BLOCK_ENTITY => cache.beehives.push(pos),
                     "minecraft:beacon" => cache.beacons.push(pos),
                     s if s == super::conduit::BLOCK => cache.conduits.push(pos),
+                    "minecraft:creaking_heart" => cache.creaking_hearts.push(pos),
+                    s if s == super::sculk::SHRIEKER
+                        || s == super::sculk::SENSOR
+                        || s == super::sculk::CALIBRATED_SENSOR =>
+                    {
+                        cache.sculk_blocks.push(pos);
+                    }
                     _ => {}
                 }
             }
@@ -24150,19 +24144,17 @@ impl Region {
         }
 
         // 3. Creaking hearts: every 40 ticks evaluate pale oak log alignment & night state.
-        if self.beacon_clock.is_multiple_of(40) {
+        self.refresh_block_entity_cache(source);
+        if self.beacon_clock.is_multiple_of(40)
+            && !self.block_entity_cache.creaking_hearts.is_empty()
+        {
             let day_time = ctx
                 .state
                 .lock()
                 .map(|s| s.clock_time.rem_euclid(24_000))
                 .unwrap_or(0);
             let is_night = (13_000..23_000).contains(&day_time);
-            let hearts = self.ticking_block_entities(source, |_pos, entity| {
-                matches!(
-                    entity.data.get("id"),
-                    Some(ferrite_nbt::Tag::String(id)) if id == "minecraft:creaking_heart"
-                )
-            });
+            let hearts = self.filter_block_ticking(&self.block_entity_cache.creaking_hearts);
             for pos in hearts {
                 let Some(cur_state) = source
                     .block(pos[0], pos[1], pos[2])
@@ -24232,6 +24224,9 @@ impl Region {
         }
 
         // 4. Sculk shriekers & calibrated sensors: react to moving non-sneaking players.
+        if self.block_entity_cache.sculk_blocks.is_empty() {
+            return;
+        }
         let moving_players: Vec<(Uuid, [f64; 3])> = self
             .players
             .values()
@@ -24247,15 +24242,7 @@ impl Region {
         if moving_players.is_empty() {
             return;
         }
-        let sculk_blocks = self.ticking_block_entities(source, |_pos, entity| {
-            matches!(
-                entity.data.get("id"),
-                Some(ferrite_nbt::Tag::String(id))
-                    if id == super::sculk::SHRIEKER
-                        || id == super::sculk::SENSOR
-                        || id == super::sculk::CALIBRATED_SENSOR
-            )
-        });
+        let sculk_blocks = self.filter_block_ticking(&self.block_entity_cache.sculk_blocks);
         for pos in sculk_blocks {
             let Some(cur_state) = source
                 .block(pos[0], pos[1], pos[2])

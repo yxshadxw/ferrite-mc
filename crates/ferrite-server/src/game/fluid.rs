@@ -515,7 +515,8 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
             && ferrite_fluid::is_liquid_block(state)
             && ferrite_fluid::fluid_state(state).kind == ferrite_fluid::FluidKind::Water
             && let Ok(old_id) = u16::try_from(old)
-            && ferrite_data::blocks::state(old_id).is_some_and(|(name, _)| !name.ends_with("air"))
+            && usize::from(old_id) < ferrite_data::blocks::STATE_COUNT
+            && !ferrite_data::block_props::get(old_id).is_air
         {
             self.washed.push(([x, y, z], old_id));
         }
