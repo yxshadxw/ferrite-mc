@@ -59,6 +59,7 @@ fn damage_kind_registry_key(kind: DamageKind) -> &'static str {
         DamageKind::Starve => "starve",
         DamageKind::Magic => "magic",
         DamageKind::Wither => "wither",
+        DamageKind::SonicBoom => "sonic_boom",
         DamageKind::Explosion => "explosion",
         DamageKind::Mob => "mob_attack",
         DamageKind::Arrow => "arrow",
@@ -2359,6 +2360,7 @@ pub(super) fn damage_cause(kind: DamageKind) -> &'static str {
         DamageKind::Starve => "STARVATION",
         DamageKind::Magic => "MAGIC",
         DamageKind::Wither => "WITHER",
+        DamageKind::SonicBoom => "SONIC_BOOM",
         DamageKind::Explosion => "ENTITY_EXPLOSION",
         DamageKind::Mob => "ENTITY_ATTACK",
         DamageKind::Arrow | DamageKind::Fireball => "PROJECTILE",
@@ -4670,17 +4672,21 @@ impl Player {
                 let reduction = self.effects.attributes().damage_reduction as f32;
                 (amount * (1.0 - reduction)).max(0.0)
             };
-            let extra_epf = if kind.is_fire() {
-                armor.epf_fire
+            if kind.bypasses_enchantments() {
+                after_res
             } else {
-                match kind {
-                    DamageKind::Explosion => armor.epf_blast,
-                    DamageKind::Arrow => armor.epf_projectile,
-                    DamageKind::Fall => armor.epf_fall,
-                    _ => 0,
-                }
-            };
-            combat::damage_after_protection(after_res, armor.epf_generic + extra_epf)
+                let extra_epf = if kind.is_fire() {
+                    armor.epf_fire
+                } else {
+                    match kind {
+                        DamageKind::Explosion => armor.epf_blast,
+                        DamageKind::Arrow => armor.epf_projectile,
+                        DamageKind::Fall => armor.epf_fall,
+                        _ => 0,
+                    }
+                };
+                combat::damage_after_protection(after_res, armor.epf_generic + extra_epf)
+            }
         };
         if amount <= 0.0 {
             return false;
@@ -5019,9 +5025,13 @@ impl Player {
         super::recipe_unlock::push_plain(self.uuid, event);
     }
 
-    /// One `Player.tick` of survival mechanics: environment hazards, food/regeneration and
-    /// eating progress. Called once per region tick, after the player's input was applied.
-    pub(crate) fn survival_tick(&mut self, blocks: &TickBlocks, rules: &SurvivalRules) {
+    fn survival_tick_with_feet(
+        &mut self,
+        blocks: &TickBlocks,
+        rules: &SurvivalRules,
+        feet: [i32; 3],
+        feet_state: u16,
+    ) {
         if self.survival.dead {
             // A dead player's zero health is synced by the death processing, after the combat
             // kill packet (`ServerPlayer.die` order).
@@ -5030,14 +5040,12 @@ impl Player {
             }
             return;
         }
-        let feet = [
-            self.pos[0].floor() as i32,
-            self.pos[1].floor() as i32,
-            self.pos[2].floor() as i32,
-        ];
         let eye_y = (self.pos[1] + 1.62).floor() as i32;
-        let feet_state = blocks.block_state(feet[0], feet[1], feet[2]).unwrap_or(0);
-        let eye_state = blocks.block_state(feet[0], eye_y, feet[2]).unwrap_or(0);
+        let eye_state = if eye_y == feet[1] {
+            feet_state
+        } else {
+            blocks.block_state(feet[0], eye_y, feet[2]).unwrap_or(0)
+        };
         let feet_fluid = if feet_state == 0 {
             ferrite_fluid::FluidKind::Empty
         } else {
@@ -5815,20 +5823,32 @@ impl Player {
     /// Vanilla `Entity.handleNetherPortal`/`ServerPlayer.changeDimension`: after four seconds
     /// in a portal block, find the paired dimension's portal (searching 128 blocks, creating
     /// a frame when none exists) and travel there.
-    fn tick_portal(&mut self, gateway_blocked: bool, blocks: &TickBlocks, rules: &SurvivalRules) {
+    fn tick_portal_with_feet(
+        &mut self,
+        gateway_blocked: bool,
+        blocks: &TickBlocks,
+        rules: &SurvivalRules,
+        feet: [i32; 3],
+    ) -> u16 {
+        let inside = blocks.block_state(feet[0], feet[1], feet[2]);
+        self.tick_portal_inner(gateway_blocked, rules, feet, inside);
+        inside.unwrap_or(0)
+    }
+
+    fn tick_portal_inner(
+        &mut self,
+        gateway_blocked: bool,
+        rules: &SurvivalRules,
+        feet: [i32; 3],
+        inside: Option<u16>,
+    ) {
         self.portal_cooldown = self.portal_cooldown.saturating_sub(1);
         if self.survival.dead {
             self.portal_ticks = 0;
             return;
         }
-        let feet = [
-            self.pos[0].floor() as i32,
-            self.pos[1].floor() as i32,
-            self.pos[2].floor() as i32,
-        ];
         // The block at the feet decides where the portal leads: a nether portal pairs the
         // overworld with the nether, an end portal the overworld with the end.
-        let inside = blocks.block_state(feet[0], feet[1], feet[2]);
         let target = inside.filter(|&s| s != 0).and_then(|state| {
             if super::portal::is_end_portal(state) {
                 match self.dimension {
@@ -11925,6 +11945,8 @@ impl Region {
         p: &mut Player,
         blocks: &TickBlocks,
         ctx: &TickContext,
+        feet: [i32; 3],
+        feet_state: &mut u16,
     ) -> Option<([i32; 3], f32)> {
         if p.gamemode == 3 {
             return None;
@@ -11938,20 +11960,24 @@ impl Region {
         if !fell && p.sneaking {
             return None;
         }
-        let x = p.pos[0].floor() as i32;
-        let z = p.pos[2].floor() as i32;
         let mut egg = None;
-        for y in [p.pos[1].floor() as i32, (p.pos[1] - 0.1).floor() as i32] {
-            let Some(block) = blocks.block_state(x, y, z).filter(|&id| id != 0) else {
-                continue;
+        let below_y = (p.pos[1] - 0.1).floor() as i32;
+        for y in [feet[1], below_y] {
+            let block = if y == feet[1] {
+                *feet_state
+            } else {
+                blocks.block_state(feet[0], y, feet[2]).unwrap_or(0)
             };
+            if block == 0 {
+                continue;
+            }
             let Some(props) = ferrite_entity::turtle::egg_props(block) else {
                 continue;
             };
-            egg = Some(([x, y, z], block, props));
+            egg = Some(([feet[0], y, feet[2]], block, props));
             break;
         }
-        let (feet, block, (eggs, hatch)) = egg?;
+        let (egg_pos, block, (eggs, hatch)) = egg?;
         let chance = if fell {
             ferrite_entity::turtle::FALL_TRAMPLE_CHANCE
         } else {
@@ -11963,12 +11989,16 @@ impl Region {
         // `TurtleEggBlock.decreaseEggs`: the last egg removes the block (`0`) instead of
         // leaving a zero-egg state.
         let next = ferrite_entity::turtle::without_one_egg(eggs, hatch).unwrap_or(0);
-        let location = ferrite_protocol::types::BlockPos::new(feet[0], feet[1], feet[2]).pack();
+        let location =
+            ferrite_protocol::types::BlockPos::new(egg_pos[0], egg_pos[1], egg_pos[2]).pack();
         if p.change_block(location, Some(u32::from(block)), u32::from(next)) {
-            p.changed_blocks.push(feet);
+            if egg_pos[1] == feet[1] {
+                *feet_state = next;
+            }
+            p.changed_blocks.push(egg_pos);
             let pitch = 0.9 + self.rng.next_f32() * 0.2;
-            turtle_egg_break_particles(&ctx.tracking, ctx.world_id, feet, block);
-            return Some((feet, pitch));
+            turtle_egg_break_particles(&ctx.tracking, ctx.world_id, egg_pos, block);
+            return Some((egg_pos, pitch));
         }
         None
     }
@@ -17419,6 +17449,9 @@ impl Region {
             return;
         }
         if p.hurt_with_message(kind, amount, message) {
+            if kind.no_knockback() {
+                return;
+            }
             // Vanilla `Mob.doHurtTarget` knocks the hurt player away from the attacker.
             let dx = p.pos[0] - from.x;
             let dz = p.pos[2] - from.z;
@@ -22309,20 +22342,22 @@ impl Region {
                 [dx, dy, dz]
             };
             if updated {
-                let gateway_blocked = p.dimension == super::Dimension::End
-                    && !self.gateway_accepts_teleport([
-                        p.pos[0].floor() as i32,
-                        p.pos[1].floor() as i32,
-                        p.pos[2].floor() as i32,
-                    ]);
-                p.tick_portal(gateway_blocked, &blocks, &rules);
-            }
-            if updated {
-                if let Some(sound) = self.trample_turtle_eggs_for_player(p, &blocks, ctx) {
+                let feet = [
+                    p.pos[0].floor() as i32,
+                    p.pos[1].floor() as i32,
+                    p.pos[2].floor() as i32,
+                ];
+                let gateway_blocked =
+                    p.dimension == super::Dimension::End && !self.gateway_accepts_teleport(feet);
+                let mut feet_state =
+                    p.tick_portal_with_feet(gateway_blocked, &blocks, &rules, feet);
+                if let Some(sound) =
+                    self.trample_turtle_eggs_for_player(p, &blocks, ctx, feet, &mut feet_state)
+                {
                     deferred_trample_sounds.push(sound);
                 }
                 self.tick_riding_advancements(p, &blocks);
-                p.survival_tick(&blocks, &rules);
+                p.survival_tick_with_feet(&blocks, &rules, feet, feet_state);
                 self.spyglass_look(p);
                 if p.survival.dead {
                     deferred_deaths.push(id);
@@ -35221,6 +35256,85 @@ mod sapling_growth_tests {
         assert!(
             (2..=4).contains(&small_slimes),
             "size-2 slime should split into 2..=4 size-1 slimes, got {small_slimes}"
+        );
+    }
+
+    #[test]
+    fn chicken_jockey_region_e2e_drops_10_xp_and_never_lays_eggs() {
+        let ctx = super::tests::tick_context();
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let pos = ferrite_math::Vec3::new(8.5, 64.0, 8.5);
+        let mut chicken = mob::new_mob(MobKind::Chicken, pos, &mut region.rng);
+        if let Some(s) = chicken.data.mob.as_mut() {
+            s.is_chicken_jockey = true;
+            s.egg_time = 1;
+            s.despawns = false;
+        }
+        let key = region.entities.insert(chicken);
+        // Tick past egg_time: a chicken jockey must never lay an egg.
+        for _ in 0..5 {
+            region.tick(&ctx);
+        }
+        let egg_id = i32::from(ferrite_item::item_id("minecraft:egg").unwrap());
+        let laid_egg = region
+            .entities
+            .keys()
+            .iter()
+            .filter_map(|&k| region.entities.data(k))
+            .any(|d| ferrite_entity::item::stack(d).item_id == egg_id);
+        assert!(!laid_egg, "chicken jockey must never lay eggs");
+
+        // Player kill awards 10 XP (vanilla Chicken.getBaseExperienceReward).
+        let killer = Uuid::from_u128(0xC41C_0001);
+        mob::credit(&mut region.entities, key, killer);
+        mob::hurt(&mut region.entities, key, 100.0, None);
+        region.tick(&ctx);
+        let collected = experience::player_touch(&mut region.entities, 99, pos, &mut |_, _| {});
+        assert_eq!(collected, 10, "chicken jockey should drop exactly 10 XP");
+    }
+
+    #[test]
+    fn armored_mob_region_e2e_drops_equipment_bonus_xp() {
+        let ctx = super::tests::tick_context();
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let pos = ferrite_math::Vec3::new(8.5, 64.0, 8.5);
+        let mut zombie = mob::new_mob(MobKind::Zombie, pos, &mut region.rng);
+        if let Some(s) = zombie.data.mob.as_mut() {
+            s.despawns = false;
+        }
+        let key = region.entities.insert(zombie);
+        let iron_helmet = ferrite_item::ItemStack::from_name("minecraft:iron_helmet").unwrap();
+        let iron_chest = ferrite_item::ItemStack::from_name("minecraft:iron_chestplate").unwrap();
+        let iron_sword = ferrite_item::ItemStack::from_name("minecraft:iron_sword").unwrap();
+        mob::set_equipment_stack(
+            &mut region.entities,
+            key,
+            ferrite_entity::EquipmentSlot::Head,
+            Some(iron_helmet),
+        );
+        mob::set_equipment_stack(
+            &mut region.entities,
+            key,
+            ferrite_entity::EquipmentSlot::Chest,
+            Some(iron_chest),
+        );
+        mob::set_equipment_stack(
+            &mut region.entities,
+            key,
+            ferrite_entity::EquipmentSlot::MainHand,
+            Some(iron_sword),
+        );
+        let killer = Uuid::from_u128(0xA400_0001);
+        mob::credit(&mut region.entities, key, killer);
+        mob::hurt(&mut region.entities, key, 100.0, None);
+        region.tick(&ctx);
+        // Zombie base 5 XP + 3 equipped slots * (1..=3) -> 8..=14 XP.
+        let collected = experience::player_touch(&mut region.entities, 99, pos, &mut |_, _| {});
+        assert!(
+            (8..=14).contains(&collected),
+            "armored zombie should drop 8..=14 XP (base 5 + 3 slots), got {collected}"
         );
     }
 

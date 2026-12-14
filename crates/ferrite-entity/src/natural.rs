@@ -1190,13 +1190,13 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         best.is_finite().then_some(best)
     }
 
-    fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<Vec<SpawnEntry>> {
+    fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<&[SpawnEntry]> {
         if let Some(over) = self.env.structure_spawns(category, x, y, z) {
-            return Some(over.to_vec());
+            return Some(over);
         }
         match self.env.biome_spawns(category, x, y, z) {
-            Some(list) => Some(list.to_vec()),
-            None if self.env.biome(x, y, z).is_none() => Some(fallback_table(category).to_vec()),
+            Some(list) => Some(list),
+            None if self.env.biome(x, y, z).is_none() => Some(fallback_table(category)),
             None => None,
         }
     }
@@ -1241,7 +1241,7 @@ impl<E: SpawnEnv> Cycle<'_, E> {
                         let Some(table) = self.table(category, x, y, z) else {
                             break;
                         };
-                        let Some(entry) = pick(&table, rng) else {
+                        let Some(entry) = pick(table, rng) else {
                             break;
                         };
                         max = entry.min + rng.next_int(1 + entry.max - entry.min);

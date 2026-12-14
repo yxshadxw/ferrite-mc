@@ -1211,6 +1211,8 @@ struct RosterView<'a> {
     vrange: &'a [i32],
     v_changed_bits: &'a [u64],
     any_viewer_changed: bool,
+    all_viewers_changed: bool,
+    min_vrange: i32,
     max_viewer_step: f64,
     any_vrange_changed: bool,
 }
@@ -1275,6 +1277,8 @@ pub struct VisibilityCache {
     prev_vrange: Vec<i32>,
     v_changed_bits: Vec<u64>,
     any_viewer_changed: bool,
+    all_viewers_changed: bool,
+    min_vrange: i32,
     max_viewer_step: f64,
     any_vrange_changed: bool,
 }
@@ -1300,6 +1304,8 @@ impl Default for VisibilityCache {
             prev_vrange: Vec::new(),
             v_changed_bits: Vec::new(),
             any_viewer_changed: true,
+            all_viewers_changed: true,
+            min_vrange: 0,
             max_viewer_step: f64::INFINITY,
             any_vrange_changed: true,
         }
@@ -1323,6 +1329,8 @@ impl VisibilityCache {
             vrange: &self.vrange,
             v_changed_bits: &self.v_changed_bits,
             any_viewer_changed: self.any_viewer_changed,
+            all_viewers_changed: self.all_viewers_changed,
+            min_vrange: self.min_vrange,
             max_viewer_step: self.max_viewer_step,
             any_vrange_changed: self.any_vrange_changed,
         }
@@ -1372,12 +1380,17 @@ impl VisibilityCache {
             self.v_changed_bits.clear();
             self.v_changed_bits.resize(vis_words, 0);
             let mut any_chg = false;
+            let mut changed_count = 0usize;
+            let mut min_vr = i32::MAX;
             let mut max_step = 0.0f64;
             let mut any_vr = false;
             for (vi, viewer) in viewers.iter().enumerate() {
                 let x = viewer.pos.x;
                 let z = viewer.pos.z;
                 let r = viewer.view_distance * 16;
+                if r < min_vr {
+                    min_vr = r;
+                }
                 self.vx.push(x);
                 self.vz.push(z);
                 self.vrange.push(r);
@@ -1395,6 +1408,7 @@ impl VisibilityCache {
                 if chunk_chg || step > 0.0 || r != self.prev_vrange[vi] {
                     self.v_changed_bits[vi >> 6] |= 1u64 << (vi & 63);
                     any_chg = true;
+                    changed_count += 1;
                 }
             }
             self.prev_vx.clear();
@@ -1404,6 +1418,8 @@ impl VisibilityCache {
             self.prev_vrange.clear();
             self.prev_vrange.extend_from_slice(&self.vrange);
             self.any_viewer_changed = any_chg;
+            self.all_viewers_changed = changed_count == n;
+            self.min_vrange = if n == 0 { 0 } else { min_vr };
             self.max_viewer_step = max_step;
             self.any_vrange_changed = any_vr;
         } else {
@@ -1415,11 +1431,16 @@ impl VisibilityCache {
             self.vx.clear();
             self.vz.clear();
             self.vrange.clear();
+            let mut min_vr = i32::MAX;
             for (vi, viewer) in viewers.iter().enumerate() {
+                let r = viewer.view_distance * 16;
+                if r < min_vr {
+                    min_vr = r;
+                }
                 self.roster_index.insert(viewer.key, vi);
                 self.vx.push(viewer.pos.x);
                 self.vz.push(viewer.pos.z);
-                self.vrange.push(viewer.view_distance * 16);
+                self.vrange.push(r);
             }
             self.prev_vx.clear();
             self.prev_vx.extend_from_slice(&self.vx);
@@ -1430,6 +1451,8 @@ impl VisibilityCache {
             self.v_changed_bits.clear();
             self.v_changed_bits.resize(vis_words, !0u64);
             self.any_viewer_changed = true;
+            self.all_viewers_changed = true;
+            self.min_vrange = if n == 0 { 0 } else { min_vr };
             self.max_viewer_step = f64::INFINITY;
             self.any_vrange_changed = true;
         }
@@ -1804,8 +1827,15 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                 let vis_bits = vis_row.map(|(bits, _)| bits);
                 let mut pairing_packets: Option<Vec<Arc<[u8]>>> = None;
                 let erange = info.range;
-                // Compute a full-row `safe_margin` whenever we evaluate all viewers in `vis_bits`.
-                let full_margin = entity_moved;
+                // Compute a full-row `safe_margin` whenever we evaluate all viewers in `vis_bits`
+                // (either the entity moved or every viewer in the roster changed this tick).
+                let full_margin = entity_moved || view.all_viewers_changed;
+                let uniform_range = view.min_vrange >= erange;
+                let ur = f64::from(erange);
+                let ur2 = ur * ur;
+                let ur2_4 = 4.0 * ur2;
+                let u_inv_2r = 0.5 / ur;
+                let u_inv_3r = 1.0 / (3.0 * ur);
                 let mut min_margin = f64::INFINITY;
                 for w in 0..vis_words {
                     let old_w = data.tracker.seen_bits[w];
@@ -1827,33 +1857,62 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                     } else {
                         vis_w
                     };
-                    while m != 0 {
-                        let tz = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let vi = base_vi | tz;
-                        let dx = vx[vi] - px;
-                        let dz = vz[vi] - pz;
-                        let d2 = dx * dx + dz * dz;
-                        let r = f64::from(erange.min(vrange[vi]));
-                        let r2 = r * r;
-                        if d2 <= r2 {
-                            new_w |= 1u64 << tz;
-                            if full_margin {
-                                // Exact lower bound: r - sqrt(d2) = (r2 - d2)/(r + sqrt(d2)) >= (r2 - d2)/(2r).
-                                let margin = (r2 - d2) / (2.0 * r);
+                    if uniform_range {
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let vi = base_vi | tz;
+                            let dx = vx[vi] - px;
+                            let dz = vz[vi] - pz;
+                            let d2 = dx * dx + dz * dz;
+                            if d2 <= ur2 {
+                                new_w |= 1u64 << tz;
+                                if full_margin {
+                                    let margin = (ur2 - d2) * u_inv_2r;
+                                    if margin < min_margin {
+                                        min_margin = margin;
+                                    }
+                                }
+                            } else if full_margin {
+                                let margin = if d2 >= ur2_4 {
+                                    ur
+                                } else {
+                                    (d2 - ur2) * u_inv_3r
+                                };
                                 if margin < min_margin {
                                     min_margin = margin;
                                 }
                             }
-                        } else if full_margin {
-                            // Exact lower bound: sqrt(d2) - r >= min(r, (d2 - r2)/(3r)).
-                            let margin = if d2 >= 4.0 * r2 {
-                                r
-                            } else {
-                                (d2 - r2) / (3.0 * r)
-                            };
-                            if margin < min_margin {
-                                min_margin = margin;
+                        }
+                    } else {
+                        while m != 0 {
+                            let tz = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let vi = base_vi | tz;
+                            let dx = vx[vi] - px;
+                            let dz = vz[vi] - pz;
+                            let d2 = dx * dx + dz * dz;
+                            let r = f64::from(erange.min(vrange[vi]));
+                            let r2 = r * r;
+                            if d2 <= r2 {
+                                new_w |= 1u64 << tz;
+                                if full_margin {
+                                    // Exact lower bound: r - sqrt(d2) = (r2 - d2)/(r + sqrt(d2)) >= (r2 - d2)/(2r).
+                                    let margin = (r2 - d2) / (2.0 * r);
+                                    if margin < min_margin {
+                                        min_margin = margin;
+                                    }
+                                }
+                            } else if full_margin {
+                                // Exact lower bound: sqrt(d2) - r >= min(r, (d2 - r2)/(3r)).
+                                let margin = if d2 >= 4.0 * r2 {
+                                    r
+                                } else {
+                                    (d2 - r2) / (3.0 * r)
+                                };
+                                if margin < min_margin {
+                                    min_margin = margin;
+                                }
                             }
                         }
                     }

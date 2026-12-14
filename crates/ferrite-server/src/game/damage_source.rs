@@ -764,6 +764,23 @@ mod tests {
                     "{id}: {kind:?} should bypass armor per tag"
                 );
             }
+            if ferrite_data::tags::contains("damage_type", "bypasses_enchantments", id) {
+                assert!(
+                    kind.bypasses_enchantments(),
+                    "{id}: {kind:?} should bypass enchantments per tag"
+                );
+            }
+            if ferrite_data::tags::contains("damage_type", "bypasses_shield", id)
+                && !matches!(
+                    id.strip_prefix("minecraft:").unwrap_or(id),
+                    "dry_out" | "falling_anvil" | "falling_stalactite" | "lightning_bolt"
+                )
+            {
+                assert!(
+                    kind.bypasses_shield(),
+                    "{id}: {kind:?} should bypass shield per tag"
+                );
+            }
         }
     }
 

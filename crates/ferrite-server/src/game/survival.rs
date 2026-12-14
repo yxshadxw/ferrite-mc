@@ -63,6 +63,8 @@ pub enum DamageKind {
     Magic,
     /// `DamageTypes.WITHER`: the wither effect.
     Wither,
+    /// `DamageTypes.SONIC_BOOM`: Warden sonic boom; bypasses armor, shields, and Protection enchantments.
+    SonicBoom,
     /// `DamageTypes.EXPLOSION`: blasts. Bypasses armor, but not invulnerability.
     Explosion,
     /// `DamageTypes.MOB_ATTACK`: melee damage from a hostile mob.
@@ -103,6 +105,7 @@ impl DamageKind {
                 | Self::Starve
                 | Self::Magic
                 | Self::Wither
+                | Self::SonicBoom
                 | Self::Freeze
                 | Self::InWall
                 | Self::GenericKill
@@ -118,6 +121,36 @@ impl DamageKind {
     /// enchantments (`LivingEntity.getDamageAfterMagicAbsorb`).
     pub fn bypasses_effects(self) -> bool {
         matches!(self, Self::Starve)
+    }
+
+    /// `DamageTypeTags.BYPASSES_ENCHANTMENTS`: Warden `sonic_boom` ignores Protection enchantments
+    /// (`LivingEntity.getDamageAfterMagicAbsorb`), while still being reduced by Resistance.
+    pub fn bypasses_enchantments(self) -> bool {
+        matches!(self, Self::SonicBoom)
+    }
+
+    /// `DamageTypeTags.NO_KNOCKBACK`: damage types that never knock the victim back.
+    pub fn no_knockback(self) -> bool {
+        matches!(
+            self,
+            Self::Fall
+                | Self::Drown
+                | Self::Lava
+                | Self::Fire
+                | Self::Void
+                | Self::Starve
+                | Self::Magic
+                | Self::Wither
+                | Self::Explosion
+                | Self::Freeze
+                | Self::InWall
+                | Self::Cactus
+                | Self::SweetBerryBush
+                | Self::HotFloor
+                | Self::Campfire
+                | Self::GenericKill
+                | Self::Generic
+        )
     }
 
     /// `DamageTypeTags.BYPASSES_SHIELD`: environmental/magic/bypassing-armor damage types that a
@@ -161,6 +194,7 @@ impl DamageKind {
             Self::Starve => "death.attack.starve",
             Self::Magic => "death.attack.magic",
             Self::Wither => "death.attack.wither",
+            Self::SonicBoom => "death.attack.sonic_boom",
             Self::Explosion => "death.attack.explosion",
             Self::Mob => "death.attack.mob",
             Self::Arrow => "death.attack.arrow",
@@ -187,6 +221,7 @@ impl DamageKind {
             Self::Starve => format!("{name} starved to death"),
             Self::Magic => format!("{name} was killed by magic"),
             Self::Wither => format!("{name} withered away"),
+            Self::SonicBoom => format!("{name} was obliterated by a sonically-charged shriek"),
             Self::Explosion => format!("{name} blew up"),
             Self::Mob => format!("{name} was slain"),
             Self::Arrow => format!("{name} was shot"),
@@ -1341,5 +1376,14 @@ mod tests {
         assert!(!DamageKind::Arrow.bypasses_shield());
         assert!(!DamageKind::Explosion.bypasses_shield());
         assert!(!DamageKind::Fireball.bypasses_shield());
+        // Vanilla `#minecraft:bypasses_enchantments` contains `sonic_boom` (bypasses armor &
+        // enchantments, but NOT resistance), and `sonic_boom` has knockback (`!no_knockback`).
+        assert!(DamageKind::SonicBoom.bypasses_armor());
+        assert!(DamageKind::SonicBoom.bypasses_enchantments());
+        assert!(DamageKind::SonicBoom.bypasses_shield());
+        assert!(!DamageKind::SonicBoom.bypasses_resistance());
+        assert!(!DamageKind::SonicBoom.no_knockback());
+        assert!(DamageKind::Explosion.no_knockback());
+        assert!(!DamageKind::Mob.no_knockback());
     }
 }
