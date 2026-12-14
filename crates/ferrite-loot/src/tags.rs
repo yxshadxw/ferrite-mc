@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Resolved item tags for one namespace.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ItemTags {
     /// Sorted, de-duplicated item ids per full tag id.
     sets: BTreeMap<String, Vec<String>>,

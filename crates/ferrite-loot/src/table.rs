@@ -136,15 +136,12 @@ impl LootTables {
             .unwrap_or("minecraft")
             .to_owned();
 
+        let tags = ItemTags::load(&base.join("tags/item"), &namespace)?;
         let definitions = Definitions {
             namespace: namespace.clone(),
             predicates: load_predicates(&base.join("predicate"), &namespace)?,
-            tags: ItemTags::load(&base.join("tags/item"), &namespace)?,
-            data: std::sync::Arc::new(GameData::load(
-                &base,
-                &namespace,
-                ItemTags::load(&base.join("tags/item"), &namespace)?,
-            )?),
+            data: std::sync::Arc::new(GameData::load(&base, &namespace, tags.clone())?),
+            tags,
         };
 
         let mut raw = BTreeMap::new();
