@@ -3278,10 +3278,13 @@ pub fn check_despawn(
     peaceful: bool,
     rng: &mut Rng,
 ) -> bool {
-    let Some(mob) = state(store, key).copied() else {
+    let Some(data) = store.data(key) else {
         return false;
     };
-    if mob.is_dead() || !is_mob(store, key) {
+    let Some(mob) = data.mob.as_ref() else {
+        return false;
+    };
+    if mob.is_dead() {
         return false;
     }
     if peaceful {
@@ -3289,10 +3292,7 @@ pub fn check_despawn(
         return mob.kind.is_hostile() && remove(store, key);
     }
     // `Mob.checkDespawn` stops at `isPersistenceRequired`: name tags, leashes and the flag.
-    let named_or_leashed = store
-        .data(key)
-        .is_some_and(|data| data.custom_name.is_some() || mob.leash.is_some());
-    if !mob.despawns || mob.persistent || named_or_leashed {
+    if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
         return false;
     }
     // `Entity.distanceToSqr` is three-dimensional, and the instant-despawn distance is the
@@ -3327,19 +3327,19 @@ pub fn check_despawn_with_nearest_sqr(
     peaceful: bool,
     rng: &mut Rng,
 ) -> bool {
-    let Some(mob) = state(store, key).copied() else {
+    let Some(data) = store.data(key) else {
         return false;
     };
-    if mob.is_dead() || !is_mob(store, key) {
+    let Some(mob) = data.mob.as_ref() else {
+        return false;
+    };
+    if mob.is_dead() {
         return false;
     }
     if peaceful {
         return mob.kind.is_hostile() && remove(store, key);
     }
-    let named_or_leashed = store
-        .data(key)
-        .is_some_and(|data| data.custom_name.is_some() || mob.leash.is_some());
-    if !mob.despawns || mob.persistent || named_or_leashed {
+    if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
         return false;
     }
     let no_despawn = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;

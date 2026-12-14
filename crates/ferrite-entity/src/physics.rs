@@ -314,7 +314,7 @@ pub fn move_entity_with_step(
         }
         if vertical {
             // `Block.updateEntityMovementAfterFallOn`: stop, except on a bouncy block.
-            let living = store.data(key).is_some_and(|data| data.mob.is_some());
+            let living = store.data_slice()[dense].mob.is_some();
             let restitution = if delta.y < 0.0 {
                 landing_restitution(blocks, pos, living)
             } else {

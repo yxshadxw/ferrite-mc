@@ -696,47 +696,52 @@ impl EntityStore {
     /// each record to the owner of [`EntityRecord::chunk`] (Folia: via that region's task
     /// queue); re-inserting a record that came back to this region is harmless.
     pub fn take_crossing(&mut self) -> Vec<EntityRecord> {
-        let leaving: Vec<_> = (0..self.keys.len())
-            .filter(|&i| self.region_section(self.pos[i]) != self.data[i].home)
-            .map(|i| self.keys[i])
-            .collect();
-        leaving
-            .into_iter()
-            .filter_map(|key| self.remove(key))
-            .collect()
+        let mut out = Vec::new();
+        for i in (0..self.keys.len()).rev() {
+            if self.region_section(self.pos[i]) != self.data[i].home {
+                let key = self.keys[i];
+                if let Some(record) = self.remove(key) {
+                    out.push(record);
+                }
+            }
+        }
+        out
     }
 
     /// Like [`Self::take_crossing`], but entities whose destination chunk is still owned by this
     /// region simply update their `home` section in place instead of round-tripping through the
     /// coordinator.
     pub fn take_crossing_outside(&mut self, owned: impl Fn(i32, i32) -> bool) -> Vec<EntityRecord> {
-        let mut leaving = Vec::new();
-        for i in 0..self.keys.len() {
+        let mut out = Vec::new();
+        for i in (0..self.keys.len()).rev() {
             let section = self.region_section(self.pos[i]);
             if section != self.data[i].home {
                 let (cx, cz) = chunk_of(self.pos[i]);
                 if owned(cx, cz) {
                     self.data[i].home = section;
                 } else {
-                    leaving.push(self.keys[i]);
+                    let key = self.keys[i];
+                    if let Some(record) = self.remove(key) {
+                        out.push(record);
+                    }
                 }
             }
         }
-        leaving
-            .into_iter()
-            .filter_map(|key| self.remove(key))
-            .collect()
+        out
     }
 
     /// Removes and returns entities flagged [`Flags::REMOVED`].
     pub fn sweep_removed(&mut self) -> Vec<EntityRecord> {
-        let dead: Vec<_> = (0..self.keys.len())
-            .filter(|&i| self.flags[i].has(Flags::REMOVED))
-            .map(|i| self.keys[i])
-            .collect();
-        dead.into_iter()
-            .filter_map(|key| self.remove(key))
-            .collect()
+        let mut out = Vec::new();
+        for i in (0..self.keys.len()).rev() {
+            if self.flags[i].has(Flags::REMOVED) {
+                let key = self.keys[i];
+                if let Some(record) = self.remove(key) {
+                    out.push(record);
+                }
+            }
+        }
+        out
     }
 
     /// Checks that slots, columns, the id map and the section index agree.

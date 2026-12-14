@@ -1727,6 +1727,7 @@ pub fn tick_full_with_scratch(
         let start_by = start.y.floor() as i32;
         let start_bz = start.z.floor() as i32;
         let bright_now = *monsters_burn
+            && kind.is_bow_skeleton()
             && bright_outside.unwrap_or_else(|| {
                 blocks
                     .brightness(start_bx, start_by + 1, start_bz)
@@ -5226,20 +5227,6 @@ pub fn tick_full_with_scratch(
                 vel.y *= drag;
             }
         }
-        // `SlimeBlock.fallOn` suppresses fall damage; the rebound itself is
-        // `physics::landing_restitution` inside the move.
-        static SLIME_BLOCK: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
-        let slime_block = *SLIME_BLOCK
-            .get_or_init(|| ferrite_data::blocks::default_state("minecraft:slime_block"));
-        let end = store.pos(key).unwrap_or_default();
-        let on_slime_block = on_ground
-            && slime_block.is_some_and(|slime| {
-                blocks.block_state(
-                    end.x.floor() as i32,
-                    (end.y - 0.2).floor() as i32,
-                    end.z.floor() as i32,
-                ) == Some(slime)
-            });
         if on_ground
             && !in_water
             && fall_speed < -0.1
@@ -5254,15 +5241,29 @@ pub fn tick_full_with_scratch(
         store.set_vel(key, vel);
 
         // Fall distance grows while airborne and hurts on the landing tick.
-        let fallen = (start.y - end.y).max(0.0) as f32;
+        let fallen = (start.y - end_pos.y).max(0.0) as f32;
         let Some(state) = mob::state_mut(store, key) else {
             continue;
         };
         if on_ground {
             let distance = state.fall_distance + fallen;
             state.fall_distance = 0.0;
-            if distance > 0.0 && !on_slime_block {
-                mob::apply_fall_damage(store, key, distance);
+            if distance > 0.0 {
+                // `SlimeBlock.fallOn` suppresses fall damage; the rebound itself is
+                // `physics::landing_restitution` inside the move.
+                static SLIME_BLOCK: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+                let slime_block = *SLIME_BLOCK
+                    .get_or_init(|| ferrite_data::blocks::default_state("minecraft:slime_block"));
+                let on_slime_block = slime_block.is_some_and(|slime| {
+                    blocks.block_state(
+                        end_pos.x.floor() as i32,
+                        (end_pos.y - 0.2).floor() as i32,
+                        end_pos.z.floor() as i32,
+                    ) == Some(slime)
+                });
+                if !on_slime_block {
+                    mob::apply_fall_damage(store, key, distance);
+                }
                 // `Creeper.causeFallDamage`: a landing winds the fuse forward.
                 if let Some(state) = mob::state_mut(store, key)
                     && state.kind == MobKind::Creeper

@@ -1264,6 +1264,8 @@ pub struct VisibilityCache {
     used: Vec<bool>,
     by_slot: Vec<(i32, i32)>,
     changed: Vec<usize>,
+    row_dirty_scratch: Vec<bool>,
+    remap_scratch: Vec<usize>,
     /// Whether the last [`Self::refresh`] had to recompute every row from scratch.
     last_full: bool,
     roster_id: u64,
@@ -1292,6 +1294,8 @@ impl Default for VisibilityCache {
             used: Vec::new(),
             by_slot: Vec::new(),
             changed: Vec::new(),
+            row_dirty_scratch: Vec::new(),
+            remap_scratch: Vec::new(),
             last_full: false,
             roster_id: 0,
             roster: Arc::from([]),
@@ -1558,7 +1562,9 @@ impl VisibilityCache {
                     self.by_slot[slot] = chunk;
                 }
             }
-            let mut row_dirty = vec![false; old_rows];
+            let mut row_dirty = std::mem::take(&mut self.row_dirty_scratch);
+            row_dirty.clear();
+            row_dirty.resize(old_rows, false);
             for &vi in &self.changed {
                 let bit = 1u64 << (vi & 63);
                 let word = vi >> 6;
@@ -1595,12 +1601,13 @@ impl VisibilityCache {
                     }
                 }
             }
-            for (slot, dirty) in row_dirty.into_iter().enumerate() {
+            for (slot, dirty) in row_dirty.iter().copied().enumerate() {
                 if dirty {
                     let rev = self.vis.bump_rev();
                     self.vis.revs[slot] = rev;
                 }
             }
+            self.row_dirty_scratch = row_dirty;
         }
         // New rows see every viewer's current set.
         if self.vis.bits.len() > old_rows {
@@ -1618,7 +1625,9 @@ impl VisibilityCache {
         // Forget rows no entity stands in any more; their bits would go stale.
         if self.used.iter().any(|used| !used) {
             self.used.resize(self.vis.bits.len(), true);
-            let mut remap = vec![usize::MAX; self.used.len()];
+            let mut remap = std::mem::take(&mut self.remap_scratch);
+            remap.clear();
+            remap.resize(self.used.len(), usize::MAX);
             let mut kept = Vec::with_capacity(self.used.len());
             let mut kept_revs = Vec::with_capacity(self.used.len());
             let old_bits = std::mem::take(&mut self.vis.bits);
@@ -1641,6 +1650,7 @@ impl VisibilityCache {
                 *slot = to;
                 to != usize::MAX
             });
+            self.remap_scratch = remap;
         }
     }
 }
