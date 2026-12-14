@@ -371,7 +371,7 @@ struct WorkerScratch {
     /// Cached 3x3 spatial-cell neighbor indices for the last observer cell, avoiding 9
     /// `FxHashMap` lookups per observer when many players cluster in the same cell.
     last_cell: Option<(WorldId, i32, i32)>,
-    near_cells: [usize; 9],
+    near_cells: [usize; 25],
     near_cells_len: usize,
     near_total_targets: usize,
     /// Per-observer generation stamp marking targets confirmed in-range during an
@@ -485,7 +485,7 @@ impl Drop for TrackingWorkers {
 }
 
 fn cell_of(p: &TickPlayer) -> (WorldId, i32, i32) {
-    const CELL: f64 = 48.0;
+    const CELL: f64 = 24.0;
     (
         p.world_id,
         (p.pos[0] / CELL).floor() as i32,
@@ -684,8 +684,8 @@ fn run_tracking_chunk(
                 let mut len = 0usize;
                 let mut total = 0usize;
                 let (world_id, cx, cz) = cell_key;
-                for dx in -1..=1 {
-                    for dz in -1..=1 {
+                for dx in -2..=2 {
+                    for dz in -2..=2 {
                         if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
                             scratch.near_cells[len] = ci;
                             len += 1;
@@ -843,8 +843,8 @@ fn run_tracking_chunk(
                 let mut len = 0usize;
                 let mut total = 0usize;
                 let (world_id, cx, cz) = cell_key;
-                for dx in -1..=1 {
-                    for dz in -1..=1 {
+                for dx in -2..=2 {
+                    for dz in -2..=2 {
                         if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
                             scratch.near_cells[len] = ci;
                             len += 1;
@@ -876,7 +876,7 @@ fn run_tracking_chunk(
             let pz = &input.pz;
             let pslot = &input.pslot;
             let obs_slot = observer.slot as usize;
-            let mut bulk_cells = [0usize; 9];
+            let mut bulk_cells = [0usize; 25];
             let mut bulk_len = 0usize;
             for &ci in &scratch.near_cells[..scratch.near_cells_len] {
                 let cell = &input.cells[ci];
@@ -2041,7 +2041,7 @@ impl GlobalRegion {
         let threads = if dense_fast || n_players < 96 {
             1
         } else {
-            n_players.div_ceil(160).clamp(2, max_threads.min(4))
+            n_players.div_ceil(100).clamp(2, max_threads.min(8))
         };
         if threads == 1 {
             run_tracking_chunk(
