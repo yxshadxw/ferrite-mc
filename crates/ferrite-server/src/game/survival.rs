@@ -408,6 +408,8 @@ pub struct Survival {
     pub fall_reset: bool,
     /// The distance and start height of the last landing, for `fall_from_height`.
     pub last_fall: Option<(f64, f64)>,
+    /// Last climbable block or water touched before a fall (`CombatTracker.recordFallLocation`).
+    pub last_fall_location: Option<crate::game::damage_source::FallLocation>,
     /// The explosion that last pushed this player, for `fall_after_explosion`.
     pub explosion_push: Option<&'static str>,
     /// Whether the player holds a spyglass to their eye (`LivingEntity.isUsingItem`).
@@ -500,6 +502,7 @@ impl Default for Survival {
             fall_distance: 0.0,
             fall_reset: false,
             last_fall: None,
+            last_fall_location: None,
             explosion_push: None,
             using_spyglass: false,
             riding_lava: 0.0,

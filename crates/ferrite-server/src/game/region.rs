@@ -5160,29 +5160,41 @@ impl Player {
         // The nether and the end start at y 0, so their void is 64 blocks below that.
         self.survival.void_y = f64::from(self.dimension.min_y()) - 64.0;
         self.survival.void_damage = Some(4.0);
+        let climbable_name = [feet_state, eye_state].iter().find_map(|&id| {
+            (id != 0)
+                .then(|| ferrite_data::blocks::state(id))
+                .flatten()
+                .map(|(name, _)| name)
+                .filter(|name| {
+                    matches!(
+                        *name,
+                        "minecraft:ladder"
+                            | "minecraft:vine"
+                            | "minecraft:scaffolding"
+                            | "minecraft:twisting_vines"
+                            | "minecraft:twisting_vines_plant"
+                            | "minecraft:weeping_vines"
+                            | "minecraft:weeping_vines_plant"
+                            | "minecraft:cave_vines"
+                            | "minecraft:cave_vines_plant"
+                            | "minecraft:cobweb"
+                            | "minecraft:sweet_berry_bush"
+                    )
+                })
+        });
+        if feet_fluid == ferrite_fluid::FluidKind::Water {
+            self.survival.last_fall_location = Some(super::damage_source::FallLocation::Water);
+        } else if let Some(name) = climbable_name
+            && !matches!(name, "minecraft:cobweb" | "minecraft:sweet_berry_bush")
+        {
+            self.survival.last_fall_location =
+                Some(super::damage_source::FallLocation::of_climbable(name));
+        }
         self.survival.fall_reset = feet_fluid == ferrite_fluid::FluidKind::Water
             || self.gliding
             || slow_falling
             || in_powder_snow
-            || [feet_state, eye_state].iter().any(|&id| {
-                id != 0
-                    && ferrite_data::blocks::state(id).is_some_and(|(name, _)| {
-                        matches!(
-                            name,
-                            "minecraft:ladder"
-                                | "minecraft:vine"
-                                | "minecraft:scaffolding"
-                                | "minecraft:twisting_vines"
-                                | "minecraft:twisting_vines_plant"
-                                | "minecraft:weeping_vines"
-                                | "minecraft:weeping_vines_plant"
-                                | "minecraft:cave_vines"
-                                | "minecraft:cave_vines_plant"
-                                | "minecraft:cobweb"
-                                | "minecraft:sweet_berry_bush"
-                        )
-                    })
-            });
+            || climbable_name.is_some();
         let damage = self.survival.environment_tick(
             self.pos,
             self.ground,
@@ -5329,12 +5341,29 @@ impl Player {
                 if slime_safe {
                     continue;
                 }
+                let fall_loc = self.survival.last_fall_location.take();
+                let distance = self
+                    .survival
+                    .last_fall
+                    .map_or(self.survival.fall_distance as f32, |(d, _)| d as f32);
+                let src = super::damage_source::Source::new("minecraft:fall", None, None)
+                    .with_fall(super::damage_source::FallInfo {
+                        distance,
+                        damage: amount,
+                        location: fall_loc,
+                    });
+                let msg = super::damage_source::props("minecraft:fall").map(|props| {
+                    super::damage_source::death_message(&props, &self.name, &src, None)
+                });
+                self.hurt_with_message(kind, amount, msg);
+                continue;
             }
             self.hurt(kind, amount);
         }
         // `fall_from_height` and `fall_after_explosion` fire when a fall ends, with the
         // distance and start height the survival tick just recorded.
         if let Some((distance, start_y)) = self.survival.last_fall.take() {
+            self.survival.last_fall_location = None;
             // Vanilla `FarmBlock.fallOn`: landing from a jump (> 0.5 blocks) tramples farmland to dirt.
             if distance > 0.5
                 && matches!(self.gamemode, 0 | 2)
@@ -36125,5 +36154,40 @@ mod steady_state_skip_tests {
             "non-strict /setblock carved_pumpkin should construct a snow golem"
         );
         assert_eq!(source.block(4, 67, 4), Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fall_from_ladder_uses_ladder_death_message() {
+        use crate::game::damage_source;
+        use crate::game::survival::DamageKind;
+        let source = loaded_source().await;
+        let ctx = bare_context(&source);
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0xFA11_0001u128);
+        let mut player = test_player(uuid, 1, [4.5, 65.0, 4.5], 0, &ctx);
+        player.survival.health = 2.0;
+        player.survival.last_fall_location = Some(damage_source::FallLocation::of_climbable(
+            "minecraft:ladder",
+        ));
+        player.survival.last_fall = Some((6.0, 71.0));
+        let src = damage_source::Source::new("minecraft:fall", None, None).with_fall(
+            damage_source::FallInfo {
+                distance: 6.0,
+                damage: 3.0,
+                location: player.survival.last_fall_location.take(),
+            },
+        );
+        let msg = damage_source::props("minecraft:fall")
+            .map(|props| damage_source::death_message(&props, &player.name, &src, None));
+        assert!(player.hurt_with_message(DamageKind::Fall, 3.0, msg));
+        assert!(player.survival.dead);
+        if damage_source::data_available() {
+            let text = player.survival.death_message.as_deref().unwrap_or("");
+            assert!(
+                text.contains("ladder"),
+                "expected ladder fall death message, got {text:?}"
+            );
+        }
+        region.players.insert(uuid, player);
     }
 }
