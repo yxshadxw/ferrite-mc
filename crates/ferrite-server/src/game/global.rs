@@ -609,6 +609,30 @@ fn emit_spawn(
     }
 }
 
+#[inline]
+fn fill_near_cells(input: &TickInput, scratch: &mut WorkerScratch, cell_key: (WorldId, i32, i32)) {
+    if scratch.last_cell == Some(cell_key) {
+        return;
+    }
+    scratch.last_cell = Some(cell_key);
+    let mut len = 0usize;
+    let mut total = 0usize;
+    let (world_id, cx, cz) = cell_key;
+    for dx in -2..=2 {
+        for dz in -2..=2 {
+            if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
+                scratch.near_cells[len] = ci;
+                len += 1;
+                let c = &input.cells[ci];
+                total += c.ti_end - c.ti_start;
+            }
+        }
+    }
+    scratch.near_cells[..len].sort_unstable();
+    scratch.near_cells_len = len;
+    scratch.near_total_targets = total;
+}
+
 fn run_tracking_chunk(
     input: &TickInput,
     shared_encoder: Option<&FrameEncoder>,
@@ -679,25 +703,7 @@ fn run_tracking_chunk(
             // Static observer: only moved targets in the 3x3 cell neighbourhood can enter,
             // leave, or move.
             let cell_key = cell_of(observer);
-            if scratch.last_cell != Some(cell_key) {
-                scratch.last_cell = Some(cell_key);
-                let mut len = 0usize;
-                let mut total = 0usize;
-                let (world_id, cx, cz) = cell_key;
-                for dx in -2..=2 {
-                    for dz in -2..=2 {
-                        if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
-                            scratch.near_cells[len] = ci;
-                            len += 1;
-                            let c = &input.cells[ci];
-                            total += c.ti_end - c.ti_start;
-                        }
-                    }
-                }
-                scratch.near_cells[..len].sort_unstable();
-                scratch.near_cells_len = len;
-                scratch.near_total_targets = total;
-            }
+            fill_near_cells(input, scratch, cell_key);
             let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
                 seen.len().min(scratch.near_total_targets) * 18
             } else {
@@ -838,25 +844,7 @@ fn run_tracking_chunk(
             );
         } else {
             let cell_key = cell_of(observer);
-            if scratch.last_cell != Some(cell_key) {
-                scratch.last_cell = Some(cell_key);
-                let mut len = 0usize;
-                let mut total = 0usize;
-                let (world_id, cx, cz) = cell_key;
-                for dx in -2..=2 {
-                    for dz in -2..=2 {
-                        if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
-                            scratch.near_cells[len] = ci;
-                            len += 1;
-                            let c = &input.cells[ci];
-                            total += c.ti_end - c.ti_start;
-                        }
-                    }
-                }
-                scratch.near_cells[..len].sort_unstable();
-                scratch.near_cells_len = len;
-                scratch.near_total_targets = total;
-            }
+            fill_near_cells(input, scratch, cell_key);
             let prev_seen_len = seen.len();
             let mut kept_seen = 0usize;
             let reserve_hint = if shared_encoder.is_some() && prev_seen_len >= 8 {
@@ -1808,14 +1796,16 @@ impl GlobalRegion {
     /// Replaces the remembered pose set with the live players. The map keeps its capacity, so
     /// this is allocation-free after the first full pass.
     fn remember_poses(&mut self) {
-        self.last_poses.fill(None);
+        let n = self.tick_input.players.len();
         if self.last_poses.len() < self.next_slot as usize {
             self.last_poses.resize(self.next_slot as usize, None);
+        } else if self.last_pose_count != n {
+            self.last_poses.fill(None);
         }
-        for p in self.players.values() {
+        for p in &self.tick_input.players {
             self.last_poses[p.slot as usize] = Some(TrackedPose::from(p));
         }
-        self.last_pose_count = self.players.len();
+        self.last_pose_count = n;
     }
 
     pub fn tick(&mut self) {
