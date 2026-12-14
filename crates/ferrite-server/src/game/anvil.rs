@@ -1093,13 +1093,19 @@ impl AnvilChunkSource {
     fn open_sky_light(&self, x: i32, y: i32, z: i32) -> Option<u8> {
         let min_y = self.dimension.min_y();
         let max_y = min_y + self.dimension.height() - 1;
-        for scan in y.clamp(min_y, max_y)..=max_y {
-            let state = self.block(x, scan, z)?;
-            if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
-                return Some(0);
+        let lx = x.rem_euclid(16) as u8;
+        let lz = z.rem_euclid(16) as u8;
+        let start = y.clamp(min_y, max_y);
+        self.with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
+            for scan in start..=max_y {
+                let state = chunk.block(lx, scan, lz)?;
+                if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
+                    return Some(0);
+                }
             }
-        }
-        Some(15)
+            Some(15)
+        })
+        .flatten()
     }
     /// The biome name at a block, from the chunk's biome cells. The flat test world has no
     /// biome source and reports its generated plains column.
@@ -1278,14 +1284,19 @@ impl AnvilChunkSource {
     }
     /// The highest non-air block in a loaded column.
     pub fn highest_block_y(&self, x: i32, z: i32) -> Option<i32> {
-        self.block(x, 0, z)?;
-        for y in (-64..=319).rev() {
-            let state = self.block(x, y, z)?;
-            if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
-                return Some(y);
+        let lx = x.rem_euclid(16) as u8;
+        let lz = z.rem_euclid(16) as u8;
+        self.with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
+            for y in (-64..=319).rev() {
+                if let Some(state) = chunk.block(lx, y, lz)
+                    && let Ok(id) = u16::try_from(state)
+                    && !ferrite_data::block_props::get(id).is_air
+                {
+                    return y;
+                }
             }
-        }
-        Some(-64)
+            -64
+        })
     }
     /// The block entity at a block, when its chunk is loaded and has one.
     pub fn block_entity(&self, x: i32, y: i32, z: i32) -> Option<ferrite_world::BlockEntity> {
@@ -2156,7 +2167,7 @@ impl AnvilChunkSource {
                         }
                     };
                     let hint = self.biome_hint.load(Ordering::Relaxed);
-                    let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                    let now = self.clock.load(Ordering::Relaxed);
                     shard.entries.insert(
                         (x, z),
                         Entry::Ready(
@@ -2351,7 +2362,7 @@ impl AnvilChunkSource {
                                         )?
                                     }
                                 };
-                                let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                                let now = self.clock.load(Ordering::Relaxed);
                                 shard.entries.insert(
                                     (x, z),
                                     Entry::Ready(
@@ -2557,7 +2568,7 @@ impl AnvilChunkSource {
                                     )?
                                 }
                             };
-                            let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                            let now = self.clock.load(Ordering::Relaxed);
                             shard.entries.insert(
                                 (x, z),
                                 Entry::Ready(
@@ -2994,7 +3005,7 @@ impl AnvilChunkSource {
                 } else {
                     for &(ord, key) in misses.iter() {
                         let mut shard = self.shard(key.0, key.1).write();
-                        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                        let now = self.clock.load(Ordering::Relaxed);
                         if shard.dirty.contains_key(&key) {
                             batch_hits += 1;
                             any_ready = true;
@@ -3174,7 +3185,7 @@ impl AnvilChunkSource {
         // Fast path: shared read lock for cache hits and already-pending loads.
         {
             let shard = shard_lock.read();
-            let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = self.clock.load(Ordering::Relaxed);
             if let Some(dirty) = shard.dirty.get(&key) {
                 if let Some(frame) = &dirty.frame {
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);

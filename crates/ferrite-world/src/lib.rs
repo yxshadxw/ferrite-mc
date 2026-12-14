@@ -151,11 +151,11 @@ fn count_state(
 fn pack_lut_runs<const PER: usize>(
     data: &mut [u64],
     states: &[u16],
-    lut: &[(u32, u8); 64],
+    lut: &[(u32, u8); 256],
     bits: usize,
 ) {
     debug_assert_eq!(PER, 64 / bits);
-    let index = |s: u16| u64::from(lut[(usize::from(s).wrapping_mul(0x9e37) >> 10) & 63].1);
+    let index = |s: u16| u64::from(lut[(usize::from(s).wrapping_mul(0x9e37) >> 8) & 255].1);
     let (chunks, tail) = states.as_chunks::<PER>();
     let mut prev: Option<(&[u16; PER], u64)> = None;
     for (dst, chunk) in data.iter_mut().zip(chunks) {
@@ -312,11 +312,11 @@ impl PalettedContainer {
             // pack all 4,096 blocks with O(1) table lookup and zero per-block search branches.
             // `u32::MAX` is not a representable state id, unlike `u16::MAX`, so the
             // empty marker can never collide with a real entry.
-            let mut lut = [(u32::MAX, 0u8); 64];
+            let mut lut = [(u32::MAX, 0u8); 256];
             let mut lut_ok = counts_u16.len() <= 32;
             if lut_ok {
                 for (idx, &(s, _)) in counts_u16.iter().enumerate() {
-                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 10) & 63;
+                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 8) & 255;
                     if lut[h].0 != u32::MAX {
                         lut_ok = false;
                         break;
@@ -340,7 +340,7 @@ impl PalettedContainer {
                 let mut lane = 0usize;
                 let mut word = 0u64;
                 for &s in states {
-                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 10) & 63;
+                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 8) & 255;
                     let raw = u64::from(lut[h].1);
                     word |= raw << (lane * usize::from(bits));
                     lane += 1;
