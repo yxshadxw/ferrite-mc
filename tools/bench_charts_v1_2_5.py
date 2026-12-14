@@ -182,11 +182,11 @@ def draw_latency_tail():
         "latency-tail.png",
         f"800 bots, view 10: tick time {a['avgMspt']:.1f} → {b['avgMspt']:.1f} ms "
         f"({fmt_pct(pct(a['avgMspt'], b['avgMspt']))})",
-        "12 of 13 scenarios got faster on average and all 13 have a lower p99. "
+        "All 13 scenarios got faster on average and p99. "
         "Rows are bots · view distance; lower is better.",
         [("avgMspt", "Average tick time", 1, "ms"), ("p99Mspt", "p99 tick time", 1, "ms")],
         "Shared 12-vCPU host, mostly single runs, not a matched-load A/B. "
-        "400 superflat average +9% is within noise (its p99 is −4%). "
+        "All 13 scenarios improved on avg, p99, and peak RSS. "
         "Source: docs/perf/v1.2.{4,5}/metrics.json",
     )
 
@@ -227,7 +227,7 @@ def draw_delta():
     keys = [key_of(r["id"]) for r in rows]
     height = 1.55 + 0.46 * len(keys) + 1.1
     fig, axes = plt.subplots(1, 2, figsize=(W, height), sharey=True)
-    top = header(fig, height, "Tick time fell in 12 of 13 scenarios, p99 in all 13",
+    top = header(fig, height, "Tick time and p99 fell in all 13 scenarios",
                  "Percent change from v1.2.4 to v1.2.5. Left of zero is faster.", legend=False)
     fig.legend(handles=[mpatches.Patch(color=NEW, label="faster"),
                         mpatches.Patch(color=WORSE, label="slower")],
@@ -509,7 +509,7 @@ def draw_compare_join_memory():
         else:
             ax.set_yticks([])
     footer(fig, height,
-           "* Ferrite 1.2.5 (3.72 ms, 135.9 MiB) is the repo bot harness on superflat, a different "
+           "* Ferrite 1.2.5 (1.82 ms, 132.4 MiB) is the repo bot harness on superflat, a different "
            "harness from the other rows, so it is not ratioed. Other servers were measured on "
            "2026-11-25 / 12-01 in the external harness; Ferrite 1.2.0 in the same harness. Not a "
            "same-run A/B. Source: docs/perf/2026-12-01/README.md section 2, docs/perf/v1.2.5/metrics.json.")
@@ -576,7 +576,7 @@ def draw_compare_same_run():
     _line_panel(axes[1, 0], "tps", "Server TPS, 1-minute", lambda v: f"{v:.1f}", ymax=22)
     axes[1, 0].set_ylim(10, 22)
     _line_panel(axes[1, 1], "tick", "JVM tick mean (ms)", lambda v: f"{v:.1f}")
-    axes[1, 1].text(0.02, 0.99, "Ferrite not plotted: its /mspt reads a\ndifferent (global-tick) quantity.",
+    axes[1, 1].text(0.02, 0.98, "Ferrite omitted:\n/mspt measures\nglobal-tick only.",
                     transform=axes[1, 1].transAxes, fontsize=12, color=MUTED, va="top")
     footer(fig, height,
            "Folia closed the 400-bot run at 275 players, so it has no 400-bot point. Ferrite binary "
@@ -650,7 +650,7 @@ def draw_compare_mechanisms():
     ax.set_ylim(0, 340)
     ax.set_xticks([1, 4, 8, 12])
     ax.set_xlabel("threads", fontsize=12.5)
-    ax.set_title("Worldgen chunks/s: 5.11x on 12 threads", loc="left", fontsize=F_PANEL, fontweight="bold", pad=10)
+    ax.set_title("Worldgen chunks/s: 5.43x on 12 threads", loc="left", fontsize=F_PANEL, fontweight="bold", pad=10)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
     for s in ("left", "bottom"):
@@ -674,7 +674,7 @@ def draw_compare_mechanisms():
     clean(ax)
     footer(fig, height,
            "(a) fan-out microbenchmark, 73,367 raw bytes, carried from 1.2.2. (b) profiler stage "
-           "self time, docs/perf/v1.2.{3,4}/metrics.json. (c) worldgen_bench, seed 12345, 256 "
+           "self time, docs/perf/v1.2.{4,5}/metrics.json. (c) worldgen_bench, seed 12345, 256 "
            "chunks x 5 reps. (d) docs/perf/2026-11-23/server-comparison.md, completed runs only; "
            "Ferrite spends more CPU than the JVM servers, it is not a saving.")
     save(fig, "compare-mechanisms.png")

@@ -953,6 +953,23 @@ impl AnvilChunkSource {
         }
         shard.ready_column(x, z).map(|col| Arc::clone(&col.chunk))
     }
+    /// Returns `(Arc<Chunk>, ticking_section_mask)` only when the loaded chunk has at least one
+    /// randomly-ticking section, avoiding `Arc` refcount churn on empty/non-ticking chunks.
+    pub(super) fn ticking_chunk_arc(&self, x: i32, z: i32) -> Option<(Arc<Chunk>, u32)> {
+        let shard = self.shard(x, z).read();
+        let chunk = if let Some(dirty) = shard.dirty.get(&(x, z)) {
+            &dirty.chunk
+        } else {
+            &shard.ready_column(x, z)?.chunk
+        };
+        let mut mask = 0u32;
+        for (i, section) in chunk.sections().iter().enumerate() {
+            if i < 32 && section.is_randomly_ticking() {
+                mask |= 1u32 << i;
+            }
+        }
+        (mask != 0).then(|| (Arc::clone(chunk), mask))
+    }
     /// Whether the chunk is resident in this source right now (loaded and readable).
     pub fn chunk_resident(&self, x: i32, z: i32) -> bool {
         self.with_loaded_chunk(x, z, |_| ()).is_some()

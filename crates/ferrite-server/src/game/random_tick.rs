@@ -8,6 +8,7 @@ use super::{
 use ferrite_entity::Rng;
 use ferrite_fluid::FluidWorld;
 use ferrite_region::ChunkPos;
+#[cfg(test)]
 use ferrite_world::Chunk;
 use std::{
     collections::{HashMap, HashSet},
@@ -1782,6 +1783,7 @@ fn handlers() -> &'static [Option<Handler>] {
     })
 }
 // Collect base Y coordinates of sections that contain randomly-ticking blocks.
+#[cfg(test)]
 fn ticking_sections(chunk: &Chunk, out: &mut Vec<i32>) {
     out.clear();
     out.extend(
@@ -1796,6 +1798,7 @@ fn ticking_sections(chunk: &Chunk, out: &mut Vec<i32>) {
             }),
     );
 }
+#[cfg(test)]
 fn sample_positions(
     sections: &[i32],
     cx: i32,
@@ -1906,8 +1909,8 @@ impl RandomTicks {
             &mut self.rng,
         );
         let mut turtle_eggs = Vec::new();
-        let mut sections = Vec::with_capacity(24);
         if speed > 0 {
+            let handlers_lut = handlers();
             for chunk in held.keys() {
                 // Chunks outside the simulation distance are loaded but frozen.
                 if ticking.is_some_and(|ticking| !ticking.contains(chunk)) {
@@ -1925,48 +1928,56 @@ impl RandomTicks {
                         );
                     }
                 }
-                let Some(mut chunk_arc) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) else {
+                let Some((mut chunk_arc, mut mask)) = source.ticking_chunk_arc(chunk.0, chunk.1)
+                else {
                     continue;
                 };
-                ticking_sections(&chunk_arc, &mut sections);
-                if sections.is_empty() {
-                    continue;
-                }
                 let mut seen_gen = world.fluid.write_gen();
+                let min_y = chunk_arc.min_y();
+                let base_x = chunk.0 * 16;
+                let base_z = chunk.1 * 16;
                 // Sample and dispatch immediately: handler RNG draws precede the next position draw.
-                let rng = std::cell::RefCell::new(&mut self.rng);
-                sample_positions(
-                    &sections,
-                    chunk.0,
-                    chunk.1,
-                    speed,
-                    || rng.borrow_mut().next_int(4096) as usize,
-                    |pos| {
+                while mask != 0 {
+                    let sec_idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let base_y = min_y + sec_idx as i32 * 16;
+                    for _ in 0..speed {
+                        let index = self.rng.next_int(4096) as usize;
                         if world.fluid.write_gen() != seen_gen {
                             if let Some(fresh) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) {
                                 chunk_arc = fresh;
                             }
                             seen_gen = world.fluid.write_gen();
                         }
-                        let Some(state) =
-                            chunk_arc.block((pos.0 & 15) as u8, pos.1, (pos.2 & 15) as u8)
+                        let Some(state) = chunk_arc
+                            .sections()
+                            .get(sec_idx)
+                            .and_then(|s| s.blocks().get(index))
                         else {
-                            return;
+                            continue;
                         };
                         let Ok(id) = u16::try_from(state) else {
-                            return;
+                            continue;
                         };
                         if usize::from(id) >= ferrite_data::block_props::STATE_COUNT {
-                            return;
+                            continue;
                         }
                         let props = ferrite_data::block_props::get(id);
+                        if !props.randomly_ticking && props.fluid.is_none() {
+                            continue;
+                        }
+                        let pos = (
+                            base_x + (index & 15) as i32,
+                            base_y + ((index >> 8) & 15) as i32,
+                            base_z + ((index >> 4) & 15) as i32,
+                        );
                         if props.randomly_ticking && ferrite_entity::turtle::egg_props(id).is_some()
                         {
                             // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
                             use ferrite_entity::turtle::HatchStep;
                             match ferrite_entity::turtle::hatch_tick(
                                 id,
-                                &mut rng.borrow_mut(),
+                                &mut self.rng,
                                 turtle_hatch_chance,
                             ) {
                                 HatchStep::None => {}
@@ -1985,9 +1996,9 @@ impl RandomTicks {
                             }
                         } else if props.randomly_ticking
                             && let Some(handler) =
-                                handlers().get(usize::from(id)).copied().flatten()
+                                handlers_lut.get(usize::from(id)).copied().flatten()
                         {
-                            handler(&mut world, pos, state, &mut rng.borrow_mut());
+                            handler(&mut world, pos, state, &mut self.rng);
                         }
                         // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
                         if matches!(
@@ -1999,10 +2010,10 @@ impl RandomTicks {
                                 _
                             ))
                         ) {
-                            lava_tick(&mut world, pos, &mut rng.borrow_mut(), fire);
+                            lava_tick(&mut world, pos, &mut self.rng, fire);
                         }
-                    },
-                );
+                    }
+                }
             }
         }
         let requests = std::mem::take(&mut world.tree_requests);

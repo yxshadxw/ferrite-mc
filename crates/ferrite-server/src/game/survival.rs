@@ -120,6 +120,16 @@ impl DamageKind {
         matches!(self, Self::Starve)
     }
 
+    /// `DamageTypeTags.BYPASSES_SHIELD`: environmental/magic/bypassing-armor damage types that a
+    /// raised shield cannot block (vanilla 26.3 `#minecraft:bypasses_shield`).
+    pub fn bypasses_shield(self) -> bool {
+        self.bypasses_armor()
+            || matches!(
+                self,
+                Self::Cactus | Self::Campfire | Self::HotFloor | Self::Lava | Self::SweetBerryBush
+            )
+    }
+
     /// `DamageTypeTags.IS_FIRE`: blocked by the fire resistance effect (vanilla 26.3 includes
     /// `in_fire`, `campfire`, `on_fire`, `lava`, `hot_floor`, and `fireball`).
     pub fn is_fire(self) -> bool {
@@ -1319,5 +1329,17 @@ mod tests {
         // Vanilla `#minecraft:bypasses_effects` contains `starve`.
         assert!(DamageKind::Starve.bypasses_effects());
         assert!(!DamageKind::Mob.bypasses_effects());
+        // Vanilla `#minecraft:bypasses_shield` includes `#bypasses_armor` plus cactus, campfire,
+        // hot_floor, lava, and sweet_berry_bush, while mob/arrow/explosion/fireball are blockable.
+        assert!(DamageKind::Cactus.bypasses_shield());
+        assert!(DamageKind::Campfire.bypasses_shield());
+        assert!(DamageKind::HotFloor.bypasses_shield());
+        assert!(DamageKind::Lava.bypasses_shield());
+        assert!(DamageKind::SweetBerryBush.bypasses_shield());
+        assert!(DamageKind::Fall.bypasses_shield());
+        assert!(!DamageKind::Mob.bypasses_shield());
+        assert!(!DamageKind::Arrow.bypasses_shield());
+        assert!(!DamageKind::Explosion.bypasses_shield());
+        assert!(!DamageKind::Fireball.bypasses_shield());
     }
 }

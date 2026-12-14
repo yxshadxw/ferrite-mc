@@ -149,7 +149,7 @@ cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-
 ### 시나리오별 틱 시간
 
 <p align="center">
-  <img src="docs/perf/v1.2.5/latency-tail.png" alt="13개 시나리오의 평균·p99 틱 시간, v1.2.3 대 v1.2.4: 800봇 view 10이 31.4 ms에서 19.7 ms로" width="100%">
+  <img src="docs/perf/v1.2.5/latency-tail.png" alt="13개 시나리오의 평균·p99 틱 시간, v1.2.4 대 v1.2.5: 800봇 view 10이 19.7 ms에서 12.5 ms로" width="100%">
 </p>
 
 *13개 중 12개 시나리오의 틱 시간이, 13개 모두의 p99가 줄었습니다. 400봇 Superflat 평균(+9%)은 노이즈 범위입니다.*
@@ -165,7 +165,7 @@ cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-
 ### 시간이 쓰이는 곳
 
 <p align="center">
-  <img src="docs/perf/v1.2.5/bench-stages.png" alt="800봇 view 10의 리전 틱당 단계별 시간, v1.2.3 대 v1.2.4" width="100%">
+  <img src="docs/perf/v1.2.5/bench-stages.png" alt="800봇 view 10의 리전 틱당 단계별 시간, v1.2.4 대 v1.2.5" width="100%">
 </p>
 
 *리전 틱당 절감분은 대부분 엔티티 추적, 엔티티 틱, 유체, 중력/레드스톤 단계에서 나왔고, 플레이어 단계는 5% 느려졌습니다.*
@@ -173,7 +173,7 @@ cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-
 ### 월드젠
 
 <p align="center">
-  <img src="docs/perf/v1.2.5/bench-worldgen.png" alt="오버월드 월드젠 스레드 스케일링과 차원별 초당 청크, v1.2.3 대 v1.2.4" width="100%">
+  <img src="docs/perf/v1.2.5/bench-worldgen.png" alt="오버월드 월드젠 스레드 스케일링과 차원별 초당 청크, v1.2.4 대 v1.2.5" width="100%">
 </p>
 
 *오버월드 처리량은 12스레드에서 27% 늘었고(1스레드 대비 5.11×), 엔드는 이번 측정에서 1.2.3보다 13% 느리며, 1,000 chunks/s 목표는 달성하지 못했습니다.*

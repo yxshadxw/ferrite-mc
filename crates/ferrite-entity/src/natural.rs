@@ -178,6 +178,12 @@ struct SpawnState {
     /// Indices into `players` whose per-player count for a category has reached `category.cap()`.
     /// `local_ok` only needs to test capped players, making it O(1) whenever no player is capped.
     capped: [Vec<usize>; 7],
+    all_capped: [bool; 7],
+    /// Player XZ bounding box for O(1) chunk-vs-players distance culling.
+    p_min_x: f64,
+    p_max_x: f64,
+    p_min_z: f64,
+    p_max_z: f64,
     charges: Option<Vec<([i32; 3], f64)>>,
 }
 
@@ -233,6 +239,11 @@ impl SpawnState {
                 global,
                 local: Vec::new(),
                 capped: std::array::from_fn(|_| Vec::new()),
+                all_capped: [false; 7],
+                p_min_x: f64::INFINITY,
+                p_max_x: f64::NEG_INFINITY,
+                p_min_z: f64::INFINITY,
+                p_max_z: f64::NEG_INFINITY,
                 charges: None,
             },
             by_chunk,
@@ -245,9 +256,51 @@ impl SpawnState {
         by_chunk: &ferrite_math::fx::FxMap<(i32, i32), [usize; 7]>,
     ) {
         self.local.resize(players.len(), [0; 7]);
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in players {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_z = min_z.min(p.z);
+            max_z = max_z.max(p.z);
+        }
+        self.p_min_x = min_x;
+        self.p_max_x = max_x;
+        self.p_min_z = min_z;
+        self.p_max_z = max_z;
+        let mut all_counts = [0usize; 7];
         for (&(cx, cz), counts) in by_chunk {
             let chunk_x = f64::from(cx * 16 + 8);
             let chunk_z = f64::from(cz * 16 + 8);
+            let near_dx = if chunk_x < min_x {
+                min_x - chunk_x
+            } else if chunk_x > max_x {
+                chunk_x - max_x
+            } else {
+                0.0
+            };
+            let near_dz = if chunk_z < min_z {
+                min_z - chunk_z
+            } else if chunk_z > max_z {
+                chunk_z - max_z
+            } else {
+                0.0
+            };
+            if near_dx * near_dx + near_dz * near_dz >= CLOSE_ENOUGH_SQ {
+                continue;
+            }
+            let far_dx = (chunk_x - min_x).abs().max((chunk_x - max_x).abs());
+            let far_dz = (chunk_z - min_z).abs().max((chunk_z - max_z).abs());
+            if far_dx * far_dx + far_dz * far_dz < CLOSE_ENOUGH_SQ {
+                for ci in 0..7 {
+                    all_counts[ci] += counts[ci];
+                }
+                continue;
+            }
             for (player, local_counts) in players.iter().zip(self.local.iter_mut()) {
                 let dx = player.x - chunk_x;
                 let dz = player.z - chunk_z;
@@ -258,13 +311,23 @@ impl SpawnState {
                 }
             }
         }
-        for (pi, local_counts) in self.local.iter().enumerate() {
+        let has_all = all_counts.iter().any(|&c| c > 0);
+        for (pi, local_counts) in self.local.iter_mut().enumerate() {
+            if has_all {
+                for ci in 0..7 {
+                    local_counts[ci] += all_counts[ci];
+                }
+            }
             for cat in Category::ALL {
                 let ci = cat.index();
                 if local_counts[ci] >= cat.cap() {
                     self.capped[ci].push(pi);
                 }
             }
+        }
+        let n = players.len();
+        for ci in 0..7 {
+            self.all_capped[ci] = n > 0 && self.capped[ci].len() == n;
         }
     }
 
@@ -281,6 +344,9 @@ impl SpawnState {
                 }
             }
         }
+        if !players.is_empty() && self.capped[ci].len() == players.len() {
+            self.all_capped[ci] = true;
+        }
     }
 
     /// `canSpawnForCategoryGlobal`.
@@ -291,9 +357,40 @@ impl SpawnState {
 
     /// `canSpawnForCategoryLocal`: every player near the chunk is under the per-player cap.
     fn local_ok(&self, players: &[Vec3], category: Category, cx: i32, cz: i32) -> bool {
-        let capped = &self.capped[category.index()];
+        let ci = category.index();
+        let capped = &self.capped[ci];
         if capped.is_empty() {
             return true;
+        }
+        let chunk_x = f64::from(cx * 16 + 8);
+        let chunk_z = f64::from(cz * 16 + 8);
+        let near_dx = if chunk_x < self.p_min_x {
+            self.p_min_x - chunk_x
+        } else if chunk_x > self.p_max_x {
+            chunk_x - self.p_max_x
+        } else {
+            0.0
+        };
+        let near_dz = if chunk_z < self.p_min_z {
+            self.p_min_z - chunk_z
+        } else if chunk_z > self.p_max_z {
+            chunk_z - self.p_max_z
+        } else {
+            0.0
+        };
+        if near_dx * near_dx + near_dz * near_dz >= CLOSE_ENOUGH_SQ {
+            return true;
+        }
+        if self.all_capped[ci] {
+            let far_dx = (chunk_x - self.p_min_x)
+                .abs()
+                .max((chunk_x - self.p_max_x).abs());
+            let far_dz = (chunk_z - self.p_min_z)
+                .abs()
+                .max((chunk_z - self.p_max_z).abs());
+            if far_dx * far_dx + far_dz * far_dz < CLOSE_ENOUGH_SQ {
+                return false;
+            }
         }
         !capped.iter().any(|&pi| player_close(&players[pi], cx, cz))
     }
@@ -1077,16 +1174,20 @@ pub fn spawn_pass(
 
 impl<E: SpawnEnv> Cycle<'_, E> {
     fn nearest_player_sq(&self, x: f64, y: f64, z: f64) -> Option<f64> {
-        self.params
-            .players
-            .iter()
-            .map(|p| {
-                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
-                dx * dx + dy * dy + dz * dz
-            })
-            .fold(None, |best: Option<f64>, d| {
-                Some(best.map_or(d, |b| b.min(d)))
-            })
+        // `right_distance` immediately rejects any point within 24 blocks of a player; short-circuit
+        // as soon as one is found instead of scanning hundreds of remaining players.
+        let mut best = f64::INFINITY;
+        for p in self.params.players {
+            let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+            let d = dx * dx + dy * dy + dz * dz;
+            if d <= 24.0 * 24.0 {
+                return Some(d);
+            }
+            if d < best {
+                best = d;
+            }
+        }
+        best.is_finite().then_some(best)
     }
 
     fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<Vec<SpawnEntry>> {

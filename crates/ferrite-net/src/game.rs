@@ -3,7 +3,6 @@ use ferrite_protocol::{
     packets::{login::Property, play::*},
 };
 use parking_lot::Mutex;
-use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -317,6 +316,7 @@ struct Chan {
     senders: AtomicUsize,
     notify: Notify,
     overflow: AtomicBool,
+    has_items: AtomicBool,
 }
 impl Chan {
     #[inline]
@@ -356,8 +356,9 @@ impl Drop for OutboundSender {
 #[derive(Debug)]
 pub struct OutboundReceiver {
     chan: Arc<Chan>,
-    /// Messages already moved out of the shared queue, oldest first.
-    local: VecDeque<Outbound>,
+    /// Messages already swapped out of the shared queue, oldest first, consumed via `local_head`.
+    local: Vec<Outbound>,
+    local_head: usize,
 }
 impl Drop for OutboundReceiver {
     fn drop(&mut self) {
@@ -400,6 +401,7 @@ impl OutboundSender {
             senders: AtomicUsize::new(1),
             notify: Notify::new(),
             overflow: AtomicBool::new(false),
+            has_items: AtomicBool::new(false),
         });
         (
             Self {
@@ -407,7 +409,8 @@ impl OutboundSender {
             },
             OutboundReceiver {
                 chan,
-                local: VecDeque::new(),
+                local: Vec::new(),
+                local_head: 0,
             },
         )
     }
@@ -430,6 +433,7 @@ impl OutboundSender {
             let first = !chan.overflow.swap(true, Ordering::AcqRel);
             let wake = first && {
                 inner.queue.push(Outbound::Overflow);
+                chan.has_items.store(true, Ordering::Release);
                 std::mem::replace(&mut inner.wait, CONSUMER_RUNNING) != CONSUMER_RUNNING
             };
             drop(inner);
@@ -440,6 +444,7 @@ impl OutboundSender {
         }
         inner.bytes += size;
         inner.queue.push(msg);
+        chan.has_items.store(true, Ordering::Release);
         let wake = match inner.wait {
             CONSUMER_RUNNING => false,
             CONSUMER_WAIT_URGENT if !urgent => false,
@@ -471,11 +476,22 @@ enum Poll {
     Wait,
 }
 impl OutboundReceiver {
-    /// Moves everything producers queued into `local`, refunding the whole byte budget. With
-    /// `park` set, an empty queue also registers the consumer for a wake-up under the same lock.
+    /// Swaps everything producers queued into `local` in O(1), refunding the whole byte budget.
+    /// With `park` set, an empty queue also registers the consumer for a wake-up under the same
+    /// lock. Non-blocking `try_recv` (`park == CONSUMER_RUNNING`) skips the mutex completely when
+    /// `has_items` is false.
     fn poll(&mut self, park: u8) -> Poll {
-        if let Some(msg) = self.local.pop_front() {
+        if self.local_head < self.local.len() {
+            let msg = std::mem::replace(&mut self.local[self.local_head], Outbound::Overflow);
+            self.local_head += 1;
+            if self.local_head == self.local.len() {
+                self.local.clear();
+                self.local_head = 0;
+            }
             return Poll::Message(msg);
+        }
+        if park == CONSUMER_RUNNING && !self.chan.has_items.load(Ordering::Acquire) {
+            return Poll::Wait;
         }
         let mut inner = self.chan.lock();
         if inner.queue.is_empty() {
@@ -489,12 +505,16 @@ impl OutboundReceiver {
         }
         inner.bytes = 0;
         inner.wait = CONSUMER_RUNNING;
-        self.local.extend(inner.queue.drain(..));
+        self.chan.has_items.store(false, Ordering::Release);
+        std::mem::swap(&mut self.local, &mut inner.queue);
         drop(inner);
-        match self.local.pop_front() {
-            Some(msg) => Poll::Message(msg),
-            None => Poll::Wait,
+        let msg = std::mem::replace(&mut self.local[0], Outbound::Overflow);
+        self.local_head = 1;
+        if self.local_head == self.local.len() {
+            self.local.clear();
+            self.local_head = 0;
         }
+        Poll::Message(msg)
     }
     pub async fn recv(&mut self) -> Option<Outbound> {
         loop {
@@ -543,8 +563,10 @@ impl OutboundReceiver {
     /// Drop every queued packet and refund its budget. Used once the connection is closing.
     pub fn discard(&mut self) {
         self.local.clear();
+        self.local_head = 0;
         let mut inner = self.chan.lock();
         inner.bytes = 0;
+        self.chan.has_items.store(false, Ordering::Release);
         let queue = std::mem::take(&mut inner.queue);
         drop(inner);
         drop(queue);

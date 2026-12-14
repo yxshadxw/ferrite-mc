@@ -17407,7 +17407,7 @@ impl Region {
         let Some(p) = self.players.get_mut(&uuid) else {
             return;
         };
-        if p.blocks_damage_from([from.x, from.y, from.z]) {
+        if !kind.bypasses_shield() && p.blocks_damage_from([from.x, from.y, from.z]) {
             // A blocked hit costs no health: the shield is disabled for its cooldown and the
             // attacker is knocked back (`LivingEntity.blockUsingShield`).
             p.shield_disabled = 5;
