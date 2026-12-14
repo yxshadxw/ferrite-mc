@@ -18561,8 +18561,49 @@ impl Region {
             read: &blocks,
             world,
         };
-        ferrite_entity::falling::tick_falling_blocks(&mut self.entities, &mut adapter, -64, 320);
+        let mut landed = Vec::new();
+        ferrite_entity::falling::tick_falling_blocks_into(
+            &mut self.entities,
+            &mut adapter,
+            -64,
+            320,
+            &mut landed,
+        );
         adapter.world.flush_updates();
+        for hit in landed {
+            let Some((name, _)) = ferrite_data::blocks::state(hit.state) else {
+                continue;
+            };
+            let per_block = match name {
+                "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil" => {
+                    2.0_f32
+                }
+                "minecraft:pointed_dripstone" => 6.0_f32,
+                _ => continue,
+            };
+            let dist = (hit.fall_distance - 1.0).ceil();
+            if dist <= 0.0 {
+                continue;
+            }
+            let damage = (dist * per_block).min(40.0);
+            let min_x = hit.pos.x - 0.49;
+            let max_x = hit.pos.x + 0.49;
+            let min_y = hit.pos.y;
+            let max_y = hit.pos.y + 0.98;
+            let min_z = hit.pos.z - 0.49;
+            let max_z = hit.pos.z + 0.49;
+            for p in self.players.values_mut() {
+                if p.pos[0] + 0.3 > min_x
+                    && p.pos[0] - 0.3 < max_x
+                    && p.pos[1] + 1.8 > min_y
+                    && p.pos[1] < max_y
+                    && p.pos[2] + 0.3 > min_z
+                    && p.pos[2] - 0.3 < max_z
+                {
+                    p.hurt(DamageKind::FallingBlock, damage);
+                }
+            }
+        }
     }
     /// Spawns the loot of the blocks a player broke in survival as item entities.
     fn drop_broken_blocks(&mut self, p: &mut Player, ctx: &TickContext, block_drops: bool) {
@@ -36189,5 +36230,36 @@ mod steady_state_skip_tests {
             );
         }
         region.players.insert(uuid, player);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn falling_anvil_damages_player_with_falling_block_damage() {
+        let source = loaded_source().await;
+        let stone = u32::from(ferrite_data::blocks::default_state("minecraft:stone").unwrap());
+        let air = u32::from(ferrite_data::blocks::default_state("minecraft:air").unwrap());
+        let anvil = ferrite_data::blocks::default_state("minecraft:anvil").unwrap();
+        source.set_block(4, 63, 4, stone).unwrap();
+        for y in 64..=72 {
+            source.set_block(4, y, 4, air).unwrap();
+        }
+        let ctx = bare_context(&source);
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let uuid = Uuid::from_u128(0xA411_0001u128);
+        let player = test_player(uuid, 1, [4.5, 64.0, 4.5], 0, &ctx);
+        region.players.insert(uuid, player);
+        region.entities.insert(ferrite_entity::falling::new_falling(
+            ferrite_math::Vec3::new(4.5, 70.0, 4.5),
+            anvil,
+        ));
+        for _ in 0..40 {
+            region.tick(&ctx);
+        }
+        let p = &region.players[&uuid];
+        assert!(
+            p.survival.health < 20.0,
+            "falling anvil should damage player at landing site, health={}",
+            p.survival.health
+        );
     }
 }
