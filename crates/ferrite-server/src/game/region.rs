@@ -1916,7 +1916,6 @@ pub struct Region {
     scratch_effect_keys: Vec<ferrite_entity::EntityKey>,
     scratch_entity_keys: Vec<ferrite_entity::EntityKey>,
     scratch_targets: Vec<ai::Target>,
-    scratch_mob_players: FxMap<Uuid, ferrite_math::Vec3>,
     scratch_mob_held: FxMap<Uuid, [Option<&'static str>; 2]>,
     scratch_mob_sleepers: FxSet<Uuid>,
     scratch_mob_positions: Vec<ferrite_math::Vec3>,
@@ -2118,7 +2117,6 @@ impl RegionData for Region {
             scratch_effect_keys: Vec::new(),
             scratch_entity_keys: Vec::new(),
             scratch_targets: Vec::new(),
-            scratch_mob_players: FxMap::default(),
             scratch_mob_held: FxMap::default(),
             scratch_mob_sleepers: FxSet::default(),
             scratch_mob_positions: Vec::new(),
@@ -9644,6 +9642,7 @@ impl Region {
         // resets them on landing; the turtle-egg fall-on rule needs to know the mob fell this
         // tick), and the candidates for the snow golem / piglin / trader / leash steps.
         let mut has_enderman = false;
+        let mut has_cat = false;
         let mut needs_player_info = false;
         let mut has_trader = false;
         let mut has_leash_candidate = false;
@@ -9657,6 +9656,7 @@ impl Region {
             };
             match m.kind {
                 MobKind::Enderman => has_enderman = true,
+                MobKind::Cat => has_cat = true,
                 MobKind::Piglin => {
                     needs_player_info = true;
                     conversions.push(key);
@@ -9737,44 +9737,40 @@ impl Region {
         sleepers.clear();
         let mut local_untargetable: Vec<Uuid> = Vec::new();
         if has_remote_players {
-            let mut players = std::mem::take(&mut self.scratch_mob_players);
-            players.clear();
             {
                 let tracking = ctx.tracking.lock().unwrap();
-                players.extend(
-                    ctx.positions
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|(uuid, _)| {
-                            tracking
-                                .get(uuid)
-                                .is_some_and(|(world, _, _)| *world == ctx.world_id)
-                        })
-                        .map(|(&uuid, pos)| {
-                            (uuid, ferrite_math::Vec3::new(pos[0], pos[1], pos[2]))
-                        }),
-                );
+                let positions = ctx.positions.lock().unwrap();
+                targets.reserve(positions.len());
+                for (&uuid, pos) in positions.iter() {
+                    if !self.players.contains_key(&uuid)
+                        && tracking
+                            .get(&uuid)
+                            .is_some_and(|(world, _, _)| *world == ctx.world_id)
+                    {
+                        targets.push(ai::Target {
+                            uuid,
+                            pos: ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
+                        });
+                    }
+                }
             }
             // Single pass over local players updates targets, held items, and sleepers together.
             for p in self.players.values() {
                 if p.dimension == ctx.dimension {
-                    players.insert(
-                        p.uuid,
-                        ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]),
-                    );
+                    targets.push(ai::Target {
+                        uuid: p.uuid,
+                        pos: ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]),
+                    });
                     let main = p.inventory.get(p.hand_slot(0)).name();
                     let off = p.inventory.get(p.hand_slot(1)).name();
                     if main.is_some() || off.is_some() {
                         held_items.insert(p.uuid, [main, off]);
                     }
                 }
-                if p.sleeping.is_some() {
+                if has_cat && p.sleeping.is_some() {
                     sleepers.insert(p.uuid);
                 }
             }
-            targets.extend(players.iter().map(|(&uuid, &pos)| ai::Target { uuid, pos }));
-            self.scratch_mob_players = players;
         } else {
             // Single pass over local players builds targets, held items, sleepers, and
             // untargetable UUIDs without four separate HashMap walks.
@@ -9790,7 +9786,7 @@ impl Region {
                         held_items.insert(p.uuid, [main, off]);
                     }
                 }
-                if p.sleeping.is_some() {
+                if has_cat && p.sleeping.is_some() {
                     sleepers.insert(p.uuid);
                 }
                 if has_local_untargetable && matches!(p.gamemode, 1 | 3) {

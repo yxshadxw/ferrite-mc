@@ -1436,6 +1436,7 @@ pub fn tick_full_with_scratch(
     target_grid.rebuild(hostile_targets);
     // One walk over the dense columns collects every animal and threat position the goals below
     // read; nothing has moved yet, so dense order is the order of `keys`.
+    let mut has_sulfur_cube = false;
     for ((&k, data), &p) in store
         .keys()
         .iter()
@@ -1453,6 +1454,8 @@ pub fn tick_full_with_scratch(
                 llamas.push((p, crate::horse::llama_strength(store, k)));
             } else if is_villager_threat(s.kind) {
                 villager_threats.push(p);
+            } else if s.kind == MobKind::SulfurCube {
+                has_sulfur_cube = true;
             }
         }
     }
@@ -5258,17 +5261,28 @@ pub fn tick_full_with_scratch(
         } else {
             state.fall_distance += fallen;
         }
-        if mob::is_mob(store, key) {
-            if target_grid.active && untargetable.is_empty() {
+        let can_despawn = store.data(key).is_some_and(|data| {
+            data.custom_name.is_none()
+                && data.mob.as_ref().is_some_and(|m| {
+                    !m.is_dead()
+                        && (*peaceful || (m.despawns && !m.persistent && m.leash.is_none()))
+                })
+        });
+        if can_despawn {
+            if *peaceful {
+                mob::check_despawn_with_nearest_sqr(store, key, 0.0, true, rng);
+            } else if target_grid.active && untargetable.is_empty() {
                 let at = store.pos(key).unwrap_or_default();
                 let nearest = target_grid.nearest_despawn_dist_sqr(players, at);
-                mob::check_despawn_with_nearest_sqr(store, key, nearest, *peaceful, rng);
+                mob::check_despawn_with_nearest_sqr(store, key, nearest, false, rng);
             } else {
-                mob::check_despawn(store, key, player_positions.as_slice(), *peaceful, rng);
+                mob::check_despawn(store, key, player_positions.as_slice(), false, rng);
             }
         }
     }
-    tick_sulfur_contact(store, players, keys, &mut events);
+    if has_sulfur_cube {
+        tick_sulfur_contact(store, players, keys, &mut events);
+    }
     events
 }
 
