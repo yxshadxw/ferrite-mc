@@ -2505,6 +2505,49 @@ pub fn hurt_with(
         (amount, true)
     };
     let raw_amount = amount + if full_hit { 0.0 } else { state.last_hurt };
+    // `Wolf.actuallyHurt` -> `canArmorAbsorb`: worn `minecraft:wolf_armor` absorbs non-bypassing
+    // damage in full, taking `ceil(amount)` durability until it breaks at max damage (64).
+    if state.kind == MobKind::Wolf && !bypass_armor {
+        let mut absorbed = false;
+        let mut broke = false;
+        if let Some(data) = store.data_mut(key)
+            && let Some(mut armor) = data.equipment.get(crate::EquipmentSlot::Body).cloned()
+            && armor.name() == Some("minecraft:wolf_armor")
+            && let Some(max_dmg) = armor.max_damage()
+        {
+            absorbed = true;
+            let next_dmg = armor.damage() + (amount.ceil().max(1.0) as i32);
+            if next_dmg >= max_dmg {
+                broke = true;
+                data.equipment.set(crate::EquipmentSlot::Body, None);
+            } else {
+                let comp = ferrite_item::Component::Damage(next_dmg);
+                if let Some(id) = comp.type_id() {
+                    armor.components.insert(id, comp);
+                }
+                data.equipment.set(crate::EquipmentSlot::Body, Some(armor));
+            }
+        }
+        if absorbed {
+            if let Some(mob) = state_mut(store, key) {
+                mob.last_damage = None;
+                mob.last_hurt = raw_amount;
+                if full_hit {
+                    mob.hurt_time = HURT_COOLDOWN;
+                }
+                if broke {
+                    mob.armor = 0;
+                    mob.armor_points = 0.0;
+                }
+            }
+            if let Some(source) = source {
+                knockback(store, key, source);
+            }
+            return Some(Hurt::Survived {
+                health: state.health,
+            });
+        }
+    }
     // `CombatRules.getDamageAfterAbsorb` + `getDamageAfterMagicAbsorb`: combine body armor
     // (`state.armor_points`, e.g. horse/wolf armor) with worn humanoid armor defense, toughness,
     // and generic Protection EPF.
@@ -2512,7 +2555,9 @@ pub fn hurt_with(
         let armor_stats = store
             .data(key)
             .map(|data| {
-                let mut stacks = Vec::with_capacity(4);
+                let empty = ferrite_item::ItemStack::empty();
+                let mut stacks = [&empty; 4];
+                let mut len = 0usize;
                 for slot in [
                     crate::EquipmentSlot::Feet,
                     crate::EquipmentSlot::Legs,
@@ -2520,10 +2565,11 @@ pub fn hurt_with(
                     crate::EquipmentSlot::Head,
                 ] {
                     if let Some(stack) = data.equipment.get(slot) {
-                        stacks.push(stack);
+                        stacks[len] = stack;
+                        len += 1;
                     }
                 }
-                crate::combat::armor_stats(&stacks)
+                crate::combat::armor_stats(&stacks[..len])
             })
             .unwrap_or_default();
         // Vanilla `Shulker.COVERED_ARMOR_MODIFIER`: a closed shulker (`PEEK == 0`) gains +20 armor.
@@ -4315,5 +4361,46 @@ mod tests {
             z_before - state(&store, zombie).unwrap().health < 10.0,
             "zombie natural +2 armor should reduce incoming damage"
         );
+    }
+
+    #[test]
+    fn wolf_armor_absorbs_damage_until_it_breaks() {
+        let mut store = EntityStore::default();
+        let mut rng = Rng::new(11);
+        let wolf = store.insert(new_mob(MobKind::Wolf, Vec3::ZERO, &mut rng));
+        let armor = ferrite_item::ItemStack::from_name("minecraft:wolf_armor").unwrap();
+        let max_dmg = armor.max_damage().unwrap();
+        store
+            .data_mut(wolf)
+            .unwrap()
+            .equipment
+            .set(crate::EquipmentSlot::Body, Some(armor));
+        let before = state(&store, wolf).unwrap().health;
+        // Absorbs 10 damage without losing HP.
+        hurt(&mut store, wolf, 10.0, None);
+        assert_eq!(state(&store, wolf).unwrap().health, before);
+        let worn = store
+            .data(wolf)
+            .unwrap()
+            .equipment
+            .get(crate::EquipmentSlot::Body)
+            .unwrap();
+        assert_eq!(worn.damage(), 10);
+        // Clear cooldown and hit for remaining durability to break the armor.
+        state_mut(&mut store, wolf).unwrap().hurt_time = 0;
+        hurt(&mut store, wolf, (max_dmg - 10) as f32, None);
+        assert!(
+            store
+                .data(wolf)
+                .unwrap()
+                .equipment
+                .get(crate::EquipmentSlot::Body)
+                .is_none(),
+            "wolf armor should break once damage reaches max_damage"
+        );
+        // Subsequent hit damages wolf HP.
+        state_mut(&mut store, wolf).unwrap().hurt_time = 0;
+        hurt(&mut store, wolf, 4.0, None);
+        assert!(state(&store, wolf).unwrap().health < before);
     }
 }
