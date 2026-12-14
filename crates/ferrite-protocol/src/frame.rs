@@ -110,9 +110,18 @@ impl FrameEncoder {
     }
 
     /// Encode and compress a packet body directly into a reference-counted slice without
-    /// over-allocating `body.len()` capacity on compressed frames.
+    /// double-allocating `Vec` + `Arc<[u8]>`.
     pub fn encode_to_arc(&self, body: &[u8]) -> std::sync::Arc<[u8]> {
-        std::sync::Arc::from(self.encode_to_vec(body))
+        thread_local! {
+            static ARC_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        ARC_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            self.encode(body, &mut scratch);
+            std::sync::Arc::from(scratch.as_slice())
+        })
     }
 
     /// Frame an already-encoded packet body (ID + fields), appending to `out`.

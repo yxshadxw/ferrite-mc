@@ -1212,24 +1212,28 @@ async fn write_loop<W: wire::BatchWriter + Send + 'static>(
     .await
 }
 
-/// One shared linger ticker per `(tokio runtime, batch_linger)` so 800+ writer tasks coalesce
-/// outbound packets without hammering Tokio's global timer wheel lock on every packet burst.
+/// Sharded linger tickers per `(tokio runtime, batch_linger, shard)` so 800+ writer tasks
+/// coalesce outbound packets without hammering Tokio's timer wheel or contending on one `Notify`.
 fn shared_linger_notify(batch_linger: Duration) -> Arc<tokio::sync::Notify> {
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock, Weak};
-    type ClockKey = (tokio::runtime::Id, Duration);
+    const SHARDS: usize = 16;
+    type ClockKey = (tokio::runtime::Id, Duration, usize);
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
     static CLOCKS: OnceLock<Mutex<HashMap<ClockKey, Weak<tokio::sync::Notify>>>> = OnceLock::new();
     let rt_id = tokio::runtime::Handle::current().id();
+    let shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
     let map = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(weak) = guard.get(&(rt_id, batch_linger))
+    if let Some(weak) = guard.get(&(rt_id, batch_linger, shard))
         && let Some(strong) = weak.upgrade()
     {
         return strong;
     }
     let notify = Arc::new(tokio::sync::Notify::new());
     let weak = Arc::downgrade(&notify);
-    guard.insert((rt_id, batch_linger), weak.clone());
+    guard.insert((rt_id, batch_linger, shard), weak.clone());
     drop(guard);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(batch_linger);
