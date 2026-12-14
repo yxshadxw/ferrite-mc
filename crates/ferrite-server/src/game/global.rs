@@ -1054,7 +1054,10 @@ fn run_tracking_chunk(
         }
 
         if !framed_buf.is_empty() {
-            let _ = observer_outbound.send(Outbound::FramedBytes(std::mem::take(&mut framed_buf)));
+            let _ = observer_outbound.send(Outbound::SharedFramedBytes(Arc::from(
+                framed_buf.as_slice(),
+            )));
+            framed_buf.clear();
         }
         scratch.framed_buf = framed_buf;
         if raw_batch.len() == 1 {
@@ -1070,7 +1073,18 @@ fn run_tracking_chunk(
             for id in &scratch.removed_ids {
                 id.encode(&mut body);
             }
-            let _ = observer_outbound.send(Outbound::Packet(body.into()));
+            if let Some(enc) = shared_encoder {
+                scratch.framed_buf.clear();
+                enc.encode(&body, &mut scratch.framed_buf);
+                if !scratch.framed_buf.is_empty() {
+                    let _ = observer_outbound.send(Outbound::SharedFramedBytes(Arc::from(
+                        scratch.framed_buf.as_slice(),
+                    )));
+                    scratch.framed_buf.clear();
+                }
+            } else {
+                let _ = observer_outbound.send(Outbound::Packet(body.into()));
+            }
         }
     }
 }

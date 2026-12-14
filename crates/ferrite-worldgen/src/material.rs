@@ -1220,13 +1220,21 @@ impl MaterialSystem {
             }
         };
         // `Heightmap.WORLD_SURFACE_WG`: one above the highest non-air block.
+        // Scan y-outer, col-inner so reads stay sequential in L1 cache and stop once all 256
+        // columns have found their surface block.
         let mut heights = [min_y; 256];
-        for (col, h) in heights.iter_mut().enumerate() {
-            for y in (min_y..=max_y).rev() {
-                if chunk.blocks[index(y, col)] != air {
-                    *h = y + 1;
-                    break;
+        let mut remaining = 256usize;
+        for y in (min_y..=max_y).rev() {
+            let base = ((y - min_y) as usize) * 256;
+            let row = &chunk.blocks[base..base + 256];
+            for (col, &b) in row.iter().enumerate() {
+                if heights[col] == min_y && b != air {
+                    heights[col] = y + 1;
+                    remaining -= 1;
                 }
+            }
+            if remaining == 0 {
+                break;
             }
         }
         let (base_x, base_z) = (chunk.chunk_x * 16, chunk.chunk_z * 16);
@@ -1242,9 +1250,21 @@ impl MaterialSystem {
         // Below the preliminary surface only the bedrock/deepslate gradients and the ore veins
         // can apply; heights where none of them can are skipped without evaluating a rule.
         let anchors = (chunk.min_gen_y, chunk.gen_depth);
-        let below_may_apply: Vec<bool> = (min_y..=max_y)
-            .map(|y| rule_may_apply(&self.rule_below, y, anchors, &mut *ctx.env))
-            .collect();
+        let height_len = (max_y - min_y + 1).max(0) as usize;
+        let mut below_stack = [false; 512];
+        let mut below_heap = if height_len > below_stack.len() {
+            vec![false; height_len]
+        } else {
+            Vec::new()
+        };
+        let below_may_apply: &mut [bool] = if height_len <= below_stack.len() {
+            &mut below_stack[..height_len]
+        } else {
+            &mut below_heap[..height_len]
+        };
+        for (slot, y) in below_may_apply.iter_mut().zip(min_y..=max_y) {
+            *slot = rule_may_apply(&self.rule_below, y, anchors, &mut *ctx.env);
+        }
         for lx in 0..16usize {
             for lz in 0..16usize {
                 let col = lz * 16 + lx;

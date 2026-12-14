@@ -395,8 +395,21 @@ fn tick_school(
     }
     let count = followers_of(store, me);
     if count > 0 {
-        if rng.next_int(200) == 1 && near(store).is_empty() {
-            for k in store.keys().to_vec() {
+        if rng.next_int(200) == 1
+            && !store.query_any(
+                ferrite_math::AABB::new(
+                    at.x - 8.0,
+                    at.y - 8.0,
+                    at.z - 8.0,
+                    at.x + 8.0,
+                    at.y + 8.0,
+                    at.z + 8.0,
+                ),
+                |k| k != key && mob::state(store, k).is_some_and(|s| s.kind == kind),
+            )
+        {
+            for i in 0..store.keys().len() {
+                let k = store.keys()[i];
                 if let Some(s) = mob::state_mut(store, k)
                     && s.school_leader == Some(me)
                 {
@@ -449,15 +462,18 @@ fn entity_by_uuid(store: &EntityStore, uuid: Uuid) -> Option<crate::EntityKey> {
 
 /// Whether following `key` upwards reaches `uuid` or an existing loop.
 fn caravan_contains(store: &EntityStore, key: crate::EntityKey, uuid: Uuid) -> bool {
-    let mut seen = ferrite_math::fx::FxSet::default();
+    let mut seen = [Uuid::nil(); CARAVAN_LIMIT];
+    let mut seen_len = 0usize;
     let mut current = Some(key);
     while let Some(key) = current {
         let Some(data) = store.data(key) else {
             return false;
         };
-        if data.uuid == uuid || !seen.insert(data.uuid) {
+        if data.uuid == uuid || seen[..seen_len].contains(&data.uuid) || seen_len >= CARAVAN_LIMIT {
             return true;
         }
+        seen[seen_len] = data.uuid;
+        seen_len += 1;
         current = mob::state(store, key)
             .and_then(|state| state.caravan)
             .and_then(|next| entity_by_uuid(store, next));
@@ -467,12 +483,15 @@ fn caravan_contains(store: &EntityStore, key: crate::EntityKey, uuid: Uuid) -> b
 
 fn caravan_chain_len(store: &EntityStore, key: crate::EntityKey) -> usize {
     let mut length = 1;
-    let mut seen = ferrite_math::fx::FxSet::default();
+    let mut seen = [Uuid::nil(); CARAVAN_LIMIT];
+    let mut seen_len = 0usize;
     let mut current = key;
     while let Some(uuid) = mob::state(store, current).and_then(|state| state.caravan) {
-        if length >= CARAVAN_LIMIT || !seen.insert(uuid) {
+        if length >= CARAVAN_LIMIT || seen[..seen_len].contains(&uuid) {
             return CARAVAN_LIMIT;
         }
+        seen[seen_len] = uuid;
+        seen_len += 1;
         let Some(parent) = entity_by_uuid(store, uuid) else {
             return length;
         };
@@ -485,12 +504,15 @@ fn caravan_chain_len(store: &EntityStore, key: crate::EntityKey) -> usize {
 /// Number of links between `key` and the head of its line (0 for a free llama or head).
 fn caravan_depth(store: &EntityStore, key: crate::EntityKey) -> usize {
     let mut depth = 0;
-    let mut seen = ferrite_math::fx::FxSet::default();
+    let mut seen = [Uuid::nil(); CARAVAN_LIMIT];
+    let mut seen_len = 0usize;
     let mut current = key;
     while let Some(uuid) = mob::state(store, current).and_then(|state| state.caravan) {
-        if depth >= CARAVAN_LIMIT || !seen.insert(uuid) {
+        if depth >= CARAVAN_LIMIT || seen[..seen_len].contains(&uuid) {
             break;
         }
+        seen[seen_len] = uuid;
+        seen_len += 1;
         let Some(parent) = entity_by_uuid(store, uuid) else {
             break;
         };
@@ -1776,7 +1798,8 @@ pub fn tick_full_with_scratch(
             }
             crate::enderman::sync(store, key);
         }
-        let killer_bunny = mob::state(store, key).is_some_and(crate::rabbit::is_killer_bunny);
+        let killer_bunny = kind == MobKind::Rabbit
+            && mob::state(store, key).is_some_and(crate::rabbit::is_killer_bunny);
         if kind == MobKind::Piglin {
             let ended = if let Some(state) = mob::state_mut(store, key)
                 && state.dancing
@@ -2758,13 +2781,11 @@ pub fn tick_full_with_scratch(
                         }
                         MobKind::SulfurCube => {
                             directed = true;
-                            let absorbed = store
-                                .data(key)
-                                .map(|data| data.absorbed.clone())
-                                .unwrap_or_default();
                             // Only an explosive archetype (TNT) can prime and explode. A primed
                             // cube keeps its fuse burning even when the target moves away.
-                            let explosion = crate::sulfur::explosion(&absorbed);
+                            let explosion = store
+                                .data(key)
+                                .and_then(|data| crate::sulfur::explosion(&data.absorbed));
                             let primed =
                                 mob::state(store, key).is_some_and(|state| state.special_timer > 0);
                             if let Some(explosion) = explosion {
@@ -3877,7 +3898,7 @@ pub fn tick_full_with_scratch(
                                 start.y + 2.65,
                                 start.z + 7.35,
                             );
-                            scary = store.query_vec(area).into_iter().any(|other| {
+                            scary = store.query_any(area, |other| {
                                 other != key
                                     && mob::state(store, other)
                                         .is_some_and(|m| m.kind.is_undead() && !m.is_dead())
@@ -4244,37 +4265,34 @@ pub fn tick_full_with_scratch(
                 }
                 MobKind::Strider => {
                     // Vanilla `Strider`: prefers lava and avoids water.
-                    let in_water = blocks
-                        .block_state(
-                            start.x.floor() as i32,
-                            start.y.floor() as i32,
-                            start.z.floor() as i32,
-                        )
-                        .is_some_and(|s| {
-                            ferrite_data::blocks::state(s)
-                                .is_some_and(|(n, _)| n == "minecraft:water")
-                        });
-                    if in_water && let Some(state) = mob::state_mut(store, key) {
+                    let block_at = blocks.block_state(
+                        start.x.floor() as i32,
+                        start.y.floor() as i32,
+                        start.z.floor() as i32,
+                    );
+                    let fluid = block_at.and_then(|s| ferrite_data::block_props::get(s).fluid);
+                    let in_water_here = matches!(
+                        fluid,
+                        Some((
+                            ferrite_data::block_props::FluidKind::Water
+                                | ferrite_data::block_props::FluidKind::FlowingWater,
+                            _,
+                            _
+                        ))
+                    );
+                    if in_water_here && let Some(state) = mob::state_mut(store, key) {
                         state.special_timer = state.special_timer.saturating_add(1);
                     }
                     // `StriderGoToLavaGoal` (priority 4, speed 1.0).
-                    let in_lava = blocks
-                        .block_state(
-                            start.x.floor() as i32,
-                            start.y.floor() as i32,
-                            start.z.floor() as i32,
-                        )
-                        .is_some_and(|s| {
-                            matches!(
-                                ferrite_data::block_props::get(s).fluid,
-                                Some((
-                                    ferrite_data::block_props::FluidKind::Lava
-                                        | ferrite_data::block_props::FluidKind::FlowingLava,
-                                    _,
-                                    _
-                                ))
-                            )
-                        });
+                    let in_lava = matches!(
+                        fluid,
+                        Some((
+                            ferrite_data::block_props::FluidKind::Lava
+                                | ferrite_data::block_props::FluidKind::FlowingLava,
+                            _,
+                            _
+                        ))
+                    );
                     if panic == 0
                         && let Some(goal) =
                             crate::strider::go_to_lava(store, key, blocks, start, in_lava, rng)
@@ -6178,12 +6196,25 @@ fn flee_ground(blocks: &impl BlockGetter, x: f64, y: f64, z: f64) -> Option<f64>
             return Some(f64::from(by));
         };
         if !crate::spawn::is_solid(state) {
-            let name = ferrite_data::blocks::state(state).map_or("", |(name, _)| name);
-            let hostile = name.contains("water")
-                || name.contains("lava")
-                || name.contains("fire")
-                || name == "minecraft:cactus"
-                || name == "minecraft:magma_block";
+            static HOSTILE_FLEE_BLOCKS: std::sync::OnceLock<Box<[bool]>> =
+                std::sync::OnceLock::new();
+            let hostile_lut = HOSTILE_FLEE_BLOCKS.get_or_init(|| {
+                let mut lut = vec![false; ferrite_data::blocks::STATE_COUNT];
+                for (id, slot) in lut.iter_mut().enumerate() {
+                    if let Ok(state_id) = u16::try_from(id)
+                        && (ferrite_data::block_props::get(state_id).fluid.is_some()
+                            || ferrite_data::blocks::state(state_id).is_some_and(|(name, _)| {
+                                name.contains("fire")
+                                    || name == "minecraft:cactus"
+                                    || name == "minecraft:magma_block"
+                            }))
+                    {
+                        *slot = true;
+                    }
+                }
+                lut.into_boxed_slice()
+            });
+            let hostile = hostile_lut.get(state as usize).copied().unwrap_or(false);
             return (!hostile).then_some(f64::from(by));
         }
     }

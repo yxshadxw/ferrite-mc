@@ -552,15 +552,15 @@ impl MobKind {
     }
 
     /// Melee damage, from the type's default `minecraft:attack_damage` attribute.
+    #[inline]
     pub fn attack_damage(self) -> f32 {
-        entity_props::default_attribute(self.entity_type(), "attack_damage").unwrap_or(2.0) as f32
+        self.meta().4
     }
 
     /// How far the mob notices and follows a player (`follow_range` attribute).
+    #[inline]
     pub fn follow_range(self) -> f64 {
-        entity_props::default_attribute(self.entity_type(), "follow_range")
-            .unwrap_or(16.0)
-            .clamp(8.0, 48.0)
+        self.meta().3
     }
 
     /// Mobs whose melee uses vanilla's default attack box (`Mob.DEFAULT_ATTACK_REACH`) rather
@@ -605,8 +605,8 @@ impl MobKind {
         }
     }
 
-    fn meta(self) -> &'static (&'static EntityProps, f32, f64) {
-        type MobMeta = (&'static EntityProps, f32, f64);
+    fn meta(self) -> &'static (&'static EntityProps, f32, f64, f64, f32, f64) {
+        type MobMeta = (&'static EntityProps, f32, f64, f64, f32, f64);
         static TABLE: std::sync::OnceLock<Box<[MobMeta]>> = std::sync::OnceLock::new();
         let table = TABLE.get_or_init(|| {
             let max_disc = Self::ALL_MOBS
@@ -616,7 +616,8 @@ impl MobKind {
                 .unwrap_or(0);
             let fallback = entity_props::by_name(Self::Pig.name())
                 .expect("the vanilla data knows every mob kind");
-            let mut entries = vec![(fallback, 10.0f32, 0.25f64); max_disc + 1];
+            let mut entries =
+                vec![(fallback, 10.0f32, 0.25f64, 16.0f64, 2.0f32, 0.42f64); max_disc + 1];
             for &kind in &Self::ALL_MOBS {
                 let props = entity_props::by_name(kind.name())
                     .expect("the vanilla data knows every mob kind");
@@ -624,7 +625,21 @@ impl MobKind {
                     entity_props::default_attribute(props.id, "max_health").unwrap_or(10.0) as f32;
                 let move_speed =
                     entity_props::default_attribute(props.id, "movement_speed").unwrap_or(0.25);
-                entries[kind as usize] = (props, max_health, move_speed);
+                let follow_range = entity_props::default_attribute(props.id, "follow_range")
+                    .unwrap_or(16.0)
+                    .clamp(8.0, 48.0);
+                let attack_damage = entity_props::default_attribute(props.id, "attack_damage")
+                    .unwrap_or(2.0) as f32;
+                let jump_strength =
+                    entity_props::default_attribute(props.id, "jump_strength").unwrap_or(0.42);
+                entries[kind as usize] = (
+                    props,
+                    max_health,
+                    move_speed,
+                    follow_range,
+                    attack_damage,
+                    jump_strength,
+                );
             }
             entries.into_boxed_slice()
         });
@@ -656,8 +671,9 @@ impl MobKind {
     }
 
     /// Jump impulse, from the type's default `minecraft:jump_strength` attribute.
+    #[inline]
     pub fn jump_strength(self) -> f64 {
-        entity_props::default_attribute(self.entity_type(), "jump_strength").unwrap_or(0.42)
+        self.meta().5
     }
 
     /// The entity loot table, e.g. `minecraft:entities/cow`.
@@ -2437,11 +2453,12 @@ pub fn drop_chances(
 }
 
 /// Whether a live, non-removed mob of one of the modelled kinds is at `key`.
+#[inline]
 pub fn is_mob(store: &EntityStore, key: EntityKey) -> bool {
-    store.data(key).is_some_and(|data| data.mob.is_some())
-        && store
-            .flags(key)
-            .is_some_and(|flags| !flags.has(Flags::REMOVED))
+    let Some(dense) = store.dense(key) else {
+        return false;
+    };
+    store.data_slice()[dense].mob.is_some() && !store.all_flags()[dense].has(Flags::REMOVED)
 }
 
 /// Applies vanilla `LivingEntity.hurt` rules, simplified to a half-second hurt cooldown:

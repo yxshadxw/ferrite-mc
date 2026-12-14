@@ -7823,7 +7823,9 @@ impl Player {
             COMMAND_SCRATCH.with(|cell| *cell.borrow_mut() = commands);
         }
         if changed {
-            self.positions.lock().unwrap().insert(self.uuid, self.pos);
+            if self.pos != start {
+                self.positions.lock().unwrap().insert(self.uuid, self.pos);
+            }
             let _ = self.signals.send(Signal::Update {
                 uuid: self.uuid,
                 pos: self.pos,
@@ -22064,8 +22066,8 @@ impl Region {
                 &encoder,
                 &mut |vi, _viewer, buf| {
                     if !buf.is_empty() {
-                        let _ =
-                            outbound_senders[vi].send(Outbound::FramedBytes(std::mem::take(buf)));
+                        let _ = outbound_senders[vi]
+                            .send(Outbound::SharedFramedBytes(Arc::from(buf.as_slice())));
                     }
                 },
                 &mut |viewer, pkt| {

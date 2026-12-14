@@ -507,6 +507,7 @@ impl EntityStore {
     }
 
     /// Dense column index of a live entity.
+    #[inline]
     pub fn dense(&self, key: EntityKey) -> Option<usize> {
         let slot = self.slots.get(key.index as usize)?;
         (slot.generation == key.generation && slot.dense != FREE).then_some(slot.dense as usize)
@@ -576,30 +577,37 @@ impl EntityStore {
         (&self.pos, &self.vel, &mut self.flags, &mut self.data)
     }
 
+    #[inline]
     pub fn pos(&self, key: EntityKey) -> Option<Vec3> {
         self.dense(key).map(|i| self.pos[i])
     }
 
+    #[inline]
     pub fn vel(&self, key: EntityKey) -> Option<Vec3> {
         self.dense(key).map(|i| self.vel[i])
     }
 
+    #[inline]
     pub fn bbox(&self, key: EntityKey) -> Option<AABB> {
         self.dense(key).map(|i| self.bbox[i])
     }
 
+    #[inline]
     pub fn flags(&self, key: EntityKey) -> Option<Flags> {
         self.dense(key).map(|i| self.flags[i])
     }
 
+    #[inline]
     pub fn flags_mut(&mut self, key: EntityKey) -> Option<&mut Flags> {
         self.dense(key).map(|i| &mut self.flags[i])
     }
 
+    #[inline]
     pub fn data(&self, key: EntityKey) -> Option<&EntityData> {
         self.dense(key).map(|i| &self.data[i])
     }
 
+    #[inline]
     pub fn data_mut(&mut self, key: EntityKey) -> Option<&mut EntityData> {
         self.dense(key).map(|i| &mut self.data[i])
     }
@@ -655,6 +663,17 @@ impl EntityStore {
         let mut out = Vec::new();
         self.query(area, |key| out.push(key));
         out
+    }
+
+    /// Whether any entity whose box intersects `area` satisfies `pred`, without allocating.
+    pub fn query_any(&self, area: AABB, mut pred: impl FnMut(EntityKey) -> bool) -> bool {
+        let mut found = false;
+        self.query(area, |key| {
+            if !found && pred(key) {
+                found = true;
+            }
+        });
+        found
     }
 
     /// The section index, for callers that want raw section lists.
