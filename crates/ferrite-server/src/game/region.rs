@@ -6399,17 +6399,33 @@ impl Player {
                 .saturating_add(1)
                 .min(combat::SPEAR_USE_DURATION);
         }
-        for (_, ticks) in &mut self.stab_cooldowns {
-            *ticks = (*ticks - 1).max(0);
+        if !self.stab_cooldowns.is_empty() {
+            for (_, ticks) in &mut self.stab_cooldowns {
+                *ticks = (*ticks - 1).max(0);
+            }
+            self.stab_cooldowns.retain(|(_, ticks)| *ticks > 0);
         }
-        for (_, ticks) in &mut self.player_stab_cooldowns {
-            *ticks = (*ticks - 1).max(0);
+        if !self.player_stab_cooldowns.is_empty() {
+            for (_, ticks) in &mut self.player_stab_cooldowns {
+                *ticks = (*ticks - 1).max(0);
+            }
+            self.player_stab_cooldowns.retain(|(_, ticks)| *ticks > 0);
         }
-        self.stab_cooldowns.retain(|(_, ticks)| *ticks > 0);
-        self.player_stab_cooldowns.retain(|(_, ticks)| *ticks > 0);
-        let mut commands: VecDeque<_> = self.mailbox.lock().unwrap().drain(..).collect();
+        thread_local! {
+            static COMMAND_SCRATCH: std::cell::RefCell<VecDeque<Command>> =
+                const { std::cell::RefCell::new(VecDeque::new()) };
+        }
+        let mut commands = COMMAND_SCRATCH.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        commands.clear();
+        {
+            let mut mailbox = self.mailbox.lock().unwrap();
+            if !mailbox.is_empty() {
+                std::mem::swap(&mut *mailbox, &mut commands);
+            }
+        }
         let start = self.pos;
         let mut changed = false;
+        let mut moved_to_mailbox = false;
         while let Some(command) = commands.pop_front() {
             let location = match &command {
                 Command::Input(ServerboundPlay::PlayerAction(p))
@@ -6424,7 +6440,8 @@ impl Player {
                 let mut mailbox = self.mailbox.lock().unwrap();
                 commands.push_front(command);
                 commands.append(&mut mailbox);
-                *mailbox = commands;
+                *mailbox = std::mem::take(&mut commands);
+                moved_to_mailbox = true;
                 break;
             }
             let msg = match command {
@@ -7798,6 +7815,10 @@ impl Player {
                 }
                 _ => {}
             }
+        }
+        if !moved_to_mailbox && commands.capacity() > 0 {
+            commands.clear();
+            COMMAND_SCRATCH.with(|cell| *cell.borrow_mut() = commands);
         }
         if changed {
             self.positions.lock().unwrap().insert(self.uuid, self.pos);

@@ -362,16 +362,15 @@ fn emit_framed_span(
     }
 }
 
-#[derive(Default)]
 struct WorkerScratch {
     /// Cached `AddEntity` spawn packets indexed by `ti` (cleared each chunk).
     spawns: Vec<Option<Outbound>>,
     /// Reused per-observer buffer for entities that left tracking range this tick.
     removed_ids: Vec<VarInt>,
-    /// Cached 3x3 spatial-cell neighbor indices for the last observer cell, avoiding 9
+    /// Cached 7x7 spatial-cell neighbor indices for the last observer cell, avoiding 49
     /// `FxHashMap` lookups per observer when many players cluster in the same cell.
     last_cell: Option<(WorldId, i32, i32)>,
-    near_cells: [usize; 25],
+    near_cells: [usize; 49],
     near_cells_len: usize,
     near_total_targets: usize,
     /// Per-observer generation stamp marking targets confirmed in-range during an
@@ -384,6 +383,23 @@ struct WorkerScratch {
     /// Reused per-observer batch for unframed `Outbound::Packet` fan-out when `shared_encoder`
     /// is absent, turning O(N) `OutboundSender::send` lock acquisitions into 1 `Outbound::Batch`.
     raw_batch: Vec<Arc<[u8]>>,
+}
+
+impl Default for WorkerScratch {
+    fn default() -> Self {
+        Self {
+            spawns: Vec::new(),
+            removed_ids: Vec::new(),
+            last_cell: None,
+            near_cells: [0; 49],
+            near_cells_len: 0,
+            near_total_targets: 0,
+            in_range_stamp: Vec::new(),
+            in_range_epoch: 0,
+            framed_buf: Vec::new(),
+            raw_batch: Vec::new(),
+        }
+    }
 }
 
 struct TrackingJob {
@@ -485,7 +501,7 @@ impl Drop for TrackingWorkers {
 }
 
 fn cell_of(p: &TickPlayer) -> (WorldId, i32, i32) {
-    const CELL: f64 = 24.0;
+    const CELL: f64 = 16.0;
     (
         p.world_id,
         (p.pos[0] / CELL).floor() as i32,
@@ -618,8 +634,8 @@ fn fill_near_cells(input: &TickInput, scratch: &mut WorkerScratch, cell_key: (Wo
     let mut len = 0usize;
     let mut total = 0usize;
     let (world_id, cx, cz) = cell_key;
-    for dx in -2..=2 {
-        for dz in -2..=2 {
+    for dx in -3..=3 {
+        for dz in -3..=3 {
             if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
                 scratch.near_cells[len] = ci;
                 len += 1;
@@ -864,7 +880,7 @@ fn run_tracking_chunk(
             let pz = &input.pz;
             let pslot = &input.pslot;
             let obs_slot = observer.slot as usize;
-            let mut bulk_cells = [0usize; 25];
+            let mut bulk_cells = [0usize; 49];
             let mut bulk_len = 0usize;
             for &ci in &scratch.near_cells[..scratch.near_cells_len] {
                 let cell = &input.cells[ci];
