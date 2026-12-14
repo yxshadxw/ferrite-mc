@@ -2047,7 +2047,7 @@ impl GlobalRegion {
         let threads = if dense_fast || n_players < 96 {
             1
         } else {
-            n_players.div_ceil(100).clamp(2, max_threads.min(8))
+            n_players.div_ceil(80).clamp(2, max_threads)
         };
         if threads == 1 {
             run_tracking_chunk(
@@ -2066,7 +2066,7 @@ impl GlobalRegion {
             let pool = self
                 .workers
                 .get_or_insert_with(|| TrackingWorkers::new(max_workers));
-            let per = n_players.div_ceil(threads);
+            let per = n_players.div_ceil(threads * 2).max(32);
             let (lock, work_cv, done_cv) = &*pool.state;
             {
                 let mut job = lock.lock();
