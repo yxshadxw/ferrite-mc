@@ -1486,18 +1486,18 @@ pub(super) struct TickBlocks<'a> {
 }
 /// Physics reads through the tick's memoized block getter; placements write through the
 /// region's fluid world, so tracking players get the `block_update`.
-struct FallingAdapter<'a> {
+struct FallingAdapter<'a, H = std::collections::hash_map::RandomState> {
     read: &'a TickBlocks<'a>,
-    world: super::fluid::RegionFluidWorld<'a>,
+    world: super::fluid::RegionFluidWorld<'a, H>,
 }
 
-impl BlockGetter for FallingAdapter<'_> {
+impl<H> BlockGetter for FallingAdapter<'_, H> {
     fn block_state(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         self.read.block_state(x, y, z)
     }
 }
 
-impl ferrite_entity::falling::FallingWorld for FallingAdapter<'_> {
+impl<H: std::hash::BuildHasher> ferrite_entity::falling::FallingWorld for FallingAdapter<'_, H> {
     fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
         ferrite_fluid::FluidWorld::set_block(&mut self.world, x, y, z, u32::from(state));
     }
@@ -1795,7 +1795,10 @@ pub struct Region {
     census_id: u64,
     /// Explosions queued by projectiles during the tick: center, power, whether fire is left
     /// behind and whether blocks break.
-    pub queued_explosions: Vec<([f64; 3], f32, bool, bool)>,
+    pub queued_explosions: Vec<PendingExplosion>,
+    /// Carved pumpkins / wither skulls placed by `/setblock` or `/fill` (non-strict) waiting for
+    /// vanilla golem/wither construction on the next tick.
+    command_pumpkins: Vec<[i32; 3]>,
     /// Final block updates held back until the client finished the push animation. Keyed by
     /// position through [`Region::queue_delayed_update`] so a reversal replaces stale updates.
     pub delayed_updates: Vec<DelayedUpdate>,
@@ -1843,7 +1846,7 @@ pub struct Region {
     command_blocks: super::command_block::CommandBlocks,
     /// Monotonic per-region tick counter, the `LastExecution` clock command blocks use.
     tick_clock: i64,
-    held_chunks: HashMap<ChunkPos, usize>,
+    held_chunks: FxMap<ChunkPos, usize>,
     /// Bumped whenever the set of held chunks changes; part of the key [`Self::ticking`] caches on.
     held_epoch: u64,
     /// Which held chunks are inside the simulation distance this tick; refreshed once per
@@ -1892,17 +1895,14 @@ pub struct Region {
     /// UUIDs this region last published into `TickContext::command_entities`.
     published_entities: super::entity_index::OwnedSet,
     /// Empty UUID set used to build the next command snapshot; swapped with the previous set
-    /// by `apply_prepared` so a steady region does not allocate per tick.
+    /// by `sync_store` so a steady region does not allocate per tick.
     scratch_present_entities: super::entity_index::OwnedSet,
-    /// Empty payload buffer used to build the next command snapshot, refilled in place each tick.
-    scratch_prepared_entities: Vec<super::entity_index::PreparedEntityEntry>,
     /// Entity UUIDs this region last published into the command index.
     published_facts: super::fx::FxSet<Uuid>,
     /// Hives destroyed by anything but a player, with the occupants taken when the block entity
     /// vanished. The bee tick releases them, where cross-region hand-off has a `TickContext`.
     pending_hive_breaks: Vec<([i32; 3], u16, super::beehive::HiveData)>,
     /// Reusable per-tick scratch buffers so normal ticks perform zero auxiliary allocations.
-    scratch_ids: Vec<Uuid>,
     scratch_vault_players: Vec<super::vault::VaultPlayer>,
     scratch_alive: Vec<ferrite_math::Vec3>,
     /// Player order the tracker hands to `track_arc_batched`; see [`sync_viewer_order`].
@@ -1925,8 +1925,22 @@ pub struct Region {
     redstone_probe_feet: FxMap<Uuid, [i32; 3]>,
     scratch_redstone_probe: Vec<[f64; 3]>,
     ai_scratch: ai::AiScratch,
+    /// Cached block entity positions in held chunks, refreshed only when `source.block_entity_rev()`
+    /// or `held_epoch` changes. Eliminates repeated per-tick held-chunk scans.
+    block_entity_cache: TickBlockEntityCache,
     /// The mob whose blast is being applied, named in the death message of a player it kills.
     explosion_source: Option<Uuid>,
+}
+
+#[derive(Default)]
+struct TickBlockEntityCache {
+    source_rev: u64,
+    held_epoch: u64,
+    campfires: Vec<[i32; 3]>,
+    beehives: Vec<[i32; 3]>,
+    beacons: Vec<[i32; 3]>,
+    conduits: Vec<[i32; 3]>,
+    mob_spawners: Vec<[i32; 3]>,
 }
 impl RegionData for Region {
     fn merge(&mut self, mut other: Self) {
@@ -2018,6 +2032,7 @@ impl RegionData for Region {
             // every freshly split region fight over one 500 ms player-publish slot.
             census_id: SPAWN_CENSUS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             queued_explosions: Vec::new(),
+            command_pumpkins: Vec::new(),
             potion_clouds,
             gateway_beams,
             delayed_updates,
@@ -2072,7 +2087,7 @@ impl RegionData for Region {
                 sections.contains(&SectionPos(x.div_euclid(16) >> 4, z.div_euclid(16) >> 4))
             }),
             tick_clock: self.tick_clock,
-            held_chunks: HashMap::new(),
+            held_chunks: FxMap::default(),
             held_epoch: 0,
             ticking: Default::default(),
             parked: EntityStore::default(),
@@ -2089,10 +2104,8 @@ impl RegionData for Region {
             timings: self.timings.clone(),
             published_entities: Default::default(),
             scratch_present_entities: Default::default(),
-            scratch_prepared_entities: Vec::new(),
             published_facts: super::fx::FxSet::default(),
             pending_hive_breaks: hive_breaks,
-            scratch_ids: Vec::new(),
             scratch_vault_players: Vec::new(),
             scratch_alive: Vec::new(),
             tracker_viewer_order: Vec::new(),
@@ -2111,6 +2124,7 @@ impl RegionData for Region {
             explosion_source: None,
             scratch_mob_falling: Vec::new(),
             ai_scratch: ai::AiScratch::default(),
+            block_entity_cache: TickBlockEntityCache::default(),
         };
         // Facts follow the entities into the new region. Otherwise the old region's next tick
         // would remove the new region's entries from the shared registry.
@@ -5236,8 +5250,13 @@ impl Player {
                 && frost_walker == 0
                 && let Some(below) = blocks.block_state(feet[0], feet[1] - 1, feet[2])
                 && below != 0
-                && ferrite_data::blocks::state(below)
-                    .is_some_and(|(name, _)| name == "minecraft:magma_block")
+                && {
+                    static MAGMA_BLOCK: std::sync::OnceLock<Option<u16>> =
+                        std::sync::OnceLock::new();
+                    let magma = *MAGMA_BLOCK
+                        .get_or_init(|| ferrite_data::blocks::default_state("magma_block"));
+                    magma == Some(below)
+                }
             {
                 self.hurt(DamageKind::HotFloor, 1.0);
             }
@@ -8098,17 +8117,13 @@ impl Region {
         if pending.len() > CHUNKS_PER_TICK {
             self.pending_chunk_loads = pending.split_off(CHUNKS_PER_TICK);
         }
-        // What the seam pass needs to know about a state, looked up once per distinct state:
+        // What the seam pass needs to know about a state, precomputed once globally:
         // the block-name based queries are far dearer than the palette reads around them.
-        let info_cache: std::cell::RefCell<Vec<Option<SeamInfo>>> =
-            std::cell::RefCell::new(vec![None; 1 << 16]);
-        let info = |state: u32| -> SeamInfo {
-            if let Some(Some(known)) = info_cache.borrow().get(state as usize) {
-                return *known;
-            }
-            let answer = u16::try_from(state)
-                .ok()
-                .map_or(SeamInfo::default(), |small| {
+        static SEAM_TABLE: std::sync::OnceLock<Box<[SeamInfo]>> = std::sync::OnceLock::new();
+        let seam_table = SEAM_TABLE.get_or_init(|| {
+            (0..ferrite_data::blocks::STATE_COUNT)
+                .map(|raw| {
+                    let small = raw as u16;
                     let name = ferrite_data::blocks::state(small).map(|(name, _)| name);
                     let props = ferrite_data::block_props::get(small);
                     let fluid = props.fluid.is_some();
@@ -8131,11 +8146,12 @@ impl Region {
                             props.iter().any(|(name, _)| *name == "facing")
                         }),
                     }
-                });
-            if let Some(slot) = info_cache.borrow_mut().get_mut(state as usize) {
-                *slot = Some(answer);
-            }
-            answer
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let info = |state: u32| -> SeamInfo {
+            seam_table.get(state as usize).copied().unwrap_or_default()
         };
         let interesting = |state: u32| info(state).interesting;
         for chunk in pending {
@@ -8173,21 +8189,62 @@ impl Region {
             // fluid is woken; a settled pool just runs one no-op tick.
             let fluid_wakes = source.with_loaded_chunk(chunk.0, chunk.1, |loaded| {
                 let min = loaded.min_y();
+                let sections = loaded.sections();
                 let mut out: Vec<(i32, i32, i32)> = Vec::new();
-                for (index, section) in loaded.sections().iter().enumerate() {
-                    if !section
-                        .blocks()
-                        .palette()
-                        .iter()
-                        .any(|&state| ferrite_fluid::is_liquid_block(state))
-                    {
+                for (index, section) in sections.iter().enumerate() {
+                    let palette = section.blocks().palette();
+                    let mut has_water_source = false;
+                    let mut has_lava_source = false;
+                    for &state in palette {
+                        if ferrite_fluid::is_liquid_block(state) {
+                            let fluid = ferrite_fluid::fluid_state(state);
+                            if fluid.source {
+                                match fluid.kind {
+                                    ferrite_fluid::FluidKind::Water => has_water_source = true,
+                                    ferrite_fluid::FluidKind::Lava => has_lava_source = true,
+                                    ferrite_fluid::FluidKind::Empty => {}
+                                }
+                            }
+                        }
+                    }
+                    if !has_water_source && !has_lava_source {
+                        continue;
+                    }
+                    let has_open_in_palette = |pal: &[u32]| {
+                        pal.iter().any(|&n| {
+                            !ferrite_fluid::is_liquid_block(n)
+                                && ((has_water_source
+                                    && ferrite_fluid::can_hold_fluid(
+                                        n,
+                                        ferrite_fluid::FluidKind::Water,
+                                    ))
+                                    || (has_lava_source
+                                        && ferrite_fluid::can_hold_fluid(
+                                            n,
+                                            ferrite_fluid::FluidKind::Lava,
+                                        )))
+                        })
+                    };
+                    let self_has_open = has_open_in_palette(palette);
+                    let below_has_open =
+                        index > 0 && has_open_in_palette(sections[index - 1].blocks().palette());
+                    if !self_has_open && !below_has_open {
                         continue;
                     }
                     let base = min + index as i32 * 16;
-                    for y in base..base + 16 {
-                        for z in 0..16u8 {
-                            for x in 0..16u8 {
-                                let Some(state) = loaded.block(x, y, z) else {
+                    let blocks = section.blocks();
+                    let below_blocks = if index > 0 {
+                        Some(sections[index - 1].blocks())
+                    } else {
+                        None
+                    };
+                    let y_end = if self_has_open { 16usize } else { 1usize };
+                    for ly in 0..y_end {
+                        let y = base + ly as i32;
+                        for lz in 0..16usize {
+                            for lx in 0..16usize {
+                                let idx = (ly << 8) | (lz << 4) | lx;
+                                let Some(state) = blocks.get(idx) else {
                                     continue;
                                 };
                                 if !ferrite_fluid::is_liquid_block(state) {
@@ -8199,23 +8256,29 @@ impl Region {
                                     continue;
                                 }
                                 let kind = fluid.kind;
-                                let open = |nx: i32, ny: i32, nz: i32| {
-                                    if !(0..16).contains(&nx) || !(0..16).contains(&nz) {
-                                        return false;
-                                    }
-                                    loaded.block(nx as u8, ny, nz as u8).is_some_and(|n| {
+                                let is_open = |n: Option<u32>| {
+                                    n.is_some_and(|n| {
                                         !ferrite_fluid::is_liquid_block(n)
                                             && ferrite_fluid::can_hold_fluid(n, kind)
                                     })
                                 };
-                                let (ix, iz) = (i32::from(x), i32::from(z));
-                                if open(ix, y - 1, iz)
-                                    || open(ix + 1, y, iz)
-                                    || open(ix - 1, y, iz)
-                                    || open(ix, y, iz + 1)
-                                    || open(ix, y, iz - 1)
-                                {
-                                    out.push((chunk.0 * 16 + ix, y, chunk.1 * 16 + iz));
+                                let below_open = if ly > 0 {
+                                    is_open(blocks.get(idx - 256))
+                                } else {
+                                    below_blocks
+                                        .is_some_and(|b| is_open(b.get((15 << 8) | (lz << 4) | lx)))
+                                };
+                                let side_open = self_has_open
+                                    && ((lx < 15 && is_open(blocks.get(idx + 1)))
+                                        || (lx > 0 && is_open(blocks.get(idx - 1)))
+                                        || (lz < 15 && is_open(blocks.get(idx + 16)))
+                                        || (lz > 0 && is_open(blocks.get(idx - 16))));
+                                if below_open || side_open {
+                                    out.push((
+                                        chunk.0 * 16 + lx as i32,
+                                        y,
+                                        chunk.1 * 16 + lz as i32,
+                                    ));
                                 }
                             }
                         }
@@ -9120,7 +9183,11 @@ impl Region {
     pub(crate) fn queue_command_updates(&mut self, changes: &[super::commands_world::Change]) {
         for change in changes {
             let pos = ferrite_protocol::types::BlockPos::unpack(change.location);
-            self.updates.block_changed([pos.x, pos.y, pos.z]);
+            let at = [pos.x, pos.y, pos.z];
+            self.updates.block_changed(at);
+            if u16::try_from(change.state).is_ok_and(super::golem::is_trigger_state) {
+                self.command_pumpkins.push(at);
+            }
         }
     }
 
@@ -11812,18 +11879,18 @@ impl Region {
         p: &mut Player,
         blocks: &TickBlocks,
         ctx: &TickContext,
-    ) {
+    ) -> Option<([i32; 3], f32)> {
         if p.gamemode == 3 {
-            return;
+            return None;
         }
         let moved = (p.pos[0] - p.survival.last_pos[0]).abs() > 1e-3
             || (p.pos[2] - p.survival.last_pos[2]).abs() > 1e-3;
         let fell = p.ground && p.survival.fall_distance > 0.0;
         if !moved && !fell {
-            return;
+            return None;
         }
         if !fell && p.sneaking {
-            return;
+            return None;
         }
         let x = p.pos[0].floor() as i32;
         let z = p.pos[2].floor() as i32;
@@ -11838,16 +11905,14 @@ impl Region {
             egg = Some(([x, y, z], block, props));
             break;
         }
-        let Some((feet, block, (eggs, hatch))) = egg else {
-            return;
-        };
+        let (feet, block, (eggs, hatch)) = egg?;
         let chance = if fell {
             ferrite_entity::turtle::FALL_TRAMPLE_CHANCE
         } else {
             ferrite_entity::turtle::TRAMPLE_CHANCE
         };
         if self.rng.next_int(chance) != 0 {
-            return;
+            return None;
         }
         // `TurtleEggBlock.decreaseEggs`: the last egg removes the block (`0`) instead of
         // leaving a zero-egg state.
@@ -11856,14 +11921,10 @@ impl Region {
         if p.change_block(location, Some(u32::from(block)), u32::from(next)) {
             p.changed_blocks.push(feet);
             let pitch = 0.9 + self.rng.next_f32() * 0.2;
-            self.play_sound_near(
-                block_sound_center(feet),
-                ferrite_entity::turtle::EGG_BREAK_SOUND,
-                0.7,
-                pitch,
-            );
             turtle_egg_break_particles(&ctx.tracking, ctx.world_id, feet, block);
+            return Some((feet, pitch));
         }
+        None
     }
 
     /// `Turtle$TurtleLayEggGoal`: places a turtle egg cluster on a sand block if this region
@@ -17870,11 +17931,15 @@ impl Region {
                     );
                     mob::credit(&mut self.entities, target, owner);
                 }
+                let owner = landing
+                    .owner
+                    .filter(|&id| mob::kind_of_uuid(&self.entities, id).is_none());
                 self.queued_explosions.push((
                     [landing.pos.x, landing.pos.y, landing.pos.z],
                     1.0,
                     fire,
                     true,
+                    owner,
                 ));
                 if landing.kind == arrow::Kind::WitherSkull {
                     for p in self.players.values_mut() {
@@ -19754,10 +19819,8 @@ impl Region {
         }
         self.redstone_probe_feet
             .retain(|uuid, _| self.players.contains_key(uuid));
-        for &key in self.entities.keys() {
-            if let Some(at) = self.entities.pos(key) {
-                out.push([at.x, at.y, at.z]);
-            }
+        for &at in self.entities.positions() {
+            out.push([at.x, at.y, at.z]);
         }
     }
 
@@ -21006,7 +21069,7 @@ impl Region {
             source: Some(source),
             seen: Default::default(),
         };
-        let centers = ferrite_entity::tnt::tick_tnt(&mut self.entities, &blocks);
+        let centers = ferrite_entity::tnt::tick_tnt_with_owners(&mut self.entities, &blocks);
         if centers.is_empty() {
             return;
         }
@@ -21021,11 +21084,12 @@ impl Region {
         if !tnt_explodes {
             return;
         }
-        for center in centers {
-            self.explode_with_decay(
+        for (center, owner) in centers {
+            self.explode_by_decay(
                 [center.x, center.y, center.z],
                 super::explosion::TNT_POWER,
                 true,
+                owner,
                 decay,
                 ctx,
             );
@@ -21268,10 +21332,23 @@ impl Region {
                 let hooks = hooks
                     .as_ref()
                     .map(|(hooks, policy)| (hooks.as_ref(), *policy));
-                if super::explosion::hurt_mob(&mut self.entities, key, damage, hooks).is_some()
-                    && let Some(killer) = killer
-                {
-                    mob::credit(&mut self.entities, key, killer);
+                if super::explosion::hurt_mob(&mut self.entities, key, damage, hooks).is_some() {
+                    mob::record_damage(
+                        &mut self.entities,
+                        key,
+                        mob::LastDamage {
+                            damage_type: if killer.is_some() {
+                                "minecraft:player_explosion"
+                            } else {
+                                "minecraft:explosion"
+                            },
+                            attacker: killer.map(|_| "player"),
+                            direct: None,
+                        },
+                    );
+                    if let Some(killer) = killer {
+                        mob::credit(&mut self.entities, key, killer);
+                    }
                 }
             }
             if let Some(impulse) = super::explosion::impulse(source, center, power, pos, bbox) {
@@ -21775,6 +21852,7 @@ impl Region {
                 view_distance: p.view,
                 chunks: p.loaded.set(),
                 chunks_epoch: p.loaded.epoch(),
+                chunks_delta: p.loaded.delta(),
             });
             outbound_senders.push(&p.outbound);
         }
@@ -21785,32 +21863,59 @@ impl Region {
                 view_distance: r.view_distance,
                 chunks: &r.chunks,
                 chunks_epoch: r.epoch,
+                chunks_delta: None,
             });
             outbound_senders.push(&r.outbound);
         }
         let players = &self.players;
         self.tracker_viewer_order = order;
-        tracker::track_arc_batched_cached(
-            &mut self.entities,
-            &viewers,
-            &mut self.tracker_visibility,
-            &mut |vi, viewer, pkts| {
-                if let Some(vi) = vi {
-                    let outbound = outbound_senders[vi];
-                    if !pkts.is_empty() {
-                        // Moves the packets out without cloning their `Arc`s; `take` would also hand
-                        // away the buffer, which the tracker keeps warm for the next tick.
-                        #[allow(clippy::drain_collect)]
-                        let batch = pkts.drain(..).collect();
-                        let _ = outbound.send(Outbound::Batch(batch));
+        if let Some(encoder) = ctx
+            .source
+            .as_deref()
+            .and_then(|source| source.shared_encoder_if_configured())
+        {
+            tracker::track_framed_cached(
+                &mut self.entities,
+                &viewers,
+                &mut self.tracker_visibility,
+                &encoder,
+                &mut |vi, _viewer, buf| {
+                    if !buf.is_empty() {
+                        let _ = outbound_senders[vi].send(Outbound::FramedBytes(buf.clone()));
                     }
-                } else {
-                    for pkt in pkts.iter() {
-                        deliver_arc(players, ctx, viewer, pkt);
+                },
+                &mut |viewer, pkt| {
+                    deliver_arc(players, ctx, viewer, pkt);
+                },
+            );
+        } else {
+            tracker::track_arc_batched_cached(
+                &mut self.entities,
+                &viewers,
+                &mut self.tracker_visibility,
+                &mut |vi, viewer, pkts| {
+                    if let Some(vi) = vi {
+                        let outbound = outbound_senders[vi];
+                        if !pkts.is_empty() {
+                            // Moves the packets out without cloning their `Arc`s; `take` would also hand
+                            // away the buffer, which the tracker keeps warm for the next tick.
+                            #[allow(clippy::drain_collect)]
+                            let batch = pkts.drain(..).collect();
+                            let _ = outbound.send(Outbound::Batch(batch));
+                        }
+                    } else {
+                        for pkt in pkts.iter() {
+                            deliver_arc(players, ctx, viewer, pkt);
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
+        }
+        drop(viewers);
+        drop(outbound_senders);
+        for p in self.players.values_mut() {
+            p.loaded.clear_delta();
+        }
     }
     /// Vanilla `ServerPlayer.respawn`: a bed or respawn anchor wins; otherwise use the world
     /// spawn, offset within `spawnRadius` when the rule is non-zero.
@@ -22080,22 +22185,26 @@ impl Region {
             seen: Default::default(),
         };
         stage!("players");
-        let mut ids = std::mem::take(&mut self.scratch_ids);
-        ids.clear();
-        ids.extend(self.players.keys().copied());
-        let mut explosions: Vec<PendingExplosion> = std::mem::take(&mut self.queued_explosions)
-            .into_iter()
-            .map(|(center, power, fire, breaks)| (center, power, fire, breaks, None))
-            .collect();
+        let mut explosions: Vec<PendingExplosion> = std::mem::take(&mut self.queued_explosions);
         // Snapshot the live overlay so chunk streaming can replay it without borrowing the
-        // region's animation state while players are removed for their turn.
+        // region's animation state while players are updated in place.
         let moving_pistons = if self.moving_pistons.active().is_empty() {
             Vec::new()
         } else {
             self.moving_pistons.active().to_vec()
         };
-        for id in ids.drain(..) {
-            let mut p = self.players.remove(&id).unwrap();
+        let mut players = std::mem::take(&mut self.players);
+        let mut deferred_announce_shoulders = Vec::new();
+        let mut deferred_release_shoulders = Vec::new();
+        let mut deferred_trample_sounds = Vec::new();
+        let mut deferred_deaths = Vec::new();
+        let mut deferred_gateways = Vec::new();
+        let mut deferred_golems = Vec::new();
+        let mut deferred_note_blocks = Vec::new();
+        let mut deferred_leave = Vec::new();
+        let mut deferred_dim_change = Vec::new();
+        let mut deferred_transfer = Vec::new();
+        for (&id, p) in players.iter_mut() {
             // The first tick of a login reads the parrot save, then announces it to viewers.
             // Shoulder state is keyed by player UUID, so it survives region and dimension
             // hand-offs without living in any one region's entity store.
@@ -22107,12 +22216,12 @@ impl Region {
                     if !shoulders.is_empty() {
                         super::ride::restore_shoulders(p.uuid, shoulders);
                     }
-                    self.announce_shoulders(&p);
+                    deferred_announce_shoulders.push(id);
                 }
             }
             // Vanilla drops the parrots when the player sneaks in the air.
             if p.sneaking && !p.ground {
-                self.release_shoulders(&p);
+                deferred_release_shoulders.push(id);
             }
             let previous_pos = p.pos;
             let updated = {
@@ -22122,7 +22231,7 @@ impl Region {
                 // A restock or another viewer's sale may have changed the merchant since this
                 // menu was last looked at. A menu whose merchant moved to another region is
                 // closed here before any queued click is processed.
-                let _ = trader.refresh(&mut p);
+                let _ = trader.refresh(p);
                 match &timings {
                     Some(timings) => {
                         let _scope = timings.scope("player-update");
@@ -22151,25 +22260,25 @@ impl Region {
                 p.tick_portal(gateway_blocked, &blocks, &rules);
             }
             if updated {
-                self.trample_turtle_eggs_for_player(&mut p, &blocks, ctx);
-                self.tick_riding_advancements(&mut p, &blocks);
+                if let Some(sound) = self.trample_turtle_eggs_for_player(p, &blocks, ctx) {
+                    deferred_trample_sounds.push(sound);
+                }
+                self.tick_riding_advancements(p, &blocks);
                 p.survival_tick(&blocks, &rules);
-                self.spyglass_look(&p);
+                self.spyglass_look(p);
                 if p.survival.dead {
-                    self.process_death(&mut p, ctx, &rules);
-                    if p.survival.dead && (p.respawn_requested || rules.immediate_respawn) {
-                        let spawn = self.respawn_position(&p, ctx.spawn, rules.respawn_radius);
-                        p.respawn(spawn);
-                    }
+                    deferred_deaths.push(id);
                 }
             }
             if let Some(at) = p.gateway_used.take() {
-                self.gateway_teleported(ctx, at);
+                deferred_gateways.push(at);
             }
-            self.spawn_thrown(&mut p, ctx);
-            self.spawn_primed_tnt(&mut p);
-            self.spawn_crystals(&mut p);
-            self.build_golems(&mut p, ctx);
+            self.spawn_thrown(p, ctx);
+            self.spawn_primed_tnt(p);
+            self.spawn_crystals(p);
+            if !p.placed_pumpkins.is_empty() {
+                deferred_golems.push(id);
+            }
             let uuid = p.uuid;
             explosions.extend(
                 p.explosions
@@ -22202,9 +22311,7 @@ impl Region {
                     require_los,
                 );
             }
-            for (at, state, above_air) in p.note_blocks.drain(..) {
-                self.play_note_block(ctx, at, state, above_air);
-            }
+            deferred_note_blocks.append(&mut p.note_blocks);
             for heart_pos in p.survival.broken_hearts.drain(..) {
                 for key in self.entities.keys().to_vec() {
                     if mob::state(&self.entities, key).is_some_and(|m| {
@@ -22216,23 +22323,11 @@ impl Region {
                 }
             }
             if !updated {
-                forget_viewer_meta(p.uuid);
-                let held = p.loaded.iter().map(|(x, z)| ChunkPos(*x, *z)).collect();
-                let _ = p.signals.send(Signal::Leave {
-                    world: p.world_id,
-                    uuid: p.uuid,
-                    chunk: p.chunk,
-                    held,
-                });
+                deferred_leave.push(id);
                 continue;
             }
             if p.dimension != ctx.dimension || p.world_id != ctx.world_id {
-                // A dimension or world transfer leaves this region family; the world loop owns
-                // inserting the player into the target world's independent scheduler.
-                let signals = p.signals.clone();
-                let _ = signals.send(Signal::ChangeDimension {
-                    player: Box::new(p),
-                });
+                deferred_dim_change.push(id);
                 continue;
             }
             let next = ChunkPos(
@@ -22242,12 +22337,10 @@ impl Region {
             if next != p.chunk {
                 p.chunk = next;
                 p.refresh_chunks();
-                let tx = p.signals.clone();
-                let _ = tx.send(Signal::Transfer {
-                    to: next,
-                    player: Box::new(p),
-                });
-                continue;
+                if !self.held_chunks.contains_key(&next) {
+                    deferred_transfer.push((id, next));
+                    continue;
+                }
             }
             match &timings {
                 Some(timings) => {
@@ -22256,10 +22349,85 @@ impl Region {
                 }
                 None => p.chunks_tick(&mut self.generator, &moving_pistons),
             }
-            self.drop_broken_blocks(&mut p, ctx, rules.block_drops);
-            self.players.insert(id, p);
+            self.drop_broken_blocks(p, ctx, rules.block_drops);
         }
-        self.scratch_ids = ids;
+        self.players = players;
+        for id in deferred_announce_shoulders {
+            if let Some(p) = self.players.remove(&id) {
+                self.announce_shoulders(&p);
+                self.players.insert(id, p);
+            }
+        }
+        for id in deferred_release_shoulders {
+            if let Some(p) = self.players.remove(&id) {
+                self.release_shoulders(&p);
+                self.players.insert(id, p);
+            }
+        }
+        for (feet, pitch) in deferred_trample_sounds {
+            self.play_sound_near(
+                block_sound_center(feet),
+                ferrite_entity::turtle::EGG_BREAK_SOUND,
+                0.7,
+                pitch,
+            );
+        }
+        for id in deferred_deaths {
+            if let Some(mut p) = self.players.remove(&id) {
+                self.process_death(&mut p, ctx, &rules);
+                if p.survival.dead && (p.respawn_requested || rules.immediate_respawn) {
+                    let spawn = self.respawn_position(&p, ctx.spawn, rules.respawn_radius);
+                    p.respawn(spawn);
+                }
+                self.players.insert(id, p);
+            }
+        }
+        for at in deferred_gateways {
+            self.gateway_teleported(ctx, at);
+        }
+        for id in deferred_golems {
+            if let Some(mut p) = self.players.remove(&id) {
+                self.build_golems(&mut p, ctx);
+                self.players.insert(id, p);
+            }
+        }
+        for pumpkin in std::mem::take(&mut self.command_pumpkins) {
+            self.construct_golem(ctx, pumpkin);
+        }
+        for (at, state, above_air) in deferred_note_blocks {
+            self.play_note_block(ctx, at, state, above_air);
+        }
+        for id in deferred_leave {
+            if let Some(p) = self.players.remove(&id) {
+                forget_viewer_meta(p.uuid);
+                let held = p.loaded.iter().map(|(x, z)| ChunkPos(*x, *z)).collect();
+                let _ = p.signals.send(Signal::Leave {
+                    world: p.world_id,
+                    uuid: p.uuid,
+                    chunk: p.chunk,
+                    held,
+                });
+            }
+        }
+        for id in deferred_dim_change {
+            if let Some(p) = self.players.remove(&id) {
+                // A dimension or world transfer leaves this region family; the world loop owns
+                // inserting the player into the target world's independent scheduler.
+                let signals = p.signals.clone();
+                let _ = signals.send(Signal::ChangeDimension {
+                    player: Box::new(p),
+                });
+            }
+        }
+        for (id, next) in deferred_transfer {
+            if let Some(p) = self.players.remove(&id) {
+                let tx = p.signals.clone();
+                let _ = tx.send(Signal::Transfer {
+                    to: next,
+                    player: Box::new(p),
+                });
+            }
+        }
         stage!("explosions");
         // Vanilla `BedBlock.explodeBed` runs the ordinary `Explosion` and leaves fire behind.
         for (center, power, fire, breaks, killer) in explosions {
@@ -22726,14 +22894,26 @@ impl Region {
                 ctx.source.as_deref(),
             );
             if rules.spawner_blocks_work {
-                super::mob_spawner::tick_mob_spawners(
-                    &mut self.entities,
-                    &self.players,
-                    &mut self.rng,
-                    &blocks,
-                    ctx.source.as_deref(),
-                    peaceful || !rules.spawn_monsters,
-                );
+                let run_spawners = if let Some(source) = ctx.source.as_deref() {
+                    if !self.held_chunks.is_empty() {
+                        self.refresh_block_entity_cache(source);
+                        !self.block_entity_cache.mob_spawners.is_empty()
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if run_spawners {
+                    super::mob_spawner::tick_mob_spawners(
+                        &mut self.entities,
+                        &self.players,
+                        &mut self.rng,
+                        &blocks,
+                        ctx.source.as_deref(),
+                        peaceful || !rules.spawn_monsters,
+                    );
+                }
                 super::mob_spawner::tick_spawner_minecarts(
                     &mut self.entities,
                     &self.players,
@@ -22811,7 +22991,11 @@ impl Region {
         stage!("track-entities");
         self.track_entities(ctx);
         self.entities.sweep_removed();
-        for entity in self.entities.take_crossing() {
+        let held = &self.held_chunks;
+        let crossing = self
+            .entities
+            .take_crossing_outside(|cx, cz| held.contains_key(&ChunkPos(cx, cz)));
+        for entity in crossing {
             let (x, z) = entity.chunk();
             let _ = ctx.signals.send(Signal::EntityTransfer {
                 world_id: ctx.world_id,
@@ -22842,6 +23026,55 @@ impl Region {
         positions
     }
 
+    /// Refreshes the cached positions of ticking block entities in held chunks whenever either
+    /// `source.block_entity_rev()` or `self.held_epoch` changed.
+    fn refresh_block_entity_cache(&mut self, source: &super::anvil::AnvilChunkSource) {
+        let rev = source.block_entity_rev();
+        if self.block_entity_cache.source_rev == rev
+            && self.block_entity_cache.held_epoch == self.held_epoch
+        {
+            return;
+        }
+        self.block_entity_cache.source_rev = rev;
+        self.block_entity_cache.held_epoch = self.held_epoch;
+        self.block_entity_cache.campfires.clear();
+        self.block_entity_cache.beehives.clear();
+        self.block_entity_cache.beacons.clear();
+        self.block_entity_cache.conduits.clear();
+        self.block_entity_cache.mob_spawners.clear();
+        let spawner_type_id =
+            ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:mob_spawner")
+                .map(|id| id as u32);
+        let cache = &mut self.block_entity_cache;
+        source.for_each_block_entity_in_held(&self.held_chunks, |pos, entity| {
+            if spawner_type_id.is_some_and(|id| entity.type_id == id) {
+                cache.mob_spawners.push(pos);
+            }
+            if let Some(ferrite_nbt::Tag::String(id)) = entity.data.get("id") {
+                match id.as_str() {
+                    "minecraft:campfire" => cache.campfires.push(pos),
+                    s if s == super::beehive::BLOCK_ENTITY => cache.beehives.push(pos),
+                    "minecraft:beacon" => cache.beacons.push(pos),
+                    s if s == super::conduit::BLOCK => cache.conduits.push(pos),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn filter_block_ticking(&self, list: &[[i32; 3]]) -> Vec<[i32; 3]> {
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let Some(set) = self.ticking.block_set() else {
+            return list.to_vec();
+        };
+        list.iter()
+            .copied()
+            .filter(|pos| set.contains(&ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16))))
+            .collect()
+    }
+
     /// Vanilla `CampfireBlockEntity`: every loaded campfire cooks its food for one tick (lit)
     /// or cools it down (unlit). A finished item is dropped at the block like vanilla's
     /// `Containers.dropItemStack`, not left in the slot.
@@ -22849,12 +23082,11 @@ impl Region {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
-        let campfires = self.ticking_block_entities(source, |_pos, entity| {
-            matches!(
-                entity.data.get("id"),
-                Some(ferrite_nbt::Tag::String(id)) if id == "minecraft:campfire"
-            )
-        });
+        self.refresh_block_entity_cache(source);
+        if self.block_entity_cache.campfires.is_empty() {
+            return;
+        }
+        let campfires = self.filter_block_ticking(&self.block_entity_cache.campfires);
         for pos in campfires {
             let Some(state) = source
                 .block(pos[0], pos[1], pos[2])
@@ -22961,16 +23193,18 @@ impl Region {
         }
 
         // Only hives in chunks this region holds are read or written.
-        let hives = self.ticking_block_entities(source, |_pos, entity| {
-            matches!(
-                entity.data.get("id"),
-                Some(ferrite_nbt::Tag::String(id)) if id == super::beehive::BLOCK_ENTITY
-            )
-        });
+        self.refresh_block_entity_cache(source);
+        let hives = self.filter_block_ticking(&self.block_entity_cache.beehives);
         for pos in &hives {
             self.tick_hive_occupants(ctx, *pos, stay_in_hive);
         }
-        self.tick_bee_citizens(ctx, &hives, stay_in_hive);
+        if !hives.is_empty()
+            || self.entities.keys().iter().any(|&k| {
+                mob::state(&self.entities, k).is_some_and(|m| m.kind == mob::MobKind::Bee)
+            })
+        {
+            self.tick_bee_citizens(ctx, &hives, stay_in_hive);
+        }
     }
 
     /// `BeehiveBlockEntity.tickOccupants`: every occupant ages one tick; one whose minimum stay
@@ -23470,12 +23704,11 @@ impl Region {
         else {
             return;
         };
-        let beacons = self.ticking_block_entities(source, |_pos, entity| {
-            matches!(
-                entity.data.get("id"),
-                Some(ferrite_nbt::Tag::String(id)) if id == "minecraft:beacon"
-            )
-        });
+        self.refresh_block_entity_cache(source);
+        if self.block_entity_cache.beacons.is_empty() {
+            return;
+        }
+        let beacons = self.filter_block_ticking(&self.block_entity_cache.beacons);
         for pos in beacons {
             let mut data = super::beacon::load(source, pos);
             let levels = super::beacon::scan_levels(source, pos);
@@ -23541,12 +23774,11 @@ impl Region {
             .state
             .lock()
             .is_ok_and(|s| s.weather != super::commands::Weather::Clear);
-        let conduits = self.ticking_block_entities(source, |_pos, entity| {
-            matches!(
-                entity.data.get("id"),
-                Some(ferrite_nbt::Tag::String(id)) if id == super::conduit::BLOCK
-            )
-        });
+        self.refresh_block_entity_cache(source);
+        if self.block_entity_cache.conduits.is_empty() {
+            return;
+        }
+        let conduits = self.filter_block_ticking(&self.block_entity_cache.conduits);
         for pos in conduits {
             let frame = super::conduit::scan_frame(source, pos);
             let range = super::conduit::effect_range(frame);
@@ -23917,16 +24149,11 @@ impl Region {
         if self.entities.is_empty() && self.published_entities.is_empty() {
             return;
         }
-        super::entity_index::EntityIndex::prepare_sync_into(
+        index.lock().unwrap().sync_store(
             &self.entities,
             dimension,
-            &mut self.scratch_present_entities,
-            &mut self.scratch_prepared_entities,
-        );
-        index.lock().unwrap().apply_prepared(
             &mut self.published_entities,
             &mut self.scratch_present_entities,
-            &mut self.scratch_prepared_entities,
         );
     }
 
@@ -24338,7 +24565,7 @@ struct RegionSpawnEnv<'a> {
     seed: i64,
     /// `surface_slime_spawn_chance` of the current moon phase.
     slime_chance: f32,
-    held: &'a HashMap<ChunkPos, usize>,
+    held: &'a FxMap<ChunkPos, usize>,
 }
 
 impl BlockGetter for RegionSpawnEnv<'_> {
@@ -28755,9 +28982,14 @@ mod tests {
             .flat_map(|out| match out {
                 Outbound::Packet(bytes) => vec![bytes.to_vec()],
                 Outbound::Batch(packets) => packets.iter().map(|bytes| bytes.to_vec()).collect(),
+                Outbound::SharedPacketBatch(packets) => {
+                    packets.iter().map(|bytes| bytes.to_vec()).collect()
+                }
                 Outbound::SharedFrame(sf) => vec![sf.raw.to_vec()],
                 Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw.to_vec()).collect(),
-                Outbound::FramedBytes(_) | Outbound::SharedFramedBytes(_) => {
+                Outbound::FramedBytes(_)
+                | Outbound::SharedFramedBytes(_)
+                | Outbound::SharedFramedExclude { .. } => {
                     panic!("unexpected framed bytes")
                 }
                 Outbound::Disconnect(reason) => panic!("unexpected disconnect: {reason}"),
@@ -28920,10 +29152,14 @@ mod tests {
     fn spin_packet(entity: i32, spin: bool) -> Vec<u8> {
         match packet(&spin_metadata(entity, spin)) {
             Outbound::Packet(bytes) => bytes.to_vec(),
-            Outbound::Batch(_) => panic!("unexpected packet batch"),
+            Outbound::Batch(_) | Outbound::SharedPacketBatch(_) => {
+                panic!("unexpected packet batch")
+            }
             Outbound::SharedFrame(sf) => sf.raw.to_vec(),
             Outbound::SharedBatch(_) => panic!("unexpected shared batch"),
-            Outbound::FramedBytes(_) | Outbound::SharedFramedBytes(_) => {
+            Outbound::FramedBytes(_)
+            | Outbound::SharedFramedBytes(_)
+            | Outbound::SharedFramedExclude { .. } => {
                 panic!("unexpected framed bytes")
             }
             Outbound::Disconnect(reason) => panic!("unexpected disconnect: {reason}"),
@@ -35666,5 +35902,32 @@ mod steady_state_skip_tests {
         region.tick(&ctx);
         assert!(region.gen_checked.contains(&ChunkPos(1, 0)));
         assert!(!region.gen_checked.contains(&ChunkPos(99, 99)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn setblock_carved_pumpkin_constructs_snow_golem() {
+        let snow = u32::from(ferrite_data::blocks::default_state("minecraft:snow_block").unwrap());
+        let pumpkin =
+            u32::from(ferrite_data::blocks::default_state("minecraft:carved_pumpkin").unwrap());
+        let source = loaded_source().await;
+        source.set_block(4, 65, 4, snow).unwrap();
+        source.set_block(4, 66, 4, snow).unwrap();
+        source.set_block(4, 67, 4, pumpkin).unwrap();
+        let ctx = bare_context(&source);
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        region.queue_command_updates(&[super::super::commands_world::Change {
+            location: ferrite_protocol::types::BlockPos::new(4, 67, 4).pack(),
+            state: pumpkin,
+        }]);
+        region.tick(&ctx);
+        let has_snow_golem = region.entities.keys().iter().any(|&k| {
+            super::mob::state(&region.entities, k).is_some_and(|m| m.kind == MobKind::SnowGolem)
+        });
+        assert!(
+            has_snow_golem,
+            "non-strict /setblock carved_pumpkin should construct a snow golem"
+        );
+        assert_eq!(source.block(4, 67, 4), Some(0));
     }
 }

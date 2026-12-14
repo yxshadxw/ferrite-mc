@@ -256,6 +256,12 @@ fn now_millis() -> i64 {
 #[derive(Default)]
 struct TickInput {
     players: Vec<TickPlayer>,
+    /// SoA coordinates & slot/world arrays parallel to `players` for L1-resident distance loops.
+    px: Vec<f64>,
+    py: Vec<f64>,
+    pz: Vec<f64>,
+    pworld: Vec<WorldId>,
+    pslot: Vec<u32>,
     /// Outbound queues indexed by stable player `slot`. Kept out of [`TickPlayer`] so
     /// [`TickPlayer`] is `Copy` and `Vec::clone` / slot churn avoids cloning `OutboundSender`.
     senders: Vec<Option<OutboundSender>>,
@@ -310,6 +316,9 @@ struct WorkerScratch {
     /// Reused frame buffer for this worker's observer. A fresh `Vec` per observer per tick
     /// meant thousands of reallocations during a 1,000-bot walk.
     framed_buf: Vec<u8>,
+    /// Reused per-observer batch for unframed `Outbound::Packet` fan-out when `shared_encoder`
+    /// is absent, turning O(N) `OutboundSender::send` lock acquisitions into 1 `Outbound::Batch`.
+    raw_batch: Vec<Arc<[u8]>>,
 }
 
 struct TrackingJob {
@@ -447,6 +456,7 @@ fn emit_move(
     run_start: &mut usize,
     run_end: &mut usize,
     framed_buf: &mut Vec<u8>,
+    raw_batch: &mut Vec<Arc<[u8]>>,
     observer_outbound: &OutboundSender,
 ) {
     if has_framed {
@@ -473,6 +483,9 @@ fn emit_move(
                     }
                     framed_buf.extend_from_slice(&frame.framed);
                 }
+                Outbound::Packet(bytes) => {
+                    raw_batch.push(Arc::clone(bytes));
+                }
                 other => {
                     let _ = observer_outbound.send(other.clone());
                 }
@@ -493,6 +506,7 @@ fn emit_spawn(
     run_start: &mut usize,
     run_end: &mut usize,
     framed_buf: &mut Vec<u8>,
+    raw_batch: &mut Vec<Arc<[u8]>>,
     observer_outbound: &OutboundSender,
 ) {
     flush_framed_run(input, run_start, run_end, reserve_hint, framed_buf);
@@ -520,6 +534,9 @@ fn emit_spawn(
                 framed_buf.reserve(reserve_hint);
             }
             framed_buf.extend_from_slice(&frame.framed);
+        }
+        Outbound::Packet(bytes) => {
+            raw_batch.push(Arc::clone(bytes));
         }
         other => {
             let _ = observer_outbound.send(other.clone());
@@ -554,23 +571,33 @@ fn run_tracking_chunk(
             .as_ref()
             .expect("active observer slot has outbound sender");
         // Dense-cluster fast path: when every pair is already within tracking range and this
-        // observer knows every other player, no target can enter or leave. A static observer
-        // can consume the shared movement run as-is instead of walking all targets and copying
-        // each frame into its own buffer. At 800 bots this turns ~640 observers x 800 targets
-        // into 640 channel sends.
-        if !observer_dirty
-            && input.all_pairs_in_range
+        // observer knows every other player, no target can enter or leave. Static observers
+        // consume the shared movement run as-is; moving observers consume it via
+        // `SharedFramedExclude` (skipping their own byte slice) with zero copies or allocations.
+        // At 800 bots this turns 800 observers x 800 targets into 800 O(1) channel sends.
+        if input.all_pairs_in_range
             && input.hidden.is_empty()
             && has_framed
             && seen.count + 1 == n_players
         {
             if let Some(shared) = &input.all_moves_arc {
-                let _ = observer_outbound.send(Outbound::SharedFramedBytes(Arc::clone(shared)));
+                let (skip_start, skip_len) = input.framed_moves[observer_index];
+                if skip_len == 0 {
+                    let _ = observer_outbound.send(Outbound::SharedFramedBytes(Arc::clone(shared)));
+                } else if (skip_len as usize) < shared.len() {
+                    let _ = observer_outbound.send(Outbound::SharedFramedExclude {
+                        bytes: Arc::clone(shared),
+                        skip_start,
+                        skip_len,
+                    });
+                }
             }
             continue;
         }
         let mut framed_buf = std::mem::take(&mut scratch.framed_buf);
         framed_buf.clear();
+        let mut raw_batch = std::mem::take(&mut scratch.raw_batch);
+        raw_batch.clear();
         let mut run_start = 0usize;
         let mut run_end = 0usize;
         let obs_uuid = observer.uuid;
@@ -596,6 +623,7 @@ fn run_tracking_chunk(
                         }
                     }
                 }
+                scratch.cell_near.sort_unstable();
             }
             let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
                 seen.len().min(scratch.cell_near.len()) * 18
@@ -639,6 +667,7 @@ fn run_tracking_chunk(
                             &mut run_start,
                             &mut run_end,
                             &mut framed_buf,
+                            &mut raw_batch,
                             observer_outbound,
                         );
                     }
@@ -653,6 +682,7 @@ fn run_tracking_chunk(
                         &mut run_start,
                         &mut run_end,
                         &mut framed_buf,
+                        &mut raw_batch,
                         observer_outbound,
                     );
                     seen.insert(target_slot);
@@ -692,6 +722,7 @@ fn run_tracking_chunk(
                             &mut run_start,
                             &mut run_end,
                             &mut framed_buf,
+                            &mut raw_batch,
                             observer_outbound,
                         );
                     } else {
@@ -721,6 +752,7 @@ fn run_tracking_chunk(
                         }
                     }
                 }
+                scratch.cell_near.sort_unstable();
             }
             let prev_seen_len = seen.len();
             let mut kept_seen = 0usize;
@@ -739,23 +771,28 @@ fn run_tracking_chunk(
                 scratch.in_range_stamp.resize(n_players, 0);
             }
             let stamps = &mut scratch.in_range_stamp;
+            let px = &input.px;
+            let py = &input.py;
+            let pz = &input.pz;
+            let pworld = &input.pworld;
+            let pslot = &input.pslot;
             for &ti in &scratch.cell_near {
                 if observer_index == ti {
                     continue;
                 }
-                let target = &input.players[ti];
-                let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
-                let inside = !hidden && obs_world == target.world_id && {
-                    let dx = obs_x - target.pos[0];
-                    let dy = obs_y - target.pos[1];
-                    let dz = obs_z - target.pos[2];
-                    dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
-                };
+                let inside = obs_world == pworld[ti]
+                    && {
+                        let dx = obs_x - px[ti];
+                        let dy = obs_y - py[ti];
+                        let dz = obs_z - pz[ti];
+                        dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
+                    }
+                    && !(has_hidden && input.hidden.contains(&(obs_uuid, input.players[ti].uuid)));
                 if !inside {
                     continue;
                 }
                 stamps[ti] = epoch;
-                let target_slot = target.slot as usize;
+                let target_slot = pslot[ti] as usize;
                 if seen.contains(target_slot) {
                     kept_seen += 1;
                     emit_move(
@@ -766,9 +803,11 @@ fn run_tracking_chunk(
                         &mut run_start,
                         &mut run_end,
                         &mut framed_buf,
+                        &mut raw_batch,
                         observer_outbound,
                     );
                 } else {
+                    let target = &input.players[ti];
                     emit_spawn(
                         input,
                         &mut scratch.spawns,
@@ -779,6 +818,7 @@ fn run_tracking_chunk(
                         &mut run_start,
                         &mut run_end,
                         &mut framed_buf,
+                        &mut raw_batch,
                         observer_outbound,
                     );
                     seen.insert(target_slot);
@@ -819,6 +859,12 @@ fn run_tracking_chunk(
             let _ = observer_outbound.send(Outbound::FramedBytes(std::mem::take(&mut framed_buf)));
         }
         scratch.framed_buf = framed_buf;
+        if raw_batch.len() == 1 {
+            let _ = observer_outbound.send(Outbound::Packet(raw_batch.pop().unwrap()));
+        } else if !raw_batch.is_empty() {
+            let _ = observer_outbound.send(Outbound::Batch(std::mem::take(&mut raw_batch)));
+        }
+        scratch.raw_batch = raw_batch;
         if !scratch.removed_ids.is_empty() {
             let mut body = Vec::with_capacity(4 + scratch.removed_ids.len() * 3);
             VarInt(RemoveEntities::ID).encode(&mut body);
@@ -1598,6 +1644,11 @@ impl GlobalRegion {
                     .values()
                     .map(|p| TickPlayer::from_player(p, p.slot)),
             );
+            // Group players by spatial cell so observers sharing a cell reuse `cell_near` and
+            // targets in the same cell occupy contiguous `framed_moves_buf` spans.
+            if input.players.len() > 16 {
+                input.players.sort_unstable_by_key(cell_of);
+            }
             for (_, mut bucket) in input.grid.drain() {
                 bucket.clear();
                 input.grid_pool.push(bucket);
@@ -1605,6 +1656,16 @@ impl GlobalRegion {
             let slot_cap = self.next_slot as usize;
             input.slot_to_ti.clear();
             input.slot_to_ti.resize(slot_cap, u32::MAX);
+            input.px.clear();
+            input.py.clear();
+            input.pz.clear();
+            input.pworld.clear();
+            input.pslot.clear();
+            input.px.reserve(input.players.len());
+            input.py.reserve(input.players.len());
+            input.pz.reserve(input.players.len());
+            input.pworld.reserve(input.players.len());
+            input.pslot.reserve(input.players.len());
             for (i, p) in input.players.iter().enumerate() {
                 let key = cell_of(p);
                 let bucket = input
@@ -1613,6 +1674,11 @@ impl GlobalRegion {
                     .or_insert_with(|| input.grid_pool.pop().unwrap_or_default());
                 bucket.push(i);
                 input.slot_to_ti[p.slot as usize] = i as u32;
+                input.px.push(p.pos[0]);
+                input.py.push(p.pos[1]);
+                input.pz.push(p.pos[2]);
+                input.pworld.push(p.world_id);
+                input.pslot.push(p.slot);
             }
             input.full_scan = self.hidden_dirty || self.last_pose_count != input.players.len();
             let mut min = [f64::INFINITY; 3];
@@ -1711,12 +1777,16 @@ impl GlobalRegion {
         // Leave two cores for the region ticks, network I/O and tokio timers. Saturation at all
         // 12 cores made the 1.1.1 walk tail 226 ms late even though average MSPT was fine.
         let max_threads = avail.saturating_sub(2).clamp(1, 12);
-        // Scale threads to ~80 observers/thread so 400 bots use 5 threads and 1,000 bots saturate
-        // the budget without waking unnecessary workers at low player counts.
-        let threads = if n_players < 96 {
+        let dense_fast = self.tick_input.all_pairs_in_range
+            && self.tick_input.hidden.is_empty()
+            && !self.tick_input.framed_moves.is_empty();
+        // Dense clusters only perform O(1) shared-frame channel sends per observer — running them
+        // inline avoids waking 5-9 worker threads via condvar every tick. Otherwise scale modestly
+        // so tracking workers do not fight region threads and tokio I/O for cores.
+        let threads = if dense_fast || n_players < 96 {
             1
         } else {
-            n_players.div_ceil(80).clamp(2, max_threads)
+            n_players.div_ceil(160).clamp(2, max_threads.min(4))
         };
         if threads == 1 {
             run_tracking_chunk(
@@ -2138,7 +2208,9 @@ mod tests {
             .filter(|msg| {
                 matches!(
                     msg,
-                    Outbound::FramedBytes(_) | Outbound::SharedFramedBytes(_)
+                    Outbound::FramedBytes(_)
+                        | Outbound::SharedFramedBytes(_)
+                        | Outbound::SharedFramedExclude { .. }
                 )
             })
             .count();
@@ -2158,14 +2230,25 @@ mod tests {
             .map(|receiver| {
                 let (mut added, mut removed) = (Vec::new(), Vec::new());
                 while let Some(message) = receiver.try_recv() {
-                    let Some(bytes) = message.raw_bytes() else {
-                        continue;
+                    let inspect = |bytes: &[u8], added: &mut Vec<i32>, removed: &mut Vec<i32>| {
+                        if bytes.first().copied() == Some(AddEntity::ID as u8) {
+                            added.push(AddEntity::decode(&mut &bytes[1..]).unwrap().id.0);
+                        } else if bytes.first().copied() == Some(RemoveEntities::ID as u8) {
+                            let packet = RemoveEntities::decode(&mut &bytes[1..]).unwrap();
+                            removed.extend(packet.ids.iter().map(|id| id.0));
+                        }
                     };
-                    if bytes.first().copied() == Some(AddEntity::ID as u8) {
-                        added.push(AddEntity::decode(&mut &bytes[1..]).unwrap().id.0);
-                    } else if bytes.first().copied() == Some(RemoveEntities::ID as u8) {
-                        let packet = RemoveEntities::decode(&mut &bytes[1..]).unwrap();
-                        removed.extend(packet.ids.iter().map(|id| id.0));
+                    match message {
+                        Outbound::Batch(pkts) => {
+                            for pkt in &pkts {
+                                inspect(pkt, &mut added, &mut removed);
+                            }
+                        }
+                        other => {
+                            if let Some(bytes) = other.raw_bytes() {
+                                inspect(bytes, &mut added, &mut removed);
+                            }
+                        }
                     }
                 }
                 added.sort_unstable();

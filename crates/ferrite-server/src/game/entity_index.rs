@@ -11,7 +11,7 @@ use super::fx::{FxMap, FxSet};
 /// The UUIDs one region has published into the index.
 pub type OwnedSet = FxSet<Uuid>;
 use ferrite_entity::{EntityStore, Flags};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// One entity as entity selectors see it. `tags` are the entity's `/tag` names.
@@ -85,12 +85,18 @@ struct Published {
     snapshot: Option<ferrite_entity::EntityRecord>,
     /// Six-slot entity equipment snapshot published per tick for `entity.state_get`.
     equipment: Option<ferrite_entity::Equipment>,
+    /// Cached revisions from the last full snapshot clone so steady ticks update in place.
+    meta_rev: u64,
+    equip_rev: u64,
+    effects_len: usize,
+    mob_body_armor: Option<u16>,
+    mob_eq_tag: u64,
 }
 
 /// The command-visible entity snapshot, keyed by UUID.
 #[derive(Debug, Default)]
 pub struct EntityIndex {
-    published: BTreeMap<Uuid, Published>,
+    published: FxMap<Uuid, Published>,
     /// Player inventories read through each player's mailbox for the command being run
     /// (`publish_player_slots`): `(slot index as `slot_ops::player_slots` numbers it, stack)`
     /// for every non-empty slot. A player with no entry has not been read for this command.
@@ -383,6 +389,223 @@ impl EntityIndex {
                 record,
             });
         }
+    }
+
+    /// Fast in-place sync from `store` into this index, avoiding per-tick `EntityRecord` and
+    /// `CommandEntity` heap allocations for entities whose metadata/equipment revisions are
+    /// unchanged.
+    pub fn sync_store(
+        &mut self,
+        store: &EntityStore,
+        dimension: super::Dimension,
+        owned: &mut OwnedSet,
+        present: &mut OwnedSet,
+    ) {
+        present.clear();
+        present.reserve(store.len());
+        for (((data, flags), pos), vel) in store
+            .data_slice()
+            .iter()
+            .zip(store.all_flags())
+            .zip(store.positions())
+            .zip(store.velocities())
+        {
+            let (flags, pos, vel) = (*flags, *pos, *vel);
+            if flags.has(Flags::REMOVED) {
+                continue;
+            }
+            let uuid = data.uuid;
+            present.insert(uuid);
+            let meta_rev = data.metadata.revision();
+            let equip_rev = data.equipment.revision();
+            let effects_len = data.effects.len();
+            let body_armor = data
+                .mob
+                .as_ref()
+                .filter(|mob| mob.armor != 0)
+                .map(|mob| mob.armor);
+            let mob_eq_tag = data.mob.as_ref().map_or(0u64, |mob| {
+                let mut h = u64::from(mob.armor)
+                    | (u64::from(mob.saddled) << 16)
+                    | (u64::from(mob.equipment[0]) << 17);
+                for (idx, &id) in mob.equipment.iter().enumerate().skip(1) {
+                    h ^= u64::from(id).rotate_left((idx as u32) * 9);
+                }
+                h
+            });
+            let origin = data
+                .arrow
+                .as_ref()
+                .and_then(|arrow| arrow.owner)
+                .or_else(|| data.item.as_ref().and_then(|item| item.thrower))
+                .or_else(|| data.bobber.as_ref().map(|bobber| bobber.owner))
+                .or(data.origin_owner);
+            let entry = self.published.entry(uuid).or_default();
+            entry.nbt = None;
+            entry.origin = origin;
+            let same_equip = entry.equip_rev == equip_rev
+                && entry.mob_body_armor == body_armor
+                && entry.mob_eq_tag == mob_eq_tag;
+            if let (Some(ce), Some(snap)) = (&mut entry.entity, &mut entry.snapshot)
+                && entry.meta_rev == meta_rev
+                && same_equip
+                && entry.effects_len == effects_len
+                && data.item.is_none()
+                && data.villager.is_none()
+                && data.firework.is_none()
+                && data.eye.is_none()
+                && data.thrown_potion.is_none()
+                && data.allay.is_none()
+                && data.minecart.is_none()
+                && data.piglin_inventory.is_none()
+                && data.absorbed.is_empty()
+            {
+                ce.network_id = data.id;
+                ce.kind = data.kind;
+                ce.pos = [pos.x, pos.y, pos.z];
+                ce.yaw = data.yaw;
+                ce.pitch = data.pitch;
+                ce.dimension = dimension;
+                if ce.tags != data.tags {
+                    ce.tags = data.tags.clone();
+                }
+                if ce.custom_name != data.custom_name {
+                    ce.custom_name = data.custom_name.clone();
+                }
+                ce.health = data.mob.as_ref().map(|mob| mob.health);
+                ce.attacker = data.mob.as_ref().and_then(|mob| mob.last_killer);
+                ce.owner = data.mob.as_ref().and_then(|mob| mob.owner);
+                ce.leasher = data
+                    .mob
+                    .as_ref()
+                    .and_then(|mob| mob.leash.map(|(holder, _)| holder));
+                ce.target = data.mob.as_ref().and_then(|mob| mob.target);
+
+                snap.pos = pos;
+                snap.vel = vel;
+                snap.flags = flags;
+                snap.data.yaw = data.yaw;
+                snap.data.pitch = data.pitch;
+                snap.data.head_yaw = data.head_yaw;
+                snap.data.tick_count = data.tick_count;
+                snap.data.mob = data.mob;
+                snap.data.arrow = data.arrow;
+                snap.data.orb = data.orb;
+                snap.data.bobber = data.bobber;
+                snap.data.block_state = data.block_state;
+                snap.data.fuse = data.fuse;
+                snap.data.boat = data.boat;
+                if snap.data.tags != data.tags {
+                    snap.data.tags = data.tags.clone();
+                }
+                if snap.data.custom_name != data.custom_name {
+                    snap.data.custom_name = data.custom_name.clone();
+                }
+                continue;
+            }
+            entry.entity = Some(CommandEntity {
+                uuid,
+                network_id: data.id,
+                kind: data.kind,
+                pos: [pos.x, pos.y, pos.z],
+                yaw: data.yaw,
+                pitch: data.pitch,
+                dimension,
+                tags: data.tags.clone(),
+                custom_name: data.custom_name.clone(),
+                health: data.mob.as_ref().map(|mob| mob.health),
+                attacker: data.mob.as_ref().and_then(|mob| mob.last_killer),
+                owner: data.mob.as_ref().and_then(|mob| mob.owner),
+                leasher: data
+                    .mob
+                    .as_ref()
+                    .and_then(|mob| mob.leash.map(|(holder, _)| holder)),
+                target: data.mob.as_ref().and_then(|mob| mob.target),
+            });
+            entry.slots.clear();
+            entry.equipment = None;
+            if let Some(armor) = body_armor {
+                entry
+                    .slots
+                    .push(("armor.body", ferrite_item::ItemStack::new(armor)));
+            }
+            let has_mob_eq = data.mob.as_ref().is_some_and(|mob| {
+                mob.equipment.iter().any(|&id| id != 0) || mob.armor != 0 || mob.saddled
+            });
+            if !data.equipment.is_empty() || has_mob_eq || data.equipment.has_custom_drop_chances()
+            {
+                let mut eq = data.equipment.clone();
+                if let Some(mob) = data.mob.as_ref() {
+                    for slot in ferrite_entity::EquipmentSlot::ALL {
+                        if eq.get(slot).is_none() {
+                            let idx = slot.as_index();
+                            if idx < ferrite_entity::mob::EQUIPMENT_SLOTS {
+                                let item_id = mob.equipment[idx];
+                                if item_id != 0 {
+                                    eq.set(
+                                        slot,
+                                        Some(ferrite_item::ItemStack::with_count(item_id, 1)),
+                                    );
+                                }
+                            } else if slot == ferrite_entity::EquipmentSlot::Body
+                                && ferrite_entity::mob::can_use_equipment_slot(mob.kind, slot)
+                                && mob.armor != 0
+                            {
+                                eq.set(
+                                    slot,
+                                    Some(ferrite_item::ItemStack::with_count(mob.armor, 1)),
+                                );
+                            } else if slot == ferrite_entity::EquipmentSlot::Saddle
+                                && ferrite_entity::mob::can_use_equipment_slot(mob.kind, slot)
+                                && mob.saddled
+                                && let Some(saddle) = ferrite_entity::tracker::saddle_stack()
+                            {
+                                eq.set(slot, Some(saddle));
+                            }
+                        }
+                    }
+                }
+                if !eq.is_empty() || eq.has_custom_drop_chances() {
+                    for (slot, stack) in eq.iter() {
+                        if !stack.is_empty()
+                            && !(slot == ferrite_entity::EquipmentSlot::Body
+                                && body_armor.is_some())
+                        {
+                            let name = match slot {
+                                ferrite_entity::EquipmentSlot::MainHand => "weapon.mainhand",
+                                ferrite_entity::EquipmentSlot::OffHand => "weapon.offhand",
+                                ferrite_entity::EquipmentSlot::Feet => "armor.feet",
+                                ferrite_entity::EquipmentSlot::Legs => "armor.legs",
+                                ferrite_entity::EquipmentSlot::Chest => "armor.chest",
+                                ferrite_entity::EquipmentSlot::Head => "armor.head",
+                                ferrite_entity::EquipmentSlot::Body => "armor.body",
+                                ferrite_entity::EquipmentSlot::Saddle => "saddle",
+                            };
+                            entry.slots.push((name, stack.clone()));
+                        }
+                    }
+                    entry.equipment = Some(eq);
+                }
+            }
+            entry.snapshot = Some(ferrite_entity::EntityRecord {
+                pos,
+                vel,
+                flags,
+                data: data.clone_for_snapshot(),
+            });
+            entry.meta_rev = meta_rev;
+            entry.equip_rev = equip_rev;
+            entry.effects_len = effects_len;
+            entry.mob_body_armor = body_armor;
+            entry.mob_eq_tag = mob_eq_tag;
+        }
+        std::mem::swap(owned, present);
+        for uuid in present.iter() {
+            if !owned.contains(uuid) {
+                self.published.remove(uuid);
+            }
+        }
+        present.clear();
     }
 
     /// Publishes the entries `prepare_sync_into` built, then swaps this tick's UUID set into

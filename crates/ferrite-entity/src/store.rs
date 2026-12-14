@@ -706,6 +706,28 @@ impl EntityStore {
             .collect()
     }
 
+    /// Like [`Self::take_crossing`], but entities whose destination chunk is still owned by this
+    /// region simply update their `home` section in place instead of round-tripping through the
+    /// coordinator.
+    pub fn take_crossing_outside(&mut self, owned: impl Fn(i32, i32) -> bool) -> Vec<EntityRecord> {
+        let mut leaving = Vec::new();
+        for i in 0..self.keys.len() {
+            let section = self.region_section(self.pos[i]);
+            if section != self.data[i].home {
+                let (cx, cz) = chunk_of(self.pos[i]);
+                if owned(cx, cz) {
+                    self.data[i].home = section;
+                } else {
+                    leaving.push(self.keys[i]);
+                }
+            }
+        }
+        leaving
+            .into_iter()
+            .filter_map(|key| self.remove(key))
+            .collect()
+    }
+
     /// Removes and returns entities flagged [`Flags::REMOVED`].
     pub fn sweep_removed(&mut self) -> Vec<EntityRecord> {
         let dead: Vec<_> = (0..self.keys.len())

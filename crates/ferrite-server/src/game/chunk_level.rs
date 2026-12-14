@@ -36,7 +36,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use ferrite_region::ChunkPos;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// A simulation distance at or below this means "no limit": every held chunk ticks. It is what a
 /// state that was never configured (unit tests) holds; the server clamps the real value to
@@ -102,12 +102,14 @@ pub fn block_ticking_radius(simulation_distance: i32) -> i32 {
     )
 }
 
+use super::fx::FxSet;
+
 /// Which of a region's held chunks tick this tick. Built once per region tick by
 /// [`TickingChunks::update`]; the sets and the key it compares against are reused.
 #[derive(Debug)]
 pub struct TickingChunks {
-    entity: HashSet<ChunkPos>,
-    block: HashSet<ChunkPos>,
+    entity: FxSet<ChunkPos>,
+    block: FxSet<ChunkPos>,
     /// `true` when every held chunk entity-ticks, so callers can skip filtering.
     all_entity: bool,
     all_block: bool,
@@ -119,8 +121,8 @@ pub struct TickingChunks {
 impl Default for TickingChunks {
     fn default() -> Self {
         Self {
-            entity: HashSet::new(),
-            block: HashSet::new(),
+            entity: FxSet::default(),
+            block: FxSet::default(),
             all_entity: true,
             all_block: true,
             key: None,
@@ -198,7 +200,7 @@ impl TickingChunks {
     }
 
     fn mark<H: std::hash::BuildHasher>(
-        out: &mut HashSet<ChunkPos>,
+        out: &mut FxSet<ChunkPos>,
         held: &HashMap<ChunkPos, usize, H>,
         cx: i32,
         cz: i32,
@@ -229,7 +231,7 @@ impl TickingChunks {
     }
 
     /// The block-ticking set, or `None` when every held chunk ticks.
-    pub fn block_set(&self) -> Option<&HashSet<ChunkPos>> {
+    pub fn block_set(&self) -> Option<&FxSet<ChunkPos>> {
         (!self.all_block).then_some(&self.block)
     }
 }

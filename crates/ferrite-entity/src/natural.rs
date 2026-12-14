@@ -129,25 +129,44 @@ pub struct PassParams<'a> {
 }
 
 /// Names and leashes mark a mob persistent, which keeps it out of the cap counts.
-fn counts_towards_cap(store: &EntityStore, key: crate::id::EntityKey) -> bool {
-    store.data(key).is_some_and(|data| {
-        data.custom_name.is_none()
-            && data
-                .mob
-                .as_ref()
-                .is_some_and(|mob| mob.leash.is_none() && !mob.persistent)
-    })
-}
-
 /// The mobs of each category that count towards the global spawn cap in `store`
 /// (`SpawnState.mobCategoryCounts`), for regions to share with their dimension.
 pub fn census(store: &EntityStore) -> [usize; 7] {
-    SpawnState::new(store, &[], [0; 7]).global
+    let mut global = [0usize; 7];
+    for (data, &flags) in store.data_slice().iter().zip(store.all_flags()) {
+        if flags.has(Flags::REMOVED) || data.custom_name.is_some() {
+            continue;
+        }
+        let Some(mob) = data.mob.as_ref() else {
+            continue;
+        };
+        if mob.leash.is_some() || mob.persistent {
+            continue;
+        }
+        if let Some(category) = category_of(mob.kind) {
+            global[category.index()] += 1;
+        }
+    }
+    global
 }
 
 /// The entity category of a mob kind, from the vanilla entity data.
+#[inline]
 pub fn category_of(kind: MobKind) -> Option<Category> {
-    Category::from_name(kind.props().category)
+    static TABLE: std::sync::OnceLock<Box<[Option<Category>]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let max_disc = MobKind::ALL_MOBS
+            .iter()
+            .map(|k| *k as usize)
+            .max()
+            .unwrap_or(0);
+        let mut entries = vec![None; max_disc + 1];
+        for &k in &MobKind::ALL_MOBS {
+            entries[k as usize] = Category::from_name(k.props().category);
+        }
+        entries.into_boxed_slice()
+    });
+    table.get(kind as usize).copied().flatten()
 }
 
 /// Vanilla `SpawnState`: live mob counts per category, globally and per nearby player, plus
@@ -156,9 +175,13 @@ struct SpawnState {
     global: [usize; 7],
     /// `local[player][category]`: mobs near that player (within 128 blocks of its chunk).
     local: Vec<[usize; 7]>,
+    /// Indices into `players` whose per-player count for a category has reached `category.cap()`.
+    /// `local_ok` only needs to test capped players, making it O(1) whenever no player is capped.
+    capped: [Vec<usize>; 7],
     charges: Option<Vec<([i32; 3], f64)>>,
 }
 
+#[inline]
 fn player_close(player: &Vec3, cx: i32, cz: i32) -> bool {
     let dx = player.x - f64::from(cx * 16 + 8);
     let dz = player.z - f64::from(cz * 16 + 8);
@@ -166,48 +189,96 @@ fn player_close(player: &Vec3, cx: i32, cz: i32) -> bool {
 }
 
 impl SpawnState {
-    fn new(store: &EntityStore, players: &[Vec3], other: [usize; 7]) -> Self {
-        let mut state = Self {
-            global: other,
-            local: vec![[0; 7]; players.len()],
-            charges: None,
-        };
-        for key in store.keys() {
-            let key = *key;
-            let Some(kind) = store
-                .data(key)
-                .and_then(|data| data.mob.as_ref().map(|mob| mob.kind))
-            else {
-                continue;
-            };
-            if store
-                .flags(key)
-                .is_some_and(|flags| flags.has(Flags::REMOVED))
-            {
-                continue;
-            }
-            let Some(category) = category_of(kind) else {
-                continue;
-            };
-            if !counts_towards_cap(store, key) {
-                continue;
-            }
-            let Some(pos) = store.pos(key) else { continue };
-            state.add_mob(
-                players,
-                category,
-                pos.x.floor() as i32 >> 4,
-                pos.z.floor() as i32 >> 4,
-            );
+    #[cfg(test)]
+    fn new(store: &EntityStore, players: &[Vec3], external: [usize; 7]) -> Self {
+        let (mut state, by_chunk) = Self::new_with_chunks(store, external);
+        if !players.is_empty() {
+            state.build_local(players, &by_chunk);
         }
         state
     }
 
+    fn new_with_chunks(
+        store: &EntityStore,
+        other: [usize; 7],
+    ) -> (Self, ferrite_math::fx::FxMap<(i32, i32), [usize; 7]>) {
+        let mut global = other;
+        let mut by_chunk: ferrite_math::fx::FxMap<(i32, i32), [usize; 7]> = Default::default();
+        for ((data, &flags), &pos) in store
+            .data_slice()
+            .iter()
+            .zip(store.all_flags())
+            .zip(store.positions())
+        {
+            if flags.has(Flags::REMOVED) || data.custom_name.is_some() {
+                continue;
+            }
+            let Some(mob) = data.mob.as_ref() else {
+                continue;
+            };
+            if mob.leash.is_some() || mob.persistent {
+                continue;
+            }
+            let Some(category) = category_of(mob.kind) else {
+                continue;
+            };
+            let ci = category.index();
+            global[ci] += 1;
+            let cx = (pos.x.floor() as i32) >> 4;
+            let cz = (pos.z.floor() as i32) >> 4;
+            by_chunk.entry((cx, cz)).or_insert([0; 7])[ci] += 1;
+        }
+        (
+            Self {
+                global,
+                local: Vec::new(),
+                capped: std::array::from_fn(|_| Vec::new()),
+                charges: None,
+            },
+            by_chunk,
+        )
+    }
+
+    fn build_local(
+        &mut self,
+        players: &[Vec3],
+        by_chunk: &ferrite_math::fx::FxMap<(i32, i32), [usize; 7]>,
+    ) {
+        self.local.resize(players.len(), [0; 7]);
+        for (&(cx, cz), counts) in by_chunk {
+            let chunk_x = f64::from(cx * 16 + 8);
+            let chunk_z = f64::from(cz * 16 + 8);
+            for (player, local_counts) in players.iter().zip(self.local.iter_mut()) {
+                let dx = player.x - chunk_x;
+                let dz = player.z - chunk_z;
+                if dx * dx + dz * dz < CLOSE_ENOUGH_SQ {
+                    for ci in 0..7 {
+                        local_counts[ci] += counts[ci];
+                    }
+                }
+            }
+        }
+        for (pi, local_counts) in self.local.iter().enumerate() {
+            for cat in Category::ALL {
+                let ci = cat.index();
+                if local_counts[ci] >= cat.cap() {
+                    self.capped[ci].push(pi);
+                }
+            }
+        }
+    }
+
     fn add_mob(&mut self, players: &[Vec3], category: Category, cx: i32, cz: i32) {
-        self.global[category.index()] += 1;
-        for (player, counts) in players.iter().zip(self.local.iter_mut()) {
+        let ci = category.index();
+        let cap = category.cap();
+        self.global[ci] += 1;
+        for (pi, (player, counts)) in players.iter().zip(self.local.iter_mut()).enumerate() {
             if player_close(player, cx, cz) {
-                counts[category.index()] += 1;
+                let prev = counts[ci];
+                counts[ci] = prev + 1;
+                if prev < cap && prev + 1 >= cap {
+                    self.capped[ci].push(pi);
+                }
             }
         }
     }
@@ -220,11 +291,11 @@ impl SpawnState {
 
     /// `canSpawnForCategoryLocal`: every player near the chunk is under the per-player cap.
     fn local_ok(&self, players: &[Vec3], category: Category, cx: i32, cz: i32) -> bool {
-        players
-            .iter()
-            .zip(&self.local)
-            .filter(|(player, _)| player_close(player, cx, cz))
-            .all(|(_, counts)| counts[category.index()] < category.cap())
+        let capped = &self.capped[category.index()];
+        if capped.is_empty() {
+            return true;
+        }
+        !capped.iter().any(|&pi| player_close(&players[pi], cx, cz))
     }
 
     /// `PotentialCalculator.getPotentialEnergyChange` of one more charge at `at`.
@@ -965,13 +1036,6 @@ pub fn spawn_pass(
         return Vec::new();
     }
     let persistent_tick = params.game_time.rem_euclid(PERSISTENT_INTERVAL) == 0;
-    let mut cycle = Cycle {
-        store,
-        env,
-        params,
-        state: SpawnState::new(store, params.players, params.other_counts),
-        out: Vec::new(),
-    };
     let categories: Vec<Category> = Category::ALL
         .into_iter()
         .filter(|category| {
@@ -980,12 +1044,21 @@ pub fn spawn_pass(
                 && (persistent_tick || !category.is_persistent())
         })
         .collect();
+    let (mut state, by_chunk) = SpawnState::new_with_chunks(store, params.other_counts);
     if categories
         .iter()
-        .all(|c| !cycle.state.global_ok(*c, params.spawnable_chunks))
+        .all(|c| !state.global_ok(*c, params.spawnable_chunks))
     {
         return Vec::new();
     }
+    state.build_local(params.players, &by_chunk);
+    let mut cycle = Cycle {
+        store,
+        env,
+        params,
+        state,
+        out: Vec::new(),
+    };
     for &(cx, cz) in params.chunks {
         for &category in &categories {
             if !cycle.state.global_ok(category, params.spawnable_chunks)

@@ -1080,6 +1080,11 @@ impl FloatBlended {
     }
 
     fn stack(layers: &[FloatPerlin], smear: f64, value_factor: f64, x: f64, y: f64, z: f64) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if layers.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above.
+            return unsafe { Self::stack_avx2(layers, smear, value_factor, x, y, z) };
+        }
         let octaves = layers.len();
         let mut factor = 1.0f64;
         let mut vf = value_factor / (2.0f64.powi(octaves as i32) - 1.0);
@@ -1089,6 +1094,85 @@ impl FloatBlended {
                 (vf as f32) * layer.get_smeared(x * factor, y * factor, z * factor, smear * factor);
             factor /= 2.0;
             vf *= 2.0;
+        }
+        value
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stack_avx2(
+        layers: &[FloatPerlin],
+        smear: f64,
+        value_factor: f64,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> f32 {
+        let octaves = layers.len();
+        let mut factor = 1.0f64;
+        let mut vf = value_factor / (2.0f64.powi(octaves as i32) - 1.0);
+        let mut value = 0.0f32;
+        let mut idx = 0usize;
+        while idx + 8 <= octaves {
+            let mut fx = [0i32; 8];
+            let mut fy = [0i32; 8];
+            let mut fz = [0i32; 8];
+            let mut rx = [0.0f32; 8];
+            let mut ry_smeared = [0.0f32; 8];
+            let mut rz = [0.0f32; 8];
+            let mut orig_ry = [0.0f32; 8];
+            let mut vfs = [0.0f32; 8];
+            let mut ptrs = [&layers[idx]; 8];
+            for lane in 0..8 {
+                let layer = &layers[idx + lane];
+                ptrs[lane] = layer;
+                let xi = x * factor;
+                let yi = y * factor;
+                let zi = z * factor;
+                let fudge_y_scale = smear * factor;
+                let wx = FloatPerlin::wrap(xi) + layer.offset[0];
+                let wy = FloatPerlin::wrap(yi) + layer.offset[1];
+                let wz = FloatPerlin::wrap(zi) + layer.offset[2];
+                let fx_f = wx.floor();
+                let fy_f = wy.floor();
+                let fz_f = wz.floor();
+                fx[lane] = fx_f as i32;
+                fy[lane] = fy_f as i32;
+                fz[lane] = fz_f as i32;
+                let ry64 = wy - fy_f;
+                rx[lane] = (wx - fx_f) as f32;
+                rz[lane] = (wz - fz_f) as f32;
+                let limit = if yi >= 0.0 && yi < ry64 { yi } else { ry64 };
+                let fudge = (limit / fudge_y_scale + f64::from(1.0e-7f32)).floor() * fudge_y_scale;
+                ry_smeared[lane] = (ry64 - fudge) as f32;
+                orig_ry[lane] = ry64 as f32;
+                vfs[lane] = vf as f32;
+                factor *= 0.5;
+                vf *= 2.0;
+            }
+            let vals = unsafe {
+                FloatPerlin::sample_and_lerp_8x_avx2(
+                    &ptrs,
+                    &fx,
+                    &fy,
+                    &fz,
+                    &rx,
+                    &ry_smeared,
+                    &rz,
+                    &orig_ry,
+                )
+            };
+            for lane in 0..8 {
+                value += vfs[lane] * vals[lane];
+            }
+            idx += 8;
+        }
+        while idx < octaves {
+            value += (vf as f32)
+                * layers[idx].get_smeared(x * factor, y * factor, z * factor, smear * factor);
+            factor *= 0.5;
+            vf *= 2.0;
+            idx += 1;
         }
         value
     }
@@ -1367,10 +1451,12 @@ impl FloatPerlin {
         Self { perms, offset }
     }
 
+    #[inline(always)]
     fn permute(&self, x: i32) -> i32 {
         i32::from(self.perms[(x & 0xFF) as usize])
     }
 
+    #[inline(always)]
     fn wrap(x: f64) -> f64 {
         let half = f64::from_bits(16_777_216.0f64.to_bits() - 1);
         if x >= -half && x < half {
@@ -1380,9 +1466,99 @@ impl FloatPerlin {
         }
     }
 
+    #[inline(always)]
     fn grad_dot(hash: i32, x: f32, y: f32, z: f32) -> f32 {
         let g = GRADIENTS[(hash & 15) as usize];
         g[0] * x + g[1] * y + g[2] * z
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample_and_lerp_8x_avx2(
+        layers: &[&FloatPerlin; 8],
+        fx: &[i32; 8],
+        fy: &[i32; 8],
+        fz: &[i32; 8],
+        rx: &[f32; 8],
+        ry: &[f32; 8],
+        rz: &[f32; 8],
+        orig_ry: &[f32; 8],
+    ) -> [f32; 8] {
+        use core::arch::x86_64::*;
+
+        let mut d000 = [0.0f32; 8];
+        let mut d100 = [0.0f32; 8];
+        let mut d010 = [0.0f32; 8];
+        let mut d110 = [0.0f32; 8];
+        let mut d001 = [0.0f32; 8];
+        let mut d101 = [0.0f32; 8];
+        let mut d011 = [0.0f32; 8];
+        let mut d111 = [0.0f32; 8];
+
+        for lane in 0..8 {
+            let p = layers[lane];
+            let lfx = fx[lane];
+            let lfy = fy[lane];
+            let lfz = fz[lane];
+            let lrx = rx[lane];
+            let lry = ry[lane];
+            let lrz = rz[lane];
+            let x0 = p.permute(lfx);
+            let x1 = p.permute(lfx + 1);
+            let xy00 = p.permute(x0 + lfy);
+            let xy01 = p.permute(x0 + lfy + 1);
+            let xy10 = p.permute(x1 + lfy);
+            let xy11 = p.permute(x1 + lfy + 1);
+            let lrx1 = lrx - 1.0;
+            let lry1 = lry - 1.0;
+            let lrz1 = lrz - 1.0;
+            d000[lane] = Self::grad_dot(p.permute(xy00 + lfz), lrx, lry, lrz);
+            d100[lane] = Self::grad_dot(p.permute(xy10 + lfz), lrx1, lry, lrz);
+            d010[lane] = Self::grad_dot(p.permute(xy01 + lfz), lrx, lry1, lrz);
+            d110[lane] = Self::grad_dot(p.permute(xy11 + lfz), lrx1, lry1, lrz);
+            d001[lane] = Self::grad_dot(p.permute(xy00 + lfz + 1), lrx, lry, lrz1);
+            d101[lane] = Self::grad_dot(p.permute(xy10 + lfz + 1), lrx1, lry, lrz1);
+            d011[lane] = Self::grad_dot(p.permute(xy01 + lfz + 1), lrx, lry1, lrz1);
+            d111[lane] = Self::grad_dot(p.permute(xy11 + lfz + 1), lrx1, lry1, lrz1);
+        }
+
+        let c6 = _mm256_set1_ps(6.0);
+        let c15 = _mm256_set1_ps(15.0);
+        let c10 = _mm256_set1_ps(10.0);
+        let smooth8 = |t: __m256| -> __m256 {
+            let t2 = _mm256_mul_ps(t, t);
+            let t3 = _mm256_mul_ps(t2, t);
+            let inner = _mm256_add_ps(
+                _mm256_mul_ps(t, _mm256_sub_ps(_mm256_mul_ps(t, c6), c15)),
+                c10,
+            );
+            _mm256_mul_ps(t3, inner)
+        };
+        let lerp8 = |a: __m256, p0: __m256, p1: __m256| -> __m256 {
+            _mm256_add_ps(p0, _mm256_mul_ps(a, _mm256_sub_ps(p1, p0)))
+        };
+
+        let ax_v = smooth8(unsafe { _mm256_loadu_ps(rx.as_ptr()) });
+        let ay_v = smooth8(unsafe { _mm256_loadu_ps(orig_ry.as_ptr()) });
+        let az_v = smooth8(unsafe { _mm256_loadu_ps(rz.as_ptr()) });
+
+        let v000 = unsafe { _mm256_loadu_ps(d000.as_ptr()) };
+        let v100 = unsafe { _mm256_loadu_ps(d100.as_ptr()) };
+        let v010 = unsafe { _mm256_loadu_ps(d010.as_ptr()) };
+        let v110 = unsafe { _mm256_loadu_ps(d110.as_ptr()) };
+        let v001 = unsafe { _mm256_loadu_ps(d001.as_ptr()) };
+        let v101 = unsafe { _mm256_loadu_ps(d101.as_ptr()) };
+        let v011 = unsafe { _mm256_loadu_ps(d011.as_ptr()) };
+        let v111 = unsafe { _mm256_loadu_ps(d111.as_ptr()) };
+
+        let x0 = lerp8(ay_v, lerp8(ax_v, v000, v100), lerp8(ax_v, v010, v110));
+        let x1 = lerp8(ay_v, lerp8(ax_v, v001, v101), lerp8(ax_v, v011, v111));
+        let res = lerp8(az_v, x0, x1);
+        let mut out = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), res) };
+        out
     }
 
     fn get(&self, xi: f64, yi: f64, zi: f64) -> f32 {
@@ -1715,9 +1891,63 @@ impl LegacyNetherNoise {
 
     /// `NoiseStack.get`: float accumulation over the layers.
     pub fn get(&self, x: f64, y: f64, z: f64) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.layers.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above.
+            return unsafe { self.get_avx2(x, y, z) };
+        }
         let mut value = 0.0f32;
         for (noise, frequency, amplitude) in &self.layers {
             value += amplitude * noise.0.get(x * frequency, y * frequency, z * frequency);
+        }
+        value
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn get_avx2(&self, x: f64, y: f64, z: f64) -> f32 {
+        let len = self.layers.len();
+        let mut value = 0.0f32;
+        let mut idx = 0usize;
+        while idx < len {
+            let chunk = (len - idx).min(8);
+            if chunk < 4 {
+                for (noise, frequency, amplitude) in &self.layers[idx..] {
+                    value += amplitude * noise.0.get(x * frequency, y * frequency, z * frequency);
+                }
+                break;
+            }
+            let mut fx = [0i32; 8];
+            let mut fy = [0i32; 8];
+            let mut fz = [0i32; 8];
+            let mut rx = [0.0f32; 8];
+            let mut ry = [0.0f32; 8];
+            let mut rz = [0.0f32; 8];
+            let mut ptrs = [&self.layers[idx].0.0; 8];
+            for lane in 0..chunk {
+                let (noise, frequency, _) = &self.layers[idx + lane];
+                let p = &noise.0;
+                ptrs[lane] = p;
+                let wx = FloatPerlin::wrap(x * frequency) + p.offset[0];
+                let wy = FloatPerlin::wrap(y * frequency) + p.offset[1];
+                let wz = FloatPerlin::wrap(z * frequency) + p.offset[2];
+                let fx_f = wx.floor();
+                let fy_f = wy.floor();
+                let fz_f = wz.floor();
+                fx[lane] = fx_f as i32;
+                fy[lane] = fy_f as i32;
+                fz[lane] = fz_f as i32;
+                rx[lane] = (wx - fx_f) as f32;
+                ry[lane] = (wy - fy_f) as f32;
+                rz[lane] = (wz - fz_f) as f32;
+            }
+            let vals = unsafe {
+                FloatPerlin::sample_and_lerp_8x_avx2(&ptrs, &fx, &fy, &fz, &rx, &ry, &rz, &ry)
+            };
+            for lane in 0..chunk {
+                value += self.layers[idx + lane].2 * vals[lane];
+            }
+            idx += chunk;
         }
         value
     }

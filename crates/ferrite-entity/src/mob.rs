@@ -605,24 +605,54 @@ impl MobKind {
         }
     }
 
+    fn meta(self) -> &'static (&'static EntityProps, f32, f64) {
+        type MobMeta = (&'static EntityProps, f32, f64);
+        static TABLE: std::sync::OnceLock<Box<[MobMeta]>> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let max_disc = Self::ALL_MOBS
+                .iter()
+                .map(|k| *k as usize)
+                .max()
+                .unwrap_or(0);
+            let fallback = entity_props::by_name(Self::Pig.name())
+                .expect("the vanilla data knows every mob kind");
+            let mut entries = vec![(fallback, 10.0f32, 0.25f64); max_disc + 1];
+            for &kind in &Self::ALL_MOBS {
+                let props = entity_props::by_name(kind.name())
+                    .expect("the vanilla data knows every mob kind");
+                let max_health =
+                    entity_props::default_attribute(props.id, "max_health").unwrap_or(10.0) as f32;
+                let move_speed =
+                    entity_props::default_attribute(props.id, "movement_speed").unwrap_or(0.25);
+                entries[kind as usize] = (props, max_health, move_speed);
+            }
+            entries.into_boxed_slice()
+        });
+        &table[self as usize]
+    }
+
     /// Vanilla properties of this entity type.
+    #[inline]
     pub fn props(self) -> &'static EntityProps {
-        entity_props::by_name(self.name()).expect("the vanilla data knows every mob kind")
+        self.meta().0
     }
 
     /// Global protocol id of the entity type.
+    #[inline]
     pub fn entity_type(self) -> u16 {
-        self.props().id
+        self.meta().0.id
     }
 
     /// Base maximum health, from the type's default `minecraft:max_health` attribute.
+    #[inline]
     pub fn max_health(self) -> f32 {
-        entity_props::default_attribute(self.entity_type(), "max_health").unwrap_or(10.0) as f32
+        self.meta().1
     }
 
     /// Base movement speed, from the type's default `minecraft:movement_speed` attribute.
+    #[inline]
     pub fn movement_speed(self) -> f64 {
-        entity_props::default_attribute(self.entity_type(), "movement_speed").unwrap_or(0.25)
+        self.meta().2
     }
 
     /// Jump impulse, from the type's default `minecraft:jump_strength` attribute.

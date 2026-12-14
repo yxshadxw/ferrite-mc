@@ -5,7 +5,7 @@ use super::{
     region::{Signal, Tracking},
 };
 use ferrite_fluid::FluidWorld;
-use ferrite_net::game::{Outbound, OutboundSender};
+use ferrite_net::game::Outbound;
 use ferrite_region::ChunkPos;
 use std::{
     cell::{Cell, RefCell},
@@ -13,32 +13,37 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc::UnboundedSender;
-use uuid::Uuid;
 
 type CachedChunkSlot = Option<((i32, i32), Arc<ferrite_world::Chunk>)>;
-type PendingUpdates = FxMap<Uuid, (OutboundSender, Vec<Arc<[u8]>>)>;
 
-/// The block updates one chunk collected this tick and the players that see that chunk. Updates
-/// are fanned out to viewers once per chunk at flush time instead of once per block change, which
-/// would cost a map lookup per viewer per change (800 viewers x thousands of changes).
+/// The block updates one chunk collected this tick. Fan-out happens once at flush time under a
+/// single `tracking` lock, pre-framing each chunk's updates into one `SharedFramedBytes` buffer
+/// when the server's shared compression encoder is active.
 #[derive(Default)]
 struct ChunkBatch {
-    viewers: Vec<(Uuid, OutboundSender)>,
     packets: Vec<Arc<[u8]>>,
 }
 
-/// Per-tick chunk read cache backed by shared [`Arc<ferrite_world::Chunk>`] handles and a
-/// 2x2 direct-mapped slot front-cache so neighbor boundary lookups skip hashing.
-#[derive(Default)]
+/// Per-tick chunk read cache backed by shared [`Arc<ferrite_world::Chunk>`] handles and an
+/// 8x8 direct-mapped slot front-cache so neighbor and entity lookups skip hashing.
 pub(super) struct ChunkReadCache {
-    slots: [CachedChunkSlot; 4],
+    slots: [CachedChunkSlot; 64],
     chunks: FxMap<(i32, i32), Arc<ferrite_world::Chunk>>,
+}
+
+impl Default for ChunkReadCache {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            chunks: FxMap::default(),
+        }
+    }
 }
 
 impl ChunkReadCache {
     #[inline]
     fn slot_index(cx: i32, cz: i32) -> usize {
-        ((cx & 1) | ((cz & 1) << 1)) as usize
+        ((cx & 7) | ((cz & 7) << 3)) as usize
     }
 
     pub(super) fn chunk_arc(
@@ -107,9 +112,9 @@ impl ChunkReadCache {
     }
 }
 
-pub(super) struct RegionFluidWorld<'a> {
+pub(super) struct RegionFluidWorld<'a, H = std::collections::hash_map::RandomState> {
     pub(super) source: &'a AnvilChunkSource,
-    held: &'a HashMap<ChunkPos, usize>,
+    held: &'a HashMap<ChunkPos, usize, H>,
     tracking: &'a Tracking,
     chunks: RefCell<ChunkReadCache>,
     water_conversion: bool,
@@ -126,23 +131,23 @@ pub(super) struct RegionFluidWorld<'a> {
     dirty_chunks: FxSet<(i32, i32)>,
     write_gen: u32,
     /// Single-entry cache for [`Self::owns`] so consecutive lookups in the same chunk skip
-    /// `HashMap` SipHash probing.
+    /// `HashMap` probing.
     last_owned: Cell<(i32, i32, bool)>,
     /// The block-ticking chunks when some held chunk is frozen (outside the simulation
     /// distance); `None` means every held chunk ticks.
-    block_ticking: Option<&'a std::collections::HashSet<ChunkPos>>,
+    block_ticking: Option<&'a FxSet<ChunkPos>>,
 }
-impl<'a> RegionFluidWorld<'a> {
+impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
     pub fn new(
         source: &'a AnvilChunkSource,
-        held: &'a HashMap<ChunkPos, usize>,
+        held: &'a HashMap<ChunkPos, usize, H>,
         tracking: &'a Tracking,
     ) -> Self {
         Self::with_source_rules(source, held, tracking, true, false)
     }
     pub fn with_source_rules(
         source: &'a AnvilChunkSource,
-        held: &'a HashMap<ChunkPos, usize>,
+        held: &'a HashMap<ChunkPos, usize, H>,
         tracking: &'a Tracking,
         water_conversion: bool,
         lava_conversion: bool,
@@ -185,7 +190,8 @@ impl<'a> RegionFluidWorld<'a> {
         self.batch_updates = true;
         self
     }
-    /// Sends the queued fluid block updates as one batch per viewer.
+    /// Sends the queued fluid block updates as one batch per viewer (or one zero-copy
+    /// `SharedFramedBytes` per chunk when the server's shared wire encoder is configured).
     pub fn flush_updates(&mut self) {
         if !self.dirty_chunks.is_empty() {
             let coords: Vec<(i32, i32)> = self.dirty_chunks.drain().collect();
@@ -193,21 +199,56 @@ impl<'a> RegionFluidWorld<'a> {
                 tracing::warn!(%error, "deferred fluid chunk re-encode failed");
             }
         }
-        let mut pending = PendingUpdates::default();
-        for (_, batch) in std::mem::take(&mut self.chunk_batches) {
+        let batches = std::mem::take(&mut self.chunk_batches);
+        if batches.is_empty() {
+            return;
+        }
+        let world_id = self.source.world_id();
+        if let Some(encoder) = self.source.shared_encoder_if_configured() {
+            let mut framed_buf = Vec::new();
+            let observers = self.tracking.lock().unwrap();
+            for (chunk, batch) in batches {
+                if batch.packets.is_empty() {
+                    continue;
+                }
+                let viewers = observers.viewers_of(world_id, chunk);
+                if viewers.is_empty() {
+                    continue;
+                }
+                framed_buf.clear();
+                for pkt in &batch.packets {
+                    encoder.encode(pkt, &mut framed_buf);
+                }
+                let shared: Arc<[u8]> = Arc::from(framed_buf.as_slice());
+                for uuid in viewers {
+                    if let Some((_, _, outbound)) = observers.get(uuid) {
+                        let _ = outbound.send(Outbound::SharedFramedBytes(Arc::clone(&shared)));
+                    }
+                }
+            }
+            return;
+        }
+        let observers = self.tracking.lock().unwrap();
+        let mut per_viewer: FxMap<uuid::Uuid, Vec<Arc<[u8]>>> = FxMap::default();
+        for (chunk, batch) in batches {
             if batch.packets.is_empty() {
                 continue;
             }
-            for (uuid, outbound) in batch.viewers {
-                pending
+            let viewers = observers.viewers_of(world_id, chunk);
+            if viewers.is_empty() {
+                continue;
+            }
+            for &uuid in viewers {
+                per_viewer
                     .entry(uuid)
-                    .or_insert_with(|| (outbound, Vec::new()))
-                    .1
-                    .extend(batch.packets.iter().map(Arc::clone));
+                    .or_default()
+                    .extend(batch.packets.iter().cloned());
             }
         }
-        for (_, (outbound, packets)) in pending {
-            let _ = outbound.send(Outbound::Batch(packets));
+        for (uuid, packets) in per_viewer {
+            if let Some((_, _, outbound)) = observers.get(&uuid) {
+                let _ = outbound.send(Outbound::Batch(packets));
+            }
         }
     }
     /// Lets the world hand cross-region writes to the chunk owner instead of dropping them.
@@ -262,7 +303,7 @@ impl<'a> RegionFluidWorld<'a> {
             .cloned()
     }
 }
-impl FluidWorld for RegionFluidWorld<'_> {
+impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
     fn block(&self, x: i32, y: i32, z: i32) -> u32 {
         // A loaded chunk another region owns is still the authoritative world state. Reading
         // it is safe and lets a fluid decide to spread across the boundary; only writes move
@@ -367,32 +408,15 @@ impl FluidWorld for RegionFluidWorld<'_> {
         };
         let chunk = (x.div_euclid(16), z.div_euclid(16));
         if self.batch_updates {
-            let world_id = self.source.world_id();
-            let batch = self.chunk_batches.entry(chunk).or_insert_with(|| {
-                let observers = self.tracking.lock().unwrap();
-                ChunkBatch {
-                    viewers: observers
-                        .viewers_of(world_id, chunk)
-                        .iter()
-                        .filter_map(|uuid| {
-                            observers
-                                .get(uuid)
-                                .map(|(_, _, outbound)| (*uuid, outbound.clone()))
-                        })
-                        .collect(),
-                    packets: Vec::new(),
-                }
-            });
-            // A fluid change in a chunk no player can see still has to update the world, but
-            // encoding the block-update packet for zero recipients is pure waste.
-            if batch.viewers.is_empty() {
-                return;
-            }
             let message = ferrite_net::game::packet(&packet);
             let Outbound::Packet(bytes) = message else {
                 return;
             };
-            batch.packets.push(bytes);
+            self.chunk_batches
+                .entry(chunk)
+                .or_default()
+                .packets
+                .push(bytes);
         } else {
             let message = ferrite_net::game::packet(&packet);
             let Outbound::Packet(bytes) = message else {
@@ -732,6 +756,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
+        use ferrite_net::game::OutboundSender;
+        use uuid::Uuid;
         let held = HashMap::from([(ChunkPos(0, 0), 1), (ChunkPos(1, 0), 1)]);
         let (both_tx, mut both_rx) = OutboundSender::channel(1 << 20);
         let (east_tx, mut east_rx) = OutboundSender::channel(1 << 20);

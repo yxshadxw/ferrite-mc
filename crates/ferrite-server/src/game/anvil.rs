@@ -195,6 +195,7 @@ struct Dirty {
     light: LightData,
     frame: Option<Arc<SharedFrame>>,
     version: u64,
+    encoding: bool,
 }
 
 /// What a cache lookup found.
@@ -265,12 +266,21 @@ pub struct AnvilChunkSource {
     light_pool: Mutex<Option<(usize, Arc<ferrite_light::LightPool>)>>,
     /// Shared wire frame encoder used to pre-compress cached chunk packets once per chunk.
     shared_encoder: RwLock<Arc<FrameEncoder>>,
+    /// True once `set_shared_compression` has configured the live server's wire compression.
+    has_shared_compression: AtomicBool,
+    /// Monotonically incremented whenever a block entity is mutated or a chunk carrying block
+    /// entities enters the cache, allowing regions to skip held-chunk scans when unchanged.
+    block_entity_rev: AtomicU64,
     /// Set once for a runtime world, so code holding only the source resolves the right world.
     runtime_id: std::sync::OnceLock<uuid::Uuid>,
     /// Chunks whose chunk-generation animal spawn already ran (`claim_generation_spawn`).
     gen_spawned: Mutex<FxSet<(i32, i32)>>,
 }
 impl AnvilChunkSource {
+    #[inline]
+    pub fn block_entity_rev(&self) -> u64 {
+        self.block_entity_rev.load(Ordering::Acquire)
+    }
     #[inline]
     /// A counter that grows whenever a block or block entity in the cache shard holding chunk
     /// `(cx, cz)` is written. Equal values at two moments prove nothing in those chunks changed
@@ -336,6 +346,8 @@ impl AnvilChunkSource {
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
+            has_shared_compression: AtomicBool::new(false),
+            block_entity_rev: AtomicU64::new(1),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         })
@@ -384,6 +396,8 @@ impl AnvilChunkSource {
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
+            has_shared_compression: AtomicBool::new(false),
+            block_entity_rev: AtomicU64::new(1),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         }))
@@ -432,6 +446,8 @@ impl AnvilChunkSource {
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
+            has_shared_compression: AtomicBool::new(false),
+            block_entity_rev: AtomicU64::new(1),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         })
@@ -1234,19 +1250,34 @@ impl AnvilChunkSource {
 
     /// Positions of loaded block entities inside `held` chunks matching `predicate`, probing only
     /// shards owned by `held` without cloning NBT compounds or scanning empty `block_entities` maps.
-    pub fn block_entity_positions_in_held(
+    pub fn block_entity_positions_in_held<H: std::hash::BuildHasher>(
         &self,
-        held: &std::collections::HashMap<ferrite_region::ChunkPos, usize>,
+        held: &std::collections::HashMap<ferrite_region::ChunkPos, usize, H>,
         mut predicate: impl FnMut([i32; 3], &ferrite_world::BlockEntity) -> bool,
     ) -> Vec<[i32; 3]> {
+        let mut out = Vec::new();
+        self.for_each_block_entity_in_held(held, |pos, entity| {
+            if predicate(pos, entity) {
+                out.push(pos);
+            }
+        });
+        out
+    }
+
+    /// Visits every loaded block entity inside `held` chunks without cloning NBT compounds or
+    /// scanning empty `block_entities` maps.
+    pub fn for_each_block_entity_in_held<H: std::hash::BuildHasher>(
+        &self,
+        held: &std::collections::HashMap<ferrite_region::ChunkPos, usize, H>,
+        mut visit: impl FnMut([i32; 3], &ferrite_world::BlockEntity),
+    ) {
         if held.is_empty() {
-            return Vec::new();
+            return;
         }
         thread_local! {
             static HELD_BUCKETS: std::cell::RefCell<[Vec<(i32, i32)>; CACHE_SHARDS]> =
                 std::cell::RefCell::new(std::array::from_fn(|_| Vec::new()));
         }
-        let mut out = Vec::new();
         HELD_BUCKETS.with(|cell| {
             let mut buckets = cell.borrow_mut();
             for b in buckets.iter_mut() {
@@ -1273,10 +1304,7 @@ impl AnvilChunkSource {
                             continue;
                         }
                         for (&(x, y, z), entity) in &chunk.block_entities {
-                            let pos = [cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)];
-                            if predicate(pos, entity) {
-                                out.push(pos);
-                            }
+                            visit([cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)], entity);
                         }
                     }
                 } else {
@@ -1287,10 +1315,7 @@ impl AnvilChunkSource {
                             continue;
                         }
                         for (&(x, y, z), entity) in &dirty.chunk.block_entities {
-                            let pos = [cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)];
-                            if predicate(pos, entity) {
-                                out.push(pos);
-                            }
+                            visit([cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)], entity);
                         }
                     }
                     for (&(cx, cz), entry) in &shard.entries {
@@ -1302,17 +1327,13 @@ impl AnvilChunkSource {
                                 continue;
                             }
                             for (&(x, y, z), entity) in &column.chunk.block_entities {
-                                let pos = [cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)];
-                                if predicate(pos, entity) {
-                                    out.push(pos);
-                                }
+                                visit([cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)], entity);
                             }
                         }
                     }
                 }
             }
         });
-        out
     }
 
     fn for_each_block_entity(&self, mut f: impl FnMut([i32; 3], &ferrite_world::BlockEntity)) {
@@ -1378,6 +1399,7 @@ impl AnvilChunkSource {
         } else {
             chunk_mut.block_entities.remove(&local);
         }
+        self.block_entity_rev.fetch_add(1, Ordering::Release);
         self.stats.encodes.fetch_add(1, Ordering::Relaxed);
         let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
         let frame = encode_column_packet(key.0, key.1, &chunk, &light, &encoder)?;
@@ -1390,6 +1412,7 @@ impl AnvilChunkSource {
                 light,
                 frame: Some(frame),
                 version,
+                encoding: false,
             },
         );
         Ok(result)
@@ -1454,6 +1477,7 @@ impl AnvilChunkSource {
                 light,
                 frame: Some(frame),
                 version,
+                encoding: false,
             },
         );
         if self.lighting_pool.load(Ordering::Relaxed) {
@@ -1515,6 +1539,7 @@ impl AnvilChunkSource {
                 light,
                 frame: None,
                 version,
+                encoding: false,
             },
         );
         if self.lighting_pool.load(Ordering::Relaxed) {
@@ -1622,6 +1647,7 @@ impl AnvilChunkSource {
                     light,
                     frame: Some(frame),
                     version,
+                    encoding: false,
                 },
             );
             if track_relight {
@@ -1646,6 +1672,15 @@ impl AnvilChunkSource {
             level,
             skip_incompressible,
         ));
+        self.has_shared_compression.store(true, Ordering::Release);
+    }
+
+    /// Returns the shared wire frame encoder when `set_shared_compression` has been configured
+    /// for a live server, or `None` in standalone tests that inspect raw `Outbound::Packet`s.
+    pub fn shared_encoder_if_configured(&self) -> Option<Arc<FrameEncoder>> {
+        self.has_shared_compression
+            .load(Ordering::Acquire)
+            .then(|| Arc::clone(&self.shared_encoder.read().unwrap()))
     }
 
     fn light_pool(&self, workers: usize) -> Arc<ferrite_light::LightPool> {
@@ -1772,6 +1807,7 @@ impl AnvilChunkSource {
                         light,
                         frame: Some(frame),
                         version,
+                        encoding: false,
                     },
                 );
             } else {
@@ -1926,6 +1962,7 @@ impl AnvilChunkSource {
                     light,
                     frame: Some(frame),
                     version,
+                    encoding: false,
                 },
             );
             chunks.push((x, z));
@@ -1962,6 +1999,7 @@ impl AnvilChunkSource {
                 light: light.clone(),
                 frame: Some(frame),
                 version,
+                encoding: false,
             },
         );
         Ok(())
@@ -2623,18 +2661,20 @@ impl AnvilChunkSource {
                                 break;
                             }
                         }
-                        FastSlot::Slow => match self.lookup(x, z, biome) {
-                            Lookup::Ready(frame) => out.push((idx, x, z, Ok(frame))),
-                            Lookup::Failed(error) => {
-                                out.push((idx, x, z, Err(error)));
-                                break;
-                            }
-                            Lookup::Loading => {
-                                if idx == 0 && require_first {
+                        FastSlot::Slow => {
+                            match self.lookup_inner(x, z, biome, !(idx == 0 && require_first)) {
+                                Lookup::Ready(frame) => out.push((idx, x, z, Ok(frame))),
+                                Lookup::Failed(error) => {
+                                    out.push((idx, x, z, Err(error)));
                                     break;
                                 }
+                                Lookup::Loading => {
+                                    if idx == 0 && require_first {
+                                        break;
+                                    }
+                                }
                             }
-                        },
+                        }
                     }
                 }
                 slots.clear();
@@ -2965,10 +3005,16 @@ impl AnvilChunkSource {
                     shard.entries.get(&(x, z)),
                     Some(Entry::Pending { version, .. }) if *version == request
                 ) {
+                    let has_be = result
+                        .as_ref()
+                        .is_ok_and(|c| !c.chunk.block_entities.is_empty());
                     shard.entries.insert(
                         (x, z),
                         Entry::Ready(result.map(Box::new), AtomicU64::new(now)),
                     );
+                    if has_be {
+                        source.block_entity_rev.fetch_add(1, Ordering::Release);
+                    }
                     source.pending.fetch_sub(1, Ordering::Release);
                 }
                 drop(shard);
@@ -2988,10 +3034,16 @@ impl AnvilChunkSource {
                         shard.entries.get(&(x, z)),
                         Some(Entry::Pending { version, .. }) if *version == request
                     ) {
+                        let has_be = result
+                            .as_ref()
+                            .is_ok_and(|c| !c.chunk.block_entities.is_empty());
                         shard.entries.insert(
                             (x, z),
                             Entry::Ready(result.map(Box::new), AtomicU64::new(now)),
                         );
+                        if has_be {
+                            source.block_entity_rev.fetch_add(1, Ordering::Release);
+                        }
                         source.pending.fetch_sub(1, Ordering::Release);
                     }
                     drop(shard);
@@ -3003,6 +3055,10 @@ impl AnvilChunkSource {
         (any_ready, accepted)
     }
     fn lookup(self: &Arc<Self>, x: i32, z: i32, biome: i32) -> Lookup {
+        self.lookup_inner(x, z, biome, false)
+    }
+
+    fn lookup_inner(self: &Arc<Self>, x: i32, z: i32, biome: i32, offload_dirty: bool) -> Lookup {
         let key = (x, z);
         let flat_mode = self.terrain.is_none();
         let lookups = self.stats.lookups.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3059,12 +3115,46 @@ impl AnvilChunkSource {
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 return Lookup::Ready(Arc::clone(frame));
             }
+            if offload_dirty {
+                if !dirty.encoding {
+                    dirty.encoding = true;
+                    let chunk = Arc::clone(&dirty.chunk);
+                    let light = dirty.light.clone();
+                    let ver = dirty.version;
+                    drop(shard);
+                    let source = Arc::clone(self);
+                    spawn_chunk_gen(move || {
+                        let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
+                        let encoded = encode_column_packet(x, z, &chunk, &light, &encoder);
+                        let mut shard = source.shard(x, z).write();
+                        if let Some(dirty) = shard.dirty.get_mut(&key) {
+                            dirty.encoding = false;
+                            if dirty.version == ver
+                                && let Ok(frame) = encoded
+                            {
+                                source.stats.encodes.fetch_add(1, Ordering::Relaxed);
+                                dirty.frame = Some(frame);
+                            }
+                        }
+                    });
+                }
+                return Lookup::Loading;
+            }
+            let chunk = Arc::clone(&dirty.chunk);
+            let light = dirty.light.clone();
+            let ver = dirty.version;
+            drop(shard);
             let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-            return match encode_column_packet(x, z, &dirty.chunk, &dirty.light, &encoder) {
+            return match encode_column_packet(x, z, &chunk, &light, &encoder) {
                 Ok(frame) => {
                     self.stats.encodes.fetch_add(1, Ordering::Relaxed);
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    dirty.frame = Some(Arc::clone(&frame));
+                    let mut shard = shard_lock.write();
+                    if let Some(dirty) = shard.dirty.get_mut(&key)
+                        && dirty.version == ver
+                    {
+                        dirty.frame = Some(Arc::clone(&frame));
+                    }
                     Lookup::Ready(frame)
                 }
                 Err(error) => Lookup::Failed(format!("{error:#}")),
@@ -3139,9 +3229,15 @@ impl AnvilChunkSource {
                 shard.entries.get(&key),
                 Some(Entry::Pending { version, .. }) if *version == request
             ) {
+                let has_be = result
+                    .as_ref()
+                    .is_ok_and(|c| !c.chunk.block_entities.is_empty());
                 shard
                     .entries
                     .insert(key, Entry::Ready(result.map(Box::new), AtomicU64::new(now)));
+                if has_be {
+                    source.block_entity_rev.fetch_add(1, Ordering::Release);
+                }
                 source.pending.fetch_sub(1, Ordering::Release);
             }
             drop(shard);

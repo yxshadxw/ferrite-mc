@@ -46,6 +46,7 @@ fn main() {
             view_distance: 10,
             chunks: &loaded,
             chunks_epoch: 0,
+            chunks_delta: None,
         })
         .collect();
 

@@ -161,7 +161,11 @@ pub struct Aquifer<'a> {
     /// location) of each. Adjacent blocks share an anchor, so this turns the 12-slot location
     /// scan of `computeSubstance` into a single array compare for most blocks.
     last_anchor: [i32; 3],
-    last_candidates: [(usize, [i32; 3]); 12],
+    last_cand_idx: [usize; 12],
+    last_cand_x: [i32; 12],
+    last_cand_y: [i32; 12],
+    last_cand_z: [i32; 12],
+    use_avx2: bool,
 }
 
 impl<'a> Aquifer<'a> {
@@ -204,7 +208,14 @@ impl<'a> Aquifer<'a> {
             status_cache: vec![None; total],
             location_cache: vec![None; total],
             last_anchor: [i32::MIN; 3],
-            last_candidates: [(0, [0; 3]); 12],
+            last_cand_idx: [0; 12],
+            last_cand_x: [0; 12],
+            last_cand_y: [0; 12],
+            last_cand_z: [0; 12],
+            #[cfg(target_arch = "x86_64")]
+            use_avx2: std::arch::is_x86_feature_detected!("avx2"),
+            #[cfg(not(target_arch = "x86_64"))]
+            use_avx2: false,
         };
         let max_surface = aquifer.max_surface_level(
             from_grid_x(min_grid_x, 0),
@@ -285,14 +296,12 @@ impl<'a> Aquifer<'a> {
         ((y * self.grid_size_z + z) * self.grid_size_x + x) as usize
     }
 
-    /// The 12 grid cells around an anchor, in vanilla's iteration order, with their cached
-    /// locations filled in. Locations never change once a cell exists, so an anchor's list is
-    /// reused for every block that shares it.
-    fn candidates(&mut self, anchor: [i32; 3]) -> [(usize, [i32; 3]); 12] {
+    /// Populates `last_cand_*` for `anchor` if it differs from `last_anchor`.
+    #[inline]
+    fn ensure_candidates(&mut self, anchor: [i32; 3]) {
         if anchor == self.last_anchor {
-            return self.last_candidates;
+            return;
         }
-        let mut out: [(usize, [i32; 3]); 12] = [(0, [0; 3]); 12];
         let mut slot = 0usize;
         for x1 in 0..=1 {
             for y1 in -1..=1 {
@@ -312,13 +321,53 @@ impl<'a> Aquifer<'a> {
                             location
                         }
                     };
-                    out[slot] = (index, location);
+                    self.last_cand_idx[slot] = index;
+                    self.last_cand_x[slot] = location[0];
+                    self.last_cand_y[slot] = location[1];
+                    self.last_cand_z[slot] = location[2];
                     slot += 1;
                 }
             }
         }
         self.last_anchor = anchor;
-        self.last_candidates = out;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn dists_12_avx2(
+        cx: &[i32; 12],
+        cy: &[i32; 12],
+        cz: &[i32; 12],
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> [i32; 12] {
+        use core::arch::x86_64::*;
+        let mut out = [0i32; 12];
+        let vx = _mm256_set1_epi32(x);
+        let vy = _mm256_set1_epi32(y);
+        let vz = _mm256_set1_epi32(z);
+        let dx0 = _mm256_sub_epi32(unsafe { _mm256_loadu_si256(cx.as_ptr().cast()) }, vx);
+        let dy0 = _mm256_sub_epi32(unsafe { _mm256_loadu_si256(cy.as_ptr().cast()) }, vy);
+        let dz0 = _mm256_sub_epi32(unsafe { _mm256_loadu_si256(cz.as_ptr().cast()) }, vz);
+        let d0 = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_mullo_epi32(dx0, dx0), _mm256_mullo_epi32(dy0, dy0)),
+            _mm256_mullo_epi32(dz0, dz0),
+        );
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), d0) };
+
+        let vx4 = _mm_set1_epi32(x);
+        let vy4 = _mm_set1_epi32(y);
+        let vz4 = _mm_set1_epi32(z);
+        let dx1 = _mm_sub_epi32(unsafe { _mm_loadu_si128(cx.as_ptr().add(8).cast()) }, vx4);
+        let dy1 = _mm_sub_epi32(unsafe { _mm_loadu_si128(cy.as_ptr().add(8).cast()) }, vy4);
+        let dz1 = _mm_sub_epi32(unsafe { _mm_loadu_si128(cz.as_ptr().add(8).cast()) }, vz4);
+        let d1 = _mm_add_epi32(
+            _mm_add_epi32(_mm_mullo_epi32(dx1, dx1), _mm_mullo_epi32(dy1, dy1)),
+            _mm_mullo_epi32(dz1, dz1),
+        );
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(8).cast(), d1) };
         out
     }
 
@@ -337,24 +386,56 @@ impl<'a> Aquifer<'a> {
         let x_anchor = grid_x(x - 5);
         let y_anchor = grid_y(y + 1);
         let z_anchor = grid_x(z - 5);
-        let candidates = self.candidates([x_anchor, y_anchor, z_anchor]);
-        let mut distance = [i32::MAX; 4];
-        let mut closest = [0usize; 4];
-        for &(index, location) in &candidates {
-            let (dx, dy, dz) = (location[0] - x, location[1] - y, location[2] - z);
-            let new_distance = dx * dx + dy * dy + dz * dz;
+        self.ensure_candidates([x_anchor, y_anchor, z_anchor]);
+        let dists: [i32; 12] = {
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: AVX2 support verified in `Aquifer::new`.
+                unsafe {
+                    Self::dists_12_avx2(
+                        &self.last_cand_x,
+                        &self.last_cand_y,
+                        &self.last_cand_z,
+                        x,
+                        y,
+                        z,
+                    )
+                }
+            } else {
+                let mut d = [0i32; 12];
+                for i in 0..12 {
+                    let dx = self.last_cand_x[i] - x;
+                    let dy = self.last_cand_y[i] - y;
+                    let dz = self.last_cand_z[i] - z;
+                    d[i] = dx * dx + dy * dy + dz * dz;
+                }
+                d
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let mut d = [0i32; 12];
+                for i in 0..12 {
+                    let dx = self.last_cand_x[i] - x;
+                    let dy = self.last_cand_y[i] - y;
+                    let dz = self.last_cand_z[i] - z;
+                    d[i] = dx * dx + dy * dy + dz * dz;
+                }
+                d
+            }
+        };
+        let mut distance = [i32::MAX; 3];
+        let mut closest = [0usize; 3];
+        for i in 0..12 {
+            let new_distance = dists[i];
             if distance[0] >= new_distance {
-                closest = [index, closest[0], closest[1], closest[2]];
-                distance = [new_distance, distance[0], distance[1], distance[2]];
+                closest = [self.last_cand_idx[i], closest[0], closest[1]];
+                distance = [new_distance, distance[0], distance[1]];
             } else if distance[1] >= new_distance {
-                closest = [closest[0], index, closest[1], closest[2]];
-                distance = [distance[0], new_distance, distance[1], distance[2]];
+                closest = [closest[0], self.last_cand_idx[i], closest[1]];
+                distance = [distance[0], new_distance, distance[1]];
             } else if distance[2] >= new_distance {
-                closest = [closest[0], closest[1], index, closest[2]];
-                distance = [distance[0], distance[1], new_distance, distance[2]];
-            } else if distance[3] >= new_distance {
-                closest[3] = index;
-                distance[3] = new_distance;
+                closest[2] = self.last_cand_idx[i];
+                distance[2] = new_distance;
             }
         }
 

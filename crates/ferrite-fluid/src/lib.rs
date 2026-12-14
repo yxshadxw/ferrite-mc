@@ -166,65 +166,69 @@ fn props(state: u32) -> Option<&'static block_props::BlockProps> {
     (usize::from(id) < block_props::STATE_COUNT).then(|| block_props::get(id))
 }
 
-/// The registry name of a block state.
-fn block_name(state: u32) -> Option<&'static str> {
-    u16::try_from(state)
-        .ok()
-        .and_then(blocks::state)
-        .map(|(name, _)| name)
-}
+const HOLD_WASHED: u8 = 1 << 0;
+const HOLD_WATERLOGGABLE: u8 = 1 << 1;
+const HOLD_KELP_OR_SEAGRASS: u8 = 1 << 2;
 
-/// Whether a block is a `LiquidBlockContainer`: a `SimpleWaterloggedBlock` (it has a
-/// `waterlogged` property) or kelp / seagrass, which never take liquid.
-fn is_liquid_container(state: u32) -> bool {
-    let Ok(id) = u16::try_from(state) else {
-        return false;
-    };
-    let Some((name, properties)) = blocks::state(id) else {
-        return false;
-    };
-    matches!(
-        name,
-        "minecraft:kelp"
-            | "minecraft:kelp_plant"
-            | "minecraft:seagrass"
-            | "minecraft:tall_seagrass"
-    ) || properties.iter().any(|&(key, _)| key == "waterlogged")
+fn hold_flags_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0u8; blocks::STATE_COUNT];
+        for (id, slot) in table.iter_mut().enumerate() {
+            let Some((name, properties)) = blocks::state(id as u16) else {
+                continue;
+            };
+            let mut flags = 0u8;
+            if matches!(
+                name,
+                "minecraft:kelp"
+                    | "minecraft:kelp_plant"
+                    | "minecraft:seagrass"
+                    | "minecraft:tall_seagrass"
+            ) {
+                flags |= HOLD_KELP_OR_SEAGRASS;
+            } else if properties.iter().any(|&(key, _)| key == "waterlogged") {
+                flags |= HOLD_WATERLOGGABLE;
+            }
+            if tags::contains("block", "minecraft:washed_away_by_fluids", name) {
+                flags |= HOLD_WASHED;
+            }
+            *slot = flags;
+        }
+        table.into_boxed_slice()
+    })
 }
 
 /// `FlowingFluid.canHoldAnyFluid`: a liquid container, or a block the
 /// `minecraft:washed_away_by_fluids` tag lists (air, plants, torches, buttons, rails, carpets,
 /// candles, ... and the fluids themselves).
+#[inline]
 pub fn holds_any_fluid(state: u32) -> bool {
-    is_liquid_container(state)
-        || block_name(state)
-            .is_some_and(|name| tags::contains("block", "minecraft:washed_away_by_fluids", name))
+    hold_flags_table()
+        .get(state as usize)
+        .is_some_and(|&f| f != 0)
 }
 
 /// `FlowingFluid.canHoldFluid` for a fluid whose type is the source type when `source` and the
 /// flowing type otherwise. A waterlogged block's `canPlaceLiquid` is `fluid == Fluids.WATER`, so
 /// only the source type fits; kelp and seagrass never take liquid.
+#[inline]
 pub fn can_hold_fluid_as(state: u32, kind: FluidKind, source: bool) -> bool {
-    if kind == FluidKind::Empty || !holds_any_fluid(state) {
+    if kind == FluidKind::Empty {
         return false;
     }
-    if is_liquid_container(state) {
-        return kind == FluidKind::Water
-            && source
-            && !matches!(
-                block_name(state),
-                Some(
-                    "minecraft:kelp"
-                        | "minecraft:kelp_plant"
-                        | "minecraft:seagrass"
-                        | "minecraft:tall_seagrass"
-                )
-            );
+    let flags = hold_flags_table().get(state as usize).copied().unwrap_or(0);
+    if flags == 0 {
+        return false;
+    }
+    if (flags & (HOLD_WATERLOGGABLE | HOLD_KELP_OR_SEAGRASS)) != 0 {
+        return kind == FluidKind::Water && source && (flags & HOLD_KELP_OR_SEAGRASS) == 0;
     }
     true
 }
 
 /// [`can_hold_fluid_as`] for the source type of `kind`.
+#[inline]
 pub fn can_hold_fluid(state: u32, kind: FluidKind) -> bool {
     can_hold_fluid_as(state, kind, true)
 }

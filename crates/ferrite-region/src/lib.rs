@@ -704,11 +704,14 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
         let tick = Arc::new(tick);
         let global_tick = Arc::new(global_tick);
         let workers = (0..config.threads)
-            .map(|_| {
+            .map(|i| {
                 let shared = shared.clone();
                 let tick = tick.clone();
                 let global_tick = global_tick.clone();
-                thread::spawn(move || worker(shared, config, tick, global_tick))
+                thread::Builder::new()
+                    .name(format!("ferrite-region-{i}"))
+                    .spawn(move || worker(shared, config, tick, global_tick))
+                    .expect("spawn region worker")
             })
             .collect();
         Self { shared, workers }

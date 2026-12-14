@@ -20,7 +20,7 @@
 use crate::store::{EntityStore, Flags, chunk_of};
 use ferrite_math::Vec3;
 use ferrite_protocol::{
-    Packet, VarInt, encode_packet,
+    FrameEncoder, Packet, VarInt, encode_packet,
     packets::play::{
         AddEntity, AttributeSnapshot, EntityHeadRotation, EntityMove, EntityMoveRotation,
         EntityRotation, EntityTeleport, RemoveEntities, SetEntityData, SetEntityLink,
@@ -45,6 +45,9 @@ const POSITION_TOLERANCE: f64 = 7.629_394_5E-6_f32 as f64;
 const FORCED_POS_UPDATE_PERIOD: u32 = 60;
 const FORCED_TELEPORT_PERIOD: u32 = 400;
 
+/// `(added, removed)` chunk coordinates since the previous tick.
+pub type ChunkDelta<'a> = (&'a [(i32, i32)], &'a [(i32, i32)]);
+
 /// A player as the tracker sees it.
 pub struct Viewer<'a, S = std::collections::hash_map::RandomState> {
     pub key: ViewerKey,
@@ -56,6 +59,9 @@ pub struct Viewer<'a, S = std::collections::hash_map::RandomState> {
     /// Version of `chunks`: it must differ whenever the set's content differs. `0` means
     /// unknown, which keeps the tick's visibility bits from being reused.
     pub chunks_epoch: u64,
+    /// Optional `(added, removed)` chunks since the previous tick; when `Some`, incremental
+    /// visibility refresh updates only those rows in O(delta) instead of probing every chunk row.
+    pub chunks_delta: Option<ChunkDelta<'a>>,
 }
 
 /// Where tracker packets go: `(player, encoded packet with its id)`.
@@ -128,20 +134,32 @@ fn tracking_table() -> &'static [TrackingInfo] {
     })
 }
 
-#[derive(Debug, Clone)]
-struct Pairing {
-    viewer: ViewerKey,
-    absent: u8,
-    viewer_hint: u32,
-}
-
 type CachedPacket = Option<Arc<[u8]>>;
 type CachedEquipPacket = Option<((u64, u64), CachedPacket)>;
 
 /// Per-entity tracker state (vanilla `ServerEntity` plus the `seenBy` set).
+///
+/// Active viewers in the current region roster are stored in a dense bitset (`seen_bits`)
+/// paired with an `Arc`-shared roster slice, cutting per-entity memory from ~25 KiB to ~104 B
+/// at 800 viewers so the whole entity store stays L2-resident.
 #[derive(Debug, Clone, Default)]
 pub struct TrackerState {
-    seen_by: Vec<Pairing>,
+    seen_bits: Vec<u64>,
+    seen_roster: Option<Arc<[ViewerKey]>>,
+    seen_roster_id: u64,
+    /// Previously paired viewers absent from the region's current roster (grace period across
+    /// region hand-offs). Normally empty.
+    absent: Vec<(ViewerKey, u8)>,
+    has_paired: bool,
+    last_pair_x: f64,
+    last_pair_z: f64,
+    last_pair_chunk: (i32, i32),
+    last_row_rev: u64,
+    /// Conservative lower bound on `min_v |dist(E, v) - range(E, v)|` over all viewers in
+    /// `last_pair_chunk`'s visibility row. While `entity_step + max_viewer_step < safe_margin`
+    /// and the chunk's visibility row revision is unchanged, no viewer can cross the range
+    /// boundary (exact by triangle inequality).
+    safe_margin: f64,
     started: bool,
     base: Vec3,
     last_yaw: u8,
@@ -166,11 +184,44 @@ pub struct TrackerState {
 impl TrackerState {
     /// Players currently tracking the entity.
     pub fn viewers(&self) -> impl Iterator<Item = ViewerKey> + '_ {
-        self.seen_by.iter().map(|p| p.viewer)
+        let roster = self.seen_roster.as_deref().unwrap_or(&[]);
+        let active = self
+            .seen_bits
+            .iter()
+            .enumerate()
+            .flat_map(move |(w, &word)| {
+                let mut bits = word;
+                let base = w << 6;
+                std::iter::from_fn(move || {
+                    if bits == 0 {
+                        return None;
+                    }
+                    let tz = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    roster.get(base | tz).copied()
+                })
+            });
+        active.chain(self.absent.iter().map(|(k, _)| *k))
     }
 
     pub fn is_seen_by(&self, viewer: ViewerKey) -> bool {
-        self.seen_by.iter().any(|p| p.viewer == viewer)
+        if self.absent.iter().any(|(k, _)| *k == viewer) {
+            return true;
+        }
+        if let Some(roster) = self.seen_roster.as_deref()
+            && let Some(vi) = roster.iter().position(|&k| k == viewer)
+        {
+            return self
+                .seen_bits
+                .get(vi >> 6)
+                .is_some_and(|&w| (w >> (vi & 63)) & 1 != 0);
+        }
+        false
+    }
+
+    #[inline]
+    fn has_any_seen(&self) -> bool {
+        !self.absent.is_empty() || self.seen_bits.iter().any(|&w| w != 0)
     }
 }
 
@@ -203,18 +254,17 @@ fn encode_arc<P: Packet>(packet: &P, buf: &mut Vec<u8>) -> Arc<[u8]> {
 
 /// Below this many viewers a plain scan is cheaper than the grid.
 const GRID_MIN_VIEWERS: usize = 16;
+#[cfg(test)]
 const GRID_CELL: f64 = 64.0;
 
-/// Viewers bucketed by position, in `GRID_CELL`-block cells.
+/// Viewers bucketed by position, in `GRID_CELL`-block cells (retained for unit tests).
+#[cfg(test)]
 struct ViewerGrid {
-    all: usize,
     cells: FastMap<(i32, i32), Vec<usize>>,
-    /// Built only when a stale `viewer_hint` forces the fallback path. Pairings normally
-    /// resolve by hint, so eagerly filling this map cost one hash insert per viewer per
-    /// region tick for a lookup that almost never ran.
     index_of: std::sync::OnceLock<FastMap<ViewerKey, usize>>,
 }
 
+#[cfg(test)]
 impl ViewerGrid {
     fn cell(x: f64) -> i32 {
         (x / GRID_CELL).floor() as i32
@@ -222,8 +272,6 @@ impl ViewerGrid {
 
     fn new<S>(viewers: &[Viewer<'_, S>]) -> Self {
         let mut grid = Self {
-            all: viewers.len(),
-            // Reserve the cell buckets up front: the grid is rebuilt every region tick.
             cells: FastMap::with_capacity_and_hasher(viewers.len().div_ceil(8), Default::default()),
             index_of: std::sync::OnceLock::new(),
         };
@@ -246,10 +294,6 @@ impl ViewerGrid {
         if viewers.len() < GRID_MIN_VIEWERS {
             return viewers.iter().position(|v| v.key == key);
         }
-        // A stale hint is rare, but a pairing whose viewer is not in this region's list at all
-        // (an entity handed over from a region whose players are elsewhere) misses on every
-        // tick: build the lookup on the first lookup of either kind so neither a join/leave
-        // reorder nor such pairings degrade to a linear scan each.
         let index = self.index_of.get_or_init(|| {
             viewers
                 .iter()
@@ -258,41 +302,6 @@ impl ViewerGrid {
                 .collect()
         });
         index.get(&key).copied()
-    }
-
-    /// Viewers within `range` of `pos`, plus previously paired viewers that must receive a
-    /// removal. Each viewer is marked with `stamp` so overlapping grid cells need no sort or
-    /// dedup; a dense region otherwise sorted the same viewers once per entity per tick.
-    fn append_grid_candidates(
-        &self,
-        pos: Vec3,
-        range: i32,
-        found: &mut Vec<usize>,
-        stamps: &mut [u32],
-        stamp: u32,
-    ) {
-        if self.cells.is_empty() {
-            for (vi, slot) in stamps.iter_mut().enumerate().take(self.all) {
-                if *slot != stamp {
-                    *slot = stamp;
-                    found.push(vi);
-                }
-            }
-        } else {
-            let range = f64::from(range);
-            for x in Self::cell(pos.x - range)..=Self::cell(pos.x + range) {
-                for z in Self::cell(pos.z - range)..=Self::cell(pos.z + range) {
-                    if let Some(cell) = self.cells.get(&(x, z)) {
-                        for &vi in cell {
-                            if stamps[vi] != stamp {
-                                stamps[vi] = stamp;
-                                found.push(vi);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -383,10 +392,7 @@ impl TrackerPool {
                                         if let Some(job) = guard.jobs.get_mut(&item.job) {
                                             job.active += 1;
                                         }
-                                        let batch = guard
-                                            .recycled
-                                            .pop()
-                                            .unwrap_or_else(|| (Vec::new(), Vec::new()));
+                                        let batch = guard.recycled.pop().unwrap_or_default();
                                         break (item, batch);
                                     }
                                     guard = work_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -446,13 +452,14 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
     cache: &mut VisibilityCache,
     on_batch: &mut impl FnMut(Option<usize>, ViewerKey, &mut Vec<Arc<[u8]>>),
 ) {
-    if (viewers.is_empty() && store.is_empty()) || store.is_empty() {
+    if store.is_empty() {
         return;
     }
-    let grid = ViewerGrid::new(viewers);
     let n_entities = store.len();
     let work = n_entities.saturating_mul(viewers.len());
     let (pos, vel, flags, data) = store.tracking_slices_mut();
+    cache.refresh(pos, viewers);
+    let view = cache.as_view();
     let threads = if work < 24_576 || n_entities < 96 || viewers.len() < GRID_MIN_VIEWERS {
         1
     } else {
@@ -465,7 +472,11 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
     if threads <= 1 {
         SINGLE_BATCH.with(|cell| {
             let mut batch = cell.borrow_mut();
-            let (per_viewer, offline) = &mut *batch;
+            let SingleBatchBuf {
+                per_viewer,
+                offline,
+                ..
+            } = &mut *batch;
             if per_viewer.len() < viewers.len() {
                 per_viewer.resize_with(viewers.len(), Vec::new);
             }
@@ -473,21 +484,25 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
                 v.clear();
             }
             offline.clear();
-            track_slice(
-                pos,
-                vel,
-                flags,
-                data,
-                viewers,
-                &grid,
-                &mut |vi, key, pkt| {
-                    if let Some(vi) = vi {
-                        per_viewer[vi].push(Arc::clone(pkt));
-                    } else {
-                        offline.push((key, Arc::clone(pkt)));
-                    }
-                },
-            );
+            TRACK_SCRATCH.with(|sc| {
+                let mut scratch = sc.borrow_mut();
+                track_slice_with(
+                    pos,
+                    vel,
+                    flags,
+                    data,
+                    viewers,
+                    &view,
+                    &mut scratch,
+                    &mut |vi, key, pkt| {
+                        if let Some(vi) = vi {
+                            per_viewer[vi].push(Arc::clone(pkt));
+                        } else {
+                            offline.push((key, Arc::clone(pkt)));
+                        }
+                    },
+                );
+            });
             for (vi, pkts) in per_viewer[..viewers.len()].iter_mut().enumerate() {
                 if !pkts.is_empty() {
                     on_batch(Some(vi), viewers[vi].key, pkts);
@@ -509,8 +524,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
         data: *mut crate::store::EntityData,
         len: usize,
         viewers: &'a [Viewer<'a, S>],
-        grid: &'a ViewerGrid,
-        shared_vis: Option<&'a SharedVis>,
+        view: &'a RosterView<'a>,
     }
 
     unsafe fn run_task<S: std::hash::BuildHasher + Sync>(
@@ -524,7 +538,11 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
         let task = unsafe { &*(ctx as *const SliceTask<'_, S>) };
         let flags_slice = unsafe { std::slice::from_raw_parts_mut(task.flags, task.len) };
         let data_slice = unsafe { std::slice::from_raw_parts_mut(task.data, task.len) };
-        let (per_viewer, offline) = batch;
+        let SingleBatchBuf {
+            per_viewer,
+            offline,
+            ..
+        } = batch;
         let n_viewers = task.viewers.len();
         if per_viewer.len() < n_viewers {
             per_viewer.resize_with(n_viewers, Vec::new);
@@ -539,8 +557,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
             flags_slice,
             data_slice,
             task.viewers,
-            task.grid,
-            task.shared_vis,
+            task.view,
             scratch,
             &mut |vi, key, pkt| {
                 if let Some(vi) = vi {
@@ -552,13 +569,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
         );
     }
 
-    // Per-chunk viewer visibility bitsets, shared by the workers so each does not repeat the
-    // same `v.chunks.contains(&chunk)` lookups. Rows persist across ticks in `cache`.
     {
-        cache.refresh(pos, viewers);
-        let vis = &cache.vis;
-        let shared_vis_ref: &SharedVis = vis;
-
         let chunk_len = n_entities.div_ceil(threads);
         let mut chunks: Vec<_> = pos
             .chunks(chunk_len)
@@ -576,8 +587,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
                 data: d.as_mut_ptr(),
                 len: d.len(),
                 viewers,
-                grid: &grid,
-                shared_vis: Some(shared_vis_ref),
+                view: &view,
             })
             .collect();
 
@@ -610,7 +620,11 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
         // all worker batches so each viewer receives AT MOST ONE `on_batch` send per tick.
         SINGLE_BATCH.with(|cell| {
             let mut batch = cell.borrow_mut();
-            let (per_viewer, offline) = &mut *batch;
+            let SingleBatchBuf {
+                per_viewer,
+                offline,
+                ..
+            } = &mut *batch;
             if per_viewer.len() < viewers.len() {
                 per_viewer.resize_with(viewers.len(), Vec::new);
             }
@@ -626,8 +640,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
                     f0,
                     d0,
                     viewers,
-                    &grid,
-                    Some(shared_vis_ref),
+                    &view,
                     &mut scratch,
                     &mut |vi, key, pkt| {
                         if let Some(vi) = vi {
@@ -657,13 +670,18 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
                 }
                 std::mem::take(&mut state.done)
             };
-            for (w_per_viewer, w_offline) in &mut completed {
-                for (vi, pkts) in w_per_viewer.iter_mut().take(viewers.len()).enumerate() {
+            for w_batch in &mut completed {
+                for (vi, pkts) in w_batch
+                    .per_viewer
+                    .iter_mut()
+                    .take(viewers.len())
+                    .enumerate()
+                {
                     if !pkts.is_empty() {
                         per_viewer[vi].append(pkts);
                     }
                 }
-                offline.append(w_offline);
+                offline.append(&mut w_batch.offline);
             }
             {
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,6 +698,283 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
             }
         });
     }
+}
+
+/// Pre-framed variant of [`track_arc_batched_cached`]: wire-frames each entity packet once with
+/// `encoder` and coalesces each viewer's output into one contiguous `Vec<u8>`, eliminating
+/// per-viewer `Arc` refcount contention and redundant per-socket compression.
+pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
+    store: &mut EntityStore,
+    viewers: &[Viewer<'_, S>],
+    cache: &mut VisibilityCache,
+    encoder: &FrameEncoder,
+    on_framed: &mut impl FnMut(usize, ViewerKey, &mut Vec<u8>),
+    on_offline: &mut impl FnMut(ViewerKey, &Arc<[u8]>),
+) {
+    if store.is_empty() {
+        return;
+    }
+    let n_entities = store.len();
+    let work = n_entities.saturating_mul(viewers.len());
+    let (pos, vel, flags, data) = store.tracking_slices_mut();
+    cache.refresh(pos, viewers);
+    let view = cache.as_view();
+    let threads = if work < 24_576 || n_entities < 96 || viewers.len() < GRID_MIN_VIEWERS {
+        1
+    } else {
+        static AVAIL_THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        (*AVAIL_THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get())))
+            .min(8)
+            .min(n_entities / 32)
+            .max(1)
+    };
+    if threads <= 1 {
+        SINGLE_BATCH.with(|cell| {
+            let mut batch = cell.borrow_mut();
+            let SingleBatchBuf {
+                per_viewer_framed,
+                offline,
+                ..
+            } = &mut *batch;
+            if per_viewer_framed.len() < viewers.len() {
+                per_viewer_framed.resize_with(viewers.len(), Vec::new);
+            }
+            for v in &mut per_viewer_framed[..viewers.len()] {
+                v.clear();
+            }
+            offline.clear();
+            let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
+            let mut framed_pkt = Vec::with_capacity(64);
+            TRACK_SCRATCH.with(|sc| {
+                let mut scratch = sc.borrow_mut();
+                track_slice_with(
+                    pos,
+                    vel,
+                    flags,
+                    data,
+                    viewers,
+                    &view,
+                    &mut scratch,
+                    &mut |vi, key, pkt| {
+                        if let Some(vi) = vi {
+                            let pk = (pkt.as_ptr(), pkt.len());
+                            if pk != last_key {
+                                last_key = pk;
+                                framed_pkt.clear();
+                                encoder.encode(pkt, &mut framed_pkt);
+                            }
+                            per_viewer_framed[vi].extend_from_slice(&framed_pkt);
+                        } else {
+                            offline.push((key, Arc::clone(pkt)));
+                        }
+                    },
+                );
+            });
+            for (vi, buf) in per_viewer_framed[..viewers.len()].iter_mut().enumerate() {
+                if !buf.is_empty() {
+                    on_framed(vi, viewers[vi].key, buf);
+                    buf.clear();
+                }
+            }
+            for (key, pkt) in offline.drain(..) {
+                on_offline(key, &pkt);
+            }
+        });
+        return;
+    }
+    let pool = TrackerPool::global();
+
+    struct FramedSliceTask<'a, S> {
+        pos: &'a [Vec3],
+        vel: &'a [Vec3],
+        flags: *mut Flags,
+        data: *mut crate::store::EntityData,
+        len: usize,
+        viewers: &'a [Viewer<'a, S>],
+        view: &'a RosterView<'a>,
+        encoder: &'a FrameEncoder,
+    }
+
+    unsafe fn run_framed_task<S: std::hash::BuildHasher + Sync>(
+        ctx: usize,
+        scratch: &mut TrackScratch,
+        batch: &mut SingleBatchBuf,
+    ) {
+        let task = unsafe { &*(ctx as *const FramedSliceTask<'_, S>) };
+        let flags_slice = unsafe { std::slice::from_raw_parts_mut(task.flags, task.len) };
+        let data_slice = unsafe { std::slice::from_raw_parts_mut(task.data, task.len) };
+        let SingleBatchBuf {
+            per_viewer_framed,
+            offline,
+            ..
+        } = batch;
+        let n_viewers = task.viewers.len();
+        if per_viewer_framed.len() < n_viewers {
+            per_viewer_framed.resize_with(n_viewers, Vec::new);
+        }
+        for v in &mut per_viewer_framed[..n_viewers] {
+            v.clear();
+        }
+        offline.clear();
+        let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
+        let mut framed_pkt = Vec::with_capacity(64);
+        track_slice_with(
+            task.pos,
+            task.vel,
+            flags_slice,
+            data_slice,
+            task.viewers,
+            task.view,
+            scratch,
+            &mut |vi, key, pkt| {
+                if let Some(vi) = vi {
+                    let pk = (pkt.as_ptr(), pkt.len());
+                    if pk != last_key {
+                        last_key = pk;
+                        framed_pkt.clear();
+                        task.encoder.encode(pkt, &mut framed_pkt);
+                    }
+                    per_viewer_framed[vi].extend_from_slice(&framed_pkt);
+                } else {
+                    offline.push((key, Arc::clone(pkt)));
+                }
+            },
+        );
+    }
+
+    let chunk_len = n_entities.div_ceil(threads);
+    let mut chunks: Vec<_> = pos
+        .chunks(chunk_len)
+        .zip(vel.chunks(chunk_len))
+        .zip(flags.chunks_mut(chunk_len).zip(data.chunks_mut(chunk_len)))
+        .map(|((p, v), (f, d))| (p, v, f, d))
+        .collect();
+    let (p0, v0, f0, d0) = chunks.remove(0);
+    let tasks: Vec<FramedSliceTask<'_, S>> = chunks
+        .into_iter()
+        .map(|(p, v, f, d)| FramedSliceTask {
+            pos: p,
+            vel: v,
+            flags: f.as_mut_ptr(),
+            data: d.as_mut_ptr(),
+            len: d.len(),
+            viewers,
+            view: &view,
+            encoder,
+        })
+        .collect();
+
+    static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let job = NEXT_JOB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (lock, work_cv, done_cv) = &*pool.state;
+    {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.jobs.insert(
+            job,
+            TrackerJobState {
+                done: Vec::with_capacity(tasks.len()),
+                active: 0,
+                panicked: false,
+            },
+        );
+        for task in &tasks {
+            st.pending.push(TrackerWorkItem {
+                ctx: (task as *const FramedSliceTask<'_, S>) as usize,
+                run: run_framed_task::<S>,
+                job,
+            });
+        }
+        for _ in 0..tasks.len() {
+            work_cv.notify_one();
+        }
+    }
+
+    SINGLE_BATCH.with(|cell| {
+        let mut batch = cell.borrow_mut();
+        let SingleBatchBuf {
+            per_viewer_framed,
+            offline,
+            ..
+        } = &mut *batch;
+        if per_viewer_framed.len() < viewers.len() {
+            per_viewer_framed.resize_with(viewers.len(), Vec::new);
+        }
+        for v in &mut per_viewer_framed[..viewers.len()] {
+            v.clear();
+        }
+        offline.clear();
+        let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
+        let mut framed_pkt = Vec::with_capacity(64);
+        TRACK_SCRATCH.with(|sc| {
+            let mut scratch = sc.borrow_mut();
+            track_slice_with(
+                p0,
+                v0,
+                f0,
+                d0,
+                viewers,
+                &view,
+                &mut scratch,
+                &mut |vi, key, pkt| {
+                    if let Some(vi) = vi {
+                        let pk = (pkt.as_ptr(), pkt.len());
+                        if pk != last_key {
+                            last_key = pk;
+                            framed_pkt.clear();
+                            encoder.encode(pkt, &mut framed_pkt);
+                        }
+                        per_viewer_framed[vi].extend_from_slice(&framed_pkt);
+                    } else {
+                        offline.push((key, Arc::clone(pkt)));
+                    }
+                },
+            );
+        });
+
+        let mut completed = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let finished = st.jobs.get(&job).is_some_and(|state| state.active == 0)
+                    && !st.pending.iter().any(|item| item.job == job);
+                if finished {
+                    break;
+                }
+                st = done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            let mut state = st.jobs.remove(&job).expect("tracking job state");
+            if state.panicked {
+                st.recycled.extend(state.done);
+                panic!("tracker worker panicked");
+            }
+            std::mem::take(&mut state.done)
+        };
+        for w_batch in &mut completed {
+            for (vi, bytes) in w_batch
+                .per_viewer_framed
+                .iter_mut()
+                .take(viewers.len())
+                .enumerate()
+            {
+                if !bytes.is_empty() {
+                    per_viewer_framed[vi].extend_from_slice(bytes);
+                }
+            }
+            offline.append(&mut w_batch.offline);
+        }
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.recycled.extend(completed);
+        }
+        for (vi, buf) in per_viewer_framed[..viewers.len()].iter_mut().enumerate() {
+            if !buf.is_empty() {
+                on_framed(vi, viewers[vi].key, buf);
+                buf.clear();
+            }
+        }
+        for (key, pkt) in offline.drain(..) {
+            on_offline(key, &pkt);
+        }
+    });
 }
 
 /// A stack of one `minecraft:saddle`, resolved once; `ItemStack::from_name` is a registry lookup.
@@ -867,21 +1162,34 @@ fn build_pairing_packets(
 
 #[derive(Default)]
 struct TrackScratch {
-    seen_stamp: Vec<u32>,
-    kept_stamp: Vec<u32>,
-    stopped_stamp: Vec<u32>,
-    candidate_stamp: Vec<u32>,
-    stamp: u32,
-    started: Vec<(ViewerKey, u32)>,
-    candidate_buf: Vec<usize>,
-    present_buf: Vec<usize>,
     pkt_buf: Vec<u8>,
     paired_equipment: Vec<(u8, ferrite_item::ItemStack)>,
-    chunk_vis: FastMap<(i32, i32), Vec<u64>>,
-    vis_pool: Vec<Vec<u64>>,
+    remap_bits: Vec<u64>,
 }
 
-type SingleBatchBuf = (Vec<Vec<Arc<[u8]>>>, Vec<(ViewerKey, Arc<[u8]>)>);
+#[derive(Default)]
+struct SingleBatchBuf {
+    per_viewer: Vec<Vec<Arc<[u8]>>>,
+    per_viewer_framed: Vec<Vec<u8>>,
+    offline: Vec<(ViewerKey, Arc<[u8]>)>,
+}
+
+/// Read-only snapshot of the current tick's viewer roster, SoA coordinates, dirty mask, and
+/// chunk visibility bitsets shared across all tracker worker threads.
+struct RosterView<'a> {
+    vis: &'a SharedVis,
+    vis_words: usize,
+    roster_id: u64,
+    roster: &'a Arc<[ViewerKey]>,
+    roster_index: &'a FastMap<ViewerKey, usize>,
+    vx: &'a [f64],
+    vz: &'a [f64],
+    vrange: &'a [i32],
+    v_changed_bits: &'a [u64],
+    any_viewer_changed: bool,
+    max_viewer_step: f64,
+    any_vrange_changed: bool,
+}
 
 /// Per-entity-chunk viewer bitsets, built once per region tick and shared by the tracker
 /// workers instead of each worker repeating the same viewer/chunk membership tests.
@@ -889,6 +1197,8 @@ type SingleBatchBuf = (Vec<Vec<Arc<[u8]>>>, Vec<(ViewerKey, Arc<[u8]>)>);
 struct SharedVis {
     slots: FastMap<(i32, i32), usize>,
     bits: Vec<Vec<u64>>,
+    revs: Vec<u64>,
+    next_rev: u64,
 }
 
 impl SharedVis {
@@ -897,13 +1207,20 @@ impl SharedVis {
             bits.clear();
             pool.push(bits);
         }
+        self.revs.clear();
         self.slots.clear();
     }
 
-    fn get(&self, chunk: &(i32, i32)) -> Option<&[u64]> {
+    #[inline]
+    fn bump_rev(&mut self) -> u64 {
+        self.next_rev = self.next_rev.wrapping_add(1).max(1);
+        self.next_rev
+    }
+
+    fn get(&self, chunk: &(i32, i32)) -> Option<(&[u64], u64)> {
         self.slots
             .get(chunk)
-            .map(|slot| self.bits[*slot].as_slice())
+            .map(|&slot| (self.bits[slot].as_slice(), self.revs[slot]))
     }
 }
 
@@ -913,7 +1230,6 @@ impl SharedVis {
 /// chunk loaded. Rows depend only on the viewers' loaded sets, so while a viewer's
 /// [`Viewer::chunks_epoch`] is unchanged its column is still right and only changed viewers
 /// are re-probed.
-#[derive(Default)]
 pub struct VisibilityCache {
     vis: SharedVis,
     pool: Vec<Vec<u64>>,
@@ -924,11 +1240,68 @@ pub struct VisibilityCache {
     changed: Vec<usize>,
     /// Whether the last [`Self::refresh`] had to recompute every row from scratch.
     last_full: bool,
+    roster_id: u64,
+    roster: Arc<[ViewerKey]>,
+    roster_index: FastMap<ViewerKey, usize>,
+    vx: Vec<f64>,
+    vz: Vec<f64>,
+    vrange: Vec<i32>,
+    prev_vx: Vec<f64>,
+    prev_vz: Vec<f64>,
+    prev_vrange: Vec<i32>,
+    v_changed_bits: Vec<u64>,
+    any_viewer_changed: bool,
+    max_viewer_step: f64,
+    any_vrange_changed: bool,
+}
+
+impl Default for VisibilityCache {
+    fn default() -> Self {
+        Self {
+            vis: SharedVis::default(),
+            pool: Vec::new(),
+            viewers: Vec::new(),
+            used: Vec::new(),
+            by_slot: Vec::new(),
+            changed: Vec::new(),
+            last_full: false,
+            roster_id: 0,
+            roster: Arc::from([]),
+            roster_index: FastMap::default(),
+            vx: Vec::new(),
+            vz: Vec::new(),
+            vrange: Vec::new(),
+            prev_vx: Vec::new(),
+            prev_vz: Vec::new(),
+            prev_vrange: Vec::new(),
+            v_changed_bits: Vec::new(),
+            any_viewer_changed: true,
+            max_viewer_step: f64::INFINITY,
+            any_vrange_changed: true,
+        }
+    }
 }
 
 impl VisibilityCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn as_view(&self) -> RosterView<'_> {
+        RosterView {
+            vis: &self.vis,
+            vis_words: self.roster.len().div_ceil(64),
+            roster_id: self.roster_id,
+            roster: &self.roster,
+            roster_index: &self.roster_index,
+            vx: &self.vx,
+            vz: &self.vz,
+            vrange: &self.vrange,
+            v_changed_bits: &self.v_changed_bits,
+            any_viewer_changed: self.any_viewer_changed,
+            max_viewer_step: self.max_viewer_step,
+            any_vrange_changed: self.any_vrange_changed,
+        }
     }
 
     fn row_bits<S: std::hash::BuildHasher>(
@@ -948,16 +1321,20 @@ impl VisibilityCache {
         words.clear();
         words.resize(vis_words, 0);
         let slot = self.vis.bits.len();
+        let rev = self.vis.bump_rev();
         self.vis.slots.insert(chunk, slot);
         self.vis.bits.push(words);
+        self.vis.revs.push(rev);
         slot
     }
 
     /// Brings the rows up to date for the unique chunks of `pos` and the given viewers.
     fn refresh<S: std::hash::BuildHasher>(&mut self, pos: &[Vec3], viewers: &[Viewer<'_, S>]) {
+        static NEXT_ROSTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let n = viewers.len();
         let vis_words = n.div_ceil(64);
-        let same = self.viewers.len() == n
+        let same = self.roster_id != 0
+            && self.viewers.len() == n
             && viewers
                 .iter()
                 .zip(&self.viewers)
@@ -965,8 +1342,72 @@ impl VisibilityCache {
         self.last_full = !same;
         if same {
             self.refresh_incremental(pos, viewers, vis_words);
+            self.vx.clear();
+            self.vz.clear();
+            self.vrange.clear();
+            self.v_changed_bits.clear();
+            self.v_changed_bits.resize(vis_words, 0);
+            let mut any_chg = false;
+            let mut max_step = 0.0f64;
+            let mut any_vr = false;
+            for (vi, viewer) in viewers.iter().enumerate() {
+                let x = viewer.pos.x;
+                let z = viewer.pos.z;
+                let r = viewer.view_distance * 16;
+                self.vx.push(x);
+                self.vz.push(z);
+                self.vrange.push(r);
+                let dx = (x - self.prev_vx[vi]).abs();
+                let dz = (z - self.prev_vz[vi]).abs();
+                let step = dx + dz;
+                if step > max_step {
+                    max_step = step;
+                }
+                if r != self.prev_vrange[vi] {
+                    any_vr = true;
+                }
+                let chunk_chg =
+                    viewer.chunks_epoch == 0 || viewer.chunks_epoch != self.viewers[vi].1;
+                if chunk_chg || step > 0.0 || r != self.prev_vrange[vi] {
+                    self.v_changed_bits[vi >> 6] |= 1u64 << (vi & 63);
+                    any_chg = true;
+                }
+            }
+            self.prev_vx.clear();
+            self.prev_vx.extend_from_slice(&self.vx);
+            self.prev_vz.clear();
+            self.prev_vz.extend_from_slice(&self.vz);
+            self.prev_vrange.clear();
+            self.prev_vrange.extend_from_slice(&self.vrange);
+            self.any_viewer_changed = any_chg;
+            self.max_viewer_step = max_step;
+            self.any_vrange_changed = any_vr;
         } else {
             self.refresh_full(pos, viewers, vis_words);
+            self.roster_id = NEXT_ROSTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.roster = Arc::from(viewers.iter().map(|v| v.key).collect::<Vec<_>>());
+            self.roster_index.clear();
+            self.roster_index.reserve(n);
+            self.vx.clear();
+            self.vz.clear();
+            self.vrange.clear();
+            for (vi, viewer) in viewers.iter().enumerate() {
+                self.roster_index.insert(viewer.key, vi);
+                self.vx.push(viewer.pos.x);
+                self.vz.push(viewer.pos.z);
+                self.vrange.push(viewer.view_distance * 16);
+            }
+            self.prev_vx.clear();
+            self.prev_vx.extend_from_slice(&self.vx);
+            self.prev_vz.clear();
+            self.prev_vz.extend_from_slice(&self.vz);
+            self.prev_vrange.clear();
+            self.prev_vrange.extend_from_slice(&self.vrange);
+            self.v_changed_bits.clear();
+            self.v_changed_bits.resize(vis_words, !0u64);
+            self.any_viewer_changed = true;
+            self.max_viewer_step = f64::INFINITY;
+            self.any_vrange_changed = true;
         }
         self.viewers.clear();
         self.viewers
@@ -996,7 +1437,7 @@ impl VisibilityCache {
             // Viewer-major: one viewer's chunk set stays cache-hot while it is probed with every
             // unique entity chunk. Chunk-major probed 800 different sets for each chunk in turn
             // and missed the cache on nearly every lookup.
-            let SharedVis { slots, bits } = vis;
+            let SharedVis { slots, bits, .. } = vis;
             let by_slot = &mut self.by_slot;
             by_slot.clear();
             by_slot.resize(bits.len(), (0, 0));
@@ -1056,25 +1497,61 @@ impl VisibilityCache {
             }
         }
         if !self.changed.is_empty() && old_rows > 0 {
-            self.by_slot.clear();
-            self.by_slot.resize(self.vis.bits.len(), (0, 0));
-            for (&chunk, &slot) in self.vis.slots.iter() {
-                self.by_slot[slot] = chunk;
+            let mut need_full = false;
+            for &vi in &self.changed {
+                if viewers[vi].chunks_delta.is_none() {
+                    need_full = true;
+                    break;
+                }
             }
+            if need_full {
+                self.by_slot.clear();
+                self.by_slot.resize(self.vis.bits.len(), (0, 0));
+                for (&chunk, &slot) in self.vis.slots.iter() {
+                    self.by_slot[slot] = chunk;
+                }
+            }
+            let mut row_dirty = vec![false; old_rows];
             for &vi in &self.changed {
                 let bit = 1u64 << (vi & 63);
                 let word = vi >> 6;
-                for slot in 0..old_rows {
-                    if !self.used[slot] {
-                        continue;
+                if let Some((added, removed)) = viewers[vi].chunks_delta {
+                    for &c in added.iter().chain(removed.iter()) {
+                        let Some(&slot) = self.vis.slots.get(&c) else {
+                            continue;
+                        };
+                        if slot >= old_rows || !self.used[slot] {
+                            continue;
+                        }
+                        let has = viewers[vi].chunks.contains(&c);
+                        let cell = &mut self.vis.bits[slot][word];
+                        let prev = *cell;
+                        let next = if has { prev | bit } else { prev & !bit };
+                        if next != prev {
+                            *cell = next;
+                            row_dirty[slot] = true;
+                        }
                     }
-                    let has = viewers[vi].chunks.contains(&self.by_slot[slot]);
-                    let cell = &mut self.vis.bits[slot][word];
-                    if has {
-                        *cell |= bit;
-                    } else {
-                        *cell &= !bit;
+                } else {
+                    for slot in 0..old_rows {
+                        if !self.used[slot] {
+                            continue;
+                        }
+                        let has = viewers[vi].chunks.contains(&self.by_slot[slot]);
+                        let cell = &mut self.vis.bits[slot][word];
+                        let prev = *cell;
+                        let next = if has { prev | bit } else { prev & !bit };
+                        if next != prev {
+                            *cell = next;
+                            row_dirty[slot] = true;
+                        }
                     }
+                }
+            }
+            for (slot, dirty) in row_dirty.into_iter().enumerate() {
+                if dirty {
+                    let rev = self.vis.bump_rev();
+                    self.vis.revs[slot] = rev;
                 }
             }
         }
@@ -1096,11 +1573,14 @@ impl VisibilityCache {
             self.used.resize(self.vis.bits.len(), true);
             let mut remap = vec![usize::MAX; self.used.len()];
             let mut kept = Vec::with_capacity(self.used.len());
+            let mut kept_revs = Vec::with_capacity(self.used.len());
             let old_bits = std::mem::take(&mut self.vis.bits);
-            for (slot, words) in old_bits.into_iter().enumerate() {
+            let old_revs = std::mem::take(&mut self.vis.revs);
+            for (slot, (words, rev)) in old_bits.into_iter().zip(old_revs).enumerate() {
                 if self.used[slot] {
                     remap[slot] = kept.len();
                     kept.push(words);
+                    kept_revs.push(rev);
                 } else {
                     let mut words = words;
                     words.clear();
@@ -1108,6 +1588,7 @@ impl VisibilityCache {
                 }
             }
             self.vis.bits = kept;
+            self.vis.revs = kept_revs;
             self.vis.slots.retain(|_, slot| {
                 let to = remap[*slot];
                 *slot = to;
@@ -1123,35 +1604,15 @@ thread_local! {
     static TRACK_SCRATCH: std::cell::RefCell<TrackScratch> =
         std::cell::RefCell::new(TrackScratch::default());
     static SINGLE_BATCH: std::cell::RefCell<SingleBatchBuf> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        const {
+            std::cell::RefCell::new(SingleBatchBuf {
+                per_viewer: Vec::new(),
+                per_viewer_framed: Vec::new(),
+                offline: Vec::new(),
+            })
+        };
     static SHARED_VIS: std::cell::RefCell<SharedVisCache> =
         std::cell::RefCell::new(VisibilityCache::default());
-}
-
-#[allow(clippy::too_many_arguments)]
-fn track_slice<S: std::hash::BuildHasher>(
-    positions: &[Vec3],
-    velocities: &[Vec3],
-    flags_slice: &mut [Flags],
-    data_slice: &mut [crate::store::EntityData],
-    viewers: &[Viewer<'_, S>],
-    grid: &ViewerGrid,
-    emit: &mut impl FnMut(Option<usize>, ViewerKey, &Arc<[u8]>),
-) {
-    TRACK_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        track_slice_with(
-            positions,
-            velocities,
-            flags_slice,
-            data_slice,
-            viewers,
-            grid,
-            None,
-            &mut scratch,
-            emit,
-        );
-    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1161,37 +1622,22 @@ fn track_slice_with<S: std::hash::BuildHasher>(
     flags_slice: &mut [Flags],
     data_slice: &mut [crate::store::EntityData],
     viewers: &[Viewer<'_, S>],
-    grid: &ViewerGrid,
-    shared_vis: Option<&SharedVis>,
+    view: &RosterView<'_>,
     scratch: &mut TrackScratch,
     emit: &mut impl FnMut(Option<usize>, ViewerKey, &Arc<[u8]>),
 ) {
-    let n_viewers = viewers.len();
-    if scratch.seen_stamp.len() < n_viewers {
-        scratch.seen_stamp.resize(n_viewers, 0);
-        scratch.kept_stamp.resize(n_viewers, 0);
-        scratch.stopped_stamp.resize(n_viewers, 0);
-        scratch.candidate_stamp.resize(n_viewers, 0);
-    }
-    for (_, mut bits) in scratch.chunk_vis.drain() {
-        bits.clear();
-        scratch.vis_pool.push(bits);
-    }
     let TrackScratch {
-        seen_stamp,
-        kept_stamp,
-        stopped_stamp,
-        candidate_stamp,
-        stamp,
-        started,
-        candidate_buf,
-        present_buf,
         pkt_buf,
         paired_equipment,
-        chunk_vis,
-        vis_pool,
+        remap_bits,
     } = scratch;
-    let vis_words = n_viewers.div_ceil(64);
+    let vis_words = view.vis_words;
+    let roster_id = view.roster_id;
+    let vx = view.vx;
+    let vz = view.vz;
+    let vrange = view.vrange;
+    let v_changed_bits = view.v_changed_bits;
+    let any_viewer_changed = view.any_viewer_changed;
 
     for i in 0..data_slice.len() {
         let pos = positions[i];
@@ -1202,7 +1648,7 @@ fn track_slice_with<S: std::hash::BuildHasher>(
         if info.range == 0 {
             continue;
         }
-        if viewers.is_empty() && data.tracker.seen_by.is_empty() {
+        if viewers.is_empty() && !data.tracker.has_any_seen() {
             continue;
         }
         crate::mob::sync_state_metadata(data);
@@ -1216,128 +1662,194 @@ fn track_slice_with<S: std::hash::BuildHasher>(
             state.last_head_yaw = pack_degrees(data.head_yaw);
             state.was_on_ground = flags.has(Flags::ON_GROUND);
         }
+        // Remap `seen_bits` only when the region's viewer roster changed or this entity arrived
+        // from another region. On steady ticks `seen_roster_id == roster_id` skips this in O(1).
+        if state.seen_roster_id != roster_id {
+            remap_bits.clear();
+            remap_bits.resize(vis_words, 0);
+            if let Some(old_roster) = state.seen_roster.as_deref() {
+                for (w, &word) in state.seen_bits.iter().enumerate() {
+                    let mut m = word;
+                    let base = w << 6;
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if let Some(&key) = old_roster.get(base | tz) {
+                            if let Some(&new_vi) = view.roster_index.get(&key) {
+                                remap_bits[new_vi >> 6] |= 1u64 << (new_vi & 63);
+                            } else {
+                                state.absent.push((key, 0));
+                            }
+                        }
+                    }
+                }
+            }
+            if !state.absent.is_empty() {
+                state.absent.retain(|&(key, _)| {
+                    if let Some(&new_vi) = view.roster_index.get(&key) {
+                        remap_bits[new_vi >> 6] |= 1u64 << (new_vi & 63);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            state.seen_bits.clear();
+            state.seen_bits.extend_from_slice(remap_bits);
+            state.seen_roster = Some(Arc::clone(view.roster));
+            state.seen_roster_id = roster_id;
+            state.has_paired = false;
+        }
         if flags.has(Flags::REMOVED) {
-            if !data.tracker.seen_by.is_empty() {
+            if state.has_any_seen() {
                 let packet = encode_arc(
                     &RemoveEntities {
                         ids: vec![VarInt(data.id)],
                     },
                     pkt_buf,
                 );
-                for pairing in data.tracker.seen_by.drain(..) {
-                    let vi = grid.index_of_viewer(viewers, pairing.viewer);
-                    emit(vi, pairing.viewer, &packet);
+                for (w, word) in state.seen_bits.iter_mut().enumerate() {
+                    let mut m = *word;
+                    *word = 0;
+                    let base = w << 6;
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let vi = base | tz;
+                        emit(Some(vi), viewers[vi].key, &packet);
+                    }
+                }
+                for (key, _) in state.absent.drain(..) {
+                    emit(None, key, &packet);
                 }
             }
             continue;
         }
-        // Pairing (vanilla `TrackedEntity.updatePlayer`).
-        let chunk = chunk_of(pos);
-        *stamp = stamp.wrapping_add(1);
-        if *stamp == 0 {
-            seen_stamp.fill(0);
-            kept_stamp.fill(0);
-            stopped_stamp.fill(0);
-            candidate_stamp.fill(0);
-            *stamp = 1;
-        }
-        let stamp = *stamp;
-        started.clear();
-        present_buf.clear();
-        candidate_buf.clear();
-        for pairing in &mut data.tracker.seen_by {
-            let resolved = viewers
-                .get(pairing.viewer_hint as usize)
-                .is_some_and(|v| v.key == pairing.viewer)
-                .then_some(pairing.viewer_hint as usize)
-                .or_else(|| grid.index_of_viewer(viewers, pairing.viewer));
-            if let Some(vi) = resolved {
-                pairing.viewer_hint = vi as u32;
-                seen_stamp[vi] = stamp;
-                if candidate_stamp[vi] != stamp {
-                    candidate_stamp[vi] = stamp;
-                    candidate_buf.push(vi);
-                }
-            } else {
-                pairing.viewer_hint = u32::MAX;
-            }
-        }
-        grid.append_grid_candidates(pos, info.range, candidate_buf, candidate_stamp, stamp);
-        let mut pairing_packets: Option<Vec<Arc<[u8]>>> = None;
         let mut remove_packet: Option<Arc<[u8]>> = None;
-        let vis_bits: Option<&[u64]> = if let Some(shared) = shared_vis {
-            shared.get(&chunk)
-        } else if n_viewers >= GRID_MIN_VIEWERS {
-            let bits = chunk_vis.entry(chunk).or_insert_with(|| {
-                let mut words = vis_pool.pop().unwrap_or_default();
-                words.clear();
-                words.resize(vis_words, 0);
-                for (vi, v) in viewers.iter().enumerate() {
-                    if v.chunks.contains(&chunk) {
-                        words[vi >> 6] |= 1u64 << (vi & 63);
-                    }
-                }
-                words
-            });
-            Some(bits.as_slice())
-        } else {
-            None
-        };
-        for &vi in candidate_buf.iter() {
-            let viewer = &viewers[vi];
-            let dx = viewer.pos.x - pos.x;
-            let dz = viewer.pos.z - pos.z;
-            let range = f64::from(info.range.min(viewer.view_distance * 16));
-            let chunk_loaded = match vis_bits {
-                Some(words) => (words[vi >> 6] >> (vi & 63)) & 1 != 0,
-                None => viewer.chunks.contains(&chunk),
-            };
-            let visible = dx * dx + dz * dz <= range * range && chunk_loaded;
-            match (seen_stamp[vi] == stamp, visible) {
-                (false, true) => {
-                    let pkts = pairing_packets.get_or_insert_with(|| {
-                        build_pairing_packets(data, pos, pkt_buf, paired_equipment)
-                    });
-                    for pkt in pkts.iter() {
-                        emit(Some(vi), viewer.key, pkt);
-                    }
-                    started.push((viewer.key, vi as u32));
-                    present_buf.push(vi);
-                }
-                (true, false) => {
-                    stopped_stamp[vi] = stamp;
+        // Players missing from the region: keep them through a hand-off, then let go.
+        if !state.absent.is_empty() {
+            let entity_id = data.id;
+            state.absent.retain_mut(|(key, absent)| {
+                *absent += 1;
+                if *absent > ABSENT_GRACE_TICKS {
                     let pkt = remove_packet.get_or_insert_with(|| {
                         encode_arc(
                             &RemoveEntities {
-                                ids: vec![VarInt(data.id)],
+                                ids: vec![VarInt(entity_id)],
                             },
                             pkt_buf,
                         )
                     });
-                    emit(Some(vi), viewer.key, pkt);
-                }
-                (true, true) => {
-                    kept_stamp[vi] = stamp;
-                    present_buf.push(vi);
-                }
-                (false, false) => {}
-            }
-        }
-        // Players missing from the region: keep them through a hand-off, then let go.
-        if !data.tracker.seen_by.is_empty() {
-            data.tracker.seen_by.retain_mut(|pairing| {
-                if pairing.viewer_hint != u32::MAX {
-                    let vi = pairing.viewer_hint as usize;
-                    if stopped_stamp[vi] == stamp {
-                        return false;
-                    }
-                    if kept_stamp[vi] == stamp {
-                        pairing.absent = 0;
-                    }
-                    true
+                    emit(None, *key, pkt);
+                    false
                 } else {
-                    pairing.absent += 1;
-                    if pairing.absent > ABSENT_GRACE_TICKS {
+                    true
+                }
+            });
+        }
+        // Pairing (vanilla `TrackedEntity.updatePlayer`) via dense bitsets and SoA viewer coords.
+        let chunk = chunk_of(pos);
+        let vis_row = view.vis.get(&chunk);
+        let row_rev = vis_row.map_or(0, |(_, rev)| rev);
+        let px = pos.x;
+        let pz = pos.z;
+        let entity_step = if state.has_paired {
+            (px - state.last_pair_x).abs() + (pz - state.last_pair_z).abs()
+        } else {
+            f64::INFINITY
+        };
+        let total_step = entity_step + view.max_viewer_step;
+        let can_skip_margin = state.has_paired
+            && chunk == state.last_pair_chunk
+            && row_rev == state.last_row_rev
+            && !view.any_vrange_changed
+            && total_step < state.safe_margin;
+        if can_skip_margin {
+            state.safe_margin -= total_step;
+            state.last_pair_x = px;
+            state.last_pair_z = pz;
+        } else {
+            let entity_moved = !state.has_paired
+                || entity_step > 0.0
+                || chunk != state.last_pair_chunk
+                || row_rev != state.last_row_rev;
+            if (entity_moved || any_viewer_changed) && vis_words > 0 {
+                if state.seen_bits.len() != vis_words {
+                    state.seen_bits.resize(vis_words, 0);
+                }
+                let vis_bits = vis_row.map(|(bits, _)| bits);
+                let mut pairing_packets: Option<Vec<Arc<[u8]>>> = None;
+                let erange = info.range;
+                // Compute a full-row `safe_margin` whenever we evaluate all viewers in `vis_bits`.
+                let full_margin = entity_moved;
+                let mut min_margin = f64::INFINITY;
+                for w in 0..vis_words {
+                    let old_w = data.tracker.seen_bits[w];
+                    let vis_w = vis_bits.map_or(0, |bits| bits[w]);
+                    if old_w == 0 && vis_w == 0 {
+                        continue;
+                    }
+                    if !entity_moved && ((old_w | vis_w) & v_changed_bits[w]) == 0 {
+                        continue;
+                    }
+                    let base_vi = w << 6;
+                    let mut new_w = if !entity_moved {
+                        old_w & !v_changed_bits[w]
+                    } else {
+                        0u64
+                    };
+                    let mut m = if !entity_moved {
+                        vis_w & v_changed_bits[w]
+                    } else {
+                        vis_w
+                    };
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let vi = base_vi | tz;
+                        let dx = vx[vi] - px;
+                        let dz = vz[vi] - pz;
+                        let d2 = dx * dx + dz * dz;
+                        let r = f64::from(erange.min(vrange[vi]));
+                        let r2 = r * r;
+                        if d2 <= r2 {
+                            new_w |= 1u64 << tz;
+                            if full_margin {
+                                // Exact lower bound: r - sqrt(d2) = (r2 - d2)/(r + sqrt(d2)) >= (r2 - d2)/(2r).
+                                let margin = (r2 - d2) / (2.0 * r);
+                                if margin < min_margin {
+                                    min_margin = margin;
+                                }
+                            }
+                        } else if full_margin {
+                            // Exact lower bound: sqrt(d2) - r >= min(r, (d2 - r2)/(3r)).
+                            let margin = if d2 >= 4.0 * r2 {
+                                r
+                            } else {
+                                (d2 - r2) / (3.0 * r)
+                            };
+                            if margin < min_margin {
+                                min_margin = margin;
+                            }
+                        }
+                    }
+                    let started_w = new_w & !old_w;
+                    let stopped_w = old_w & !new_w;
+                    if started_w != 0 {
+                        let pkts = pairing_packets.get_or_insert_with(|| {
+                            build_pairing_packets(data, pos, pkt_buf, paired_equipment)
+                        });
+                        let mut sm = started_w;
+                        while sm != 0 {
+                            let tz = sm.trailing_zeros() as usize;
+                            sm &= sm - 1;
+                            let vi = base_vi | tz;
+                            for pkt in pkts.iter() {
+                                emit(Some(vi), viewers[vi].key, pkt);
+                            }
+                        }
+                    }
+                    if stopped_w != 0 {
                         let pkt = remove_packet.get_or_insert_with(|| {
                             encode_arc(
                                 &RemoveEntities {
@@ -1346,30 +1858,27 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                                 pkt_buf,
                             )
                         });
-                        emit(None, pairing.viewer, pkt);
-                        return false;
+                        let mut sm = stopped_w;
+                        while sm != 0 {
+                            let tz = sm.trailing_zeros() as usize;
+                            sm &= sm - 1;
+                            let vi = base_vi | tz;
+                            emit(Some(vi), viewers[vi].key, pkt);
+                        }
                     }
-                    true
+                    data.tracker.seen_bits[w] = new_w;
                 }
-            });
+                data.tracker.has_paired = true;
+                data.tracker.last_pair_x = px;
+                data.tracker.last_pair_z = pz;
+                data.tracker.last_pair_chunk = chunk;
+                data.tracker.last_row_rev = row_rev;
+                data.tracker.safe_margin = if full_margin { min_margin } else { 0.0 };
+            }
         }
-        data.tracker
-            .seen_by
-            .extend(started.drain(..).map(|(viewer, viewer_hint)| Pairing {
-                viewer,
-                absent: 0,
-                viewer_hint,
-            }));
-        send_changes_arc(
-            data,
-            pos,
-            vel,
-            &mut flags,
-            info,
-            present_buf,
-            pkt_buf,
-            &mut |vi, pkt| emit(Some(vi), viewers[vi].key, pkt),
-        );
+        send_changes_arc(data, pos, vel, &mut flags, info, pkt_buf, &mut |vi, pkt| {
+            emit(Some(vi), viewers[vi].key, pkt)
+        });
         flags_slice[i] = flags;
     }
 }
@@ -1408,22 +1917,36 @@ fn send_changes_arc(
     vel: Vec3,
     flags: &mut Flags,
     info: TrackingInfo,
-    present: &[usize],
     pkt_buf: &mut Vec<u8>,
     emit_viewer: &mut impl FnMut(usize, &Arc<[u8]>),
 ) {
     let id = VarInt(data.id);
     let on_ground = flags.has(Flags::ON_GROUND);
+    let seen_bits = &data.tracker.seen_bits;
+    let has_present = seen_bits.iter().any(|&w| w != 0);
     let mut broadcast_pkt = |packet: &Arc<[u8]>| {
-        for &vi in present {
-            emit_viewer(vi, packet);
+        for (w, &word) in seen_bits.iter().enumerate() {
+            let mut m = word;
+            let base = w << 6;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                m &= m - 1;
+                emit_viewer(base | tz, packet);
+            }
         }
     };
     // `track_slice` already synced the state-backed metadata for this tick before pairing.
-    let state = &mut data.tracker;
+    let base = &mut data.tracker.base;
+    let last_yaw = &mut data.tracker.last_yaw;
+    let last_pitch = &mut data.tracker.last_pitch;
+    let last_head_yaw = &mut data.tracker.last_head_yaw;
+    let last_motion = &mut data.tracker.last_motion;
+    let tick_count = &mut data.tracker.tick_count;
+    let teleport_delay = &mut data.tracker.teleport_delay;
+    let was_on_ground = &mut data.tracker.was_on_ground;
     if flags.has(Flags::TELEPORTED) {
         flags.set(Flags::TELEPORTED, false);
-        if !present.is_empty() {
+        if has_present {
             let pkt = encode_arc(
                 &TeleportEntity {
                     id,
@@ -1442,15 +1965,15 @@ fn send_changes_arc(
             );
             broadcast_pkt(&pkt);
         }
-        state.base = pos;
-        state.last_yaw = pack_degrees(data.yaw);
-        state.last_pitch = pack_degrees(data.pitch);
-        state.was_on_ground = on_ground;
-        state.teleport_delay = 0;
+        *base = pos;
+        *last_yaw = pack_degrees(data.yaw);
+        *last_pitch = pack_degrees(data.pitch);
+        *was_on_ground = on_ground;
+        *teleport_delay = 0;
     }
     let scheduled = info
         .interval
-        .is_some_and(|i| state.tick_count.is_multiple_of(i));
+        .is_some_and(|i| (*tick_count).is_multiple_of(i));
     if flags.has(Flags::NEEDS_SYNC)
         || scheduled
         || data.metadata.is_dirty()
@@ -1458,14 +1981,14 @@ fn send_changes_arc(
     {
         let yaw = pack_degrees(data.yaw);
         let pitch = pack_degrees(data.pitch);
-        let send_rotation = yaw != state.last_yaw || pitch != state.last_pitch;
-        state.teleport_delay += 1;
-        let changed = (pos - state.base).length_sqr() >= POSITION_TOLERANCE;
-        let send_position = changed || state.tick_count.is_multiple_of(FORCED_POS_UPDATE_PERIOD);
+        let send_rotation = yaw != *last_yaw || pitch != *last_pitch;
+        *teleport_delay += 1;
+        let changed = (pos - *base).length_sqr() >= POSITION_TOLERANCE;
+        let send_position = changed || (*tick_count).is_multiple_of(FORCED_POS_UPDATE_PERIOD);
         let delta = [
-            quantize(pos.x) - quantize(state.base.x),
-            quantize(pos.y) - quantize(state.base.y),
-            quantize(pos.z) - quantize(state.base.z),
+            quantize(pos.x) - quantize(base.x),
+            quantize(pos.y) - quantize(base.y),
+            quantize(pos.z) - quantize(base.z),
         ];
         let fits = delta.iter().all(|d| i16::try_from(*d).is_ok());
         let precise = info.is_item && {
@@ -1477,14 +2000,14 @@ fn send_changes_arc(
                         || has_z && precision_loss(pos.x) != 0.0))
         };
         // (packet, has position, has rotation)
-        let movement = if state.teleport_delay > FORCED_TELEPORT_PERIOD
-            || state.was_on_ground != on_ground
+        let movement = if *teleport_delay > FORCED_TELEPORT_PERIOD
+            || *was_on_ground != on_ground
             || (send_position && (!fits || precise))
         {
-            state.was_on_ground = on_ground;
-            state.teleport_delay = 0;
+            *was_on_ground = on_ground;
+            *teleport_delay = 0;
             Some((
-                (!present.is_empty()).then(|| {
+                has_present.then(|| {
                     encode_arc(
                         &EntityTeleport {
                             id,
@@ -1507,7 +2030,7 @@ fn send_changes_arc(
             let (dx, dy, dz) = (delta[0] as i16, delta[1] as i16, delta[2] as i16);
             Some(if send_rotation {
                 (
-                    (!present.is_empty()).then(|| {
+                    has_present.then(|| {
                         encode_arc(
                             &EntityMoveRotation {
                                 id,
@@ -1526,7 +2049,7 @@ fn send_changes_arc(
                 )
             } else {
                 (
-                    (!present.is_empty()).then(|| {
+                    has_present.then(|| {
                         encode_arc(
                             &EntityMove {
                                 id,
@@ -1544,7 +2067,7 @@ fn send_changes_arc(
             })
         } else if send_rotation {
             Some((
-                (!present.is_empty()).then(|| {
+                has_present.then(|| {
                     encode_arc(
                         &EntityRotation {
                             id,
@@ -1562,10 +2085,10 @@ fn send_changes_arc(
             None
         };
         if flags.has(Flags::NEEDS_SYNC) || info.track_deltas {
-            let diff = (vel - state.last_motion).length_sqr();
+            let diff = (vel - *last_motion).length_sqr();
             if diff > 1.0E-7 || diff > 0.0 && vel.length_sqr() == 0.0 {
-                state.last_motion = vel;
-                if !present.is_empty() {
+                *last_motion = vel;
+                if has_present {
                     let pkt = encode_arc(
                         &SetEntityMotion {
                             id,
@@ -1582,14 +2105,14 @@ fn send_changes_arc(
                 broadcast_pkt(&pkt);
             }
             if has_position {
-                state.base = pos;
+                *base = pos;
             }
             if has_rotation {
-                state.last_yaw = yaw;
-                state.last_pitch = pitch;
+                *last_yaw = yaw;
+                *last_pitch = pitch;
             }
         }
-        if !present.is_empty() {
+        if has_present {
             if let Some(values) = data.metadata.pack_dirty() {
                 let pkt = encode_arc(&SetEntityData { id, values }, pkt_buf);
                 broadcast_pkt(&pkt);
@@ -1607,16 +2130,16 @@ fn send_changes_arc(
             }
         }
         let head = pack_degrees(data.head_yaw);
-        if head != state.last_head_yaw {
-            if !present.is_empty() {
+        if head != *last_head_yaw {
+            if has_present {
                 let pkt = encode_arc(&EntityHeadRotation { id, yaw: head }, pkt_buf);
                 broadcast_pkt(&pkt);
             }
-            state.last_head_yaw = head;
+            *last_head_yaw = head;
         }
         flags.set(Flags::NEEDS_SYNC, false);
     }
-    state.tick_count += 1;
+    *tick_count += 1;
 }
 
 /// Moves an entity with an explicit teleport (`Entity.teleportTo`): the next tracker tick
@@ -1735,6 +2258,7 @@ mod tests {
             view_distance: view,
             chunks,
             chunks_epoch: 0,
+            chunks_delta: None,
         }
     }
 
@@ -2051,7 +2575,7 @@ mod tests {
             let row = cache.vis.get(&chunk).expect("row for every entity chunk");
             for (vi, viewer) in viewers.iter().enumerate() {
                 assert_eq!(
-                    (row[vi >> 6] >> (vi & 63)) & 1 != 0,
+                    (row.0[vi >> 6] >> (vi & 63)) & 1 != 0,
                     viewer.chunks.contains(&chunk),
                     "viewer {vi} chunk {chunk:?}"
                 );
@@ -2079,6 +2603,7 @@ mod tests {
                 view_distance: 8,
                 chunks: set,
                 chunks_epoch: epochs[i],
+                chunks_delta: None,
             })
             .collect()
     }

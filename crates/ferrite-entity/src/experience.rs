@@ -450,6 +450,7 @@ mod tests {
             view_distance: 2,
             chunks: &chunks,
             chunks_epoch: 0,
+            chunks_delta: None,
         };
         let mut sent = Vec::new();
         {

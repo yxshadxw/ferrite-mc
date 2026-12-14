@@ -16,26 +16,57 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Vanilla `FallingBlock.getDelay`.
 pub const FALL_DELAY: u32 = 2;
 
+const GRAVITY_FLAG_FALLS: u8 = 1 << 0;
+const GRAVITY_FLAG_FREE: u8 = 1 << 1;
+
+fn gravity_flags_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0u8; ferrite_data::blocks::STATE_COUNT];
+        for (id, slot) in table.iter_mut().enumerate() {
+            let state = id as u16;
+            let Some((full_name, _)) = ferrite_data::blocks::state(state) else {
+                continue;
+            };
+            let short = full_name.strip_prefix("minecraft:").unwrap_or(full_name);
+            let mut flags = 0u8;
+            if matches!(
+                short,
+                "sand"
+                    | "red_sand"
+                    | "gravel"
+                    | "suspicious_sand"
+                    | "suspicious_gravel"
+                    | "anvil"
+                    | "chipped_anvil"
+                    | "damaged_anvil"
+                    | "dragon_egg"
+            ) || short.ends_with("_concrete_powder")
+            {
+                flags |= GRAVITY_FLAG_FALLS;
+            }
+            let props = ferrite_data::block_props::get(state);
+            if props.is_air
+                || ferrite_fluid::is_liquid_block(u32::from(state))
+                || props.replaceable
+                || ferrite_data::tags::contains("block", "fire", full_name)
+            {
+                flags |= GRAVITY_FLAG_FREE;
+            }
+            *slot = flags;
+        }
+        table.into_boxed_slice()
+    })
+}
+
 /// Whether a block state falls when unsupported. Vanilla's `FallingBlock` subclasses:
 /// `SandBlock` (sand, red sand, suspicious sand), `GravelBlock` (gravel, suspicious gravel),
 /// `ConcretePowderBlock` and `AnvilBlock`.
+#[inline]
 pub fn is_gravity(state: u16) -> bool {
-    let Some((name, _)) = ferrite_data::blocks::state(state) else {
-        return false;
-    };
-    let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    matches!(
-        name,
-        "sand"
-            | "red_sand"
-            | "gravel"
-            | "suspicious_sand"
-            | "suspicious_gravel"
-            | "anvil"
-            | "chipped_anvil"
-            | "damaged_anvil"
-            | "dragon_egg"
-    ) || name.ends_with("_concrete_powder")
+    gravity_flags_table()
+        .get(usize::from(state))
+        .is_some_and(|&f| (f & GRAVITY_FLAG_FALLS) != 0)
 }
 
 /// Vanilla `ConcretePowderBlock.canSolidify`: the state holds water.
@@ -95,21 +126,13 @@ pub fn solidified(
 /// `liquid()` is true for the standalone water and lava blocks only: a waterlogged slab or
 /// stairs carries water but is a solid block, so a gravity block resting on it stays put.
 /// Replaceable blocks (grass, snow layers, vines, ...) are free, so sand falls through them.
+#[inline]
 pub fn is_free(state: Option<u16>) -> bool {
-    let Some(state) = state else {
-        return false;
-    };
-    if usize::from(state) >= ferrite_data::blocks::STATE_COUNT {
-        return false;
-    }
-    let Some((name, _)) = ferrite_data::blocks::state(state) else {
-        return false;
-    };
-    let props = ferrite_data::block_props::get(state);
-    props.is_air
-        || ferrite_fluid::is_liquid_block(u32::from(state))
-        || props.replaceable
-        || ferrite_data::tags::contains("block", "fire", name)
+    state.is_some_and(|id| {
+        gravity_flags_table()
+            .get(usize::from(id))
+            .is_some_and(|&f| (f & GRAVITY_FLAG_FREE) != 0)
+    })
 }
 
 /// Scheduled gravity checks for one region.
@@ -170,10 +193,10 @@ impl Gravity {
 
     /// Runs the checks that are due. Returns the positions whose block turned into a falling
     /// block entity, which are new block changes for the neighbor system.
-    pub fn tick(
+    pub fn tick<H: std::hash::BuildHasher>(
         &mut self,
         source: &AnvilChunkSource,
-        held: &HashMap<ChunkPos, usize>,
+        held: &HashMap<ChunkPos, usize, H>,
         tracking: &Tracking,
         entities: &mut EntityStore,
         ticking: &super::chunk_level::TickingChunks,

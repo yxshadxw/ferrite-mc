@@ -4981,7 +4981,7 @@ async fn run(
                             let target = if world == crate::game::plugin_types::default_world_id() { WorldId::Vanilla(Dimension::Overworld) } else { WorldId::Runtime(world) };
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
                             if worlds.owner_world(target, chunk).is_some() {
-                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks)));
+                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks, None)));
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::RideChanged { vehicle }) => {

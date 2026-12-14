@@ -57,6 +57,12 @@ pub fn is_pumpkin_state(state: u16) -> bool {
     is_pumpkin(state)
 }
 
+/// Returns whether placing `state` can complete a golem or wither pattern (carved pumpkin,
+/// jack o' lantern, or wither skeleton skull).
+pub fn is_trigger_state(state: u16) -> bool {
+    is_pumpkin(state) || is_wither_skull(state)
+}
+
 /// Returns whether placing `pumpkin_state` at `pumpkin` would complete a snow or iron golem pattern.
 pub fn can_spawn_with_pumpkin(
     pumpkin: [i32; 3],

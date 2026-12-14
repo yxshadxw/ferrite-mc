@@ -1212,6 +1212,39 @@ async fn write_loop<W: wire::BatchWriter + Send + 'static>(
     .await
 }
 
+/// One shared linger ticker per `(tokio runtime, batch_linger)` so 800+ writer tasks coalesce
+/// outbound packets without hammering Tokio's global timer wheel lock on every packet burst.
+fn shared_linger_notify(batch_linger: Duration) -> Arc<tokio::sync::Notify> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+    type ClockKey = (tokio::runtime::Id, Duration);
+    static CLOCKS: OnceLock<Mutex<HashMap<ClockKey, Weak<tokio::sync::Notify>>>> = OnceLock::new();
+    let rt_id = tokio::runtime::Handle::current().id();
+    let map = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(weak) = guard.get(&(rt_id, batch_linger))
+        && let Some(strong) = weak.upgrade()
+    {
+        return strong;
+    }
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let weak = Arc::downgrade(&notify);
+    guard.insert((rt_id, batch_linger), weak.clone());
+    drop(guard);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(batch_linger);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let Some(strong) = weak.upgrade() else {
+                break;
+            };
+            strong.notify_waiters();
+        }
+    });
+    notify
+}
+
 async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
     mut writer: W,
     probe: std::sync::Arc<settings::PingProbe>,
@@ -1248,8 +1281,7 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
     // ending in a false "Timed out". While one is queued, later interval ticks do not stack
     // another keepalive behind it.
     let mut keepalive_in_flight = false;
-    let linger = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(linger);
+    let linger_notify = (!batch_linger.is_zero()).then(|| shared_linger_notify(batch_linger));
     let write_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(write_timer);
     loop {
@@ -1282,14 +1314,13 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                 game::Incoming::Message(msg) => {
                     queue_body(&mut bodies, msg, &mut close);
                     // Keep collecting briefly so packets pushed by regions leave in one batch.
-                    if !batch_linger.is_zero() {
-                        linger
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + batch_linger);
+                    if let Some(notify) = &linger_notify {
+                        let tick = notify.notified();
+                        tokio::pin!(tick);
                         while close.is_none() {
                             tokio::select! {
                                 biased;
-                                _ = &mut linger => break,
+                                _ = &mut tick => break,
                                 more = queue.next_lingering() => match more {
                                     game::Incoming::Message(msg) => {
                                         queue_body(&mut bodies, msg, &mut close);
@@ -1431,6 +1462,7 @@ enum QueuedBody {
     Shared(Arc<game::SharedFrame>),
     Framed(Vec<u8>),
     SharedFramed(Arc<[u8]>),
+    SharedFramedRange(Arc<[u8]>, u32, u32),
 }
 impl QueuedBody {
     fn raw_len(&self) -> usize {
@@ -1439,6 +1471,7 @@ impl QueuedBody {
             Self::Shared(shared) => shared.raw.len(),
             Self::Framed(bytes) => bytes.len(),
             Self::SharedFramed(bytes) => bytes.len(),
+            Self::SharedFramedRange(_, start, end) => (*end - *start) as usize,
         }
     }
     fn wire_len(&self, enc_cfg: (Option<usize>, u32, bool)) -> usize {
@@ -1452,6 +1485,7 @@ impl QueuedBody {
             Self::Shared(shared) => shared.raw.len() + 10,
             Self::Framed(bytes) => bytes.len(),
             Self::SharedFramed(bytes) => bytes.len(),
+            Self::SharedFramedRange(_, start, end) => (*end - *start) as usize,
         }
     }
     fn work_bytes(&self, enc_cfg: (Option<usize>, u32, bool), encrypted: bool) -> usize {
@@ -1479,6 +1513,13 @@ impl QueuedBody {
                     0
                 }
             }
+            Self::SharedFramedRange(_, start, end) => {
+                if encrypted {
+                    (*end - *start) as usize
+                } else {
+                    0
+                }
+            }
             _ => self.raw_len(),
         }
     }
@@ -1498,6 +1539,9 @@ impl QueuedBody {
             Self::Shared(shared) => encoder.encode(&shared.raw, out),
             Self::Framed(bytes) => out.extend_from_slice(bytes),
             Self::SharedFramed(bytes) => out.extend_from_slice(bytes),
+            Self::SharedFramedRange(bytes, start, end) => {
+                out.extend_from_slice(&bytes[*start as usize..*end as usize]);
+            }
         }
     }
 }
@@ -1508,6 +1552,9 @@ fn queue_body(bodies: &mut Vec<QueuedBody>, msg: game::Outbound, close: &mut Opt
         game::Outbound::Batch(packets) => {
             bodies.extend(packets.into_iter().map(QueuedBody::Raw));
         }
+        game::Outbound::SharedPacketBatch(packets) => {
+            bodies.extend(packets.iter().map(|p| QueuedBody::Raw(Arc::clone(p))));
+        }
         game::Outbound::SharedFrame(shared) => bodies.push(QueuedBody::Shared(shared)),
         // [PATCH NOTE] Unpack batched SharedFrames straight into writer QueuedBody list (zero-copy).
         game::Outbound::SharedBatch(frames) => {
@@ -1515,6 +1562,27 @@ fn queue_body(bodies: &mut Vec<QueuedBody>, msg: game::Outbound, close: &mut Opt
         }
         game::Outbound::FramedBytes(bytes) => bodies.push(QueuedBody::Framed(bytes)),
         game::Outbound::SharedFramedBytes(bytes) => bodies.push(QueuedBody::SharedFramed(bytes)),
+        game::Outbound::SharedFramedExclude {
+            bytes,
+            skip_start,
+            skip_len,
+        } => {
+            let total = bytes.len() as u32;
+            let skip_start = skip_start.min(total);
+            let skip_end = skip_start.saturating_add(skip_len).min(total);
+            if skip_start > 0 && skip_end < total {
+                bodies.push(QueuedBody::SharedFramedRange(
+                    Arc::clone(&bytes),
+                    0,
+                    skip_start,
+                ));
+                bodies.push(QueuedBody::SharedFramedRange(bytes, skip_end, total));
+            } else if skip_start > 0 {
+                bodies.push(QueuedBody::SharedFramedRange(bytes, 0, skip_start));
+            } else if skip_end < total {
+                bodies.push(QueuedBody::SharedFramedRange(bytes, skip_end, total));
+            }
+        }
         game::Outbound::Disconnect(reason) => *close = Some(reason),
         // Handled by `OutboundReceiver::next` before the message reaches the writer.
         game::Outbound::Overflow => {}
@@ -1663,8 +1731,12 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
     } else if !encrypted
         && !bodies.is_empty()
         && bodies.iter().all(|body| {
-            matches!(body, QueuedBody::Framed(_) | QueuedBody::SharedFramed(_))
-                || matches!(body, QueuedBody::Shared(shared)
+            matches!(
+                body,
+                QueuedBody::Framed(_)
+                    | QueuedBody::SharedFramed(_)
+                    | QueuedBody::SharedFramedRange(..)
+            ) || matches!(body, QueuedBody::Shared(shared)
                     if (shared.threshold, shared.level, shared.skip_incompressible) == enc_cfg)
         })
     {
@@ -1679,6 +1751,9 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
                     QueuedBody::Shared(shared) => Some(&shared.framed[..]),
                     QueuedBody::Framed(bytes) => Some(&bytes[..]),
                     QueuedBody::SharedFramed(bytes) => Some(&bytes[..]),
+                    QueuedBody::SharedFramedRange(bytes, start, end) => {
+                        Some(&bytes[*start as usize..*end as usize])
+                    }
                     QueuedBody::Raw(_) => None,
                 };
                 if let Some(s) = slice {
@@ -1694,6 +1769,9 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
                     QueuedBody::Shared(shared) => Some(&shared.framed[..]),
                     QueuedBody::Framed(bytes) => Some(&bytes[..]),
                     QueuedBody::SharedFramed(bytes) => Some(&bytes[..]),
+                    QueuedBody::SharedFramedRange(bytes, start, end) => {
+                        Some(&bytes[*start as usize..*end as usize])
+                    }
                     QueuedBody::Raw(_) => None,
                 })
                 .collect();

@@ -947,20 +947,23 @@ fn look_at_within(
     max_distance: f64,
 ) -> Option<(f32, f32)> {
     let eye = pos.y + eye_height;
-    let mut best: Option<(f64, Vec3)> = None;
+    let max_sq = max_distance * max_distance;
+    let mut best_sq = f64::INFINITY;
+    let mut best_target: Option<Vec3> = None;
     for player in players {
         let dx = player.x - pos.x;
         let dz = player.z - pos.z;
-        let horizontal = (dx * dx + dz * dz).sqrt();
-        if horizontal > max_distance || (dx == 0.0 && dz == 0.0 && player.y == eye) {
+        let dist_sq = dx * dx + dz * dz;
+        if dist_sq > max_sq || (dx == 0.0 && dz == 0.0 && player.y == eye) {
             continue;
         }
-        if best.is_none_or(|(distance, _)| horizontal < distance) {
-            best = Some((horizontal, *player));
+        if dist_sq < best_sq {
+            best_sq = dist_sq;
+            best_target = Some(*player);
         }
     }
-    let (horizontal, target) = best?;
-    look_at_point(pos, eye_height, target, horizontal)
+    let target = best_target?;
+    look_at_point(pos, eye_height, target, best_sq.sqrt())
 }
 
 fn look_at_point(pos: Vec3, eye_height: f64, target: Vec3, horizontal: f64) -> Option<(f32, f32)> {
@@ -1462,6 +1465,13 @@ pub fn tick_full_with_scratch(
     });
     stare_candidates.clear();
     piglin_candidates.clear();
+    let look_at_player = |pos: Vec3, eye_height: f64| -> Option<(f32, f32)> {
+        if target_grid.active && untargetable.is_empty() {
+            target_grid.look_at_within(players, pos, eye_height, LOOK_DISTANCE)
+        } else {
+            look_at(pos, eye_height, player_positions.as_slice())
+        }
+    };
     for &key in keys.iter() {
         if !mob::is_mob(store, key) {
             continue;
@@ -1983,11 +1993,7 @@ pub fn tick_full_with_scratch(
                     directed = true;
                     walking = Some(yaw_towards(away.x, away.z));
                     speed = 1.2;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Shulker
                     && target.is_none()
                     && let Some((_, victim_pos)) =
@@ -3373,11 +3379,7 @@ pub fn tick_full_with_scratch(
                             if kind.is_spider_like() && has_rider {
                                 // `SpiderAttackGoal.canUse` returns false when `isVehicle` (jockey):
                                 // let the spider wander normally while its rider shoots.
-                                look = look_at(
-                                    start,
-                                    f64::from(kind.props().eye_height),
-                                    player_positions.as_slice(),
-                                );
+                                look = look_at_player(start, f64::from(kind.props().eye_height));
                             } else {
                                 directed = true;
                                 if kind.is_spider_like() {
@@ -3603,37 +3605,21 @@ pub fn tick_full_with_scratch(
                         speed = 1.2;
                     }
                     crate::creeper::sync(store, key);
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Blaze {
                     reset_blaze_goal(store, key);
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Witch {
                     if let Some(state) = mob::state_mut(store, key) {
                         state.see_time = 0;
                     }
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Piglin {
                     reset_piglin_charge(store, key);
                     if crate::piglin::is_admiring(store, key) {
                         directed = true;
                     }
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Enderman {
                     // `EndermanTakeBlockGoal` and `EndermanLeaveBlockGoal`: the region applies the
                     // actual block change after its `mobGriefing`, support and entity checks.
@@ -3671,11 +3657,7 @@ pub fn tick_full_with_scratch(
                     {
                         events.push(MobEvent::Teleport { from, to });
                     }
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind.is_bow_skeleton()
                     && let Some(shade) = crate::sun::tick_flee_sun_restrict(
                         store, key, blocks, start, bright_now, rng,
@@ -3695,22 +3677,14 @@ pub fn tick_full_with_scratch(
                         ),
                         &path_opts,
                     );
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if let Some(goal) = crate::raid::pathfind_to_raid(store, key, start, rng) {
                     // `PathfindToRaidGoal`: walk toward the raid centre until inside the village.
                     directed = true;
                     walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                         .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                     speed = 1.0;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if let Some(goal) = crate::raid::move_through_village(store, key, start, rng)
                 {
                     // `RaiderMoveThroughVillageGoal`: walk from point of interest to point of interest.
@@ -3718,11 +3692,7 @@ pub fn tick_full_with_scratch(
                     walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                         .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                     speed = crate::raid::VILLAGE_SPEED;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Drowned
                     && let Some(goal) =
                         crate::drowned::daylight_target(blocks, start, in_water, bright_now, rng)
@@ -3732,17 +3702,9 @@ pub fn tick_full_with_scratch(
                     walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                         .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                     speed = 1.0;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else {
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 }
             }
         } else {
@@ -4376,7 +4338,13 @@ pub fn tick_full_with_scratch(
                     let ready =
                         mob::state(store, key).is_some_and(|state| state.attack_cooldown == 0);
                     if ready {
-                        mob::hurt(store, victim, crate::tame::TAMED_BITE, Some(start));
+                        if mob::hurt(store, victim, crate::tame::TAMED_BITE, Some(start)).is_some()
+                            && let Some(owner) = mob::state(store, key).and_then(|s| s.owner)
+                        {
+                            // Vanilla `LivingEntity.hurtServer`: a tamed wolf's bite credits its
+                            // owner for XP, `killed_by_player` loot, and advancements.
+                            mob::credit(store, victim, owner);
+                        }
                         if let Some(state) = mob::state_mut(store, key) {
                             state.attack_cooldown = MELEE_COOLDOWN;
                         }
@@ -7797,6 +7765,8 @@ mod tests {
         }
         let after = mob::state(&store, zombie).map_or(0.0, |m| m.health);
         assert!(after < before, "{after} >= {before}");
+        // Vanilla `LivingEntity.hurtServer`: the tamed wolf's bite credits its owner.
+        assert_eq!(mob::state(&store, zombie).unwrap().last_killer, Some(owner));
     }
 
     #[test]

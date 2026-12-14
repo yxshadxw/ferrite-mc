@@ -69,13 +69,13 @@ trait RandomWorld {
     }
     fn request_tree(&mut self, _request: TreeGrowthRequest) {}
 }
-struct RegionRandomWorld<'a> {
-    fluid: RegionFluidWorld<'a>,
+struct RegionRandomWorld<'a, H = std::collections::hash_map::RandomState> {
+    fluid: RegionFluidWorld<'a, H>,
     tree_requests: Vec<TreeGrowthRequest>,
     raining: bool,
     max_snow_height: i32,
 }
-impl RandomWorld for RegionRandomWorld<'_> {
+impl<H: std::hash::BuildHasher> RandomWorld for RegionRandomWorld<'_, H> {
     fn block(&self, p: Pos) -> u32 {
         FluidWorld::block(&self.fluid, p.0, p.1, p.2)
     }
@@ -117,7 +117,6 @@ impl RandomWorld for RegionRandomWorld<'_> {
     }
 }
 type Handler = fn(&mut dyn RandomWorld, Pos, u32, &mut Rng);
-fn no_op(_: &mut dyn RandomWorld, _: Pos, _: u32, _: &mut Rng) {}
 fn state_name(state: u32) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
     ferrite_data::blocks::state(u16::try_from(state).ok()?)
 }
@@ -1713,58 +1712,59 @@ fn copper_oxidation_tick(world: &mut dyn RandomWorld, pos: Pos, state: u32, rng:
     }
 }
 
-fn handlers() -> &'static HashMap<u32, Handler> {
-    static TABLE: OnceLock<HashMap<u32, Handler>> = OnceLock::new();
+fn handlers() -> &'static [Option<Handler>] {
+    static TABLE: OnceLock<Box<[Option<Handler>]>> = OnceLock::new();
     TABLE.get_or_init(|| {
         (0..ferrite_data::block_props::STATE_COUNT)
-            .filter_map(|id| {
+            .map(|id| {
                 let id = u16::try_from(id).ok()?;
                 if !ferrite_data::block_props::get(id).randomly_ticking {
                     return None;
                 }
                 let state = u32::from(id);
-                let handler: Handler = if named(state, "grass_block") {
-                    grass_tick
+                let handler: Option<Handler> = if named(state, "grass_block") {
+                    Some(grass_tick)
                 } else if state_name(state).is_some_and(|(n, _)| n.ends_with("_leaves")) {
-                    leaves_tick
+                    Some(leaves_tick)
                 } else if named(state, "sugar_cane") || named(state, "cactus") {
-                    stalk_tick
+                    Some(stalk_tick)
                 } else if named(state, "bamboo") {
-                    bamboo_tick
+                    Some(bamboo_tick)
                 } else if named(state, "kelp") {
-                    kelp_tick
+                    Some(kelp_tick)
                 } else if named(state, "melon_stem") || named(state, "pumpkin_stem") {
-                    stem_tick
+                    Some(stem_tick)
                 } else if named(state, "pitcher_crop") {
-                    pitcher_crop_tick
+                    Some(pitcher_crop_tick)
                 } else if named(state, "vine") {
-                    vine_tick
+                    Some(vine_tick)
                 } else if state_name(state).is_some_and(|(name, _)| {
                     ferrite_data::tags::contains("block", "minecraft:saplings", name)
                 }) {
-                    sapling_tick
+                    Some(sapling_tick)
                 } else if short_name(state).and_then(crop_max_age).is_some() {
-                    crop_tick
+                    Some(crop_tick)
                 } else if named(state, "nether_wart") {
-                    nether_wart_tick
+                    Some(nether_wart_tick)
                 } else if named(state, "sweet_berry_bush") {
-                    sweet_berry_tick
+                    Some(sweet_berry_tick)
                 } else if named(state, "cocoa") {
-                    cocoa_tick
+                    Some(cocoa_tick)
                 } else if named(state, "budding_amethyst") {
-                    budding_amethyst_tick
+                    Some(budding_amethyst_tick)
                 } else if named(state, "pointed_dripstone") {
-                    dripstone_tick
+                    Some(dripstone_tick)
                 } else if named(state, "sniffer_egg") {
-                    sniffer_egg_tick
+                    Some(sniffer_egg_tick)
                 } else if short_name(state).and_then(next_copper_oxidation).is_some() {
-                    copper_oxidation_tick
+                    Some(copper_oxidation_tick)
                 } else {
-                    no_op
+                    None
                 };
-                Some((state, handler))
+                handler
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
     })
 }
 // Collect base Y coordinates of sections that contain randomly-ticking blocks.
@@ -1860,11 +1860,11 @@ impl RandomTicks {
     // `held` and `ticking` are two views of one chunk set; folding them into a type would only
     // move the argument.
     #[allow(clippy::too_many_arguments)]
-    pub fn tick(
+    pub fn tick<H: std::hash::BuildHasher>(
         &mut self,
         source: &AnvilChunkSource,
-        held: &HashMap<ChunkPos, usize>,
-        ticking: Option<&std::collections::HashSet<ChunkPos>>,
+        held: &HashMap<ChunkPos, usize, H>,
+        ticking: Option<&super::fx::FxSet<ChunkPos>>,
         tracking: &Tracking,
         signals: UnboundedSender<Signal>,
         options: RandomTickOptions,
@@ -1968,7 +1968,7 @@ impl RandomTicks {
                             }
                         }
                     } else if props.randomly_ticking
-                        && let Some(handler) = handlers().get(&state)
+                        && let Some(handler) = handlers().get(usize::from(id)).copied().flatten()
                     {
                         handler(&mut world, pos, state, &mut rng.borrow_mut());
                     }
@@ -2272,9 +2272,9 @@ mod tests {
 
     #[test]
     fn wheat_grows_in_light_to_max_age_and_stops() {
-        assert!(handlers().contains_key(&block_state("wheat", 0)));
-        assert!(handlers().contains_key(&block_state("nether_wart", 0)));
-        assert!(handlers().contains_key(&block_state("cocoa", 0)));
+        assert!(handlers()[block_state("wheat", 0) as usize].is_some());
+        assert!(handlers()[block_state("nether_wart", 0) as usize].is_some());
+        assert!(handlers()[block_state("cocoa", 0) as usize].is_some());
         let mut grid = Grid {
             light: 15,
             ..Grid::default()
@@ -2672,10 +2672,13 @@ mod tests {
             ),
             sapling,
         ] {
-            assert!(handlers().contains_key(&state), "no handler for {state}");
+            assert!(
+                handlers()[state as usize].is_some(),
+                "no handler for {state}"
+            );
         }
         assert!(
-            handlers().contains_key(&state("vine")),
+            handlers()[state("vine") as usize].is_some(),
             "vine random ticks are registered"
         );
         assert_eq!(
@@ -2740,7 +2743,10 @@ mod tests {
             assert_eq!(req.origin, [0, 64, 0]);
             assert_eq!(req.saplings, vec![([0, 64, 0], s)]);
             assert!(allowed.contains(&req.feature), "{name}: {}", req.feature);
-            assert!(handlers().contains_key(&s), "handler missing for {name}");
+            assert!(
+                handlers()[s as usize].is_some(),
+                "handler missing for {name}"
+            );
         }
 
         // Flower nearby activates bee variants for oak, birch, and cherry.
