@@ -1504,9 +1504,19 @@ pub fn tick_full_with_scratch(
         let bbox = store.bbox(key);
         let fluid_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, false));
         let in_water = fluid_depth > 0.0;
-        if matches!(kind, MobKind::Zombie | MobKind::Husk) && bbox.is_some() {
-            let mut converted = false;
-            if let Some(state) = mob::state_mut(store, key) {
+        let mut lay_egg: Option<Option<u8>> = None;
+        let mut converted = false;
+        let mut love_heart = false;
+        let mut is_silverfish_idle = false;
+        let mut silverfish_timer = 0u8;
+        if kind.is_animal() {
+            crate::breed::tick_age(store, key);
+        }
+        {
+            let Some(state) = mob::state_mut(store, key) else {
+                continue;
+            };
+            if matches!(kind, MobKind::Zombie | MobKind::Husk) && bbox.is_some() {
                 if in_water {
                     state.in_water_time = state.in_water_time.saturating_add(1);
                     if state.in_water_time == DROWNED_CONVERSION_TICKS {
@@ -1516,64 +1526,19 @@ pub fn tick_full_with_scratch(
                     state.in_water_time = state.in_water_time.saturating_sub(2);
                 }
             }
-            if converted {
-                events.push(MobEvent::DrownedConvert { key });
-            }
-        }
-        if is_water_animal(kind) {
-            tick_water_animal_air(store, key, in_water);
-        }
-        if kind.is_animal() {
-            crate::breed::tick_age(store, key);
             // Vanilla `Chicken.aiStep`: an adult lays an egg every 6000 to 11999 ticks.
-            if kind == MobKind::Chicken {
-                let mut lay = false;
-                let mut egg_variant = None;
-                if let Some(state) = mob::state_mut(store, key)
-                    && state.age >= 0
-                    && !state.is_chicken_jockey
-                {
-                    state.egg_time = state.egg_time.saturating_sub(1);
-                    if state.egg_time == 0 {
-                        state.egg_time =
-                            mob::CHICKEN_EGG_MIN + rng.next_int(mob::CHICKEN_EGG_SPAN) as u32;
-                        lay = true;
-                        egg_variant = state.variant;
-                    }
-                }
-                if lay && let Some(at) = store.pos(key) {
-                    events.push(MobEvent::LayEgg {
-                        at,
-                        variant: egg_variant,
-                    });
+            if kind == MobKind::Chicken && state.age >= 0 && !state.is_chicken_jockey {
+                state.egg_time = state.egg_time.saturating_sub(1);
+                if state.egg_time == 0 {
+                    state.egg_time =
+                        mob::CHICKEN_EGG_MIN + rng.next_int(mob::CHICKEN_EGG_SPAN) as u32;
+                    lay_egg = Some(state.variant);
                 }
             }
             // Vanilla `Animal.aiStep`: hearts every half second while in love (event 18).
-            if mob::state(store, key).is_some_and(|s| s.love > 0 && s.love % 10 == 0) {
-                events.push(MobEvent::Status { key, status: 18 });
+            if kind.is_animal() && state.love > 0 && state.love % 10 == 0 {
+                love_heart = true;
             }
-        }
-        if kind == MobKind::EnderDragon {
-            crate::dragon::fly(store, key, players, rng, &mut events);
-            continue;
-        }
-        let mut directed = false;
-        let mut eating = false;
-        let mut blaze_hover_up = false;
-        let start = store.pos(key).unwrap_or_default();
-        let flags = store.flags(key).unwrap_or_default();
-        let was_on_ground = flags.has(Flags::ON_GROUND);
-        let mut walking = None;
-        // Body yaw when it differs from the walking direction (a strafing archer faces its target).
-        let mut body_yaw: Option<f32> = None;
-        let mut look = None;
-        let mut speed = 1.0;
-        let mut flying_to: Option<f64> = None;
-
-        {
-            let Some(state) = mob::state_mut(store, key) else {
-                continue;
-            };
             state.attack_cooldown = state.attack_cooldown.saturating_sub(1);
             state.bow_timer = state.bow_timer.saturating_sub(1);
             state.panic = state.panic.saturating_sub(1);
@@ -1595,20 +1560,56 @@ pub fn tick_full_with_scratch(
                     state.target = None;
                 }
             }
-        }
-        if kind == MobKind::Silverfish {
-            let (timer, idle) =
-                mob::state(store, key).map_or((0, false), |s| (s.friend_timer, s.target.is_none()));
-            if timer > 0 {
-                if let Some(state) = mob::state_mut(store, key) {
+            if kind == MobKind::Silverfish {
+                silverfish_timer = state.friend_timer;
+                is_silverfish_idle = state.target.is_none();
+                if state.friend_timer > 0 {
                     state.friend_timer -= 1;
                 }
-                if timer == 1 {
+            }
+        }
+        if converted {
+            events.push(MobEvent::DrownedConvert { key });
+        }
+        if is_water_animal(kind) {
+            tick_water_animal_air(store, key, in_water);
+        }
+        if let Some(egg_variant) = lay_egg
+            && let Some(at) = store.pos(key)
+        {
+            events.push(MobEvent::LayEgg {
+                at,
+                variant: egg_variant,
+            });
+        }
+        if love_heart {
+            events.push(MobEvent::Status { key, status: 18 });
+        }
+        if kind == MobKind::EnderDragon {
+            crate::dragon::fly(store, key, players, rng, &mut events);
+            continue;
+        }
+        let mut directed = false;
+        let mut eating = false;
+        let mut blaze_hover_up = false;
+        let start = store.pos(key).unwrap_or_default();
+        let flags = store.flags(key).unwrap_or_default();
+        let was_on_ground = flags.has(Flags::ON_GROUND);
+        let mut walking = None;
+        // Body yaw when it differs from the walking direction (a strafing archer faces its target).
+        let mut body_yaw: Option<f32> = None;
+        let mut look = None;
+        let mut speed = 1.0;
+        let mut flying_to: Option<f64> = None;
+
+        if kind == MobKind::Silverfish {
+            if silverfish_timer > 0 {
+                if silverfish_timer == 1 {
                     events.push(MobEvent::SilverfishWake {
                         center: store.pos(key).unwrap_or_default(),
                     });
                 }
-            } else if *griefing && idle && rng.next_int(10) == 0 {
+            } else if *griefing && is_silverfish_idle && rng.next_int(10) == 0 {
                 // `SilverfishMergeWithStoneGoal.canUse`: look at one random neighbouring block.
                 let at = store.pos(key).unwrap_or_default();
                 let (dx, dy, dz) = [
@@ -5102,13 +5103,18 @@ pub fn tick_full_with_scratch(
             } else {
                 kind.movement_speed() * speed
             };
+            let grounded = was_on_ground && !in_water && !kind.is_aquatic();
+            let legacy = kind.is_aquatic() || flying_to.is_some() || is_flyer(kind);
+            let friction = if grounded && !legacy {
+                ground_friction_at(blocks, start)
+            } else {
+                0.6
+            };
             let acceleration = walk_acceleration(
-                move_speed,
-                was_on_ground && !in_water && !kind.is_aquatic(),
-                ground_friction_at(blocks, start),
+                move_speed, grounded, friction,
                 // Swimmers and flyers have their own move controls, modelled by the old
                 // linear push; walkers that are airborne or swimming get the flying speed.
-                kind.is_aquatic() || flying_to.is_some() || is_flyer(kind),
+                legacy,
             );
             let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
             vel.x -= sin * acceleration;
@@ -5218,9 +5224,12 @@ pub fn tick_full_with_scratch(
         }
         // `SlimeBlock.fallOn` suppresses fall damage; the rebound itself is
         // `physics::landing_restitution` inside the move.
+        static SLIME_BLOCK: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+        let slime_block = *SLIME_BLOCK
+            .get_or_init(|| ferrite_data::blocks::default_state("minecraft:slime_block"));
         let end = store.pos(key).unwrap_or_default();
         let on_slime_block = on_ground
-            && ferrite_data::blocks::default_state("minecraft:slime_block").is_some_and(|slime| {
+            && slime_block.is_some_and(|slime| {
                 blocks.block_state(
                     end.x.floor() as i32,
                     (end.y - 0.2).floor() as i32,

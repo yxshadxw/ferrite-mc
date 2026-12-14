@@ -8989,6 +8989,9 @@ impl Region {
         water_conversion: bool,
         lava_conversion: bool,
     ) {
+        if self.updates.is_empty() && self.fluid_ticks.advance_if_idle() {
+            return;
+        }
         // Ticks parked in a chunk that was frozen run again once a player is close enough.
         {
             let ticking = &self.ticking;

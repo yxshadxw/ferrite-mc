@@ -185,6 +185,28 @@ impl FluidTicks {
     pub fn advance(&mut self, world: &mut impl FluidWorld) {
         self.run_until(world, self.now.saturating_add(1));
     }
+    /// Advances `now` by one tick without touching `world` if no ticks are parked or due
+    /// in `now..=now+1`. Returns `true` when skipped.
+    pub fn advance_if_idle(&mut self) -> bool {
+        if !self.parked.is_empty() {
+            return false;
+        }
+        let t0 = self.now;
+        let t1 = t0.saturating_add(1);
+        let mask = (1u64 << (t0 & 63)) | (1u64 << (t1 & 63));
+        if self.wheel_mask & mask != 0 {
+            return false;
+        }
+        if self
+            .queue
+            .peek()
+            .is_some_and(|&Reverse((due, _, _))| due <= t1)
+        {
+            return false;
+        }
+        self.now = t1;
+        true
+    }
     /// Processes due work in due-time then insertion order; later work remains queued.
     pub fn run_until(&mut self, world: &mut impl FluidWorld, tick: u64) {
         assert!(tick >= self.now, "cannot rewind fluid ticks");
