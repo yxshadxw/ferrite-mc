@@ -1698,7 +1698,10 @@ fn track_slice_with<S: std::hash::BuildHasher>(
         if viewers.is_empty() && !data.tracker.has_any_seen() {
             continue;
         }
-        crate::mob::sync_state_metadata(data);
+        let mut synced_meta = data.tracker.has_any_seen();
+        if synced_meta {
+            crate::mob::sync_state_metadata(data);
+        }
         let state = &mut data.tracker;
         if !state.started {
             state.started = true;
@@ -1920,6 +1923,10 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                     let stopped_w = old_w & !new_w;
                     if started_w != 0 {
                         let pkts = pairing_packets.get_or_insert_with(|| {
+                            if !synced_meta {
+                                crate::mob::sync_state_metadata(data);
+                                synced_meta = true;
+                            }
                             build_pairing_packets(data, pos, pkt_buf, paired_equipment)
                         });
                         let mut sm = started_w;

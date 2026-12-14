@@ -143,6 +143,23 @@ pub(super) struct RegionFluidWorld<'a, H = std::collections::hash_map::RandomSta
     /// distance); `None` means every held chunk ticks.
     block_ticking: Option<&'a FxSet<ChunkPos>>,
 }
+impl<H> RegionFluidWorld<'_, H> {
+    pub(super) fn recycle_cache(&mut self) {
+        let mut cache = std::mem::take(self.chunks.get_mut());
+        cache.clear();
+        FLUID_CHUNK_CACHE_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(cache);
+            }
+        });
+    }
+}
+
+thread_local! {
+    static FLUID_CHUNK_CACHE_POOL: RefCell<Vec<ChunkReadCache>> = const { RefCell::new(Vec::new()) };
+}
+
 impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
     pub fn new(
         source: &'a AnvilChunkSource,
@@ -158,11 +175,14 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
         water_conversion: bool,
         lava_conversion: bool,
     ) -> Self {
+        let cache = FLUID_CHUNK_CACHE_POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
         Self {
             source,
             held,
             tracking,
-            chunks: RefCell::new(ChunkReadCache::default()),
+            chunks: RefCell::new(cache),
             water_conversion,
             lava_conversion,
             spread_vines: true,
@@ -205,6 +225,7 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
                 tracing::warn!(%error, "deferred fluid chunk re-encode failed");
             }
         }
+        self.recycle_cache();
         let batches = std::mem::take(&mut self.chunk_batches);
         if batches.is_empty() {
             return;
@@ -213,18 +234,24 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
         if let Some(encoder) = self.source.shared_encoder_if_configured() {
             // Encode all per-chunk batches before acquiring the global tracking mutex so lock
             // hold time is strictly bounded to channel sends.
-            let mut framed_buf = Vec::new();
-            let mut encoded = Vec::with_capacity(batches.len());
-            for (chunk, batch) in batches {
-                if batch.packets.is_empty() {
-                    continue;
-                }
-                framed_buf.clear();
-                for pkt in &batch.packets {
-                    encoder.encode(pkt, &mut framed_buf);
-                }
-                encoded.push((chunk, Arc::from(framed_buf.as_slice())));
+            thread_local! {
+                static FRAMED_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
             }
+            let mut encoded = FRAMED_SCRATCH.with(|cell| {
+                let mut framed_buf = cell.borrow_mut();
+                let mut encoded = Vec::with_capacity(batches.len());
+                for (chunk, batch) in batches {
+                    if batch.packets.is_empty() {
+                        continue;
+                    }
+                    framed_buf.clear();
+                    for pkt in &batch.packets {
+                        encoder.encode(pkt, &mut framed_buf);
+                    }
+                    encoded.push((chunk, Arc::from(framed_buf.as_slice())));
+                }
+                encoded
+            });
             if encoded.is_empty() {
                 return;
             }

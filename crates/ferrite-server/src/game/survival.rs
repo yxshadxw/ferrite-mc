@@ -85,6 +85,8 @@ pub enum DamageKind {
     HotFloor,
     /// `DamageTypes.CAMPFIRE`: standing in a lit campfire or soul campfire.
     Campfire,
+    /// `DamageTypes.FALLING_ANVIL` / `FALLING_STALACTITE` / `FALLING_BLOCK`: damages helmet (25% reduction) and bypasses shields.
+    FallingBlock,
     /// `DamageTypes.GENERIC_KILL` (`/kill`): bypasses invulnerability and creative mode.
     GenericKill,
     /// `DamageTypes.GENERIC`: generic damage without a specific vanilla cause; armor applies.
@@ -153,13 +155,40 @@ impl DamageKind {
         )
     }
 
+    /// `DamageTypeTags.DAMAGES_HELMET`: falling anvil/stalactite/block damages the victim's
+    /// helmet and is reduced by 25% when a helmet is worn (`LivingEntity.hurtServer`).
+    pub fn damages_helmet(self) -> bool {
+        matches!(self, Self::FallingBlock)
+    }
+
+    /// `DamageTypeTags.BYPASSES_WOLF_ARMOR`: damage types that ignore wolf armor absorption.
+    #[allow(dead_code)]
+    pub fn bypasses_wolf_armor(self) -> bool {
+        matches!(
+            self,
+            Self::Void
+                | Self::GenericKill
+                | Self::Drown
+                | Self::Freeze
+                | Self::InWall
+                | Self::Magic
+                | Self::Starve
+                | Self::Wither
+        )
+    }
+
     /// `DamageTypeTags.BYPASSES_SHIELD`: environmental/magic/bypassing-armor damage types that a
     /// raised shield cannot block (vanilla 26.3 `#minecraft:bypasses_shield`).
     pub fn bypasses_shield(self) -> bool {
         self.bypasses_armor()
             || matches!(
                 self,
-                Self::Cactus | Self::Campfire | Self::HotFloor | Self::Lava | Self::SweetBerryBush
+                Self::Cactus
+                    | Self::Campfire
+                    | Self::FallingBlock
+                    | Self::HotFloor
+                    | Self::Lava
+                    | Self::SweetBerryBush
             )
     }
 
@@ -205,6 +234,7 @@ impl DamageKind {
             Self::SweetBerryBush => "death.attack.sweetBerryBush",
             Self::HotFloor => "death.attack.hotFloor",
             Self::Campfire => "death.attack.inFire",
+            Self::FallingBlock => "death.attack.anvil",
             Self::GenericKill => "death.attack.genericKill",
             Self::Generic => "death.attack.generic",
         }
@@ -232,6 +262,7 @@ impl DamageKind {
             Self::SweetBerryBush => format!("{name} was poked to death by a sweet berry bush"),
             Self::HotFloor => format!("{name} discovered the floor was lava"),
             Self::Campfire => format!("{name} went up in flames"),
+            Self::FallingBlock => format!("{name} was squashed by a falling anvil"),
             Self::GenericKill => format!("{name} was killed"),
             Self::Generic => format!("{name} died"),
         }
@@ -1385,5 +1416,12 @@ mod tests {
         assert!(!DamageKind::SonicBoom.no_knockback());
         assert!(DamageKind::Explosion.no_knockback());
         assert!(!DamageKind::Mob.no_knockback());
+        // Vanilla `#minecraft:damages_helmet` & `#minecraft:bypasses_wolf_armor`
+        assert!(DamageKind::FallingBlock.damages_helmet());
+        assert!(DamageKind::FallingBlock.bypasses_shield());
+        assert!(!DamageKind::FallingBlock.bypasses_armor());
+        assert!(DamageKind::Drown.bypasses_wolf_armor());
+        assert!(DamageKind::Wither.bypasses_wolf_armor());
+        assert!(!DamageKind::Mob.bypasses_wolf_armor());
     }
 }

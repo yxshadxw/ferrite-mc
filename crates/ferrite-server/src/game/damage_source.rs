@@ -773,7 +773,7 @@ mod tests {
             if ferrite_data::tags::contains("damage_type", "bypasses_shield", id)
                 && !matches!(
                     id.strip_prefix("minecraft:").unwrap_or(id),
-                    "dry_out" | "falling_anvil" | "falling_stalactite" | "lightning_bolt"
+                    "dry_out" | "lightning_bolt"
                 )
             {
                 assert!(

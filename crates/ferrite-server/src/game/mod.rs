@@ -6116,13 +6116,12 @@ fn damage_kind(key: &str) -> survival::DamageKind {
         "fall" | "ender_pearl" | "stalagmite" => K::Fall,
         "drown" => K::Drown,
         "lava" => K::Lava,
-        "on_fire" | "in_fire" | "sulfur_cube_hot" | "fireball" | "unattributed_fireball" => {
-            K::Fire
-        }
+        "on_fire" | "in_fire" | "sulfur_cube_hot" | "fireball" | "unattributed_fireball" => K::Fire,
         "campfire" => K::Campfire,
         "hot_floor" => K::HotFloor,
         "cactus" => K::Cactus,
         "sweet_berry_bush" => K::SweetBerryBush,
+        "falling_anvil" | "falling_block" | "falling_stalactite" => K::FallingBlock,
         "out_of_world" => K::Void,
         "starve" => K::Starve,
         "magic" | "indirect_magic" | "dragon_breath" => K::Magic,

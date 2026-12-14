@@ -70,6 +70,7 @@ fn damage_kind_registry_key(kind: DamageKind) -> &'static str {
         DamageKind::SweetBerryBush => "sweet_berry_bush",
         DamageKind::HotFloor => "hot_floor",
         DamageKind::Campfire => "campfire",
+        DamageKind::FallingBlock => "falling_anvil",
         DamageKind::GenericKill => "generic_kill",
         DamageKind::Generic => "generic",
     }
@@ -2370,6 +2371,7 @@ pub(super) fn damage_cause(kind: DamageKind) -> &'static str {
         DamageKind::SweetBerryBush => "CONTACT",
         DamageKind::HotFloor => "HOT_FLOOR",
         DamageKind::Campfire => "FIRE",
+        DamageKind::FallingBlock => "FALLING_BLOCK",
         DamageKind::GenericKill => "KILL",
         DamageKind::Generic => "CUSTOM",
     }
@@ -4651,7 +4653,17 @@ impl Player {
         }
         // `LivingEntity.getDamageAfterArmorAbsorb`: armor defense + toughness when not bypassed,
         // followed by Resistance potion and Protection enchantments (`getDamageAfterMagicAbsorb`).
+        // `LivingEntity.hurtServer` (`#minecraft:damages_helmet`): a worn helmet absorbs 25% of
+        // falling anvil/block/stalactite damage and takes extra durability wear.
         let raw_amount = amount;
+        let amount =
+            if kind.damages_helmet() && !self.inventory.get(ferrite_inventory::HEAD).is_empty() {
+                let helmet_wear = ((raw_amount * 4.0) + (raw_amount * 1.0)).floor().max(1.0) as i32;
+                self.wear_slot_by(ferrite_inventory::HEAD, helmet_wear, true);
+                amount * 0.75
+            } else {
+                amount
+            };
         let armor = combat::armor_stats(&[
             self.inventory.get(ferrite_inventory::FEET),
             self.inventory.get(ferrite_inventory::LEGS),
