@@ -1928,6 +1928,8 @@ pub struct Region {
     /// Cached block entity positions in held chunks, refreshed only when `source.block_entity_rev()`
     /// or `held_epoch` changes. Eliminates repeated per-tick held-chunk scans.
     block_entity_cache: TickBlockEntityCache,
+    /// Cached `(rev, chunks)` of chunks containing pressure plates, synced from `AnvilChunkSource`.
+    cached_plate_chunks: (u64, FxSet<(i32, i32)>),
     /// The mob whose blast is being applied, named in the death message of a player it kills.
     explosion_source: Option<Uuid>,
 }
@@ -2125,6 +2127,7 @@ impl RegionData for Region {
             scratch_mob_falling: Vec::new(),
             ai_scratch: ai::AiScratch::default(),
             block_entity_cache: TickBlockEntityCache::default(),
+            cached_plate_chunks: (0, FxSet::default()),
         };
         // Facts follow the entities into the new region. Otherwise the old region's next tick
         // would remove the new region's entries from the shared registry.
@@ -4658,17 +4661,24 @@ impl Player {
         } else {
             combat::damage_after_armor(amount, armor.defense, armor.toughness)
         };
-        let amount = if kind.bypasses_resistance() {
+        let amount = if kind.bypasses_effects() {
             amount
         } else {
-            let reduction = self.effects.attributes().damage_reduction as f32;
-            let after_res = (amount * (1.0 - reduction)).max(0.0);
-            let extra_epf = match kind {
-                DamageKind::Fire | DamageKind::Lava | DamageKind::Fireball => armor.epf_fire,
-                DamageKind::Explosion => armor.epf_blast,
-                DamageKind::Arrow => armor.epf_projectile,
-                DamageKind::Fall => armor.epf_fall,
-                _ => 0,
+            let after_res = if kind.bypasses_resistance() {
+                amount
+            } else {
+                let reduction = self.effects.attributes().damage_reduction as f32;
+                (amount * (1.0 - reduction)).max(0.0)
+            };
+            let extra_epf = if kind.is_fire() {
+                armor.epf_fire
+            } else {
+                match kind {
+                    DamageKind::Explosion => armor.epf_blast,
+                    DamageKind::Arrow => armor.epf_projectile,
+                    DamageKind::Fall => armor.epf_fall,
+                    _ => 0,
+                }
             };
             combat::damage_after_protection(after_res, armor.epf_generic + extra_epf)
         };
@@ -5049,18 +5059,12 @@ impl Player {
         if water_breathing {
             self.survival.air = super::survival::MAX_AIR;
         }
-        let armor_slots = [
-            self.inventory.get(ferrite_inventory::FEET),
-            self.inventory.get(ferrite_inventory::LEGS),
-            self.inventory.get(ferrite_inventory::CHEST),
-            self.inventory.get(ferrite_inventory::HEAD),
-        ];
-        // Respiration is a `head` enchantment and frost walker a `feet` one; both helpers return
-        // 0 for an empty slot. The leather scan only runs when something is worn.
-        let respiration = combat::respiration_level(self.inventory.get(ferrite_inventory::HEAD));
-        let frost_walker = combat::frost_walker_level(self.inventory.get(ferrite_inventory::FEET));
-        let wearing_leather = armor_slots.iter().any(|stack| !stack.is_empty())
-            && combat::is_wearing_leather_armor(&armor_slots);
+        let feet_slot = self.inventory.get(ferrite_inventory::FEET);
+        let frost_walker = if self.ground && !feet_slot.is_empty() {
+            combat::frost_walker_level(feet_slot)
+        } else {
+            0
+        };
         self.survival.shrieker_cooldown = self.survival.shrieker_cooldown.saturating_sub(1);
         // `tick_effects()` below calls `self.refresh_attributes()` if effects expire/change;
         // call `refresh_attributes` once per tick only when inventory/effects/base changed.
@@ -5075,13 +5079,25 @@ impl Player {
                 *POWDER_SNOW.get_or_init(|| ferrite_data::blocks::default_state("powder_snow"));
             ps.is_some_and(|id| feet_state == id || eye_state == id)
         };
-        if in_powder_snow && !wearing_leather && matches!(self.gamemode, 0 | 2) {
-            self.survival.freeze_ticks = (self.survival.freeze_ticks + 1).min(140);
-            if self.survival.freeze_ticks >= 140
-                && rules.freeze_damage
-                && (self.survival.freeze_ticks % 40 == 20)
-            {
-                self.hurt(DamageKind::Freeze, 1.0);
+        if in_powder_snow && matches!(self.gamemode, 0 | 2) {
+            let armor_slots = [
+                self.inventory.get(ferrite_inventory::FEET),
+                self.inventory.get(ferrite_inventory::LEGS),
+                self.inventory.get(ferrite_inventory::CHEST),
+                self.inventory.get(ferrite_inventory::HEAD),
+            ];
+            let wearing_leather = armor_slots.iter().any(|stack| !stack.is_empty())
+                && combat::is_wearing_leather_armor(&armor_slots);
+            if !wearing_leather {
+                self.survival.freeze_ticks = (self.survival.freeze_ticks + 1).min(140);
+                if self.survival.freeze_ticks >= 140
+                    && rules.freeze_damage
+                    && (self.survival.freeze_ticks % 40 == 20)
+                {
+                    self.hurt(DamageKind::Freeze, 1.0);
+                }
+            } else {
+                self.survival.freeze_ticks = (self.survival.freeze_ticks - 2).max(0);
             }
         } else {
             self.survival.freeze_ticks = (self.survival.freeze_ticks - 2).max(0);
@@ -5159,12 +5175,16 @@ impl Player {
             self.survival.sprinting,
         );
         // `Respiration`: slows underwater air drain by a factor of `1 / (level + 1)`.
-        if eye_fluid == ferrite_fluid::FluidKind::Water
-            && respiration > 0
-            && self.survival.air < air_before
-            && (air_before.rem_euclid(respiration + 1) != 0)
-        {
-            self.survival.air = air_before;
+        if eye_fluid == ferrite_fluid::FluidKind::Water && self.survival.air < air_before {
+            let head_slot = self.inventory.get(ferrite_inventory::HEAD);
+            let respiration = if head_slot.is_empty() {
+                0
+            } else {
+                combat::respiration_level(head_slot)
+            };
+            if respiration > 0 && (air_before.rem_euclid(respiration + 1) != 0) {
+                self.survival.air = air_before;
+            }
         }
         // Vanilla `Entity.DATA_SHARED_FLAGS_ID` (index 0) and `DATA_TICKS_FROZEN` (index 7):
         // sync fire overlay, sneak/sprint/glide flags, and powder-snow freeze border when changed.
@@ -11114,9 +11134,35 @@ impl Region {
                 super::drops::mob_drops_caused(kind, &mut self.rng, killer, burning, &facts, &cause)
             };
             // `LivingEntity.dropExperience`: a mob a player hurt in the last five seconds drops
-            // its `xpReward` as orbs while `mob_drops` is on.
+            // its `xpReward` (plus vanilla equipment/chicken-jockey bonuses) as orbs while
+            // `mob_drops` is on.
             if killer.is_some() && mob_drops_enabled {
-                let reward = experience::mob_reward(kind, baby, cube_size, &mut self.rng);
+                let is_chicken_jockey =
+                    mob::state(&self.entities, key).is_some_and(|state| state.is_chicken_jockey);
+                let equipment_slots = [
+                    ferrite_entity::EquipmentSlot::MainHand,
+                    ferrite_entity::EquipmentSlot::OffHand,
+                    ferrite_entity::EquipmentSlot::Feet,
+                    ferrite_entity::EquipmentSlot::Legs,
+                    ferrite_entity::EquipmentSlot::Chest,
+                    ferrite_entity::EquipmentSlot::Head,
+                ]
+                .into_iter()
+                .filter(|&slot| {
+                    mob::equipment_stack(&self.entities, key, slot)
+                        .is_some_and(|stack| !stack.is_empty())
+                        && mob::drop_chance(&self.entities, key, slot)
+                            .is_some_and(|chance| chance <= 1.0)
+                })
+                .count();
+                let reward = experience::mob_reward_with_equipment(
+                    kind,
+                    baby,
+                    cube_size,
+                    is_chicken_jockey,
+                    equipment_slots,
+                    &mut self.rng,
+                );
                 for orb in experience::award(pos, reward) {
                     self.entities.insert(orb);
                 }
@@ -19847,28 +19893,39 @@ impl Region {
             && (!has_item_frame || item_frame_outputs(&self.entities).is_empty())
         {
             self.moving_pistons.advance();
-            let mut probe = std::mem::take(&mut self.scratch_redstone_probe);
-            self.fill_redstone_probe(&mut probe);
-            let held = &self.held_chunks;
-            let mut last_chunk = (i32::MIN, i32::MIN, false);
-            let mut read_owned = |pos: [i32; 3]| {
-                let cx = pos[0].div_euclid(16);
-                let cz = pos[2].div_euclid(16);
-                let owned = if last_chunk.0 == cx && last_chunk.1 == cz {
-                    last_chunk.2
-                } else {
-                    let ok = held.contains_key(&ChunkPos(cx, cz));
-                    last_chunk = (cx, cz, ok);
-                    ok
-                };
-                if !owned {
-                    return None;
+            let plate_rev = source.plate_chunks_rev();
+            if plate_rev != 0 {
+                if self.cached_plate_chunks.0 != plate_rev {
+                    source.copy_plate_chunks_into(&mut self.cached_plate_chunks.1);
+                    self.cached_plate_chunks.0 = plate_rev;
                 }
-                blocks.block_state(pos[0], pos[1], pos[2])
-            };
-            self.redstone
-                .probe_plates(&mut read_owned, probe.iter().copied());
-            self.scratch_redstone_probe = probe;
+                if !self.cached_plate_chunks.1.is_empty() {
+                    let mut probe = std::mem::take(&mut self.scratch_redstone_probe);
+                    self.fill_redstone_probe(&mut probe);
+                    let held = &self.held_chunks;
+                    let plate_chunks = &self.cached_plate_chunks.1;
+                    let mut last_chunk = (i32::MIN, i32::MIN, false);
+                    let mut read_owned = |pos: [i32; 3]| {
+                        let cx = pos[0].div_euclid(16);
+                        let cz = pos[2].div_euclid(16);
+                        let owned = if last_chunk.0 == cx && last_chunk.1 == cz {
+                            last_chunk.2
+                        } else {
+                            let ok = plate_chunks.contains(&(cx, cz))
+                                && held.contains_key(&ChunkPos(cx, cz));
+                            last_chunk = (cx, cz, ok);
+                            ok
+                        };
+                        if !owned {
+                            return None;
+                        }
+                        blocks.block_state(pos[0], pos[1], pos[2])
+                    };
+                    self.redstone
+                        .probe_plates(&mut read_owned, probe.iter().copied());
+                    self.scratch_redstone_probe = probe;
+                }
+            }
             if self.redstone.is_idle() {
                 self.redstone.advance_idle_clock();
                 return;
@@ -21881,7 +21938,8 @@ impl Region {
                 &encoder,
                 &mut |vi, _viewer, buf| {
                     if !buf.is_empty() {
-                        let _ = outbound_senders[vi].send(Outbound::FramedBytes(buf.clone()));
+                        let _ =
+                            outbound_senders[vi].send(Outbound::FramedBytes(std::mem::take(buf)));
                     }
                 },
                 &mut |viewer, pkt| {
@@ -22456,7 +22514,9 @@ impl Region {
         stage!("buttons-and-block-updates");
         // Vanilla `ButtonBlock` scheduled release ticks.
         let mut button_changed = Vec::new();
-        if let Some(source) = ctx.source.as_deref() {
+        if self.buttons.is_empty() {
+            self.buttons.advance_clock();
+        } else if let Some(source) = ctx.source.as_deref() {
             let mut world =
                 super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
                     .with_ticking(&self.ticking);
@@ -22481,31 +22541,40 @@ impl Region {
         // unlocking/ejecting timers. Only vaults in chunks this region holds are ticked.
         let mut vault_changed = Vec::new();
         if let Some(source) = ctx.source.as_deref() {
-            self.vaults.discover(source, &self.held_chunks);
+            if self.block_entity_cache.source_rev != source.block_entity_rev()
+                || self.block_entity_cache.held_epoch != self.held_epoch
+            {
+                self.vaults.discover(source, &self.held_chunks);
+            }
             if !changed.is_empty() {
                 self.vaults
                     .blocks_changed(source, &changed, &self.held_chunks);
             }
-            let mut players = std::mem::take(&mut self.scratch_vault_players);
-            players.clear();
-            players.extend(self.players.values().map(|p| super::vault::VaultPlayer {
-                pos: p.pos,
-                spectator: p.gamemode == 3,
-            }));
-            let vault_updates = self.vaults.tick_with_delivered(
-                source,
-                &players,
-                &self.held_chunks,
-                &self.ticking,
-                |token| {
-                    self.entities.keys().iter().any(|&key| {
-                        self.entities
-                            .data(key)
-                            .is_some_and(|data| data.uuid == token)
-                    })
-                },
-            );
-            self.scratch_vault_players = players;
+            let vault_updates = if self.vaults.is_empty() {
+                Vec::new()
+            } else {
+                let mut players = std::mem::take(&mut self.scratch_vault_players);
+                players.clear();
+                players.extend(self.players.values().map(|p| super::vault::VaultPlayer {
+                    pos: p.pos,
+                    spectator: p.gamemode == 3,
+                }));
+                let updates = self.vaults.tick_with_delivered(
+                    source,
+                    &players,
+                    &self.held_chunks,
+                    &self.ticking,
+                    |token| {
+                        self.entities.keys().iter().any(|&key| {
+                            self.entities
+                                .data(key)
+                                .is_some_and(|data| data.uuid == token)
+                        })
+                    },
+                );
+                self.scratch_vault_players = players;
+                updates
+            };
             for update in vault_updates {
                 let super::vault::VaultUpdate {
                     pos,
@@ -22680,9 +22749,10 @@ impl Region {
             mut has_dolphin,
             mut has_dragon,
             mut has_wither,
+            mut has_horse,
         ) = (
             false, false, false, false, false, false, false, false, false, false, false, false,
-            false, false, false, false, false, false,
+            false, false, false, false, false, false, false,
         );
         if !self.entities.is_empty() {
             for data in self.entities.tracking_slices_mut().3.iter() {
@@ -22710,16 +22780,16 @@ impl Region {
                     .as_ref()
                     .is_some_and(|m| m.kind == MobKind::EnderDragon);
                 has_wither |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Wither);
+                has_horse |= data.mob.as_ref().is_some_and(|m| m.kind.is_equine());
             }
         }
         let pre_redstone_entities = self.entities.len();
         self.tick_redstone(ctx, &blocks, &mut changed, has_item_frame);
         self.tick_dispensers(ctx);
         self.tick_command_blocks(ctx, &changed);
-        let blocks = TickBlocks {
-            source: ctx.source.as_deref(),
-            seen: Default::default(),
-        };
+        if !changed.is_empty() || !remote.is_empty() {
+            blocks.seen.borrow_mut().clear();
+        }
         // `/tick freeze` stops every entity but players (vanilla `TickRateManager.isEntityFrozen`).
         if entities_run && (has_item || self.entities.len() != pre_redstone_entities) {
             item::tick_items(&mut self.entities, &blocks, &mut self.rng);
@@ -22811,7 +22881,9 @@ impl Region {
                         }
                     }
                 }
-                self.tick_horses(ctx);
+                if has_horse {
+                    self.tick_horses(ctx);
+                }
                 if has_villager {
                     self.sync_trades();
                 }
@@ -28989,6 +29061,7 @@ mod tests {
                 Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw.to_vec()).collect(),
                 Outbound::FramedBytes(_)
                 | Outbound::SharedFramedBytes(_)
+                | Outbound::SharedFramedBatch(_)
                 | Outbound::SharedFramedExclude { .. } => {
                     panic!("unexpected framed bytes")
                 }
@@ -29159,6 +29232,7 @@ mod tests {
             Outbound::SharedBatch(_) => panic!("unexpected shared batch"),
             Outbound::FramedBytes(_)
             | Outbound::SharedFramedBytes(_)
+            | Outbound::SharedFramedBatch(_)
             | Outbound::SharedFramedExclude { .. } => {
                 panic!("unexpected framed bytes")
             }

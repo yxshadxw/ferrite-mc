@@ -90,12 +90,13 @@ pub enum DamageKind {
 }
 
 impl DamageKind {
-    /// Whether armour points are ignored (`DamageTypeTags.BYPASSES_ARMOR`, plus explosions).
+    /// Whether armour points are ignored (`DamageTypeTags.BYPASSES_ARMOR`).
+    /// Vanilla 26.3 `explosion` / `player_explosion` are NOT in `#bypasses_armor`, so armor
+    /// points, toughness, and Blast Protection reduce explosion damage and wear armor durability.
     pub fn bypasses_armor(self) -> bool {
         matches!(
             self,
-            Self::Explosion
-                | Self::Fall
+            Self::Fall
                 | Self::Drown
                 | Self::Fire
                 | Self::Void
@@ -113,9 +114,19 @@ impl DamageKind {
         matches!(self, Self::Void | Self::GenericKill)
     }
 
-    /// `DamageTypeTags.IS_FIRE`: blocked by the fire resistance effect.
+    /// `DamageTypeTags.BYPASSES_EFFECTS`: starvation bypasses both Resistance and Protection
+    /// enchantments (`LivingEntity.getDamageAfterMagicAbsorb`).
+    pub fn bypasses_effects(self) -> bool {
+        matches!(self, Self::Starve)
+    }
+
+    /// `DamageTypeTags.IS_FIRE`: blocked by the fire resistance effect (vanilla 26.3 includes
+    /// `in_fire`, `campfire`, `on_fire`, `lava`, `hot_floor`, and `fireball`).
     pub fn is_fire(self) -> bool {
-        matches!(self, Self::Lava | Self::Fire | Self::Fireball)
+        matches!(
+            self,
+            Self::Lava | Self::Fire | Self::Fireball | Self::HotFloor | Self::Campfire
+        )
     }
 
     /// `DamageTypeTags.BYPASSES_INVULNERABILITY`: void damage and `/kill`.
@@ -1292,5 +1303,21 @@ mod tests {
         );
         // Invalid extract indices are rejected without corrupting the bundle.
         assert!(!survival.bundle_select(&bundle, 0));
+    }
+
+    #[test]
+    fn damage_type_tags_match_vanilla_26_3() {
+        // Vanilla `#minecraft:bypasses_armor` does NOT include explosions.
+        assert!(!DamageKind::Explosion.bypasses_armor());
+        // Vanilla `#minecraft:is_fire` includes hot_floor (magma) and campfire so Fire Resistance
+        // blocks both.
+        assert!(DamageKind::HotFloor.is_fire());
+        assert!(DamageKind::Campfire.is_fire());
+        assert!(DamageKind::Lava.is_fire());
+        assert!(DamageKind::Fire.is_fire());
+        assert!(DamageKind::Fireball.is_fire());
+        // Vanilla `#minecraft:bypasses_effects` contains `starve`.
+        assert!(DamageKind::Starve.bypasses_effects());
+        assert!(!DamageKind::Mob.bypasses_effects());
     }
 }

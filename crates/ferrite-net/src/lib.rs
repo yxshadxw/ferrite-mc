@@ -1562,6 +1562,9 @@ fn queue_body(bodies: &mut Vec<QueuedBody>, msg: game::Outbound, close: &mut Opt
         }
         game::Outbound::FramedBytes(bytes) => bodies.push(QueuedBody::Framed(bytes)),
         game::Outbound::SharedFramedBytes(bytes) => bodies.push(QueuedBody::SharedFramed(bytes)),
+        game::Outbound::SharedFramedBatch(chunks) => {
+            bodies.extend(chunks.into_iter().map(QueuedBody::SharedFramed));
+        }
         game::Outbound::SharedFramedExclude {
             bytes,
             skip_start,

@@ -949,27 +949,51 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
             std::mem::take(&mut state.done)
         };
         for w_batch in &mut completed {
-            for (vi, bytes) in w_batch
-                .per_viewer_framed
-                .iter_mut()
-                .take(viewers.len())
-                .enumerate()
-            {
-                if !bytes.is_empty() {
-                    per_viewer_framed[vi].extend_from_slice(bytes);
+            offline.append(&mut w_batch.offline);
+        }
+        for (vi, main_buf) in per_viewer_framed[..viewers.len()].iter_mut().enumerate() {
+            let mut total = main_buf.len();
+            let mut single_worker: Option<usize> = None;
+            let mut worker_count = 0usize;
+            for (wi, w_batch) in completed.iter().enumerate() {
+                if let Some(bytes) = w_batch.per_viewer_framed.get(vi)
+                    && !bytes.is_empty()
+                {
+                    total += bytes.len();
+                    single_worker = Some(wi);
+                    worker_count += 1;
                 }
             }
-            offline.append(&mut w_batch.offline);
+            if total == 0 {
+                continue;
+            }
+            if worker_count == 0 {
+                on_framed(vi, viewers[vi].key, main_buf);
+                main_buf.clear();
+            } else if main_buf.is_empty() && worker_count == 1 {
+                let buf = &mut completed[single_worker.unwrap()].per_viewer_framed[vi];
+                on_framed(vi, viewers[vi].key, buf);
+                buf.clear();
+            } else {
+                let mut merged = Vec::with_capacity(total);
+                if !main_buf.is_empty() {
+                    merged.extend_from_slice(main_buf);
+                    main_buf.clear();
+                }
+                for w_batch in &mut completed {
+                    if let Some(bytes) = w_batch.per_viewer_framed.get_mut(vi)
+                        && !bytes.is_empty()
+                    {
+                        merged.extend_from_slice(bytes);
+                        bytes.clear();
+                    }
+                }
+                on_framed(vi, viewers[vi].key, &mut merged);
+            }
         }
         {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.recycled.extend(completed);
-        }
-        for (vi, buf) in per_viewer_framed[..viewers.len()].iter_mut().enumerate() {
-            if !buf.is_empty() {
-                on_framed(vi, viewers[vi].key, buf);
-                buf.clear();
-            }
         }
         for (key, pkt) in offline.drain(..) {
             on_offline(key, &pkt);

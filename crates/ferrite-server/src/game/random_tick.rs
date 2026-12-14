@@ -181,6 +181,9 @@ fn can_stay(world: &dyn RandomWorld, p: Pos, grass: u32) -> bool {
     };
     let a = face(grass, grass_props, 3);
     let b = face(above, props, 2);
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
     let mut xs = vec![0.0, 1.0];
     let mut zs = vec![0.0, 1.0];
     for v in a.iter().chain(b) {
@@ -202,8 +205,21 @@ fn can_stay(world: &dyn RandomWorld, p: Pos, grass: u32) -> bool {
 }
 // Vanilla 26.3 SpreadingSnowyBlock.randomTick (older name: SpreadingSnowyDirtBlock).
 fn grass_tick(world: &mut dyn RandomWorld, p: Pos, state: u32, rng: &mut Rng) {
+    static DIRT_AND_GRASS: OnceLock<(u32, u32, u32)> = OnceLock::new();
+    let &(dirt, grass_dry, grass_snowy) = DIRT_AND_GRASS.get_or_init(|| {
+        let dirt = default_block("dirt");
+        let dry = u32::from(
+            ferrite_data::blocks::state_id("grass_block", &[("snowy", "false")])
+                .expect("grass state"),
+        );
+        let snowy = u32::from(
+            ferrite_data::blocks::state_id("grass_block", &[("snowy", "true")])
+                .expect("grass state"),
+        );
+        (dirt, dry, snowy)
+    });
     if !can_stay(world, p, state) {
-        world.set_block(p, default_block("dirt"));
+        world.set_block(p, dirt);
         return;
     }
     if world.brightness((p.0, p.1 + 1, p.2)) < 9 {
@@ -215,6 +231,9 @@ fn grass_tick(world: &mut dyn RandomWorld, p: Pos, state: u32, rng: &mut Rng) {
             p.1 + rng.next_int(5) - 3,
             p.2 + rng.next_int(3) - 1,
         );
+        if world.block(target) != dirt {
+            continue;
+        }
         let above = world.block((target.0, target.1 + 1, target.2));
         let water = matches!(
             ferrite_data::block_props::get(above as u16).fluid,
@@ -225,14 +244,9 @@ fn grass_tick(world: &mut dyn RandomWorld, p: Pos, state: u32, rng: &mut Rng) {
                 _
             ))
         );
-        if named(world.block(target), "dirt") && !water && can_stay(world, target, state) {
+        if !water && can_stay(world, target, state) {
             let snowy = named(above, "snow") || named(above, "snow_block");
-            let grass = ferrite_data::blocks::state_id(
-                "grass_block",
-                &[("snowy", if snowy { "true" } else { "false" })],
-            )
-            .expect("grass state");
-            world.set_block(target, u32::from(grass));
+            world.set_block(target, if snowy { grass_snowy } else { grass_dry });
         }
     }
 }
@@ -1893,99 +1907,103 @@ impl RandomTicks {
         );
         let mut turtle_eggs = Vec::new();
         let mut sections = Vec::with_capacity(24);
-        for chunk in held.keys() {
-            // Chunks outside the simulation distance are loaded but frozen.
-            if ticking.is_some_and(|ticking| !ticking.contains(chunk)) {
-                continue;
-            }
-            // Vanilla runs precipitation before the section tick loop, once per random-tick
-            // speed iteration, and independently of whether the chunk has ticking sections.
-            for _ in 0..speed {
-                if self.rng.next_int(48) == 0 {
-                    let index = self.rng.next_int(4096) as usize;
-                    tick_precipitation(
-                        &mut world,
-                        chunk.0 * 16 + (index & 15) as i32,
-                        chunk.1 * 16 + ((index >> 8) & 15) as i32,
-                    );
+        if speed > 0 {
+            for chunk in held.keys() {
+                // Chunks outside the simulation distance are loaded but frozen.
+                if ticking.is_some_and(|ticking| !ticking.contains(chunk)) {
+                    continue;
                 }
-            }
-            let Some(mut chunk_arc) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) else {
-                continue;
-            };
-            ticking_sections(&chunk_arc, &mut sections);
-            if sections.is_empty() {
-                continue;
-            }
-            let mut seen_gen = world.fluid.write_gen();
-            // Sample and dispatch immediately: handler RNG draws precede the next position draw.
-            let rng = std::cell::RefCell::new(&mut self.rng);
-            sample_positions(
-                &sections,
-                chunk.0,
-                chunk.1,
-                speed,
-                || rng.borrow_mut().next_int(4096) as usize,
-                |pos| {
-                    if world.fluid.write_gen() != seen_gen {
-                        if let Some(fresh) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) {
-                            chunk_arc = fresh;
+                // Vanilla runs precipitation before the section tick loop, once per random-tick
+                // speed iteration, and independently of whether the chunk has ticking sections.
+                for _ in 0..speed {
+                    if self.rng.next_int(48) == 0 {
+                        let index = self.rng.next_int(4096) as usize;
+                        tick_precipitation(
+                            &mut world,
+                            chunk.0 * 16 + (index & 15) as i32,
+                            chunk.1 * 16 + ((index >> 8) & 15) as i32,
+                        );
+                    }
+                }
+                let Some(mut chunk_arc) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) else {
+                    continue;
+                };
+                ticking_sections(&chunk_arc, &mut sections);
+                if sections.is_empty() {
+                    continue;
+                }
+                let mut seen_gen = world.fluid.write_gen();
+                // Sample and dispatch immediately: handler RNG draws precede the next position draw.
+                let rng = std::cell::RefCell::new(&mut self.rng);
+                sample_positions(
+                    &sections,
+                    chunk.0,
+                    chunk.1,
+                    speed,
+                    || rng.borrow_mut().next_int(4096) as usize,
+                    |pos| {
+                        if world.fluid.write_gen() != seen_gen {
+                            if let Some(fresh) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) {
+                                chunk_arc = fresh;
+                            }
+                            seen_gen = world.fluid.write_gen();
                         }
-                        seen_gen = world.fluid.write_gen();
-                    }
-                    let Some(state) =
-                        chunk_arc.block((pos.0 & 15) as u8, pos.1, (pos.2 & 15) as u8)
-                    else {
-                        return;
-                    };
-                    let Ok(id) = u16::try_from(state) else {
-                        return;
-                    };
-                    if usize::from(id) >= ferrite_data::block_props::STATE_COUNT {
-                        return;
-                    }
-                    let props = ferrite_data::block_props::get(id);
-                    if props.randomly_ticking && ferrite_entity::turtle::egg_props(id).is_some() {
-                        // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
-                        use ferrite_entity::turtle::HatchStep;
-                        match ferrite_entity::turtle::hatch_tick(
-                            id,
-                            &mut rng.borrow_mut(),
-                            turtle_hatch_chance,
+                        let Some(state) =
+                            chunk_arc.block((pos.0 & 15) as u8, pos.1, (pos.2 & 15) as u8)
+                        else {
+                            return;
+                        };
+                        let Ok(id) = u16::try_from(state) else {
+                            return;
+                        };
+                        if usize::from(id) >= ferrite_data::block_props::STATE_COUNT {
+                            return;
+                        }
+                        let props = ferrite_data::block_props::get(id);
+                        if props.randomly_ticking && ferrite_entity::turtle::egg_props(id).is_some()
+                        {
+                            // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
+                            use ferrite_entity::turtle::HatchStep;
+                            match ferrite_entity::turtle::hatch_tick(
+                                id,
+                                &mut rng.borrow_mut(),
+                                turtle_hatch_chance,
+                            ) {
+                                HatchStep::None => {}
+                                HatchStep::Cracked(next) => {
+                                    RandomWorld::set_block(&mut world, pos, u32::from(next));
+                                    turtle_eggs.push(TurtleEggEvent::Crack([pos.0, pos.1, pos.2]));
+                                }
+                                HatchStep::Hatched { eggs } => {
+                                    RandomWorld::set_block(&mut world, pos, 0);
+                                    turtle_eggs.push(TurtleEggEvent::Hatch {
+                                        at: [pos.0, pos.1, pos.2],
+                                        state: id,
+                                        eggs,
+                                    });
+                                }
+                            }
+                        } else if props.randomly_ticking
+                            && let Some(handler) =
+                                handlers().get(usize::from(id)).copied().flatten()
+                        {
+                            handler(&mut world, pos, state, &mut rng.borrow_mut());
+                        }
+                        // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
+                        if matches!(
+                            props.fluid,
+                            Some((
+                                ferrite_data::block_props::FluidKind::Lava
+                                    | ferrite_data::block_props::FluidKind::FlowingLava,
+                                _,
+                                _
+                            ))
                         ) {
-                            HatchStep::None => {}
-                            HatchStep::Cracked(next) => {
-                                RandomWorld::set_block(&mut world, pos, u32::from(next));
-                                turtle_eggs.push(TurtleEggEvent::Crack([pos.0, pos.1, pos.2]));
-                            }
-                            HatchStep::Hatched { eggs } => {
-                                RandomWorld::set_block(&mut world, pos, 0);
-                                turtle_eggs.push(TurtleEggEvent::Hatch {
-                                    at: [pos.0, pos.1, pos.2],
-                                    state: id,
-                                    eggs,
-                                });
-                            }
+                            lava_tick(&mut world, pos, &mut rng.borrow_mut(), fire);
                         }
-                    } else if props.randomly_ticking
-                        && let Some(handler) = handlers().get(usize::from(id)).copied().flatten()
-                    {
-                        handler(&mut world, pos, state, &mut rng.borrow_mut());
-                    }
-                    // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
-                    if matches!(
-                        props.fluid,
-                        Some((
-                            ferrite_data::block_props::FluidKind::Lava
-                                | ferrite_data::block_props::FluidKind::FlowingLava,
-                            _,
-                            _
-                        ))
-                    ) {
-                        lava_tick(&mut world, pos, &mut rng.borrow_mut(), fire);
-                    }
-                },
-            );
+                    },
+                );
+            }
         }
         let requests = std::mem::take(&mut world.tree_requests);
         world.fluid.flush_updates();

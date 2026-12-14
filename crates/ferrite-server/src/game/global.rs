@@ -265,8 +265,11 @@ struct TickInput {
     /// Outbound queues indexed by stable player `slot`. Kept out of [`TickPlayer`] so
     /// [`TickPlayer`] is `Copy` and `Vec::clone` / slot churn avoids cloning `OutboundSender`.
     senders: Vec<Option<OutboundSender>>,
-    grid: FxMap<(WorldId, i32, i32), Vec<usize>>,
-    grid_pool: Vec<Vec<usize>>,
+    /// Per-occupied-cell metadata (contiguous `ti_start..ti_end` in `players`, AABB, byte span
+    /// in `framed_moves_buf`, and dense slot bitmask for O(1) bulk-seen checks).
+    cells: Vec<CellInfo>,
+    cell_index: FxMap<(WorldId, i32, i32), usize>,
+    cell_mask_pool: Vec<Vec<u64>>,
     /// Maps stable player `slot` -> index into `players` (`u32::MAX` if not present).
     slot_to_ti: Vec<u32>,
     /// Observers whose pose or world changed since the previous pass; only they need a full
@@ -300,15 +303,77 @@ struct TickInput {
 }
 
 #[derive(Default)]
+struct CellInfo {
+    ti_start: usize,
+    ti_end: usize,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64,
+    byte_start: usize,
+    byte_end: usize,
+    mask_first_word: usize,
+    slot_mask: Vec<u64>,
+}
+
+#[inline]
+fn cell_all_seen(seen: &SeenSet, cell: &CellInfo, observer_slot: usize) -> bool {
+    let obs_word = observer_slot >> 6;
+    let obs_bit = 1u64 << (observer_slot & 63);
+    for (offset, &mask) in cell.slot_mask.iter().enumerate() {
+        let w = cell.mask_first_word + offset;
+        let required = if w == obs_word { mask & !obs_bit } else { mask };
+        if required != 0 {
+            let have = seen.words.get(w).copied().unwrap_or(0);
+            if (have & required) != required {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[inline]
+fn emit_framed_span(
+    buf_src: &[u8],
+    span_start: usize,
+    span_end: usize,
+    reserve_hint: usize,
+    run_start: &mut usize,
+    run_end: &mut usize,
+    framed_buf: &mut Vec<u8>,
+) {
+    if span_start >= span_end {
+        return;
+    }
+    if *run_end == span_start {
+        *run_end = span_end;
+    } else {
+        if *run_start < *run_end {
+            if framed_buf.is_empty() && reserve_hint > 0 {
+                framed_buf.reserve(reserve_hint);
+            }
+            framed_buf.extend_from_slice(&buf_src[*run_start..*run_end]);
+        }
+        *run_start = span_start;
+        *run_end = span_end;
+    }
+}
+
+#[derive(Default)]
 struct WorkerScratch {
     /// Cached `AddEntity` spawn packets indexed by `ti` (cleared each chunk).
     spawns: Vec<Option<Outbound>>,
     /// Reused per-observer buffer for entities that left tracking range this tick.
     removed_ids: Vec<VarInt>,
-    /// Cached 3x3 spatial-cell neighbor list for the last observer cell, avoiding 9 `FxHashMap`
-    /// lookups per observer when many players cluster in the same cell.
+    /// Cached 3x3 spatial-cell neighbor indices for the last observer cell, avoiding 9
+    /// `FxHashMap` lookups per observer when many players cluster in the same cell.
     last_cell: Option<(WorldId, i32, i32)>,
-    cell_near: Vec<usize>,
+    near_cells: [usize; 9],
+    near_cells_len: usize,
+    near_total_targets: usize,
     /// Per-observer generation stamp marking targets confirmed in-range during an
     /// `observer_dirty` pass so departed slots are pruned in O(words) via `tzcnt`.
     in_range_stamp: Vec<u32>,
@@ -555,7 +620,11 @@ fn run_tracking_chunk(
     scratch.spawns.clear();
     scratch.spawns.resize(n_players, None);
     scratch.last_cell = None;
-    scratch.cell_near.clear();
+    scratch.near_cells_len = 0;
+    scratch.near_total_targets = 0;
+    if scratch.in_range_stamp.len() < n_players {
+        scratch.in_range_stamp.resize(n_players, 0);
+    }
     let has_hidden = !input.hidden.is_empty();
     let has_framed = !input.framed_moves.is_empty();
     let full_scan = input.full_scan;
@@ -608,25 +677,29 @@ fn run_tracking_chunk(
 
         if !observer_dirty {
             // Static observer: only moved targets in the 3x3 cell neighbourhood can enter,
-            // leave, or move. Scanning every moving player made each observer check all
-            // movers, which is O(players) and reached ~1M distance tests per tick at 1,000
-            // bots. The cell neighbourhood is normally ~100 entries.
+            // leave, or move.
             let cell_key = cell_of(observer);
             if scratch.last_cell != Some(cell_key) {
                 scratch.last_cell = Some(cell_key);
-                scratch.cell_near.clear();
+                let mut len = 0usize;
+                let mut total = 0usize;
                 let (world_id, cx, cz) = cell_key;
                 for dx in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(near) = input.grid.get(&(world_id, cx + dx, cz + dz)) {
-                            scratch.cell_near.extend_from_slice(near);
+                        if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
+                            scratch.near_cells[len] = ci;
+                            len += 1;
+                            let c = &input.cells[ci];
+                            total += c.ti_end - c.ti_start;
                         }
                     }
                 }
-                scratch.cell_near.sort_unstable();
+                scratch.near_cells[..len].sort_unstable();
+                scratch.near_cells_len = len;
+                scratch.near_total_targets = total;
             }
             let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
-                seen.len().min(scratch.cell_near.len()) * 18
+                seen.len().min(scratch.near_total_targets) * 18
             } else {
                 0
             };
@@ -636,33 +709,71 @@ fn run_tracking_chunk(
             }
             scratch.in_range_epoch = if epoch == 0 { 1 } else { epoch };
             let epoch = scratch.in_range_epoch;
-            if scratch.in_range_stamp.len() < n_players {
-                scratch.in_range_stamp.resize(n_players, 0);
-            }
             let stamps = &mut scratch.in_range_stamp;
-            for &ti in &scratch.cell_near {
-                if observer_index == ti || !input.observer_dirty[ti] {
+            for &ci in &scratch.near_cells[..scratch.near_cells_len] {
+                let cell = &input.cells[ci];
+                let cdx = if obs_x < cell.min_x {
+                    cell.min_x - obs_x
+                } else if obs_x > cell.max_x {
+                    obs_x - cell.max_x
+                } else {
+                    0.0
+                };
+                let cdy = if obs_y < cell.min_y {
+                    cell.min_y - obs_y
+                } else if obs_y > cell.max_y {
+                    obs_y - cell.max_y
+                } else {
+                    0.0
+                };
+                let cdz = if obs_z < cell.min_z {
+                    cell.min_z - obs_z
+                } else if obs_z > cell.max_z {
+                    obs_z - cell.max_z
+                } else {
+                    0.0
+                };
+                if cdx * cdx + cdy * cdy + cdz * cdz > 48.0 * 48.0 {
                     continue;
                 }
-                stamps[ti] = epoch;
-                let target = &input.players[ti];
-                let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
-                let inside = !hidden && obs_world == target.world_id && {
-                    let dx = obs_x - target.pos[0];
-                    let dy = obs_y - target.pos[1];
-                    let dz = obs_z - target.pos[2];
-                    dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
-                };
-                let target_slot = target.slot as usize;
-                if seen.contains(target_slot) {
-                    if !inside {
-                        seen.remove(target_slot);
-                        scratch.removed_ids.push(VarInt(target.entity));
-                    } else {
-                        emit_move(
+                for ti in cell.ti_start..cell.ti_end {
+                    if observer_index == ti || !input.observer_dirty[ti] {
+                        continue;
+                    }
+                    stamps[ti] = epoch;
+                    let target = &input.players[ti];
+                    let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
+                    let inside = !hidden && obs_world == target.world_id && {
+                        let dx = obs_x - target.pos[0];
+                        let dy = obs_y - target.pos[1];
+                        let dz = obs_z - target.pos[2];
+                        dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
+                    };
+                    let target_slot = target.slot as usize;
+                    if seen.contains(target_slot) {
+                        if !inside {
+                            seen.remove(target_slot);
+                            scratch.removed_ids.push(VarInt(target.entity));
+                        } else {
+                            emit_move(
+                                input,
+                                has_framed,
+                                ti,
+                                reserve_hint,
+                                &mut run_start,
+                                &mut run_end,
+                                &mut framed_buf,
+                                &mut raw_batch,
+                                observer_outbound,
+                            );
+                        }
+                    } else if inside {
+                        emit_spawn(
                             input,
-                            has_framed,
+                            &mut scratch.spawns,
+                            shared_encoder,
                             ti,
+                            target,
                             reserve_hint,
                             &mut run_start,
                             &mut run_end,
@@ -670,22 +781,8 @@ fn run_tracking_chunk(
                             &mut raw_batch,
                             observer_outbound,
                         );
+                        seen.insert(target_slot);
                     }
-                } else if inside {
-                    emit_spawn(
-                        input,
-                        &mut scratch.spawns,
-                        shared_encoder,
-                        ti,
-                        target,
-                        reserve_hint,
-                        &mut run_start,
-                        &mut run_end,
-                        &mut framed_buf,
-                        &mut raw_batch,
-                        observer_outbound,
-                    );
-                    seen.insert(target_slot);
                 }
             }
             // A moved target that left the 3x3 neighbourhood is still in `seen` but absent
@@ -743,21 +840,27 @@ fn run_tracking_chunk(
             let cell_key = cell_of(observer);
             if scratch.last_cell != Some(cell_key) {
                 scratch.last_cell = Some(cell_key);
-                scratch.cell_near.clear();
+                let mut len = 0usize;
+                let mut total = 0usize;
                 let (world_id, cx, cz) = cell_key;
                 for dx in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(near) = input.grid.get(&(world_id, cx + dx, cz + dz)) {
-                            scratch.cell_near.extend_from_slice(near);
+                        if let Some(&ci) = input.cell_index.get(&(world_id, cx + dx, cz + dz)) {
+                            scratch.near_cells[len] = ci;
+                            len += 1;
+                            let c = &input.cells[ci];
+                            total += c.ti_end - c.ti_start;
                         }
                     }
                 }
-                scratch.cell_near.sort_unstable();
+                scratch.near_cells[..len].sort_unstable();
+                scratch.near_cells_len = len;
+                scratch.near_total_targets = total;
             }
             let prev_seen_len = seen.len();
             let mut kept_seen = 0usize;
             let reserve_hint = if shared_encoder.is_some() && prev_seen_len >= 8 {
-                prev_seen_len.min(scratch.cell_near.len()) * 18
+                prev_seen_len.min(scratch.near_total_targets) * 18
             } else {
                 0
             };
@@ -767,61 +870,146 @@ fn run_tracking_chunk(
             }
             scratch.in_range_epoch = if epoch == 0 { 1 } else { epoch };
             let epoch = scratch.in_range_epoch;
-            if scratch.in_range_stamp.len() < n_players {
-                scratch.in_range_stamp.resize(n_players, 0);
-            }
             let stamps = &mut scratch.in_range_stamp;
             let px = &input.px;
             let py = &input.py;
             let pz = &input.pz;
-            let pworld = &input.pworld;
             let pslot = &input.pslot;
-            for &ti in &scratch.cell_near {
-                if observer_index == ti {
-                    continue;
-                }
-                let inside = obs_world == pworld[ti]
-                    && {
-                        let dx = obs_x - px[ti];
-                        let dy = obs_y - py[ti];
-                        let dz = obs_z - pz[ti];
-                        dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
-                    }
-                    && !(has_hidden && input.hidden.contains(&(obs_uuid, input.players[ti].uuid)));
-                if !inside {
-                    continue;
-                }
-                stamps[ti] = epoch;
-                let target_slot = pslot[ti] as usize;
-                if seen.contains(target_slot) {
-                    kept_seen += 1;
-                    emit_move(
-                        input,
-                        has_framed,
-                        ti,
-                        reserve_hint,
-                        &mut run_start,
-                        &mut run_end,
-                        &mut framed_buf,
-                        &mut raw_batch,
-                        observer_outbound,
-                    );
+            let obs_slot = observer.slot as usize;
+            let mut bulk_cells = [0usize; 9];
+            let mut bulk_len = 0usize;
+            for &ci in &scratch.near_cells[..scratch.near_cells_len] {
+                let cell = &input.cells[ci];
+                let cdx = if obs_x < cell.min_x {
+                    cell.min_x - obs_x
+                } else if obs_x > cell.max_x {
+                    obs_x - cell.max_x
                 } else {
-                    let target = &input.players[ti];
-                    emit_spawn(
-                        input,
-                        &mut scratch.spawns,
-                        shared_encoder,
-                        ti,
-                        target,
-                        reserve_hint,
-                        &mut run_start,
-                        &mut run_end,
-                        &mut framed_buf,
-                        &mut raw_batch,
-                        observer_outbound,
-                    );
-                    seen.insert(target_slot);
+                    0.0
+                };
+                let cdy = if obs_y < cell.min_y {
+                    cell.min_y - obs_y
+                } else if obs_y > cell.max_y {
+                    obs_y - cell.max_y
+                } else {
+                    0.0
+                };
+                let cdz = if obs_z < cell.min_z {
+                    cell.min_z - obs_z
+                } else if obs_z > cell.max_z {
+                    obs_z - cell.max_z
+                } else {
+                    0.0
+                };
+                if cdx * cdx + cdy * cdy + cdz * cdz > 48.0 * 48.0 {
+                    continue;
+                }
+                let fx = (obs_x - cell.min_x).abs().max((obs_x - cell.max_x).abs());
+                let fy = (obs_y - cell.min_y).abs().max((obs_y - cell.max_y).abs());
+                let fz = (obs_z - cell.min_z).abs().max((obs_z - cell.max_z).abs());
+                let all_inside = !has_hidden && (fx * fx + fy * fy + fz * fz <= 48.0 * 48.0);
+                if all_inside && has_framed && cell_all_seen(seen, cell, obs_slot) {
+                    let obs_in_cell =
+                        observer_index >= cell.ti_start && observer_index < cell.ti_end;
+                    kept_seen += (cell.ti_end - cell.ti_start) - usize::from(obs_in_cell);
+                    bulk_cells[bulk_len] = ci;
+                    bulk_len += 1;
+                    if cell.byte_start < cell.byte_end {
+                        if obs_in_cell {
+                            let (obs_start, obs_len) = input.framed_moves[observer_index];
+                            if obs_len > 0 {
+                                let os = obs_start as usize;
+                                let oe = os + obs_len as usize;
+                                emit_framed_span(
+                                    &input.framed_moves_buf,
+                                    cell.byte_start,
+                                    os,
+                                    reserve_hint,
+                                    &mut run_start,
+                                    &mut run_end,
+                                    &mut framed_buf,
+                                );
+                                emit_framed_span(
+                                    &input.framed_moves_buf,
+                                    oe,
+                                    cell.byte_end,
+                                    reserve_hint,
+                                    &mut run_start,
+                                    &mut run_end,
+                                    &mut framed_buf,
+                                );
+                            } else {
+                                emit_framed_span(
+                                    &input.framed_moves_buf,
+                                    cell.byte_start,
+                                    cell.byte_end,
+                                    reserve_hint,
+                                    &mut run_start,
+                                    &mut run_end,
+                                    &mut framed_buf,
+                                );
+                            }
+                        } else {
+                            emit_framed_span(
+                                &input.framed_moves_buf,
+                                cell.byte_start,
+                                cell.byte_end,
+                                reserve_hint,
+                                &mut run_start,
+                                &mut run_end,
+                                &mut framed_buf,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                for ti in cell.ti_start..cell.ti_end {
+                    if observer_index == ti {
+                        continue;
+                    }
+                    let inside = all_inside
+                        || ({
+                            let dx = obs_x - px[ti];
+                            let dy = obs_y - py[ti];
+                            let dz = obs_z - pz[ti];
+                            dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
+                        } && !(has_hidden
+                            && input.hidden.contains(&(obs_uuid, input.players[ti].uuid))));
+                    if !inside {
+                        continue;
+                    }
+                    stamps[ti] = epoch;
+                    let target_slot = pslot[ti] as usize;
+                    if seen.contains(target_slot) {
+                        kept_seen += 1;
+                        emit_move(
+                            input,
+                            has_framed,
+                            ti,
+                            reserve_hint,
+                            &mut run_start,
+                            &mut run_end,
+                            &mut framed_buf,
+                            &mut raw_batch,
+                            observer_outbound,
+                        );
+                    } else {
+                        let target = &input.players[ti];
+                        emit_spawn(
+                            input,
+                            &mut scratch.spawns,
+                            shared_encoder,
+                            ti,
+                            target,
+                            reserve_hint,
+                            &mut run_start,
+                            &mut run_end,
+                            &mut framed_buf,
+                            &mut raw_batch,
+                            observer_outbound,
+                        );
+                        seen.insert(target_slot);
+                    }
                 }
             }
             flush_framed_run(
@@ -834,6 +1022,12 @@ fn run_tracking_chunk(
             // If every previously-seen target was confirmed in-range above, zero targets left
             // range and we can skip the entire `seen.words` departure scan.
             if kept_seen < prev_seen_len {
+                for &ci in &bulk_cells[..bulk_len] {
+                    let cell = &input.cells[ci];
+                    for stamp in &mut stamps[cell.ti_start..cell.ti_end] {
+                        *stamp = epoch;
+                    }
+                }
                 for (w_idx, word) in seen.words.iter_mut().enumerate() {
                     let mut bits = *word;
                     while bits != 0 {
@@ -1644,14 +1838,15 @@ impl GlobalRegion {
                     .values()
                     .map(|p| TickPlayer::from_player(p, p.slot)),
             );
-            // Group players by spatial cell so observers sharing a cell reuse `cell_near` and
-            // targets in the same cell occupy contiguous `framed_moves_buf` spans.
-            if input.players.len() > 16 {
+            // Always group players by spatial cell so every cell is a contiguous `ti_start..ti_end`
+            // range in `input.players` and `framed_moves_buf`.
+            if input.players.len() > 1 {
                 input.players.sort_unstable_by_key(cell_of);
             }
-            for (_, mut bucket) in input.grid.drain() {
-                bucket.clear();
-                input.grid_pool.push(bucket);
+            input.cell_index.clear();
+            for mut cell in input.cells.drain(..) {
+                cell.slot_mask.clear();
+                input.cell_mask_pool.push(cell.slot_mask);
             }
             let slot_cap = self.next_slot as usize;
             input.slot_to_ti.clear();
@@ -1666,19 +1861,60 @@ impl GlobalRegion {
             input.pz.reserve(input.players.len());
             input.pworld.reserve(input.players.len());
             input.pslot.reserve(input.players.len());
-            for (i, p) in input.players.iter().enumerate() {
-                let key = cell_of(p);
-                let bucket = input
-                    .grid
-                    .entry(key)
-                    .or_insert_with(|| input.grid_pool.pop().unwrap_or_default());
-                bucket.push(i);
-                input.slot_to_ti[p.slot as usize] = i as u32;
-                input.px.push(p.pos[0]);
-                input.py.push(p.pos[1]);
-                input.pz.push(p.pos[2]);
-                input.pworld.push(p.world_id);
-                input.pslot.push(p.slot);
+            let mut i = 0usize;
+            while i < input.players.len() {
+                let key = cell_of(&input.players[i]);
+                let ti_start = i;
+                let mut min_x = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                let mut min_z = f64::INFINITY;
+                let mut max_z = f64::NEG_INFINITY;
+                let mut min_word = usize::MAX;
+                let mut max_word = 0usize;
+                while i < input.players.len() && cell_of(&input.players[i]) == key {
+                    let p = &input.players[i];
+                    input.slot_to_ti[p.slot as usize] = i as u32;
+                    input.px.push(p.pos[0]);
+                    input.py.push(p.pos[1]);
+                    input.pz.push(p.pos[2]);
+                    input.pworld.push(p.world_id);
+                    input.pslot.push(p.slot);
+                    min_x = min_x.min(p.pos[0]);
+                    max_x = max_x.max(p.pos[0]);
+                    min_y = min_y.min(p.pos[1]);
+                    max_y = max_y.max(p.pos[1]);
+                    min_z = min_z.min(p.pos[2]);
+                    max_z = max_z.max(p.pos[2]);
+                    let w = (p.slot as usize) >> 6;
+                    min_word = min_word.min(w);
+                    max_word = max_word.max(w);
+                    i += 1;
+                }
+                let mut slot_mask = input.cell_mask_pool.pop().unwrap_or_default();
+                slot_mask.clear();
+                slot_mask.resize(max_word - min_word + 1, 0);
+                for &slot in &input.pslot[ti_start..i] {
+                    let s = slot as usize;
+                    slot_mask[(s >> 6) - min_word] |= 1u64 << (s & 63);
+                }
+                let ci = input.cells.len();
+                input.cell_index.insert(key, ci);
+                input.cells.push(CellInfo {
+                    ti_start,
+                    ti_end: i,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    min_z,
+                    max_z,
+                    byte_start: 0,
+                    byte_end: 0,
+                    mask_first_word: min_word,
+                    slot_mask,
+                });
             }
             input.full_scan = self.hidden_dirty || self.last_pose_count != input.players.len();
             let mut min = [f64::INFINITY; 3];
@@ -1759,6 +1995,25 @@ impl GlobalRegion {
             }
             input.all_moves.clear();
             input.all_moves_arc = None;
+            if enc.is_some() {
+                for cell in &mut input.cells {
+                    let mut b_start = usize::MAX;
+                    let mut b_end = 0usize;
+                    for &(start, len) in &input.framed_moves[cell.ti_start..cell.ti_end] {
+                        if len > 0 {
+                            let s = start as usize;
+                            if b_start == usize::MAX {
+                                b_start = s;
+                            }
+                            b_end = s + len as usize;
+                        }
+                    }
+                    if b_start != usize::MAX {
+                        cell.byte_start = b_start;
+                        cell.byte_end = b_end;
+                    }
+                }
+            }
             if input.all_pairs_in_range && !input.framed_moves_buf.is_empty() {
                 input.all_moves_arc = Some(Arc::from(input.framed_moves_buf.as_slice()));
             }
@@ -2210,6 +2465,7 @@ mod tests {
                     msg,
                     Outbound::FramedBytes(_)
                         | Outbound::SharedFramedBytes(_)
+                        | Outbound::SharedFramedBatch(_)
                         | Outbound::SharedFramedExclude { .. }
                 )
             })

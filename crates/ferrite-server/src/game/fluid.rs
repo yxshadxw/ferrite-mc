@@ -42,6 +42,12 @@ impl Default for ChunkReadCache {
 
 impl ChunkReadCache {
     #[inline]
+    pub(super) fn clear(&mut self) {
+        self.slots.fill(None);
+        self.chunks.clear();
+    }
+
+    #[inline]
     fn slot_index(cx: i32, cz: i32) -> usize {
         ((cx & 7) | ((cz & 7) << 3)) as usize
     }
@@ -205,27 +211,62 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
         }
         let world_id = self.source.world_id();
         if let Some(encoder) = self.source.shared_encoder_if_configured() {
+            // Encode all per-chunk batches before acquiring the global tracking mutex so lock
+            // hold time is strictly bounded to channel sends.
             let mut framed_buf = Vec::new();
-            let observers = self.tracking.lock().unwrap();
+            let mut encoded = Vec::with_capacity(batches.len());
             for (chunk, batch) in batches {
                 if batch.packets.is_empty() {
-                    continue;
-                }
-                let viewers = observers.viewers_of(world_id, chunk);
-                if viewers.is_empty() {
                     continue;
                 }
                 framed_buf.clear();
                 for pkt in &batch.packets {
                     encoder.encode(pkt, &mut framed_buf);
                 }
-                let shared: Arc<[u8]> = Arc::from(framed_buf.as_slice());
-                for uuid in viewers {
+                encoded.push((chunk, Arc::from(framed_buf.as_slice())));
+            }
+            if encoded.is_empty() {
+                return;
+            }
+            if encoded.len() == 1 {
+                let (chunk, shared) = encoded.pop().unwrap();
+                let observers = self.tracking.lock().unwrap();
+                for uuid in observers.viewers_of(world_id, chunk) {
                     if let Some((_, _, outbound)) = observers.get(uuid) {
                         let _ = outbound.send(Outbound::SharedFramedBytes(Arc::clone(&shared)));
                     }
                 }
+                return;
             }
+            // Group multi-chunk updates per viewer so each viewer pays 1 `observers.get` lookup
+            // and 1 outbound mutex lock/wakeup instead of `O(chunks)` per tick.
+            thread_local! {
+                static VIEWER_CHUNKS: RefCell<FxMap<uuid::Uuid, Vec<Arc<[u8]>>>> =
+                    RefCell::new(FxMap::default());
+            }
+            VIEWER_CHUNKS.with(|cell| {
+                let mut per_viewer = cell.borrow_mut();
+                per_viewer.clear();
+                let observers = self.tracking.lock().unwrap();
+                for (chunk, shared) in encoded {
+                    for &uuid in observers.viewers_of(world_id, chunk) {
+                        per_viewer
+                            .entry(uuid)
+                            .or_default()
+                            .push(Arc::clone(&shared));
+                    }
+                }
+                for (uuid, mut chunks) in per_viewer.drain() {
+                    if let Some((_, _, outbound)) = observers.get(&uuid) {
+                        if chunks.len() == 1 {
+                            let _ =
+                                outbound.send(Outbound::SharedFramedBytes(chunks.pop().unwrap()));
+                        } else {
+                            let _ = outbound.send(Outbound::SharedFramedBatch(chunks));
+                        }
+                    }
+                }
+            });
             return;
         }
         let observers = self.tracking.lock().unwrap();
@@ -315,6 +356,16 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
         *STONE.get_or_init(|| {
             u32::from(ferrite_data::blocks::default_state("stone").expect("vanilla stone"))
         })
+    }
+    fn static_collision_shape(&self, x: i32, y: i32, z: i32) -> Option<&'static [[f64; 6]]> {
+        static FULL_CUBE: [[f64; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+        let state = self.block(x, y, z);
+        match u16::try_from(state) {
+            Ok(id) if usize::from(id) < ferrite_data::block_props::STATE_COUNT => {
+                Some(ferrite_data::block_props::collision_shape(id))
+            }
+            _ => Some(&FULL_CUBE),
+        }
     }
     fn is_stable_source_water(&self, x: i32, y: i32, z: i32) -> bool {
         // Interior locations keep all five reads in one chunk, so one cache lookup and one

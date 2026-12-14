@@ -632,6 +632,11 @@ impl Vaults {
     /// How often loaded block entities are scanned for vaults no player has changed.
     const SCAN_INTERVAL: u32 = 20;
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
     /// Registers vaults from the loaded chunks this region holds. The scan runs once a second.
     pub fn discover<H: std::hash::BuildHasher>(
         &mut self,

@@ -43,6 +43,38 @@ fn read_column(
     column_from_nbt_bytes(&data, dimension, registry).map(Some)
 }
 
+/// Flat lookup table of vanilla pressure-plate block states so `AnvilChunkSource` can prove in
+/// O(1) that no pressure plates exist in the world and let regions skip per-entity plate probing.
+fn is_pressure_plate_state(state: u32) -> bool {
+    static TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = vec![false; ferrite_data::blocks::STATE_COUNT];
+        for (id, slot) in t.iter_mut().enumerate() {
+            if let Some((name, _)) = ferrite_data::blocks::state(id as u16)
+                && name.ends_with("_pressure_plate")
+            {
+                *slot = true;
+            }
+        }
+        t.into_boxed_slice()
+    });
+    table.get(state as usize).copied().unwrap_or(false)
+}
+
+fn chunk_has_pressure_plate(chunk: &Chunk) -> bool {
+    chunk.sections().iter().any(|section| {
+        if section.block_count() == 0 {
+            return false;
+        }
+        let palette = section.blocks().palette();
+        if !palette.is_empty() {
+            palette.iter().any(|&id| is_pressure_plate_state(id))
+        } else {
+            (0..4096).any(|i| section.blocks().get(i).is_some_and(is_pressure_plate_state))
+        }
+    })
+}
+
 /// One ready or failed chunk frame returned by [`ChunkSource::get_frames_batch`].
 pub type BatchFrameEntry = (usize, i32, i32, Result<Arc<SharedFrame>, String>);
 
@@ -271,6 +303,10 @@ pub struct AnvilChunkSource {
     /// Monotonically incremented whenever a block entity is mutated or a chunk carrying block
     /// entities enters the cache, allowing regions to skip held-chunk scans when unchanged.
     block_entity_rev: AtomicU64,
+    /// Chunks known to contain at least one pressure plate block, plus a monotonic revision so
+    /// regions can cache a local copy and skip per-entity plate probing on all other chunks.
+    plate_chunks: RwLock<FxSet<(i32, i32)>>,
+    plate_chunks_rev: AtomicU64,
     /// Set once for a runtime world, so code holding only the source resolves the right world.
     runtime_id: std::sync::OnceLock<uuid::Uuid>,
     /// Chunks whose chunk-generation animal spawn already ran (`claim_generation_spawn`).
@@ -280,6 +316,32 @@ impl AnvilChunkSource {
     #[inline]
     pub fn block_entity_rev(&self) -> u64 {
         self.block_entity_rev.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn plate_chunks_rev(&self) -> u64 {
+        self.plate_chunks_rev.load(Ordering::Acquire)
+    }
+    pub fn copy_plate_chunks_into(&self, dst: &mut FxSet<(i32, i32)>) {
+        dst.clear();
+        let guard = self.plate_chunks.read().unwrap();
+        dst.extend(guard.iter().copied());
+    }
+    #[inline]
+    fn note_block_state(&self, cx: i32, cz: i32, state: u32) {
+        if is_pressure_plate_state(state) {
+            let mut guard = self.plate_chunks.write().unwrap();
+            if guard.insert((cx, cz)) {
+                self.plate_chunks_rev.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    fn note_chunk_plates(&self, cx: i32, cz: i32, chunk: &Chunk) {
+        if chunk_has_pressure_plate(chunk) {
+            let mut guard = self.plate_chunks.write().unwrap();
+            if guard.insert((cx, cz)) {
+                self.plate_chunks_rev.fetch_add(1, Ordering::Release);
+            }
+        }
     }
     #[inline]
     /// A counter that grows whenever a block or block entity in the cache shard holding chunk
@@ -348,6 +410,8 @@ impl AnvilChunkSource {
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
             has_shared_compression: AtomicBool::new(false),
             block_entity_rev: AtomicU64::new(1),
+            plate_chunks: RwLock::new(FxSet::default()),
+            plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         })
@@ -398,6 +462,8 @@ impl AnvilChunkSource {
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
             has_shared_compression: AtomicBool::new(false),
             block_entity_rev: AtomicU64::new(1),
+            plate_chunks: RwLock::new(FxSet::default()),
+            plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         }))
@@ -448,6 +514,8 @@ impl AnvilChunkSource {
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
             has_shared_compression: AtomicBool::new(false),
             block_entity_rev: AtomicU64::new(1),
+            plate_chunks: RwLock::new(FxSet::default()),
+            plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         })
@@ -1428,6 +1496,7 @@ impl AnvilChunkSource {
         expected: Option<u32>,
         state: u32,
     ) -> anyhow::Result<()> {
+        self.note_block_state(x >> 4, z >> 4, state);
         let key = (x >> 4, z >> 4);
         let lx = (x & 15) as u8;
         let lz = (z & 15) as u8;
@@ -1496,6 +1565,7 @@ impl AnvilChunkSource {
         expected: Option<u32>,
         state: u32,
     ) -> anyhow::Result<()> {
+        self.note_block_state(x >> 4, z >> 4, state);
         let key = (x >> 4, z >> 4);
         let lx = (x & 15) as u8;
         let lz = (z & 15) as u8;
@@ -1568,6 +1638,9 @@ impl AnvilChunkSource {
 
     /// Atomically applies a set of expected-state block changes to loaded chunks.
     pub fn compare_set_blocks(&self, changes: &[([i32; 3], u32, u32)]) -> anyhow::Result<()> {
+        for &([x, _, z], _, state) in changes {
+            self.note_block_state(x >> 4, z >> 4, state);
+        }
         let mut positions = FxSet::default();
         let mut shard_mask = 0u32;
         for &(pos @ [x, _, z], _, _) in changes {
@@ -3008,6 +3081,9 @@ impl AnvilChunkSource {
                     let has_be = result
                         .as_ref()
                         .is_ok_and(|c| !c.chunk.block_entities.is_empty());
+                    if let Ok(col) = &result {
+                        source.note_chunk_plates(x, z, &col.chunk);
+                    }
                     shard.entries.insert(
                         (x, z),
                         Entry::Ready(result.map(Box::new), AtomicU64::new(now)),
@@ -3037,6 +3113,9 @@ impl AnvilChunkSource {
                         let has_be = result
                             .as_ref()
                             .is_ok_and(|c| !c.chunk.block_entities.is_empty());
+                        if let Ok(col) = &result {
+                            source.note_chunk_plates(x, z, &col.chunk);
+                        }
                         shard.entries.insert(
                             (x, z),
                             Entry::Ready(result.map(Box::new), AtomicU64::new(now)),
@@ -3232,6 +3311,9 @@ impl AnvilChunkSource {
                 let has_be = result
                     .as_ref()
                     .is_ok_and(|c| !c.chunk.block_entities.is_empty());
+                if let Ok(col) = &result {
+                    source.note_chunk_plates(key.0, key.1, &col.chunk);
+                }
                 shard
                     .entries
                     .insert(key, Entry::Ready(result.map(Box::new), AtomicU64::new(now)));

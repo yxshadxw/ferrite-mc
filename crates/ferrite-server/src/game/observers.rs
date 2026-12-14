@@ -128,13 +128,13 @@ impl Deref for LoadedChunks {
 /// the per-player map; every write is a method so the index cannot drift.
 #[derive(Default)]
 pub struct ChunkObservers {
-    players: HashMap<Uuid, ObserverEntry>,
+    players: FxMap<Uuid, ObserverEntry>,
     epochs: FxMap<Uuid, u64>,
     by_chunk: FxMap<(WorldId, (i32, i32)), Vec<Uuid>>,
 }
 
 impl Deref for ChunkObservers {
-    type Target = HashMap<Uuid, ObserverEntry>;
+    type Target = FxMap<Uuid, ObserverEntry>;
     fn deref(&self) -> &Self::Target {
         &self.players
     }

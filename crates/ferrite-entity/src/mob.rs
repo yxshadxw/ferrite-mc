@@ -3252,15 +3252,23 @@ pub fn check_despawn(
     // `Entity.distanceToSqr` is three-dimensional, and the instant-despawn distance is the
     // category's (`MobCategory.getDespawnDistance`: 64 for water ambient, else 128).
     let at = store.pos(key).unwrap_or_default();
-    let nearest = players
-        .iter()
-        .map(|player| {
-            let dx = player.x - at.x;
-            let dy = player.y - at.y;
-            let dz = player.z - at.z;
-            dx * dx + dy * dy + dz * dz
-        })
-        .fold(f64::INFINITY, f64::min);
+    let no_despawn = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;
+    let mut nearest = f64::INFINITY;
+    for player in players {
+        let dx = player.x - at.x;
+        let dy = player.y - at.y;
+        let dz = player.z - at.z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < no_despawn {
+            if let Some(mob) = state_mut(store, key) {
+                mob.no_action_time = 0;
+            }
+            return false;
+        }
+        if d2 < nearest {
+            nearest = d2;
+        }
+    }
     check_despawn_with_nearest_sqr(store, key, nearest, peaceful, rng)
 }
 

@@ -206,6 +206,9 @@ pub enum Outbound {
     FramedBytes(Vec<u8>),
     /// Zero-copy shared pre-framed wire bytes for crowded broadcast fan-out.
     SharedFramedBytes(Arc<[u8]>),
+    /// Multiple zero-copy shared pre-framed wire byte chunks queued as one channel message,
+    /// avoiding O(chunks x viewers) outbound mutex locks during multi-chunk fluid/block flushes.
+    SharedFramedBatch(Vec<Arc<[u8]>>),
     /// Zero-copy shared pre-framed wire bytes with one excluded subslice (`bytes[..skip_start]`
     /// followed by `bytes[skip_start + skip_len..]`), so a moving observer in a dense cluster
     /// can receive everyone else's pre-framed updates without copying or allocating.
@@ -230,6 +233,7 @@ impl Outbound {
             Self::SharedBatch(_) => None,
             Self::FramedBytes(_)
             | Self::SharedFramedBytes(_)
+            | Self::SharedFramedBatch(_)
             | Self::SharedFramedExclude { .. } => None,
             Self::Disconnect(_) | Self::Overflow => None,
         }
@@ -374,6 +378,7 @@ fn outbound_size(msg: &Outbound) -> usize {
         Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw.len()).sum(),
         Outbound::FramedBytes(bytes) => bytes.len(),
         Outbound::SharedFramedBytes(bytes) => bytes.len(),
+        Outbound::SharedFramedBatch(chunks) => chunks.iter().map(|b| b.len()).sum(),
         Outbound::SharedFramedExclude {
             bytes, skip_len, ..
         } => bytes.len().saturating_sub(*skip_len as usize),

@@ -251,26 +251,41 @@ impl FluidTicks {
     fn changed(&mut self, world: &mut impl FluidWorld, pos: Position, kind: FluidKind) {
         // Waterlogged blocks also schedule fluid ticks (SimpleWaterloggedBlock.placeLiquid).
         // Their source water spreads while the containing block remains intact.
-        let delay = u64::from(tick_delay(kind, world.ultrawarm()));
+        let mut has_lava = kind == FluidKind::Lava;
+        let ultrawarm = world.ultrawarm();
+        let delay = u64::from(tick_delay(kind, ultrawarm));
         if delay > 0 && world.owns(pos.0, pos.2) {
             self.schedule(pos, delay);
         }
+        let mut lava_neighbors = [(0, 0, 0); 6];
+        let mut lava_count = 0usize;
         for d in NEIGHBORS {
             if let Some(n) = offset(pos, d) {
-                let state = block(world, n);
-                if world.owns(n.0, n.2) && fluid_state(state).kind != FluidKind::Empty {
-                    let f = fluid_state(state);
-                    self.schedule(n, u64::from(tick_delay(f.kind, world.ultrawarm())));
+                let f = fluid_state(block(world, n));
+                if f.kind != FluidKind::Empty {
+                    if world.owns(n.0, n.2) {
+                        self.schedule(n, u64::from(tick_delay(f.kind, ultrawarm)));
+                    }
+                    if f.kind == FluidKind::Lava {
+                        has_lava = true;
+                        lava_neighbors[lava_count] = n;
+                        lava_count += 1;
+                    }
                 }
             }
         }
-        for n in std::iter::once(Some(pos))
-            .chain(NEIGHBORS.into_iter().map(|d| offset(pos, d)))
-            .flatten()
-        {
-            let f = fluid_state(block(world, n));
-            if f.kind == FluidKind::Lava {
-                self.lava_reaction(world, n, f);
+        if has_lava {
+            if kind == FluidKind::Lava {
+                let f = fluid_state(block(world, pos));
+                if f.kind == FluidKind::Lava {
+                    self.lava_reaction(world, pos, f);
+                }
+            }
+            for &n in &lava_neighbors[..lava_count] {
+                let f = fluid_state(block(world, n));
+                if f.kind == FluidKind::Lava {
+                    self.lava_reaction(world, n, f);
+                }
             }
         }
     }
