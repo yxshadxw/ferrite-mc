@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.10-e11d48?style=flat-square" alt="v1.2.10"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.11-e11d48?style=flat-square" alt="v1.2.11"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -36,7 +36,7 @@
 
 2026-12-14, 공유 12-vCPU Xeon 8358 측정. 월드젠을 제외하면 낮을수록 좋습니다.
 
-| 지표 | **v1.2.10** | v1.2.9 / v1.2.5 대비 |
+| 지표 | **v1.2.11** | v1.2.9 / v1.2.5 대비 |
 |---|---:|---:|
 | 800봇 · view 10, 평균 틱 | **9.03 ms** | **−15.9%** vs 1.2.9 (`10.74 ms`) · **−28.0%** vs 1.2.5 |
 | 800봇 · view 10, p99 틱 | **19.54 ms** | `50 ms` 초과 `0회` (틱 예산 `18.1%`) |
