@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.9-e11d48?style=flat-square" alt="v1.2.9"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.10-e11d48?style=flat-square" alt="v1.2.10"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -36,17 +36,17 @@
 
 Measured on 2026-12-14 on a shared 12-vCPU Xeon 8358. Lower is better except for worldgen.
 
-| Metric | **v1.2.9** | vs v1.2.5 |
+| Metric | **v1.2.10** | vs v1.2.9 / v1.2.5 |
 |---|---:|---:|
-| 800 bots · view 10, average tick | **10.74 ms** | **−14.4%** (12.55 ms · −45.6% vs v1.2.4) |
-| 800 bots · view 10, p99 tick | **19.84 ms** | **−17.9%** (24.16 ms · −45.3% vs v1.2.4) |
-| 1,000 bots · view 2, average / p99 tick | **4.74 / 10.26 ms** | **−19.4% / −30.4%** |
-| Worldgen, overworld, 12 threads | **169.1 chunks/s** | **+21.7%** (138.9 · terrain 4.04 ms/ch) |
-| 100-bot join p50 | **1.85 ms** | `134.7 MiB` peak RSS |
+| 800 bots · view 10, average tick | **9.03 ms** | **−15.9%** vs 1.2.9 (`10.74 ms`) · **−28.0%** vs 1.2.5 |
+| 800 bots · view 10, p99 tick | **19.54 ms** | `0` ticks > 50 ms (`18.1%` tick budget) |
+| 1,000 bots · view 2, average / peak RSS | **4.70 ms / 1,240 MiB** | `10.26 ms` p99 (1.2.9) · **−4.9% RSS** |
+| Worldgen, overworld / end, 12 threads | **169.2 / 3,019.8 cps** | Terrain **3.89 ms/ch** (`7f1092f91dd440a0`) |
+| 100-bot join p50 | **1.85 ms** (1.2.9) | `133.1 MiB` peak RSS (1.2.10) |
 | Chunk fan-out, 200 players | **195.2×** faster (`69.34 → 0.36 ms`) | SharedFrame vs per-socket zlib |
 
-All **13 of 13** scenarios improved on average tick time (`−9.4%` to `−29.3%`), and 12 of 13 improved `p99` tick time (`−1.3%` to `−36.4%`). Terrain hash remains bit-identical (`7f1092f91dd440a0`).
-Full matrix and raw logs: [v1.2.9 report](docs/perf/v1.2.9/README.md) · Launch & promo kit: [v1.2.9 launch kit](docs/promo/v1.2.9-launch-kit.md).
+Waves 32–40 cut 800-bot view-10 tick time below **10 ms** (`9.03 ms`), terrain-only generation below **3.9 ms/ch**, and End worldgen past **3,000 chunks/s**, while preserving the bit-identical vanilla terrain hash (`7f1092f91dd440a0`).
+Latest report: [v1.2.10 report](docs/perf/v1.2.10/README.md) · Full 13-scenario matrix: [v1.2.9 report](docs/perf/v1.2.9/README.md).
 
 **Against other servers** (details and limits in [Why Ferrite is faster](#why-ferrite-is-faster)):
 
