@@ -1502,16 +1502,23 @@ pub fn tick_full_with_scratch(
         }
     };
     for &key in keys.iter() {
-        if !mob::is_mob(store, key) {
+        let Some(dense) = store.dense(key) else {
+            continue;
+        };
+        if store.data_at(dense).mob.is_none() || store.flags_at(dense).has(crate::Flags::REMOVED) {
             continue;
         }
         mob::tick_clock(store, key);
         // Vanilla `LivingEntity.tick`: a dead mob stops running goals and moving at once, plays
         // its 20-tick death animation (entity event 3) and leaves the world at `deathTime == 20`.
-        if let Some(state) = mob::state(store, key)
-            && state.is_dead()
-        {
-            let announce = state.death_time == 0;
+        let (is_dead, death_time, kind) = {
+            let Some(state) = store.data_at(dense).mob.as_ref() else {
+                continue;
+            };
+            (state.is_dead(), state.death_time, state.kind)
+        };
+        if is_dead {
+            let announce = death_time == 0;
             let expired = mob::tick_death(store, key);
             if announce {
                 events.push(MobEvent::Status {
@@ -1524,10 +1531,7 @@ pub fn tick_full_with_scratch(
             }
             continue;
         }
-        let Some(kind) = mob::state(store, key).map(|state| state.kind) else {
-            continue;
-        };
-        let bbox = store.bbox(key);
+        let bbox = Some(store.bbox_at(dense));
         let fluid_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, false));
         let in_water = fluid_depth > 0.0;
         let mut lay_egg: Option<Option<u8>> = None;

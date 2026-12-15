@@ -275,6 +275,8 @@ struct TickInput {
     /// Observers whose pose or world changed since the previous pass; only they need a full
     /// candidate scan. Other observers only inspect moved targets in their cell neighbourhood.
     observer_dirty: Vec<bool>,
+    /// Indices of moved/dirty targets this tick, for O(dirty) static-observer updates.
+    dirty_targets: Vec<usize>,
     /// Whether any target moved this tick. A static observer with no movement anywhere has
     /// nothing to add, remove, or re-send and can skip its tracking pass entirely.
     moved_any: bool,
@@ -716,53 +718,16 @@ fn run_tracking_chunk(
         let obs_z = observer.pos[2];
 
         if !observer_dirty {
-            // Static observer: only moved targets in the 3x3 cell neighbourhood can enter,
-            // leave, or move.
-            let cell_key = cell_of(observer);
-            fill_near_cells(input, scratch, cell_key);
-            let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
-                seen.len().min(scratch.near_total_targets) * 24
-            } else {
-                0
-            };
-            let epoch = scratch.in_range_epoch.wrapping_add(1);
-            if epoch == 0 {
-                scratch.in_range_stamp.fill(0);
-            }
-            scratch.in_range_epoch = if epoch == 0 { 1 } else { epoch };
-            let epoch = scratch.in_range_epoch;
-            let stamps = &mut scratch.in_range_stamp;
-            for &ci in &scratch.near_cells[..scratch.near_cells_len] {
-                let cell = &input.cells[ci];
-                let cdx = if obs_x < cell.min_x {
-                    cell.min_x - obs_x
-                } else if obs_x > cell.max_x {
-                    obs_x - cell.max_x
+            if !input.full_scan && input.dirty_targets.len() <= 32 {
+                let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
+                    input.dirty_targets.len() * 24
                 } else {
-                    0.0
+                    0
                 };
-                let cdy = if obs_y < cell.min_y {
-                    cell.min_y - obs_y
-                } else if obs_y > cell.max_y {
-                    obs_y - cell.max_y
-                } else {
-                    0.0
-                };
-                let cdz = if obs_z < cell.min_z {
-                    cell.min_z - obs_z
-                } else if obs_z > cell.max_z {
-                    obs_z - cell.max_z
-                } else {
-                    0.0
-                };
-                if cdx * cdx + cdy * cdy + cdz * cdz > 48.0 * 48.0 {
-                    continue;
-                }
-                for ti in cell.ti_start..cell.ti_end {
-                    if observer_index == ti || !input.observer_dirty[ti] {
+                for &ti in &input.dirty_targets {
+                    if observer_index == ti {
                         continue;
                     }
-                    stamps[ti] = epoch;
                     let target = &input.players[ti];
                     let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
                     let inside = !hidden && obs_world == target.world_id && {
@@ -806,58 +771,157 @@ fn run_tracking_chunk(
                         seen.insert(target_slot);
                     }
                 }
-            }
-            // A moved target that left the 3x3 neighbourhood is still in `seen` but absent
-            // from `cell_near`; remove it (or send its move if it is still in range).
-            for (w_idx, word) in seen.words.iter_mut().enumerate() {
-                let mut bits = *word;
-                while bits != 0 {
-                    let tz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let slot = (w_idx << 6) | tz;
-                    let ti = input.slot_to_ti.get(slot).copied().unwrap_or(u32::MAX);
-                    if ti == u32::MAX || stamps[ti as usize] == epoch {
-                        continue;
-                    }
-                    let ti = ti as usize;
-                    if !input.observer_dirty[ti] {
-                        continue;
-                    }
-                    stamps[ti] = epoch;
-                    let target = &input.players[ti];
-                    let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
-                    let inside = !hidden && obs_world == target.world_id && {
-                        let dx = obs_x - target.pos[0];
-                        let dy = obs_y - target.pos[1];
-                        let dz = obs_z - target.pos[2];
-                        dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
-                    };
-                    if inside {
-                        emit_move(
-                            input,
-                            has_framed,
-                            ti,
-                            reserve_hint,
-                            &mut run_start,
-                            &mut run_end,
-                            &mut framed_buf,
-                            &mut raw_batch,
-                            observer_outbound,
-                        );
+                flush_framed_run(
+                    input,
+                    &mut run_start,
+                    &mut run_end,
+                    reserve_hint,
+                    &mut framed_buf,
+                );
+            } else {
+                // Static observer: only moved targets in the 3x3 cell neighbourhood can enter,
+                // leave, or move.
+                let cell_key = cell_of(observer);
+                fill_near_cells(input, scratch, cell_key);
+                let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
+                    seen.len().min(scratch.near_total_targets) * 24
+                } else {
+                    0
+                };
+                let epoch = scratch.in_range_epoch.wrapping_add(1);
+                if epoch == 0 {
+                    scratch.in_range_stamp.fill(0);
+                }
+                scratch.in_range_epoch = if epoch == 0 { 1 } else { epoch };
+                let epoch = scratch.in_range_epoch;
+                let stamps = &mut scratch.in_range_stamp;
+                for &ci in &scratch.near_cells[..scratch.near_cells_len] {
+                    let cell = &input.cells[ci];
+                    let cdx = if obs_x < cell.min_x {
+                        cell.min_x - obs_x
+                    } else if obs_x > cell.max_x {
+                        obs_x - cell.max_x
                     } else {
-                        *word &= !(1u64 << tz);
-                        seen.count -= 1;
-                        scratch.removed_ids.push(VarInt(target.entity));
+                        0.0
+                    };
+                    let cdy = if obs_y < cell.min_y {
+                        cell.min_y - obs_y
+                    } else if obs_y > cell.max_y {
+                        obs_y - cell.max_y
+                    } else {
+                        0.0
+                    };
+                    let cdz = if obs_z < cell.min_z {
+                        cell.min_z - obs_z
+                    } else if obs_z > cell.max_z {
+                        obs_z - cell.max_z
+                    } else {
+                        0.0
+                    };
+                    if cdx * cdx + cdy * cdy + cdz * cdz > 48.0 * 48.0 {
+                        continue;
+                    }
+                    for ti in cell.ti_start..cell.ti_end {
+                        if observer_index == ti || !input.observer_dirty[ti] {
+                            continue;
+                        }
+                        stamps[ti] = epoch;
+                        let target = &input.players[ti];
+                        let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
+                        let inside = !hidden && obs_world == target.world_id && {
+                            let dx = obs_x - target.pos[0];
+                            let dy = obs_y - target.pos[1];
+                            let dz = obs_z - target.pos[2];
+                            dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
+                        };
+                        let target_slot = target.slot as usize;
+                        if seen.contains(target_slot) {
+                            if !inside {
+                                seen.remove(target_slot);
+                                scratch.removed_ids.push(VarInt(target.entity));
+                            } else {
+                                emit_move(
+                                    input,
+                                    has_framed,
+                                    ti,
+                                    reserve_hint,
+                                    &mut run_start,
+                                    &mut run_end,
+                                    &mut framed_buf,
+                                    &mut raw_batch,
+                                    observer_outbound,
+                                );
+                            }
+                        } else if inside {
+                            emit_spawn(
+                                input,
+                                &mut scratch.spawns,
+                                shared_encoder,
+                                ti,
+                                target,
+                                reserve_hint,
+                                &mut run_start,
+                                &mut run_end,
+                                &mut framed_buf,
+                                &mut raw_batch,
+                                observer_outbound,
+                            );
+                            seen.insert(target_slot);
+                        }
                     }
                 }
+                // A moved target that left the 3x3 neighbourhood is still in `seen` but absent
+                // from `cell_near`; remove it (or send its move if it is still in range).
+                for (w_idx, word) in seen.words.iter_mut().enumerate() {
+                    let mut bits = *word;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let slot = (w_idx << 6) | tz;
+                        let ti = input.slot_to_ti.get(slot).copied().unwrap_or(u32::MAX);
+                        if ti == u32::MAX || stamps[ti as usize] == epoch {
+                            continue;
+                        }
+                        let ti = ti as usize;
+                        if !input.observer_dirty[ti] {
+                            continue;
+                        }
+                        stamps[ti] = epoch;
+                        let target = &input.players[ti];
+                        let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
+                        let inside = !hidden && obs_world == target.world_id && {
+                            let dx = obs_x - target.pos[0];
+                            let dy = obs_y - target.pos[1];
+                            let dz = obs_z - target.pos[2];
+                            dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
+                        };
+                        if inside {
+                            emit_move(
+                                input,
+                                has_framed,
+                                ti,
+                                reserve_hint,
+                                &mut run_start,
+                                &mut run_end,
+                                &mut framed_buf,
+                                &mut raw_batch,
+                                observer_outbound,
+                            );
+                        } else {
+                            *word &= !(1u64 << tz);
+                            seen.count -= 1;
+                            scratch.removed_ids.push(VarInt(target.entity));
+                        }
+                    }
+                }
+                flush_framed_run(
+                    input,
+                    &mut run_start,
+                    &mut run_end,
+                    reserve_hint,
+                    &mut framed_buf,
+                );
             }
-            flush_framed_run(
-                input,
-                &mut run_start,
-                &mut run_end,
-                reserve_hint,
-                &mut framed_buf,
-            );
         } else {
             let cell_key = cell_of(observer);
             fill_near_cells(input, scratch, cell_key);
@@ -1881,9 +1945,18 @@ impl GlobalRegion {
             input.pz.reserve(input.players.len());
             input.pworld.reserve(input.players.len());
             input.pslot.reserve(input.players.len());
+            let mut g_min = [f64::INFINITY; 3];
+            let mut g_max = [f64::NEG_INFINITY; 3];
+            let mut first_world = None;
+            let mut all_pairs_in_range = true;
             let mut i = 0usize;
             while i < input.players.len() {
                 let key = cell_of(&input.players[i]);
+                match first_world {
+                    Some(world) if world != key.0 => all_pairs_in_range = false,
+                    None => first_world = Some(key.0),
+                    _ => {}
+                }
                 let ti_start = i;
                 let mut min_x = f64::INFINITY;
                 let mut max_x = f64::NEG_INFINITY;
@@ -1912,6 +1985,12 @@ impl GlobalRegion {
                     max_word = max_word.max(w);
                     i += 1;
                 }
+                g_min[0] = g_min[0].min(min_x);
+                g_max[0] = g_max[0].max(max_x);
+                g_min[1] = g_min[1].min(min_y);
+                g_max[1] = g_max[1].max(max_y);
+                g_min[2] = g_min[2].min(min_z);
+                g_max[2] = g_max[2].max(max_z);
                 let mut slot_mask = input.cell_mask_pool.pop().unwrap_or_default();
                 slot_mask.clear();
                 slot_mask.resize(max_word - min_word + 1, 0);
@@ -1937,28 +2016,13 @@ impl GlobalRegion {
                 });
             }
             input.full_scan = self.hidden_dirty || self.last_pose_count != input.players.len();
-            let mut min = [f64::INFINITY; 3];
-            let mut max = [f64::NEG_INFINITY; 3];
-            let mut first_world = None;
-            input.all_pairs_in_range = true;
-            for p in &input.players {
-                let pos = [p.pos[0], p.pos[1], p.pos[2]];
-                for axis in 0..3 {
-                    min[axis] = min[axis].min(pos[axis]);
-                    max[axis] = max[axis].max(pos[axis]);
-                }
-                match first_world {
-                    Some(world) if world != p.world_id => input.all_pairs_in_range = false,
-                    None => first_world = Some(p.world_id),
-                    _ => {}
-                }
-            }
-            input.all_pairs_in_range &= min
-                .iter()
-                .zip(max.iter())
-                .map(|(lo, hi)| (hi - lo) * (hi - lo))
-                .sum::<f64>()
-                <= 48.0 * 48.0;
+            input.all_pairs_in_range = all_pairs_in_range
+                && g_min
+                    .iter()
+                    .zip(g_max.iter())
+                    .map(|(lo, hi)| (hi - lo) * (hi - lo))
+                    .sum::<f64>()
+                    <= 48.0 * 48.0;
             input.hidden.clear();
             if !self.hidden.is_empty() {
                 input.hidden.extend(self.hidden.iter().copied());
@@ -1967,6 +2031,7 @@ impl GlobalRegion {
             // Every index is assigned in the loop below, so only the length has to be right;
             // clearing first made this a second full pass over the dirty flags each tick.
             input.observer_dirty.resize(input.players.len(), false);
+            input.dirty_targets.clear();
             input.moved_any = false;
             input.framed_moves_buf.clear();
             input.framed_moves.clear();
@@ -1993,6 +2058,7 @@ impl GlobalRegion {
                 input.observer_dirty[i] = changed;
                 if changed {
                     input.moved_any = true;
+                    input.dirty_targets.push(i);
                     if let Some(last) = prev
                         && last.pose != cur_tracked.pose
                     {

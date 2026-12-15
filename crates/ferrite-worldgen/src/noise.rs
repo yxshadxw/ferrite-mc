@@ -597,6 +597,25 @@ impl PerlinNoise {
 
     /// Evaluates 4 X-coordinates at `y = 0.0` and shared `z` simultaneously using AVX2 when available.
     pub fn get_value_2d_4x(&self, xs: [f64; 4], z: f64) -> [f64; 4] {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut acc = [0.0f64; 4];
+            for (noise, input_factor, scale) in &self.active {
+                let nxs = [
+                    wrap(xs[0] * input_factor),
+                    wrap(xs[1] * input_factor),
+                    wrap(xs[2] * input_factor),
+                    wrap(xs[3] * input_factor),
+                ];
+                let nz = wrap(z * input_factor);
+                // SAFETY: AVX2 support verified once above for all octaves.
+                let samples = unsafe { noise.sample_2d_xz_4x_avx2(nxs, nz) };
+                for i in 0..4 {
+                    acc[i] += samples[i] * scale;
+                }
+            }
+            return acc;
+        }
         let mut acc = [0.0f64; 4];
         for (noise, input_factor, scale) in &self.active {
             let nxs = [
@@ -1049,6 +1068,14 @@ impl std::fmt::Debug for FloatBlended {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+type XzBlocks<'a> = (
+    &'a [[i32; 8]],
+    &'a [[i32; 8]],
+    &'a [[f32; 8]],
+    &'a [[f32; 8]],
+);
+
 impl FloatBlended {
     fn new<R: NoiseRandom>(
         rng: &mut R,
@@ -1177,7 +1204,239 @@ impl FloatBlended {
         value
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn prep_xz_block(
+        layers: &[FloatPerlin],
+        x: f64,
+        z: f64,
+        factor: &mut f64,
+    ) -> ([i32; 8], [i32; 8], [f32; 8], [f32; 8]) {
+        let mut fx = [0i32; 8];
+        let mut fz = [0i32; 8];
+        let mut rx = [0.0f32; 8];
+        let mut rz = [0.0f32; 8];
+        for lane in 0..8 {
+            let layer = &layers[lane];
+            let wx = FloatPerlin::wrap(x * *factor) + layer.offset[0];
+            let wz = FloatPerlin::wrap(z * *factor) + layer.offset[2];
+            let fx_f = wx.floor();
+            let fz_f = wz.floor();
+            fx[lane] = fx_f as i32;
+            fz[lane] = fz_f as i32;
+            rx[lane] = (wx - fx_f) as f32;
+            rz[lane] = (wz - fz_f) as f32;
+            *factor *= 0.5;
+        }
+        (fx, fz, rx, rz)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stack_avx2_with_xz(
+        layers: &[FloatPerlin],
+        smear: f64,
+        value_factor: f64,
+        y: f64,
+        xz: XzBlocks<'_>,
+    ) -> f32 {
+        let (fx_blocks, fz_blocks, rx_blocks, rz_blocks) = xz;
+        let octaves = layers.len();
+        let mut factor = 1.0f64;
+        let mut vf = value_factor / (2.0f64.powi(octaves as i32) - 1.0);
+        let mut value = 0.0f32;
+        for (bi, chunk) in layers.as_chunks::<8>().0.iter().enumerate() {
+            let mut fy = [0i32; 8];
+            let mut ry_smeared = [0.0f32; 8];
+            let mut orig_ry = [0.0f32; 8];
+            let mut vfs = [0.0f32; 8];
+            let ptrs = [
+                &chunk[0], &chunk[1], &chunk[2], &chunk[3], &chunk[4], &chunk[5], &chunk[6],
+                &chunk[7],
+            ];
+            for lane in 0..8 {
+                let layer = ptrs[lane];
+                let yi = y * factor;
+                let fudge_y_scale = smear * factor;
+                let wy = FloatPerlin::wrap(yi) + layer.offset[1];
+                let fy_f = wy.floor();
+                fy[lane] = fy_f as i32;
+                let ry64 = wy - fy_f;
+                let limit = if yi >= 0.0 && yi < ry64 { yi } else { ry64 };
+                let fudge = (limit / fudge_y_scale + f64::from(1.0e-7f32)).floor() * fudge_y_scale;
+                ry_smeared[lane] = (ry64 - fudge) as f32;
+                orig_ry[lane] = ry64 as f32;
+                vfs[lane] = vf as f32;
+                factor *= 0.5;
+                vf *= 2.0;
+            }
+            let vals = unsafe {
+                FloatPerlin::sample_and_lerp_8x_avx2(
+                    &ptrs,
+                    &fx_blocks[bi],
+                    &fy,
+                    &fz_blocks[bi],
+                    &rx_blocks[bi],
+                    &ry_smeared,
+                    &rz_blocks[bi],
+                    &orig_ry,
+                )
+            };
+            for lane in 0..8 {
+                value += vfs[lane] * vals[lane];
+            }
+        }
+        value
+    }
+
     fn sample(&self, bx: i32, by: i32, bz: i32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.main.len() == 8
+            && self.min.len() == 16
+            && self.max.len() == 16
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            #[derive(Clone, Copy)]
+            struct FloatColCache {
+                ptr: usize,
+                bx: i32,
+                bz: i32,
+                main_fx: [[i32; 8]; 1],
+                main_fz: [[i32; 8]; 1],
+                main_rx: [[f32; 8]; 1],
+                main_rz: [[f32; 8]; 1],
+                min_fx: [[i32; 8]; 2],
+                min_fz: [[i32; 8]; 2],
+                min_rx: [[f32; 8]; 2],
+                min_rz: [[f32; 8]; 2],
+                max_fx: [[i32; 8]; 2],
+                max_fz: [[i32; 8]; 2],
+                max_rx: [[f32; 8]; 2],
+                max_rz: [[f32; 8]; 2],
+            }
+            thread_local! {
+                static FLOAT_COL_CACHE: std::cell::RefCell<FloatColCache> = const {
+                    std::cell::RefCell::new(FloatColCache {
+                        ptr: 0,
+                        bx: i32::MIN,
+                        bz: i32::MIN,
+                        main_fx: [[0; 8]; 1],
+                        main_fz: [[0; 8]; 1],
+                        main_rx: [[0.0; 8]; 1],
+                        main_rz: [[0.0; 8]; 1],
+                        min_fx: [[0; 8]; 2],
+                        min_fz: [[0; 8]; 2],
+                        min_rx: [[0.0; 8]; 2],
+                        min_rz: [[0.0; 8]; 2],
+                        max_fx: [[0; 8]; 2],
+                        max_fz: [[0; 8]; 2],
+                        max_rx: [[0.0; 8]; 2],
+                        max_rz: [[0.0; 8]; 2],
+                    })
+                };
+            }
+            let self_ptr = self as *const Self as usize;
+            let y = f64::from(by);
+            return FLOAT_COL_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.ptr != self_ptr || cache.bx != bx || cache.bz != bz {
+                    cache.ptr = self_ptr;
+                    cache.bx = bx;
+                    cache.bz = bz;
+                    let (x, z) = (f64::from(bx), f64::from(bz));
+                    let mut f_main = 1.0f64;
+                    let (fx0, fz0, rx0, rz0) = Self::prep_xz_block(
+                        &self.main,
+                        x * self.xz_main,
+                        z * self.xz_main,
+                        &mut f_main,
+                    );
+                    cache.main_fx[0] = fx0;
+                    cache.main_fz[0] = fz0;
+                    cache.main_rx[0] = rx0;
+                    cache.main_rz[0] = rz0;
+
+                    let (lx, lz) = (x * self.xz_mult, z * self.xz_mult);
+                    let mut f_min = 1.0f64;
+                    let (fx0, fz0, rx0, rz0) =
+                        Self::prep_xz_block(&self.min[..8], lx, lz, &mut f_min);
+                    let (fx1, fz1, rx1, rz1) =
+                        Self::prep_xz_block(&self.min[8..16], lx, lz, &mut f_min);
+                    cache.min_fx = [fx0, fx1];
+                    cache.min_fz = [fz0, fz1];
+                    cache.min_rx = [rx0, rx1];
+                    cache.min_rz = [rz0, rz1];
+
+                    let mut f_max = 1.0f64;
+                    let (fx0, fz0, rx0, rz0) =
+                        Self::prep_xz_block(&self.max[..8], lx, lz, &mut f_max);
+                    let (fx1, fz1, rx1, rz1) =
+                        Self::prep_xz_block(&self.max[8..16], lx, lz, &mut f_max);
+                    cache.max_fx = [fx0, fx1];
+                    cache.max_fz = [fz0, fz1];
+                    cache.max_rx = [rx0, rx1];
+                    cache.max_rz = [rz0, rz1];
+                }
+                // SAFETY: AVX2 support verified above.
+                let main = unsafe {
+                    Self::stack_avx2_with_xz(
+                        &self.main,
+                        self.main_smear,
+                        12.75,
+                        y * self.y_main,
+                        (
+                            &cache.main_fx,
+                            &cache.main_fz,
+                            &cache.main_rx,
+                            &cache.main_rz,
+                        ),
+                    )
+                };
+                let alpha = (main + 0.5f32).clamp(0.0, 1.0);
+                let y_lim = y * self.y_mult;
+                let vf_lim = f64::from(0.999_984_74_f32);
+                if alpha == 0.0 {
+                    unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.min,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.min_fx, &cache.min_fz, &cache.min_rx, &cache.min_rz),
+                        )
+                    }
+                } else if alpha == 1.0 {
+                    unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.max,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.max_fx, &cache.max_fz, &cache.max_rx, &cache.max_rz),
+                        )
+                    }
+                } else {
+                    let a = unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.min,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.min_fx, &cache.min_fz, &cache.min_rx, &cache.min_rz),
+                        )
+                    };
+                    let b = unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.max,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.max_fx, &cache.max_fz, &cache.max_rx, &cache.max_rz),
+                        )
+                    };
+                    a + alpha * (b - a)
+                }
+            });
+        }
         let (x, y, z) = (f64::from(bx), f64::from(by), f64::from(bz));
         let main = Self::stack(
             &self.main,

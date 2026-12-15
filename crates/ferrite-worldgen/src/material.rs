@@ -148,7 +148,7 @@ struct TemperatureModel {
     /// `Biome.TEMPERATURE_NOISE`.
     height_noise: SimplexNoise,
     /// Per biome id: base temperature and whether the `frozen` modifier applies.
-    biomes: std::collections::HashMap<u32, (f32, bool)>,
+    biomes: Box<[Option<(f32, bool)>]>,
     sea_level: i32,
 }
 
@@ -163,7 +163,8 @@ impl TemperatureModel {
             layer(0.5, 0.285_714_3),
             layer(0.25, 0.571_428_6),
         ];
-        let mut biomes = std::collections::HashMap::new();
+        let mut raw_biomes = Vec::new();
+        let mut max_id = 0usize;
         if let Ok(entries) = std::fs::read_dir(r.worldgen_dir.join("biome")) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -177,17 +178,20 @@ impl TemperatureModel {
                     continue;
                 };
                 let frozen = json["temperature_modifier"].as_str() == Some("frozen");
-                biomes.insert(
-                    (r.biome_id)(&format!("minecraft:{stem}")),
-                    (temperature as f32, frozen),
-                );
+                let id = (r.biome_id)(&format!("minecraft:{stem}"));
+                max_id = max_id.max(id as usize);
+                raw_biomes.push((id as usize, (temperature as f32, frozen)));
             }
+        }
+        let mut biomes = vec![None; max_id + 1];
+        for (id, entry) in raw_biomes {
+            biomes[id] = Some(entry);
         }
         Self {
             frost,
             info: SimplexNoise::new(&mut LegacyRandom::new(2345)),
             height_noise: SimplexNoise::new(&mut LegacyRandom::new(1234)),
-            biomes,
+            biomes: biomes.into_boxed_slice(),
             sea_level: r.sea_level,
         }
     }
@@ -213,7 +217,7 @@ impl TemperatureModel {
 
     /// `Biome.getTemperature(pos, seaLevel)`.
     fn at(&self, biome: u32, x: i32, y: i32, z: i32) -> f32 {
-        let Some(&(base, frozen)) = self.biomes.get(&biome) else {
+        let Some(&(base, frozen)) = self.biomes.get(biome as usize).and_then(|x| x.as_ref()) else {
             return 0.5;
         };
         let temp = if frozen {
@@ -1648,7 +1652,7 @@ mod tests {
             ],
             info: SimplexNoise::new(&mut LegacyRandom::new(2345)),
             height_noise: SimplexNoise::new(&mut LegacyRandom::new(1234)),
-            biomes: [(1, (base, frozen))].into_iter().collect(),
+            biomes: [None, Some((base, frozen))].into_iter().collect(),
             sea_level: 63,
         }
     }

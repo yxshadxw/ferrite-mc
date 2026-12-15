@@ -583,8 +583,18 @@ impl EntityStore {
     }
 
     #[inline]
+    pub fn pos_at(&self, dense: usize) -> Vec3 {
+        self.pos[dense]
+    }
+
+    #[inline]
     pub fn vel(&self, key: EntityKey) -> Option<Vec3> {
         self.dense(key).map(|i| self.vel[i])
+    }
+
+    #[inline]
+    pub fn vel_at(&self, dense: usize) -> Vec3 {
+        self.vel[dense]
     }
 
     #[inline]
@@ -593,8 +603,18 @@ impl EntityStore {
     }
 
     #[inline]
+    pub fn bbox_at(&self, dense: usize) -> AABB {
+        self.bbox[dense]
+    }
+
+    #[inline]
     pub fn flags(&self, key: EntityKey) -> Option<Flags> {
         self.dense(key).map(|i| self.flags[i])
+    }
+
+    #[inline]
+    pub fn flags_at(&self, dense: usize) -> Flags {
+        self.flags[dense]
     }
 
     #[inline]
@@ -608,8 +628,18 @@ impl EntityStore {
     }
 
     #[inline]
+    pub fn data_at(&self, dense: usize) -> &EntityData {
+        &self.data[dense]
+    }
+
+    #[inline]
     pub fn data_mut(&mut self, key: EntityKey) -> Option<&mut EntityData> {
         self.dense(key).map(|i| &mut self.data[i])
+    }
+
+    #[inline]
+    pub fn data_at_mut(&mut self, dense: usize) -> &mut EntityData {
+        &mut self.data[dense]
     }
 
     /// [`EntityStore::set_vel`] for a dense index the caller already resolved with

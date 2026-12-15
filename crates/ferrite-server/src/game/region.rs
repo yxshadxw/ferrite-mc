@@ -2868,7 +2868,7 @@ impl Player {
             PREFETCH_CHUNKS
         };
         let scan_limit = self.queue.len().min(prefetch_cap);
-        if let Some(source) = self.source.clone()
+        if let Some(source) = self.source.as_ref()
             && old_prefetched < scan_limit
         {
             let slice = &self.queue.make_contiguous()[old_prefetched..scan_limit];
@@ -21928,10 +21928,6 @@ impl Region {
         }
         // Always keep `CROSS_REGION_VIEWER_META` synced for local players so remote
         // entity-only regions (even with a single player online) never fall back to `session = 0`.
-        let has_remote_players = {
-            let positions = ctx.positions.lock().unwrap_or_else(|e| e.into_inner());
-            positions.len() > self.players.len()
-        };
         if !self.players.is_empty() {
             let mut meta = CROSS_REGION_VIEWER_META
                 .lock()
@@ -21949,18 +21945,16 @@ impl Region {
                 }
             }
         }
-        // Compute entity horizontal bounding box only when remote players exist outside this region.
+        // Compute entity horizontal bounding box first so we only lock `ctx.positions` once.
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_z = f64::INFINITY;
         let mut max_z = f64::NEG_INFINITY;
-        if has_remote_players {
-            for &pos in self.entities.tracking_slices_mut().0.iter() {
-                min_x = min_x.min(pos.x);
-                max_x = max_x.max(pos.x);
-                min_z = min_z.min(pos.z);
-                max_z = max_z.max(pos.z);
-            }
+        for &pos in self.entities.tracking_slices_mut().0.iter() {
+            min_x = min_x.min(pos.x);
+            max_x = max_x.max(pos.x);
+            min_z = min_z.min(pos.z);
+            max_z = max_z.max(pos.z);
         }
         struct RemoteViewerOwned {
             uuid: Uuid,
@@ -21972,7 +21966,7 @@ impl Region {
             outbound: OutboundSender,
         }
         let mut remote_owned: Vec<RemoteViewerOwned> = Vec::new();
-        if has_remote_players && min_x.is_finite() {
+        if min_x.is_finite() {
             // Filter by position FIRST so we never copy `loaded` chunk sets for distant players.
             let nearby: Vec<(Uuid, [f64; 3], u64, i32)> = {
                 let positions = ctx.positions.lock().unwrap_or_else(|e| e.into_inner());

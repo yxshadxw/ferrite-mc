@@ -1052,12 +1052,8 @@ impl NoiseChunkGenerator {
         // The second operand (noodle caves) holds its own `interpolated` nodes: vanilla
         // interpolates each of them and evaluates the expression around them per block.
         let mut sec_nodes: Vec<&DensityFunction> = Vec::new();
-        let sec_pure = min_exact.is_some()
-            && self
-                .settings
-                .final_density
-                .as_top_level_min()
-                .is_some_and(|(_, secondary)| secondary.pure_outer_interpolated(&mut sec_nodes))
+        let sec_pure = min_exact
+            .is_some_and(|(_, secondary)| secondary.pure_outer_interpolated(&mut sec_nodes))
             && !sec_nodes.is_empty()
             && sec_nodes.len() <= 8;
         let mut sec_inputs = GEN_SEC_INPUTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
@@ -1292,6 +1288,9 @@ impl NoiseChunkGenerator {
         };
 
         // Trilinearly interpolate within each cell and place base blocks (heightmaps updated once at end).
+        let mut cell_dens = [0.0f32; 512];
+        let mut cell_sec = [0.0f32; 512];
+        let mut cell_nodes = [[0.0f32; 512]; 8];
         for cy in 0..(cells_y - 1) {
             let cell_wy_base = min_y + (cy * cell_h) as i32;
             let cell_wy_end = cell_wy_base + cell_h as i32;
@@ -1437,9 +1436,6 @@ impl NoiseChunkGenerator {
                             }
                         }
                     };
-                    let mut cell_dens = [0.0f32; 512];
-                    let mut cell_sec = [0.0f32; 512];
-                    let mut cell_nodes = [[0.0f32; 512]; 8];
                     if min_exact.is_some() {
                         let g = |dx: usize, dy: usize, dz: usize, a: &[f32]| {
                             a[idx(cx + dx, cy + dy, cz + dz)]
