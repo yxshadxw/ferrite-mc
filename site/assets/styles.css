@@ -96,7 +96,7 @@ code {
   font-size: 17px;
   letter-spacing: -0.03em;
 }
-.brand-mark { width: 27px; height: 27px; color: var(--ink); }
+.brand-mark { width: 27px; height: 27px; }
 .brand-tag {
   font-family: var(--mono);
   font-size: 10px;
