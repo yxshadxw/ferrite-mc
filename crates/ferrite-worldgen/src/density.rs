@@ -971,6 +971,50 @@ impl DensityFunction {
                     });
                 }
             }
+            DensityFunction::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let mut inp = [0.0f64; 32];
+                input.compute_batch_xz(xs, y, zs, noises, cache, &mut inp[..len]);
+                let mut any_in = false;
+                let mut any_out = false;
+                for &v in &inp[..len] {
+                    if v >= *min_inclusive && v < *max_exclusive {
+                        any_in = true;
+                    } else {
+                        any_out = true;
+                    }
+                }
+                if !any_out {
+                    when_in_range.compute_batch_xz(xs, y, zs, noises, cache, out);
+                } else if !any_in {
+                    when_out_of_range.compute_batch_xz(xs, y, zs, noises, cache, out);
+                } else {
+                    let mut in_buf = [0.0f64; 32];
+                    let mut out_buf = [0.0f64; 32];
+                    when_in_range.compute_batch_xz(xs, y, zs, noises, cache, &mut in_buf[..len]);
+                    when_out_of_range.compute_batch_xz(
+                        xs,
+                        y,
+                        zs,
+                        noises,
+                        cache,
+                        &mut out_buf[..len],
+                    );
+                    for i in 0..len {
+                        let v = inp[i];
+                        out[i] = if v >= *min_inclusive && v < *max_exclusive {
+                            in_buf[i]
+                        } else {
+                            out_buf[i]
+                        };
+                    }
+                }
+            }
             _ => {
                 for i in 0..len {
                     out[i] =

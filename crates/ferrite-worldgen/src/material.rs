@@ -753,6 +753,34 @@ impl Drop for JitterMemo {
     }
 }
 
+thread_local! {
+    static CTX_NOISE_2D_POOL: std::cell::RefCell<Vec<(i32, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CTX_NOISE_3D_POOL: std::cell::RefCell<Vec<(i64, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl<E: SurfaceEnv + ?Sized> Drop for Ctx<'_, E> {
+    fn drop(&mut self) {
+        let v2 = std::mem::take(&mut self.noise_2d);
+        if v2.capacity() > 0 {
+            let _ = CTX_NOISE_2D_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    *pool = v2;
+                }
+            });
+        }
+        let v3 = std::mem::take(&mut self.noise_3d);
+        if v3.capacity() > 0 {
+            let _ = CTX_NOISE_3D_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    *pool = v3;
+                }
+            });
+        }
+    }
+}
+
 /// Per-column and per-block state the conditions read (`MaterialRuleContext`).
 struct Ctx<'a, E: SurfaceEnv + ?Sized> {
     sys: &'a MaterialSystem,
@@ -1269,10 +1297,16 @@ impl MaterialSystem {
         for (slot, y) in below_may_apply.iter_mut().zip(min_y..=max_y) {
             *slot = rule_may_apply(&self.rule_below, y, anchors, &mut *ctx.env);
         }
+        let z_coords: [f64; 16] = std::array::from_fn(|lz| f64::from(base_z + lz as i32));
         for lx in 0..16usize {
-            for lz in 0..16usize {
+            let wx = base_x + lx as i32;
+            let x_coords = [f64::from(wx); 16];
+            let mut sd_noise = [0.0f64; 16];
+            self.surface_noise
+                .get_batch_xz(&x_coords, 0.0, &z_coords, &mut sd_noise);
+            for (lz, &sd_n) in sd_noise.iter().enumerate() {
                 let col = lz * 16 + lx;
-                let (wx, wz) = (base_x + lx as i32, base_z + lz as i32);
+                let wz = base_z + lz as i32;
                 let starting_height = heights[col] + 1;
                 let surface_biome = self.biome_at(ctx.env, wx, starting_height, wz);
                 let height_now = if Some(surface_biome) == self.eroded_badlands {
@@ -1299,7 +1333,8 @@ impl MaterialSystem {
                 ctx.z = wz;
                 ctx.gradient_x = gx;
                 ctx.gradient_z = gz;
-                ctx.surface_depth = self.surface_depth(wx, wz);
+                ctx.surface_depth =
+                    (sd_n * 2.75 + 3.0 + self.noise_random.next_f64_at(wx, 0, wz) * 0.25) as i32;
                 ctx.secondary = None;
                 ctx.min_surface_level = None;
                 let mut stone_above = 0;
@@ -1374,6 +1409,24 @@ impl MaterialSystem {
         min_gen_y: i32,
         gen_depth: i32,
     ) -> Ctx<'a, E> {
+        let mut noise_2d = CTX_NOISE_2D_POOL
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut p| std::mem::take(&mut *p))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        noise_2d.clear();
+        noise_2d.resize(self.noises.len(), (i32::MIN, 0.0));
+        let mut noise_3d = CTX_NOISE_3D_POOL
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut p| std::mem::take(&mut *p))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        noise_3d.clear();
+        noise_3d.resize(self.noises.len(), (i64::MIN, 0.0));
         Ctx {
             sys: self,
             env,
@@ -1396,8 +1449,8 @@ impl MaterialSystem {
             quart_jitter: [[0.0; 3]; 8],
             jitter_memo: None,
             uniform_cell: None,
-            noise_2d: vec![(i32::MIN, 0.0); self.noises.len()],
-            noise_3d: vec![(i64::MIN, 0.0); self.noises.len()],
+            noise_2d,
+            noise_3d,
         }
     }
 

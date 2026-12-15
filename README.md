@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.10-e11d48?style=flat-square" alt="v1.2.10"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.11-e11d48?style=flat-square" alt="v1.2.11"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -36,7 +36,7 @@
 
 Measured on 2026-12-14 on a shared 12-vCPU Xeon 8358. Lower is better except for worldgen.
 
-| Metric | **v1.2.10** | vs v1.2.9 / v1.2.5 |
+| Metric | **v1.2.11** | vs v1.2.9 / v1.2.5 |
 |---|---:|---:|
 | 800 bots · view 10, average tick | **9.03 ms** | **−15.9%** vs 1.2.9 (`10.74 ms`) · **−28.0%** vs 1.2.5 |
 | 800 bots · view 10, p99 tick | **19.54 ms** | `0` ticks > 50 ms (`18.1%` tick budget) |
