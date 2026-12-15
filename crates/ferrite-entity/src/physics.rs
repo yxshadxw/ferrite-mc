@@ -162,27 +162,21 @@ pub fn fluid_height(blocks: &impl BlockGetter, area: AABB, lava: bool) -> f64 {
     let (x1, y1, z1) = block_pos(area.max);
     for x in x0..=x1 {
         for z in z0..=z1 {
-            // Walk downward so `above_is_fluid` reuses the previous y iteration's fluid check
-            // instead of re-reading `(x, y + 1, z)` for every fluid cell in the column.
-            let mut above_known = false;
-            let mut above_is_fluid = false;
+            // Walk downward so we break immediately after the highest fluid cell in the column.
+            let mut above_is_empty = false;
             for y in (y0..=y1).rev() {
                 let Some(amount) = is(blocks.block_state(x, y, z)) else {
-                    above_known = true;
-                    above_is_fluid = false;
+                    above_is_empty = true;
                     continue;
                 };
-                let full = if above_known {
-                    above_is_fluid
-                } else {
-                    is(blocks.block_state(x, y + 1, z)).is_some()
-                };
-                above_known = true;
-                above_is_fluid = true;
+                let full = !above_is_empty && is(blocks.block_state(x, y + 1, z)).is_some();
                 let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
                 if top >= area.min.y {
                     height = height.max(top - area.min.y);
                 }
+                // Lower fluid cells in this column have `top' <= y <= top`, so they can never
+                // exceed `height`.
+                break;
             }
         }
     }

@@ -231,8 +231,11 @@ impl FluidTicks {
                 remaining.clear();
                 for (due, seq, pos) in entries.drain(..) {
                     if due <= cursor {
-                        if self.pending.get(&pos) == Some(&(due, seq)) {
-                            self.pending.remove(&pos);
+                        if let std::collections::hash_map::Entry::Occupied(entry) =
+                            self.pending.entry(pos)
+                            && *entry.get() == (due, seq)
+                        {
+                            entry.remove();
                             self.now = due;
                             self.tick(world, pos);
                         }
@@ -251,12 +254,13 @@ impl FluidTicks {
                     break;
                 }
                 self.queue.pop();
-                if self.pending.get(&pos) != Some(&(due, seq)) {
-                    continue;
+                if let std::collections::hash_map::Entry::Occupied(entry) = self.pending.entry(pos)
+                    && *entry.get() == (due, seq)
+                {
+                    entry.remove();
+                    self.now = due;
+                    self.tick(world, pos);
                 }
-                self.pending.remove(&pos);
-                self.now = due;
-                self.tick(world, pos);
             }
             cursor = match cursor.checked_add(1) {
                 Some(next) => next,

@@ -975,20 +975,17 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
                 on_framed(vi, viewers[vi].key, buf);
                 buf.clear();
             } else {
-                let mut merged = Vec::with_capacity(total);
-                if !main_buf.is_empty() {
-                    merged.extend_from_slice(main_buf);
-                    main_buf.clear();
-                }
+                main_buf.reserve(total.saturating_sub(main_buf.len()));
                 for w_batch in &mut completed {
                     if let Some(bytes) = w_batch.per_viewer_framed.get_mut(vi)
                         && !bytes.is_empty()
                     {
-                        merged.extend_from_slice(bytes);
+                        main_buf.extend_from_slice(bytes);
                         bytes.clear();
                     }
                 }
-                on_framed(vi, viewers[vi].key, &mut merged);
+                on_framed(vi, viewers[vi].key, main_buf);
+                main_buf.clear();
             }
         }
         {
@@ -1939,12 +1936,12 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                             }
                             build_pairing_packets(data, pos, pkt_buf, paired_equipment)
                         });
-                        let mut sm = started_w;
-                        while sm != 0 {
-                            let tz = sm.trailing_zeros() as usize;
-                            sm &= sm - 1;
-                            let vi = base_vi | tz;
-                            for pkt in pkts.iter() {
+                        for pkt in pkts.iter() {
+                            let mut sm = started_w;
+                            while sm != 0 {
+                                let tz = sm.trailing_zeros() as usize;
+                                sm &= sm - 1;
+                                let vi = base_vi | tz;
                                 emit(Some(vi), viewers[vi].key, pkt);
                             }
                         }
@@ -2217,16 +2214,18 @@ fn send_changes_arc(
                 let pkt = encode_arc(&SetEntityData { id, values }, pkt_buf);
                 broadcast_pkt(&pkt);
             }
-            let dirty_equipment = data.equipment.take_dirty_wire_slots();
-            if !dirty_equipment.is_empty() {
-                let pkt = encode_arc(
-                    &SetEquipment {
-                        entity_id: VarInt(data.id),
-                        slots: dirty_equipment,
-                    },
-                    pkt_buf,
-                );
-                broadcast_pkt(&pkt);
+            if data.equipment.is_dirty() {
+                let dirty_equipment = data.equipment.take_dirty_wire_slots();
+                if !dirty_equipment.is_empty() {
+                    let pkt = encode_arc(
+                        &SetEquipment {
+                            entity_id: VarInt(data.id),
+                            slots: dirty_equipment,
+                        },
+                        pkt_buf,
+                    );
+                    broadcast_pkt(&pkt);
+                }
             }
         }
         let head = pack_degrees(data.head_yaw);

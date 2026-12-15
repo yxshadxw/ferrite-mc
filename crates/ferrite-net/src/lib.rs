@@ -1524,7 +1524,14 @@ impl QueuedBody {
                     0
                 }
             }
-            _ => self.raw_len(),
+            _ => {
+                let len = self.raw_len();
+                if !encrypted && enc_cfg.0.is_none_or(|t| len < t) {
+                    0
+                } else {
+                    len
+                }
+            }
         }
     }
     fn encode_into(

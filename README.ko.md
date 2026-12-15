@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.11-e11d48?style=flat-square" alt="v1.2.11"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.12-e11d48?style=flat-square" alt="v1.2.12"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -36,17 +36,17 @@
 
 2026-12-14, 공유 12-vCPU Xeon 8358 측정. 월드젠을 제외하면 낮을수록 좋습니다.
 
-| 지표 | **v1.2.11** | v1.2.9 / v1.2.5 대비 |
+| 지표 | **v1.2.12** | v1.2.9 / v1.2.5 대비 |
 |---|---:|---:|
-| 800봇 · view 10, 평균 틱 | **9.03 ms** | **−15.9%** vs 1.2.9 (`10.74 ms`) · **−28.0%** vs 1.2.5 |
-| 800봇 · view 10, p99 틱 | **19.54 ms** | `50 ms` 초과 `0회` (틱 예산 `18.1%`) |
-| 1,000봇 · view 2, 평균 / 피크 RSS | **4.70 ms / 1,240 MiB** | `10.26 ms` p99 (1.2.9) · **−4.9% RSS** |
-| 월드젠, 오버월드 / 엔드, 12스레드 | **169.2 / 3,019.8 cps** | 지형 **3.89 ms/청크** (`7f1092f91dd440a0`) |
-| 100봇 접속 p50 | **1.85 ms** (1.2.9) | 피크 RSS `133.1 MiB` (1.2.10) |
+| 800봇 · view 10, 평균 틱 | **9.03 ms** (1.2.10) / **10.03 ms** (부하 7.2) | **−28.0%** vs 1.2.5 (`12.55 ms`) |
+| 800봇 · view 10, p99 틱 | **19.48 ms** | `50 ms` 초과 `0회` · 스레드 `99개` (`−34%`) |
+| 1,000봇 · view 2, 평균 / 피크 RSS | **4.64 ms / 1,055 MiB** | **−14.9% RSS** vs 1.2.10 (`1,240 MiB`) |
+| 월드젠, 오버월드 / 엔드, 12스레드 | **169.2 / 3,019.8 cps** | 지형 **3.89–3.92 ms/청크** (`7f1092f91dd440a0`) |
+| 100봇 접속 p50 | **1.85 ms** (1.2.9) | 피크 RSS `128.4 MiB` (1.2.12) |
 | 청크 팬아웃, 200명 | **195.2×** 빠름 (`69.34 → 0.36 ms`) | SharedFrame 대 소켓별 zlib |
 
-Wave 32~40 최적화를 통해 800봇 view 10 평균 틱을 **10 ms 미만(`9.03 ms`)**, 지형 생성을 **3.89 ms/청크**, 엔드 월드젠을 **3,000 chunks/s 이상**으로 끌어올렸으며 지형 해시(`7f1092f91dd440a0`)는 바닐라와 비트 동일합니다.
-최신 리포트: [v1.2.10 리포트](docs/perf/v1.2.10/README.md) · 전체 13개 시나리오 매트릭스: [v1.2.9 리포트](docs/perf/v1.2.9/README.md).
+Wave 42~45 최적화로 1,000봇 피크 RSS를 **1,055 MiB**(`1.2.4` 대비 −27%), 프로세스 스레드 수를 **34~48%**, 800봇 view 10 p99 틱을 **19.48 ms**(`50 ms` 초과 0회)까지 줄였습니다.
+최신 리포트: [v1.2.12 리포트](docs/perf/v1.2.12/README.md) · 전체 13개 시나리오 매트릭스: [v1.2.9 리포트](docs/perf/v1.2.9/README.md).
 
 **다른 서버와 비교** (상세와 한계: [Ferrite가 더 빠른 이유](#ferrite가-더-빠른-이유)):
 
