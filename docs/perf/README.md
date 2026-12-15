@@ -1,13 +1,16 @@
 # Performance benchmark reports
 
 > **Latest release rerun: [`v1.2.12/README.md`](v1.2.12/README.md).** The full 13-scenario matrix on
-> the 1.2.12 tree (2026-12-15): 800 bots view 10 at `10.74 / 20.46 ms` (best of two; 1.2.9:
-> `10.74 / 19.84 ms`), 1,000 view 2 at `4.47 / 10.44 ms` with `1,030 MiB` peak RSS (−21% vs 1.2.9),
-> worldgen `169.2 ch/s` at 12T (peak `169.8` at 11) and the same terrain hash `7f1092f91dd440a0`.
-> All 13 scenarios stayed at 0 ticks over 50 ms; average tick time fell in 5 of 13 and p99 in 4 of
-> 13 (mostly host drift), while peak RSS fell in 10 of 13 and thread count fell 27–44% in 10 of 13.
-> The 1,000 ch/s worldgen goal was not reached. Storage, SLP and pregen were not re-measured. The
-> host load was `0.52–4.79`; raw logs and `metrics.json` are committed next to the report.
+> the 1.2.12 tree (2026-12-15), rerun with per-metric medians (3 runs per scenario, 5 for 800/view 10):
+> 800 bots view 10 at `10.64 / 19.58 ms` (v1.2.9: `10.74 / 19.84 ms`) with `1,294 MiB` peak RSS,
+> 1,000 view 2 at `4.31 / 10.66 ms` with `1,048 MiB` peak RSS (−20% vs 1.2.9), worldgen `170.1 ch/s`
+> at 12T (6.07×; Nether `300.3`, End `2,795.6`) and the same terrain hash `7f1092f91dd440a0`.
+> All 13 scenarios stayed at 0 ticks over 50 ms; average tick time fell in 8 of 13 and p99 in 5 of
+> 13 (mostly host drift), while peak RSS fell in 12 of 13 and thread count fell in all 13 by 3–42%.
+> The 1,000 ch/s worldgen goal was not reached. Storage, SLP and pregen were carried from 1.2.2.
+> The host was otherwise idle; the recorded 1-minute load at start was `0.49–10.45` because the
+> previous in-process bot run decays into the next average. Raw logs and `metrics.json` are committed
+> next to the report.
 >
 > **Previous release rerun: [`v1.2.9/README.md`](v1.2.9/README.md).** 800 bots view 10 at
 > `10.74 / 19.84 ms`, 1,000 view 2 at `4.74 / 10.26 ms`, worldgen `169.1 ch/s` at 12T and the

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title data-i18n="meta.title">Ferrite — Rust로 다시 쓴 Minecraft 26.3 서버</title>
-  <meta name="description" content="Ferrite는 Minecraft Java 26.3(protocol 777)을 위한 Folia-style 리전 멀티스레딩 Rust 서버입니다. 800봇 view 10에서 10.74 ms, 월드젠 169.2 ch/s, 순수 Rust 월드젠.">
+  <meta name="description" content="Ferrite는 Minecraft Java 26.3(protocol 777)을 위한 Folia-style 리전 멀티스레딩 Rust 서버입니다. 800봇 view 10에서 10.64 ms, 월드젠 170.1 ch/s, 순수 Rust 월드젠.">
   <meta property="og:title" content="Ferrite v1.2.12 — Rust Minecraft 26.3 서버">
   <meta property="og:description" content="Folia-style 리전 멀티스레딩, 순수 Rust 월드젠과 .fworld v4 zstd 스토리지. v1.2.12 실측 벤치마크.">
   <meta property="og:image" content="assets/bench-latency-tail.png?v=1212">
@@ -74,16 +74,16 @@
   ./ferrite-bench 800
 
 <span class="dim">fixture workload:</span> bots=800, joined=800/800
-<span class="dim">fixture join phase:</span> 5.14 s, 155.8 joins/s
+<span class="dim">fixture join phase:</span> 6.29 s, 127.1 joins/s
 <span class="dim">fixture mspt distribution:</span>
-  p50=<span class="ok">10.21</span>  p90=<span class="ok">13.76</span>
-  p99=<span class="warn">20.46</span>
-<span class="dim">fixture:</span> bots=800, avg_mspt=<span class="hot">10.74</span>,
-  rss_mb=880.0, samples=600
+  p50=<span class="ok">10.30</span>  p90=<span class="ok">13.94</span>
+  p99=<span class="warn">19.58</span>
+<span class="dim">fixture:</span> bots=800, avg_mspt=<span class="hot">10.64</span>,
+  rss_mb=905.1, samples=600
 <span class="dim">shared frame fan-out:</span> <span class="ok">0.36 ms</span> (195.2×)</pre>
           <div class="terminal-foot">
-            <span><b>10.74 ms</b> avg MSPT</span>
-            <span><b>20.46 ms</b> p99</span>
+            <span><b>10.64 ms</b> avg MSPT</span>
+            <span><b>19.58 ms</b> p99</span>
             <span class="ok" data-i18n="hero.finished">800/800 완주</span>
           </div>
         </div>
@@ -98,12 +98,12 @@
     <section class="stats" aria-label="주요 수치" data-i18n-aria="stats.aria">
       <div class="stat glass">
         <span class="stat-k" data-i18n="stats.800.label">800봇 · view 10</span>
-        <strong>10.74<span>ms</span></strong>
-        <span class="stat-sub" data-i18n="stats.800.sub">평균 MSPT · p99 20.46 ms</span>
+        <strong>10.64<span>ms</span></strong>
+        <span class="stat-sub" data-i18n="stats.800.sub">평균 MSPT · p99 19.58 ms</span>
       </div>
       <div class="stat glass">
         <span class="stat-k" data-i18n="stats.1000.label">1,000봇 · view 2</span>
-        <strong>10.44<span>ms</span></strong>
+        <strong>10.66<span>ms</span></strong>
         <span class="stat-sub" data-i18n="stats.1000.sub">p99 MSPT · 1,000/1,000 완주</span>
       </div>
       <div class="stat glass">
@@ -113,7 +113,7 @@
       </div>
       <div class="stat glass">
         <span class="stat-k" data-i18n="stats.worldgen.label">월드젠 · 12 threads</span>
-        <strong>169.2<span>ch/s</span></strong>
+        <strong>170.1<span>ch/s</span></strong>
         <span class="stat-sub" data-i18n="stats.worldgen.sub">Overworld · 순수 Rust</span>
       </div>
     </section>
@@ -207,7 +207,7 @@
             <tr><th data-i18n="perf.compare.server">서버</th><th data-i18n="perf.compare.join">100봇 접속 p50</th><th data-i18n="perf.compare.rss">100봇 피크 RSS</th></tr>
           </thead>
           <tbody>
-            <tr class="highlight"><td><b>Ferrite 1.2.12</b></td><td><b>1.83 ms</b></td><td><b>135.3 MiB</b></td></tr>
+            <tr class="highlight"><td><b>Ferrite 1.2.12</b></td><td><b>1.87 ms</b></td><td><b>127.5 MiB</b></td></tr>
             <tr><td>Paper 26.3</td><td>603 ms</td><td>2,586 MiB</td></tr>
             <tr><td>Folia 26.3</td><td>3,427 ms</td><td>2,527 MiB</td></tr>
             <tr><td>Pumpkin 0.2.2</td><td>114 ms</td><td>625 MiB</td></tr>
@@ -236,19 +236,19 @@
               <tr><th data-i18n="perf.th.scenario">시나리오</th><th data-i18n="perf.th.avg">평균</th><th data-i18n="perf.th.p99">p99</th><th data-i18n="perf.th.rss">피크 RSS</th></tr>
             </thead>
             <tbody>
-              <tr class="highlight"><td><span class="row-badge">EXTREME</span>800 · view 10</td><td><b>10.74 ms</b></td><td>20.46 ms</td><td>1,520.5 MiB</td></tr>
-              <tr><td>400 · Fixture view 10</td><td>8.21 ms</td><td>17.58 ms</td><td>618.3 MiB</td></tr>
-              <tr><td>800 · Fixture view 6</td><td>7.34 ms</td><td>14.84 ms</td><td>1,154.3 MiB</td></tr>
-              <tr><td>200 · Fixture view 16</td><td>6.87 ms</td><td>11.98 ms</td><td>449.1 MiB</td></tr>
-              <tr><td>800 · standing still</td><td>5.25 ms</td><td>18.34 ms</td><td>678.9 MiB</td></tr>
-              <tr><td>400 · Fixture view 6</td><td>4.94 ms</td><td>14.76 ms</td><td>517.3 MiB</td></tr>
-              <tr><td>400 · forceload ×10</td><td>4.80 ms</td><td>14.65 ms</td><td>511.6 MiB</td></tr>
-              <tr><td>1,000 · view 2</td><td>4.47 ms</td><td>10.44 ms</td><td>1,030.1 MiB</td></tr>
-              <tr><td>400 · 1 ms join storm</td><td>2.40 ms</td><td>11.04 ms</td><td>373.7 MiB</td></tr>
-              <tr><td>400 · Fixture view 2</td><td>2.39 ms</td><td>5.46 ms</td><td>358.4 MiB</td></tr>
-              <tr><td>400 · Superflat</td><td>1.02 ms</td><td>1.61 ms</td><td>256.9 MiB</td></tr>
-              <tr><td>100 · Fixture view 2</td><td>0.91 ms</td><td>2.20 ms</td><td>174.4 MiB</td></tr>
-              <tr><td>100 · Superflat</td><td>0.37 ms</td><td>1.17 ms</td><td>135.3 MiB</td></tr>
+              <tr class="highlight"><td><span class="row-badge">EXTREME</span>800 · view 10</td><td><b>10.64 ms</b></td><td>19.58 ms</td><td>1,293.8 MiB</td></tr>
+              <tr><td>400 · Fixture view 10</td><td>8.40 ms</td><td>17.16 ms</td><td>606.2 MiB</td></tr>
+              <tr><td>200 · Fixture view 16</td><td>6.77 ms</td><td>11.92 ms</td><td>454.4 MiB</td></tr>
+              <tr><td>800 · Fixture view 6</td><td>6.75 ms</td><td>15.63 ms</td><td>1,121.5 MiB</td></tr>
+              <tr><td>800 · standing still</td><td>5.16 ms</td><td>18.21 ms</td><td>681.8 MiB</td></tr>
+              <tr><td>400 · forceload ×10</td><td>4.92 ms</td><td>13.64 ms</td><td>524.1 MiB</td></tr>
+              <tr><td>400 · Fixture view 6</td><td>4.84 ms</td><td>15.30 ms</td><td>502.0 MiB</td></tr>
+              <tr><td>1,000 · view 2</td><td>4.31 ms</td><td>10.66 ms</td><td>1,047.7 MiB</td></tr>
+              <tr><td>400 · 1 ms join storm</td><td>2.36 ms</td><td>9.92 ms</td><td>361.8 MiB</td></tr>
+              <tr><td>400 · Fixture view 2</td><td>2.28 ms</td><td>11.69 ms</td><td>368.8 MiB</td></tr>
+              <tr><td>400 · Superflat</td><td>1.16 ms</td><td>10.63 ms</td><td>265.9 MiB</td></tr>
+              <tr><td>100 · Fixture view 2</td><td>0.93 ms</td><td>2.33 ms</td><td>171.1 MiB</td></tr>
+              <tr><td>100 · Superflat</td><td>0.35 ms</td><td>0.51 ms</td><td>127.5 MiB</td></tr>
             </tbody>
           </table>
           <div class="table-foot">
@@ -260,13 +260,13 @@
         <div class="perf-cards">
           <div class="mini glass">
             <span class="mini-k" data-i18n="perf.mini.stream.k">800봇 · view 10</span>
-            <strong>10.74 <em>ms</em></strong>
-            <p data-i18n="perf.mini.stream.body">800봇 view 10 평균, p99 20.46 ms. 0 ticks &gt; 50 ms, 스레드 172→97개(−44%)입니다.</p>
+            <strong>10.64 <em>ms</em></strong>
+            <p data-i18n="perf.mini.stream.body">800봇 view 10 평균, p99 19.58 ms. 0 ticks &gt; 50 ms, 스레드 172→100개(−42%)입니다.</p>
           </div>
           <div class="mini glass">
             <span class="mini-k" data-i18n="perf.mini.worldgen.k">월드젠 · 12스레드</span>
-            <strong>169.2 <em>ch/s</em></strong>
-            <p data-i18n="perf.mini.worldgen.body">Overworld 12스레드. 1스레드는 28.3 ch/s, 엔드는 3,019.8 cps입니다. 지형 해시는 바닐라와 비트 동일합니다.</p>
+            <strong>170.1 <em>ch/s</em></strong>
+            <p data-i18n="perf.mini.worldgen.body">Overworld 12스레드. 1스레드는 28.0 ch/s, 엔드는 2,795.6 cps입니다. 지형 해시는 바닐라와 비트 동일합니다.</p>
           </div>
           <div class="mini glass">
             <span class="mini-k" data-i18n="perf.mini.storage.k">스토리지</span>
@@ -287,13 +287,13 @@
       </div>
 
       <p class="fineprint" data-i18n="perf.fineprint">
-        v1.2.12 13개 시나리오는 2026-12-15 공유 호스트(부하 0.5–4.8)에서 측정했습니다.
-        800 view 10은 2회 중 최고 10.74 / 20.46 ms(v1.2.9: 10.74 / 19.84)이고, 13개 전체가
-        50 ms 초과 틱 0회입니다. 평균은 13개 중 5개, p99는 4개에서 줄어 대부분 호스트 편차 범위이며,
-        피크 RSS는 10개 시나리오에서, 스레드 수는 10개에서 27~44% 줄었습니다. 1,000 view 2 피크 RSS는
-        1,030 MiB(v1.2.9 대비 −21%)입니다. 월드젠은 12스레드 169.2 ch/s이고 1,000 ch/s 목표는 달성하지
-        못했습니다. 저장·SLP·프리젠 수치는 1.2.2에서 이월했습니다. 대부분 단일 런이라 동일 부하 A/B가
-        아니며, 원시 로그와 p99.9·피크 RSS·CPU를 공개합니다.
+        v1.2.12 13개 시나리오는 2026-12-15 유휴 호스트에서 지표별 중앙값(시나리오당 3회, 800 view 10은 5회)으로 측정했습니다.
+        800 view 10은 10.64 / 19.58 ms(v1.2.9: 10.74 / 19.84)이고, 13개 전체가
+        50 ms 초과 틱 0회입니다. 평균은 13개 중 8개, p99는 5개에서 줄어 대부분 호스트 편차 범위이며,
+        피크 RSS는 12개 시나리오에서, 스레드 수는 13개 전체에서 3~42% 줄었습니다. 1,000 view 2 피크 RSS는
+        1,048 MiB(v1.2.9 대비 −20%)입니다. 월드젠은 12스레드 170.1 ch/s이고 1,000 ch/s 목표는 달성하지
+        못했습니다. 저장·SLP·프리젠 수치는 1.2.2에서 이월했습니다. 시작 시점 1분 부하 0.49–10.45는 직전 봇
+        실행의 잔여 CPU를 포함하며 동일 부하 A/B가 아닙니다. 원시 로그와 p99.9·피크 RSS·CPU를 공개합니다.
       </p>
 
       <div class="perf-charts">

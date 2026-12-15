@@ -174,19 +174,39 @@ def two_panel(name, title, sub, specs, footnote, xpads=(1.5, 1.5)):
     save(fig, name)
 
 
+def comparison_counts(new_m, old_m):
+    n, o = by_key(new_m), by_key(old_m)
+    keys = list(n)
+    total = len(keys)
+    over50 = sum(r["tickOver50Ms"] for r in new_m["scenarios"])
+    return {
+        "total": total,
+        "avg_fell": sum(n[k]["avgMspt"] < o[k]["avgMspt"] for k in keys),
+        "p99_fell": sum(n[k]["p99Mspt"] < o[k]["p99Mspt"] for k in keys),
+        "rss_fell": sum(n[k]["rssPeakMb"] < o[k]["rssPeakMb"] for k in keys),
+        "over50": over50,
+    }
+
+
 def draw_latency_tail():
     new_m, old_m = load("v1.2.12"), load("v1.2.9")
     n, o = by_key(new_m), by_key(old_m)
     a, b = o[HERO], n[HERO]
+    c = comparison_counts(new_m, old_m)
+    budget = "0 ticks > 50 ms" if c["over50"] == 0 else f"{c['over50']} ticks > 50 ms"
+    sub = (f"All {c['total']} scenarios stayed under the 50 ms tick budget. "
+           if c["over50"] == 0 else
+           f"{c['over50']} sampled ticks exceeded 50 ms across the {c['total']} scenarios. ")
     two_panel(
         "latency-tail.png",
-        f"800 bots, view 10: avg {b['avgMspt']:.1f} ms, p99 {b['p99Mspt']:.1f} ms, 0 ticks > 50 ms",
-        "All 13 scenarios stayed under the 50 ms tick budget. "
-        "Rows are bots · view distance; lower is better.",
+        f"800 bots, view 10: avg {b['avgMspt']:.1f} ms, p99 {b['p99Mspt']:.1f} ms, {budget}",
+        sub + "Rows are bots · view distance; lower is better.",
         [("avgMspt", "Average tick time", 1, "ms"), ("p99Mspt", "p99 tick time", 1, "ms")],
-        "Shared 12-vCPU host, mostly single runs, not a matched-load A/B. "
-        "Average tick time fell in 5 of 13 scenarios and p99 in 4 of 13, so small moves are host drift; "
-        "peak RSS fell in 10 of 13. Source: docs/perf/v1.2.9 and v1.2.12 metrics.json",
+        f"Shared 12-vCPU host, per-metric median (3 runs; 5 at 800/view 10), not a matched-load A/B. "
+        f"Average tick time fell in {c['avg_fell']} of {c['total']} scenarios and p99 in "
+        f"{c['p99_fell']} of {c['total']}, so small moves are host drift; "
+        f"peak RSS fell in {c['rss_fell']} of {c['total']}. "
+        "Source: docs/perf/v1.2.9 and v1.2.12 metrics.json",
     )
 
 
@@ -207,48 +227,63 @@ def draw_join():
 
 def draw_resources():
     new_m, old_m = load("v1.2.12"), load("v1.2.9")
-    b, a = by_key(new_m)[HERO], by_key(old_m)[HERO]
+    n, o = by_key(new_m), by_key(old_m)
+    b, a = n[HERO], o[HERO]
+    c = comparison_counts(new_m, old_m)
+    rss_1k = pct(o["fix1000v2"]["rssPeakMb"], n["fix1000v2"]["rssPeakMb"])
+    hero_rss = pct(a["rssPeakMb"], b["rssPeakMb"])
+    hero_phrase = (f"it rose {hero_rss:.0f}% at 800/view 10" if hero_rss >= 0
+                   else f"it fell {abs(hero_rss):.0f}% at 800/view 10")
     two_panel(
         "bench-resources.png",
         f"800 bots at view 10 peak at {b['rssPeakMb']:,.0f} MiB, "
         f"{fmt_pct(pct(a['rssPeakMb'], b['rssPeakMb']))} vs 1.2.9",
         "Bot clients run in the same process, so RSS and CPU include them. Lower is better.",
         [("rssPeakMb", "Peak RSS", 0, "MiB"), ("cpuPct", "Process CPU", 0, "% of one core")],
-        "Peak RSS fell in 10 of 13 scenarios (1,000/view 2: -21%); it rose 12% at 800/view 10. "
+        f"Peak RSS fell in {c['rss_fell']} of {c['total']} scenarios "
+        f"(1,000/view 2: {fmt_pct(rss_1k)}); {hero_phrase}. "
         "Orange marks changes of +3% or more. Source: docs/perf/v1.2.{9,12}/metrics.json",
         xpads=(1.72, 1.5),
     )
 
 
 def draw_delta():
-    new_m = load("v1.2.12")
+    new_m, old_m = load("v1.2.12"), load("v1.2.9")
+    c = comparison_counts(new_m, old_m)
     rows = sorted(new_m["scenarios"], key=lambda r: -r["avgMspt"])
     keys = [key_of(r["id"]) for r in rows]
     height = 1.55 + 0.46 * len(keys) + 1.1
     fig, axes = plt.subplots(1, 2, figsize=(W, height), sharey=True)
-    top = header(fig, height, "Tick time is flat within host drift: 5 of 13 averages fell",
-                 "Percent change from v1.2.9 to v1.2.12. Left of zero is faster. p99 fell in 4 of 13 scenarios.", legend=False)
+    title = (f"Tick time is mostly flat: {c['avg_fell']} of {c['total']} averages fell"
+             if c["avg_fell"] < 7 else
+             f"Average tick time fell in {c['avg_fell']} of {c['total']} scenarios")
+    top = header(fig, height, title,
+                 f"Percent change from v1.2.9 to v1.2.12. Left of zero is faster. "
+                 f"p99 fell in {c['p99_fell']} of {c['total']} scenarios.", legend=False)
     fig.legend(handles=[mpatches.Patch(color=NEW, label="faster"),
                         mpatches.Patch(color=WORSE, label="slower")],
                loc="upper left", bbox_to_anchor=(0.012, 1 - 1.06 / height), ncol=2,
                frameon=False, fontsize=F_BASE, handlelength=1.2, columnspacing=1.4)
     fig.subplots_adjust(top=top - 0.035, bottom=1.0 / height, left=0.205, right=0.985, wspace=0.10)
     y = np.arange(len(keys))
-    for ax, (field, label) in zip(axes, [("avgMspt", "Average tick time"), ("p99Mspt", "p99 tick time")]):
-        vals = [r["deltaVs124"][field] for r in rows]
+    panels = [("avgMspt", "Average tick time"), ("p99Mspt", "p99 tick time")]
+    panel_vals = [[r["deltaVs124"][field] for r in rows] for field, _ in panels]
+    flat = [v for vals in panel_vals for v in vals]
+    neg_lim = max(75.0, -min(0.0, min(flat)) * 1.12)
+    pos_lim = max(25.0, max(0.0, max(flat)) * 1.12)
+    for ax, (field, label), vals in zip(axes, panels, panel_vals):
         ax.barh(y, vals, height=0.62, color=[WORSE if v > 0 else NEW for v in vals], zorder=3)
-        lim = 75
         for i, v in enumerate(vals):
             ax.text(v + (1.5 if v > 0 else -1.5), i, fmt_pct(v), va="center",
                     ha="left" if v > 0 else "right", fontsize=F_BASE, fontweight="bold",
                     color=WORSE if v > 0 else INK)
         ax.axvline(0, color=INK, linewidth=1.2, zorder=4)
-        ax.set_xlim(-lim, 25)
+        ax.set_xlim(-neg_lim, pos_lim)
         ax.set_ylim(len(keys) - 0.45, -0.55)
         ax.set_title(label, loc="left", fontsize=F_PANEL, fontweight="bold", pad=10)
         clean(ax)
     scenario_labels(axes[0], keys)
-    footer(fig, height, "Shared host, mostly single runs; small moves are host drift. "
+    footer(fig, height, "Shared host, per-metric median (3 runs; 5 at 800/view 10); small moves are host drift. "
                         "Source: docs/perf/v1.2.12/metrics.json (changes vs v1.2.9)")
     save(fig, "delta-v129.png")
 

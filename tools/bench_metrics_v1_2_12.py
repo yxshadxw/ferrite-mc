@@ -40,17 +40,26 @@ SCENARIOS = [
     ("forceload", "fixture", 400, 6, 6, False, 5, 10, "400 bots · 10 forceloaded chunks"),
 ]
 
-EXTRA_800V10 = ["fix800v10b"]
+EXTRA_800V10: list[str] = []
 
 
 def fnum(kv: dict[str, str], key: str) -> float:
     return float(kv[key])
 
 
-def parse_scenario(suffix: str, meta) -> dict:
+def scenario_logs(suffix: str) -> list[Path]:
+    reps = sorted((OUT / "raw" / "full" / "reps").glob(f"{suffix}-r*.log"))
+    if reps:
+        return reps
+    return [OUT / "raw" / "full" / f"{suffix}.log"]
+
+
+def parse_scenario(suffix: str, meta, path: Path | None = None) -> dict:
     world, bots, server_view, client_view, still, stagger, forceload, label = meta
     pid = f"v1212-{suffix}"
-    text = (OUT / "raw" / "full" / f"{suffix}.log").read_text()
+    if path is None:
+        path = scenario_logs(suffix)[0]
+    text = path.read_text()
 
     start = re.search(r"start (\S+) load=([\d.]+)", text)
     if not start:
@@ -172,21 +181,50 @@ def parse_scenario(suffix: str, meta) -> dict:
         "keepaliveP50": round(float(keepalive.group(2)), 3) if keepalive else 0.0,
         "keepaliveP99": round(float(keepalive.group(4)), 3) if keepalive else 0.0,
         "load": [float(start.group(2))],
-        "raw": f"raw/full/{suffix}.log",
+        "raw": str(path.relative_to(OUT)).replace("\\", "/"),
         "stages": stages,
     }
 
 
+MEDIAN_FIELDS = {
+    "joined": 0, "walked": 0, "elapsedS": 1, "threads": 0,
+    "joinP50": 3, "joinP90": 3, "joinP99": 3, "joinMax": 3,
+    "joinPhaseP99": 3, "joinsPerSec": 1,
+    "avgMspt": 3, "p50Mspt": 3, "p90Mspt": 3, "p99Mspt": 3, "p99_9Mspt": 3, "maxMspt": 3,
+    "tickSamples": 0, "tickOver50Ms": 0, "tickOver100Ms": 0, "tickBudgetPct": 1,
+    "rssMb": 1, "rssPeakMb": 1, "rssGrowthMb": 1,
+    "cpuPct": 1, "cpuSeconds": 1, "cpuPerBot": 1,
+    "cacheHit": 1, "encodes": 0, "lookups": 0,
+    "receivedMiB": 2, "kibPerBot": 1, "mibPerBotS": 3, "throughput": 2, "kibPerSecPerBot": 1,
+    "walkLatenessP50": 3, "walkLatenessP90": 3, "walkLatenessP99": 3, "walkLatenessMax": 3,
+    "stormLatenessP99": 3, "keepaliveP50": 3, "keepaliveP99": 3,
+}
+
+
+def median_run(parsed: list[dict]) -> dict:
+    """Median of each numeric metric across runs; details from the median-avg run."""
+    by_avg = sorted(parsed, key=lambda row: row["avgMspt"])
+    cur = dict(by_avg[len(by_avg) // 2])
+    for field, digits in MEDIAN_FIELDS.items():
+        value = statistics.median(row[field] for row in parsed)
+        cur[field] = int(round(value)) if digits == 0 else round(value, digits)
+    cur["load"] = sorted(row["load"][0] for row in parsed)
+    return cur
+
+
 def parse_extra_800v10() -> list[dict]:
     rows = []
-    for suffix in ["fix800v10", *EXTRA_800V10]:
-        text = (OUT / "raw" / "full" / f"{suffix}.log").read_text()
+    for path in scenario_logs("fix800v10") + [
+        OUT / "raw" / "full" / f"{suffix}.log" for suffix in EXTRA_800V10
+        if (OUT / "raw" / "full" / f"{suffix}.log").exists()
+    ]:
+        text = path.read_text()
         start = re.search(r"start (\S+) load=([\d.]+)", text)
         summary = re.search(r"^fixture: bots=.*$", text, re.M)
         kv = dict(re.findall(r"(\w+)=([-\d.]+%?)", summary.group(0)))
         rows.append(
             {
-                "log": f"raw/full/{suffix}.log",
+                "log": str(path.relative_to(OUT)).replace("\\", "/"),
                 "avgMspt": round(fnum(kv, "avg_mspt"), 3),
                 "p99Mspt": round(fnum(kv, "p99_mspt"), 3),
                 "p99_9Mspt": round(fnum(kv, "p99_9_mspt"), 3),
@@ -342,27 +380,18 @@ def main() -> None:
     scenarios = []
     loads = []
     for suffix, *meta in SCENARIOS:
-        cur = parse_scenario(suffix, meta)
+        paths = scenario_logs(suffix)
+        parsed = [parse_scenario(suffix, meta, path) for path in paths]
+        cur = median_run(parsed)
+        cur["note"] = f"per-metric median of {len(parsed)} runs"
         old = prev_by_suffix[prev_suffix.get(suffix, suffix)]
         cur["deltaVs124"] = delta(cur, old)
         scenarios.append(cur)
-        text = (OUT / "raw" / "full" / f"{suffix}.log").read_text()
-        loads.extend(float(x) for x in re.findall(r"load=([\d.]+)", text))
+        for path in paths:
+            text = path.read_text()
+            loads.extend(float(x) for x in re.findall(r"load=([\d.]+)", text))
 
     extra = parse_extra_800v10()
-    best = min(extra, key=lambda r: r["avgMspt"])
-    for scenario in scenarios:
-        if scenario["id"] == "v1212-fix800v10":
-            scenario["note"] = f"best of {len(extra)} samples"
-            scenario["avgMspt"] = best["avgMspt"]
-            scenario["p99Mspt"] = best["p99Mspt"]
-            scenario["p99_9Mspt"] = best["p99_9Mspt"]
-            scenario["rssPeakMb"] = best["rssPeakMb"]
-            scenario["cpuPct"] = best["cpuPct"]
-            scenario["load"] = [best["load"]]
-            scenario["raw"] = best["log"]
-            scenario["deltaVs124"] = delta(scenario, prev_by_suffix["fix800v10"])
-
     storage, hotpath, slp = prev["storage"], prev["hotpath"], prev["slp"]
 
     metrics = {
@@ -372,7 +401,7 @@ def main() -> None:
         "session": {
             "date": "2026-12-15",
             "tree": "Ferrite 1.2.12 tree (Waves 32-45): batched fluid/gravity writes, viewer-major tracker, new outbound queue, waypoint slots, streaming chunk save, faster light engine, worldgen ore/surface-rule shortcuts",
-            "note": "shared host not quiet (load 4-10); one run per scenario except 800 view 10 (two); storage/SLP/pregen unchanged from 1.2.9 (originally 1.2.2)",
+            "note": "rerun on an otherwise idle host (recorded 1-min load at start includes decay from the previous in-process bot run); per-metric median of 3 runs (5 for 800/view 10); storage/SLP/pregen carried from 1.2.2",
             "loadMin": round(min(loads), 2),
             "loadMax": round(max(loads), 2),
         },
