@@ -152,11 +152,17 @@ fn merge_of_ticking_and_idle_region_applies_right_after_the_tick() {
         (2..=3).contains(&scheduler.region_count()),
         "merge must wait for A's tick"
     );
-    let bridge = scheduler.owner(ChunkPos(1, 0)).unwrap();
-    assert_eq!(
-        scheduler.region_state(bridge),
-        Some(ferrite_region::RegionState::Transient)
-    );
+    // B can complete its in-flight tick between the owner lookup and the state lookup,
+    // absorbing the third transient region into itself. The current owner is still
+    // transient either way; re-read if the first id was just retired.
+    let bridge_state = loop {
+        let bridge = scheduler.owner(ChunkPos(1, 0)).unwrap();
+        match scheduler.region_state(bridge) {
+            Some(ferrite_region::RegionState::Dead) => thread::yield_now(),
+            state => break state,
+        }
+    };
+    assert_eq!(bridge_state, Some(ferrite_region::RegionState::Transient));
     // B is part of a transient region: it must not start new ticks.
     thread::sleep(Duration::from_millis(150));
     assert_eq!(scheduler.region_count(), 2);
