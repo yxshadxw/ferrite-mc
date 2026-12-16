@@ -334,6 +334,50 @@ fn frame_tracked(operation: i32, header: &[u8], data: &WaypointData) -> Arc<[u8]
     })
 }
 
+/// Frames that depend only on the source, encoded once per sync and shared by every receiver.
+struct SourceFrames {
+    position: [Arc<[u8]>; 2],
+    chunk: [Arc<[u8]>; 2],
+    removal: Arc<[u8]>,
+}
+
+impl SourceFrames {
+    fn new(source: &Source) -> Self {
+        let position = WaypointData::Position(source.block);
+        let chunk = WaypointData::Chunk(source.chunk);
+        Self {
+            position: [
+                frame_tracked(0, &source.header, &position),
+                frame_tracked(2, &source.header, &position),
+            ],
+            chunk: [
+                frame_tracked(0, &source.header, &chunk),
+                frame_tracked(2, &source.header, &chunk),
+            ],
+            removal: frame_with(&TrackedWaypoint {
+                operation: VarInt(1),
+                uuid: source.uuid,
+                style: DEFAULT_STYLE.to_owned(),
+                color: None,
+                data: WaypointData::Empty,
+            }),
+        }
+    }
+
+    fn frame(&self, op: i32, data: &WaypointData) -> Option<Arc<[u8]>> {
+        let idx = match op {
+            0 => 0,
+            2 => 1,
+            _ => return None,
+        };
+        match data {
+            WaypointData::Position(_) => Some(self.position[idx].clone()),
+            WaypointData::Chunk(_) => Some(self.chunk[idx].clone()),
+            _ => None,
+        }
+    }
+}
+
 /// Receivers are sharded by UUID. Each shard owns its `sent` map, so the O(players²) pair loop
 /// takes no locks; below 512 players the shards sync in parallel, above that the packet burst
 /// dominates and the shards run on the locator thread.
@@ -475,6 +519,10 @@ impl Locator {
         let sources: &[Source] = &self.sources_buf;
         let dead_sources: &[(Uuid, usize)] = &self.dead_sources_buf;
         let slot_count = self.next_slot;
+        let mut frames: Vec<Option<SourceFrames>> = (0..slot_count).map(|_| None).collect();
+        for source in sources {
+            frames[source.slot] = Some(SourceFrames::new(source));
+        }
         let mut out = Vec::new();
         for (shard_index, shard) in self.sent.iter_mut().enumerate() {
             sync_shard(
@@ -483,6 +531,7 @@ impl Locator {
                 online,
                 sources,
                 dead_sources,
+                &frames,
                 slot_count,
                 &mut out,
             );
@@ -526,6 +575,7 @@ fn sync_shard(
     online: &HashMap<Uuid, OnlinePlayer>,
     sources: &[Source],
     dead_sources: &[(Uuid, usize)],
+    frames: &[Option<SourceFrames>],
     slot_count: usize,
     out: &mut Vec<(Uuid, Arc<[u8]>)>,
 ) {
@@ -560,6 +610,21 @@ fn sync_shard(
             if rid == source.uuid {
                 continue;
             }
+            let cached = frames.get(source.slot).and_then(Option::as_ref);
+            let removal = || {
+                cached.map_or_else(
+                    || {
+                        frame_with(&TrackedWaypoint {
+                            operation: VarInt(1),
+                            uuid: source.uuid,
+                            style: DEFAULT_STYLE.to_owned(),
+                            color: None,
+                            data: WaypointData::Empty,
+                        })
+                    },
+                    |f| Arc::clone(&f.removal),
+                )
+            };
             let range = if receiver.spectator {
                 f64::INFINITY
             } else {
@@ -570,16 +635,7 @@ fn sync_shard(
             };
             let Some(data) = desired_info(receiver, source, range) else {
                 if rec_map[source.slot].take().is_some() {
-                    out.push((
-                        rid,
-                        frame_with(&TrackedWaypoint {
-                            operation: VarInt(1),
-                            uuid: source.uuid,
-                            style: DEFAULT_STYLE.to_owned(),
-                            color: None,
-                            data: WaypointData::Empty,
-                        }),
-                    ));
+                    out.push((rid, removal()));
                 }
                 continue;
             };
@@ -604,21 +660,15 @@ fn sync_shard(
                     }
                     (a, b) if std::mem::discriminant(a) == std::mem::discriminant(b) => 2,
                     _ => {
-                        out.push((
-                            rid,
-                            frame_with(&TrackedWaypoint {
-                                operation: VarInt(1),
-                                uuid: source.uuid,
-                                style: DEFAULT_STYLE.to_owned(),
-                                color: None,
-                                data: WaypointData::Empty,
-                            }),
-                        ));
+                        out.push((rid, removal()));
                         0
                     }
                 },
             };
-            out.push((rid, frame_tracked(op, &source.header, &data)));
+            let frame = cached
+                .and_then(|f| f.frame(op, &data))
+                .unwrap_or_else(|| frame_tracked(op, &source.header, &data));
+            out.push((rid, frame));
             rec_map[source.slot] = Some(Sent {
                 data,
                 style: source.style.clone(),
