@@ -479,22 +479,23 @@ impl<'a> Aquifer<'a> {
         }
 
         let status1 = self.status(closest[0]);
-        let similarity12 = similarity(distance[0], distance[1]);
         let fluid = status1.at(y);
-        if similarity12 <= 0.0 {
+        // `similarity(d1, d2) <= 0.0` is exactly `d2 - d1 >= 25` for sorted integer distances.
+        if distance[1] - distance[0] >= 25 {
             return Some(fluid);
         }
         if fluid == Fluid::Water && self.global_fluid(y - 1).at(y - 1) == Fluid::Lava {
             return Some(fluid);
         }
+        let similarity12 = similarity(distance[0], distance[1]);
         let mut barrier_noise = f64::NAN;
         let status2 = self.status(closest[1]);
         let barrier12 = similarity12 * self.pressure(x, y, z, &mut barrier_noise, status1, status2);
         if density + barrier12 > 0.0 {
             return None;
         }
-        let similarity13 = similarity(distance[0], distance[2]);
-        if similarity13 > 0.0 {
+        if distance[2] - distance[0] < 25 {
+            let similarity13 = similarity(distance[0], distance[2]);
             let status3 = self.status(closest[2]);
             let barrier13 = similarity12
                 * similarity13
@@ -503,8 +504,8 @@ impl<'a> Aquifer<'a> {
                 return None;
             }
         }
-        let similarity23 = similarity(distance[1], distance[2]);
-        if similarity23 > 0.0 {
+        if distance[2] - distance[1] < 25 {
+            let similarity23 = similarity(distance[1], distance[2]);
             let status3 = self.status(closest[2]);
             let barrier23 = similarity12
                 * similarity23

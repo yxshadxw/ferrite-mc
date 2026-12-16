@@ -30,74 +30,43 @@ fn smoothstep(t: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-/// `v.floor()` for coordinate values that fit in `i32` (every wrapped noise coordinate does).
-/// A truncating cast plus a fixup avoids the out-of-line `floor` call the baseline x86-64
-/// target emits; out-of-range values keep the precise path.
+/// Truncation toward zero for wrapped noise coordinates (always in `i32` range).
+/// The SSE2 intrinsic avoids the saturating-conversion checks Rust's `as i32` emits on a
+/// baseline x86-64 target.
 #[inline(always)]
-fn floor_i(v: f64) -> i32 {
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        target_arch = "aarch64"
-    ))]
+fn trunc_i32(v: f64) -> i32 {
+    #[cfg(target_arch = "x86_64")]
     {
-        // Hardware `vroundsd` / `frintm`: single branchless instruction.
-        return v.floor() as i32;
+        // SAFETY: SSE2 is baseline on x86_64; callers guarantee `v` fits in `i32`.
+        return unsafe { core::arch::x86_64::_mm_cvttsd_si32(core::arch::x86_64::_mm_set_sd(v)) };
     }
     #[allow(unreachable_code)]
-    if v.abs() < 2_147_483_648.0 {
-        let i = v as i32;
-        if v - f64::from(i) < 0.0 { i - 1 } else { i }
-    } else {
-        v.floor() as i32
+    {
+        v as i32
     }
+}
+
+/// `v.floor()` for coordinate values that fit in `i32` (every wrapped noise coordinate does).
+/// A truncating fixup avoids the out-of-line `floor` call the baseline x86-64 target emits.
+#[inline(always)]
+fn floor_i(v: f64) -> i32 {
+    let i = trunc_i32(v);
+    i - i32::from(v - f64::from(i) < 0.0)
 }
 
 /// [`floor_i`] for the fractional part: returns `(floor, v - floor)`.
 #[inline(always)]
 fn floor_split(v: f64) -> (i32, f64) {
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        target_arch = "aarch64"
-    ))]
-    {
-        let f = v.floor();
-        return (f as i32, v - f);
-    }
-    #[allow(unreachable_code)]
-    if v.abs() < 2_147_483_648.0 {
-        let mut i = v as i32;
-        let mut f = v - f64::from(i);
-        if f < 0.0 {
-            i -= 1;
-            f += 1.0;
-        }
-        (i, f)
-    } else {
-        let f = v.floor();
-        (f as i32, v - f)
-    }
+    let i = trunc_i32(v);
+    let frac = v - f64::from(i);
+    let neg = i32::from(frac < 0.0);
+    (i - neg, frac + f64::from(neg))
 }
 
 #[inline(always)]
 fn floor_f(v: f64) -> f64 {
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        target_arch = "aarch64"
-    ))]
-    {
-        return v.floor();
-    }
-    #[allow(unreachable_code)]
-    if v.abs() < 2_147_483_648.0 {
-        let i = v as i32;
-        if v - f64::from(i) < 0.0 {
-            f64::from(i - 1)
-        } else {
-            f64::from(i)
-        }
-    } else {
-        v.floor()
-    }
+    let i = trunc_i32(v);
+    f64::from(i - i32::from(v - f64::from(i) < 0.0))
 }
 
 /// Bit-exact IEEE-754 trilinear interpolation: evaluates all 4 X-lerps in a single AVX2 `__m256d`
@@ -1160,9 +1129,9 @@ impl FloatBlended {
                 let wx = FloatPerlin::wrap(xi) + layer.offset[0];
                 let wy = FloatPerlin::wrap(yi) + layer.offset[1];
                 let wz = FloatPerlin::wrap(zi) + layer.offset[2];
-                let fx_f = wx.floor();
-                let fy_f = wy.floor();
-                let fz_f = wz.floor();
+                let fx_f = floor_f(wx);
+                let fy_f = floor_f(wy);
+                let fz_f = floor_f(wz);
                 fx[lane] = fx_f as i32;
                 fy[lane] = fy_f as i32;
                 fz[lane] = fz_f as i32;
@@ -1219,8 +1188,8 @@ impl FloatBlended {
             let layer = &layers[lane];
             let wx = FloatPerlin::wrap(x * *factor) + layer.offset[0];
             let wz = FloatPerlin::wrap(z * *factor) + layer.offset[2];
-            let fx_f = wx.floor();
-            let fz_f = wz.floor();
+            let fx_f = floor_f(wx);
+            let fz_f = floor_f(wz);
             fx[lane] = fx_f as i32;
             fz[lane] = fz_f as i32;
             rx[lane] = (wx - fx_f) as f32;
@@ -1258,7 +1227,7 @@ impl FloatBlended {
                 let yi = y * factor;
                 let fudge_y_scale = smear * factor;
                 let wy = FloatPerlin::wrap(yi) + layer.offset[1];
-                let fy_f = wy.floor();
+                let fy_f = floor_f(wy);
                 fy[lane] = fy_f as i32;
                 let ry64 = wy - fy_f;
                 let limit = if yi >= 0.0 && yi < ry64 { yi } else { ry64 };
@@ -1667,23 +1636,23 @@ mod wide_sample_tests {
 /// Perlin's 16 gradient vectors. Stored as floats: every value is exactly -1, 0 or 1, so
 /// `FloatPerlin::grad_dot` skips an integer-to-float conversion per axis on the hottest path in
 /// worldgen.
-const GRADIENTS: [[f32; 3]; 16] = [
-    [1.0, 1.0, 0.0],
-    [-1.0, 1.0, 0.0],
-    [1.0, -1.0, 0.0],
-    [-1.0, -1.0, 0.0],
-    [1.0, 0.0, 1.0],
-    [-1.0, 0.0, 1.0],
-    [1.0, 0.0, -1.0],
-    [-1.0, 0.0, -1.0],
-    [0.0, 1.0, 1.0],
-    [0.0, -1.0, 1.0],
-    [0.0, 1.0, -1.0],
-    [0.0, -1.0, -1.0],
-    [1.0, 1.0, 0.0],
-    [0.0, -1.0, 1.0],
-    [-1.0, 1.0, 0.0],
-    [0.0, -1.0, -1.0],
+const GRADIENTS: [[f32; 4]; 16] = [
+    [1.0, 1.0, 0.0, 0.0],
+    [-1.0, 1.0, 0.0, 0.0],
+    [1.0, -1.0, 0.0, 0.0],
+    [-1.0, -1.0, 0.0, 0.0],
+    [1.0, 0.0, 1.0, 0.0],
+    [-1.0, 0.0, 1.0, 0.0],
+    [1.0, 0.0, -1.0, 0.0],
+    [-1.0, 0.0, -1.0, 0.0],
+    [0.0, 1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0, 0.0],
+    [0.0, 1.0, -1.0, 0.0],
+    [0.0, -1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0],
+    [0.0, -1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0, 0.0],
+    [0.0, -1.0, -1.0, 0.0],
 ];
 
 /// 26.3's `PerlinNoise`: float arithmetic around a double random origin.
@@ -1910,8 +1879,8 @@ impl FloatPerlin {
         use core::arch::x86_64::*;
 
         let y = Self::wrap(yi) + self.offset[1];
-        let fy = y.floor() as i32;
-        let ry = (y - f64::from(fy)) as f32;
+        let (fy, ry64) = floor_split(y);
+        let ry = ry64 as f32;
         let smooth_scalar = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
         let ay_v = _mm256_set1_ps(smooth_scalar(ry));
 
@@ -1922,12 +1891,12 @@ impl FloatPerlin {
         for lane in 0..8 {
             let x = Self::wrap(xs[lane]) + self.offset[0];
             let z = Self::wrap(zs[lane]) + self.offset[2];
-            let fx = x.floor() as i32;
-            let fz = z.floor() as i32;
+            let (fx, rx64) = floor_split(x);
+            let (fz, rz64) = floor_split(z);
             fx_arr[lane] = fx;
             fz_arr[lane] = fz;
-            rx_arr[lane] = (x - f64::from(fx)) as f32;
-            rz_arr[lane] = (z - f64::from(fz)) as f32;
+            rx_arr[lane] = rx64 as f32;
+            rz_arr[lane] = rz64 as f32;
         }
 
         let mut d000 = [0.0f32; 8];
@@ -2190,9 +2159,9 @@ impl LegacyNetherNoise {
                 let wx = FloatPerlin::wrap(x * frequency) + p.offset[0];
                 let wy = FloatPerlin::wrap(y * frequency) + p.offset[1];
                 let wz = FloatPerlin::wrap(z * frequency) + p.offset[2];
-                let fx_f = wx.floor();
-                let fy_f = wy.floor();
-                let fz_f = wz.floor();
+                let fx_f = floor_f(wx);
+                let fy_f = floor_f(wy);
+                let fz_f = floor_f(wz);
                 fx[lane] = fx_f as i32;
                 fy[lane] = fy_f as i32;
                 fz[lane] = fz_f as i32;

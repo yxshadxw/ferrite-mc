@@ -6,7 +6,9 @@ use ferrite_world::{BlockInfo, Chunk};
 
 use crate::aquifer::{Aquifer, AquiferConfig, Fluid};
 use crate::biome::{ClimateSampler, EndBiomeSource, MultiNoiseBiomeSource};
-use crate::density::{Axis, BinaryOp, DensityFunction, EvalCache, FunctionContext, NoiseMap};
+use crate::density::{
+    Axis, BinaryOp, DensityFunction, EvalCache, FunctionContext, NoiseMap, OuterSingle,
+};
 use crate::noise::{NormalNoise, SimplexNoise};
 use crate::random::{
     LegacyPositionalFactory, LegacyRandom, NoiseFactory, NoiseRandom, PositionalRandomFactory,
@@ -1042,6 +1044,7 @@ impl NoiseChunkGenerator {
                         && primary.sole_interpolated().is_some()
                         && primary.eval_outer_f32(0.0) == 0.0
                 });
+        let primary_fast = min_exact.and_then(|(primary, _)| OuterSingle::detect(primary));
         thread_local! {
             static GEN_INNER_C: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
             static GEN_SEC_C: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1487,19 +1490,23 @@ impl NoiseChunkGenerator {
                                 let density = if let Some((primary, secondary)) = min_exact {
                                     let i = (dy * cell_w + dz) * cell_w + dx;
                                     let other = if sec_pure {
-                                        let mut vals = [0.0f32; 8];
-                                        for (v, cell) in vals.iter_mut().zip(&cell_nodes) {
-                                            *v = cell[i];
-                                        }
                                         if let Some(prog) = &sec_prog {
-                                            prog.eval(&vals)
+                                            prog.eval_cells(&cell_nodes, i)
                                         } else {
+                                            let mut vals = [0.0f32; 8];
+                                            for k in 0..sec_nodes.len() {
+                                                vals[k] = cell_nodes[k][i];
+                                            }
                                             secondary.eval_outer_multi_f32(&vals, 0)
                                         }
                                     } else {
                                         cell_sec[i]
                                     };
-                                    f64::from(primary.eval_outer_f32(interpolated).min(other))
+                                    let p = match primary_fast {
+                                        Some(fast) => fast.eval(interpolated),
+                                        None => primary.eval_outer_f32(interpolated),
+                                    };
+                                    f64::from(p.min(other))
                                 } else if exact_inner.is_some() {
                                     f64::from(
                                         self.settings.final_density.eval_outer_f32(interpolated),
