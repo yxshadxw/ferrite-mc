@@ -718,7 +718,13 @@ fn run_tracking_chunk(
         let obs_z = observer.pos[2];
 
         if !observer_dirty {
-            if !input.full_scan && input.dirty_targets.len() <= 32 {
+            // Walking bot clusters move most players every few ticks. The spatial cell scan
+            // still walks every target in range just to skip static ones, while the dirty-target
+            // list is O(moved this tick). Use the smaller side instead of a fixed 32 cap.
+            let dirty_loop = !input.full_scan
+                && (input.dirty_targets.len() <= 32
+                    || input.dirty_targets.len().saturating_mul(2) <= n_players);
+            if dirty_loop {
                 let reserve_hint = if shared_encoder.is_some() && seen.len() >= 8 {
                     input.dirty_targets.len() * 24
                 } else {
@@ -1050,17 +1056,26 @@ fn run_tracking_chunk(
                     let target_slot = pslot[ti] as usize;
                     if seen.contains(target_slot) {
                         kept_seen += 1;
-                        emit_move(
-                            input,
-                            has_framed,
-                            ti,
-                            reserve_hint,
-                            &mut run_start,
-                            &mut run_end,
-                            &mut framed_buf,
-                            &mut raw_batch,
-                            observer_outbound,
-                        );
+                        // A moved observer still has to re-check range for every static target,
+                        // but only targets that actually changed pose need a movement packet.
+                        let moved = if has_framed {
+                            input.framed_moves[ti].1 != 0
+                        } else {
+                            !input.shared_moves[ti].is_empty()
+                        };
+                        if moved {
+                            emit_move(
+                                input,
+                                has_framed,
+                                ti,
+                                reserve_hint,
+                                &mut run_start,
+                                &mut run_end,
+                                &mut framed_buf,
+                                &mut raw_batch,
+                                observer_outbound,
+                            );
+                        }
                     } else {
                         let target = &input.players[ti];
                         emit_spawn(

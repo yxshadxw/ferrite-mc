@@ -1133,14 +1133,18 @@ pub fn spawn_pass(
         return Vec::new();
     }
     let persistent_tick = params.game_time.rem_euclid(PERSISTENT_INTERVAL) == 0;
-    let categories: Vec<Category> = Category::ALL
-        .into_iter()
-        .filter(|category| {
-            (params.friendlies || !category.is_friendly())
-                && (params.enemies || category.is_friendly())
-                && (persistent_tick || !category.is_persistent())
-        })
-        .collect();
+    let mut categories = [Category::Monster; Category::ALL.len()];
+    let mut category_count = 0usize;
+    for category in Category::ALL {
+        if (params.friendlies || !category.is_friendly())
+            && (params.enemies || category.is_friendly())
+            && (persistent_tick || !category.is_persistent())
+        {
+            categories[category_count] = category;
+            category_count += 1;
+        }
+    }
+    let categories = &categories[..category_count];
     let (mut state, by_chunk) = SpawnState::new_with_chunks(store, params.other_counts);
     if categories
         .iter()
@@ -1157,7 +1161,7 @@ pub fn spawn_pass(
         out: Vec::new(),
     };
     for &(cx, cz) in params.chunks {
-        for &category in &categories {
+        for &category in categories {
             if !cycle.state.global_ok(category, params.spawnable_chunks)
                 || !cycle.state.local_ok(params.players, category, cx, cz)
             {

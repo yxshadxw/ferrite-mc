@@ -9668,6 +9668,8 @@ impl Region {
         spawn_rules: &SurvivalRules,
         has_villager: bool,
     ) {
+        let timings = self.timings.clone();
+        let prep_scope = timings.as_ref().map(|t| t.scope("mobs/prep"));
         self.tick_inhabited();
         // The villager schedule runs before AI so each villager has this tick's activity and
         // destination. `/tick freeze` already guards this call at the region level.
@@ -9689,6 +9691,7 @@ impl Region {
                 self.tick_farmer_harvest(ctx, game_time);
             }
         }
+        drop(prep_scope);
         // Check once whether any players exist in other regions; single-region worlds skip
         // cross-region mutex publishing, global `tracking` locking, and redundant map copies.
         let has_remote_players = {
@@ -9700,6 +9703,7 @@ impl Region {
         // for: which cross-region tables the AI reads, fall distances (captured before the AI
         // resets them on landing; the turtle-egg fall-on rule needs to know the mob fell this
         // tick), and the candidates for the snow golem / piglin / trader / leash steps.
+        let scan_scope = timings.as_ref().map(|t| t.scope("mobs/scan"));
         let mut has_enderman = false;
         let mut has_cat = false;
         let mut needs_player_info = false;
@@ -9788,6 +9792,8 @@ impl Region {
             }
         }
 
+        drop(scan_scope);
+        let targets_scope = timings.as_ref().map(|t| t.scope("mobs/targets"));
         let mut targets = std::mem::take(&mut self.scratch_targets);
         targets.clear();
         let mut held_items = std::mem::take(&mut self.scratch_mob_held);
@@ -9820,8 +9826,10 @@ impl Region {
                         uuid: p.uuid,
                         pos: ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]),
                     });
-                    let main = p.inventory.get(p.hand_slot(0)).name();
-                    let off = p.inventory.get(p.hand_slot(1)).name();
+                    let main_slot = p.inventory.get(p.hand_slot(0));
+                    let off_slot = p.inventory.get(p.hand_slot(1));
+                    let main = (!main_slot.is_empty()).then(|| main_slot.name()).flatten();
+                    let off = (!off_slot.is_empty()).then(|| off_slot.name()).flatten();
                     if main.is_some() || off.is_some() {
                         held_items.insert(p.uuid, [main, off]);
                     }
@@ -9839,8 +9847,10 @@ impl Region {
                         uuid: p.uuid,
                         pos: ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]),
                     });
-                    let main = p.inventory.get(p.hand_slot(0)).name();
-                    let off = p.inventory.get(p.hand_slot(1)).name();
+                    let main_slot = p.inventory.get(p.hand_slot(0));
+                    let off_slot = p.inventory.get(p.hand_slot(1));
+                    let main = (!main_slot.is_empty()).then(|| main_slot.name()).flatten();
+                    let off = (!off_slot.is_empty()).then(|| off_slot.name()).flatten();
                     if main.is_some() || off.is_some() {
                         held_items.insert(p.uuid, [main, off]);
                     }
@@ -9888,6 +9898,8 @@ impl Region {
             sleepers,
             griefing: mob_griefing,
         };
+        drop(targets_scope);
+        let trader_scope = timings.as_ref().map(|t| t.scope("mobs/trader"));
         let trading = if has_trader {
             let trading = self.trading_traders();
             self.tick_trader_lifetimes(&trading, ctx);
@@ -9913,6 +9925,8 @@ impl Region {
         if has_leashes {
             holder_positions.extend(holders.iter().map(|(holder, (pos, _))| (*holder, *pos)));
         }
+        drop(trader_scope);
+        let ai_scope = timings.as_ref().map(|t| t.scope("mobs/ai"));
         let piglin_safe = ctx.dimension == super::Dimension::Nether;
         for &key in &conversions {
             if let Some(mob_state) = mob::state(&self.entities, key) {
@@ -10659,6 +10673,8 @@ impl Region {
                 }
             }
         }
+        drop(ai_scope);
+        let trader_scope = timings.as_ref().map(|t| t.scope("mobs/trader"));
         self.trample_turtle_eggs(ctx, blocks, &falling);
         self.scratch_mob_falling = falling;
         let day_time = lock_game_state(&ctx.state, ctx.profiler.as_deref()).clock_time;
@@ -10689,6 +10705,8 @@ impl Region {
             &positions,
             &ctx.trader_spawner,
         );
+        drop(trader_scope);
+        let natural_scope = timings.as_ref().map(|t| t.scope("mobs/natural"));
         let (thundering, seed) = {
             let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
             (
@@ -10859,6 +10877,7 @@ impl Region {
                 self.entities.insert(rider);
             }
         }
+        drop(natural_scope);
         // Publish the counts again with this pass's spawns, so regions that tick after this
         // one in the same game tick already see them against the level-wide cap.
         spawn_census_others(
@@ -10875,6 +10894,7 @@ impl Region {
         // Once every held chunk has been checked, nothing can change until the held set does
         // (`held_epoch` moves on any add or remove, the length covers direct edits), so the
         // per-tick `retain` and the walk over every held chunk are skipped until then.
+        let gen_scope = timings.as_ref().map(|t| t.scope("mobs/gen_spawn"));
         let held_key = (self.held_epoch, self.held_chunks.len());
         let gen_scan_needed = self.gen_scan_settled != Some(held_key);
         if gen_scan_needed {
@@ -10925,6 +10945,8 @@ impl Region {
         // chance, Overworld only, no Peaceful, *block* light at most eight (sunlight does not
         // matter), and a 2..5 pillager patrol 24..48 blocks from a random player. The
         // `spawn_patrols` rule gates it.
+        drop(gen_scope);
+        let patrol_scope = timings.as_ref().map(|t| t.scope("mobs/patrol"));
         if ctx.dimension == super::Dimension::Overworld
             && !peaceful
             && spawn_rules.spawn_monsters
@@ -11342,6 +11364,7 @@ impl Region {
         self.scratch_mob_sleepers = sleepers;
         self.scratch_mob_positions = positions;
         self.scratch_holder_positions = holder_positions;
+        drop(patrol_scope);
     }
     /// `DamageSource` party of the mob at `key`: its custom name, else its translated type name.
     fn mob_party(&self, key: ferrite_entity::EntityKey) -> Option<super::damage_source::Party> {
@@ -21896,6 +21919,8 @@ impl Region {
         if self.entities.is_empty() {
             return;
         }
+        let timings = self.timings.clone();
+        let ride_scope = timings.as_ref().map(|t| t.scope("track/rides"));
         // Vanilla sends a vehicle's passenger list in `ServerEntity.sendPairingData`. The ride
         // table is keyed by UUID; publish the network ids on the tracker state before pairing.
         // Skip the full entity walk when the previous pass published no passenger list at all.
@@ -21934,6 +21959,8 @@ impl Region {
                 }
             }
         }
+        drop(ride_scope);
+        let meta_scope = timings.as_ref().map(|t| t.scope("track/meta"));
         // Always keep `CROSS_REGION_VIEWER_META` synced for local players so remote
         // entity-only regions (even with a single player online) never fall back to `session = 0`.
         if !self.players.is_empty() {
@@ -21953,6 +21980,8 @@ impl Region {
                 }
             }
         }
+        drop(meta_scope);
+        let remote_scope = timings.as_ref().map(|t| t.scope("track/remote"));
         // Compute entity horizontal bounding box first so we only lock `ctx.positions` once.
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -22025,6 +22054,8 @@ impl Region {
                 }
             }
         }
+        drop(remote_scope);
+        let viewers_scope = timings.as_ref().map(|t| t.scope("track/viewers"));
         let mut viewers = Vec::with_capacity(self.players.len() + remote_owned.len());
         let mut outbound_senders = Vec::with_capacity(self.players.len() + remote_owned.len());
         // `self.players` is taken apart and re-inserted every tick, so its iteration order
@@ -22056,6 +22087,8 @@ impl Region {
         }
         let players = &self.players;
         self.tracker_viewer_order = order;
+        drop(viewers_scope);
+        let core_scope = timings.as_ref().map(|t| t.scope("track/core"));
         if let Some(encoder) = ctx
             .source
             .as_deref()
@@ -22101,6 +22134,8 @@ impl Region {
         }
         drop(viewers);
         drop(outbound_senders);
+        drop(core_scope);
+        let _scope = timings.as_ref().map(|t| t.scope("track/clear"));
         for p in self.players.values_mut() {
             p.loaded.clear_delta();
         }
@@ -22938,13 +22973,22 @@ impl Region {
             item::tick_items(&mut self.entities, &blocks, &mut self.rng);
         }
         stage!("entities");
-        let owner_attacks = self.resolve_attacks(ctx);
-        self.resolve_uses(ctx);
-        self.tick_kinetic_weapons(ctx);
+        let owner_attacks = {
+            let _scope = timings.as_ref().map(|t| t.scope("entities/attacks"));
+            self.resolve_attacks(ctx)
+        };
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("entities/uses"));
+            self.resolve_uses(ctx);
+            self.tick_kinetic_weapons(ctx);
+        }
         if entities_run {
             self.tick_weather_lightning(ctx);
-            for player in self.players.values_mut() {
-                player.send_held_maps();
+            {
+                let _scope = timings.as_ref().map(|t| t.scope("entities/maps"));
+                for player in self.players.values_mut() {
+                    player.send_held_maps();
+                }
             }
             // End gateways and crystal respawns live in blocks, not the entity store.
             self.tick_dragon_effects(ctx);
@@ -23037,14 +23081,17 @@ impl Region {
                 if has_mob_effects {
                     self.tick_mob_effects(ctx);
                 }
-                self.tick_mobs_with_env(
-                    ctx,
-                    &blocks,
-                    &owner_attacks,
-                    &mob_env,
-                    &rules,
-                    has_villager,
-                );
+                {
+                    let _scope = timings.as_ref().map(|t| t.scope("entities/mobs"));
+                    self.tick_mobs_with_env(
+                        ctx,
+                        &blocks,
+                        &owner_attacks,
+                        &mob_env,
+                        &rules,
+                        has_villager,
+                    );
+                }
                 if has_allay {
                     self.tick_allays(ctx, &blocks);
                 }
@@ -23092,6 +23139,7 @@ impl Region {
                     }
                 }
             }
+            let spawner_scope = timings.as_ref().map(|t| t.scope("entities/spawners"));
             self.raids.tick(
                 &mut self.entities,
                 &mut self.players,
@@ -23137,7 +23185,11 @@ impl Region {
                     peaceful || !rules.spawn_monsters,
                 );
             }
-            self.tick_sculk_hearts_and_bells(ctx, &rules);
+            drop(spawner_scope);
+            {
+                let _scope = timings.as_ref().map(|t| t.scope("entities/sculk"));
+                self.tick_sculk_hearts_and_bells(ctx, &rules);
+            }
             for pos in self.trial_spawners.take_changed() {
                 if let Some(source) = ctx.source.as_deref()
                     && let Some(state) = source.block(pos[0], pos[1], pos[2])
@@ -23157,6 +23209,7 @@ impl Region {
                 }
             }
         }
+        let after_scope = timings.as_ref().map(|t| t.scope("entities/after"));
         let mut alive = std::mem::take(&mut self.scratch_alive);
         alive.clear();
         alive.extend(
@@ -23193,6 +23246,7 @@ impl Region {
                 self.tick_dolphin_treasure(ctx);
             }
         }
+        drop(after_scope);
         self.scratch_alive = alive;
         self.unpark_frozen_entities();
         stage!("containers");
@@ -24120,7 +24174,10 @@ impl Region {
         };
 
         // 2b. Enforce `players_sleeping_percentage`: skip night once threshold of sleeping players is reached.
-        if ctx.dimension == super::Dimension::Overworld && !self.players.is_empty() {
+        if ctx.dimension == super::Dimension::Overworld
+            && !self.players.is_empty()
+            && self.players.values().any(|p| p.sleeping.is_some())
+        {
             let total = self.players.values().filter(|p| p.gamemode != 3).count();
             let sleeping = self
                 .players
