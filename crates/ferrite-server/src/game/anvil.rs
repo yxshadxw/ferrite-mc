@@ -639,6 +639,23 @@ impl AnvilChunkSource {
         name.push("-data");
         Some(store.blob_path.with_file_name(name))
     }
+    /// The world directory for the `data/minecraft` files and `level.dat`: the Anvil world, or
+    /// the sidecar of a `.fworld` world. The nether and end blobs (`world.end.fworld`) share
+    /// the overworld's sidecar, as their entities already do.
+    fn data_root(&self) -> Option<PathBuf> {
+        if let Some(path) = &self.path {
+            return Some(path.clone());
+        }
+        let sidecar = self.fworld_sidecar()?;
+        if self.dimension == Dimension::Overworld {
+            return Some(sidecar);
+        }
+        let name = sidecar.file_name()?.to_str()?;
+        let shared = name
+            .replace(".end-data", "-data")
+            .replace(".nether-data", "-data");
+        Some(sidecar.with_file_name(shared))
+    }
     /// The first free block above the generated surface, when vanilla generation is enabled.
     pub fn spawn_height(&self, x: i32, z: i32) -> Option<i32> {
         self.terrain
@@ -717,8 +734,7 @@ impl AnvilChunkSource {
     }
     /// The 26.3 world data file that stores the live game rule values.
     pub(super) fn game_rules_path(&self) -> Option<PathBuf> {
-        self.path
-            .as_ref()
+        self.data_root()
             .map(|path| path.join("data/minecraft/game_rules.dat"))
     }
 
@@ -732,7 +748,7 @@ impl AnvilChunkSource {
         {
             return Some(rules);
         }
-        let bytes = std::fs::read(self.path.as_ref()?.join("level.dat")).ok()?;
+        let bytes = std::fs::read(self.data_root()?.join("level.dat")).ok()?;
         let (_, tag) = binary::read_compressed(&bytes, binary::Compression::Gzip).ok()?;
         GameRules::from_level_dat(&tag)
     }
@@ -758,9 +774,9 @@ impl AnvilChunkSource {
     /// A dimension's source owns its own storage root, so its tickets live beside its other
     /// `data/minecraft` files.
     fn tickets_path(&self) -> Option<PathBuf> {
-        self.path.as_ref().map(|path| {
+        self.data_root().map(|path| {
             self.dimension
-                .storage_root(path)
+                .storage_root(&path)
                 .join("data/minecraft/chunk_tickets.dat")
         })
     }
@@ -840,9 +856,9 @@ impl AnvilChunkSource {
     }
 
     fn fight_path(&self) -> Option<PathBuf> {
-        self.path.as_ref().map(|path| {
+        self.data_root().map(|path| {
             self.dimension
-                .storage_root(path)
+                .storage_root(&path)
                 .join("data/minecraft/ender_dragon_fight.dat")
         })
     }
@@ -884,7 +900,7 @@ impl AnvilChunkSource {
     }
 
     fn data_version(&self) -> Option<i32> {
-        let bytes = std::fs::read(self.path.as_ref()?.join("level.dat")).ok()?;
+        let bytes = std::fs::read(self.data_root()?.join("level.dat")).ok()?;
         let (_, Tag::Compound(root)) =
             binary::read_compressed(&bytes, binary::Compression::Gzip).ok()?
         else {
@@ -1031,7 +1047,7 @@ impl AnvilChunkSource {
             };
             (read(&light.sky), read(&light.block))
         };
-        let sky = match stored_sky {
+        let sky = match stored_sky.filter(|_| self.stored_sky_is_current()) {
             Some(sky) => sky,
             // Dimensions without sky light (the Nether and the End) must stay dark above
             // ground, so only the overworld falls back to the open-sky scan.
@@ -1079,13 +1095,21 @@ impl AnvilChunkSource {
                 _ => None,
             }
         };
-        if let Some(value) = stored {
+        if let Some(value) = stored.filter(|_| self.stored_sky_is_current()) {
             return Some(value);
         }
         if !self.dimension.has_skylight() {
             return Some(0);
         }
         self.open_sky_light(x, y, z)
+    }
+    /// The flat world has no terrain generator, and its stored sky light is only what the client
+    /// was sent: without the lighting pool nothing updates it when blocks change, so queries
+    /// look at the blocks instead.
+    fn stored_sky_is_current(&self) -> bool {
+        !self.dimension.has_skylight()
+            || self.terrain.is_some()
+            || self.lighting_pool.load(Ordering::Relaxed)
     }
     /// Sky light for a chunk with no stored sky data: walk up from `y` to the build ceiling. A
     /// column open to the sky is 15; a block above the sampled cell makes it 0. The scan clamps
@@ -3386,6 +3410,15 @@ fn load_or_generate_column(
                     None => None,
                 }
             };
+            // Older builds saved flat columns with every sky section dark.
+            let loaded = loaded.map(|(chunk, light)| {
+                if source.terrain.is_none() && saved_without_sky(source.dimension, &light) {
+                    let light = flat_light(source.dimension, &chunk);
+                    (chunk, light)
+                } else {
+                    (chunk, light)
+                }
+            });
             let generated = loaded.is_none() && (source.path.is_some() || source.fworld.is_some());
             let (chunk, light) = match loaded {
                 Some(column) => column,
@@ -3410,19 +3443,10 @@ fn load_or_generate_column(
                         if let Some(column) = flat.get(&biome) {
                             column.clone()
                         } else {
-                            let column = (
-                                flat_chunk(&source.registry, biome, source.dimension)?,
-                                LightData {
-                                    sky: vec![
-                                        LightSection::Empty;
-                                        source.dimension.light_sections()
-                                    ],
-                                    block: vec![
-                                        LightSection::Empty;
-                                        source.dimension.light_sections()
-                                    ],
-                                },
-                            );
+                            // Every flat column is the same, so one light pass serves them all.
+                            let chunk = flat_chunk(&source.registry, biome, source.dimension)?;
+                            let light = flat_light(source.dimension, &chunk);
+                            let column = (chunk, light);
                             flat.insert(biome, column.clone());
                             column
                         }
@@ -3694,6 +3718,35 @@ pub fn read_spawn(world: &Path) -> anyhow::Result<[i32; 3]> {
     Ok([pos[0], pos[1], pos[2]])
 }
 
+/// What the client is told a flat column is lit like. Sky sections above the last shaded one are
+/// left out, as vanilla does: the client reads them as open sky, and sending them would add
+/// 2 KiB per section to every chunk.
+fn flat_light(dimension: Dimension, chunk: &Chunk) -> LightData {
+    let mut light = super::lighting::compute_initial_light(dimension, 0, 0, chunk);
+    let full = LightSection::full_sky();
+    if let Some(shaded) = light.sky.iter().rposition(|section| *section != full) {
+        for section in &mut light.sky[shaded + 1..] {
+            *section = LightSection::Unknown;
+        }
+    }
+    light
+}
+
+/// Whether a column that has a sky carries stored sky light that is nothing but darkness.
+fn saved_without_sky(dimension: Dimension, light: &LightData) -> bool {
+    let dark = |section: &LightSection| match section {
+        LightSection::Unknown => true,
+        LightSection::Empty => true,
+        LightSection::Data(bytes) => bytes.iter().all(|&byte| byte == 0),
+    };
+    dimension.has_skylight()
+        && light.sky.iter().all(dark)
+        && light
+            .sky
+            .iter()
+            .any(|section| *section != LightSection::Unknown)
+}
+
 pub(super) fn flat_chunk(
     registry: &RuntimeRegistry,
     _biome: i32,
@@ -3858,13 +3911,28 @@ mod tests {
         panic!("chunk ({x}, {z}) never loaded");
     }
 
+    #[test]
+    fn only_an_all_dark_saved_sky_is_recomputed() {
+        let light = |sky| LightData {
+            sky,
+            block: Vec::new(),
+        };
+        let lit = LightSection::full_sky();
+        let dark = LightSection::Empty;
+        let unknown = LightSection::Unknown;
+        let over = Dimension::Overworld;
+        assert!(saved_without_sky(
+            over,
+            &light(vec![dark.clone(), unknown.clone()])
+        ));
+        assert!(!saved_without_sky(over, &light(vec![dark, lit])));
+        assert!(!saved_without_sky(over, &light(vec![unknown])));
+    }
+
     /// What a caller that skipped the cache would build for a flat chunk.
     fn encode_uncached(source: &AnvilChunkSource, x: i32, z: i32, biome: i32) -> Vec<u8> {
         let chunk = flat_chunk(&source.registry, biome, source.dimension).unwrap();
-        let light = LightData {
-            sky: vec![LightSection::Empty; 26],
-            block: vec![LightSection::Empty; 26],
-        };
+        let light = flat_light(source.dimension, &chunk);
         let body = encode_chunk_packet(x, z, &chunk, &light).unwrap();
         let mut packet = Vec::new();
         VarInt(ChunkData::ID).encode(&mut packet);
@@ -4078,6 +4146,27 @@ mod tests {
         );
     }
 
+    /// Flat columns used to go out with every sky section empty, so the world was black under an
+    /// open sky.
+    #[tokio::test]
+    async fn a_flat_column_is_lit_by_the_sky() {
+        let source = AnvilChunkSource::new_memory();
+        ready(&source, 2, 2, 0).await;
+        // The grass is at y 64, in light section 9: that one is sent, the open ones above are
+        // left to the client.
+        {
+            let shard = source.shard(2, 2).read();
+            let sky = &shard.ready_column(2, 2).unwrap().light.sky;
+            assert!(matches!(sky[9], LightSection::Data(_)));
+            assert!(sky[10..].iter().all(|s| *s == LightSection::Unknown));
+        }
+        // The server keeps looking at the blocks themselves, so a roof still shades.
+        assert_eq!(source.sky_light(40, 69, 40), Some(15));
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(40, 70, 40, stone).unwrap();
+        assert_eq!(source.sky_light(40, 69, 40), Some(0));
+    }
+
     fn sign_entity(pos: [i32; 3], text: &str) -> ferrite_world::BlockEntity {
         let type_id = ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:sign")
             .and_then(|id| u32::try_from(id).ok())
@@ -4180,6 +4269,46 @@ mod tests {
         assert!(second.chunk_saved(0, 0));
         let _ = ready(&second, 0, 0, 0).await;
         assert_eq!(second.block(3, 70, 5), Some(STONE));
+    }
+
+    /// Regression: the dragon fight was never saved on `.fworld` worlds, so every restart in the
+    /// end spawned one more dragon.
+    #[tokio::test]
+    async fn fworld_end_keeps_its_dragon_fight() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(
+            RuntimeRegistry::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../vanilla/26.3/generated"),
+            )
+            .unwrap(),
+        );
+        let end = AnvilChunkSource::with_fworld(
+            dir.path().join("world.end.fworld"),
+            registry,
+            None,
+            Dimension::End,
+            ferrite_world::BlobCompression::Lz4,
+            [0, 65, 0],
+        )
+        .unwrap();
+        let saved = super::super::end_fight::Saved {
+            started: true,
+            killed: false,
+            dragon_alive: true,
+            gateways: 0,
+            crystals: vec![0, 1],
+            respawn_stage: None,
+            respawn_ticks: 0,
+            exit_portal_level: Some(63),
+        };
+        end.save_fight(&saved).unwrap();
+        assert!(
+            dir.path()
+                .join("world-data/DIM1/data/minecraft/ender_dragon_fight.dat")
+                .exists()
+        );
+        assert_eq!(end.load_fight(), Some(saved));
     }
 
     /// Regression: a `.fworld` source reported no world directory, so entities, world time,

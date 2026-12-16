@@ -440,7 +440,7 @@ fn effect_give(ctx: &CommandContext<Source>, duration: i32) -> Result<i32, Comma
                 .iter_mut()
                 .find(|player| player.uuid == *target)
             {
-                player.effects.insert(effect, amplifier);
+                player.effects.insert(effect, (amplifier, duration));
             }
         }
     }
@@ -1405,13 +1405,22 @@ fn spawnpoint(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             }
         }
     }
+    let dimension = ctx.source().dimension;
+    super::commands::send(
+        ctx.source(),
+        super::commands::Action::SetSpawnPoint {
+            targets: targets.clone(),
+            dimension,
+            pos: position,
+        },
+    )?;
     let mut args = vec![
         position[0].to_string(),
         position[1].to_string(),
         position[2].to_string(),
         ferrite_command::error::java_float(yaw),
         ferrite_command::error::java_float(pitch),
-        OVERWORLD.to_owned(),
+        dimension.key().to_owned(),
     ];
     if targets.len() == 1 {
         args.extend(target_names(ctx, &targets));
@@ -1458,7 +1467,12 @@ fn setworldspawn(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         state.world_spawn = position;
         state.world_spawn_yaw = yaw;
         state.world_spawn_pitch = pitch;
+        state.more.moved_spawn = Some(position);
     }
+    super::commands::send(
+        ctx.source(),
+        super::commands::Action::SetWorldSpawn { pos: position },
+    )?;
     packets(
         ctx,
         Vec::new(),
@@ -1769,6 +1783,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,

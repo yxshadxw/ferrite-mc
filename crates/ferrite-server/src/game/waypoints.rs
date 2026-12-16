@@ -532,7 +532,6 @@ impl Locator {
                 sources,
                 dead_sources,
                 &frames,
-                slot_count,
                 &mut out,
             );
         }
@@ -576,9 +575,9 @@ fn sync_shard(
     sources: &[Source],
     dead_sources: &[(Uuid, usize)],
     frames: &[Option<SourceFrames>],
-    slot_count: usize,
     out: &mut Vec<(Uuid, Arc<[u8]>)>,
 ) {
+    let slot_count = frames.len();
     // Drop offline receivers in O(receivers), not O(players^2). Always: a receiver that left
     // and a new one that joined in the same shard leave the sizes equal, and a stale vector
     // would be read against slots that now belong to other sources.

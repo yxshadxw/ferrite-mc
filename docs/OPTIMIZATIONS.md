@@ -351,7 +351,7 @@ GPLv3로 배포되는 프로젝트에 다른 라이선스 코드를 넣을 때�
 > 201,326,592회 비교에서 불일치 0, 적대적 동시성 테스트 5종 통과, 3워커 2.65–2.94x
 > (공유 6코어/12스레드). `ferrite-server`에는 `game/lighting.rs`를 통해 연결되어 있고,
 > `--lighting-pool`(기본 off)로 켭니다. 남은 일은 실제 다중 청크 생성 relight 비교와
-> `ferrite.toml` 노출입니다. 근거: `docs/perf/2026-11-21/lighting-{pool,fixture,review,bench}.md`.
+> `ferrite.toml` 노출입니다. 새 측정 기준은 `docs/perf/2026-12-13/README.md`입니다.
 
 ### 3.3 Moonrise 내장 Starlight
 

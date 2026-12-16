@@ -23,6 +23,39 @@
     return Number.isFinite(n) ? `${n.toFixed(2)} ms` : "—";
   }
 
+  // GitHub Pages is static, so /api/benchmarks is not there. Rank the official
+  // records bundled in data/official.json with the same rules as
+  // tools/bench_hub.py so the board still shows the v1.2.4 baseline.
+  function rankStatic(records) {
+    const groups = new Map();
+    for (const record of records) {
+      if (!record || typeof record !== "object") continue;
+      const key = `${record.world}:${record.bots}:${record.serverView}:${record.clientView}`;
+      const world = record.world === "superflat" ? "Superflat" : "Fixture";
+      const row = {
+        ...record,
+        official: true,
+        integrity: "official",
+        scenario: key,
+        scenarioLabel: `${Number(record.bots).toLocaleString("en-US")} ${world} · view ${record.serverView} (client ${record.clientView})`,
+      };
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(row);
+    }
+    const rows = [];
+    const scenarios = [];
+    for (const [key, group] of groups) {
+      group.sort((a, b) =>
+        a.avgMspt - b.avgMspt || a.p99Mspt - b.p99Mspt ||
+        String(a.createdAt).localeCompare(String(b.createdAt)));
+      scenarios.push({ key, label: group[0].scenarioLabel, count: group.length, bestAvg: group[0].avgMspt });
+      group.forEach((row, index) => rows.push({ ...row, rank: index + 1, scenarioCount: group.length }));
+    }
+    scenarios.sort((a, b) => a.bestAvg - b.bestAvg || a.label.localeCompare(b.label));
+    rows.sort((a, b) => a.scenarioLabel.localeCompare(b.scenarioLabel) || a.rank - b.rank);
+    return { generatedAt: null, scenarios, records: rows };
+  }
+
   function formatDate(value) {
     if (!value) return "—";
     const date = new Date(value);
@@ -68,9 +101,17 @@
     meta.textContent = t("bench.loading");
     body.innerHTML = emptyRow(t("bench.loading"));
     try {
-      const response = await fetch("/api/benchmarks?limit=500", { cache: "no-store" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      state = await response.json();
+      let payload;
+      try {
+        const response = await fetch("/api/benchmarks?limit=500", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        payload = await response.json();
+      } catch (apiError) {
+        const response = await fetch("data/official.json", { cache: "no-store" });
+        if (!response.ok) throw apiError;
+        payload = rankStatic(await response.json());
+      }
+      state = payload;
       fillScenarios();
       render();
       const official = state.records.filter((r) => r.official).length;

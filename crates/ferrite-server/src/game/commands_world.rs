@@ -153,7 +153,7 @@ pub enum WorldCommand {
 }
 
 /// A source position and rotation, used to resolve `~` and `^` coordinates.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Origin {
     pub pos: [f64; 3],
     pub yaw: f32,
@@ -209,7 +209,21 @@ impl WorldBlocks for super::anvil::AnvilChunkSource {
         super::anvil::AnvilChunkSource::block(self, x, y, z)
     }
     fn set_block(&self, x: i32, y: i32, z: i32, state: u32) -> bool {
-        super::anvil::AnvilChunkSource::set_block(self, x, y, z, state).is_ok()
+        let name = |state: u32| {
+            u16::try_from(state)
+                .ok()
+                .and_then(ferrite_data::blocks::state)
+                .map(|(name, _)| name)
+        };
+        let old = super::anvil::AnvilChunkSource::block(self, x, y, z);
+        if super::anvil::AnvilChunkSource::set_block(self, x, y, z, state).is_err() {
+            return false;
+        }
+        // Another block takes its own data: the old block entity goes with the old block.
+        if old.and_then(name) != name(state) && self.block_entity(x, y, z).is_some() {
+            let _ = self.update_block_entity(x, y, z, |entity| (entity.take().is_some(), ()));
+        }
+        true
     }
     fn block_entity_at(&self, pos: [i32; 3]) -> Option<ferrite_nbt::Compound> {
         self.block_entity(pos[0], pos[1], pos[2])
@@ -254,12 +268,15 @@ impl WorldBlocks for super::anvil::AnvilChunkSource {
     }
 }
 
-/// The block entity type of a block that keeps its data in plain NBT (containers, furnaces and
-/// signs), or `None` for a block without one. Command blocks have their own module.
+/// The block entity type of a block that keeps its data in plain NBT (containers, furnaces,
+/// signs and the blocks the container stage ticks), or `None` for a block without one. Command blocks have their own module.
 fn plain_block_entity_id(block: &str) -> Option<String> {
     let name = block.strip_prefix("minecraft:")?;
     let id = match name {
-        "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker" => name,
+        "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker" | "campfire"
+        | "beehive" | "beacon" | "conduit" => name,
+        "soul_campfire" => "campfire",
+        "bee_nest" => "beehive",
         _ if name.ends_with("_hanging_sign") => "hanging_sign",
         _ if name.ends_with("_sign") => "sign",
         _ => return None,
@@ -318,9 +335,28 @@ pub fn register(tree: &mut CommandDispatcher<Source>) {
 }
 
 fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, CommandError> {
+    // `execute in <dimension>` moved the source to another dimension: the write must run on
+    // that dimension's region, not on the sender's.
+    let elsewhere = source
+        .world
+        .as_ref()
+        .is_some_and(|world| world.dimension() != source.dimension);
+    let action = if elsewhere {
+        Action::WorldIn {
+            dimension: source.dimension,
+            origin: Origin {
+                pos: source.origin,
+                yaw: source.yaw,
+                pitch: source.pitch,
+            },
+            command,
+        }
+    } else {
+        Action::World(command)
+    };
     source
         .actions
-        .send(Action::World(command))
+        .send(action)
         .map_err(|_| CommandError::failed("command target unavailable"))?;
     Ok(1)
 }
@@ -1449,6 +1485,7 @@ mod tests {
             anchor: ferrite_command::EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             tree: None,
             function_depth: 0,
@@ -2029,6 +2066,41 @@ mod tests {
         .unwrap();
     }
 
+    /// `execute in <dimension>` sends the write to that dimension's region; without it the
+    /// write stays on the sender's own world.
+    #[test]
+    fn execute_in_routes_block_writes_to_the_named_dimension() {
+        let tree = super::super::commands::dispatcher();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut operator = source(2, tx);
+        operator.world = Some(super::super::anvil::AnvilChunkSource::new_memory());
+        assert_eq!(
+            tree.execute("setblock 0 0 0 minecraft:stone", operator.clone())
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Action::World(WorldCommand::SetBlock { .. })
+        ));
+        assert_eq!(
+            tree.execute(
+                "execute in minecraft:the_nether run setblock 0 0 0 minecraft:stone",
+                operator
+            )
+            .unwrap(),
+            1
+        );
+        match rx.try_recv().unwrap() {
+            Action::WorldIn {
+                dimension,
+                command: WorldCommand::SetBlock { .. },
+                ..
+            } => assert_eq!(dimension, super::super::Dimension::Nether),
+            other => panic!("expected a cross-dimension write, got {other:?}"),
+        }
+    }
+
     #[test]
     fn clone_and_fill_trees_follow_commands_json() {
         let tree = super::super::commands::dispatcher();
@@ -2529,6 +2601,20 @@ mod tests {
                     "{is_waxed:1b}",
                     "is_waxed",
                 ),
+                (
+                    "minecraft:soul_campfire",
+                    [10, 70, 2],
+                    "{CookingTimes:[0,0,0,0]}",
+                    "CookingTimes",
+                ),
+                ("minecraft:bee_nest", [12, 70, 2], "{bees:[]}", "bees"),
+                (
+                    "minecraft:beacon",
+                    [2, 70, 4],
+                    "{primary_effect:\"minecraft:speed\"}",
+                    "primary_effect",
+                ),
+                ("minecraft:conduit", [4, 70, 4], "{}", "id"),
             ];
             for (block, at, tag, key) in cases {
                 set_block(&source, block, at, Some(tag))
@@ -2638,5 +2724,24 @@ mod tests {
             assert_eq!(source.block(9, 70, 9), before, "the block was not placed");
             assert!(source.block_entity(9, 70, 9).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod replaced_entity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn another_block_does_not_inherit_the_old_block_entity() {
+        let source = super::super::anvil::AnvilChunkSource::new_memory();
+        while source.get(0, 0, 0).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let state = |name| u32::from(ferrite_data::blocks::default_state(name).unwrap());
+        let world: &dyn WorldBlocks = source.as_ref();
+        assert!(world.set_block(1, 70, 1, state("command_block")));
+        assert!(world.place_block_entity([1, 70, 1], state("command_block"), None));
+        assert!(world.set_block(1, 70, 1, state("chest")));
+        assert!(source.block_entity(1, 70, 1).is_none());
     }
 }

@@ -268,6 +268,7 @@ mod tests {
             positions: Default::default(),
             source: Some(Arc::clone(&descriptor.source)),
             dimension: descriptor.dimension,
+            dimensions: None,
             world_id: WorldId::Runtime(descriptor.id),
             raining: false,
             rules: Default::default(),

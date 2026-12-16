@@ -7,12 +7,14 @@
 //! applies because players are not in the entity store.
 
 use crate::id::EntityKey;
+use crate::metadata::thrown;
 use crate::mob;
 use crate::physics::{self, BlockGetter};
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{allocate_id, random_uuid};
 use ferrite_math::{AABB, Vec3};
+use ferrite_protocol::packets::play::{ItemStack, MetaValue};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -79,8 +81,7 @@ pub fn spectral_arrow_type() -> u16 {
 /// Defines 26.3 per-type metadata for a projectile [`Kind`] (replacing any previous projectile
 /// definitions on `metadata`).
 pub fn define_projectile_metadata(metadata: &mut crate::Metadata, kind: Kind, critical: bool) {
-    use crate::metadata::{arrow as meta, thrown, wither_skull};
-    use ferrite_protocol::packets::play::{ItemStack, MetaValue};
+    use crate::metadata::{arrow as meta, wither_skull};
 
     *metadata = crate::Metadata::default();
     match kind {
@@ -282,7 +283,7 @@ impl Kind {
     pub fn thrown_from_name(name: &str) -> Option<Self> {
         match name.strip_prefix("minecraft:").unwrap_or(name) {
             "snowball" => Some(Self::Snowball),
-            "egg" => Some(Self::Egg),
+            "egg" | "brown_egg" | "blue_egg" => Some(Self::Egg),
             "ender_pearl" => Some(Self::EnderPearl),
             "fireball" => Some(Self::Fireball),
             "small_fireball" => Some(Self::SmallFireball),
@@ -307,6 +308,45 @@ impl Kind {
             .expect("vanilla has the projectile entity types")
             .id
     }
+}
+
+/// The egg item of each chicken variant that is not temperate (0 cold, 2 warm).
+const VARIANT_EGGS: [(u8, &str); 2] = [(0, "minecraft:blue_egg"), (2, "minecraft:brown_egg")];
+
+/// The chicken variant an egg item hatches; `None` for the plain temperate egg.
+pub fn egg_variant_of(item: &str) -> Option<u8> {
+    VARIANT_EGGS
+        .iter()
+        .find(|(_, egg)| *egg == item)
+        .map(|(variant, _)| *variant)
+}
+
+/// Gives a thrown egg the look (and so the hatch variant) of a brown or blue egg.
+pub fn set_egg_variant(record: &mut EntityRecord, variant: Option<u8>) {
+    let Some((_, egg)) = VARIANT_EGGS.iter().find(|(id, _)| Some(*id) == variant) else {
+        return;
+    };
+    if let Some(id) = ferrite_item::item_id(egg) {
+        let stack = ItemStack {
+            count: 1,
+            item_id: i32::from(id),
+        };
+        record
+            .data
+            .metadata
+            .set(thrown::ITEM, MetaValue::ItemStack(stack));
+    }
+}
+
+/// The variant of a thrown egg, read back from the item it shows.
+fn thrown_egg_variant(data: &EntityData) -> Option<u8> {
+    let Some(MetaValue::ItemStack(stack)) = data.metadata.get(thrown::ITEM) else {
+        return None;
+    };
+    VARIANT_EGGS
+        .iter()
+        .find(|(_, egg)| ferrite_item::item_id(egg).map(i32::from) == Some(stack.item_id))
+        .map(|(variant, _)| *variant)
 }
 
 /// Which projectile `data` is, when its type is one of ours.
@@ -418,6 +458,8 @@ pub struct Landing {
     pub hit: HitTarget,
     /// The block cell the projectile collided with, when the hit was a block.
     pub block: Option<[i32; 3]>,
+    /// The chicken variant of a brown or blue egg.
+    pub egg_variant: Option<u8>,
 }
 
 /// Advances every snowball, egg and ender pearl one tick and reports where each one landed.
@@ -517,22 +559,34 @@ pub fn tick_thrown(
                 vel.z *= DRAG;
             }
             Kind::SplashPotion | Kind::LingeringPotion => {
+                let in_water = store
+                    .bbox(key)
+                    .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+                let drag = if in_water { 0.8 } else { DRAG };
                 vel.y -= POTION_GRAVITY;
-                vel.x *= DRAG;
-                vel.y *= DRAG;
-                vel.z *= DRAG;
+                vel.x *= drag;
+                vel.y *= drag;
+                vel.z *= drag;
             }
             Kind::ExperienceBottle => {
+                let in_water = store
+                    .bbox(key)
+                    .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+                let drag = if in_water { 0.8 } else { DRAG };
                 vel.y -= EXPERIENCE_BOTTLE_GRAVITY;
-                vel.x *= DRAG;
-                vel.y *= DRAG;
-                vel.z *= DRAG;
+                vel.x *= drag;
+                vel.y *= drag;
+                vel.z *= drag;
             }
             _ => {
+                let in_water = store
+                    .bbox(key)
+                    .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+                let drag = if in_water { 0.8 } else { DRAG };
                 vel.y -= THROWN_GRAVITY;
-                vel.x *= DRAG;
-                vel.y *= DRAG;
-                vel.z *= DRAG;
+                vel.x *= drag;
+                vel.y *= drag;
+                vel.z *= drag;
             }
         }
         store.set_vel(key, vel);
@@ -543,7 +597,11 @@ pub fn tick_thrown(
                     landings: &mut Vec<Landing>,
                     hit: HitTarget,
                     block: Option<[i32; 3]>| {
+            let egg_variant = (kind == Kind::Egg)
+                .then(|| store.data(key).and_then(thrown_egg_variant))
+                .flatten();
             landings.push(Landing {
+                egg_variant,
                 kind,
                 uuid: data_uuid,
                 owner: state.owner,
@@ -853,11 +911,27 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             remove(store, key);
             continue;
         }
+        let in_water = store
+            .bbox(key)
+            .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
+        // Vanilla `AbstractArrow`: water extinguishes flame arrows and applies 0.6x drag
+        // (tridents keep 0.99x inertia underwater).
+        if in_water && arrow.flame {
+            arrow.flame = false;
+            if let Some(data) = store.data_mut(key) {
+                data.arrow = Some(arrow);
+            }
+        }
+        let drag = if in_water && kind != Kind::Trident {
+            0.6
+        } else {
+            DRAG
+        };
         let mut vel = store.vel(key).unwrap_or_default();
         vel.y -= GRAVITY;
-        vel.x *= DRAG;
-        vel.y *= DRAG;
-        vel.z *= DRAG;
+        vel.x *= drag;
+        vel.y *= drag;
+        vel.z *= drag;
         store.set_vel(key, vel);
         physics::move_entity(store, key, vel, blocks);
         // An arrow sticks in the first block it touches (vanilla `AbstractArrow`), keeping its
@@ -1338,6 +1412,27 @@ mod tests {
             (landed[0].kind, landed[0].uuid),
             (Kind::LingeringPotion, uuid)
         );
+    }
+
+    #[test]
+    fn a_brown_egg_shows_itself_and_reports_its_variant_where_it_lands() {
+        let world = TestWorld::flat(64);
+        let mut store = EntityStore::default();
+        assert_eq!(
+            Kind::thrown_from_name("minecraft:brown_egg"),
+            Some(Kind::Egg)
+        );
+        let mut record = new_thrown(
+            Kind::Egg,
+            Vec3::new(0.5, 66.0, 0.5),
+            Vec3::new(0.0, -8.0, 0.0),
+            None,
+        );
+        set_egg_variant(&mut record, egg_variant_of("minecraft:brown_egg"));
+        store.insert(record);
+        let landed = tick_thrown(&mut store, &world, &[]);
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].egg_variant, Some(2));
     }
 
     #[test]
@@ -2150,6 +2245,53 @@ mod tests {
         assert!(
             b_vel.x > 0.05 && b_vel.z.abs() < 1.0e-9,
             "shulker bullet must steer along dominant +X axis toward player: {b_vel:?}"
+        );
+    }
+
+    #[test]
+    fn water_drags_arrows_extinguishes_flame_and_spares_trident_inertia() {
+        let mut world = TestWorld::flat(64);
+        let water = ferrite_data::blocks::default_state("minecraft:water").unwrap();
+        for x in 0..=4 {
+            world.blocks.insert((x, 65, 0), water);
+        }
+        let mut store = EntityStore::default();
+        let mut arrow_rec = new_arrow(
+            Vec3::new(0.5, 65.5, 0.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            2.0,
+            None,
+            &mut Rng::new(1),
+        );
+        arrow_rec.data.arrow.as_mut().unwrap().flame = true;
+        let arrow = store.insert(arrow_rec);
+
+        let mut trident_rec = new_arrow(
+            Vec3::new(0.5, 65.5, 0.5),
+            Vec3::new(1.0, 0.0, 0.0),
+            8.0,
+            None,
+            &mut Rng::new(2),
+        );
+        trident_rec.data.kind = ferrite_data::entity_props::by_name("minecraft:trident")
+            .unwrap()
+            .id;
+        let trident = store.insert(trident_rec);
+
+        tick_arrows(&mut store, &world, &[]);
+        assert!(
+            !store.data(arrow).unwrap().arrow.unwrap().flame,
+            "water extinguishes flame arrows"
+        );
+        assert!(
+            (store.vel(arrow).unwrap().x - 0.6).abs() < 1e-6,
+            "water applies 0.6x drag to arrows: {:?}",
+            store.vel(arrow)
+        );
+        assert!(
+            (store.vel(trident).unwrap().x - DRAG).abs() < 1e-6,
+            "tridents keep 0.99x inertia underwater: {:?}",
+            store.vel(trident)
         );
     }
 }

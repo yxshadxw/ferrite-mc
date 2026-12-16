@@ -126,6 +126,11 @@ names of `data`/`execute store`/`execute if data`/`rotated`/`facing`.
     `entity_properties` (type, location), `inverted`, `all_of`, `any_of`; other condition types
     are false; an unknown id is an error. Test: `datapack_predicates_decide_if_and_unless`.
   - A `return` run by one fork of `execute as @a run return ...` does not stop the other forks.
+  - In a command block, `execute in <dimension>` block reads and conditions use that dimension's
+    chunk source, and writes go to the world loop through `Signal::WorldIn`, which loads the
+    target chunk first. The hand-off is asynchronous, so the write's result does not reach the
+    command block's `LastOutput` or a following conditional chain block. Test:
+    `command_block_execute_in_hands_the_write_to_the_world_loop`.
 - `/time` (`commands_time.rs`): `set <time>|<timemarker>`, `add`, `query time|gametime|
   <timeline> [repetition]`, `pause`, `resume`, `rate`, `of <clock>` for the `overworld` and
   `the_end` clocks (data from `data/minecraft/world_clock` and `timeline`; the Nether has no
@@ -163,8 +168,14 @@ names of `data`/`execute store`/`execute if data`/`rotated`/`facing`.
   Unverified: whether vanilla counts only changed blocks.
 - `/fill` and `/setblock`: `strict` sets the strict flag on `WorldCommand::{SetBlock,Fill}`,
   which suppresses neighbour, fluid, redstone and golem side effects.
-- `/data`: entity data covers players only (a non-player entity is a blocker: the snapshot does
-  not carry NBT). `data modify ... compute block|entity|default float|integer <provider>` evaluates
+- `/data`: non-player entities read and write through region-published save-NBT snapshots
+  (above). A player reads the view its region publishes: `UUID`, `id`, `Pos`, `Rotation`,
+  `Dimension`, `Health`, `foodLevel`, `foodSaturationLevel`, `AbsorptionAmount`, `XpLevel`,
+  `XpP`, `XpTotal`, `Air`, `Fire`, `SelectedItemSlot`, `OnGround`, `Tags`, `active_effects`
+  (`id`, `amplifier`, `duration`) and `Inventory` (`Slot`, `id`, `count`, `components` for
+  non-empty slots). Writing player data is still refused with `commands.data.entity.invalid`,
+  as vanilla does. Test: `player_data_includes_vitals_effects_and_inventory`. `data modify ...
+  compute block|entity|default float|integer <provider>` evaluates
   the provider (id or inline SNBT) via `commands_late::provider_value`; test
   `modify_compute_stores_the_provider_value`. Checked 2026-11-14: the provider arguments are tree
   nodes (`minecraft:context_int_provider`/`context_float_provider`, no allow-list entry remains),

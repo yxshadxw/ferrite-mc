@@ -9,6 +9,7 @@ use super::nbt_path::{NbtPath, append, prepend};
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, argument, literal,
 };
+use ferrite_entity::effect::Effect;
 use ferrite_nbt::{Compound, List, Tag, snbt};
 
 /// What to do to a block entity's NBT.
@@ -43,6 +44,18 @@ pub enum BlockData {
         pos: [i32; 3],
         path: String,
     },
+}
+
+impl BlockData {
+    /// The block whose entity the operation rewrites, so its viewers can be told.
+    pub fn changed_pos(&self) -> Option<[i32; 3]> {
+        match self {
+            Self::Get { .. } => None,
+            Self::Merge { pos, .. } | Self::Modify { pos, .. } | Self::Remove { pos, .. } => {
+                Some(*pos)
+            }
+        }
+    }
 }
 
 /// Where a `/data` subcommand points.
@@ -81,14 +94,65 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
     );
     map.insert(
         "Dimension".to_owned(),
-        Tag::String("minecraft:overworld".into()),
+        Tag::String(player.dimension.key().into()),
     );
-    map.insert("Health".to_owned(), Tag::Float(20.0));
+    map.insert("Health".to_owned(), Tag::Float(player.health));
+    map.insert("foodLevel".to_owned(), Tag::Int(player.food));
+    map.insert("XpLevel".to_owned(), Tag::Int(player.xp_level));
     map.insert("OnGround".to_owned(), Tag::Byte(1));
     map.insert(
         "Tags".to_owned(),
         Tag::List(List::String(player.tags.iter().cloned().collect())),
     );
+    map.insert("AbsorptionAmount".to_owned(), Tag::Float(player.absorption));
+    map.insert(
+        "foodSaturationLevel".to_owned(),
+        Tag::Float(player.saturation),
+    );
+    map.insert("XpP".to_owned(), Tag::Float(player.xp_progress));
+    map.insert("XpTotal".to_owned(), Tag::Int(player.xp_total));
+    // `Air` and `Fire` are shorts in vanilla's player save format.
+    map.insert(
+        "Air".to_owned(),
+        Tag::Short(player.air.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+    );
+    map.insert(
+        "Fire".to_owned(),
+        Tag::Short(player.fire.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+    );
+    map.insert(
+        "SelectedItemSlot".to_owned(),
+        Tag::Int(player.selected_slot),
+    );
+    if !player.effects.is_empty() {
+        let mut list = Vec::with_capacity(player.effects.len());
+        for (&id, &(amplifier, duration)) in &player.effects {
+            let mut effect = Compound::new();
+            effect.insert(
+                "id".to_owned(),
+                Tag::String(format!("minecraft:{}", Effect::from_id(id).name())),
+            );
+            effect.insert("amplifier".to_owned(), Tag::Byte(amplifier as i8));
+            effect.insert("duration".to_owned(), Tag::Int(duration));
+            list.push(effect);
+        }
+        map.insert("active_effects".to_owned(), Tag::List(List::Compound(list)));
+    }
+    if !player.inventory.is_empty() {
+        map.insert(
+            "Inventory".to_owned(),
+            Tag::List(List::Compound(
+                player
+                    .inventory
+                    .iter()
+                    .filter_map(|tag| match tag {
+                        Tag::Compound(compound) => Some(compound.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+            )),
+        );
+    }
     Tag::Compound(map)
 }
 
@@ -220,6 +284,12 @@ fn resolve_data_entity(
         .cloned()
         .ok_or_else(|| CommandError::failed("No entity was found"))?;
     Ok(DataEntityTarget::Entity(entity))
+}
+
+/// Vanilla's `commands.data.entity.invalid` ("Unable to modify player data"): `/data` reads a
+/// player's data but never writes it.
+fn player_data_error() -> CommandError {
+    CommandError::failed(super::feedback::render("commands.data.entity.invalid", &[]))
 }
 
 fn missing(path: &NbtPath) -> CommandError {
@@ -693,30 +763,8 @@ fn merge(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandErr
             )
         }
         Target::Entity => match resolve_data_entity(ctx, "target")? {
-            DataEntityTarget::Player(uuid) => {
-                let mut state = ctx.source().state.lock().unwrap();
-                let Some(index) = state.players.iter().position(|p| p.uuid == uuid) else {
-                    return Err(CommandError::failed("No player was found"));
-                };
-                let mut root = player_tag(&state.players[index]);
-                let changed = NbtPath::parse("")
-                    .unwrap()
-                    .merge(&mut root, &data)
-                    .map_err(CommandError::failed)?;
-                if !changed {
-                    return Err(CommandError::failed(super::feedback::render(
-                        "commands.data.merge.failed",
-                        &[],
-                    )));
-                }
-                let name = state.players[index].name.clone();
-                apply_player_tag(&mut state.players[index], &root);
-                drop(state);
-                send(
-                    ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![name])),
-                )
-            }
+            // Vanilla refuses to write a player's data (`commands.data.entity.invalid`).
+            DataEntityTarget::Player(_) => Err(player_data_error()),
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
                 let mut entities = state.entities.lock().unwrap();
@@ -789,21 +837,8 @@ fn modify(
             )
         }
         Target::Entity => match resolve_data_entity(ctx, "target")? {
-            DataEntityTarget::Player(uuid) => {
-                let mut state = ctx.source().state.lock().unwrap();
-                let Some(index) = state.players.iter().position(|p| p.uuid == uuid) else {
-                    return Err(CommandError::failed("No player was found"));
-                };
-                let mut root = player_tag(&state.players[index]);
-                apply_op(&mut root, &path, &op)?;
-                let name = state.players[index].name.clone();
-                apply_player_tag(&mut state.players[index], &root);
-                drop(state);
-                send(
-                    ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![name])),
-                )
-            }
+            // Vanilla refuses to write a player's data (`commands.data.entity.invalid`).
+            DataEntityTarget::Player(_) => Err(player_data_error()),
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
                 let mut entities = state.entities.lock().unwrap();
@@ -911,7 +946,7 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Tag, Co
         }
         SourceKind::Block => {
             let pos = block_position(ctx, "source")?;
-            let Some(world) = &ctx.source().world else {
+            let Some(world) = ctx.source().block_world() else {
                 return Err(CommandError::failed("World storage is unavailable"));
             };
             let entity = world
@@ -954,21 +989,8 @@ fn remove(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandEr
             )
         }
         Target::Entity => match resolve_data_entity(ctx, "target")? {
-            DataEntityTarget::Player(uuid) => {
-                let mut state = ctx.source().state.lock().unwrap();
-                let Some(index) = state.players.iter().position(|p| p.uuid == uuid) else {
-                    return Err(CommandError::failed("No player was found"));
-                };
-                let mut root = player_tag(&state.players[index]);
-                path.remove(&mut root).map_err(CommandError::failed)?;
-                let name = state.players[index].name.clone();
-                apply_player_tag(&mut state.players[index], &root);
-                drop(state);
-                send(
-                    ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![name])),
-                )
-            }
+            // Vanilla refuses to write a player's data (`commands.data.entity.invalid`).
+            DataEntityTarget::Player(_) => Err(player_data_error()),
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
                 let mut entities = state.entities.lock().unwrap();
@@ -1137,6 +1159,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,
@@ -1199,14 +1222,67 @@ mod tests {
             action,
             Action::Feedback(feedback) if feedback.text.contains("Alice")
         )));
-        tree.execute(
-            "data modify entity @s Tags append value \"op\"",
-            source.clone(),
-        )
-        .unwrap();
-        assert!(source.state.lock().unwrap().players[0].tags.contains("op"));
+        // Vanilla refuses to write a player's data; reading still works.
+        let error = tree
+            .execute(
+                "data modify entity @s Tags append value \"op\"",
+                source.clone(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("Unable to modify player data"));
+        assert!(!source.state.lock().unwrap().players[0].tags.contains("op"));
+        let error = tree
+            .execute("data merge entity @s {Tags:[\"op\"]}", source.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("Unable to modify player data"));
+        let error = tree
+            .execute("data remove entity @s Tags", source.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("Unable to modify player data"));
         let error = tree.execute("data get entity @s Nope", source).unwrap_err();
         assert!(error.to_string().contains("tag doesn't exist"));
+    }
+
+    /// `/data get entity` on a player answers the fields vanilla exposes: vitals from the
+    /// save, effects with their ticks left, and the inventory.
+    #[test]
+    fn player_data_includes_vitals_effects_and_inventory() {
+        let tree = super::super::commands::dispatcher();
+        let (source, _received) = source();
+        {
+            let mut state = source.state.lock().unwrap();
+            let player = &mut state.players[0];
+            player.absorption = 2.0;
+            player.saturation = 3.5;
+            player.xp_progress = 0.5;
+            player.xp_total = 42;
+            player.air = 200;
+            player.fire = 10;
+            player.selected_slot = 3;
+            player.effects.insert(0, (1, 120));
+            let mut stone = ferrite_item::ItemStack::from_name("minecraft:stone")
+                .unwrap()
+                .to_nbt()
+                .unwrap();
+            stone.insert("Slot".to_owned(), Tag::Byte(0));
+            player.inventory.push(Tag::Compound(stone));
+        }
+        let run = |command: &str| tree.execute(command, source.clone());
+        assert_eq!(run("data get entity @s foodSaturationLevel").unwrap(), 3);
+        assert_eq!(run("data get entity @s AbsorptionAmount").unwrap(), 2);
+        assert_eq!(run("data get entity @s XpTotal").unwrap(), 42);
+        assert_eq!(run("data get entity @s Air").unwrap(), 200);
+        assert_eq!(run("data get entity @s Fire").unwrap(), 10);
+        assert_eq!(run("data get entity @s SelectedItemSlot").unwrap(), 3);
+        assert_eq!(
+            run("data get entity @s active_effects[0].duration").unwrap(),
+            120
+        );
+        assert_eq!(
+            run("data get entity @s active_effects[0].amplifier").unwrap(),
+            1
+        );
+        assert_eq!(run("data get entity @s Inventory[0].count").unwrap(), 1);
     }
 
     #[test]

@@ -1119,6 +1119,12 @@ struct Cycle<'a, E: SpawnEnv> {
     env: &'a E,
     params: &'a PassParams<'a>,
     state: SpawnState,
+    player_min_cx: i32,
+    player_min_cz: i32,
+    player_cells_w: i32,
+    player_cells_h: i32,
+    player_head: Vec<u32>,
+    player_next: Vec<u32>,
     out: Vec<EntityRecord>,
 }
 
@@ -1153,11 +1159,53 @@ pub fn spawn_pass(
         return Vec::new();
     }
     state.build_local(params.players, &by_chunk);
+    let mut player_min_cx = 0i32;
+    let mut player_min_cz = 0i32;
+    let mut player_cells_w = 0i32;
+    let mut player_cells_h = 0i32;
+    let mut player_head: Vec<u32> = Vec::new();
+    let mut player_next = vec![u32::MAX; params.players.len()];
+    if params.players.len() > 24 {
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cz = i32::MAX;
+        let mut max_cz = i32::MIN;
+        for p in params.players {
+            let cx = (p.x.floor() as i32) >> 4;
+            let cz = (p.z.floor() as i32) >> 4;
+            min_cx = min_cx.min(cx);
+            max_cx = max_cx.max(cx);
+            min_cz = min_cz.min(cz);
+            max_cz = max_cz.max(cz);
+        }
+        let w = i64::from(max_cx - min_cx) + 1;
+        let h = i64::from(max_cz - min_cz) + 1;
+        if w * h <= 65_536 {
+            player_min_cx = min_cx;
+            player_min_cz = min_cz;
+            player_cells_w = w as i32;
+            player_cells_h = h as i32;
+            player_head = vec![u32::MAX; (w * h) as usize];
+            for (i, p) in params.players.iter().enumerate() {
+                let cx = (p.x.floor() as i32) >> 4;
+                let cz = (p.z.floor() as i32) >> 4;
+                let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
+                player_next[i] = player_head[cell];
+                player_head[cell] = i as u32;
+            }
+        }
+    }
     let mut cycle = Cycle {
         store,
         env,
         params,
         state,
+        player_min_cx,
+        player_min_cz,
+        player_cells_w,
+        player_cells_h,
+        player_head,
+        player_next,
         out: Vec::new(),
     };
     for &(cx, cz) in params.chunks {
@@ -1177,21 +1225,66 @@ pub fn spawn_pass(
 }
 
 impl<E: SpawnEnv> Cycle<'_, E> {
-    fn nearest_player_sq(&self, x: f64, y: f64, z: f64) -> Option<f64> {
-        // `right_distance` immediately rejects any point within 24 blocks of a player; short-circuit
-        // as soon as one is found instead of scanning hundreds of remaining players.
-        let mut best = f64::INFINITY;
-        for p in self.params.players {
-            let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
-            let d = dx * dx + dy * dy + dz * dz;
-            if d <= 24.0 * 24.0 {
-                return Some(d);
-            }
-            if d < best {
-                best = d;
+    /// True when some player is within the 24-block minimum spawn distance (`dist^2 <= 576`).
+    /// Checking only this boolean before the spawn table lets empty tables exit without
+    /// computing a full nearest-player distance.
+    fn any_player_within_min(&self, x: f64, y: f64, z: f64) -> bool {
+        let players = self.params.players;
+        if players.is_empty() {
+            return false;
+        }
+        if self.player_head.is_empty() {
+            return players.iter().any(|p| {
+                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+                dx * dx + dy * dy + dz * dz <= MIN_DISTANCE_SQ
+            });
+        }
+        let cx = (x.floor() as i32) >> 4;
+        let cz = (z.floor() as i32) >> 4;
+        let w = self.player_cells_w as usize;
+        let h = self.player_cells_h;
+        for r in 0i32..=2 {
+            for dx in -r..=r {
+                let gx = cx + dx - self.player_min_cx;
+                if gx < 0 || gx >= self.player_cells_w {
+                    continue;
+                }
+                for dz in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
+                        continue;
+                    }
+                    let gz = cz + dz - self.player_min_cz;
+                    if gz < 0 || gz >= h {
+                        continue;
+                    }
+                    let mut idx = self.player_head[gz as usize * w + gx as usize];
+                    while idx != u32::MAX {
+                        let p = players[idx as usize];
+                        let (ddx, ddy, ddz) = (p.x - x, p.y - y, p.z - z);
+                        if ddx * ddx + ddy * ddy + ddz * ddz <= MIN_DISTANCE_SQ {
+                            return true;
+                        }
+                        idx = self.player_next[idx as usize];
+                    }
+                }
             }
         }
-        best.is_finite().then_some(best)
+        false
+    }
+
+    /// Exact nearest-player squared distance; called only after a spawn table entry is picked.
+    fn nearest_player_sq(&self, x: f64, y: f64, z: f64) -> Option<f64> {
+        let players = self.params.players;
+        if players.is_empty() {
+            return None;
+        }
+        players
+            .iter()
+            .map(|p| {
+                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+                dx * dx + dy * dy + dz * dz
+            })
+            .min_by(|a, b| a.total_cmp(b))
     }
 
     fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<&[SpawnEntry]> {
@@ -1233,19 +1326,18 @@ impl<E: SpawnEnv> Cycle<'_, E> {
                 x += rng.next_int(6) - rng.next_int(6);
                 z += rng.next_int(6) - rng.next_int(6);
                 let (xx, zz) = (f64::from(x) + 0.5, f64::from(z) + 0.5);
-                let Some(dist_sq) = self.nearest_player_sq(xx, f64::from(y), zz) else {
-                    continue;
-                };
-                if !self.right_distance(chunk, x, y, z, dist_sq) {
+                if self.any_player_within_min(xx, f64::from(y), zz)
+                    || !self.right_distance_at(chunk, x, y, z)
+                {
                     continue;
                 }
                 let entry = match chosen {
                     Some(entry) => entry,
                     None => {
-                        let Some(table) = self.table(category, x, y, z) else {
-                            break;
-                        };
-                        let Some(entry) = pick(table, rng) else {
+                        let Some(entry) = self
+                            .table(category, x, y, z)
+                            .and_then(|table| pick(table, rng))
+                        else {
                             break;
                         };
                         max = entry.min + rng.next_int(1 + entry.max - entry.min);
@@ -1255,6 +1347,9 @@ impl<E: SpawnEnv> Cycle<'_, E> {
                     }
                 };
                 let kind = entry.kind;
+                let dist_sq = self
+                    .nearest_player_sq(xx, f64::from(y), zz)
+                    .unwrap_or(f64::INFINITY);
                 if !self.valid_for_type(kind, [x, y, z], dist_sq, rng)
                     || !self.valid_for_mob(kind, [x, y, z], dist_sq)
                 {
@@ -1281,11 +1376,8 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         }
     }
 
-    /// `isRightDistanceToPlayerAndSpawnPoint`.
-    fn right_distance(&self, chunk: (i32, i32), x: i32, y: i32, z: i32, dist_sq: f64) -> bool {
-        if dist_sq <= MIN_DISTANCE_SQ {
-            return false;
-        }
+    /// `isRightDistanceToPlayerAndSpawnPoint` after the player-distance check.
+    fn right_distance_at(&self, chunk: (i32, i32), x: i32, y: i32, z: i32) -> bool {
         if let Some(sp) = self.params.spawn_point {
             let (dx, dy, dz) = (
                 f64::from(x) + 0.5 - sp[0],

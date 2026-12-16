@@ -54,6 +54,14 @@ pub const PLAYER_EYE_HEIGHT: f64 = 1.62;
 const WALK_ACCELERATION: f64 = 0.10;
 /// `LivingEntity.getFlyingSpeed()`: the horizontal push of a walker that is off the ground.
 const AIRBORNE_ACCELERATION: f64 = 0.02;
+/// `LivingEntity.aiStep()` decays `xxa`/`zza` by `0.98F` before `travel` consumes them.
+const INPUT_DECAY: f64 = 0.98;
+/// Horizontal and vertical search radii of `PanicGoal.findRandomPosition` (`DefaultRandomPos.getPos(mob, 5, 4)`).
+const PANIC_RANGE_XZ: i32 = 5;
+const PANIC_RANGE_Y: i32 = 4;
+/// Search radii of `PanicGoal.lookForWater` when burning (`5` horizontal, `1` vertical).
+const PANIC_WATER_XZ: i32 = 5;
+const PANIC_WATER_Y: i32 = 1;
 /// Vanilla `LivingEntity` step-up height (slabs, stairs, paths, snow layers).
 const MOB_STEP_HEIGHT: f64 = 0.6;
 /// Vanilla creeper trigger radius (`Creeper` starts swelling within 3 blocks).
@@ -1531,9 +1539,35 @@ pub fn tick_full_with_scratch(
             }
             continue;
         }
+        let events_start = events.len();
         let bbox = Some(store.bbox_at(dense));
         let fluid_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, false));
         let in_water = fluid_depth > 0.0;
+        let lava_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, true));
+        let in_lava = lava_depth > 0.0;
+        // Vanilla `Entity.baseTick`: water or rain extinguishes fire.
+        if mob::state(store, key).is_some_and(|s| s.fire > 0)
+            && (in_water
+                || (*raining && crate::enderman::in_water_or_rain(store, key, blocks, true)))
+            && let Some(state) = mob::state_mut(store, key)
+        {
+            state.fire = 0;
+        }
+        // Vanilla `Entity.lavaHurt`: lava ignites for 15s and deals 4 damage to non-fire-immune
+        // mobs (Fire Resistance suppresses the damage while still allowing ignition).
+        let fire_res = store.data_at(dense).effects.fire_resistance();
+        if in_lava && !kind.is_fire_immune() {
+            mob::ignite(store, key, 300);
+            if !fire_res {
+                mob::hurt_with(store, key, 4.0, None, false);
+                if mob::state(store, key).is_none_or(|s| s.is_dead()) {
+                    continue;
+                }
+            }
+        }
+        if tick_block_hazards(store, key, kind, blocks, fire_res) {
+            continue;
+        }
         let mut lay_egg: Option<Option<u8>> = None;
         let mut converted = false;
         let mut love_heart = false;
@@ -1541,6 +1575,19 @@ pub fn tick_full_with_scratch(
         let mut silverfish_timer = 0u8;
         if kind.is_animal() {
             crate::breed::tick_age(store, key);
+        }
+        if is_water_animal(kind) {
+            tick_water_animal_air(store, key, in_water);
+        } else if can_drown(kind) {
+            let baby_scale = if store.data_at(dense).mob.as_ref().is_some_and(|s| s.age < 0) {
+                0.5
+            } else {
+                1.0
+            };
+            let submerged = fluid_depth >= f64::from(kind.props().eye_height) * baby_scale;
+            if tick_land_mob_drowning(store, key, submerged) {
+                continue;
+            }
         }
         {
             let Some(state) = mob::state_mut(store, key) else {
@@ -1850,7 +1897,12 @@ pub fn tick_full_with_scratch(
                             state.attack_cooldown = MELEE_COOLDOWN;
                         }
                         if matches!(
-                            mob::hurt(store, hog_key, kind.attack_damage(), Some(start)),
+                            mob::hurt(
+                                store,
+                                hog_key,
+                                melee_damage(store, key, kind.attack_damage()),
+                                Some(start),
+                            ),
                             Some(mob::Hurt::Died)
                         ) {
                             if let Some(state) = mob::state_mut(store, key) {
@@ -2144,7 +2196,12 @@ pub fn tick_full_with_scratch(
                     look = Some((yaw_towards(dx, dz), 0.0));
                     if in_melee_reach(kind, start, victim_pos, horizontal) {
                         if mob::state(store, key).is_some_and(|s| s.attack_cooldown == 0) {
-                            mob::hurt(store, victim, kind.attack_damage(), Some(start));
+                            mob::hurt(
+                                store,
+                                victim,
+                                melee_damage(store, key, kind.attack_damage()),
+                                Some(start),
+                            );
                             if let Some(state) = mob::state_mut(store, key) {
                                 state.attack_cooldown = MELEE_COOLDOWN;
                             }
@@ -3744,16 +3801,19 @@ pub fn tick_full_with_scratch(
         } else {
             // Passive goals: flee when hurt/burning, lead/caravan/tame, breed, tempt, follow
             // parent, eat grass (sheep), wander; look at a nearby player.
-            let (panic, panic_from, fire, moving, wander_yaw) =
-                mob::state(store, key).map_or((0, None, 0, false, 0.0), |state| {
-                    (
-                        state.panic,
-                        state.panic_from,
-                        state.fire,
-                        state.moving,
-                        state.wander_yaw,
-                    )
+            let (panic, fire, moving, wander_yaw) = mob::state(store, key)
+                .map_or((0, 0, false, 0.0), |state| {
+                    (state.panic, state.fire, state.moving, state.wander_yaw)
                 });
+            let panicking = panic > 0
+                || ((kind.is_animal() || kind.is_equine() || kind == MobKind::PolarBear)
+                    && fire > 0);
+            if !panicking
+                && let Some(state) = mob::state_mut(store, key)
+                && state.panic_target.is_some()
+            {
+                state.panic_target = None;
+            }
             let angry_at = if matches!(
                 kind,
                 MobKind::Wolf
@@ -4555,47 +4615,40 @@ pub fn tick_full_with_scratch(
                 } else {
                     directed = true;
                 }
-            } else if panic > 0 || (kind.is_animal() && fire > 0) {
+            } else if panicking {
                 directed = true;
-                // `TurtlePanicGoal`: a panicking turtle runs for nearby water before it runs
-                // blindly away from the damage source.
-                if kind == MobKind::Turtle
-                    && let Some(target) = crate::turtle::find_water(
-                        blocks,
-                        start,
-                        crate::turtle::PANIC_WATER_RADIUS,
-                        rng,
-                    )
-                {
-                    let target = crate::turtle::block_center(target);
-                    walking = follow_path_with(store, key, blocks, start, target, &path_opts)
-                        .or_else(|| Some(yaw_towards(target.x - start.x, target.z - start.z)));
-                } else if let Some(from) = panic_from {
-                    let flee_yaw = yaw_towards(start.x - from.x, start.z - from.z);
-                    if flags.has(Flags::HORIZONTAL_COLLISION)
-                        && ahead_is_wall(blocks, start, flee_yaw)
-                    {
-                        let alt = pick_dry_wander_yaw(blocks, start, in_water, rng);
-                        if let Some(state) = mob::state_mut(store, key) {
-                            state.panic_from = None;
-                            state.wander_yaw = alt;
-                        }
-                        walking = Some(alt);
-                    } else {
-                        walking = Some(flee_yaw);
+                // Vanilla `PanicGoal`: when burning, head for the closest water within 5x1x5
+                // (turtles search radius 7); otherwise pick a random standable point within
+                // 5 horizontal / 4 vertical blocks (`DefaultRandomPos.getPos(mob, 5, 4)`).
+                // On arrival `PanicGoal.stop()` halts for a tick before `canUse()` picks the
+                // next random point, so panicking animals dart around rather than sprinting
+                // non-stop in a straight line.
+                let mut target = mob::state(store, key).and_then(|s| s.panic_target);
+                let arrived = target.is_some_and(|t| {
+                    (t.x - start.x).hypot(t.z - start.z) < 1.0 && (t.y - start.y).abs() <= 1.5
+                });
+                if arrived {
+                    if let Some(state) = mob::state_mut(store, key) {
+                        state.panic_target = None;
                     }
+                    target = None;
                 } else {
-                    if flags.has(Flags::HORIZONTAL_COLLISION)
-                        && ahead_is_wall(blocks, start, wander_yaw)
-                    {
-                        let alt = pick_dry_wander_yaw(blocks, start, in_water, rng);
+                    let blocked = target.is_some_and(|t| {
+                        let yaw = yaw_towards(t.x - start.x, t.z - start.z);
+                        (flags.has(Flags::HORIZONTAL_COLLISION)
+                            && ahead_is_wall(blocks, start, yaw))
+                            || ahead_is_cliff(blocks, start, yaw)
+                    });
+                    if target.is_none() || blocked {
+                        target = pick_panic_target(kind, blocks, start, fire > 0, rng);
                         if let Some(state) = mob::state_mut(store, key) {
-                            state.wander_yaw = alt;
+                            state.panic_target = target;
                         }
-                        walking = Some(alt);
-                    } else {
-                        walking = Some(wander_yaw);
                     }
+                }
+                if let Some(goal) = target {
+                    walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
+                        .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                 }
                 speed = panic_speed(kind);
             } else if kind == MobKind::Turtle {
@@ -4785,7 +4838,10 @@ pub fn tick_full_with_scratch(
                     key,
                     blocks,
                     players,
-                    |u| player_info.get(&u).is_some_and(|s| s.sneaking),
+                    // `Fox.AVOID_PLAYERS`: sneaking, creative and spectator players are ignored.
+                    |u| {
+                        untargetable.contains(&u) || player_info.get(&u).is_some_and(|s| s.sneaking)
+                    },
                     start,
                     was_on_ground,
                 ) {
@@ -4829,8 +4885,24 @@ pub fn tick_full_with_scratch(
                         }
                     }
                     crate::fox::FoxStep::Flee { away } => {
+                        // `AvoidEntityGoal`: path to a spot away from the player instead of
+                        // running in a straight line, which walked foxes off cliffs.
                         directed = true;
-                        walking = Some(yaw_towards(away.x, away.z));
+                        let threat = Vec3::new(start.x - away.x, start.y, start.z - away.z);
+                        if flee_scattered(
+                            store,
+                            key,
+                            start,
+                            &[threat],
+                            crate::fox::FOX_FLEE_RADIUS,
+                            blocks,
+                            rng,
+                        )
+                        .is_some()
+                            && let Some(goal) = mob::state(store, key).and_then(|s| s.flee_target)
+                        {
+                            walking = follow_path_with(store, key, blocks, start, goal, &path_opts);
+                        }
                         speed = crate::fox::FOX_FLEE_SPEED;
                     }
                     crate::fox::FoxStep::Stalk { target } => {
@@ -4983,10 +5055,14 @@ pub fn tick_full_with_scratch(
         {
             let wanting = mob::state(store, key).is_some_and(|state| state.moving);
             let timer = mob::state(store, key).map_or(0, |state| state.wander_timer);
+            let keeps_stroll_cadence =
+                is_fish || in_water || matches!(kind, MobKind::Guardian | MobKind::ElderGuardian);
             if timer == 0 {
                 let (moving, yaw, length) = if wanting {
                     (false, 0.0, 20 + rng.next_int(40) as u32)
-                } else if rng.next_int(60) == 0 {
+                    // `RandomStrollGoal`: interval 120 on land, and a target within 10 blocks.
+                    // Swimmers and guardians keep their own cadence.
+                } else if rng.next_int(if keeps_stroll_cadence { 60 } else { 120 }) == 0 {
                     if is_fish {
                         if let Some(yaw) = pick_fish_swim_yaw(blocks, start, rng) {
                             (true, yaw, 40 + rng.next_int(80) as u32)
@@ -4995,7 +5071,12 @@ pub fn tick_full_with_scratch(
                         }
                     } else {
                         let yaw = pick_dry_wander_yaw(blocks, start, in_water, rng);
-                        (true, yaw, 40 + rng.next_int(80) as u32)
+                        let length = if keeps_stroll_cadence {
+                            40 + rng.next_int(80)
+                        } else {
+                            20 + rng.next_int(40)
+                        };
+                        (true, yaw, length as u32)
                     }
                 } else {
                     (false, 0.0, 0)
@@ -5012,6 +5093,7 @@ pub fn tick_full_with_scratch(
                 let yaw = mob::state(store, key).map_or(0.0, |state| state.wander_yaw);
                 if (is_fish && !ahead_is_water_safe(blocks, start, yaw))
                     || (!in_water && ahead_is_fluid(blocks, start, yaw))
+                    || (!in_water && ahead_is_cliff(blocks, start, yaw))
                     || (flags.has(Flags::HORIZONTAL_COLLISION) && ahead_is_wall(blocks, start, yaw))
                 {
                     walking = None;
@@ -5111,24 +5193,31 @@ pub fn tick_full_with_scratch(
                 walking = None;
             }
         }
-        if kind == MobKind::Blaze {
-            // `Blaze.aiStep` dampens downward velocity before `customServerAiStep` applies hover.
-            if !was_on_ground && vel.y < 0.0 {
-                vel.y *= BLAZE_FALL_DRAG;
-            }
-            if blaze_hover_up {
-                vel.y += (BLAZE_HOVER_ACCEL - vel.y) * BLAZE_HOVER_ACCEL;
-            }
+        // `Chicken.aiStep` and `Blaze.aiStep` both dampen downward velocity by 0.6 while airborne.
+        if matches!(kind, MobKind::Blaze | MobKind::Chicken) && !was_on_ground && vel.y < 0.0 {
+            vel.y *= BLAZE_FALL_DRAG;
         }
+        if kind == MobKind::Blaze && blaze_hover_up {
+            vel.y += (BLAZE_HOVER_ACCEL - vel.y) * BLAZE_HOVER_ACCEL;
+        }
+        let (effect_speed, slow_falling, jump_boost) =
+            store.data(key).map_or((1.0, false, 0), |data| {
+                let attrs = data.effects.attributes();
+                (
+                    attrs.movement_speed,
+                    data.effects.slow_falling(),
+                    attrs.jump_boost,
+                )
+            });
         let mut just_jumped = false;
         if let Some(yaw) = walking {
             // Aquatic mobs (e.g. Nautilus with movement_speed=1.0) use SmoothSwimmingMoveControl
             // in vanilla rather than full land-style linear acceleration; cap so they don't rocket
             // across the ocean when panicking.
             let move_speed = if kind.is_aquatic() {
-                (kind.movement_speed() * speed).min(0.35)
+                (kind.movement_speed() * effect_speed * speed).min(0.35)
             } else {
-                kind.movement_speed() * speed
+                kind.movement_speed() * effect_speed * speed
             };
             let grounded = was_on_ground && !in_water && !kind.is_aquatic();
             let legacy = kind.is_aquatic() || flying_to.is_some() || is_flyer(kind);
@@ -5155,7 +5244,9 @@ pub fn tick_full_with_scratch(
                 && (was_on_ground || (in_water && has_float_goal(kind)))
                 && flags.has(Flags::HORIZONTAL_COLLISION)
             {
-                vel.y = vel.y.max(kind.jump_strength());
+                vel.y = vel
+                    .y
+                    .max(kind.jump_strength() + 0.1 * f64::from(jump_boost));
                 just_jumped = true;
                 // `JumpControl`: `LivingEntity.noJumpDelay` holds the next jump back ten ticks.
                 if let Some(state) = mob::state_mut(store, key) {
@@ -5164,9 +5255,15 @@ pub fn tick_full_with_scratch(
             }
         }
         // `FloatGoal`: mobs that float paddle upward at 80% of ticks when submerged deeper than
-        // their fluid jump threshold (`0.4`, or `0.0` for baby chickens <= 0.4 tall).
+        // their fluid jump threshold (`Entity.getFluidJumpThreshold`: 0.0 when eye height < 0.4,
+        // including baby animals scaled by 0.5, otherwise 0.4).
         if in_water && !no_ai && has_float_goal(kind) {
-            let jump_threshold = if f64::from(kind.props().height) <= 0.4 {
+            let baby_scale = if mob::state(store, key).is_some_and(|s| s.age < 0) {
+                0.5
+            } else {
+                1.0
+            };
+            let jump_threshold = if f64::from(kind.props().eye_height) * baby_scale < 0.4 {
                 0.0
             } else {
                 0.4
@@ -5188,11 +5285,65 @@ pub fn tick_full_with_scratch(
             // Always apply gravity before `move_entity_with_step` so `delta.y < 0` tests ground
             // support every tick; otherwise a mob walking off a ledge would keep `ON_GROUND`.
             // Skip on the jump tick itself so `jump_strength` (0.42) reaches >1.0 block height.
-            vel.y -= if in_water { GRAVITY * 0.25 } else { GRAVITY };
+            // `LivingEntity.travelInAir`: Slow Falling reduces gravity to 0.01 while descending.
+            let gravity = if in_water || (in_lava && kind != MobKind::Strider) {
+                GRAVITY * 0.25
+            } else if slow_falling && vel.y <= 0.0 {
+                0.01
+            } else {
+                GRAVITY
+            };
+            vel.y -= gravity;
         }
         // `Spider` climbs a wall it is pushed against (the collision of the last move).
         if kind.is_spider_like() && flags.has(Flags::HORIZONTAL_COLLISION) {
             vel.y = crate::spider::climb_velocity(vel.y, walking.is_some());
+        }
+        // Apply Strength (+3/level) and Weakness (-4/level) to any melee hits emitted this tick.
+        for ev in &mut events[events_start..] {
+            if let MobEvent::Melee { damage, .. } = ev {
+                *damage = melee_damage(store, key, *damage);
+            }
+        }
+        // Vanilla `Entity.updateFluidHeightAndDoFluidPushing`: flowing water/lava pushes mobs.
+        if let Some(area) = bbox {
+            if in_water {
+                let push = physics::fluid_push(blocks, area, false);
+                vel.x += push.x * 0.014;
+                vel.z += push.z * 0.014;
+            } else if in_lava && kind != MobKind::Strider {
+                let push = physics::fluid_push(blocks, area, true);
+                vel.x += push.x * 0.002_333_333_333_333_333_5;
+                vel.z += push.z * 0.002_333_333_333_333_333_5;
+            }
+        }
+        // Vanilla `WebBlock`, `SweetBerryBushBlock`, `PowderSnowBlock` inside-block slowdowns.
+        let feet_block = blocks
+            .block_state(
+                start.x.floor() as i32,
+                start.y.floor() as i32,
+                start.z.floor() as i32,
+            )
+            .and_then(ferrite_data::blocks::state)
+            .map(|(name, _)| name);
+        let in_cobweb = !kind.is_spider_like() && feet_block == Some("minecraft:cobweb");
+        let in_berry_bush = !matches!(kind, MobKind::Fox | MobKind::Bee)
+            && feet_block == Some("minecraft:sweet_berry_bush");
+        let in_powder_snow = feet_block == Some("minecraft:powder_snow");
+        if in_cobweb {
+            vel.x *= 0.25;
+            vel.y *= 0.05;
+            vel.z *= 0.25;
+        } else if in_berry_bush {
+            vel.x *= 0.8;
+            vel.y *= 0.75;
+            vel.z *= 0.8;
+            if vel.x.hypot(vel.z) > 0.003 {
+                mob::hurt_with(store, key, 1.0, None, false);
+            }
+        } else if in_powder_snow {
+            vel.x *= 0.9;
+            vel.z *= 0.9;
         }
         let sulfur = (kind == MobKind::SulfurCube).then(|| {
             store
@@ -5229,6 +5380,13 @@ pub fn tick_full_with_scratch(
             {
                 vel.y += crate::sulfur::BUOYANCY_LIFT;
             }
+        } else if in_lava && kind != MobKind::Strider {
+            // Vanilla `LivingEntity.travelInFluid`: lava halves velocity on every axis.
+            vel.x *= 0.5;
+            vel.z *= 0.5;
+            if !on_ground {
+                vel.y *= 0.5;
+            }
         } else {
             // A sulfur cube's `FRICTION_MODIFIER` and `AIR_DRAG_MODIFIER` scale the base
             // friction, like `LivingEntity.computeModifiedFriction`.
@@ -5249,6 +5407,32 @@ pub fn tick_full_with_scratch(
                 vel.y *= drag;
             }
         }
+        let landing_block = on_ground
+            .then(|| {
+                blocks
+                    .block_state(
+                        end_pos.x.floor() as i32,
+                        (end_pos.y - 0.2).floor() as i32,
+                        end_pos.z.floor() as i32,
+                    )
+                    .and_then(ferrite_data::blocks::state)
+                    .map(|(name, _)| name)
+            })
+            .flatten();
+        // Vanilla `Block.getSpeedFactor`: soul sand and honey blocks slow walking speed to 0.4x.
+        if matches!(
+            landing_block,
+            Some("minecraft:soul_sand" | "minecraft:honey_block")
+        ) {
+            vel.x *= 0.4;
+            vel.z *= 0.4;
+        }
+        let fall_multiplier = match landing_block {
+            Some("minecraft:slime_block") => 0.0,
+            Some("minecraft:hay_block" | "minecraft:honey_block") => 0.2,
+            Some(name) if name.ends_with("_bed") => 0.5,
+            _ => 1.0,
+        };
         if on_ground
             && !in_water
             && fall_speed < -0.1
@@ -5267,25 +5451,15 @@ pub fn tick_full_with_scratch(
         let Some(state) = mob::state_mut(store, key) else {
             continue;
         };
-        if on_ground {
+        if slow_falling || in_water || in_cobweb || in_powder_snow {
+            state.fall_distance = 0.0;
+        } else if in_lava {
+            state.fall_distance = (state.fall_distance + fallen) * 0.5;
+        } else if on_ground {
             let distance = state.fall_distance + fallen;
             state.fall_distance = 0.0;
-            if distance > 0.0 {
-                // `SlimeBlock.fallOn` suppresses fall damage; the rebound itself is
-                // `physics::landing_restitution` inside the move.
-                static SLIME_BLOCK: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
-                let slime_block = *SLIME_BLOCK
-                    .get_or_init(|| ferrite_data::blocks::default_state("minecraft:slime_block"));
-                let on_slime_block = slime_block.is_some_and(|slime| {
-                    blocks.block_state(
-                        end_pos.x.floor() as i32,
-                        (end_pos.y - 0.2).floor() as i32,
-                        end_pos.z.floor() as i32,
-                    ) == Some(slime)
-                });
-                if !on_slime_block {
-                    mob::apply_fall_damage(store, key, distance);
-                }
+            if distance > 0.0 && fall_multiplier > 0.0 {
+                mob::apply_fall_damage_scaled(store, key, distance, fall_multiplier);
                 // `Creeper.causeFallDamage`: a landing winds the fuse forward.
                 if let Some(state) = mob::state_mut(store, key)
                     && state.kind == MobKind::Creeper
@@ -6308,20 +6482,107 @@ fn ground_friction_at(blocks: &impl BlockGetter, pos: Vec3) -> f64 {
     )
 }
 
+/// Vanilla `PanicGoal.lookForWater`: closest water block within `range_xz` horizontally and
+/// `range_y` vertically.
+fn find_closest_water(
+    blocks: &impl BlockGetter,
+    start: Vec3,
+    range_xz: i32,
+    range_y: i32,
+) -> Option<Vec3> {
+    let bx = start.x.floor() as i32;
+    let by = start.y.floor() as i32;
+    let bz = start.z.floor() as i32;
+    let mut best: Option<(i32, [i32; 3])> = None;
+    for dy in -range_y..=range_y {
+        for dx in -range_xz..=range_xz {
+            for dz in -range_xz..=range_xz {
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if best.is_some_and(|(best_d2, _)| d2 >= best_d2) {
+                    continue;
+                }
+                let at = [bx + dx, by + dy, bz + dz];
+                if crate::turtle::is_water_block(blocks, at) {
+                    best = Some((d2, at));
+                }
+            }
+        }
+    }
+    best.map(|(_, at)| crate::turtle::block_center(at))
+}
+
+/// Ground-snapped standable Y for `PanicGoal`: lifts a spot out of solid blocks (via
+/// `flee_ground`) and drops an airborne sample down onto the floor below it, refusing cliffs.
+fn panic_ground(blocks: &impl BlockGetter, x: f64, y: f64, z: f64) -> Option<f64> {
+    let mut by = flee_ground(blocks, x, y, z)? as i32;
+    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
+    for _ in 0..8 {
+        match blocks.block_state(bx, by - 1, bz) {
+            Some(below) if crate::spawn::is_solid(below) => {
+                // Re-verify the snapped foot block itself is not fluid/fire/cactus.
+                return flee_ground(blocks, x, f64::from(by), z);
+            }
+            Some(_) => by -= 1,
+            None => return Some(f64::from(by)),
+        }
+    }
+    None
+}
+
+/// Vanilla `PanicGoal.findRandomPosition` / `TurtlePanicGoal`: pick nearby water when burning
+/// (or for a panicking turtle), otherwise sample a random standable point within 5 horizontal
+/// and 4 vertical blocks (`DefaultRandomPos.getPos(mob, 5, 4)`).
+fn pick_panic_target(
+    kind: MobKind,
+    blocks: &impl BlockGetter,
+    start: Vec3,
+    burning: bool,
+    rng: &mut Rng,
+) -> Option<Vec3> {
+    if kind == MobKind::Turtle
+        && let Some(at) =
+            crate::turtle::find_water(blocks, start, crate::turtle::PANIC_WATER_RADIUS, rng)
+    {
+        return Some(crate::turtle::block_center(at));
+    }
+    if burning && let Some(water) = find_closest_water(blocks, start, PANIC_WATER_XZ, PANIC_WATER_Y)
+    {
+        return Some(water);
+    }
+    let span_xz = 2 * PANIC_RANGE_XZ + 1;
+    let span_y = 2 * PANIC_RANGE_Y + 1;
+    for _ in 0..10 {
+        let dx = rng.next_int(span_xz) - PANIC_RANGE_XZ;
+        let dz = rng.next_int(span_xz) - PANIC_RANGE_XZ;
+        if dx == 0 && dz == 0 {
+            continue;
+        }
+        let dy = rng.next_int(span_y) - PANIC_RANGE_Y;
+        let tx = start.x + f64::from(dx);
+        let tz = start.z + f64::from(dz);
+        if let Some(y) = panic_ground(blocks, tx, start.y + f64::from(dy), tz) {
+            return Some(Vec3::new(tx.floor() + 0.5, y, tz.floor() + 0.5));
+        }
+    }
+    None
+}
+
 /// Horizontal acceleration of a walking mob. `MoveControl` sets `speed = attribute * modifier`
-/// and `Mob.setSpeed` feeds the same value in as the forward input, so on the ground
-/// `moveRelative` adds `speed * speed * 0.216 / friction^3` (friction is the block's, 0.6 on
-/// most floors, which makes the last factor 1). A walker off the ground (airborne or swimming)
-/// accelerates by `LivingEntity.getFlyingSpeed()` = 0.02 times the forward input, that is
-/// `speed * 0.02`. Swimmers and flyers (`legacy`) keep the old linear push, because their
-/// own travel code is not modelled.
+/// and `Mob.setSpeed` feeds the same value in as the forward input (`zza`), which
+/// `LivingEntity.aiStep` decays by `0.98` and `Entity.getInputVector` clamps to unit length.
+/// On the ground `moveRelative` therefore adds `speed * min(speed * 0.98, 1.0) * 0.216 / friction^3`
+/// (friction is the block's, 0.6 on most floors, which makes the last factor 1). A walker off
+/// the ground (airborne or swimming) accelerates by `LivingEntity.getFlyingSpeed()` = 0.02 times
+/// the clamped forward input. Swimmers and flyers (`legacy`) keep the old linear push, because
+/// their own travel code is not modelled.
 fn walk_acceleration(speed: f64, on_ground: bool, block_friction: f64, legacy: bool) -> f64 {
+    let forward = (speed * INPUT_DECAY).min(1.0);
     if on_ground {
-        speed * speed * 0.216 / block_friction.powi(3)
+        speed * forward * 0.216 / block_friction.powi(3)
     } else if legacy {
         speed * WALK_ACCELERATION
     } else {
-        speed * AIRBORNE_ACCELERATION
+        forward * AIRBORNE_ACCELERATION
     }
 }
 
@@ -6435,6 +6696,28 @@ fn ahead_is_fluid(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     false
 }
 
+/// Whether one step along `yaw` leaves a ledge higher than the three blocks vanilla's path
+/// navigation is willing to drop. Always `false` for a mob that is itself in the air.
+fn ahead_is_cliff(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
+    let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
+    let y = pos.y.floor() as i32;
+    let supported = |x: f64, z: f64| {
+        let (x, z) = (x.floor() as i32, z.floor() as i32);
+        (0..=4).any(|depth| {
+            blocks.block_state(x, y - depth, z).is_none_or(|state| {
+                usize::from(state) >= ferrite_data::blocks::STATE_COUNT
+                    || ferrite_data::block_props::get(state).fluid.is_some()
+                    || !ferrite_data::block_props::collision_shape(state).is_empty()
+            })
+        })
+    };
+    // Standing is judged on the footprint: the centre may overhang an edge the mob is still on.
+    let standing = [(-0.3, -0.3), (-0.3, 0.3), (0.3, -0.3), (0.3, 0.3)]
+        .into_iter()
+        .any(|(dx, dz)| supported(pos.x + dx, pos.z + dz));
+    standing && !supported(pos.x - sin, pos.z + cos)
+}
+
 fn ahead_is_wall(blocks: &impl BlockGetter, pos: Vec3, yaw: f32) -> bool {
     let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
     let x = (pos.x - sin * 0.9).floor() as i32;
@@ -6505,8 +6788,212 @@ fn tick_water_animal_air(store: &mut EntityStore, key: EntityKey, in_water: bool
     state.air = state.air.min(WATER_ANIMAL_MAX_AIR) - 1;
     if state.air <= -20 {
         state.air = 0;
-        mob::hurt(store, key, 2.0, None);
+        mob::hurt_with(store, key, 2.0, None, true);
     }
+}
+
+/// Whether a land mob can drown when its eyes are submerged (undead, aquatic, golems, and
+/// spectral/boss mobs are immune in vanilla `LivingEntity.canBreatheUnderwater`).
+fn can_drown(kind: MobKind) -> bool {
+    !(kind.is_aquatic()
+        || kind.is_zombie_like()
+        || kind.is_skeleton_like()
+        || matches!(
+            kind,
+            MobKind::Turtle
+                | MobKind::Frog
+                | MobKind::Axolotl
+                | MobKind::Dolphin
+                | MobKind::Guardian
+                | MobKind::ElderGuardian
+                | MobKind::IronGolem
+                | MobKind::SnowGolem
+                | MobKind::Wither
+                | MobKind::Phantom
+                | MobKind::Zoglin
+                | MobKind::ZombifiedPiglin
+                | MobKind::SkeletonHorse
+                | MobKind::ZombieHorse
+                | MobKind::Breeze
+                | MobKind::Warden
+                | MobKind::Vex
+                | MobKind::Allay
+                | MobKind::EnderDragon
+        ))
+}
+
+/// Vanilla `LivingEntity.baseTick` air supply for submerged land mobs: loses 1 air/tick (from
+/// 300), deals 2 armor-bypassing drowning damage every 20 ticks below 0, and refills +4/tick
+/// once out of water. Returns `true` if the mob died.
+fn tick_land_mob_drowning(store: &mut EntityStore, key: EntityKey, submerged: bool) -> bool {
+    let water_breathing = store
+        .data(key)
+        .is_some_and(|data| data.effects.water_breathing());
+    let Some(state) = mob::state_mut(store, key) else {
+        return false;
+    };
+    if !submerged || water_breathing {
+        if state.air < WATER_ANIMAL_MAX_AIR {
+            state.air = (state.air + 4).min(WATER_ANIMAL_MAX_AIR);
+        }
+        return false;
+    }
+    state.air = state.air.min(WATER_ANIMAL_MAX_AIR) - 1;
+    if state.air <= -20 {
+        state.air = 0;
+        mob::hurt_with(store, key, 2.0, None, true);
+        return mob::state(store, key).is_none_or(|s| s.is_dead());
+    }
+    false
+}
+
+/// Applies Strength (+3/level) and Weakness (-4/level) to a mob's melee attack damage.
+fn melee_damage(store: &EntityStore, key: EntityKey, base: f32) -> f32 {
+    let bonus = store
+        .data(key)
+        .map_or(0.0, |data| data.effects.attributes().attack_damage as f32);
+    (base + bonus).max(0.0)
+}
+
+/// Vanilla contact damage from fire, soul fire, cactus, lit campfires, magma blocks, wither roses,
+/// powder snow freezing, and solid-block suffocation (`inWall`). Returns `true` if the mob died.
+fn tick_block_hazards(
+    store: &mut EntityStore,
+    key: EntityKey,
+    kind: MobKind,
+    blocks: &impl BlockGetter,
+    fire_res: bool,
+) -> bool {
+    let Some(pos) = store.pos(key) else {
+        return false;
+    };
+    let on_ground = store
+        .flags(key)
+        .is_some_and(|flags| flags.has(Flags::ON_GROUND));
+    let (bx, by, bz) = (
+        pos.x.floor() as i32,
+        pos.y.floor() as i32,
+        pos.z.floor() as i32,
+    );
+    let fire_immune = kind.is_fire_immune();
+    let mut in_powder_snow = false;
+    if let Some((name, props)) = blocks
+        .block_state(bx, by, bz)
+        .and_then(ferrite_data::blocks::state)
+    {
+        match name {
+            "minecraft:fire" if !fire_immune => {
+                mob::ignite(store, key, 160);
+                if !fire_res {
+                    mob::hurt_with(store, key, 1.0, None, false);
+                }
+            }
+            "minecraft:soul_fire" if !fire_immune => {
+                mob::ignite(store, key, 160);
+                if !fire_res {
+                    mob::hurt_with(store, key, 2.0, None, false);
+                }
+            }
+            "minecraft:cactus" => {
+                mob::hurt_with(store, key, 1.0, None, false);
+            }
+            "minecraft:campfire"
+                if !fire_immune && !fire_res && props.contains(&("lit", "true")) =>
+            {
+                mob::hurt_with(store, key, 1.0, None, false);
+            }
+            "minecraft:soul_campfire"
+                if !fire_immune && !fire_res && props.contains(&("lit", "true")) =>
+            {
+                mob::hurt_with(store, key, 2.0, None, false);
+            }
+            "minecraft:wither_rose"
+                if !matches!(kind, MobKind::Wither | MobKind::WitherSkeleton) =>
+            {
+                if let Some(data) = store.data_mut(key) {
+                    data.effects.add(crate::effect::MobEffectInstance::new(
+                        crate::effect::Effect::Wither.id(),
+                        40,
+                        0,
+                    ));
+                }
+            }
+            "minecraft:powder_snow" => {
+                in_powder_snow = true;
+            }
+            _ => {}
+        }
+    }
+    if mob::state(store, key).is_none_or(|s| s.is_dead()) {
+        return true;
+    }
+    // Powder snow freezing (`Entity.ticksFrozen`, caps at 140; deals freeze damage every 40 ticks).
+    let freeze_immune = matches!(
+        kind,
+        MobKind::Stray | MobKind::SnowGolem | MobKind::PolarBear | MobKind::Wither
+    ) || store.data(key).is_some_and(|d| {
+        d.equipment
+            .get(crate::EquipmentSlot::Feet)
+            .and_then(|s| s.name())
+            .is_some_and(|n| n.contains("leather_boots"))
+    });
+    if in_powder_snow {
+        if let Some(state) = mob::state_mut(store, key) {
+            state.fire = 0;
+            if !freeze_immune {
+                state.ticks_frozen = (state.ticks_frozen + 1).min(140);
+            }
+        }
+        let should_freeze_hurt = !freeze_immune
+            && mob::state(store, key).is_some_and(|s| s.ticks_frozen >= 140)
+            && store
+                .data(key)
+                .is_some_and(|d| d.tick_count.is_multiple_of(40));
+        if should_freeze_hurt {
+            let dmg = if matches!(kind, MobKind::Blaze | MobKind::MagmaCube | MobKind::Strider) {
+                5.0
+            } else {
+                1.0
+            };
+            mob::hurt_with(store, key, dmg, None, true);
+        }
+    } else if let Some(state) = mob::state_mut(store, key)
+        && state.ticks_frozen > 0
+    {
+        state.ticks_frozen = state.ticks_frozen.saturating_sub(2);
+    }
+    if mob::state(store, key).is_none_or(|s| s.is_dead()) {
+        return true;
+    }
+    // Solid-block suffocation (`LivingEntity.isInWall`): eye inside a full occluding solid block.
+    if !matches!(kind, MobKind::Vex | MobKind::EnderDragon | MobKind::Wither) {
+        let baby_scale = if mob::state(store, key).is_some_and(|s| s.age < 0) {
+            0.5
+        } else {
+            1.0
+        };
+        let eye_y = (pos.y + f64::from(kind.props().eye_height) * baby_scale).floor() as i32;
+        if let Some(state_id) = blocks.block_state(bx, eye_y, bz) {
+            let props = ferrite_data::block_props::get(state_id);
+            if props.blocks_motion && props.full_collision && props.can_occlude {
+                mob::hurt_with(store, key, 1.0, None, true);
+            }
+        }
+    }
+    if mob::state(store, key).is_none_or(|s| s.is_dead()) {
+        return true;
+    }
+    if on_ground
+        && !fire_immune
+        && !fire_res
+        && blocks
+            .block_state(bx, (pos.y - 0.2).floor() as i32, bz)
+            .and_then(ferrite_data::blocks::state)
+            .is_some_and(|(name, _)| name == "minecraft:magma_block")
+    {
+        mob::hurt_with(store, key, 1.0, None, false);
+    }
+    mob::state(store, key).is_none_or(|s| s.is_dead())
 }
 
 /// Whether a fish at `start` is in water. Matches on the block's fluid rather than its name, so
@@ -6550,7 +7037,8 @@ fn pick_dry_wander_yaw(
 ) -> f32 {
     let first = rng.next_f32() * 360.0;
     let bad = |yaw: f32| {
-        (!in_water && ahead_is_fluid(blocks, start, yaw)) || ahead_is_wall(blocks, start, yaw)
+        (!in_water && (ahead_is_fluid(blocks, start, yaw) || ahead_is_cliff(blocks, start, yaw)))
+            || ahead_is_wall(blocks, start, yaw)
     };
     if !bad(first) {
         return first;
@@ -7477,8 +7965,9 @@ fn follow_path_with(
         let dx = target.x - start.x;
         let dz = target.z - start.z;
         let horiz_sqr = dx * dx + dz * dz;
+        // Past the end of the path nothing has checked the ground, so never step off a cliff.
         if horiz_sqr > 0.25 && horiz_sqr <= 144.0 {
-            return Some(yaw_towards(dx, dz));
+            return Some(yaw_towards(dx, dz)).filter(|&yaw| !ahead_is_cliff(blocks, start, yaw));
         }
     }
     yaw
@@ -7595,6 +8084,58 @@ mod tests {
         assert!(store.flags(key).unwrap().has(Flags::ON_GROUND));
         assert_eq!(store.vel(key).unwrap().y, 0.0);
         assert_eq!(mob::state(&store, key).unwrap().fall_distance, 0.0);
+    }
+
+    /// Wandering and fleeing used to walk straight off any height.
+    #[test]
+    fn a_ledge_over_three_blocks_counts_as_a_cliff() {
+        let stone = ferrite_data::blocks::default_state("minecraft:stone").unwrap();
+        for (drop, cliff) in [(1, false), (3, false), (4, true), (40, true)] {
+            let mut world = TestWorld::flat(0);
+            for x in -4..=0 {
+                world.blocks.insert((x, 99, 0), stone);
+            }
+            for x in 1..=4 {
+                world.blocks.insert((x, 99 - drop, 0), stone);
+            }
+            let at = Vec3::new(0.5, 100.0, 0.5);
+            // Yaw -90 walks towards +x, 90 towards -x.
+            assert_eq!(ahead_is_cliff(&world, at, -90.0), cliff, "drop {drop}");
+            assert!(!ahead_is_cliff(&world, at, 90.0));
+        }
+    }
+
+    /// A fleeing fox used to run off the edge: once its path ran out it walked straight on
+    /// towards a spot past the ledge.
+    #[test]
+    fn a_fleeing_fox_stays_on_a_high_platform() {
+        let grass = ferrite_data::blocks::default_state("minecraft:grass_block").unwrap();
+        let mut world = TestWorld::flat(0);
+        for x in -12..=12 {
+            for z in -12..=12 {
+                world.blocks.insert((x, 99, z), grass);
+            }
+        }
+        for seed in 0..40 {
+            let mut rng = Rng::new(seed);
+            let mut store = EntityStore::default();
+            let fox = store.insert(new_mob(MobKind::Fox, Vec3::new(4.5, 100.0, 0.5), &mut rng));
+            let mut player = Target {
+                uuid: Uuid::from_u128(7),
+                pos: Vec3::new(-0.5, 100.0, 0.5),
+            };
+            for tick in 0..400 {
+                // Keep chasing the fox from the platform's side of it.
+                if tick % 40 == 0 {
+                    let at = store.pos(fox).unwrap();
+                    let len = at.x.hypot(at.z).max(0.1);
+                    player.pos = Vec3::new(at.x - 5.0 * at.x / len, 100.0, at.z - 5.0 * at.z / len);
+                }
+                tick_with_holders(&mut store, &world, &[player], &[], &mut rng);
+                let at = store.pos(fox).unwrap();
+                assert!(at.y > 99.5, "seed {seed} tick {tick}: fell at {at:?}");
+            }
+        }
     }
 
     #[test]
@@ -9682,20 +10223,633 @@ mod tests {
 
     #[test]
     fn walking_acceleration_is_quadratic_in_speed_and_follows_block_friction() {
-        // A zombie at modifier 1 on an ordinary floor: 0.23 * 0.23.
+        // A zombie at modifier 1 on an ordinary floor: 0.23 * (0.23 * 0.98).
         let normal = walk_acceleration(0.23, true, 0.6, false);
-        assert!((normal - 0.0529).abs() < 1e-9, "{normal}");
-        // Doubling the modifier quadruples the push.
+        assert!((normal - 0.23 * 0.23 * 0.98).abs() < 1e-9, "{normal}");
+        // Doubling the modifier quadruples the push (while forward input stays <= 1.0).
         assert!((walk_acceleration(0.46, true, 0.6, false) / normal - 4.0).abs() < 1e-9);
+        // `Entity.getInputVector` normalizes inputs above unit length (speed * 0.98 > 1.0).
+        assert!((walk_acceleration(1.5, true, 0.6, false) - 1.5).abs() < 1e-9);
         // Ice (0.98) pushes far less than stone (0.6).
         assert!(walk_acceleration(0.23, true, 0.98, false) < normal / 3.0);
         // Slime (0.8) sits in between.
         assert!(walk_acceleration(0.23, true, 0.8, false) < normal);
-        // Off the ground a walker only gets the 0.02 flying speed times its forward input.
-        assert!((walk_acceleration(0.23, false, 0.6, false) - 0.0046).abs() < 1e-9);
+        // Off the ground a walker only gets the 0.02 flying speed times its decayed forward input.
+        assert!((walk_acceleration(0.23, false, 0.6, false) - 0.23 * 0.98 * 0.02).abs() < 1e-9);
         assert!((walk_acceleration(0.23, false, 0.6, true) - 0.023).abs() < 1e-9);
         assert_eq!(chase_modifier(MobKind::Zombie), 1.0);
         assert_eq!(chase_modifier(MobKind::Bee), 1.4);
+    }
+
+    #[test]
+    fn panicking_cow_uses_five_block_random_targets_and_does_not_sprint_thirty_blocks() {
+        let world = TestWorld::flat(64);
+        let (mut store, key) = cow(0.5, 64.0, 0.5);
+        mob::hurt(&mut store, key, 1.0, Some(Vec3::new(-3.0, 64.0, 0.5)));
+        let mut rng = Rng::new(42);
+        tick(&mut store, &world, &[], &mut rng);
+        let first_target = mob::state(&store, key)
+            .and_then(|s| s.panic_target)
+            .expect("panicking cow picks a PanicGoal destination");
+        let dx = (first_target.x - 0.5).abs();
+        let dz = (first_target.z - 0.5).abs();
+        assert!(
+            dx <= 6.0 && dz <= 6.0,
+            "PanicGoal target stays within DefaultRandomPos(5, 4): {first_target:?}"
+        );
+        let mut repicks = 0usize;
+        let mut last_target = Some(first_target);
+        for _ in 0..99 {
+            tick(&mut store, &world, &[], &mut rng);
+            let cur = mob::state(&store, key).and_then(|s| s.panic_target);
+            if cur.is_some() && cur != last_target {
+                repicks += 1;
+                last_target = cur;
+            }
+        }
+        let end = store.pos(key).unwrap();
+        let net_distance = (end.x - 0.5).hypot(end.z - 0.5);
+        assert!(
+            repicks >= 2,
+            "panicking cow repicks new random targets on arrival (repicks={repicks})"
+        );
+        assert!(
+            net_distance < 25.0,
+            "panicking cow darts around instead of sprinting 35 blocks straight away: dist={net_distance:.2} end={end:?}"
+        );
+        // Once panic expires, the transient panic target is cleared.
+        tick(&mut store, &world, &[], &mut rng);
+        assert_eq!(mob::state(&store, key).unwrap().panic, 0);
+        assert_eq!(mob::state(&store, key).unwrap().panic_target, None);
+    }
+
+    #[test]
+    fn burning_animal_seeks_closest_water_within_five_blocks() {
+        let mut world = TestWorld::flat(64);
+        let water = ferrite_data::blocks::default_state("water").unwrap();
+        world.blocks.insert((4, 64, 0), water);
+        let (mut store, key) = cow(0.5, 64.0, 0.5);
+        mob::state_mut(&mut store, key).unwrap().fire = 60;
+        let mut rng = Rng::new(7);
+        tick(&mut store, &world, &[], &mut rng);
+        let target = mob::state(&store, key)
+            .and_then(|s| s.panic_target)
+            .expect("burning cow targets nearby water");
+        assert_eq!(target, Vec3::new(4.5, 64.0, 0.5));
+        for _ in 0..20 {
+            tick(&mut store, &world, &[], &mut rng);
+        }
+        let pos = store.pos(key).unwrap();
+        assert!(pos.x > 2.5, "burning cow ran towards the water: {pos:?}");
+    }
+
+    #[test]
+    fn chicken_flutters_down_slower_than_cow_and_burning_horse_panics() {
+        let world = TestWorld::flat(64);
+        let mut store = EntityStore::default();
+        let chicken = store.insert(new_mob(
+            MobKind::Chicken,
+            Vec3::new(0.5, 84.0, 0.5),
+            &mut Rng::new(1),
+        ));
+        let falling_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(5.5, 84.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        let mut rng = Rng::new(3);
+        for _ in 0..15 {
+            tick(&mut store, &world, &[], &mut rng);
+        }
+        let chicken_y = store.pos(chicken).unwrap().y;
+        let cow_y = store.pos(falling_cow).unwrap().y;
+        assert!(
+            chicken_y > cow_y + 3.0,
+            "chicken slows fall (0.6x/tick): chicken_y={chicken_y:.2} cow_y={cow_y:.2}"
+        );
+
+        // Environmental damage (no attacker position) still triggers PanicGoal on passive mobs.
+        let (mut env_store, hurt_cow) = cow(0.5, 64.0, 0.5);
+        mob::hurt(&mut env_store, hurt_cow, 1.0, None);
+        assert!(mob::state(&env_store, hurt_cow).unwrap().panic > 0);
+
+        // Burning equines also panic like vanilla `AbstractHorse` (`PanicGoal`).
+        let (mut horse_store, horse) = one_mob(MobKind::Horse, 0.5);
+        mob::state_mut(&mut horse_store, horse).unwrap().fire = 40;
+        let before = horse_store.pos(horse).unwrap();
+        for _ in 0..15 {
+            tick_with(&mut horse_store, &world, &[], &mut rng);
+        }
+        let after = horse_store.pos(horse).unwrap();
+        assert!(
+            (after.x - before.x).hypot(after.z - before.z) > 1.0,
+            "burning horse panics and runs: before={before:?} after={after:?}"
+        );
+    }
+
+    #[test]
+    fn speed_slowness_and_slow_falling_effects_apply_to_mob_physics() {
+        let world = TestWorld::flat(64);
+        let run_chase = |effect: Option<(crate::effect::Effect, i32)>| {
+            let (mut store, zombie) = one_mob(MobKind::Zombie, 0.5);
+            if let Some((eff, amp)) = effect {
+                store
+                    .data_mut(zombie)
+                    .unwrap()
+                    .effects
+                    .add(crate::effect::MobEffectInstance::new(eff.id(), 200, amp));
+            }
+            let mut rng = Rng::new(4);
+            for _ in 0..20 {
+                tick_with(&mut store, &world, &[target(20.5, 0.5)], &mut rng);
+            }
+            store.pos(zombie).unwrap().x
+        };
+        let base_x = run_chase(None);
+        let fast_x = run_chase(Some((crate::effect::Effect::Speed, 1)));
+        let slow_x = run_chase(Some((crate::effect::Effect::Slowness, 1)));
+        assert!(
+            fast_x > base_x + 0.5 && slow_x < base_x - 0.5,
+            "Speed/Slowness should scale mob walk speed: slow={slow_x:.2} base={base_x:.2} fast={fast_x:.2}"
+        );
+
+        // Slow Falling cuts descent gravity and prevents fall damage on landing.
+        let mut store = EntityStore::default();
+        let slow_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 84.0, 0.5),
+            &mut Rng::new(5),
+        ));
+        store
+            .data_mut(slow_cow)
+            .unwrap()
+            .effects
+            .add(crate::effect::MobEffectInstance::new(
+                crate::effect::Effect::SlowFalling.id(),
+                400,
+                0,
+            ));
+        let mut rng = Rng::new(6);
+        for _ in 0..120 {
+            tick(&mut store, &world, &[], &mut rng);
+        }
+        let state = mob::state(&store, slow_cow).unwrap();
+        assert_eq!(state.health, MobKind::Cow.max_health());
+    }
+
+    #[test]
+    fn water_extinguishes_fire_and_prevents_fall_damage() {
+        let mut world = TestWorld::flat(64);
+        let water = ferrite_data::blocks::default_state("water").unwrap();
+        world.blocks.insert((0, 64, 0), water);
+        // Burning cow standing in water has its fire extinguished immediately.
+        let (mut store, wet_cow) = cow(0.5, 64.0, 0.5);
+        mob::state_mut(&mut store, wet_cow).unwrap().fire = 100;
+        let mut rng = Rng::new(1);
+        tick(&mut store, &world, &[], &mut rng);
+        assert_eq!(mob::state(&store, wet_cow).unwrap().fire, 0);
+
+        // Falling 20 blocks into a water pool resets fall distance and deals no fall damage.
+        let mut fall_store = EntityStore::default();
+        let diver = fall_store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 84.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        for _ in 0..80 {
+            tick(&mut fall_store, &world, &[], &mut rng);
+        }
+        assert_eq!(
+            mob::state(&fall_store, diver).unwrap().health,
+            MobKind::Cow.max_health(),
+            "water pool should absorb a 20-block fall"
+        );
+    }
+
+    #[test]
+    fn lava_hurts_and_ignites_cows_but_not_fire_immune_mobs() {
+        let mut world = TestWorld::flat(64);
+        let lava = ferrite_data::blocks::default_state("lava").unwrap();
+        world.blocks.insert((0, 64, 0), lava);
+        world.blocks.insert((4, 64, 0), lava);
+
+        let mut store = EntityStore::default();
+        let burning_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut Rng::new(1),
+        ));
+        let blaze = store.insert(new_mob(
+            MobKind::Blaze,
+            Vec3::new(4.5, 64.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        let mut rng = Rng::new(3);
+        tick(&mut store, &world, &[], &mut rng);
+
+        let cow_state = mob::state(&store, burning_cow).unwrap();
+        assert!(cow_state.fire > 0, "lava ignites non-immune mobs");
+        assert!(
+            cow_state.health < MobKind::Cow.max_health(),
+            "lava damages non-immune mobs"
+        );
+
+        let blaze_state = mob::state(&store, blaze).unwrap();
+        assert_eq!(blaze_state.fire, 0, "fire-immune mobs never ignite in lava");
+        assert_eq!(
+            blaze_state.health,
+            MobKind::Blaze.max_health(),
+            "fire-immune mobs take no lava damage"
+        );
+    }
+
+    #[test]
+    fn invulnerability_followup_hit_skips_extra_knockback_and_hurt_sound() {
+        let (mut store, key) = cow(0.5, 64.0, 0.5);
+        // First hit sets hurt_time, applies knockback, and queues a hurt sound.
+        mob::hurt(&mut store, key, 2.0, Some(Vec3::new(-1.0, 64.0, 0.5)));
+        let _ = store.take_mob_sounds();
+        store.set_vel(key, Vec3::ZERO);
+
+        // Stronger follow-up during i-frames deals the difference (3.0) without new knockback/sound.
+        let res = mob::hurt(&mut store, key, 5.0, Some(Vec3::new(-1.0, 64.0, 0.5)));
+        assert!(matches!(res, Some(mob::Hurt::Survived { .. })));
+        assert_eq!(
+            store.vel(key).unwrap(),
+            Vec3::ZERO,
+            "follow-up hit during hurt_time must not re-apply knockback"
+        );
+        assert!(
+            store.take_mob_sounds().is_empty(),
+            "follow-up hit during hurt_time must not replay the hurt sound"
+        );
+    }
+
+    #[test]
+    fn block_hazards_fire_resistance_and_armor_bypassing_burn() {
+        let mut world = TestWorld::flat(64);
+        let magma = ferrite_data::blocks::default_state("minecraft:magma_block").unwrap();
+        let cactus = ferrite_data::blocks::default_state("minecraft:cactus").unwrap();
+        let lava = ferrite_data::blocks::default_state("minecraft:lava").unwrap();
+        world.blocks.insert((0, 63, 0), magma);
+        world.blocks.insert((4, 64, 0), cactus);
+        world.blocks.insert((8, 64, 0), lava);
+
+        let mut store = EntityStore::default();
+        let magma_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut Rng::new(1),
+        ));
+        let cactus_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(4.5, 64.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        let fire_res_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(8.5, 64.0, 0.5),
+            &mut Rng::new(3),
+        ));
+        store
+            .data_mut(fire_res_cow)
+            .unwrap()
+            .effects
+            .add(crate::effect::MobEffectInstance::new(
+                crate::effect::Effect::FireResistance.id(),
+                400,
+                0,
+            ));
+        let mut rng = Rng::new(4);
+        // Tick twice so newly spawned mobs establish `ON_GROUND` on the first physics step.
+        tick(&mut store, &world, &[], &mut rng);
+        tick(&mut store, &world, &[], &mut rng);
+
+        assert!(
+            mob::state(&store, magma_cow).unwrap().health < MobKind::Cow.max_health(),
+            "standing on magma block hurts non-immune mobs"
+        );
+        assert!(
+            mob::state(&store, cactus_cow).unwrap().health < MobKind::Cow.max_health(),
+            "touching cactus hurts mobs"
+        );
+        assert_eq!(
+            mob::state(&store, fire_res_cow).unwrap().health,
+            MobKind::Cow.max_health(),
+            "Fire Resistance prevents lava damage"
+        );
+        // Burning damage via tick_clock respects Fire Resistance too.
+        for _ in 0..25 {
+            mob::tick_clock(&mut store, fire_res_cow);
+        }
+        assert_eq!(
+            mob::state(&store, fire_res_cow).unwrap().health,
+            MobKind::Cow.max_health(),
+            "Fire Resistance prevents on-fire tick damage"
+        );
+    }
+
+    #[test]
+    fn cobweb_and_hay_block_mitigate_falls_and_resistance_reduces_damage() {
+        // Hay block reduces fall damage by 80%: a 13-block fall (10 raw) deals 2 damage.
+        let mut world = TestWorld::flat(64);
+        let hay = ferrite_data::blocks::default_state("minecraft:hay_block").unwrap();
+        let web = ferrite_data::blocks::default_state("minecraft:cobweb").unwrap();
+        world.blocks.insert((0, 63, 0), hay);
+        world.blocks.insert((4, 64, 0), web);
+
+        let mut store = EntityStore::default();
+        let hay_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 77.0, 0.5),
+            &mut Rng::new(1),
+        ));
+        let web_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(4.5, 77.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        let mut rng = Rng::new(3);
+        for _ in 0..80 {
+            tick(&mut store, &world, &[], &mut rng);
+        }
+        let hay_hp = mob::state(&store, hay_cow).unwrap().health;
+        assert!(
+            hay_hp > 5.0 && hay_hp < MobKind::Cow.max_health(),
+            "hay block reduces 13-block fall damage by 80%: hp={hay_hp}"
+        );
+        assert_eq!(
+            mob::state(&store, web_cow).unwrap().health,
+            MobKind::Cow.max_health(),
+            "cobweb resets fall distance and prevents fall damage"
+        );
+
+        // Resistance I reduces incoming damage by 20%; Jump Boost II adds +2 safe fall distance.
+        let (mut r_store, r_cow) = cow(0.5, 64.0, 0.5);
+        r_store
+            .data_mut(r_cow)
+            .unwrap()
+            .effects
+            .add(crate::effect::MobEffectInstance::new(
+                crate::effect::Effect::Resistance.id(),
+                200,
+                0,
+            ));
+        r_store
+            .data_mut(r_cow)
+            .unwrap()
+            .effects
+            .add(crate::effect::MobEffectInstance::new(
+                crate::effect::Effect::JumpBoost.id(),
+                200,
+                1,
+            ));
+        mob::hurt(&mut r_store, r_cow, 5.0, None);
+        assert!(
+            (mob::state(&r_store, r_cow).unwrap().health - (MobKind::Cow.max_health() - 4.0)).abs()
+                < 1e-4,
+            "Resistance I cuts 5.0 damage to 4.0"
+        );
+        assert!(
+            mob::apply_fall_damage(&mut r_store, r_cow, 5.0).is_none(),
+            "Jump Boost II extends safe fall distance from 3 to 5"
+        );
+    }
+
+    #[test]
+    fn submerged_land_mob_drowns_while_undead_and_water_breathing_survive() {
+        let mut world = TestWorld::flat(64);
+        let water = ferrite_data::blocks::default_state("minecraft:water").unwrap();
+        let stone = ferrite_data::blocks::default_state("minecraft:stone").unwrap();
+        for x in [0, 4, 8] {
+            world.blocks.insert((x, 64, 0), water);
+            world.blocks.insert((x, 65, 0), water);
+            // Ceiling keeps the submerged mobs underwater instead of floating out.
+            world.blocks.insert((x, 66, 0), stone);
+        }
+        let mut store = EntityStore::default();
+        let drowned_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut Rng::new(1),
+        ));
+        let wb_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(4.5, 64.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        store
+            .data_mut(wb_cow)
+            .unwrap()
+            .effects
+            .add(crate::effect::MobEffectInstance::new(
+                crate::effect::Effect::WaterBreathing.id(),
+                600,
+                0,
+            ));
+        let zombie = store.insert(new_mob(
+            MobKind::Zombie,
+            Vec3::new(8.5, 64.0, 0.5),
+            &mut Rng::new(3),
+        ));
+        // Disable AI so they stay inside their submerged cells.
+        for k in [drowned_cow, wb_cow, zombie] {
+            mob::state_mut(&mut store, k).unwrap().no_ai = true;
+        }
+        let mut rng = Rng::new(4);
+        for _ in 0..330 {
+            tick(&mut store, &world, &[], &mut rng);
+        }
+        assert!(
+            mob::state(&store, drowned_cow).unwrap().health < MobKind::Cow.max_health(),
+            "submerged cow loses air and takes drowning damage"
+        );
+        assert_eq!(
+            mob::state(&store, wb_cow).unwrap().health,
+            MobKind::Cow.max_health(),
+            "Water Breathing prevents drowning"
+        );
+        assert_eq!(
+            mob::state(&store, zombie).unwrap().health,
+            MobKind::Zombie.max_health(),
+            "undead mobs do not drown"
+        );
+    }
+
+    #[test]
+    fn suffocation_wither_rose_powder_snow_and_berry_bush() {
+        let mut world = TestWorld::flat(64);
+        let stone = ferrite_data::blocks::default_state("minecraft:stone").unwrap();
+        let glass = ferrite_data::blocks::default_state("minecraft:glass").unwrap();
+        let rose = ferrite_data::blocks::default_state("minecraft:wither_rose").unwrap();
+        let snow = ferrite_data::blocks::default_state("minecraft:powder_snow").unwrap();
+        let bush = ferrite_data::blocks::default_state("minecraft:sweet_berry_bush").unwrap();
+        world.blocks.insert((0, 65, 0), stone);
+        world.blocks.insert((4, 65, 0), glass);
+        world.blocks.insert((8, 64, 0), rose);
+        world.blocks.insert((12, 64, 0), snow);
+        world.blocks.insert((16, 64, 0), snow);
+        world.blocks.insert((20, 64, 0), bush);
+        world.blocks.insert((24, 64, 0), bush);
+
+        let mut store = EntityStore::default();
+        let suffocated = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut Rng::new(1),
+        ));
+        let in_glass = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(4.5, 64.0, 0.5),
+            &mut Rng::new(2),
+        ));
+        let rose_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(8.5, 64.0, 0.5),
+            &mut Rng::new(3),
+        ));
+        let frozen_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(12.5, 64.0, 0.5),
+            &mut Rng::new(4),
+        ));
+        mob::state_mut(&mut store, frozen_cow).unwrap().fire = 80;
+        let stray = store.insert(new_mob(
+            MobKind::Stray,
+            Vec3::new(16.5, 64.0, 0.5),
+            &mut Rng::new(5),
+        ));
+        let bush_cow = store.insert(new_mob(
+            MobKind::Cow,
+            Vec3::new(20.5, 64.0, 0.5),
+            &mut Rng::new(6),
+        ));
+        let bush_fox = store.insert(new_mob(
+            MobKind::Fox,
+            Vec3::new(24.5, 64.0, 0.5),
+            &mut Rng::new(7),
+        ));
+        for k in [
+            suffocated, in_glass, rose_cow, frozen_cow, stray, bush_cow, bush_fox,
+        ] {
+            mob::state_mut(&mut store, k).unwrap().no_ai = true;
+        }
+        // Give the berry bush mobs horizontal motion so bush thorns trigger.
+        store.set_vel(bush_cow, Vec3::new(0.1, 0.0, 0.0));
+        store.set_vel(bush_fox, Vec3::new(0.1, 0.0, 0.0));
+
+        let mut rng = Rng::new(8);
+        tick(&mut store, &world, &[], &mut rng);
+
+        assert!(mob::state(&store, suffocated).unwrap().health < MobKind::Cow.max_health());
+        assert_eq!(
+            mob::state(&store, in_glass).unwrap().health,
+            MobKind::Cow.max_health(),
+            "transparent glass does not suffocate"
+        );
+        assert!(
+            store
+                .data(rose_cow)
+                .unwrap()
+                .effects
+                .has(crate::effect::Effect::Wither),
+            "wither rose applies Wither effect"
+        );
+        assert_eq!(
+            mob::state(&store, frozen_cow).unwrap().fire,
+            0,
+            "powder snow extinguishes fire"
+        );
+        assert!(
+            mob::state(&store, bush_cow).unwrap().health < MobKind::Cow.max_health(),
+            "moving inside a sweet berry bush hurts cows"
+        );
+        assert_eq!(
+            mob::state(&store, bush_fox).unwrap().health,
+            MobKind::Fox.max_health(),
+            "foxes are immune to sweet berry bush thorns"
+        );
+
+        // Keep freezing inside powder snow past 140 ticks until a 40-tick freeze hit lands.
+        for _ in 0..185 {
+            tick(&mut store, &world, &[], &mut rng);
+        }
+        assert!(
+            mob::state(&store, frozen_cow).unwrap().health < MobKind::Cow.max_health(),
+            "powder snow freezes non-immune mobs after 140 ticks"
+        );
+        assert_eq!(
+            mob::state(&store, stray).unwrap().health,
+            MobKind::Stray.max_health(),
+            "strays are immune to powder snow freezing"
+        );
+    }
+
+    #[test]
+    fn flowing_water_pushes_mob_and_strength_weakness_and_baby_bbox_work() {
+        // Flowing water channel: level=0 at x=0, level=2 at x=1, level=4 at x=2 -> flows +x.
+        let mut world = TestWorld::flat(64);
+        let w0 = ferrite_data::blocks::state_id("minecraft:water", &[("level", "0")]).unwrap();
+        let w2 = ferrite_data::blocks::state_id("minecraft:water", &[("level", "2")]).unwrap();
+        let w4 = ferrite_data::blocks::state_id("minecraft:water", &[("level", "4")]).unwrap();
+        world.blocks.insert((0, 64, 0), w0);
+        world.blocks.insert((1, 64, 0), w2);
+        world.blocks.insert((2, 64, 0), w4);
+        let (mut flow_store, floater) = cow(0.5, 64.0, 0.5);
+        mob::state_mut(&mut flow_store, floater).unwrap().no_ai = true;
+        let mut rng = Rng::new(1);
+        for _ in 0..20 {
+            tick(&mut flow_store, &world, &[], &mut rng);
+        }
+        assert!(
+            flow_store.pos(floater).unwrap().x > 0.65,
+            "flowing water pushes mob downstream: {:?}",
+            flow_store.pos(floater)
+        );
+
+        // Strength I (+3) and Weakness I (-4) scale MobEvent::Melee damage.
+        let melee_with = |effect: Option<crate::effect::Effect>| -> f32 {
+            let (mut store, zombie) = one_mob(MobKind::Zombie, 0.5);
+            if let Some(eff) = effect {
+                store
+                    .data_mut(zombie)
+                    .unwrap()
+                    .effects
+                    .add(crate::effect::MobEffectInstance::new(eff.id(), 200, 0));
+            }
+            let mut rng = Rng::new(2);
+            let player = target(1.2, 0.5);
+            for _ in 0..30 {
+                for ev in tick_with(&mut store, &TestWorld::flat(64), &[player], &mut rng) {
+                    if let MobEvent::Melee { damage, .. } = ev {
+                        return damage;
+                    }
+                }
+            }
+            panic!("zombie never landed a melee hit");
+        };
+        let base_dmg = melee_with(None);
+        let strong_dmg = melee_with(Some(crate::effect::Effect::Strength));
+        let weak_dmg = melee_with(Some(crate::effect::Effect::Weakness));
+        assert!((strong_dmg - (base_dmg + 3.0)).abs() < 1e-4);
+        assert!((weak_dmg - (base_dmg - 4.0).max(0.0)).abs() < 1e-4);
+
+        // Baby mob bounding box scales to 0.5x width and height once `tick_age` syncs size.
+        let (mut b_store, adult) = cow(0.5, 64.0, 0.5);
+        let mut baby_rec = new_mob(MobKind::Cow, Vec3::new(3.5, 64.0, 0.5), &mut Rng::new(3));
+        baby_rec.data.mob.as_mut().unwrap().age = crate::breed::BABY_AGE;
+        let baby = b_store.insert(baby_rec);
+        crate::breed::tick_age(&mut b_store, baby);
+        let adult_box = b_store.bbox(adult).unwrap();
+        let baby_box = b_store.bbox(baby).unwrap();
+        assert!(
+            ((baby_box.max.x - baby_box.min.x) * 2.0 - (adult_box.max.x - adult_box.min.x)).abs()
+                < 1e-6
+        );
+        assert!(
+            ((baby_box.max.y - baby_box.min.y) * 2.0 - (adult_box.max.y - adult_box.min.y)).abs()
+                < 1e-6
+        );
     }
 
     #[test]

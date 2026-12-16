@@ -32,8 +32,10 @@ mod block_tests;
 mod block_ticks;
 mod blocks;
 mod composter;
+mod consume;
 mod generator;
 mod lighting;
+mod painting;
 #[cfg(test)]
 mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
@@ -98,6 +100,7 @@ mod campfire;
 mod chat;
 mod chunk;
 mod command_block;
+mod command_save;
 mod commands;
 pub mod conduit;
 mod dimension;
@@ -1929,6 +1932,27 @@ impl ConsoleCapture {
         std::mem::take(&mut *self.lines.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
+/// Where a region-run player command sends its result line.
+pub enum CommandReply {
+    Player(OutboundSender),
+    /// Console or RCON. The caller waits until this is dropped.
+    Console(Option<Arc<ConsoleCapture>>),
+}
+impl CommandReply {
+    fn console(capture: Option<&Arc<ConsoleCapture>>) -> Self {
+        if let Some(capture) = capture {
+            capture.begin();
+        }
+        Self::Console(capture.cloned())
+    }
+}
+impl Drop for CommandReply {
+    fn drop(&mut self) {
+        if let Self::Console(Some(capture)) = self {
+            capture.finish();
+        }
+    }
+}
 /// Removes `§x` legacy formatting codes.
 pub fn strip_formatting(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -2840,6 +2864,12 @@ async fn run(
     if let Some(level) = world_path.and_then(anvil::read_difficulty) {
         initial_state.difficulty = level;
     }
+    if let Some(world) = world_path {
+        command_save::load(world, &mut initial_state);
+    }
+    if let Some(spawn) = initial_state.more.moved_spawn {
+        dimensions.set_spawn(Dimension::Overworld, spawn);
+    }
     initial_state.functions = Arc::new(functions::FunctionStore::load_with_disabled(
         world_path,
         &disabled_packs,
@@ -2867,6 +2897,7 @@ async fn run(
             positions: positions.clone(),
             source: Some(Arc::clone(&descriptor.source)),
             dimension: descriptor.dimension,
+            dimensions: Some(Arc::clone(&dimensions)),
             world_id: WorldId::Runtime(descriptor.id),
             spawn: [
                 descriptor.spawn[0] as f64 + 0.5,
@@ -2941,6 +2972,7 @@ async fn run(
                 dimension_spawn[2] as f64 + 0.5,
             ],
             dimension,
+            dimensions: Some(Arc::clone(&dimensions)),
             world_id: WorldId::Vanilla(dimension),
             raining: settings.raining && dimension == Dimension::Overworld,
             command_entities: command_entities.clone(),
@@ -3218,6 +3250,17 @@ async fn run(
                           let read = read.clone();
                           worlds.schedule_at_world_chunk(clone.source_world, chunk, move |_region| {
                               let _ = commands_world::apply_clone_clear(&read, &*origin, &tracking);
+                          });
+                      }
+                  },
+                  Signal::WorldIn{dimension,origin,command}=>{
+                      let chunk = commands_world::command_chunk(&command, &origin);
+                      if let Some(source) = world_source(&dimensions, &runtime_world_catalog, WorldId::Vanilla(dimension)) {
+                          let tracking = Arc::clone(&tracking);
+                          tokio::task::spawn_blocking(move || {
+                              if source.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
+                                  let _ = commands_world::apply_world_result(&command, &origin, &*source, &tracking);
+                              }
                           });
                       }
                   },
@@ -3702,7 +3745,7 @@ async fn run(
                            batch.push(raw);
                        }
                    };
-                   push_pkt(&mut join_batch_pre, game::packet(&PlayLogin{entity_id:entity,hardcore:false,dimensions:Dimension::ALL.iter().map(|d| d.key().to_owned()).collect(),max_players:VarInt(max_players as i32),view_distance:VarInt(view_distance as i32),simulation_distance:VarInt(settings.simulation_distance),reduced_debug,respawn_screen:true,limited_crafting,dimension_type:VarInt(start_dimension.dimension_type_id()),dimension:start_dimension.key().into(),seed,game_mode:VarInt(start_mode),previous_game_mode:VarInt(0),debug:false,flat,death_location:None,portal_cooldown:VarInt(0),sea_level:VarInt(start_dimension.sea_level()),online_mode,secure_chat}));
+                   push_pkt(&mut join_batch_pre, game::packet(&PlayLogin{entity_id:entity,hardcore:false,dimensions:Dimension::ALL.iter().map(|d| d.key().to_owned()).collect(),max_players:VarInt(max_players as i32),view_distance:VarInt(view_distance as i32),simulation_distance:VarInt(settings.simulation_distance),reduced_debug,respawn_screen:true,limited_crafting,dimension_type:VarInt(start_dimension.dimension_type_id()),dimension:start_dimension.key().into(),seed,game_mode:VarInt(start_mode),previous_game_mode:VarInt(0),debug:false,flat,death_location:region::death_location(&saved.as_ref().and_then(|s|s.last_death.clone())),portal_cooldown:VarInt(0),sea_level:VarInt(start_dimension.sea_level()),online_mode,secure_chat}));
                    push_pkt(&mut join_batch_pre, game::packet(&ChangeDifficulty { difficulty: VarInt(difficulty), locked: false }));
                    if let Some(pkt) = game_rule_values_packet(&game_rules) {
                        push_pkt(&mut join_batch_pre, game::packet(&pkt));
@@ -3713,7 +3756,7 @@ async fn run(
                        let _ = outbound.send(cmd_packet.clone());
                    } else if let Some(registry) = &parser_registry {
                        let (actions, _) = mpsc::unbounded_channel();
-                       if let Ok(tree) = command_tree.serialize_commands(&commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 }, registry) {
+                       if let Ok(tree) = command_tree.serialize_commands(&commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 }, registry) {
                            let mut packet = Vec::with_capacity(tree.body.len() + 2); VarInt(16).encode(&mut packet); packet.extend(tree.body);
                            let raw: Arc<[u8]> = packet.into();
                            let msg = match &join_shared_encoder {
@@ -3724,12 +3767,13 @@ async fn run(
                            let _ = outbound.send(msg);
                        }
                    }
+                   let join_max_health = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.attributes.get(&(uuid, "max_health".to_owned())).zip(attributes::range_of("max_health")).map(|(stored, limits)| stored.value(limits, limits.default) as f32);
                    // Vanilla sends the saved health bar and experience right after the join position;
                    // hard-coding 20/0 made a GUI or command heal revert on the next relog.
                    let join_vitals = saved
                        .as_ref()
                        .and_then(|s| s.vitals.clone())
-                       .and_then(|v| v.sanitized(20.0));
+                       .and_then(|v| v.sanitized(join_max_health.unwrap_or(20.0)));
                    let join_vitals = join_vitals.unwrap_or(crate::game::playerdata::Vitals {
                        health: 20.0,
                        absorption: 0.0,
@@ -3739,6 +3783,8 @@ async fn run(
                        xp_level: 0,
                        xp_progress: 0.0,
                        xp_total: 0,
+                       air: 300,
+                       fire: 0,
                    });
                    let mut join_batch_post: Vec<Arc<[u8]>> = Vec::with_capacity(9);
                    push_pkt(&mut join_batch_post, game::packet(&SetHeldSlot { slot: VarInt(start_inventory.selected_slot() as i32) }));
@@ -3756,16 +3802,20 @@ async fn run(
                    push_pkt(&mut join_batch_post, game::packet(&DefaultSpawn{dimension:start_dimension.key().into(),position:ferrite_protocol::types::BlockPos::new(dimension_spawn[0],dimension_spawn[1],dimension_spawn[2]).pack(),yaw:0.0,pitch:0.0}));
                    push_pkt(&mut join_batch_post, game::packet(&join_time_pkt));
                    push_pkt(&mut join_batch_post, game::packet(&GameEvent{event:13,value:0.0}));
-                   push_pkt(&mut join_batch_post, game::packet(&ferrite_protocol::packets::play::InitializeBorder {
-                       x: 0.0,
-                       z: 0.0,
-                       old_diameter: 59_999_968.0,
-                       new_diameter: 59_999_968.0,
-                       speed: ferrite_protocol::VarLong(0),
-                       portal_teleport_boundary: VarInt(29_999_984),
-                       warning_blocks: VarInt(5),
-                       warning_time: VarInt(15),
-                   }));
+                   {
+                       let state = command_state.lock().unwrap_or_else(|e| e.into_inner());
+                       push_pkt(&mut join_batch_post, game::packet(&command_save::border_packet(&state)));
+                       for packet in command_save::join_packets(&state, uuid) {
+                           push_pkt(&mut join_batch_post, packet);
+                       }
+                       if let Some(packet) = command_save::rejoin_packet(&state, uuid) {
+                           for (other, player) in &online {
+                               if *other != uuid {
+                                   let _ = player.outbound.send(packet.clone());
+                               }
+                           }
+                       }
+                   }
                    push_pkt(&mut join_batch_post, game::packet(&ferrite_protocol::packets::play::EntityEvent {
                        entity_id: entity,
                        status: 24 + permission.min(4),
@@ -3778,11 +3828,14 @@ async fn run(
                    online_membership_rev = online_membership_rev.wrapping_add(1);
                    positions.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, start_pos);
                    tracking.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, (start_world, Arc::new(Default::default()), outbound.clone()));
-                   let mut player=Player{uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_sent:HashMap::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new()};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
+                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_sent:HashMap::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new()};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
                    player.survival.moved_too_quickly_multiplier = settings.moved_too_quickly_multiplier;
                    player.survival.moved_wrongly_threshold = settings.moved_wrongly_threshold;
                    player.survival.spawn_protection = settings.spawn_protection;
-                   if let Some(s)=saved.as_ref(){player.menus.ender_chest=s.ender_chest();}
+                   if let Some(s)=saved.as_ref(){player.menus.ender_chest=s.ender_chest();player.spawn=s.respawn_point();player.spawn_forced=s.spawn_forced;}
+                   // `/attribute` health outlasts a relog, and must be there before the saved health.
+                   if let Some(max)=join_max_health{player.survival.base_max_health=max;player.survival.set_max_health(max);}
+                   if let Some(s)=saved.as_ref(){player.restore_effects(s.active_effects());}
                    if let Some(vitals)=saved.as_ref().and_then(|s|s.vitals.clone()){player.apply_vitals(&vitals);}
                    worlds.add_chunk_world(start_world,player.chunk);worlds.schedule_immediate_at_world_chunk(start_world,player.chunk,move |r|{r.hold_chunk(player.chunk);player.chunks_tick(&mut r.generator, r.moving_pistons.active());r.players.insert(uuid,player);});
                    names.insert(uuid, name.clone());
@@ -3871,7 +3924,7 @@ async fn run(
                       let (actions, mut received) = mpsc::unbounded_channel();
                       let (origin, yaw, pitch) = online.get(&uuid).map_or(([0.0; 3], 0.0, 0.0), |player| (player.pos, player.yaw, player.pitch));
                       let name = command_state.lock().unwrap_or_else(|e| e.into_inner()).players.iter().find(|p| p.uuid == uuid).map(|p| p.name.clone());
-                      let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                      let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       if let Err(error) = command_tree.execute(command.trim_start_matches('/'), command_source) {
                           if let Some(plugins) = settings.plugins.clone() {
@@ -4007,9 +4060,34 @@ async fn run(
                               Err(error) => chat(outbound, &error),
                           },
                           commands::Action::World(command) => { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::World(command)); },
-                          commands::Action::Clear { targets, item, max_count } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, feedback: Some(outbound.clone()) }); } } },
-                          commands::Action::Give { targets, item, count, item_name, components } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(outbound.clone()) }); } } },
-                          commands::Action::Experience { operation, targets, amount, unit } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(outbound.clone()) }); } } },
+                          commands::Action::WorldIn { dimension, origin, command } => {
+                              // `execute in <dimension>`: write on that dimension's region.
+                              let world = WorldId::Vanilla(dimension);
+                              let chunk = commands_world::command_chunk(&command, &origin);
+                              let Some(target) = world_source(&dimensions, &runtime_world_catalog, world) else {
+                                  chat(outbound, "Chunk not loaded");
+                                  continue;
+                              };
+                              let tracking = tracking.clone();
+                              // Nobody in that dimension may hold the chunk, so load it first,
+                              // then write it, like the same-world fallback does.
+                              let message = tokio::task::spawn_blocking(move || {
+                                  if target.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
+                                      match commands_world::apply_world_result(&command, &origin, &*target, &tracking) {
+                                          Ok(outcome) => outcome.message,
+                                          Err(error) => error,
+                                      }
+                                  } else {
+                                      "Chunk not loaded".to_owned()
+                                  }
+                              })
+                              .await
+                              .unwrap_or_else(|_| "Chunk not loaded".to_owned());
+                              chat(outbound, &message);
+                          }
+                          commands::Action::Clear { targets, item, max_count } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
+                          commands::Action::Give { targets, item, count, item_name, components } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
+                          commands::Action::Experience { operation, targets, amount, unit } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
                           commands::Action::SummonCrystal { pos, dimension } => {
                               if !summon_crystal_for_player(&worlds, &player_worlds, uuid, dimension, pos) {
                                   chat(outbound, "That position is not loaded");
@@ -4048,7 +4126,7 @@ async fn run(
                                   chat(outbound, "That position is not loaded");
                               }
                           },
-                          commands::Action::Enchant { targets, enchantment, level } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, feedback: Some(outbound.clone()) }); } } },
+                          commands::Action::Enchant { targets, enchantment, level } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
                           other => { runtime.apply(other).await; }
                       }}
                   }},
@@ -4154,7 +4232,7 @@ async fn run(
                       let capture = console_capture.take_for(&command);
                       let say = |text: &str| { tracing::info!("{text}"); if let Some(capture) = &capture { capture.push(text); } };
                       let (actions, mut received) = mpsc::unbounded_channel();
-                      let command_source = commands::Source { permission: 4, origin: [0.0; 3], yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                      let command_source = commands::Source { permission: 4, origin: [0.0; 3], yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       let result = match command_tree.execute(command.trim().trim_start_matches('/'), command_source) {
                           Ok(v) => Ok(v),
@@ -4331,9 +4409,9 @@ async fn run(
                                   emit(target_outbound, &SystemChat { content: feedback.to_plain_text(), overlay: false });
                               }
                           }
-                          commands::Action::Clear { targets, item, max_count } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, feedback: None }); } } },
-                          commands::Action::Give { targets, item, count, item_name, components } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: None }); } } },
-                          commands::Action::Experience { operation, targets, amount, unit } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: None }); } } },
+                          commands::Action::Clear { targets, item, max_count } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
+                          commands::Action::Give { targets, item, count, item_name, components } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
+                          commands::Action::Experience { operation, targets, amount, unit } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
                           commands::Action::SummonCrystal { pos, dimension } => {
                               let chunk = ferrite_region::ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
                               if worlds.owner(dimension, chunk).is_some() {
@@ -4375,12 +4453,13 @@ async fn run(
                                   tracing::warn!("summon target chunk is not loaded");
                               }
                           },
-                          commands::Action::Enchant { targets, enchantment, level } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, feedback: None }); } } },
+                          commands::Action::Enchant { targets, enchantment, level } => { for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
                           other => { if runtime.apply(other).await { stop = true; } }
                       }}
                       let _ = complete.send(result.map(|_| stop));
                   },
-                  GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_all().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
+                  GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); }
+                         if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_all().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
                     if let Some(lists) = &admin { flush_admin(lists); }
                     let _=complete.send(result);break;}
                  }},
@@ -4869,6 +4948,9 @@ async fn run(
                          if let Err(error) = anvil::write_difficulty(world, level) {
                              tracing::error!(%error, "could not save difficulty");
                          }
+                         if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) {
+                             tracing::error!(%error, "could not save command state");
+                         }
                      }
                      let mut flushed = std::collections::BTreeSet::new();
                      for dim in Dimension::ALL {
@@ -4933,7 +5015,7 @@ async fn run(
                             if let (Some(registry), Some(op)) = (&parser_registry, online.get(&player)) {
                                 let (actions, _) = mpsc::unbounded_channel();
                                 let permission = *permissions.get(&player).unwrap_or(&0);
-                                let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                                let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                                 if let Ok(tree) = command_tree.serialize_commands(&source_for, registry) {
                                     let mut packet = Vec::new();
                                     VarInt(16).encode(&mut packet);
@@ -6171,6 +6253,13 @@ impl CommandRuntime<'_> {
         &self,
         target: &ferrite_command::arguments::EntityTarget,
     ) -> Result<Vec<commands::ResolvedPlayer>, &'static str> {
+        // A selector only ever names online players, with every option applied.
+        if matches!(
+            target,
+            ferrite_command::arguments::EntityTarget::Selector { .. }
+        ) {
+            return self.targets(target).map_err(|_| "argument.player.unknown");
+        }
         commands::resolve_profiles(
             target,
             self.online,
@@ -6184,7 +6273,30 @@ impl CommandRuntime<'_> {
         &self,
         target: &ferrite_command::arguments::EntityTarget,
     ) -> Result<Vec<commands::ResolvedPlayer>, &'static str> {
-        commands::resolve_online(target, self.online, self.source_uuid, self.origin)
+        if !matches!(
+            target,
+            ferrite_command::arguments::EntityTarget::Selector { .. }
+        ) {
+            return commands::resolve_online(target, self.online, self.source_uuid, self.origin);
+        }
+        // `resolve_online` knows no `tag`, `team` or `scores`: `/op @a[tag=x]` would have
+        // opped everyone, so selectors go through the full engine.
+        let selected = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            commands::resolve_players(&state, target, self.source_uuid, self.origin)
+        }
+        .map_err(|_| "argument.entity.notfound.player")?;
+        Ok(selected
+            .into_iter()
+            .filter_map(|uuid| {
+                self.online
+                    .get(&uuid)
+                    .map(|player| commands::ResolvedPlayer {
+                        uuid,
+                        name: player.name.clone(),
+                    })
+            })
+            .collect())
     }
 
     fn teleport_player(&mut self, uuid: Uuid, pos: [f64; 3], yaw: f32, pitch: f32) {
@@ -6393,6 +6505,7 @@ impl CommandRuntime<'_> {
         aggro: Option<Uuid>,
         credit: Option<Uuid>,
         bypass_armor: bool,
+        dimension: Dimension,
     ) {
         let from = self
             .state
@@ -6404,9 +6517,14 @@ impl CommandRuntime<'_> {
             .get(uuid)
             .map_or(from, |entity| entity.pos);
         let chunk = ChunkPos((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4);
-        if self.worlds.owner_world(self.world_id, chunk).is_some() {
+        // The target's world, which is not the sender's for a console `/damage` on an end mob.
+        let world = match self.world_id {
+            WorldId::Vanilla(source) if source != dimension => WorldId::Vanilla(dimension),
+            world => world,
+        };
+        if self.worlds.owner_world(world, chunk).is_some() {
             self.worlds
-                .schedule_at_world_chunk(self.world_id, chunk, move |region| {
+                .schedule_at_world_chunk(world, chunk, move |region| {
                     region.damage_entity_with(uuid, amount, origin, aggro, credit, bypass_armor);
                 });
         }
@@ -6719,6 +6837,7 @@ impl CommandRuntime<'_> {
                     anchor: ferrite_command::EntityAnchor::Feet,
                     dimension: op.dimension,
                     world: self.source.clone(),
+                    dimensions: Some(Arc::clone(self.dimensions)),
                     admin: self.admin.clone(),
                     state: self.state.clone(),
                     actions,
@@ -6759,6 +6878,42 @@ impl CommandRuntime<'_> {
             | Action::Enchant { .. } => false,
             // Plugin commands run in the dispatch loops, which own the plugin hooks.
             Action::Plugin { .. } => false,
+            // `execute in <dimension>`: the write runs on that dimension's region.
+            Action::WorldIn {
+                dimension,
+                origin,
+                command,
+            } => {
+                let world = WorldId::Vanilla(dimension);
+                let chunk = commands_world::command_chunk(&command, &origin);
+                let Some(source) = world_source(self.dimensions, self.catalog, world) else {
+                    self.reply.text("Chunk not loaded");
+                    return false;
+                };
+                let tracking = Arc::clone(self.tracking);
+                // Nobody in that dimension may hold the chunk, so load it first, then write
+                // it, like the same-world fallback does.
+                let message = tokio::task::spawn_blocking(move || {
+                    if source.ensure_chunk_loaded(
+                        chunk.0,
+                        chunk.1,
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        match commands_world::apply_world_result(
+                            &command, &origin, &*source, &tracking,
+                        ) {
+                            Ok(outcome) => outcome.message,
+                            Err(error) => error,
+                        }
+                    } else {
+                        "Chunk not loaded".to_owned()
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| "Chunk not loaded".to_owned());
+                self.reply.text(&message);
+                false
+            }
             Action::World(command) => {
                 let origin = commands_world::Origin {
                     pos: self.origin,
@@ -6845,7 +7000,17 @@ impl CommandRuntime<'_> {
             }
             Action::Data(command) => {
                 match commands_data::apply_block(self.source.as_deref(), &command) {
-                    Ok(feedback) => self.reply.text(&feedback.text),
+                    Ok(feedback) => {
+                        self.reply.text(&feedback.text);
+                        if let (Some(source), Some(pos)) = (&self.source, command.changed_pos()) {
+                            region::broadcast_block_entity(
+                                source,
+                                self.tracking,
+                                self.dimension,
+                                pos,
+                            );
+                        }
+                    }
                     Err(message) => self.reply.text(&message),
                 }
                 false
@@ -7185,6 +7350,7 @@ impl CommandRuntime<'_> {
                             aggro,
                             credit,
                             bypasses_armor,
+                            target.dimension,
                         );
                         hurt += 1;
                         self.reply.key(
@@ -7639,7 +7805,7 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::Kill { targets, dimension } => {
+            Action::Kill { targets, .. } => {
                 let targets = match self.selection(&targets) {
                     Ok(targets) => targets,
                     Err(error) => {
@@ -7657,7 +7823,8 @@ impl CommandRuntime<'_> {
                                 .push_back(Command::Kill);
                         }
                     } else {
-                        self.kill_entity(target.uuid, target.pos, dimension);
+                        // The target's dimension: the console is always "in" the overworld.
+                        self.kill_entity(target.uuid, target.pos, target.dimension);
                     }
                 }
                 if targets.len() == 1 {
@@ -7666,6 +7833,41 @@ impl CommandRuntime<'_> {
                 } else {
                     let count = targets.len().to_string();
                     self.reply.key("commands.kill.success.multiple", &[&count]);
+                }
+                false
+            }
+            Action::SetWorldSpawn { pos } => {
+                self.dimensions.set_spawn(Dimension::Overworld, pos);
+                false
+            }
+            Action::SetSpawnPoint {
+                targets,
+                dimension,
+                pos,
+            } => {
+                for target in targets {
+                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target) {
+                        mailbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(Command::SetRespawn { dimension, pos });
+                    }
+                }
+                false
+            }
+            Action::EntityTag {
+                uuid,
+                pos,
+                dimension,
+                name,
+                add,
+            } => {
+                let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
+                if self.worlds.owner(dimension, chunk).is_some() {
+                    self.worlds
+                        .schedule_at_chunk(dimension, chunk, move |region| {
+                            entity_save::set_entity_tag(&mut region.entities, uuid, &name, add);
+                        });
                 }
                 false
             }

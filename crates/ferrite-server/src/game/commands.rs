@@ -40,6 +40,25 @@ impl Weather {
     }
 }
 
+/// The player NBT values a region publishes for `/data` and `nbt=` selectors.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlayerVitals {
+    pub health: f32,
+    pub food: i32,
+    pub xp_level: i32,
+    pub absorption: f32,
+    pub saturation: f32,
+    pub xp_progress: f32,
+    pub xp_total: i32,
+    /// `Air`: ticks of breath left.
+    pub air: i32,
+    /// `Fire`: ticks the player still burns.
+    pub fire: i32,
+    pub selected_slot: i32,
+    /// Vanilla `Inventory` entries (`{Slot, id, count, components}`), non-empty slots only.
+    pub inventory: Vec<Tag>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerEntry {
     pub uuid: Uuid,
@@ -49,8 +68,8 @@ pub struct PlayerEntry {
     pub game_mode: i32,
     /// `/spawnpoint`: block position, yaw and pitch; `None` until the player sets one.
     pub spawn: Option<([i32; 3], f32, f32)>,
-    /// Active mob effects (`/effect`), effect id -> amplifier.
-    pub effects: BTreeMap<i32, i32>,
+    /// Active mob effects (`/effect`), effect id -> `(amplifier, ticks left)`.
+    pub effects: BTreeMap<i32, (i32, i32)>,
     /// `/tag` names on this player.
     pub tags: BTreeSet<String>,
     /// `/team join` membership, if any.
@@ -63,6 +82,25 @@ pub struct PlayerEntry {
     pub dimension: super::Dimension,
     /// Experience level, matched by the `level=` selector option.
     pub xp_level: i32,
+    /// Health and food as the player's region last reported them, for `/data` and `nbt=`.
+    pub health: f32,
+    pub food: i32,
+    /// `AbsorptionAmount`.
+    pub absorption: f32,
+    /// `foodSaturationLevel`.
+    pub saturation: f32,
+    /// `XpP`: progress to the next level, `0.0..1.0`.
+    pub xp_progress: f32,
+    /// `XpTotal`.
+    pub xp_total: i32,
+    /// `Air`: ticks of breath left.
+    pub air: i32,
+    /// `Fire`: ticks the player still burns.
+    pub fire: i32,
+    /// `SelectedItemSlot`.
+    pub selected_slot: i32,
+    /// Vanilla `Inventory`: `{Slot, id, count, components}` for each non-empty slot.
+    pub inventory: Vec<Tag>,
 }
 
 /// A `/scoreboard objectives` entry.
@@ -262,13 +300,27 @@ impl GameState {
             game_mode,
             spawn: None,
             effects: BTreeMap::new(),
-            tags: BTreeSet::new(),
-            team: None,
+            tags: self.more.player_tags.remove(&uuid).unwrap_or_default(),
+            team: self
+                .teams
+                .iter()
+                .find(|(_, team)| team.members.contains(&uuid))
+                .map(|(name, _)| name.clone()),
             pos: [0.0, 64.0, 0.0],
             yaw: 0.0,
             pitch: 0.0,
             dimension: super::Dimension::default(),
             xp_level: 0,
+            health: 20.0,
+            food: 20,
+            absorption: 0.0,
+            saturation: 5.0,
+            xp_progress: 0.0,
+            xp_total: 0,
+            air: 300,
+            fire: 0,
+            selected_slot: 0,
+            inventory: Vec::new(),
         });
         self.max_players = max_players;
         self.touch(uuid);
@@ -288,6 +340,23 @@ impl GameState {
         }
     }
 
+    /// Records the player view a region reported after it changed.
+    pub fn set_vitals(&mut self, uuid: Uuid, vitals: &PlayerVitals) {
+        if let Some(player) = self.players.iter_mut().find(|player| player.uuid == uuid) {
+            player.health = vitals.health;
+            player.food = vitals.food;
+            player.xp_level = vitals.xp_level;
+            player.absorption = vitals.absorption;
+            player.saturation = vitals.saturation;
+            player.xp_progress = vitals.xp_progress;
+            player.xp_total = vitals.xp_total;
+            player.air = vitals.air;
+            player.fire = vitals.fire;
+            player.selected_slot = vitals.selected_slot;
+            player.inventory.clone_from(&vitals.inventory);
+        }
+    }
+
     /// Records the dimension a player is in after a transfer or respawn.
     pub fn set_dimension(&mut self, uuid: Uuid, dimension: super::Dimension) {
         if let Some(player) = self.players.iter_mut().find(|player| player.uuid == uuid) {
@@ -296,6 +365,9 @@ impl GameState {
     }
 
     pub fn leave(&mut self, uuid: Uuid) {
+        if let Some(player) = self.players.iter().find(|player| player.uuid == uuid) {
+            self.more.player_tags.insert(uuid, player.tags.clone());
+        }
         self.players.retain(|player| player.uuid != uuid);
         self.more.last_active.remove(&uuid);
     }
@@ -817,6 +889,24 @@ pub enum Action {
     },
     /// `/data` / `execute store ... entity`: applies an updated NBT compound on the entity's
     /// owning region.
+    /// `/setworldspawn`.
+    SetWorldSpawn {
+        pos: [i32; 3],
+    },
+    /// `/spawnpoint`.
+    SetSpawnPoint {
+        targets: Vec<Uuid>,
+        dimension: super::Dimension,
+        pos: [i32; 3],
+    },
+    /// `/tag` on an entity that is not a player.
+    EntityTag {
+        uuid: Uuid,
+        pos: [f64; 3],
+        dimension: super::Dimension,
+        name: String,
+        add: bool,
+    },
     EntityNbt {
         uuid: Uuid,
         pos: [f64; 3],
@@ -1021,6 +1111,13 @@ pub enum Action {
         args: Vec<String>,
     },
     World(super::commands_world::WorldCommand),
+    /// `/setblock`-style command after `execute in <dimension>`: the write belongs to another
+    /// dimension's region.
+    WorldIn {
+        dimension: super::Dimension,
+        origin: super::commands_world::Origin,
+        command: super::commands_world::WorldCommand,
+    },
     /// A clientbound packet for the given players, or every player when `targets` is empty.
     Packets {
         targets: Vec<Uuid>,
@@ -1081,6 +1178,8 @@ pub struct Source {
     pub dimension: super::Dimension,
     /// Chunk source when the command runs inside a world (block tests, `/data block`).
     pub world: Option<Arc<super::anvil::AnvilChunkSource>>,
+    /// Every dimension's chunk source, so `execute in <dimension>` can move `world` with it.
+    pub dimensions: Option<Arc<super::dimension::DimensionRegistry>>,
     /// The server's admin lists and profile cache, when a data directory exists.
     pub admin: Option<Arc<AdminLists>>,
     pub state: Arc<Mutex<GameState>>,
@@ -1097,6 +1196,17 @@ pub struct Source {
 pub const SELECTOR_PERMISSION: u8 = 2;
 
 impl Source {
+    /// The chunk source block reads use. `execute in <dimension>` leaves `world` on the
+    /// sender's own world, so the registry supplies the named dimension's source instead.
+    pub fn block_world(&self) -> Option<&Arc<super::anvil::AnvilChunkSource>> {
+        if let Some(world) = &self.world
+            && world.dimension() == self.dimension
+        {
+            return Some(world);
+        }
+        self.dimensions.as_ref().map(|d| d.source(self.dimension))
+    }
+
     fn sender_name(&self) -> String {
         self.name.clone().unwrap_or_else(|| SERVER_NAME.into())
     }
@@ -1481,7 +1591,10 @@ pub(super) fn is_summonable_non_mob(name: &str) -> bool {
             | "llama_spit"
             | "wind_charge"
             | "breeze_wind_charge"
-    )
+            | "lightning_bolt"
+            | "evoker_fangs"
+            | "area_effect_cloud"
+    ) || ferrite_entity::non_mob::is_non_mob_name(key)
 }
 
 fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, CommandError> {
@@ -1765,59 +1878,25 @@ fn difficulty_display(value: i32) -> &'static str {
     }
 }
 
+/// The online players an entity argument selects. Every selector option applies: dropping
+/// `type`, `tag` or `distance` here would widen a command to the whole server.
 pub(crate) fn resolve_players(
-    players: &[PlayerEntry],
+    state: &GameState,
     target: &EntityTarget,
     source: Option<Uuid>,
+    origin: [f64; 3],
 ) -> Result<Vec<Uuid>, CommandError> {
-    let selected: Vec<&PlayerEntry> = match target {
-        EntityTarget::Name(name) => players
-            .iter()
-            .filter(|player| player.name.eq_ignore_ascii_case(name))
-            .collect(),
-        EntityTarget::Uuid(id) => {
-            let Ok(id) = Uuid::parse_str(id) else {
-                return Err(player_not_found());
-            };
-            players.iter().filter(|player| player.uuid == id).collect()
-        }
-        EntityTarget::Selector { kind, options } => {
-            let mut selected: Vec<&PlayerEntry> = match kind {
-                SelectorKind::Myself => source
-                    .and_then(|uuid| players.iter().find(|player| player.uuid == uuid))
-                    .into_iter()
-                    .collect(),
-                SelectorKind::NearestPlayer | SelectorKind::NearestEntity => {
-                    players.iter().take(1).collect()
-                }
-                SelectorKind::RandomPlayer => players.iter().take(1).collect(),
-                SelectorKind::AllPlayers | SelectorKind::AllEntities => players.iter().collect(),
-            };
-            for option in options {
-                match option.key.as_str() {
-                    "name" => selected.retain(|player| player.name == option.value),
-                    "limit" => {
-                        if let Ok(limit) = option.value.parse::<usize>() {
-                            selected.truncate(limit.max(1));
-                        }
-                    }
-                    "gamemode" => {
-                        if let Some(mode) = GameMode::from_name(&option.value) {
-                            selected.retain(|player| player.game_mode == game_mode_id(mode));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            selected
-        }
-    };
-    if selected.is_empty() {
+    let players: Vec<Uuid> = super::selectors::resolve_selection(state, target, source, origin)
+        .map_err(|_| player_not_found())?
+        .into_iter()
+        .filter(|entity| entity.player)
+        .map(|entity| entity.uuid)
+        .collect();
+    if players.is_empty() {
         return Err(player_not_found());
     }
-    Ok(selected.into_iter().map(|player| player.uuid).collect())
+    Ok(players)
 }
-
 fn gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let mode = ctx
         .argument("gamemode")
@@ -1832,7 +1911,7 @@ fn gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let mode_id = game_mode_id(mode);
     let mut state = source.state.lock().unwrap();
     let targets = match target {
-        Some(target) => resolve_players(&state.players, &target, source.uuid)?,
+        Some(target) => resolve_players(&state, &target, source.uuid, source.origin)?,
         None => vec![source.uuid.ok_or_else(player_only)?],
     };
     let mut changed = Vec::new();
@@ -2212,7 +2291,7 @@ pub(crate) fn resolved_targets(
 ) -> Result<Vec<Uuid>, CommandError> {
     let target = entity(ctx, name)?;
     let state = ctx.source().state.lock().unwrap();
-    resolve_players(&state.players, &target, ctx.source().uuid)
+    resolve_players(&state, &target, ctx.source().uuid, ctx.source().origin)
 }
 
 fn clear_action(
@@ -2902,6 +2981,7 @@ mod tests {
             anchor: ferrite_command::EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             tree: None,
             function_depth: 0,
@@ -4257,6 +4337,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,
@@ -4594,6 +4675,7 @@ mod tests {
             anchor: EntityAnchor::Feet,
             dimension: crate::game::Dimension::Overworld,
             world: None,
+            dimensions: None,
             admin: None,
             state: Arc::new(Mutex::new(GameState::default())),
             actions: tx,
@@ -4620,7 +4702,14 @@ mod tests {
 
     #[test]
     fn summon_accepts_boats_and_minecarts() {
-        for name in ["minecraft:oak_boat", "minecraft:minecart"] {
+        for name in [
+            "minecraft:oak_boat",
+            "minecraft:minecart",
+            "minecraft:lightning_bolt",
+            "minecraft:armor_stand",
+            "minecraft:item_frame",
+            "minecraft:text_display",
+        ] {
             let (result, actions) = run(&format!("summon {name}"), 2);
             assert!(result.is_ok(), "{name}: {result:?}");
             assert!(
@@ -4770,6 +4859,7 @@ mod tests {
                 anchor: ferrite_command::EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,

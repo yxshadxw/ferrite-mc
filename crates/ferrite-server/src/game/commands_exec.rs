@@ -586,7 +586,7 @@ fn conditions(execute: NodeId, unless: bool) -> Vec<NodeBuilder<Source>> {
 }
 
 fn condition_block(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
-    let Some(world) = &ctx.source().world else {
+    let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
     let pos = block_pos(ctx, "pos")?;
@@ -615,7 +615,7 @@ fn condition_blocks(
     unless: bool,
     masked: bool,
 ) -> Result<Source, CommandError> {
-    let Some(world) = &ctx.source().world else {
+    let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
     let start = block_pos(ctx, "start")?;
@@ -810,7 +810,7 @@ fn condition_data(
                 .is_some_and(|root| path.is_root() || path.get(&root).is_some())
         }
         DataKind::Block => {
-            let Some(world) = &ctx.source().world else {
+            let Some(world) = ctx.source().block_world() else {
                 return passed(ctx, unless, false);
             };
             let pos = block_pos(ctx, "source")?;
@@ -1039,6 +1039,7 @@ mod tests {
                 anchor: EntityAnchor::Feet,
                 dimension: crate::game::Dimension::Overworld,
                 world: None,
+                dimensions: None,
                 admin: None,
                 tree: None,
                 function_depth: 0,
