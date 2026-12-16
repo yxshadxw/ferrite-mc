@@ -16,7 +16,7 @@
 
   <!-- Header -->
   <text x="48" y="46" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-        font-size="9.5" letter-spacing="1.8" fill="#7a7a85">ARCHITECTURE · v1.2.12</text>
+        font-size="9.5" letter-spacing="1.8" fill="#7a7a85">ARCHITECTURE · v1.2.13</text>
   <text x="48" y="82" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
         font-size="28" font-weight="700" letter-spacing="-0.8" fill="#f4f4f5">How a tick moves through Ferrite</text>
   <text x="1152" y="82" text-anchor="end" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"

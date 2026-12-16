@@ -3,7 +3,7 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="perf/v1.2.12/README.md"><b>v1.2.12 benchmark report</b></a> ·
+  <a href="perf/v1.2.13/README.md"><b>v1.2.13 benchmark report</b></a> ·
   <a href="BACKLOG.md">Open work queue</a> ·
   <a href="../README.md">README (EN)</a> ·
   <a href="../README.ko.md">README (KO)</a> ·
@@ -14,9 +14,9 @@
 
 # Documentation map
 
-Current as of **2026-12-15 (`v1.2.12`)**.
+Current as of **2026-12-16 (`v1.2.13`)**.
 
-Start with the [v1.2.12 benchmark report](perf/v1.2.12/README.md) for measured numbers,
+Start with the [v1.2.13 benchmark report](perf/v1.2.13/README.md) for measured numbers,
 then use the tables below to find the document for a task. The only open work queue is
 [`BACKLOG.md`](BACKLOG.md).
 
@@ -36,8 +36,8 @@ then use the tables below to find the document for a task. The only open work qu
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) | **Latest full matrix (2026-12-15).** 800 bots view 10: 10.64 ms avg / 19.58 ms p99. 1,000 bots view 2: 4.31 ms / 1,048 MiB. Worldgen 170.1 cps at 12 threads. Charts, tick stages, raw logs and `metrics.json`. |
-| [`perf/v1.2.9/README.md`](perf/v1.2.9/README.md) | v1.2.9 baseline that v1.2.12 compares against. |
+| [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | **Latest full matrix (2026-12-16).** 800 bots view 10: 10.38 ms avg / 20.10 ms p99. 1,000 bots view 2: 4.45 ms / 1,006 MiB. Worldgen 176.9 cps at 12 threads; terrain 3.26–3.33 ms/chunk. Charts, tick stages, raw logs and `metrics.json`. |
+| [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) | v1.2.12 baseline that v1.2.13 compares against. |
 | [`../README.md`](../README.md) · [`../README.ko.md`](../README.ko.md) | Project overview: key results, quick start, highlights, architecture, vanilla parity, crate map. |
 | [`BACKLOG.md`](BACKLOG.md) | The single open work queue, including optimization candidates. |
 | [`COMMANDS-STATUS.md`](COMMANDS-STATUS.md) | Command-tree parity and remaining command blockers. |
@@ -45,7 +45,7 @@ then use the tables below to find the document for a task. The only open work qu
 
 ## Release notes
 
-Only some releases have standalone notes. For `v1.2.6`–`v1.2.11` there are no separate
+Only some releases have standalone notes. For `v1.2.6`–`v1.2.13` there are no separate
 notes; use [`perf/`](perf/README.md), the release page, and `git log`.
 
 | Release | Notes |
@@ -67,8 +67,8 @@ notes; use [`perf/`](perf/README.md), the release page, and `git log`.
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) | 13-scenario matrix, join/RSS/CPU charts, tick stages, worldgen scaling, comparison charts, raw logs and `metrics.json`. |
-| [`perf/v1.2.10/README.md`](perf/v1.2.10/README.md) · [`perf/v1.2.9/README.md`](perf/v1.2.9/README.md) · [`perf/v1.2.5/README.md`](perf/v1.2.5/README.md) | 1.2.5–1.2.10 reports. |
+| [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | 13-scenario matrix, join/RSS/CPU charts, tick stages, worldgen scaling, comparison charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) · [`perf/v1.2.10/README.md`](perf/v1.2.10/README.md) · [`perf/v1.2.9/README.md`](perf/v1.2.9/README.md) · [`perf/v1.2.5/README.md`](perf/v1.2.5/README.md) | 1.2.5–1.2.12 reports. |
 | [`perf/v1.2.4/README.md`](perf/v1.2.4/README.md) | 1.2.4 rerun with worldgen scaling and terrain hash; storage, SLP and pregen carried over. |
 | [`perf/v1.2.3/README.md`](perf/v1.2.3/README.md) · [`perf/v1.2.2/README.md`](perf/v1.2.2/README.md) · [`perf/v1.2.1/README.md`](perf/v1.2.1/README.md) · [`perf/v1.2.0/README.md`](perf/v1.2.0/README.md) | 1.2.0–1.2.3 reports (matrix, worldgen, pregen, storage, SLP; archives). |
 | [`perf/v1.1.4/README.md`](perf/v1.1.4/README.md) · [`perf/v1.1.3/README.md`](perf/v1.1.3/README.md) | 1.1.3–1.1.4 archive reports with raw logs and charts. |
