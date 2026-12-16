@@ -137,7 +137,6 @@ pub struct Party {
 /// `FallLocation`: where the victim was falling when the damage was recorded
 /// (`FallLocation.getCurrentFallLocation`: the block of its last climbable position, or water).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // built by callers that know the victim's climbable block
 pub enum FallLocation {
     Generic,
     Ladder,
@@ -149,7 +148,6 @@ pub enum FallLocation {
     Water,
 }
 
-#[allow(dead_code)]
 impl FallLocation {
     /// `FallLocation.id`, the end of `death.fell.accident.<id>`.
     pub fn id(self) -> &'static str {
@@ -762,6 +760,23 @@ mod tests {
                 assert!(
                     kind.bypasses_armor(),
                     "{id}: {kind:?} should bypass armor per tag"
+                );
+            }
+            if ferrite_data::tags::contains("damage_type", "bypasses_enchantments", id) {
+                assert!(
+                    kind.bypasses_enchantments(),
+                    "{id}: {kind:?} should bypass enchantments per tag"
+                );
+            }
+            if ferrite_data::tags::contains("damage_type", "bypasses_shield", id)
+                && !matches!(
+                    id.strip_prefix("minecraft:").unwrap_or(id),
+                    "dry_out" | "lightning_bolt"
+                )
+            {
+                assert!(
+                    kind.bypasses_shield(),
+                    "{id}: {kind:?} should bypass shield per tag"
                 );
             }
         }

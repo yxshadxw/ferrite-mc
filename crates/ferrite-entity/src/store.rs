@@ -507,6 +507,7 @@ impl EntityStore {
     }
 
     /// Dense column index of a live entity.
+    #[inline]
     pub fn dense(&self, key: EntityKey) -> Option<usize> {
         let slot = self.slots.get(key.index as usize)?;
         (slot.generation == key.generation && slot.dense != FREE).then_some(slot.dense as usize)
@@ -576,32 +577,69 @@ impl EntityStore {
         (&self.pos, &self.vel, &mut self.flags, &mut self.data)
     }
 
+    #[inline]
     pub fn pos(&self, key: EntityKey) -> Option<Vec3> {
         self.dense(key).map(|i| self.pos[i])
     }
 
+    #[inline]
+    pub fn pos_at(&self, dense: usize) -> Vec3 {
+        self.pos[dense]
+    }
+
+    #[inline]
     pub fn vel(&self, key: EntityKey) -> Option<Vec3> {
         self.dense(key).map(|i| self.vel[i])
     }
 
+    #[inline]
+    pub fn vel_at(&self, dense: usize) -> Vec3 {
+        self.vel[dense]
+    }
+
+    #[inline]
     pub fn bbox(&self, key: EntityKey) -> Option<AABB> {
         self.dense(key).map(|i| self.bbox[i])
     }
 
+    #[inline]
+    pub fn bbox_at(&self, dense: usize) -> AABB {
+        self.bbox[dense]
+    }
+
+    #[inline]
     pub fn flags(&self, key: EntityKey) -> Option<Flags> {
         self.dense(key).map(|i| self.flags[i])
     }
 
+    #[inline]
+    pub fn flags_at(&self, dense: usize) -> Flags {
+        self.flags[dense]
+    }
+
+    #[inline]
     pub fn flags_mut(&mut self, key: EntityKey) -> Option<&mut Flags> {
         self.dense(key).map(|i| &mut self.flags[i])
     }
 
+    #[inline]
     pub fn data(&self, key: EntityKey) -> Option<&EntityData> {
         self.dense(key).map(|i| &self.data[i])
     }
 
+    #[inline]
+    pub fn data_at(&self, dense: usize) -> &EntityData {
+        &self.data[dense]
+    }
+
+    #[inline]
     pub fn data_mut(&mut self, key: EntityKey) -> Option<&mut EntityData> {
         self.dense(key).map(|i| &mut self.data[i])
+    }
+
+    #[inline]
+    pub fn data_at_mut(&mut self, dense: usize) -> &mut EntityData {
+        &mut self.data[dense]
     }
 
     /// [`EntityStore::set_vel`] for a dense index the caller already resolved with
@@ -657,6 +695,17 @@ impl EntityStore {
         out
     }
 
+    /// Whether any entity whose box intersects `area` satisfies `pred`, without allocating.
+    pub fn query_any(&self, area: AABB, mut pred: impl FnMut(EntityKey) -> bool) -> bool {
+        let mut found = false;
+        self.query(area, |key| {
+            if !found && pred(key) {
+                found = true;
+            }
+        });
+        found
+    }
+
     /// The section index, for callers that want raw section lists.
     pub fn index(&self) -> &SectionIndex {
         &self.index
@@ -696,25 +745,52 @@ impl EntityStore {
     /// each record to the owner of [`EntityRecord::chunk`] (Folia: via that region's task
     /// queue); re-inserting a record that came back to this region is harmless.
     pub fn take_crossing(&mut self) -> Vec<EntityRecord> {
-        let leaving: Vec<_> = (0..self.keys.len())
-            .filter(|&i| self.region_section(self.pos[i]) != self.data[i].home)
-            .map(|i| self.keys[i])
-            .collect();
-        leaving
-            .into_iter()
-            .filter_map(|key| self.remove(key))
-            .collect()
+        let mut out = Vec::new();
+        for i in (0..self.keys.len()).rev() {
+            if self.region_section(self.pos[i]) != self.data[i].home {
+                let key = self.keys[i];
+                if let Some(record) = self.remove(key) {
+                    out.push(record);
+                }
+            }
+        }
+        out
+    }
+
+    /// Like [`Self::take_crossing`], but entities whose destination chunk is still owned by this
+    /// region simply update their `home` section in place instead of round-tripping through the
+    /// coordinator.
+    pub fn take_crossing_outside(&mut self, owned: impl Fn(i32, i32) -> bool) -> Vec<EntityRecord> {
+        let mut out = Vec::new();
+        for i in (0..self.keys.len()).rev() {
+            let section = self.region_section(self.pos[i]);
+            if section != self.data[i].home {
+                let (cx, cz) = chunk_of(self.pos[i]);
+                if owned(cx, cz) {
+                    self.data[i].home = section;
+                } else {
+                    let key = self.keys[i];
+                    if let Some(record) = self.remove(key) {
+                        out.push(record);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Removes and returns entities flagged [`Flags::REMOVED`].
     pub fn sweep_removed(&mut self) -> Vec<EntityRecord> {
-        let dead: Vec<_> = (0..self.keys.len())
-            .filter(|&i| self.flags[i].has(Flags::REMOVED))
-            .map(|i| self.keys[i])
-            .collect();
-        dead.into_iter()
-            .filter_map(|key| self.remove(key))
-            .collect()
+        let mut out = Vec::new();
+        for i in (0..self.keys.len()).rev() {
+            if self.flags[i].has(Flags::REMOVED) {
+                let key = self.keys[i];
+                if let Some(record) = self.remove(key) {
+                    out.push(record);
+                }
+            }
+        }
+        out
     }
 
     /// Checks that slots, columns, the id map and the section index agree.

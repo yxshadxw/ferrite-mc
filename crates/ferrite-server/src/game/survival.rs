@@ -63,6 +63,8 @@ pub enum DamageKind {
     Magic,
     /// `DamageTypes.WITHER`: the wither effect.
     Wither,
+    /// `DamageTypes.SONIC_BOOM`: Warden sonic boom; bypasses armor, shields, and Protection enchantments.
+    SonicBoom,
     /// `DamageTypes.EXPLOSION`: blasts. Bypasses armor, but not invulnerability.
     Explosion,
     /// `DamageTypes.MOB_ATTACK`: melee damage from a hostile mob.
@@ -83,6 +85,8 @@ pub enum DamageKind {
     HotFloor,
     /// `DamageTypes.CAMPFIRE`: standing in a lit campfire or soul campfire.
     Campfire,
+    /// `DamageTypes.FALLING_ANVIL` / `FALLING_STALACTITE` / `FALLING_BLOCK`: damages helmet (25% reduction) and bypasses shields.
+    FallingBlock,
     /// `DamageTypes.GENERIC_KILL` (`/kill`): bypasses invulnerability and creative mode.
     GenericKill,
     /// `DamageTypes.GENERIC`: generic damage without a specific vanilla cause; armor applies.
@@ -90,18 +94,20 @@ pub enum DamageKind {
 }
 
 impl DamageKind {
-    /// Whether armour points are ignored (`DamageTypeTags.BYPASSES_ARMOR`, plus explosions).
+    /// Whether armour points are ignored (`DamageTypeTags.BYPASSES_ARMOR`).
+    /// Vanilla 26.3 `explosion` / `player_explosion` are NOT in `#bypasses_armor`, so armor
+    /// points, toughness, and Blast Protection reduce explosion damage and wear armor durability.
     pub fn bypasses_armor(self) -> bool {
         matches!(
             self,
-            Self::Explosion
-                | Self::Fall
+            Self::Fall
                 | Self::Drown
                 | Self::Fire
                 | Self::Void
                 | Self::Starve
                 | Self::Magic
                 | Self::Wither
+                | Self::SonicBoom
                 | Self::Freeze
                 | Self::InWall
                 | Self::GenericKill
@@ -113,9 +119,86 @@ impl DamageKind {
         matches!(self, Self::Void | Self::GenericKill)
     }
 
-    /// `DamageTypeTags.IS_FIRE`: blocked by the fire resistance effect.
+    /// `DamageTypeTags.BYPASSES_EFFECTS`: starvation bypasses both Resistance and Protection
+    /// enchantments (`LivingEntity.getDamageAfterMagicAbsorb`).
+    pub fn bypasses_effects(self) -> bool {
+        matches!(self, Self::Starve)
+    }
+
+    /// `DamageTypeTags.BYPASSES_ENCHANTMENTS`: Warden `sonic_boom` ignores Protection enchantments
+    /// (`LivingEntity.getDamageAfterMagicAbsorb`), while still being reduced by Resistance.
+    pub fn bypasses_enchantments(self) -> bool {
+        matches!(self, Self::SonicBoom)
+    }
+
+    /// `DamageTypeTags.NO_KNOCKBACK`: damage types that never knock the victim back.
+    pub fn no_knockback(self) -> bool {
+        matches!(
+            self,
+            Self::Fall
+                | Self::Drown
+                | Self::Lava
+                | Self::Fire
+                | Self::Void
+                | Self::Starve
+                | Self::Magic
+                | Self::Wither
+                | Self::Explosion
+                | Self::Freeze
+                | Self::InWall
+                | Self::Cactus
+                | Self::SweetBerryBush
+                | Self::HotFloor
+                | Self::Campfire
+                | Self::GenericKill
+                | Self::Generic
+        )
+    }
+
+    /// `DamageTypeTags.DAMAGES_HELMET`: falling anvil/stalactite/block damages the victim's
+    /// helmet and is reduced by 25% when a helmet is worn (`LivingEntity.hurtServer`).
+    pub fn damages_helmet(self) -> bool {
+        matches!(self, Self::FallingBlock)
+    }
+
+    /// `DamageTypeTags.BYPASSES_WOLF_ARMOR`: damage types that ignore wolf armor absorption.
+    #[allow(dead_code)]
+    pub fn bypasses_wolf_armor(self) -> bool {
+        matches!(
+            self,
+            Self::Void
+                | Self::GenericKill
+                | Self::Drown
+                | Self::Freeze
+                | Self::InWall
+                | Self::Magic
+                | Self::Starve
+                | Self::Wither
+        )
+    }
+
+    /// `DamageTypeTags.BYPASSES_SHIELD`: environmental/magic/bypassing-armor damage types that a
+    /// raised shield cannot block (vanilla 26.3 `#minecraft:bypasses_shield`).
+    pub fn bypasses_shield(self) -> bool {
+        self.bypasses_armor()
+            || matches!(
+                self,
+                Self::Cactus
+                    | Self::Campfire
+                    | Self::FallingBlock
+                    | Self::HotFloor
+                    | Self::Lava
+                    | Self::SweetBerryBush
+            )
+    }
+
+    /// `DamageTypeTags.IS_FIRE`: blocked by the fire resistance effect (vanilla 26.3 includes
+    /// `in_fire`, `campfire`, `on_fire`, `lava`, `hot_floor`, and `fireball`).
     pub fn is_fire(self) -> bool {
-        matches!(self, Self::Lava | Self::Fire | Self::Fireball)
+        matches!(
+            self,
+            Self::Lava | Self::Fire | Self::Fireball | Self::HotFloor | Self::Campfire
+        )
     }
 
     /// `DamageTypeTags.BYPASSES_INVULNERABILITY`: void damage and `/kill`.
@@ -140,6 +223,7 @@ impl DamageKind {
             Self::Starve => "death.attack.starve",
             Self::Magic => "death.attack.magic",
             Self::Wither => "death.attack.wither",
+            Self::SonicBoom => "death.attack.sonic_boom",
             Self::Explosion => "death.attack.explosion",
             Self::Mob => "death.attack.mob",
             Self::Arrow => "death.attack.arrow",
@@ -150,6 +234,7 @@ impl DamageKind {
             Self::SweetBerryBush => "death.attack.sweetBerryBush",
             Self::HotFloor => "death.attack.hotFloor",
             Self::Campfire => "death.attack.inFire",
+            Self::FallingBlock => "death.attack.anvil",
             Self::GenericKill => "death.attack.genericKill",
             Self::Generic => "death.attack.generic",
         }
@@ -166,6 +251,7 @@ impl DamageKind {
             Self::Starve => format!("{name} starved to death"),
             Self::Magic => format!("{name} was killed by magic"),
             Self::Wither => format!("{name} withered away"),
+            Self::SonicBoom => format!("{name} was obliterated by a sonically-charged shriek"),
             Self::Explosion => format!("{name} blew up"),
             Self::Mob => format!("{name} was slain"),
             Self::Arrow => format!("{name} was shot"),
@@ -176,6 +262,7 @@ impl DamageKind {
             Self::SweetBerryBush => format!("{name} was poked to death by a sweet berry bush"),
             Self::HotFloor => format!("{name} discovered the floor was lava"),
             Self::Campfire => format!("{name} went up in flames"),
+            Self::FallingBlock => format!("{name} was squashed by a falling anvil"),
             Self::GenericKill => format!("{name} was killed"),
             Self::Generic => format!("{name} died"),
         }
@@ -325,6 +412,8 @@ pub struct Survival {
     pub fall_reset: bool,
     /// The distance and start height of the last landing, for `fall_from_height`.
     pub last_fall: Option<(f64, f64)>,
+    /// Last climbable block or water touched before a fall (`CombatTracker.recordFallLocation`).
+    pub last_fall_location: Option<crate::game::damage_source::FallLocation>,
     /// The explosion that last pushed this player, for `fall_after_explosion`.
     pub explosion_push: Option<&'static str>,
     /// Whether the player holds a spyglass to their eye (`LivingEntity.isUsingItem`).
@@ -428,6 +517,7 @@ impl Default for Survival {
             fall_distance: 0.0,
             fall_reset: false,
             last_fall: None,
+            last_fall_location: None,
             explosion_push: None,
             using_spyglass: false,
             riding_lava: 0.0,
@@ -1326,5 +1416,49 @@ mod tests {
         );
         // Invalid extract indices are rejected without corrupting the bundle.
         assert!(!survival.bundle_select(&bundle, 0));
+    }
+
+    #[test]
+    fn damage_type_tags_match_vanilla_26_3() {
+        // Vanilla `#minecraft:bypasses_armor` does NOT include explosions.
+        assert!(!DamageKind::Explosion.bypasses_armor());
+        // Vanilla `#minecraft:is_fire` includes hot_floor (magma) and campfire so Fire Resistance
+        // blocks both.
+        assert!(DamageKind::HotFloor.is_fire());
+        assert!(DamageKind::Campfire.is_fire());
+        assert!(DamageKind::Lava.is_fire());
+        assert!(DamageKind::Fire.is_fire());
+        assert!(DamageKind::Fireball.is_fire());
+        // Vanilla `#minecraft:bypasses_effects` contains `starve`.
+        assert!(DamageKind::Starve.bypasses_effects());
+        assert!(!DamageKind::Mob.bypasses_effects());
+        // Vanilla `#minecraft:bypasses_shield` includes `#bypasses_armor` plus cactus, campfire,
+        // hot_floor, lava, and sweet_berry_bush, while mob/arrow/explosion/fireball are blockable.
+        assert!(DamageKind::Cactus.bypasses_shield());
+        assert!(DamageKind::Campfire.bypasses_shield());
+        assert!(DamageKind::HotFloor.bypasses_shield());
+        assert!(DamageKind::Lava.bypasses_shield());
+        assert!(DamageKind::SweetBerryBush.bypasses_shield());
+        assert!(DamageKind::Fall.bypasses_shield());
+        assert!(!DamageKind::Mob.bypasses_shield());
+        assert!(!DamageKind::Arrow.bypasses_shield());
+        assert!(!DamageKind::Explosion.bypasses_shield());
+        assert!(!DamageKind::Fireball.bypasses_shield());
+        // Vanilla `#minecraft:bypasses_enchantments` contains `sonic_boom` (bypasses armor &
+        // enchantments, but NOT resistance), and `sonic_boom` has knockback (`!no_knockback`).
+        assert!(DamageKind::SonicBoom.bypasses_armor());
+        assert!(DamageKind::SonicBoom.bypasses_enchantments());
+        assert!(DamageKind::SonicBoom.bypasses_shield());
+        assert!(!DamageKind::SonicBoom.bypasses_resistance());
+        assert!(!DamageKind::SonicBoom.no_knockback());
+        assert!(DamageKind::Explosion.no_knockback());
+        assert!(!DamageKind::Mob.no_knockback());
+        // Vanilla `#minecraft:damages_helmet` & `#minecraft:bypasses_wolf_armor`
+        assert!(DamageKind::FallingBlock.damages_helmet());
+        assert!(DamageKind::FallingBlock.bypasses_shield());
+        assert!(!DamageKind::FallingBlock.bypasses_armor());
+        assert!(DamageKind::Drown.bypasses_wolf_armor());
+        assert!(DamageKind::Wither.bypasses_wolf_armor());
+        assert!(!DamageKind::Mob.bypasses_wolf_armor());
     }
 }

@@ -76,6 +76,7 @@ struct Region<D> {
     stats: TickStats,
     ticks: VecDeque<Instant>,
     generation: u64,
+    queued_immediate: bool,
     tasks: Vec<(ChunkPos, RegionTask<D>)>,
 }
 impl<D> Region<D> {
@@ -92,6 +93,7 @@ impl<D> Region<D> {
             stats: TickStats::default(),
             ticks: VecDeque::new(),
             generation: 0,
+            queued_immediate: false,
             tasks: Vec::new(),
         }
     }
@@ -704,11 +706,14 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
         let tick = Arc::new(tick);
         let global_tick = Arc::new(global_tick);
         let workers = (0..config.threads)
-            .map(|_| {
+            .map(|i| {
                 let shared = shared.clone();
                 let tick = tick.clone();
                 let global_tick = global_tick.clone();
-                thread::spawn(move || worker(shared, config, tick, global_tick))
+                thread::Builder::new()
+                    .name(format!("ferrite-region-{i}"))
+                    .spawn(move || worker(shared, config, tick, global_tick))
+                    .expect("spawn region worker")
             })
             .collect();
         Self { shared, workers }
@@ -791,7 +796,11 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
         route(&mut s, chunk, Box::new(task));
-        if let Some(id) = s.topology.owner(chunk) {
+        if let Some(id) = s.topology.owner(chunk)
+            && let Some(r) = s.topology.regions.get_mut(&id)
+            && !r.queued_immediate
+        {
+            r.queued_immediate = true;
             s.immediate_ready.push_back(id);
         }
         self.shared.wake.notify_one();
@@ -1169,19 +1178,21 @@ fn worker<D: RegionData, G: Send + 'static>(
                 let now = Instant::now();
                 let mut immediate_work = None;
                 while let Some(id) = s.immediate_ready.pop_front() {
-                    if let Some(r) = s.topology.regions.get_mut(&id)
-                        && r.state == RegionState::Ready
-                        && r.data.is_some()
-                        && !r.tasks.is_empty()
-                        && r.next_tick > now
-                    {
-                        r.state = RegionState::Ticking;
-                        immediate_work = Some(Work::ImmediateRegion(
-                            id,
-                            r.data.take().unwrap(),
-                            std::mem::take(&mut r.tasks),
-                        ));
-                        break;
+                    if let Some(r) = s.topology.regions.get_mut(&id) {
+                        r.queued_immediate = false;
+                        if r.state == RegionState::Ready
+                            && r.data.is_some()
+                            && !r.tasks.is_empty()
+                            && r.next_tick > now
+                        {
+                            r.state = RegionState::Ticking;
+                            immediate_work = Some(Work::ImmediateRegion(
+                                id,
+                                r.data.take().unwrap(),
+                                std::mem::take(&mut r.tasks),
+                            ));
+                            break;
+                        }
                     }
                 }
                 if let Some(work) = immediate_work {
@@ -1203,14 +1214,6 @@ fn worker<D: RegionData, G: Send + 'static>(
                     s.deadlines.pop();
                     continue;
                 }
-                let config = SchedulerConfig {
-                    period: Duration::from_nanos(
-                        shared
-                            .period_nanos
-                            .load(std::sync::atomic::Ordering::Relaxed),
-                    ),
-                    ..config
-                };
                 if deadline > now {
                     if s.timer_leader.is_none_or(|leader_dl| deadline < leader_dl) {
                         s.timer_leader = Some(deadline);
@@ -1223,12 +1226,21 @@ fn worker<D: RegionData, G: Send + 'static>(
                     }
                     continue;
                 }
+                let config = SchedulerConfig {
+                    period: Duration::from_nanos(
+                        shared
+                            .period_nanos
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    ),
+                    ..config
+                };
                 s.deadlines.pop();
                 if s.timer_leader.is_none() && !s.deadlines.is_empty() {
                     shared.wake.notify_one();
                 }
                 break if let Some(id) = id {
                     let r = s.topology.regions.get_mut(&id).unwrap();
+                    r.queued_immediate = false;
                     r.state = RegionState::Ticking;
                     r.stats.skipped_ticks += advance(&mut r.next_tick, now, &config);
                     Work::Region(id, r.data.take().unwrap(), std::mem::take(&mut r.tasks))

@@ -59,6 +59,18 @@ pub fn new_primed_tnt_owned(pos: Vec3, fuse: i32, owner: Option<uuid::Uuid>) -> 
 /// Ticks every primed TNT in the store; returns the positions whose fuse ended, where the
 /// caller runs the vanilla `Explosion`.
 pub fn tick_tnt(store: &mut EntityStore, blocks: &impl BlockGetter) -> Vec<Vec3> {
+    tick_tnt_with_owners(store, blocks)
+        .into_iter()
+        .map(|(pos, _)| pos)
+        .collect()
+}
+
+/// Ticks every primed TNT in the store; returns `(position, igniter_owner)` for each TNT whose
+/// fuse ended so the explosion attributes mob/player kills to the igniter (vanilla `PrimedTnt.owner`).
+pub fn tick_tnt_with_owners(
+    store: &mut EntityStore,
+    blocks: &impl BlockGetter,
+) -> Vec<(Vec3, Option<uuid::Uuid>)> {
     if !store.has_tnt() {
         return Vec::new();
     }
@@ -72,11 +84,12 @@ pub fn tick_tnt(store: &mut EntityStore, blocks: &impl BlockGetter) -> Vec<Vec3>
         if data.kind != kind || data.fuse.is_none() {
             continue;
         }
+        let owner = data.origin_owner;
         if store.flags(key).unwrap().has(Flags::REMOVED) {
             continue;
         }
         if let Some(pos) = tick_primed_tnt(store, key, blocks) {
-            explosions.push(pos);
+            explosions.push((pos, owner));
         }
     }
     explosions
@@ -179,5 +192,23 @@ mod tests {
                 .get(crate::metadata::tnt::FUSE),
             Some(&MetaValue::Int(9))
         );
+    }
+
+    #[test]
+    fn tick_tnt_with_owners_preserves_igniter_owner() {
+        let mut store = EntityStore::default();
+        let owner = uuid::Uuid::from_u128(0xCAFE_BABE);
+        store.insert(new_primed_tnt_owned(
+            Vec3::new(0.5, 65.0, 0.5),
+            1,
+            Some(owner),
+        ));
+        let blocks = Grid {
+            floor: 64,
+            blocks: HashMap::new(),
+        };
+        let detonated = tick_tnt_with_owners(&mut store, &blocks);
+        assert_eq!(detonated.len(), 1);
+        assert_eq!(detonated[0].1, Some(owner));
     }
 }

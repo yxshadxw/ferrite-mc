@@ -380,9 +380,19 @@ fn apply_options(
                         raw,
                     ));
                 };
+                let min_sq = if min <= 0.0 { 0.0 } else { min * min };
+                let max_sq = if max.is_infinite() {
+                    if max.is_sign_negative() {
+                        -1.0
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    max * max
+                };
                 chosen.retain(|candidate| {
-                    let distance = candidate.distance_squared(origin).sqrt();
-                    distance >= min && distance <= max
+                    let dist_sq = candidate.distance_squared(origin);
+                    dist_sq >= min_sq && dist_sq <= max_sq
                 });
             }
             "level" => {

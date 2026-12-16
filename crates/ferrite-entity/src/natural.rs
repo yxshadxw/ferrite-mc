@@ -129,25 +129,44 @@ pub struct PassParams<'a> {
 }
 
 /// Names and leashes mark a mob persistent, which keeps it out of the cap counts.
-fn counts_towards_cap(store: &EntityStore, key: crate::id::EntityKey) -> bool {
-    store.data(key).is_some_and(|data| {
-        data.custom_name.is_none()
-            && data
-                .mob
-                .as_ref()
-                .is_some_and(|mob| mob.leash.is_none() && !mob.persistent)
-    })
-}
-
 /// The mobs of each category that count towards the global spawn cap in `store`
 /// (`SpawnState.mobCategoryCounts`), for regions to share with their dimension.
 pub fn census(store: &EntityStore) -> [usize; 7] {
-    SpawnState::new(store, &[], [0; 7]).global
+    let mut global = [0usize; 7];
+    for (data, &flags) in store.data_slice().iter().zip(store.all_flags()) {
+        if flags.has(Flags::REMOVED) || data.custom_name.is_some() {
+            continue;
+        }
+        let Some(mob) = data.mob.as_ref() else {
+            continue;
+        };
+        if mob.leash.is_some() || mob.persistent {
+            continue;
+        }
+        if let Some(category) = category_of(mob.kind) {
+            global[category.index()] += 1;
+        }
+    }
+    global
 }
 
 /// The entity category of a mob kind, from the vanilla entity data.
+#[inline]
 pub fn category_of(kind: MobKind) -> Option<Category> {
-    Category::from_name(kind.props().category)
+    static TABLE: std::sync::OnceLock<Box<[Option<Category>]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let max_disc = MobKind::ALL_MOBS
+            .iter()
+            .map(|k| *k as usize)
+            .max()
+            .unwrap_or(0);
+        let mut entries = vec![None; max_disc + 1];
+        for &k in &MobKind::ALL_MOBS {
+            entries[k as usize] = Category::from_name(k.props().category);
+        }
+        entries.into_boxed_slice()
+    });
+    table.get(kind as usize).copied().flatten()
 }
 
 /// Vanilla `SpawnState`: live mob counts per category, globally and per nearby player, plus
@@ -156,9 +175,19 @@ struct SpawnState {
     global: [usize; 7],
     /// `local[player][category]`: mobs near that player (within 128 blocks of its chunk).
     local: Vec<[usize; 7]>,
+    /// Indices into `players` whose per-player count for a category has reached `category.cap()`.
+    /// `local_ok` only needs to test capped players, making it O(1) whenever no player is capped.
+    capped: [Vec<usize>; 7],
+    all_capped: [bool; 7],
+    /// Player XZ bounding box for O(1) chunk-vs-players distance culling.
+    p_min_x: f64,
+    p_max_x: f64,
+    p_min_z: f64,
+    p_max_z: f64,
     charges: Option<Vec<([i32; 3], f64)>>,
 }
 
+#[inline]
 fn player_close(player: &Vec3, cx: i32, cz: i32) -> bool {
     let dx = player.x - f64::from(cx * 16 + 8);
     let dz = player.z - f64::from(cz * 16 + 8);
@@ -166,49 +195,157 @@ fn player_close(player: &Vec3, cx: i32, cz: i32) -> bool {
 }
 
 impl SpawnState {
-    fn new(store: &EntityStore, players: &[Vec3], other: [usize; 7]) -> Self {
-        let mut state = Self {
-            global: other,
-            local: vec![[0; 7]; players.len()],
-            charges: None,
-        };
-        for key in store.keys() {
-            let key = *key;
-            let Some(kind) = store
-                .data(key)
-                .and_then(|data| data.mob.as_ref().map(|mob| mob.kind))
-            else {
-                continue;
-            };
-            if store
-                .flags(key)
-                .is_some_and(|flags| flags.has(Flags::REMOVED))
-            {
-                continue;
-            }
-            let Some(category) = category_of(kind) else {
-                continue;
-            };
-            if !counts_towards_cap(store, key) {
-                continue;
-            }
-            let Some(pos) = store.pos(key) else { continue };
-            state.add_mob(
-                players,
-                category,
-                pos.x.floor() as i32 >> 4,
-                pos.z.floor() as i32 >> 4,
-            );
+    #[cfg(test)]
+    fn new(store: &EntityStore, players: &[Vec3], external: [usize; 7]) -> Self {
+        let (mut state, by_chunk) = Self::new_with_chunks(store, external);
+        if !players.is_empty() {
+            state.build_local(players, &by_chunk);
         }
         state
     }
 
-    fn add_mob(&mut self, players: &[Vec3], category: Category, cx: i32, cz: i32) {
-        self.global[category.index()] += 1;
-        for (player, counts) in players.iter().zip(self.local.iter_mut()) {
-            if player_close(player, cx, cz) {
-                counts[category.index()] += 1;
+    fn new_with_chunks(
+        store: &EntityStore,
+        other: [usize; 7],
+    ) -> (Self, ferrite_math::fx::FxMap<(i32, i32), [usize; 7]>) {
+        let mut global = other;
+        let mut by_chunk: ferrite_math::fx::FxMap<(i32, i32), [usize; 7]> = Default::default();
+        for ((data, &flags), &pos) in store
+            .data_slice()
+            .iter()
+            .zip(store.all_flags())
+            .zip(store.positions())
+        {
+            if flags.has(Flags::REMOVED) || data.custom_name.is_some() {
+                continue;
             }
+            let Some(mob) = data.mob.as_ref() else {
+                continue;
+            };
+            if mob.leash.is_some() || mob.persistent {
+                continue;
+            }
+            let Some(category) = category_of(mob.kind) else {
+                continue;
+            };
+            let ci = category.index();
+            global[ci] += 1;
+            let cx = (pos.x.floor() as i32) >> 4;
+            let cz = (pos.z.floor() as i32) >> 4;
+            by_chunk.entry((cx, cz)).or_insert([0; 7])[ci] += 1;
+        }
+        (
+            Self {
+                global,
+                local: Vec::new(),
+                capped: std::array::from_fn(|_| Vec::new()),
+                all_capped: [false; 7],
+                p_min_x: f64::INFINITY,
+                p_max_x: f64::NEG_INFINITY,
+                p_min_z: f64::INFINITY,
+                p_max_z: f64::NEG_INFINITY,
+                charges: None,
+            },
+            by_chunk,
+        )
+    }
+
+    fn build_local(
+        &mut self,
+        players: &[Vec3],
+        by_chunk: &ferrite_math::fx::FxMap<(i32, i32), [usize; 7]>,
+    ) {
+        self.local.resize(players.len(), [0; 7]);
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
+        for p in players {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_z = min_z.min(p.z);
+            max_z = max_z.max(p.z);
+        }
+        self.p_min_x = min_x;
+        self.p_max_x = max_x;
+        self.p_min_z = min_z;
+        self.p_max_z = max_z;
+        let mut all_counts = [0usize; 7];
+        for (&(cx, cz), counts) in by_chunk {
+            let chunk_x = f64::from(cx * 16 + 8);
+            let chunk_z = f64::from(cz * 16 + 8);
+            let near_dx = if chunk_x < min_x {
+                min_x - chunk_x
+            } else if chunk_x > max_x {
+                chunk_x - max_x
+            } else {
+                0.0
+            };
+            let near_dz = if chunk_z < min_z {
+                min_z - chunk_z
+            } else if chunk_z > max_z {
+                chunk_z - max_z
+            } else {
+                0.0
+            };
+            if near_dx * near_dx + near_dz * near_dz >= CLOSE_ENOUGH_SQ {
+                continue;
+            }
+            let far_dx = (chunk_x - min_x).abs().max((chunk_x - max_x).abs());
+            let far_dz = (chunk_z - min_z).abs().max((chunk_z - max_z).abs());
+            if far_dx * far_dx + far_dz * far_dz < CLOSE_ENOUGH_SQ {
+                for ci in 0..7 {
+                    all_counts[ci] += counts[ci];
+                }
+                continue;
+            }
+            for (player, local_counts) in players.iter().zip(self.local.iter_mut()) {
+                let dx = player.x - chunk_x;
+                let dz = player.z - chunk_z;
+                if dx * dx + dz * dz < CLOSE_ENOUGH_SQ {
+                    for ci in 0..7 {
+                        local_counts[ci] += counts[ci];
+                    }
+                }
+            }
+        }
+        let has_all = all_counts.iter().any(|&c| c > 0);
+        for (pi, local_counts) in self.local.iter_mut().enumerate() {
+            if has_all {
+                for ci in 0..7 {
+                    local_counts[ci] += all_counts[ci];
+                }
+            }
+            for cat in Category::ALL {
+                let ci = cat.index();
+                if local_counts[ci] >= cat.cap() {
+                    self.capped[ci].push(pi);
+                }
+            }
+        }
+        let n = players.len();
+        for ci in 0..7 {
+            self.all_capped[ci] = n > 0 && self.capped[ci].len() == n;
+        }
+    }
+
+    fn add_mob(&mut self, players: &[Vec3], category: Category, cx: i32, cz: i32) {
+        let ci = category.index();
+        let cap = category.cap();
+        self.global[ci] += 1;
+        for (pi, (player, counts)) in players.iter().zip(self.local.iter_mut()).enumerate() {
+            if player_close(player, cx, cz) {
+                let prev = counts[ci];
+                counts[ci] = prev + 1;
+                if prev < cap && prev + 1 >= cap {
+                    self.capped[ci].push(pi);
+                }
+            }
+        }
+        if !players.is_empty() && self.capped[ci].len() == players.len() {
+            self.all_capped[ci] = true;
         }
     }
 
@@ -220,11 +357,42 @@ impl SpawnState {
 
     /// `canSpawnForCategoryLocal`: every player near the chunk is under the per-player cap.
     fn local_ok(&self, players: &[Vec3], category: Category, cx: i32, cz: i32) -> bool {
-        players
-            .iter()
-            .zip(&self.local)
-            .filter(|(player, _)| player_close(player, cx, cz))
-            .all(|(_, counts)| counts[category.index()] < category.cap())
+        let ci = category.index();
+        let capped = &self.capped[ci];
+        if capped.is_empty() {
+            return true;
+        }
+        let chunk_x = f64::from(cx * 16 + 8);
+        let chunk_z = f64::from(cz * 16 + 8);
+        let near_dx = if chunk_x < self.p_min_x {
+            self.p_min_x - chunk_x
+        } else if chunk_x > self.p_max_x {
+            chunk_x - self.p_max_x
+        } else {
+            0.0
+        };
+        let near_dz = if chunk_z < self.p_min_z {
+            self.p_min_z - chunk_z
+        } else if chunk_z > self.p_max_z {
+            chunk_z - self.p_max_z
+        } else {
+            0.0
+        };
+        if near_dx * near_dx + near_dz * near_dz >= CLOSE_ENOUGH_SQ {
+            return true;
+        }
+        if self.all_capped[ci] {
+            let far_dx = (chunk_x - self.p_min_x)
+                .abs()
+                .max((chunk_x - self.p_max_x).abs());
+            let far_dz = (chunk_z - self.p_min_z)
+                .abs()
+                .max((chunk_z - self.p_max_z).abs());
+            if far_dx * far_dx + far_dz * far_dz < CLOSE_ENOUGH_SQ {
+                return false;
+            }
+        }
+        !capped.iter().any(|&pi| player_close(&players[pi], cx, cz))
     }
 
     /// `PotentialCalculator.getPotentialEnergyChange` of one more charge at `at`.
@@ -951,6 +1119,12 @@ struct Cycle<'a, E: SpawnEnv> {
     env: &'a E,
     params: &'a PassParams<'a>,
     state: SpawnState,
+    player_min_cx: i32,
+    player_min_cz: i32,
+    player_cells_w: i32,
+    player_cells_h: i32,
+    player_head: Vec<u32>,
+    player_next: Vec<u32>,
     out: Vec<EntityRecord>,
 }
 
@@ -965,29 +1139,77 @@ pub fn spawn_pass(
         return Vec::new();
     }
     let persistent_tick = params.game_time.rem_euclid(PERSISTENT_INTERVAL) == 0;
+    let mut categories = [Category::Monster; Category::ALL.len()];
+    let mut category_count = 0usize;
+    for category in Category::ALL {
+        if (params.friendlies || !category.is_friendly())
+            && (params.enemies || category.is_friendly())
+            && (persistent_tick || !category.is_persistent())
+        {
+            categories[category_count] = category;
+            category_count += 1;
+        }
+    }
+    let categories = &categories[..category_count];
+    let (mut state, by_chunk) = SpawnState::new_with_chunks(store, params.other_counts);
+    if categories
+        .iter()
+        .all(|c| !state.global_ok(*c, params.spawnable_chunks))
+    {
+        return Vec::new();
+    }
+    state.build_local(params.players, &by_chunk);
+    let mut player_min_cx = 0i32;
+    let mut player_min_cz = 0i32;
+    let mut player_cells_w = 0i32;
+    let mut player_cells_h = 0i32;
+    let mut player_head: Vec<u32> = Vec::new();
+    let mut player_next = vec![u32::MAX; params.players.len()];
+    if params.players.len() > 24 {
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cz = i32::MAX;
+        let mut max_cz = i32::MIN;
+        for p in params.players {
+            let cx = (p.x.floor() as i32) >> 4;
+            let cz = (p.z.floor() as i32) >> 4;
+            min_cx = min_cx.min(cx);
+            max_cx = max_cx.max(cx);
+            min_cz = min_cz.min(cz);
+            max_cz = max_cz.max(cz);
+        }
+        let w = i64::from(max_cx - min_cx) + 1;
+        let h = i64::from(max_cz - min_cz) + 1;
+        if w * h <= 65_536 {
+            player_min_cx = min_cx;
+            player_min_cz = min_cz;
+            player_cells_w = w as i32;
+            player_cells_h = h as i32;
+            player_head = vec![u32::MAX; (w * h) as usize];
+            for (i, p) in params.players.iter().enumerate() {
+                let cx = (p.x.floor() as i32) >> 4;
+                let cz = (p.z.floor() as i32) >> 4;
+                let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
+                player_next[i] = player_head[cell];
+                player_head[cell] = i as u32;
+            }
+        }
+    }
     let mut cycle = Cycle {
         store,
         env,
         params,
-        state: SpawnState::new(store, params.players, params.other_counts),
+        state,
+        player_min_cx,
+        player_min_cz,
+        player_cells_w,
+        player_cells_h,
+        player_head,
+        player_next,
         out: Vec::new(),
     };
-    let categories: Vec<Category> = Category::ALL
-        .into_iter()
-        .filter(|category| {
-            (params.friendlies || !category.is_friendly())
-                && (params.enemies || category.is_friendly())
-                && (persistent_tick || !category.is_persistent())
-        })
-        .collect();
-    if categories
-        .iter()
-        .all(|c| !cycle.state.global_ok(*c, params.spawnable_chunks))
-    {
-        return Vec::new();
-    }
     for &(cx, cz) in params.chunks {
-        for &category in &categories {
+        for &category in categories {
             if !cycle.state.global_ok(category, params.spawnable_chunks)
                 || !cycle.state.local_ok(params.players, category, cx, cz)
             {
@@ -1003,26 +1225,75 @@ pub fn spawn_pass(
 }
 
 impl<E: SpawnEnv> Cycle<'_, E> {
+    /// True when some player is within the 24-block minimum spawn distance (`dist^2 <= 576`).
+    /// Checking only this boolean before the spawn table lets empty tables exit without
+    /// computing a full nearest-player distance.
+    fn any_player_within_min(&self, x: f64, y: f64, z: f64) -> bool {
+        let players = self.params.players;
+        if players.is_empty() {
+            return false;
+        }
+        if self.player_head.is_empty() {
+            return players.iter().any(|p| {
+                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+                dx * dx + dy * dy + dz * dz <= MIN_DISTANCE_SQ
+            });
+        }
+        let cx = (x.floor() as i32) >> 4;
+        let cz = (z.floor() as i32) >> 4;
+        let w = self.player_cells_w as usize;
+        let h = self.player_cells_h;
+        for r in 0i32..=2 {
+            for dx in -r..=r {
+                let gx = cx + dx - self.player_min_cx;
+                if gx < 0 || gx >= self.player_cells_w {
+                    continue;
+                }
+                for dz in -r..=r {
+                    if dx.abs() != r && dz.abs() != r {
+                        continue;
+                    }
+                    let gz = cz + dz - self.player_min_cz;
+                    if gz < 0 || gz >= h {
+                        continue;
+                    }
+                    let mut idx = self.player_head[gz as usize * w + gx as usize];
+                    while idx != u32::MAX {
+                        let p = players[idx as usize];
+                        let (ddx, ddy, ddz) = (p.x - x, p.y - y, p.z - z);
+                        if ddx * ddx + ddy * ddy + ddz * ddz <= MIN_DISTANCE_SQ {
+                            return true;
+                        }
+                        idx = self.player_next[idx as usize];
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Exact nearest-player squared distance; called only after a spawn table entry is picked.
     fn nearest_player_sq(&self, x: f64, y: f64, z: f64) -> Option<f64> {
-        self.params
-            .players
+        let players = self.params.players;
+        if players.is_empty() {
+            return None;
+        }
+        players
             .iter()
             .map(|p| {
                 let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
                 dx * dx + dy * dy + dz * dz
             })
-            .fold(None, |best: Option<f64>, d| {
-                Some(best.map_or(d, |b| b.min(d)))
-            })
+            .min_by(|a, b| a.total_cmp(b))
     }
 
-    fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<Vec<SpawnEntry>> {
+    fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<&[SpawnEntry]> {
         if let Some(over) = self.env.structure_spawns(category, x, y, z) {
-            return Some(over.to_vec());
+            return Some(over);
         }
         match self.env.biome_spawns(category, x, y, z) {
-            Some(list) => Some(list.to_vec()),
-            None if self.env.biome(x, y, z).is_none() => Some(fallback_table(category).to_vec()),
+            Some(list) => Some(list),
+            None if self.env.biome(x, y, z).is_none() => Some(fallback_table(category)),
             None => None,
         }
     }
@@ -1055,19 +1326,18 @@ impl<E: SpawnEnv> Cycle<'_, E> {
                 x += rng.next_int(6) - rng.next_int(6);
                 z += rng.next_int(6) - rng.next_int(6);
                 let (xx, zz) = (f64::from(x) + 0.5, f64::from(z) + 0.5);
-                let Some(dist_sq) = self.nearest_player_sq(xx, f64::from(y), zz) else {
-                    continue;
-                };
-                if !self.right_distance(chunk, x, y, z, dist_sq) {
+                if self.any_player_within_min(xx, f64::from(y), zz)
+                    || !self.right_distance_at(chunk, x, y, z)
+                {
                     continue;
                 }
                 let entry = match chosen {
                     Some(entry) => entry,
                     None => {
-                        let Some(table) = self.table(category, x, y, z) else {
-                            break;
-                        };
-                        let Some(entry) = pick(&table, rng) else {
+                        let Some(entry) = self
+                            .table(category, x, y, z)
+                            .and_then(|table| pick(table, rng))
+                        else {
                             break;
                         };
                         max = entry.min + rng.next_int(1 + entry.max - entry.min);
@@ -1077,6 +1347,9 @@ impl<E: SpawnEnv> Cycle<'_, E> {
                     }
                 };
                 let kind = entry.kind;
+                let dist_sq = self
+                    .nearest_player_sq(xx, f64::from(y), zz)
+                    .unwrap_or(f64::INFINITY);
                 if !self.valid_for_type(kind, [x, y, z], dist_sq, rng)
                     || !self.valid_for_mob(kind, [x, y, z], dist_sq)
                 {
@@ -1103,11 +1376,8 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         }
     }
 
-    /// `isRightDistanceToPlayerAndSpawnPoint`.
-    fn right_distance(&self, chunk: (i32, i32), x: i32, y: i32, z: i32, dist_sq: f64) -> bool {
-        if dist_sq <= MIN_DISTANCE_SQ {
-            return false;
-        }
+    /// `isRightDistanceToPlayerAndSpawnPoint` after the player-distance check.
+    fn right_distance_at(&self, chunk: (i32, i32), x: i32, y: i32, z: i32) -> bool {
         if let Some(sp) = self.params.spawn_point {
             let (dx, dy, dz) = (
                 f64::from(x) + 0.5 - sp[0],

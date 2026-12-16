@@ -6,7 +6,9 @@ use ferrite_world::{BlockInfo, Chunk};
 
 use crate::aquifer::{Aquifer, AquiferConfig, Fluid};
 use crate::biome::{ClimateSampler, EndBiomeSource, MultiNoiseBiomeSource};
-use crate::density::{Axis, BinaryOp, DensityFunction, EvalCache, FunctionContext, NoiseMap};
+use crate::density::{
+    Axis, BinaryOp, DensityFunction, EvalCache, FunctionContext, NoiseMap, OuterSingle,
+};
 use crate::noise::{NormalNoise, SimplexNoise};
 use crate::random::{
     LegacyPositionalFactory, LegacyRandom, NoiseFactory, NoiseRandom, PositionalRandomFactory,
@@ -14,8 +16,8 @@ use crate::random::{
 };
 
 thread_local! {
-    static EVAL_CACHE_POOL: std::cell::RefCell<EvalCache> =
-        std::cell::RefCell::new(EvalCache::new(0));
+    static EVAL_CACHE_POOL: std::cell::RefCell<Vec<EvalCache>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 struct EvalCacheGuard(Option<EvalCache>);
@@ -37,8 +39,10 @@ impl Drop for EvalCacheGuard {
     fn drop(&mut self) {
         if let Some(cache) = self.0.take() {
             let _ = EVAL_CACHE_POOL.try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut() {
-                    *slot = cache;
+                if let Ok(mut pool) = cell.try_borrow_mut()
+                    && pool.len() < 4
+                {
+                    pool.push(cache);
                 }
             });
         }
@@ -49,8 +53,9 @@ fn take_eval_cache(count: usize) -> EvalCacheGuard {
     let mut cache = EVAL_CACHE_POOL
         .try_with(|cell| {
             cell.try_borrow_mut()
-                .map(|mut slot| std::mem::replace(&mut *slot, EvalCache::new(0)))
-                .unwrap_or_else(|_| EvalCache::new(count))
+                .ok()
+                .and_then(|mut pool| pool.pop())
+                .unwrap_or_else(|| EvalCache::new(count))
         })
         .unwrap_or_else(|_| EvalCache::new(count));
     cache.reset(count);
@@ -1039,6 +1044,7 @@ impl NoiseChunkGenerator {
                         && primary.sole_interpolated().is_some()
                         && primary.eval_outer_f32(0.0) == 0.0
                 });
+        let primary_fast = min_exact.and_then(|(primary, _)| OuterSingle::detect(primary));
         thread_local! {
             static GEN_INNER_C: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
             static GEN_SEC_C: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1049,12 +1055,8 @@ impl NoiseChunkGenerator {
         // The second operand (noodle caves) holds its own `interpolated` nodes: vanilla
         // interpolates each of them and evaluates the expression around them per block.
         let mut sec_nodes: Vec<&DensityFunction> = Vec::new();
-        let sec_pure = min_exact.is_some()
-            && self
-                .settings
-                .final_density
-                .as_top_level_min()
-                .is_some_and(|(_, secondary)| secondary.pure_outer_interpolated(&mut sec_nodes))
+        let sec_pure = min_exact
+            .is_some_and(|(_, secondary)| secondary.pure_outer_interpolated(&mut sec_nodes))
             && !sec_nodes.is_empty()
             && sec_nodes.len() <= 8;
         let mut sec_inputs = GEN_SEC_INPUTS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
@@ -1260,17 +1262,17 @@ impl NoiseChunkGenerator {
         let aquifer_skip_y = aquifer
             .as_ref()
             .map_or(i32::MIN, |a| a.skip_sampling_above_y);
+        let material_bedrock = self.settings.material.is_some();
         // The bedrock floor (and the nether's roof) are `vertical_gradient` surface rules.
-        let bedrock_floor = (dim != DimensionKind::End).then(|| {
+        let bedrock_floor = (!material_bedrock && dim != DimensionKind::End).then(|| {
             GradientRandom::new(
                 self.seed,
                 dim == DimensionKind::Nether,
                 "minecraft:bedrock_floor",
             )
         });
-        let bedrock_roof = (dim == DimensionKind::Nether)
+        let bedrock_roof = (!material_bedrock && dim == DimensionKind::Nether)
             .then(|| GradientRandom::new(self.seed, true, "minecraft:bedrock_roof"));
-        let material_bedrock = self.settings.material.is_some();
         let is_bedrock = |wx: i32, wy: i32, wz: i32| -> bool {
             if material_bedrock {
                 return false;
@@ -1289,6 +1291,9 @@ impl NoiseChunkGenerator {
         };
 
         // Trilinearly interpolate within each cell and place base blocks (heightmaps updated once at end).
+        let mut cell_dens = [0.0f32; 512];
+        let mut cell_sec = [0.0f32; 512];
+        let mut cell_nodes = [[0.0f32; 512]; 8];
         for cy in 0..(cells_y - 1) {
             let cell_wy_base = min_y + (cy * cell_h) as i32;
             let cell_wy_end = cell_wy_base + cell_h as i32;
@@ -1434,9 +1439,6 @@ impl NoiseChunkGenerator {
                             }
                         }
                     };
-                    let mut cell_dens = [0.0f32; 512];
-                    let mut cell_sec = [0.0f32; 512];
-                    let mut cell_nodes = [[0.0f32; 512]; 8];
                     if min_exact.is_some() {
                         let g = |dx: usize, dy: usize, dz: usize, a: &[f32]| {
                             a[idx(cx + dx, cy + dy, cz + dz)]
@@ -1488,19 +1490,23 @@ impl NoiseChunkGenerator {
                                 let density = if let Some((primary, secondary)) = min_exact {
                                     let i = (dy * cell_w + dz) * cell_w + dx;
                                     let other = if sec_pure {
-                                        let mut vals = [0.0f32; 8];
-                                        for (v, cell) in vals.iter_mut().zip(&cell_nodes) {
-                                            *v = cell[i];
-                                        }
                                         if let Some(prog) = &sec_prog {
-                                            prog.eval(&vals)
+                                            prog.eval_cells(&cell_nodes, i)
                                         } else {
+                                            let mut vals = [0.0f32; 8];
+                                            for k in 0..sec_nodes.len() {
+                                                vals[k] = cell_nodes[k][i];
+                                            }
                                             secondary.eval_outer_multi_f32(&vals, 0)
                                         }
                                     } else {
                                         cell_sec[i]
                                     };
-                                    f64::from(primary.eval_outer_f32(interpolated).min(other))
+                                    let p = match primary_fast {
+                                        Some(fast) => fast.eval(interpolated),
+                                        None => primary.eval_outer_f32(interpolated),
+                                    };
+                                    f64::from(p.min(other))
                                 } else if exact_inner.is_some() {
                                     f64::from(
                                         self.settings.final_density.eval_outer_f32(interpolated),
@@ -1957,10 +1963,16 @@ impl NoiseChunkGenerator {
         let min_quart_y = min_y >> 2;
         let max_quart_y = ((min_y + chunk_height) >> 2) - 1;
         let quart_height = (max_quart_y - min_quart_y + 1).max(0) as usize;
+        thread_local! {
+            static BIOMES_GRID_POOL: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut biomes_grid = BIOMES_GRID_POOL.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        biomes_grid.clear();
+        biomes_grid.resize(quart_height * 36, u32::MAX);
         let mut surface_env = GenSurfaceEnv {
             generator: self,
             cache: &mut surface_cache,
-            biomes_grid: vec![u32::MAX; quart_height * 36],
+            biomes_grid,
             columns_grid: [None; 36],
             biomes_extra: std::collections::HashMap::new(),
             columns_extra: std::collections::HashMap::new(),
@@ -2077,6 +2089,10 @@ impl NoiseChunkGenerator {
                 }
             }
         }
+        let returned_grid = surface_env.biomes_grid;
+        BIOMES_GRID_POOL.with(|cell| {
+            *cell.borrow_mut() = returned_grid;
+        });
 
         let active_sections = if dim == DimensionKind::Overworld {
             let max_y = max_solid_y

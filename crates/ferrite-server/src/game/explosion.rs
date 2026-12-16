@@ -610,13 +610,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn explosion_damage_bypasses_mob_armor() {
+    fn explosion_damage_is_reduced_by_mob_armor() {
         let mut store = ferrite_entity::EntityStore::default();
         let key = armored_cow(&mut store);
         let before = health(&store, key);
         hurt_mob(&mut store, key, 6.0, None).expect("the hit lands");
-        // Armour 20 would cut a 6-point hit to 1.2; the explosion type ignores it.
-        assert_eq!(before - health(&store, key), 6.0);
+        // Vanilla 26.3 `#minecraft:bypasses_armor` does not include explosions:
+        // armor 20, toughness 0, damage 6 -> effective armor 20 - 6/2 = 17 -> 6 * (1 - 17/25) = 1.92.
+        let dealt = before - health(&store, key);
+        assert!((dealt - 1.92).abs() < 1e-4, "expected 1.92, got {dealt}");
     }
 
     /// A plugin bridge that records `EntityDamageEvent`s and optionally rewrites the damage.
@@ -754,7 +756,8 @@ pub(super) mod tests {
     #[test]
     fn explosion_kind_bypasses_armor_but_not_invulnerability() {
         use super::super::survival::{DamageKind, Survival};
-        assert!(DamageKind::Explosion.bypasses_armor());
+        // Vanilla 26.3 `#minecraft:bypasses_armor` does NOT include `explosion` / `player_explosion`.
+        assert!(!DamageKind::Explosion.bypasses_armor());
         assert!(!DamageKind::Generic.bypasses_armor());
         assert!(!DamageKind::Explosion.bypasses_invulnerability());
         let mut survival = Survival::default();

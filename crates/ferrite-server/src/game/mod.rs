@@ -5063,7 +5063,7 @@ async fn run(
                             let target = if world == crate::game::plugin_types::default_world_id() { WorldId::Vanilla(Dimension::Overworld) } else { WorldId::Runtime(world) };
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
                             if worlds.owner_world(target, chunk).is_some() {
-                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks)));
+                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks, None)));
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::RideChanged { vehicle }) => {
@@ -6198,16 +6198,16 @@ fn damage_kind(key: &str) -> survival::DamageKind {
         "fall" | "ender_pearl" | "stalagmite" => K::Fall,
         "drown" => K::Drown,
         "lava" => K::Lava,
-        "on_fire"
-        | "in_fire"
-        | "campfire"
-        | "hot_floor"
-        | "sulfur_cube_hot"
-        | "fireball"
-        | "unattributed_fireball" => K::Fire,
+        "on_fire" | "in_fire" | "sulfur_cube_hot" | "fireball" | "unattributed_fireball" => K::Fire,
+        "campfire" => K::Campfire,
+        "hot_floor" => K::HotFloor,
+        "cactus" => K::Cactus,
+        "sweet_berry_bush" => K::SweetBerryBush,
+        "falling_anvil" | "falling_block" | "falling_stalactite" => K::FallingBlock,
         "out_of_world" => K::Void,
         "starve" => K::Starve,
-        "magic" | "indirect_magic" | "dragon_breath" | "sonic_boom" => K::Magic,
+        "magic" | "indirect_magic" | "dragon_breath" => K::Magic,
+        "sonic_boom" => K::SonicBoom,
         "wither" => K::Wither,
         "explosion" | "player_explosion" | "bad_respawn_point" => K::Explosion,
         "mob_attack" | "mob_attack_no_aggro" => K::Mob,

@@ -2,10 +2,10 @@ use ferrite_protocol::{
     Decode, DecodeError, Packet, VarInt, encode_packet,
     packets::{login::Property, play::*},
 };
-use std::collections::VecDeque;
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -189,6 +189,9 @@ pub enum Outbound {
     /// Several encoded packets queued as one channel message. The tracker produces a batch per
     /// viewer, so a crowded region does not pay one channel send per entity per player.
     Batch(Vec<Arc<[u8]>>),
+    /// Shared read-only batch of encoded packets fanned out to many viewers without cloning the
+    /// inner `Arc<[u8]>` slice per recipient.
+    SharedPacketBatch(Arc<[Arc<[u8]>]>),
     /// Wire-framed & compressed once for broadcast fan-out; connections matching `(threshold,
     /// level, skip_incompressible)` write `framed` directly without re-running `libdeflate`.
     SharedFrame(Arc<SharedFrame>),
@@ -202,6 +205,17 @@ pub enum Outbound {
     FramedBytes(Vec<u8>),
     /// Zero-copy shared pre-framed wire bytes for crowded broadcast fan-out.
     SharedFramedBytes(Arc<[u8]>),
+    /// Multiple zero-copy shared pre-framed wire byte chunks queued as one channel message,
+    /// avoiding O(chunks x viewers) outbound mutex locks during multi-chunk fluid/block flushes.
+    SharedFramedBatch(Vec<Arc<[u8]>>),
+    /// Zero-copy shared pre-framed wire bytes with one excluded subslice (`bytes[..skip_start]`
+    /// followed by `bytes[skip_start + skip_len..]`), so a moving observer in a dense cluster
+    /// can receive everyone else's pre-framed updates without copying or allocating.
+    SharedFramedExclude {
+        bytes: Arc<[u8]>,
+        skip_start: u32,
+        skip_len: u32,
+    },
     Disconnect(String),
     /// Sentinel queued when the byte budget overflows, so the writer wakes on the queue itself
     /// instead of a second `watch` channel (and its per-wait waker registration).
@@ -213,10 +227,13 @@ impl Outbound {
     pub fn raw_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Packet(body) => Some(body),
-            Self::Batch(_) => None,
+            Self::Batch(_) | Self::SharedPacketBatch(_) => None,
             Self::SharedFrame(shared) => Some(&shared.raw),
             Self::SharedBatch(_) => None,
-            Self::FramedBytes(_) | Self::SharedFramedBytes(_) => None,
+            Self::FramedBytes(_)
+            | Self::SharedFramedBytes(_)
+            | Self::SharedFramedBatch(_)
+            | Self::SharedFramedExclude { .. } => None,
             Self::Disconnect(_) | Self::Overflow => None,
         }
     }
@@ -287,7 +304,6 @@ struct Inner {
     /// Bytes pushed since the consumer last drained the queue. Accounted under the same lock as
     /// the push, so `send` needs no separate atomic read-modify-write for the budget.
     bytes: usize,
-    senders: usize,
     receiver_alive: bool,
     wait: u8,
 }
@@ -297,12 +313,15 @@ struct Inner {
 struct Chan {
     limit: usize,
     inner: Mutex<Inner>,
+    senders: AtomicUsize,
     notify: Notify,
     overflow: AtomicBool,
+    has_items: AtomicBool,
 }
 impl Chan {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    #[inline]
+    fn lock(&self) -> parking_lot::MutexGuard<'_, Inner> {
+        self.inner.lock()
     }
 }
 /// Per-connection outbound queue. `send` never blocks: ticks push bytes and move on, and a
@@ -313,7 +332,7 @@ pub struct OutboundSender {
 }
 impl Clone for OutboundSender {
     fn clone(&self) -> Self {
-        self.chan.lock().senders += 1;
+        self.chan.senders.fetch_add(1, Ordering::Relaxed);
         Self {
             chan: Arc::clone(&self.chan),
         }
@@ -321,13 +340,15 @@ impl Clone for OutboundSender {
 }
 impl Drop for OutboundSender {
     fn drop(&mut self) {
-        let last = {
-            let mut inner = self.chan.lock();
-            inner.senders -= 1;
-            inner.senders == 0 && std::mem::replace(&mut inner.wait, CONSUMER_RUNNING) != 0
-        };
-        if last {
-            self.chan.notify.notify_one();
+        if self.chan.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let wake = {
+                let mut inner = self.chan.lock();
+                self.chan.senders.load(Ordering::Acquire) == 0
+                    && std::mem::replace(&mut inner.wait, CONSUMER_RUNNING) != 0
+            };
+            if wake {
+                self.chan.notify.notify_one();
+            }
         }
     }
 }
@@ -335,8 +356,9 @@ impl Drop for OutboundSender {
 #[derive(Debug)]
 pub struct OutboundReceiver {
     chan: Arc<Chan>,
-    /// Messages already moved out of the shared queue, oldest first.
-    local: VecDeque<Outbound>,
+    /// Messages already swapped out of the shared queue, oldest first, consumed via `local_head`.
+    local: Vec<Outbound>,
+    local_head: usize,
 }
 impl Drop for OutboundReceiver {
     fn drop(&mut self) {
@@ -352,10 +374,15 @@ fn outbound_size(msg: &Outbound) -> usize {
     match msg {
         Outbound::Packet(body) => body.len(),
         Outbound::Batch(packets) => packets.iter().map(|body| body.len()).sum(),
+        Outbound::SharedPacketBatch(packets) => packets.iter().map(|body| body.len()).sum(),
         Outbound::SharedFrame(shared) => shared.raw.len(),
         Outbound::SharedBatch(frames) => frames.iter().map(|f| f.raw.len()).sum(),
         Outbound::FramedBytes(bytes) => bytes.len(),
         Outbound::SharedFramedBytes(bytes) => bytes.len(),
+        Outbound::SharedFramedBatch(chunks) => chunks.iter().map(|b| b.len()).sum(),
+        Outbound::SharedFramedExclude {
+            bytes, skip_len, ..
+        } => bytes.len().saturating_sub(*skip_len as usize),
         Outbound::Disconnect(_) | Outbound::Overflow => 0,
     }
 }
@@ -368,12 +395,13 @@ impl OutboundSender {
             inner: Mutex::new(Inner {
                 queue: Vec::new(),
                 bytes: 0,
-                senders: 1,
                 receiver_alive: true,
                 wait: CONSUMER_RUNNING,
             }),
+            senders: AtomicUsize::new(1),
             notify: Notify::new(),
             overflow: AtomicBool::new(false),
+            has_items: AtomicBool::new(false),
         });
         (
             Self {
@@ -381,7 +409,8 @@ impl OutboundSender {
             },
             OutboundReceiver {
                 chan,
-                local: VecDeque::new(),
+                local: Vec::new(),
+                local_head: 0,
             },
         )
     }
@@ -404,6 +433,7 @@ impl OutboundSender {
             let first = !chan.overflow.swap(true, Ordering::AcqRel);
             let wake = first && {
                 inner.queue.push(Outbound::Overflow);
+                chan.has_items.store(true, Ordering::Release);
                 std::mem::replace(&mut inner.wait, CONSUMER_RUNNING) != CONSUMER_RUNNING
             };
             drop(inner);
@@ -414,6 +444,7 @@ impl OutboundSender {
         }
         inner.bytes += size;
         inner.queue.push(msg);
+        chan.has_items.store(true, Ordering::Release);
         let wake = match inner.wait {
             CONSUMER_RUNNING => false,
             CONSUMER_WAIT_URGENT if !urgent => false,
@@ -445,15 +476,26 @@ enum Poll {
     Wait,
 }
 impl OutboundReceiver {
-    /// Moves everything producers queued into `local`, refunding the whole byte budget. With
-    /// `park` set, an empty queue also registers the consumer for a wake-up under the same lock.
+    /// Swaps everything producers queued into `local` in O(1), refunding the whole byte budget.
+    /// With `park` set, an empty queue also registers the consumer for a wake-up under the same
+    /// lock. Non-blocking `try_recv` (`park == CONSUMER_RUNNING`) skips the mutex completely when
+    /// `has_items` is false.
     fn poll(&mut self, park: u8) -> Poll {
-        if let Some(msg) = self.local.pop_front() {
+        if self.local_head < self.local.len() {
+            let msg = std::mem::replace(&mut self.local[self.local_head], Outbound::Overflow);
+            self.local_head += 1;
+            if self.local_head == self.local.len() {
+                self.local.clear();
+                self.local_head = 0;
+            }
             return Poll::Message(msg);
+        }
+        if park == CONSUMER_RUNNING && !self.chan.has_items.load(Ordering::Acquire) {
+            return Poll::Wait;
         }
         let mut inner = self.chan.lock();
         if inner.queue.is_empty() {
-            if inner.senders == 0 {
+            if self.chan.senders.load(Ordering::Acquire) == 0 {
                 return Poll::Closed;
             }
             if park != CONSUMER_RUNNING {
@@ -463,12 +505,16 @@ impl OutboundReceiver {
         }
         inner.bytes = 0;
         inner.wait = CONSUMER_RUNNING;
-        self.local.extend(inner.queue.drain(..));
+        self.chan.has_items.store(false, Ordering::Release);
+        std::mem::swap(&mut self.local, &mut inner.queue);
         drop(inner);
-        match self.local.pop_front() {
-            Some(msg) => Poll::Message(msg),
-            None => Poll::Wait,
+        let msg = std::mem::replace(&mut self.local[0], Outbound::Overflow);
+        self.local_head = 1;
+        if self.local_head == self.local.len() {
+            self.local.clear();
+            self.local_head = 0;
         }
+        Poll::Message(msg)
     }
     pub async fn recv(&mut self) -> Option<Outbound> {
         loop {
@@ -517,8 +563,10 @@ impl OutboundReceiver {
     /// Drop every queued packet and refund its budget. Used once the connection is closing.
     pub fn discard(&mut self) {
         self.local.clear();
+        self.local_head = 0;
         let mut inner = self.chan.lock();
         inner.bytes = 0;
+        self.chan.has_items.store(false, Ordering::Release);
         let queue = std::mem::take(&mut inner.queue);
         drop(inner);
         drop(queue);
@@ -527,6 +575,11 @@ impl OutboundReceiver {
 pub fn decode_play(data: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> {
     let mut b = data;
     let id = VarInt::decode(&mut b)?.0;
+    decode_play_after_id(id, b)
+}
+
+/// Decodes a play packet body when the caller already read its packet id.
+pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> {
     Ok(match id {
         0 => Some(ServerboundPlay::Confirm(ConfirmTeleport::decode(&mut b)?)),
         6 => Some(ServerboundPlay::ChatAck(ServerboundChatAck::decode(

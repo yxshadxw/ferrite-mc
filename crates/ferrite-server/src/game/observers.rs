@@ -35,9 +35,15 @@ pub fn next_epoch() -> u64 {
 pub struct LoadedChunks {
     set: FxSet<(i32, i32)>,
     epoch: u64,
+    /// Chunks added/removed since the last `clear_delta`; `delta_overflow` falls back to full scan.
+    delta_added: Vec<(i32, i32)>,
+    delta_removed: Vec<(i32, i32)>,
+    delta_overflow: bool,
 }
 
 impl LoadedChunks {
+    const DELTA_CAP: usize = 128;
+
     pub fn set(&self) -> &FxSet<(i32, i32)> {
         &self.set
     }
@@ -49,10 +55,33 @@ impl LoadedChunks {
         self.epoch
     }
 
+    /// Returns `(added, removed)` since the last `clear_delta`, or `None` if a bulk clear/take or
+    /// overflow occurred and the caller should rescan `set()`.
+    pub fn delta(&self) -> Option<ferrite_entity::tracker::ChunkDelta<'_>> {
+        if self.delta_overflow {
+            None
+        } else {
+            Some((&self.delta_added, &self.delta_removed))
+        }
+    }
+
+    pub fn clear_delta(&mut self) {
+        self.delta_added.clear();
+        self.delta_removed.clear();
+        self.delta_overflow = false;
+    }
+
     pub fn insert(&mut self, chunk: (i32, i32)) -> bool {
         let added = self.set.insert(chunk);
         if added {
             self.epoch = next_epoch();
+            if !self.delta_overflow {
+                if self.delta_added.len() < Self::DELTA_CAP {
+                    self.delta_added.push(chunk);
+                } else {
+                    self.delta_overflow = true;
+                }
+            }
         }
         added
     }
@@ -61,6 +90,13 @@ impl LoadedChunks {
         let removed = self.set.remove(chunk);
         if removed {
             self.epoch = next_epoch();
+            if !self.delta_overflow {
+                if self.delta_removed.len() < Self::DELTA_CAP {
+                    self.delta_removed.push(*chunk);
+                } else {
+                    self.delta_overflow = true;
+                }
+            }
         }
         removed
     }
@@ -68,6 +104,7 @@ impl LoadedChunks {
     pub fn clear(&mut self) {
         if !self.set.is_empty() {
             self.epoch = next_epoch();
+            self.delta_overflow = true;
         }
         self.set.clear();
     }
@@ -75,6 +112,7 @@ impl LoadedChunks {
     /// Empties the set and returns its chunks.
     pub fn take(&mut self) -> FxSet<(i32, i32)> {
         self.epoch = next_epoch();
+        self.delta_overflow = true;
         std::mem::take(&mut self.set)
     }
 }
@@ -90,13 +128,13 @@ impl Deref for LoadedChunks {
 /// the per-player map; every write is a method so the index cannot drift.
 #[derive(Default)]
 pub struct ChunkObservers {
-    players: HashMap<Uuid, ObserverEntry>,
+    players: FxMap<Uuid, ObserverEntry>,
     epochs: FxMap<Uuid, u64>,
     by_chunk: FxMap<(WorldId, (i32, i32)), Vec<Uuid>>,
 }
 
 impl Deref for ChunkObservers {
-    type Target = HashMap<Uuid, ObserverEntry>;
+    type Target = FxMap<Uuid, ObserverEntry>;
     fn deref(&self) -> &Self::Target {
         &self.players
     }

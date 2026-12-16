@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["crates/target"]
 
 [workspace.package]
-version = "1.2.7"
+version = "1.2.13"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -35,6 +35,9 @@ lto = "fat"
 codegen-units = 1
 panic = "unwind"
 
+[profile.dev]
+debug = "line-tables-only"
+
 # Fast rebuilds of an optimized server for local testing; never ship or benchmark it.
 [profile.release-dev]
 inherits = "release"
@@ -44,6 +47,7 @@ incremental = true
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 [profile.dev.package.ferrite-light]
 opt-level = 2

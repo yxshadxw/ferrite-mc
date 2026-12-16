@@ -563,13 +563,13 @@ impl BlockWorld for super::anvil::AnvilChunkSource {
     }
 }
 
-impl BlockWorld for super::fluid::RegionFluidWorld<'_> {
+impl<H: std::hash::BuildHasher> BlockWorld for super::fluid::RegionFluidWorld<'_, H> {
     fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         u16::try_from(ferrite_fluid::FluidWorld::block(self, x, y, z)).ok()
     }
 }
 
-impl NeighborWorld for super::fluid::RegionFluidWorld<'_> {
+impl<H: std::hash::BuildHasher> NeighborWorld for super::fluid::RegionFluidWorld<'_, H> {
     fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
         ferrite_fluid::FluidWorld::set_block(self, x, y, z, u32::from(state));
     }

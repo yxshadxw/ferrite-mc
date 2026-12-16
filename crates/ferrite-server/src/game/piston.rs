@@ -82,7 +82,7 @@ pub trait PistonWorld {
     fn has_block_entity(&self, pos: [i32; 3]) -> bool;
 }
 
-impl PistonWorld for super::fluid::RegionFluidWorld<'_> {
+impl<H: std::hash::BuildHasher> PistonWorld for super::fluid::RegionFluidWorld<'_, H> {
     fn block(&self, pos: [i32; 3]) -> Option<u16> {
         super::redstone::RedstoneWorld::block(self, pos)
     }

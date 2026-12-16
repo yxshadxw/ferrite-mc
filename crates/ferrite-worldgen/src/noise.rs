@@ -30,74 +30,43 @@ fn smoothstep(t: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
-/// `v.floor()` for coordinate values that fit in `i32` (every wrapped noise coordinate does).
-/// A truncating cast plus a fixup avoids the out-of-line `floor` call the baseline x86-64
-/// target emits; out-of-range values keep the precise path.
+/// Truncation toward zero for wrapped noise coordinates (always in `i32` range).
+/// The SSE2 intrinsic avoids the saturating-conversion checks Rust's `as i32` emits on a
+/// baseline x86-64 target.
 #[inline(always)]
-fn floor_i(v: f64) -> i32 {
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        target_arch = "aarch64"
-    ))]
+fn trunc_i32(v: f64) -> i32 {
+    #[cfg(target_arch = "x86_64")]
     {
-        // Hardware `vroundsd` / `frintm`: single branchless instruction.
-        return v.floor() as i32;
+        // SAFETY: SSE2 is baseline on x86_64; callers guarantee `v` fits in `i32`.
+        return unsafe { core::arch::x86_64::_mm_cvttsd_si32(core::arch::x86_64::_mm_set_sd(v)) };
     }
     #[allow(unreachable_code)]
-    if v.abs() < 2_147_483_648.0 {
-        let i = v as i32;
-        if v - f64::from(i) < 0.0 { i - 1 } else { i }
-    } else {
-        v.floor() as i32
+    {
+        v as i32
     }
+}
+
+/// `v.floor()` for coordinate values that fit in `i32` (every wrapped noise coordinate does).
+/// A truncating fixup avoids the out-of-line `floor` call the baseline x86-64 target emits.
+#[inline(always)]
+fn floor_i(v: f64) -> i32 {
+    let i = trunc_i32(v);
+    i - i32::from(v - f64::from(i) < 0.0)
 }
 
 /// [`floor_i`] for the fractional part: returns `(floor, v - floor)`.
 #[inline(always)]
 fn floor_split(v: f64) -> (i32, f64) {
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        target_arch = "aarch64"
-    ))]
-    {
-        let f = v.floor();
-        return (f as i32, v - f);
-    }
-    #[allow(unreachable_code)]
-    if v.abs() < 2_147_483_648.0 {
-        let mut i = v as i32;
-        let mut f = v - f64::from(i);
-        if f < 0.0 {
-            i -= 1;
-            f += 1.0;
-        }
-        (i, f)
-    } else {
-        let f = v.floor();
-        (f as i32, v - f)
-    }
+    let i = trunc_i32(v);
+    let frac = v - f64::from(i);
+    let neg = i32::from(frac < 0.0);
+    (i - neg, frac + f64::from(neg))
 }
 
 #[inline(always)]
 fn floor_f(v: f64) -> f64 {
-    #[cfg(any(
-        all(target_arch = "x86_64", target_feature = "sse4.1"),
-        target_arch = "aarch64"
-    ))]
-    {
-        return v.floor();
-    }
-    #[allow(unreachable_code)]
-    if v.abs() < 2_147_483_648.0 {
-        let i = v as i32;
-        if v - f64::from(i) < 0.0 {
-            f64::from(i - 1)
-        } else {
-            f64::from(i)
-        }
-    } else {
-        v.floor()
-    }
+    let i = trunc_i32(v);
+    f64::from(i - i32::from(v - f64::from(i) < 0.0))
 }
 
 /// Bit-exact IEEE-754 trilinear interpolation: evaluates all 4 X-lerps in a single AVX2 `__m256d`
@@ -597,6 +566,25 @@ impl PerlinNoise {
 
     /// Evaluates 4 X-coordinates at `y = 0.0` and shared `z` simultaneously using AVX2 when available.
     pub fn get_value_2d_4x(&self, xs: [f64; 4], z: f64) -> [f64; 4] {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut acc = [0.0f64; 4];
+            for (noise, input_factor, scale) in &self.active {
+                let nxs = [
+                    wrap(xs[0] * input_factor),
+                    wrap(xs[1] * input_factor),
+                    wrap(xs[2] * input_factor),
+                    wrap(xs[3] * input_factor),
+                ];
+                let nz = wrap(z * input_factor);
+                // SAFETY: AVX2 support verified once above for all octaves.
+                let samples = unsafe { noise.sample_2d_xz_4x_avx2(nxs, nz) };
+                for i in 0..4 {
+                    acc[i] += samples[i] * scale;
+                }
+            }
+            return acc;
+        }
         let mut acc = [0.0f64; 4];
         for (noise, input_factor, scale) in &self.active {
             let nxs = [
@@ -1049,6 +1037,14 @@ impl std::fmt::Debug for FloatBlended {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+type XzBlocks<'a> = (
+    &'a [[i32; 8]],
+    &'a [[i32; 8]],
+    &'a [[f32; 8]],
+    &'a [[f32; 8]],
+);
+
 impl FloatBlended {
     fn new<R: NoiseRandom>(
         rng: &mut R,
@@ -1080,6 +1076,11 @@ impl FloatBlended {
     }
 
     fn stack(layers: &[FloatPerlin], smear: f64, value_factor: f64, x: f64, y: f64, z: f64) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if layers.len() >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above.
+            return unsafe { Self::stack_avx2(layers, smear, value_factor, x, y, z) };
+        }
         let octaves = layers.len();
         let mut factor = 1.0f64;
         let mut vf = value_factor / (2.0f64.powi(octaves as i32) - 1.0);
@@ -1093,7 +1094,318 @@ impl FloatBlended {
         value
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stack_avx2(
+        layers: &[FloatPerlin],
+        smear: f64,
+        value_factor: f64,
+        x: f64,
+        y: f64,
+        z: f64,
+    ) -> f32 {
+        let octaves = layers.len();
+        let mut factor = 1.0f64;
+        let mut vf = value_factor / (2.0f64.powi(octaves as i32) - 1.0);
+        let mut value = 0.0f32;
+        let mut idx = 0usize;
+        while idx + 8 <= octaves {
+            let mut fx = [0i32; 8];
+            let mut fy = [0i32; 8];
+            let mut fz = [0i32; 8];
+            let mut rx = [0.0f32; 8];
+            let mut ry_smeared = [0.0f32; 8];
+            let mut rz = [0.0f32; 8];
+            let mut orig_ry = [0.0f32; 8];
+            let mut vfs = [0.0f32; 8];
+            let mut ptrs = [&layers[idx]; 8];
+            for lane in 0..8 {
+                let layer = &layers[idx + lane];
+                ptrs[lane] = layer;
+                let xi = x * factor;
+                let yi = y * factor;
+                let zi = z * factor;
+                let fudge_y_scale = smear * factor;
+                let wx = FloatPerlin::wrap(xi) + layer.offset[0];
+                let wy = FloatPerlin::wrap(yi) + layer.offset[1];
+                let wz = FloatPerlin::wrap(zi) + layer.offset[2];
+                let fx_f = floor_f(wx);
+                let fy_f = floor_f(wy);
+                let fz_f = floor_f(wz);
+                fx[lane] = fx_f as i32;
+                fy[lane] = fy_f as i32;
+                fz[lane] = fz_f as i32;
+                let ry64 = wy - fy_f;
+                rx[lane] = (wx - fx_f) as f32;
+                rz[lane] = (wz - fz_f) as f32;
+                let limit = if yi >= 0.0 && yi < ry64 { yi } else { ry64 };
+                let fudge = (limit / fudge_y_scale + f64::from(1.0e-7f32)).floor() * fudge_y_scale;
+                ry_smeared[lane] = (ry64 - fudge) as f32;
+                orig_ry[lane] = ry64 as f32;
+                vfs[lane] = vf as f32;
+                factor *= 0.5;
+                vf *= 2.0;
+            }
+            let vals = unsafe {
+                FloatPerlin::sample_and_lerp_8x_avx2(
+                    &ptrs,
+                    &fx,
+                    &fy,
+                    &fz,
+                    &rx,
+                    &ry_smeared,
+                    &rz,
+                    &orig_ry,
+                )
+            };
+            for lane in 0..8 {
+                value += vfs[lane] * vals[lane];
+            }
+            idx += 8;
+        }
+        while idx < octaves {
+            value += (vf as f32)
+                * layers[idx].get_smeared(x * factor, y * factor, z * factor, smear * factor);
+            factor *= 0.5;
+            vf *= 2.0;
+            idx += 1;
+        }
+        value
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn prep_xz_block(
+        layers: &[FloatPerlin],
+        x: f64,
+        z: f64,
+        factor: &mut f64,
+    ) -> ([i32; 8], [i32; 8], [f32; 8], [f32; 8]) {
+        let mut fx = [0i32; 8];
+        let mut fz = [0i32; 8];
+        let mut rx = [0.0f32; 8];
+        let mut rz = [0.0f32; 8];
+        for lane in 0..8 {
+            let layer = &layers[lane];
+            let wx = FloatPerlin::wrap(x * *factor) + layer.offset[0];
+            let wz = FloatPerlin::wrap(z * *factor) + layer.offset[2];
+            let fx_f = floor_f(wx);
+            let fz_f = floor_f(wz);
+            fx[lane] = fx_f as i32;
+            fz[lane] = fz_f as i32;
+            rx[lane] = (wx - fx_f) as f32;
+            rz[lane] = (wz - fz_f) as f32;
+            *factor *= 0.5;
+        }
+        (fx, fz, rx, rz)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stack_avx2_with_xz(
+        layers: &[FloatPerlin],
+        smear: f64,
+        value_factor: f64,
+        y: f64,
+        xz: XzBlocks<'_>,
+    ) -> f32 {
+        let (fx_blocks, fz_blocks, rx_blocks, rz_blocks) = xz;
+        let octaves = layers.len();
+        let mut factor = 1.0f64;
+        let mut vf = value_factor / (2.0f64.powi(octaves as i32) - 1.0);
+        let mut value = 0.0f32;
+        for (bi, chunk) in layers.as_chunks::<8>().0.iter().enumerate() {
+            let mut fy = [0i32; 8];
+            let mut ry_smeared = [0.0f32; 8];
+            let mut orig_ry = [0.0f32; 8];
+            let mut vfs = [0.0f32; 8];
+            let ptrs = [
+                &chunk[0], &chunk[1], &chunk[2], &chunk[3], &chunk[4], &chunk[5], &chunk[6],
+                &chunk[7],
+            ];
+            for lane in 0..8 {
+                let layer = ptrs[lane];
+                let yi = y * factor;
+                let fudge_y_scale = smear * factor;
+                let wy = FloatPerlin::wrap(yi) + layer.offset[1];
+                let fy_f = floor_f(wy);
+                fy[lane] = fy_f as i32;
+                let ry64 = wy - fy_f;
+                let limit = if yi >= 0.0 && yi < ry64 { yi } else { ry64 };
+                let fudge = (limit / fudge_y_scale + f64::from(1.0e-7f32)).floor() * fudge_y_scale;
+                ry_smeared[lane] = (ry64 - fudge) as f32;
+                orig_ry[lane] = ry64 as f32;
+                vfs[lane] = vf as f32;
+                factor *= 0.5;
+                vf *= 2.0;
+            }
+            let vals = unsafe {
+                FloatPerlin::sample_and_lerp_8x_avx2(
+                    &ptrs,
+                    &fx_blocks[bi],
+                    &fy,
+                    &fz_blocks[bi],
+                    &rx_blocks[bi],
+                    &ry_smeared,
+                    &rz_blocks[bi],
+                    &orig_ry,
+                )
+            };
+            for lane in 0..8 {
+                value += vfs[lane] * vals[lane];
+            }
+        }
+        value
+    }
+
     fn sample(&self, bx: i32, by: i32, bz: i32) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.main.len() == 8
+            && self.min.len() == 16
+            && self.max.len() == 16
+            && std::arch::is_x86_feature_detected!("avx2")
+        {
+            #[derive(Clone, Copy)]
+            struct FloatColCache {
+                ptr: usize,
+                bx: i32,
+                bz: i32,
+                main_fx: [[i32; 8]; 1],
+                main_fz: [[i32; 8]; 1],
+                main_rx: [[f32; 8]; 1],
+                main_rz: [[f32; 8]; 1],
+                min_fx: [[i32; 8]; 2],
+                min_fz: [[i32; 8]; 2],
+                min_rx: [[f32; 8]; 2],
+                min_rz: [[f32; 8]; 2],
+                max_fx: [[i32; 8]; 2],
+                max_fz: [[i32; 8]; 2],
+                max_rx: [[f32; 8]; 2],
+                max_rz: [[f32; 8]; 2],
+            }
+            thread_local! {
+                static FLOAT_COL_CACHE: std::cell::RefCell<FloatColCache> = const {
+                    std::cell::RefCell::new(FloatColCache {
+                        ptr: 0,
+                        bx: i32::MIN,
+                        bz: i32::MIN,
+                        main_fx: [[0; 8]; 1],
+                        main_fz: [[0; 8]; 1],
+                        main_rx: [[0.0; 8]; 1],
+                        main_rz: [[0.0; 8]; 1],
+                        min_fx: [[0; 8]; 2],
+                        min_fz: [[0; 8]; 2],
+                        min_rx: [[0.0; 8]; 2],
+                        min_rz: [[0.0; 8]; 2],
+                        max_fx: [[0; 8]; 2],
+                        max_fz: [[0; 8]; 2],
+                        max_rx: [[0.0; 8]; 2],
+                        max_rz: [[0.0; 8]; 2],
+                    })
+                };
+            }
+            let self_ptr = self as *const Self as usize;
+            let y = f64::from(by);
+            return FLOAT_COL_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.ptr != self_ptr || cache.bx != bx || cache.bz != bz {
+                    cache.ptr = self_ptr;
+                    cache.bx = bx;
+                    cache.bz = bz;
+                    let (x, z) = (f64::from(bx), f64::from(bz));
+                    let mut f_main = 1.0f64;
+                    let (fx0, fz0, rx0, rz0) = Self::prep_xz_block(
+                        &self.main,
+                        x * self.xz_main,
+                        z * self.xz_main,
+                        &mut f_main,
+                    );
+                    cache.main_fx[0] = fx0;
+                    cache.main_fz[0] = fz0;
+                    cache.main_rx[0] = rx0;
+                    cache.main_rz[0] = rz0;
+
+                    let (lx, lz) = (x * self.xz_mult, z * self.xz_mult);
+                    let mut f_min = 1.0f64;
+                    let (fx0, fz0, rx0, rz0) =
+                        Self::prep_xz_block(&self.min[..8], lx, lz, &mut f_min);
+                    let (fx1, fz1, rx1, rz1) =
+                        Self::prep_xz_block(&self.min[8..16], lx, lz, &mut f_min);
+                    cache.min_fx = [fx0, fx1];
+                    cache.min_fz = [fz0, fz1];
+                    cache.min_rx = [rx0, rx1];
+                    cache.min_rz = [rz0, rz1];
+
+                    let mut f_max = 1.0f64;
+                    let (fx0, fz0, rx0, rz0) =
+                        Self::prep_xz_block(&self.max[..8], lx, lz, &mut f_max);
+                    let (fx1, fz1, rx1, rz1) =
+                        Self::prep_xz_block(&self.max[8..16], lx, lz, &mut f_max);
+                    cache.max_fx = [fx0, fx1];
+                    cache.max_fz = [fz0, fz1];
+                    cache.max_rx = [rx0, rx1];
+                    cache.max_rz = [rz0, rz1];
+                }
+                // SAFETY: AVX2 support verified above.
+                let main = unsafe {
+                    Self::stack_avx2_with_xz(
+                        &self.main,
+                        self.main_smear,
+                        12.75,
+                        y * self.y_main,
+                        (
+                            &cache.main_fx,
+                            &cache.main_fz,
+                            &cache.main_rx,
+                            &cache.main_rz,
+                        ),
+                    )
+                };
+                let alpha = (main + 0.5f32).clamp(0.0, 1.0);
+                let y_lim = y * self.y_mult;
+                let vf_lim = f64::from(0.999_984_74_f32);
+                if alpha == 0.0 {
+                    unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.min,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.min_fx, &cache.min_fz, &cache.min_rx, &cache.min_rz),
+                        )
+                    }
+                } else if alpha == 1.0 {
+                    unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.max,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.max_fx, &cache.max_fz, &cache.max_rx, &cache.max_rz),
+                        )
+                    }
+                } else {
+                    let a = unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.min,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.min_fx, &cache.min_fz, &cache.min_rx, &cache.min_rz),
+                        )
+                    };
+                    let b = unsafe {
+                        Self::stack_avx2_with_xz(
+                            &self.max,
+                            self.limit_smear,
+                            vf_lim,
+                            y_lim,
+                            (&cache.max_fx, &cache.max_fz, &cache.max_rx, &cache.max_rz),
+                        )
+                    };
+                    a + alpha * (b - a)
+                }
+            });
+        }
         let (x, y, z) = (f64::from(bx), f64::from(by), f64::from(bz));
         let main = Self::stack(
             &self.main,
@@ -1324,23 +1636,23 @@ mod wide_sample_tests {
 /// Perlin's 16 gradient vectors. Stored as floats: every value is exactly -1, 0 or 1, so
 /// `FloatPerlin::grad_dot` skips an integer-to-float conversion per axis on the hottest path in
 /// worldgen.
-const GRADIENTS: [[f32; 3]; 16] = [
-    [1.0, 1.0, 0.0],
-    [-1.0, 1.0, 0.0],
-    [1.0, -1.0, 0.0],
-    [-1.0, -1.0, 0.0],
-    [1.0, 0.0, 1.0],
-    [-1.0, 0.0, 1.0],
-    [1.0, 0.0, -1.0],
-    [-1.0, 0.0, -1.0],
-    [0.0, 1.0, 1.0],
-    [0.0, -1.0, 1.0],
-    [0.0, 1.0, -1.0],
-    [0.0, -1.0, -1.0],
-    [1.0, 1.0, 0.0],
-    [0.0, -1.0, 1.0],
-    [-1.0, 1.0, 0.0],
-    [0.0, -1.0, -1.0],
+const GRADIENTS: [[f32; 4]; 16] = [
+    [1.0, 1.0, 0.0, 0.0],
+    [-1.0, 1.0, 0.0, 0.0],
+    [1.0, -1.0, 0.0, 0.0],
+    [-1.0, -1.0, 0.0, 0.0],
+    [1.0, 0.0, 1.0, 0.0],
+    [-1.0, 0.0, 1.0, 0.0],
+    [1.0, 0.0, -1.0, 0.0],
+    [-1.0, 0.0, -1.0, 0.0],
+    [0.0, 1.0, 1.0, 0.0],
+    [0.0, -1.0, 1.0, 0.0],
+    [0.0, 1.0, -1.0, 0.0],
+    [0.0, -1.0, -1.0, 0.0],
+    [1.0, 1.0, 0.0, 0.0],
+    [0.0, -1.0, 1.0, 0.0],
+    [-1.0, 1.0, 0.0, 0.0],
+    [0.0, -1.0, -1.0, 0.0],
 ];
 
 /// 26.3's `PerlinNoise`: float arithmetic around a double random origin.
@@ -1367,10 +1679,12 @@ impl FloatPerlin {
         Self { perms, offset }
     }
 
+    #[inline(always)]
     fn permute(&self, x: i32) -> i32 {
         i32::from(self.perms[(x & 0xFF) as usize])
     }
 
+    #[inline(always)]
     fn wrap(x: f64) -> f64 {
         let half = f64::from_bits(16_777_216.0f64.to_bits() - 1);
         if x >= -half && x < half {
@@ -1380,9 +1694,99 @@ impl FloatPerlin {
         }
     }
 
+    #[inline(always)]
     fn grad_dot(hash: i32, x: f32, y: f32, z: f32) -> f32 {
         let g = GRADIENTS[(hash & 15) as usize];
         g[0] * x + g[1] * y + g[2] * z
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample_and_lerp_8x_avx2(
+        layers: &[&FloatPerlin; 8],
+        fx: &[i32; 8],
+        fy: &[i32; 8],
+        fz: &[i32; 8],
+        rx: &[f32; 8],
+        ry: &[f32; 8],
+        rz: &[f32; 8],
+        orig_ry: &[f32; 8],
+    ) -> [f32; 8] {
+        use core::arch::x86_64::*;
+
+        let mut d000 = [0.0f32; 8];
+        let mut d100 = [0.0f32; 8];
+        let mut d010 = [0.0f32; 8];
+        let mut d110 = [0.0f32; 8];
+        let mut d001 = [0.0f32; 8];
+        let mut d101 = [0.0f32; 8];
+        let mut d011 = [0.0f32; 8];
+        let mut d111 = [0.0f32; 8];
+
+        for lane in 0..8 {
+            let p = layers[lane];
+            let lfx = fx[lane];
+            let lfy = fy[lane];
+            let lfz = fz[lane];
+            let lrx = rx[lane];
+            let lry = ry[lane];
+            let lrz = rz[lane];
+            let x0 = p.permute(lfx);
+            let x1 = p.permute(lfx + 1);
+            let xy00 = p.permute(x0 + lfy);
+            let xy01 = p.permute(x0 + lfy + 1);
+            let xy10 = p.permute(x1 + lfy);
+            let xy11 = p.permute(x1 + lfy + 1);
+            let lrx1 = lrx - 1.0;
+            let lry1 = lry - 1.0;
+            let lrz1 = lrz - 1.0;
+            d000[lane] = Self::grad_dot(p.permute(xy00 + lfz), lrx, lry, lrz);
+            d100[lane] = Self::grad_dot(p.permute(xy10 + lfz), lrx1, lry, lrz);
+            d010[lane] = Self::grad_dot(p.permute(xy01 + lfz), lrx, lry1, lrz);
+            d110[lane] = Self::grad_dot(p.permute(xy11 + lfz), lrx1, lry1, lrz);
+            d001[lane] = Self::grad_dot(p.permute(xy00 + lfz + 1), lrx, lry, lrz1);
+            d101[lane] = Self::grad_dot(p.permute(xy10 + lfz + 1), lrx1, lry, lrz1);
+            d011[lane] = Self::grad_dot(p.permute(xy01 + lfz + 1), lrx, lry1, lrz1);
+            d111[lane] = Self::grad_dot(p.permute(xy11 + lfz + 1), lrx1, lry1, lrz1);
+        }
+
+        let c6 = _mm256_set1_ps(6.0);
+        let c15 = _mm256_set1_ps(15.0);
+        let c10 = _mm256_set1_ps(10.0);
+        let smooth8 = |t: __m256| -> __m256 {
+            let t2 = _mm256_mul_ps(t, t);
+            let t3 = _mm256_mul_ps(t2, t);
+            let inner = _mm256_add_ps(
+                _mm256_mul_ps(t, _mm256_sub_ps(_mm256_mul_ps(t, c6), c15)),
+                c10,
+            );
+            _mm256_mul_ps(t3, inner)
+        };
+        let lerp8 = |a: __m256, p0: __m256, p1: __m256| -> __m256 {
+            _mm256_add_ps(p0, _mm256_mul_ps(a, _mm256_sub_ps(p1, p0)))
+        };
+
+        let ax_v = smooth8(unsafe { _mm256_loadu_ps(rx.as_ptr()) });
+        let ay_v = smooth8(unsafe { _mm256_loadu_ps(orig_ry.as_ptr()) });
+        let az_v = smooth8(unsafe { _mm256_loadu_ps(rz.as_ptr()) });
+
+        let v000 = unsafe { _mm256_loadu_ps(d000.as_ptr()) };
+        let v100 = unsafe { _mm256_loadu_ps(d100.as_ptr()) };
+        let v010 = unsafe { _mm256_loadu_ps(d010.as_ptr()) };
+        let v110 = unsafe { _mm256_loadu_ps(d110.as_ptr()) };
+        let v001 = unsafe { _mm256_loadu_ps(d001.as_ptr()) };
+        let v101 = unsafe { _mm256_loadu_ps(d101.as_ptr()) };
+        let v011 = unsafe { _mm256_loadu_ps(d011.as_ptr()) };
+        let v111 = unsafe { _mm256_loadu_ps(d111.as_ptr()) };
+
+        let x0 = lerp8(ay_v, lerp8(ax_v, v000, v100), lerp8(ax_v, v010, v110));
+        let x1 = lerp8(ay_v, lerp8(ax_v, v001, v101), lerp8(ax_v, v011, v111));
+        let res = lerp8(az_v, x0, x1);
+        let mut out = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), res) };
+        out
     }
 
     fn get(&self, xi: f64, yi: f64, zi: f64) -> f32 {
@@ -1475,8 +1879,8 @@ impl FloatPerlin {
         use core::arch::x86_64::*;
 
         let y = Self::wrap(yi) + self.offset[1];
-        let fy = y.floor() as i32;
-        let ry = (y - f64::from(fy)) as f32;
+        let (fy, ry64) = floor_split(y);
+        let ry = ry64 as f32;
         let smooth_scalar = |t: f32| t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
         let ay_v = _mm256_set1_ps(smooth_scalar(ry));
 
@@ -1487,12 +1891,12 @@ impl FloatPerlin {
         for lane in 0..8 {
             let x = Self::wrap(xs[lane]) + self.offset[0];
             let z = Self::wrap(zs[lane]) + self.offset[2];
-            let fx = x.floor() as i32;
-            let fz = z.floor() as i32;
+            let (fx, rx64) = floor_split(x);
+            let (fz, rz64) = floor_split(z);
             fx_arr[lane] = fx;
             fz_arr[lane] = fz;
-            rx_arr[lane] = (x - f64::from(fx)) as f32;
-            rz_arr[lane] = (z - f64::from(fz)) as f32;
+            rx_arr[lane] = rx64 as f32;
+            rz_arr[lane] = rz64 as f32;
         }
 
         let mut d000 = [0.0f32; 8];
@@ -1715,9 +2119,63 @@ impl LegacyNetherNoise {
 
     /// `NoiseStack.get`: float accumulation over the layers.
     pub fn get(&self, x: f64, y: f64, z: f64) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.layers.len() >= 4 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified at runtime above.
+            return unsafe { self.get_avx2(x, y, z) };
+        }
         let mut value = 0.0f32;
         for (noise, frequency, amplitude) in &self.layers {
             value += amplitude * noise.0.get(x * frequency, y * frequency, z * frequency);
+        }
+        value
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn get_avx2(&self, x: f64, y: f64, z: f64) -> f32 {
+        let len = self.layers.len();
+        let mut value = 0.0f32;
+        let mut idx = 0usize;
+        while idx < len {
+            let chunk = (len - idx).min(8);
+            if chunk < 4 {
+                for (noise, frequency, amplitude) in &self.layers[idx..] {
+                    value += amplitude * noise.0.get(x * frequency, y * frequency, z * frequency);
+                }
+                break;
+            }
+            let mut fx = [0i32; 8];
+            let mut fy = [0i32; 8];
+            let mut fz = [0i32; 8];
+            let mut rx = [0.0f32; 8];
+            let mut ry = [0.0f32; 8];
+            let mut rz = [0.0f32; 8];
+            let mut ptrs = [&self.layers[idx].0.0; 8];
+            for lane in 0..chunk {
+                let (noise, frequency, _) = &self.layers[idx + lane];
+                let p = &noise.0;
+                ptrs[lane] = p;
+                let wx = FloatPerlin::wrap(x * frequency) + p.offset[0];
+                let wy = FloatPerlin::wrap(y * frequency) + p.offset[1];
+                let wz = FloatPerlin::wrap(z * frequency) + p.offset[2];
+                let fx_f = floor_f(wx);
+                let fy_f = floor_f(wy);
+                let fz_f = floor_f(wz);
+                fx[lane] = fx_f as i32;
+                fy[lane] = fy_f as i32;
+                fz[lane] = fz_f as i32;
+                rx[lane] = (wx - fx_f) as f32;
+                ry[lane] = (wy - fy_f) as f32;
+                rz[lane] = (wz - fz_f) as f32;
+            }
+            let vals = unsafe {
+                FloatPerlin::sample_and_lerp_8x_avx2(&ptrs, &fx, &fy, &fz, &rx, &ry, &rz, &ry)
+            };
+            for lane in 0..chunk {
+                value += self.layers[idx + lane].2 * vals[lane];
+            }
+            idx += chunk;
         }
         value
     }

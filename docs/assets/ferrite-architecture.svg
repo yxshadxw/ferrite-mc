@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="700" viewBox="0 0 1200 700" role="img" aria-label="Ferrite architecture: clients connect to ferrite-net, ferrite-server schedules regions in parallel, simulation crates run per region, and storage writes .fworld or Anvil">
+  <defs>
+    <radialGradient id="bg-glow" cx="86%" cy="0%" r="70%">
+      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#e11d48" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
+    </radialGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10z" fill="#52525b"/>
+    </marker>
+    <clipPath id="frame"><rect x="0.5" y="0.5" width="1199" height="699" rx="24"/></clipPath>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="699" rx="24" fill="#0a0a0b" stroke="#24242b"/>
+  <g clip-path="url(#frame)"><rect width="1200" height="700" fill="url(#bg-glow)"/></g>
+
+  <!-- Header -->
+  <text x="48" y="46" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
+        font-size="9.5" letter-spacing="1.8" fill="#7a7a85">ARCHITECTURE · v1.2.13</text>
+  <text x="48" y="82" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="28" font-weight="700" letter-spacing="-0.8" fill="#f4f4f5">How a tick moves through Ferrite</text>
+  <text x="1152" y="82" text-anchor="end" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="12.5" fill="#8b8b94">one static binary · protocol 777 · Rust edition 2024</text>
+
+  <!-- Clients -->
+  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+    <rect x="48" y="112" width="352" height="74" rx="14" fill="#141418" stroke="#2a2a31"/>
+    <text x="68" y="140" font-size="13.5" font-weight="600" fill="#f4f4f5">Minecraft Java 26.3 client</text>
+    <text x="68" y="161" font-size="11.5" fill="#8b8b94">protocol 777 · chunk streaming</text>
+
+    <rect x="424" y="112" width="352" height="74" rx="14" fill="#141418" stroke="#2a2a31"/>
+    <text x="444" y="140" font-size="13.5" font-weight="600" fill="#f4f4f5">Tauri 2 desktop app</text>
+    <text x="444" y="161" font-size="11.5" fill="#8b8b94">console · dashboard · players · world</text>
+
+    <rect x="800" y="112" width="352" height="74" rx="14" fill="#141418" stroke="#2a2a31"/>
+    <text x="820" y="140" font-size="13.5" font-weight="600" fill="#f4f4f5">RCON · console · HTTP</text>
+    <text x="820" y="161" font-size="11.5" fill="#8b8b94">commands · Prometheus /metrics · status</text>
+  </g>
+
+  <!-- Arrows: clients -> net -->
+  <g stroke="#52525b" stroke-width="1.4" marker-end="url(#arrow)">
+    <path d="M224 192v22"/>
+    <path d="M600 192v22"/>
+    <path d="M976 192v22"/>
+  </g>
+
+  <!-- ferrite-net -->
+  <rect x="48" y="224" width="1104" height="70" rx="16" fill="#141418" stroke="#3a3a44"/>
+  <text x="70" y="252" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
+        font-size="12" fill="#fb7185">ferrite-net</text>
+  <text x="70" y="274" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="12.5" fill="#c8c8d0">tokio connections · AES/CFB8 encryption · framing · SharedFrame chunk fan-out · login → configuration → play</text>
+
+  <path d="M600 300v22" stroke="#52525b" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <!-- ferrite-server -->
+  <rect x="48" y="332" width="1104" height="164" rx="18" fill="#121216" stroke="#3a3a44"/>
+  <text x="70" y="362" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
+        font-size="12" fill="#fb7185">ferrite-server</text>
+  <text x="70" y="382" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="12" fill="#8b8b94">world loop and region scheduler (Folia-style) — each region owns its chunks, entities, fluids and redstone</text>
+  <rect x="960" y="348" width="172" height="24" rx="999" fill="rgba(225,29,72,0.14)" stroke="rgba(225,29,72,0.38)"/>
+  <text x="1046" y="364" text-anchor="middle" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
+        font-size="10" fill="#fda4af">ticked in parallel</text>
+
+  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+    <rect x="72" y="400" width="336" height="76" rx="12" fill="#18181d" stroke="rgba(251,113,133,0.35)"/>
+    <text x="90" y="428" font-size="13" font-weight="600" fill="#f4f4f5">Region A</text>
+    <text x="90" y="449" font-size="11.5" fill="#8b8b94">tick · entities · block updates</text>
+
+    <rect x="428" y="400" width="336" height="76" rx="12" fill="#18181d" stroke="rgba(251,113,133,0.35)"/>
+    <text x="446" y="428" font-size="13" font-weight="600" fill="#f4f4f5">Region B</text>
+    <text x="446" y="449" font-size="11.5" fill="#8b8b94">tick · entities · block updates</text>
+
+    <rect x="784" y="400" width="336" height="76" rx="12" fill="#18181d" stroke="rgba(251,113,133,0.35)"/>
+    <text x="802" y="428" font-size="13" font-weight="600" fill="#f4f4f5">Region C</text>
+    <text x="802" y="449" font-size="11.5" fill="#8b8b94">tick · entities · block updates</text>
+  </g>
+
+  <path d="M600 500v22" stroke="#52525b" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <!-- Simulation + data crates -->
+  <g font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace" font-size="11.5" fill="#d8d8dd" text-anchor="middle">
+    <rect x="48" y="528" width="174" height="52" rx="12" fill="#141418" stroke="#2a2a31"/>
+    <text x="135" y="559">ferrite-protocol</text>
+    <rect x="234" y="528" width="174" height="52" rx="12" fill="#141418" stroke="#2a2a31"/>
+    <text x="321" y="559">ferrite-world</text>
+    <rect x="420" y="528" width="174" height="52" rx="12" fill="#141418" stroke="#2a2a31"/>
+    <text x="507" y="559">ferrite-entity</text>
+    <rect x="606" y="528" width="174" height="52" rx="12" fill="#141418" stroke="#2a2a31"/>
+    <text x="693" y="559">ferrite-inventory</text>
+    <rect x="792" y="528" width="174" height="52" rx="12" fill="#141418" stroke="#2a2a31"/>
+    <text x="879" y="559">ferrite-command</text>
+    <rect x="978" y="528" width="174" height="52" rx="12" fill="#141418" stroke="#2a2a31"/>
+    <text x="1065" y="559">ferrite-data</text>
+  </g>
+
+  <path d="M600 586v20" stroke="#52525b" stroke-width="1.4" marker-end="url(#arrow)"/>
+
+  <!-- Storage + vanilla data -->
+  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+    <rect x="48" y="614" width="536" height="58" rx="14" fill="#141418" stroke="#2a2a31"/>
+    <text x="70" y="640" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace" font-size="11.5" fill="#fb7185">.fworld v4</text>
+    <text x="70" y="659" font-size="11.5" fill="#8b8b94">zstd chunks · 0.15 ms cold load · incremental save</text>
+
+    <rect x="616" y="614" width="536" height="58" rx="14" fill="#141418" stroke="#2a2a31"/>
+    <text x="638" y="640" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace" font-size="11.5" fill="#fb7185">Anvil MCA + vanilla/</text>
+    <text x="638" y="659" font-size="11.5" fill="#8b8b94">two-way conversion · 26.3 data reports extracted locally</text>
+  </g>
+</svg>

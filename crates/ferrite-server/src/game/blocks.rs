@@ -1327,6 +1327,16 @@ impl ButtonTicks {
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.due.is_empty()
+    }
+
+    #[inline]
+    pub fn advance_clock(&mut self) {
+        self.clock = self.clock.wrapping_add(1);
+    }
+
     pub fn tick(
         &mut self,
         world: &mut impl super::neighbors::NeighborWorld,

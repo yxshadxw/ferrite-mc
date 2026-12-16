@@ -632,8 +632,17 @@ impl Vaults {
     /// How often loaded block entities are scanned for vaults no player has changed.
     const SCAN_INTERVAL: u32 = 20;
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.known.is_empty()
+    }
+
     /// Registers vaults from the loaded chunks this region holds. The scan runs once a second.
-    pub fn discover(&mut self, source: &AnvilChunkSource, held: &HashMap<ChunkPos, usize>) {
+    pub fn discover<H: std::hash::BuildHasher>(
+        &mut self,
+        source: &AnvilChunkSource,
+        held: &HashMap<ChunkPos, usize, H>,
+    ) {
         if self.scan_clock.is_multiple_of(Self::SCAN_INTERVAL)
             && let Some(type_id) = vault_type_id()
         {
@@ -647,11 +656,11 @@ impl Vaults {
     }
 
     /// Registers a vault placed or uncovered next to a changed block.
-    pub fn blocks_changed(
+    pub fn blocks_changed<H: std::hash::BuildHasher>(
         &mut self,
         source: &AnvilChunkSource,
         positions: &[[i32; 3]],
-        held: &HashMap<ChunkPos, usize>,
+        held: &HashMap<ChunkPos, usize, H>,
     ) {
         for &pos in positions {
             let [x, y, z] = pos;
@@ -666,11 +675,11 @@ impl Vaults {
 
     /// Ticks every known vault in a chunk this region holds, without entity reconciliation.
     #[cfg(test)]
-    pub fn tick(
+    pub fn tick<H: std::hash::BuildHasher>(
         &mut self,
         source: &AnvilChunkSource,
         players: &[VaultPlayer],
-        held: &HashMap<ChunkPos, usize>,
+        held: &HashMap<ChunkPos, usize, H>,
     ) -> Vec<VaultUpdate> {
         self.tick_with_delivered(
             source,
@@ -684,11 +693,11 @@ impl Vaults {
     /// Ticks every known vault in a chunk this region holds. Vaults whose block is gone are
     /// forgotten; a vault in an unloaded chunk keeps ticking once its chunk returns. Ledger
     /// entries whose token is already in the region's entity store are dropped without spawning.
-    pub fn tick_with_delivered(
+    pub fn tick_with_delivered<H: std::hash::BuildHasher>(
         &mut self,
         source: &AnvilChunkSource,
         players: &[VaultPlayer],
-        held: &HashMap<ChunkPos, usize>,
+        held: &HashMap<ChunkPos, usize, H>,
         ticking: &super::chunk_level::TickingChunks,
         delivered: impl Fn(Uuid) -> bool,
     ) -> Vec<VaultUpdate> {

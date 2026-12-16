@@ -34,6 +34,12 @@ pub trait FluidWorld {
     fn water_conversion(&self) -> bool {
         true
     }
+    /// Static collision shape fast path avoiding a per-call `Vec` heap allocation when the
+    /// world does not override dynamic collision shapes.
+    fn static_collision_shape(&self, _x: i32, _y: i32, _z: i32) -> Option<&'static [[f64; 6]]> {
+        None
+    }
+
     /// Collision boxes in block-local coordinates; override for dynamic shapes.
     fn collision_shape(&self, x: i32, y: i32, z: i32) -> Vec<[f64; 6]> {
         u16::try_from(self.block(x, y, z))
@@ -111,13 +117,27 @@ pub fn fluid_state(state_id: u32) -> FluidState {
 ///
 /// Panics if the state is inconsistent or cannot be represented as a block.
 pub fn block_for(fluid: FluidState) -> u32 {
-    let name = match fluid.kind {
+    static LUT: std::sync::OnceLock<([u32; 16], [u32; 16], u32)> = std::sync::OnceLock::new();
+    let (water, lava, air) = LUT.get_or_init(|| {
+        let air = u32::from(blocks::default_state("air").expect("vanilla air"));
+        let mut water = [0u32; 16];
+        let mut lava = [0u32; 16];
+        for level in 0..16usize {
+            let s = level.to_string();
+            water[level] =
+                u32::from(blocks::state_id("water", &[("level", &s)]).expect("vanilla water"));
+            lava[level] =
+                u32::from(blocks::state_id("lava", &[("level", &s)]).expect("vanilla lava"));
+        }
+        (water, lava, air)
+    });
+    let table = match fluid.kind {
         FluidKind::Empty => {
             assert!(fluid.amount == 0 && !fluid.source && !fluid.falling);
-            return u32::from(blocks::default_state("air").expect("vanilla air"));
+            return *air;
         }
-        FluidKind::Water => "water",
-        FluidKind::Lava => "lava",
+        FluidKind::Water => water,
+        FluidKind::Lava => lava,
     };
     assert!((1..=8).contains(&fluid.amount));
     assert!(!fluid.source || (fluid.amount == 8 && !fluid.falling));
@@ -125,11 +145,9 @@ pub fn block_for(fluid: FluidState) -> u32 {
     let level = if fluid.source {
         0
     } else {
-        8 - fluid.amount + if fluid.falling { 8 } else { 0 }
+        usize::from(8 - fluid.amount + if fluid.falling { 8 } else { 0 })
     };
-    u32::from(
-        blocks::state_id(name, &[("level", &level.to_string())]).expect("vanilla fluid level"),
-    )
+    table[level]
 }
 
 /// Whether a block state is a standalone vanilla `LiquidBlock` (`water` or `lava`).
@@ -138,17 +156,11 @@ pub fn block_for(fluid: FluidState) -> u32 {
 /// blocks: callers that decide whether a cell holds a placeable liquid source must use this
 /// instead of [`fluid_state`]. (A waterlogged block can still be given a fluid tick by
 /// `SimpleWaterloggedBlock.placeLiquid`; that path is handled by `FluidTicks::changed`.)
+#[inline]
 pub fn is_liquid_block(state: u32) -> bool {
-    let Ok(id) = u16::try_from(state) else {
-        return false;
-    };
-    matches!(fluid_state(state).kind, FluidKind::Water | FluidKind::Lava)
-        && blocks::state(id).is_some_and(|(name, _)| {
-            matches!(
-                name.strip_prefix("minecraft:").unwrap_or(name),
-                "water" | "lava"
-            )
-        })
+    hold_flags_table()
+        .get(state as usize)
+        .is_some_and(|&f| (f & HOLD_LIQUID) != 0)
 }
 
 /// Base fluid tick delay in game ticks; empty has no scheduled fluid tick.
@@ -166,65 +178,73 @@ fn props(state: u32) -> Option<&'static block_props::BlockProps> {
     (usize::from(id) < block_props::STATE_COUNT).then(|| block_props::get(id))
 }
 
-/// The registry name of a block state.
-fn block_name(state: u32) -> Option<&'static str> {
-    u16::try_from(state)
-        .ok()
-        .and_then(blocks::state)
-        .map(|(name, _)| name)
-}
+const HOLD_WASHED: u8 = 1 << 0;
+const HOLD_WATERLOGGABLE: u8 = 1 << 1;
+const HOLD_KELP_OR_SEAGRASS: u8 = 1 << 2;
+const HOLD_LIQUID: u8 = 1 << 3;
 
-/// Whether a block is a `LiquidBlockContainer`: a `SimpleWaterloggedBlock` (it has a
-/// `waterlogged` property) or kelp / seagrass, which never take liquid.
-fn is_liquid_container(state: u32) -> bool {
-    let Ok(id) = u16::try_from(state) else {
-        return false;
-    };
-    let Some((name, properties)) = blocks::state(id) else {
-        return false;
-    };
-    matches!(
-        name,
-        "minecraft:kelp"
-            | "minecraft:kelp_plant"
-            | "minecraft:seagrass"
-            | "minecraft:tall_seagrass"
-    ) || properties.iter().any(|&(key, _)| key == "waterlogged")
+fn hold_flags_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = vec![0u8; blocks::STATE_COUNT];
+        for (id, slot) in table.iter_mut().enumerate() {
+            let Some((name, properties)) = blocks::state(id as u16) else {
+                continue;
+            };
+            let mut flags = 0u8;
+            if matches!(name, "minecraft:water" | "minecraft:lava") {
+                flags |= HOLD_LIQUID;
+            }
+            if matches!(
+                name,
+                "minecraft:kelp"
+                    | "minecraft:kelp_plant"
+                    | "minecraft:seagrass"
+                    | "minecraft:tall_seagrass"
+            ) {
+                flags |= HOLD_KELP_OR_SEAGRASS;
+            } else if properties.iter().any(|&(key, _)| key == "waterlogged") {
+                flags |= HOLD_WATERLOGGABLE;
+            }
+            if tags::contains("block", "minecraft:washed_away_by_fluids", name) {
+                flags |= HOLD_WASHED;
+            }
+            *slot = flags;
+        }
+        table.into_boxed_slice()
+    })
 }
 
 /// `FlowingFluid.canHoldAnyFluid`: a liquid container, or a block the
 /// `minecraft:washed_away_by_fluids` tag lists (air, plants, torches, buttons, rails, carpets,
 /// candles, ... and the fluids themselves).
+#[inline]
 pub fn holds_any_fluid(state: u32) -> bool {
-    is_liquid_container(state)
-        || block_name(state)
-            .is_some_and(|name| tags::contains("block", "minecraft:washed_away_by_fluids", name))
+    hold_flags_table()
+        .get(state as usize)
+        .is_some_and(|&f| (f & !HOLD_LIQUID) != 0)
 }
 
 /// `FlowingFluid.canHoldFluid` for a fluid whose type is the source type when `source` and the
 /// flowing type otherwise. A waterlogged block's `canPlaceLiquid` is `fluid == Fluids.WATER`, so
 /// only the source type fits; kelp and seagrass never take liquid.
+#[inline]
 pub fn can_hold_fluid_as(state: u32, kind: FluidKind, source: bool) -> bool {
-    if kind == FluidKind::Empty || !holds_any_fluid(state) {
+    if kind == FluidKind::Empty {
         return false;
     }
-    if is_liquid_container(state) {
-        return kind == FluidKind::Water
-            && source
-            && !matches!(
-                block_name(state),
-                Some(
-                    "minecraft:kelp"
-                        | "minecraft:kelp_plant"
-                        | "minecraft:seagrass"
-                        | "minecraft:tall_seagrass"
-                )
-            );
+    let flags = hold_flags_table().get(state as usize).copied().unwrap_or(0) & !HOLD_LIQUID;
+    if flags == 0 {
+        return false;
+    }
+    if (flags & (HOLD_WATERLOGGABLE | HOLD_KELP_OR_SEAGRASS)) != 0 {
+        return kind == FluidKind::Water && source && (flags & HOLD_KELP_OR_SEAGRASS) == 0;
     }
     true
 }
 
 /// [`can_hold_fluid_as`] for the source type of `kind`.
+#[inline]
 pub fn can_hold_fluid(state: u32, kind: FluidKind) -> bool {
     can_hold_fluid_as(state, kind, true)
 }
@@ -277,6 +297,12 @@ pub fn can_pass_at(
     to: (i32, i32, i32),
     direction: Direction,
 ) -> bool {
+    if let (Some(a), Some(b)) = (
+        world.static_collision_shape(from.0, from.1, from.2),
+        world.static_collision_shape(to.0, to.1, to.2),
+    ) {
+        return faces_pass(a, b, direction);
+    }
     faces_pass(
         &world.collision_shape(from.0, from.1, from.2),
         &world.collision_shape(to.0, to.1, to.2),
@@ -284,7 +310,15 @@ pub fn can_pass_at(
     )
 }
 fn faces_pass(from: &[[f64; 6]], to: &[[f64; 6]], direction: Direction) -> bool {
+    if from.is_empty() && to.is_empty() {
+        return true;
+    }
     let (axis, positive) = direction.face();
+    let (a, c) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
     let mut rectangles = Vec::new();
     for (shape, high) in [(from, positive), (to, !positive)] {
         for b in shape {
@@ -294,11 +328,6 @@ fn faces_pass(from: &[[f64; 6]], to: &[[f64; 6]], direction: Direction) -> bool 
                 b[axis] <= 0.0 && b[axis + 3] > 0.0
             };
             if face {
-                let (a, c) = match axis {
-                    0 => (1, 2),
-                    1 => (0, 2),
-                    _ => (0, 1),
-                };
                 let rect = [
                     b[a].max(0.0),
                     b[c].max(0.0),
@@ -306,10 +335,17 @@ fn faces_pass(from: &[[f64; 6]], to: &[[f64; 6]], direction: Direction) -> bool 
                     b[c + 3].min(1.0),
                 ];
                 if rect[0] < rect[2] && rect[1] < rect[3] {
+                    // A single full-face box (stone, dirt, full cube) completely occludes the wall.
+                    if rect[0] <= 0.0 && rect[1] <= 0.0 && rect[2] >= 1.0 && rect[3] >= 1.0 {
+                        return false;
+                    }
                     rectangles.push(rect);
                 }
             }
         }
+    }
+    if rectangles.is_empty() {
+        return true;
     }
     let mut xs = vec![0.0, 1.0];
     let mut ys = vec![0.0, 1.0];

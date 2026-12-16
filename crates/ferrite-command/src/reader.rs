@@ -140,14 +140,20 @@ impl StringReader {
         invalid: fn(&StringReader, &str) -> CommandSyntaxError,
     ) -> Result<T, CommandSyntaxError> {
         let start = self.cursor;
-        let number = self.read_while(Self::is_allowed_number).to_owned();
-        if number.is_empty() {
-            return Err(expected(self));
+        let end = {
+            let s = self.read_while(Self::is_allowed_number);
+            if s.is_empty() {
+                return Err(expected(self));
+            }
+            self.cursor
+        };
+        match self.string[start..end].parse() {
+            Ok(val) => Ok(val),
+            Err(_) => {
+                self.cursor = start;
+                Err(invalid(self, &self.string[start..end]))
+            }
         }
-        number.parse().map_err(|_| {
-            self.cursor = start;
-            invalid(self, &number)
-        })
     }
 
     pub fn read_int(&mut self) -> Result<i32, CommandSyntaxError> {

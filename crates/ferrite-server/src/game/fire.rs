@@ -51,7 +51,7 @@ pub trait FireWorld {
     }
 }
 
-impl FireWorld for RegionFluidWorld<'_> {
+impl<H: std::hash::BuildHasher> FireWorld for RegionFluidWorld<'_, H> {
     fn ticking(&self, x: i32, z: i32) -> bool {
         RegionFluidWorld::ticking(self, x, z)
     }

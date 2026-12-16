@@ -85,7 +85,7 @@ pub trait RedstoneWorld {
     }
 }
 
-impl RedstoneWorld for RegionFluidWorld<'_> {
+impl<H: std::hash::BuildHasher> RedstoneWorld for RegionFluidWorld<'_, H> {
     fn ticking(&self, pos: [i32; 3]) -> bool {
         RegionFluidWorld::ticking(self, pos[0], pos[2])
     }

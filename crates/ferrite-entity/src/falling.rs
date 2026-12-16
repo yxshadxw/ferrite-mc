@@ -60,6 +60,14 @@ pub fn new_falling(pos: Vec3, state: u16) -> EntityRecord {
     }
 }
 
+/// A falling block that landed on a replaceable cell this tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FallingLanded {
+    pub pos: Vec3,
+    pub state: u16,
+    pub fall_distance: f32,
+}
+
 /// Blocks a falling block lands on and edits.
 pub trait FallingWorld: BlockGetter {
     fn set_block(&mut self, x: i32, y: i32, z: i32, state: u16);
@@ -72,6 +80,19 @@ pub fn tick_falling_blocks(
     min_y: i32,
     max_y: i32,
 ) {
+    let mut landed = Vec::new();
+    tick_falling_blocks_into(store, world, min_y, max_y, &mut landed);
+}
+
+/// Ticks every falling block in the store and appends any landings to `landed`.
+pub fn tick_falling_blocks_into(
+    store: &mut EntityStore,
+    world: &mut impl FallingWorld,
+    min_y: i32,
+    max_y: i32,
+    landed: &mut Vec<FallingLanded>,
+) {
+    landed.clear();
     if !store.has_falling() {
         return;
     }
@@ -87,7 +108,9 @@ pub fn tick_falling_blocks(
         if store.flags(key).unwrap().has(Flags::REMOVED) {
             continue;
         }
-        tick_falling(store, key, world, min_y, max_y);
+        if let Some(hit) = tick_falling(store, key, world, min_y, max_y) {
+            landed.push(hit);
+        }
     }
 }
 
@@ -110,7 +133,7 @@ fn tick_falling(
     world: &mut impl FallingWorld,
     min_y: i32,
     max_y: i32,
-) {
+) -> Option<FallingLanded> {
     let (state, tick_count) = {
         let data = store.data_mut(key).unwrap();
         data.tick_count += 1;
@@ -164,12 +187,28 @@ fn tick_falling(
     if landed && tick_count > 1 && world.block_state(x, y, z).is_some_and(replaceable) {
         // Vanilla: `level.setBlock(blockPosition(), blockState, 3)` then `discard()`.
         world.set_block(x, y, z, state);
+        let start_y = store
+            .data(key)
+            .and_then(|d| d.metadata.get(crate::metadata::falling_block::START_POS))
+            .and_then(|v| match v {
+                ferrite_protocol::packets::play::MetaValue::BlockPos(p) => {
+                    Some(f64::from(ferrite_protocol::types::BlockPos::unpack(*p).y))
+                }
+                _ => None,
+            })
+            .unwrap_or(pos.y);
+        let fall_distance = (start_y - pos.y).max(0.0) as f32;
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
-        return;
+        return Some(FallingLanded {
+            pos,
+            state,
+            fall_distance,
+        });
     }
     if y < min_y || y > max_y || tick_count > 600 {
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
     }
+    None
 }
 
 #[cfg(test)]

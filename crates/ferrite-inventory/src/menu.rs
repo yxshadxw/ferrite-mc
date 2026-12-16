@@ -498,10 +498,21 @@ impl Crafter for NoCrafting {
 /// in 26.3 only these five items have one).
 pub fn craft_remainder(item: u16) -> Option<ItemStack> {
     let remainder = match ferrite_item::item_name(item)? {
-        "minecraft:water_bucket" | "minecraft:lava_bucket" | "minecraft:milk_bucket" => {
-            "minecraft:bucket"
-        }
+        "minecraft:water_bucket"
+        | "minecraft:lava_bucket"
+        | "minecraft:milk_bucket"
+        | "minecraft:powder_snow_bucket"
+        | "minecraft:pufferfish_bucket"
+        | "minecraft:salmon_bucket"
+        | "minecraft:cod_bucket"
+        | "minecraft:tropical_fish_bucket"
+        | "minecraft:axolotl_bucket"
+        | "minecraft:tadpole_bucket" => "minecraft:bucket",
         "minecraft:dragon_breath" | "minecraft:honey_bottle" => "minecraft:glass_bottle",
+        "minecraft:mushroom_stew"
+        | "minecraft:rabbit_stew"
+        | "minecraft:beetroot_soup"
+        | "minecraft:suspicious_stew" => "minecraft:bowl",
         _ => return None,
     };
     ItemStack::from_name(remainder)
@@ -2005,8 +2016,16 @@ impl Menu {
                 if burn > 0 {
                     state.burn = burn;
                     state.burn_total = burn;
+                    let fuel_item = fuel.item;
                     let mut left = fuel;
                     left.count -= 1;
+                    // Vanilla `AbstractFurnaceBlockEntity.serverTick`: burning a lava bucket
+                    // leaves an empty bucket in the fuel slot.
+                    if left.is_empty()
+                        && let Some(remainder) = craft_remainder(fuel_item)
+                    {
+                        left = remainder;
+                    }
                     self.container[1] = normalize(left);
                 }
             }
@@ -2086,8 +2105,16 @@ impl Menu {
                 *slot = normalize(result);
             }
         }
+        let ingredient_item = ingredient.item;
         let mut left = ingredient;
         left.count -= 1;
+        // Vanilla `BrewingStandBlockEntity.doBrew`: brewing with dragon's breath leaves an empty
+        // glass bottle in the ingredient slot when the stack empties.
+        if left.is_empty()
+            && let Some(remainder) = craft_remainder(ingredient_item)
+        {
+            left = remainder;
+        }
         self.container[3] = normalize(left);
     }
 
@@ -3776,5 +3803,68 @@ fn loom_selectable_patterns(pattern_item: &ItemStack) -> &'static [&'static str]
         &LOOM_BASE_PATTERNS
     } else {
         &[]
+    }
+}
+
+#[cfg(test)]
+mod remainder_parity_tests {
+    use super::*;
+
+    struct RemainderCrafter;
+    impl Crafter for RemainderCrafter {
+        fn craft(&self, _grid: &[ItemStack], _width: usize) -> ItemStack {
+            ItemStack::empty()
+        }
+        fn cook(&self, _kind: FurnaceKind, input: &ItemStack) -> Option<CookingOutput> {
+            if input.name() == Some("minecraft:iron_ore") {
+                Some(CookingOutput {
+                    result: ItemStack::from_name("minecraft:iron_ingot").unwrap(),
+                    cook_time: 200,
+                    experience: 0.7,
+                })
+            } else {
+                None
+            }
+        }
+        fn furnace_burn_time(&self, _kind: FurnaceKind, fuel: &ItemStack) -> i32 {
+            if fuel.name() == Some("minecraft:lava_bucket") {
+                20_000
+            } else {
+                0
+            }
+        }
+        fn brew(&self, ingredient: &ItemStack, bottle: &ItemStack) -> Option<ItemStack> {
+            if ingredient.name() == Some("minecraft:dragon_breath")
+                && bottle.name() == Some("minecraft:splash_potion")
+            {
+                ItemStack::from_name("minecraft:lingering_potion")
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn furnace_lava_bucket_and_brewing_dragon_breath_leave_remainders() {
+        let mut furnace = Menu::furnace(1, FurnaceKind::Furnace);
+        furnace.container[0] = ItemStack::from_name("minecraft:iron_ore").unwrap();
+        furnace.container[1] = ItemStack::from_name("minecraft:lava_bucket").unwrap();
+        furnace.tick(&RemainderCrafter);
+        assert_eq!(furnace.container[1].name(), Some("minecraft:bucket"));
+        assert_eq!(furnace.container[1].count, 1);
+
+        let mut brewing = Menu::brewing_stand(2);
+        brewing.container[0] = ItemStack::from_name("minecraft:splash_potion").unwrap();
+        brewing.container[3] = ItemStack::from_name("minecraft:dragon_breath").unwrap();
+        brewing.container[4] = ItemStack::from_name("minecraft:blaze_powder").unwrap();
+        for _ in 0..=BREW_TIME {
+            brewing.tick(&RemainderCrafter);
+        }
+        assert_eq!(
+            brewing.container[0].name(),
+            Some("minecraft:lingering_potion")
+        );
+        assert_eq!(brewing.container[3].name(), Some("minecraft:glass_bottle"));
+        assert_eq!(brewing.container[3].count, 1);
     }
 }

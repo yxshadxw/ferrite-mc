@@ -27,27 +27,22 @@ mod backend {
     #[derive(Default)]
     pub(crate) struct Encoder {
         level: u32,
-        compressor: Option<Compressor>,
+        compressors: [Option<Compressor>; 13],
         /// Reused output buffer, grown to the largest bound seen.
         scratch: Vec<u8>,
     }
 
     impl Encoder {
         pub(crate) fn set_level(&mut self, level: u32) {
-            if level != self.level {
-                self.level = level;
-                self.compressor = None;
-            }
+            self.level = level;
         }
 
         /// Compress `body` into the reusable scratch buffer and return the bytes.
         pub(crate) fn compress(&mut self, body: &[u8]) -> &[u8] {
-            let level = self.level;
-            let compressor = self.compressor.get_or_insert_with(|| {
-                // libdeflate accepts 1..=12; levels outside that (including the
-                // flate2-style 0) are clamped.
-                let level = CompressionLvl::new(level.clamp(1, 12) as i32)
-                    .expect("level clamped to libdeflate range");
+            let clamped = self.level.clamp(1, 12);
+            let compressor = self.compressors[clamped as usize].get_or_insert_with(|| {
+                let level =
+                    CompressionLvl::new(clamped as i32).expect("level clamped to libdeflate range");
                 Compressor::new(level)
             });
             let bound = compressor.zlib_compress_bound(body.len());

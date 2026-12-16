@@ -442,17 +442,17 @@ impl FlatRTree {
         target: [i64; 6],
         best: &mut (u32, i64, bool, Option<QLeaf>),
     ) {
-        let node = self.nodes[idx];
+        let node = &self.nodes[idx];
         if node.bounds.dist_sq(target) >= best.1 {
             return;
         }
         let start = node.start as usize;
         let end = start + node.len as usize;
         if node.is_leaf {
-            for &leaf in &self.leaves[start..end] {
+            for leaf in &self.leaves[start..end] {
                 let d = leaf.qbox.dist_sq(target);
                 if d < best.1 {
-                    *best = (leaf.id, d, leaf.is_zero_depth, Some(leaf));
+                    *best = (leaf.id, d, leaf.is_zero_depth, Some(*leaf));
                     if d == 0 {
                         return;
                     }

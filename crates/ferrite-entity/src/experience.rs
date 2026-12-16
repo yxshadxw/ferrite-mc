@@ -140,6 +140,30 @@ pub fn mob_reward(kind: MobKind, baby: bool, cube_size: u8, rng: &mut Rng) -> i3
     }
 }
 
+/// Vanilla `Mob.getBaseExperienceReward` + `Chicken.getBaseExperienceReward`:
+/// chicken jockeys award 10 XP instead of 1..=3, and any mob with a positive base reward adds
+/// `1..=3` XP per non-empty hand/armor slot whose drop chance is `<= 1.0`.
+pub fn mob_reward_with_equipment(
+    kind: MobKind,
+    baby: bool,
+    cube_size: u8,
+    is_chicken_jockey: bool,
+    equipment_slots: usize,
+    rng: &mut Rng,
+) -> i32 {
+    let mut reward = if kind == MobKind::Chicken && is_chicken_jockey {
+        10
+    } else {
+        mob_reward(kind, baby, cube_size, rng)
+    };
+    if reward > 0 {
+        for _ in 0..equipment_slots {
+            reward += 1 + rng.next_int(3);
+        }
+    }
+    reward
+}
+
 /// `ExperienceOrb.award`: splits `amount` into vanilla-sized orbs at `pos`.
 ///
 /// Vanilla may merge each new piece into an existing orb within one block (a 1-in-40 scan);
@@ -451,6 +475,7 @@ mod tests {
             view_distance: 2,
             chunks: &chunks,
             chunks_epoch: 0,
+            chunks_delta: None,
         };
         let mut sent = Vec::new();
         {
@@ -487,5 +512,30 @@ mod tests {
         assert!(!store.flags(key).unwrap().has(Flags::REMOVED));
         tick_orbs(&mut store, &world, &[], &mut rng);
         assert!(store.flags(key).unwrap().has(Flags::REMOVED));
+    }
+
+    #[test]
+    fn equipment_and_chicken_jockey_bonus_xp_match_vanilla() {
+        let mut rng = Rng::new(7);
+        // Chicken jockey awards 10 XP instead of normal chicken 1..=3.
+        assert_eq!(
+            mob_reward_with_equipment(MobKind::Chicken, false, 1, true, 0, &mut rng),
+            10
+        );
+        // Zombie (base 5) wearing 4 armor pieces + 1 weapon adds 5 * (1..=3) -> 10..=20 XP.
+        for seed in 0..32 {
+            let mut r = Rng::new(seed);
+            let xp = mob_reward_with_equipment(MobKind::Zombie, false, 1, false, 5, &mut r);
+            assert!((10..=20).contains(&xp), "expected 10..=20, got {xp}");
+        }
+        // Zero-XP mobs (villager, baby cow) never gain equipment bonus XP.
+        assert_eq!(
+            mob_reward_with_equipment(MobKind::Villager, false, 1, false, 4, &mut rng),
+            0
+        );
+        assert_eq!(
+            mob_reward_with_equipment(MobKind::Cow, true, 1, false, 4, &mut rng),
+            0
+        );
     }
 }

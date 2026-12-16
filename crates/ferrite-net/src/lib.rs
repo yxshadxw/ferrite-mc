@@ -49,11 +49,16 @@ pub struct SamplePlayer {
 #[derive(Debug, Default)]
 pub struct StatusState {
     players: parking_lot::RwLock<Vec<(u64, SamplePlayer)>>,
+    /// Bumped on every join/leave. The cached status frame is keyed by this revision so a
+    /// frame built just before a join cannot overwrite the cache with a stale player list.
+    revision: std::sync::atomic::AtomicU64,
     /// Pre-framed `StatusResponse` wire bytes invalidated on player join/leave.
     cached_wire: parking_lot::RwLock<Option<(u64, Arc<[u8]>)>>,
 }
 impl StatusState {
     fn invalidate_cache(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.cached_wire.write() = None;
     }
     pub fn join(&self, session: u64, name: impl Into<String>, id: uuid::Uuid) {
@@ -87,9 +92,10 @@ impl StatusState {
     }
 }
 
-fn status_config_fingerprint(config: &ServerConfig) -> u64 {
+fn status_config_fingerprint(config: &ServerConfig, status_revision: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    status_revision.hash(&mut h);
     config.max_players.hash(&mut h);
     (config.enforce_secure_profile && config.online_mode).hash(&mut h);
     config.motd.hash(&mut h);
@@ -104,7 +110,13 @@ fn status_config_fingerprint(config: &ServerConfig) -> u64 {
 /// Returns pre-framed wire bytes for `StatusResponse`, reusing the cached frame until
 /// `StatusState` or status-relevant config fields change.
 fn status_wire_frame(config: &ServerConfig) -> Arc<[u8]> {
-    let fp = status_config_fingerprint(config);
+    let fp = status_config_fingerprint(
+        config,
+        config
+            .status
+            .revision
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
     {
         let guard = config.status.cached_wire.read();
         if let Some((cached_fp, frame)) = &*guard
@@ -364,24 +376,38 @@ async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<(bool, Option<game::ServerboundPlay>)> {
     loop {
         if let Some(frame) = decoder.next_frame_ref()? {
-            let ka = settings::is_keepalive_answer(frame);
-            let pkt = match game::decode_play(frame) {
+            // Read the packet id once: keepalive answers are handled here and the decoder
+            // starts from the body instead of decoding the id a second time.
+            let mut body = frame;
+            let packet_id = match ferrite_protocol::VarInt::decode(&mut body) {
+                Ok(id) => id.0,
+                Err(error) => {
+                    tracing::warn!(
+                        len = frame.len(),
+                        %error,
+                        "closing connection after malformed play packet"
+                    );
+                    return Err(anyhow::anyhow!("malformed play packet (id -1): {error}"));
+                }
+            };
+            if packet_id == 28 {
+                return Ok((true, None));
+            }
+            let pkt = match game::decode_play_after_id(packet_id, body) {
                 Ok(pkt) => pkt,
                 Err(error) => {
-                    let mut id_slice = frame;
-                    let packet_id = ferrite_protocol::VarInt::decode(&mut id_slice)
-                        .map(|v| v.0)
-                        .unwrap_or(-1);
                     tracing::warn!(
                         packet_id,
                         len = frame.len(),
                         %error,
-                        "ignoring malformed play packet instead of closing connection"
+                        "closing connection after malformed play packet"
                     );
-                    None
+                    return Err(anyhow::anyhow!(
+                        "malformed play packet (id {packet_id}): {error}"
+                    ));
                 }
             };
-            return Ok((ka, pkt));
+            return Ok((false, pkt));
         }
         let n = stream.read_buf(decoder.read_buf_mut()).await?;
         if n == 0 {
@@ -1212,6 +1238,43 @@ async fn write_loop<W: wire::BatchWriter + Send + 'static>(
     .await
 }
 
+/// Sharded linger tickers per `(tokio runtime, batch_linger, shard)` so 800+ writer tasks
+/// coalesce outbound packets without hammering Tokio's timer wheel or contending on one `Notify`.
+fn shared_linger_notify(batch_linger: Duration) -> Arc<tokio::sync::Notify> {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock, Weak};
+    const SHARDS: usize = 16;
+    type ClockKey = (tokio::runtime::Id, Duration, usize);
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    static CLOCKS: OnceLock<Mutex<HashMap<ClockKey, Weak<tokio::sync::Notify>>>> = OnceLock::new();
+    let rt_id = tokio::runtime::Handle::current().id();
+    let shard = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    let map = CLOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(weak) = guard.get(&(rt_id, batch_linger, shard))
+        && let Some(strong) = weak.upgrade()
+    {
+        return strong;
+    }
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let weak = Arc::downgrade(&notify);
+    guard.insert((rt_id, batch_linger, shard), weak.clone());
+    drop(guard);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(batch_linger);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let Some(strong) = weak.upgrade() else {
+                break;
+            };
+            strong.notify_waiters();
+        }
+    });
+    notify
+}
+
 async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
     mut writer: W,
     probe: std::sync::Arc<settings::PingProbe>,
@@ -1248,8 +1311,7 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
     // ending in a false "Timed out". While one is queued, later interval ticks do not stack
     // another keepalive behind it.
     let mut keepalive_in_flight = false;
-    let linger = tokio::time::sleep(Duration::ZERO);
-    tokio::pin!(linger);
+    let linger_notify = (!batch_linger.is_zero()).then(|| shared_linger_notify(batch_linger));
     let write_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(write_timer);
     loop {
@@ -1282,14 +1344,13 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                 game::Incoming::Message(msg) => {
                     queue_body(&mut bodies, msg, &mut close);
                     // Keep collecting briefly so packets pushed by regions leave in one batch.
-                    if !batch_linger.is_zero() {
-                        linger
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + batch_linger);
+                    if let Some(notify) = &linger_notify {
+                        let tick = notify.notified();
+                        tokio::pin!(tick);
                         while close.is_none() {
                             tokio::select! {
                                 biased;
-                                _ = &mut linger => break,
+                                _ = &mut tick => break,
                                 more = queue.next_lingering() => match more {
                                     game::Incoming::Message(msg) => {
                                         queue_body(&mut bodies, msg, &mut close);
@@ -1431,6 +1492,7 @@ enum QueuedBody {
     Shared(Arc<game::SharedFrame>),
     Framed(Vec<u8>),
     SharedFramed(Arc<[u8]>),
+    SharedFramedRange(Arc<[u8]>, u32, u32),
 }
 impl QueuedBody {
     fn raw_len(&self) -> usize {
@@ -1439,6 +1501,7 @@ impl QueuedBody {
             Self::Shared(shared) => shared.raw.len(),
             Self::Framed(bytes) => bytes.len(),
             Self::SharedFramed(bytes) => bytes.len(),
+            Self::SharedFramedRange(_, start, end) => (*end - *start) as usize,
         }
     }
     fn wire_len(&self, enc_cfg: (Option<usize>, u32, bool)) -> usize {
@@ -1452,6 +1515,7 @@ impl QueuedBody {
             Self::Shared(shared) => shared.raw.len() + 10,
             Self::Framed(bytes) => bytes.len(),
             Self::SharedFramed(bytes) => bytes.len(),
+            Self::SharedFramedRange(_, start, end) => (*end - *start) as usize,
         }
     }
     fn work_bytes(&self, enc_cfg: (Option<usize>, u32, bool), encrypted: bool) -> usize {
@@ -1479,7 +1543,21 @@ impl QueuedBody {
                     0
                 }
             }
-            _ => self.raw_len(),
+            Self::SharedFramedRange(_, start, end) => {
+                if encrypted {
+                    (*end - *start) as usize
+                } else {
+                    0
+                }
+            }
+            _ => {
+                let len = self.raw_len();
+                if !encrypted && enc_cfg.0.is_none_or(|t| len < t) {
+                    0
+                } else {
+                    len
+                }
+            }
         }
     }
     fn encode_into(
@@ -1498,6 +1576,9 @@ impl QueuedBody {
             Self::Shared(shared) => encoder.encode(&shared.raw, out),
             Self::Framed(bytes) => out.extend_from_slice(bytes),
             Self::SharedFramed(bytes) => out.extend_from_slice(bytes),
+            Self::SharedFramedRange(bytes, start, end) => {
+                out.extend_from_slice(&bytes[*start as usize..*end as usize]);
+            }
         }
     }
 }
@@ -1508,6 +1589,9 @@ fn queue_body(bodies: &mut Vec<QueuedBody>, msg: game::Outbound, close: &mut Opt
         game::Outbound::Batch(packets) => {
             bodies.extend(packets.into_iter().map(QueuedBody::Raw));
         }
+        game::Outbound::SharedPacketBatch(packets) => {
+            bodies.extend(packets.iter().map(|p| QueuedBody::Raw(Arc::clone(p))));
+        }
         game::Outbound::SharedFrame(shared) => bodies.push(QueuedBody::Shared(shared)),
         // [PATCH NOTE] Unpack batched SharedFrames straight into writer QueuedBody list (zero-copy).
         game::Outbound::SharedBatch(frames) => {
@@ -1515,6 +1599,30 @@ fn queue_body(bodies: &mut Vec<QueuedBody>, msg: game::Outbound, close: &mut Opt
         }
         game::Outbound::FramedBytes(bytes) => bodies.push(QueuedBody::Framed(bytes)),
         game::Outbound::SharedFramedBytes(bytes) => bodies.push(QueuedBody::SharedFramed(bytes)),
+        game::Outbound::SharedFramedBatch(chunks) => {
+            bodies.extend(chunks.into_iter().map(QueuedBody::SharedFramed));
+        }
+        game::Outbound::SharedFramedExclude {
+            bytes,
+            skip_start,
+            skip_len,
+        } => {
+            let total = bytes.len() as u32;
+            let skip_start = skip_start.min(total);
+            let skip_end = skip_start.saturating_add(skip_len).min(total);
+            if skip_start > 0 && skip_end < total {
+                bodies.push(QueuedBody::SharedFramedRange(
+                    Arc::clone(&bytes),
+                    0,
+                    skip_start,
+                ));
+                bodies.push(QueuedBody::SharedFramedRange(bytes, skip_end, total));
+            } else if skip_start > 0 {
+                bodies.push(QueuedBody::SharedFramedRange(bytes, 0, skip_start));
+            } else if skip_end < total {
+                bodies.push(QueuedBody::SharedFramedRange(bytes, skip_end, total));
+            }
+        }
         game::Outbound::Disconnect(reason) => *close = Some(reason),
         // Handled by `OutboundReceiver::next` before the message reaches the writer.
         game::Outbound::Overflow => {}
@@ -1663,8 +1771,12 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
     } else if !encrypted
         && !bodies.is_empty()
         && bodies.iter().all(|body| {
-            matches!(body, QueuedBody::Framed(_) | QueuedBody::SharedFramed(_))
-                || matches!(body, QueuedBody::Shared(shared)
+            matches!(
+                body,
+                QueuedBody::Framed(_)
+                    | QueuedBody::SharedFramed(_)
+                    | QueuedBody::SharedFramedRange(..)
+            ) || matches!(body, QueuedBody::Shared(shared)
                     if (shared.threshold, shared.level, shared.skip_incompressible) == enc_cfg)
         })
     {
@@ -1679,6 +1791,9 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
                     QueuedBody::Shared(shared) => Some(&shared.framed[..]),
                     QueuedBody::Framed(bytes) => Some(&bytes[..]),
                     QueuedBody::SharedFramed(bytes) => Some(&bytes[..]),
+                    QueuedBody::SharedFramedRange(bytes, start, end) => {
+                        Some(&bytes[*start as usize..*end as usize])
+                    }
                     QueuedBody::Raw(_) => None,
                 };
                 if let Some(s) = slice {
@@ -1694,6 +1809,9 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
                     QueuedBody::Shared(shared) => Some(&shared.framed[..]),
                     QueuedBody::Framed(bytes) => Some(&bytes[..]),
                     QueuedBody::SharedFramed(bytes) => Some(&bytes[..]),
+                    QueuedBody::SharedFramedRange(bytes, start, end) => {
+                        Some(&bytes[*start as usize..*end as usize])
+                    }
                     QueuedBody::Raw(_) => None,
                 })
                 .collect();

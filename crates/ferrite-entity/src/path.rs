@@ -945,29 +945,30 @@ fn find_path_impl(
             };
             let mut try_relax = |next: [i32; 3], step_cost: u32| {
                 let next_key = pack_pos(next);
-                // One probe covers both the closed check and the current `g`.
-                let current_g = match nodes.get(&next_key) {
-                    Some(n) if n.closed => return,
-                    Some(n) => n.g,
-                    None => u32::MAX,
-                };
                 let sun = if options.avoid_sun {
                     sunlight_penalty(blocks, next[0], next[1], next[2], sky_cache)
                 } else {
                     0
                 };
                 let tentative = base.saturating_add(step_cost).saturating_add(sun);
-                if tentative < current_g {
-                    nodes.insert(
-                        next_key,
-                        SearchNode {
+                match nodes.entry(next_key) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        let entry = occ.get_mut();
+                        if entry.closed || tentative >= entry.g {
+                            return;
+                        }
+                        entry.g = tentative;
+                        entry.parent = node;
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(SearchNode {
                             g: tentative,
                             parent: node,
                             closed: false,
-                        },
-                    );
-                    open.push(weighted_f(tentative, next), next);
+                        });
+                    }
                 }
+                open.push(weighted_f(tentative, next), next);
             };
 
             for (dx, dz) in [

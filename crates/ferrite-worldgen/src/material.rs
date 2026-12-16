@@ -148,7 +148,7 @@ struct TemperatureModel {
     /// `Biome.TEMPERATURE_NOISE`.
     height_noise: SimplexNoise,
     /// Per biome id: base temperature and whether the `frozen` modifier applies.
-    biomes: std::collections::HashMap<u32, (f32, bool)>,
+    biomes: Box<[Option<(f32, bool)>]>,
     sea_level: i32,
 }
 
@@ -163,7 +163,8 @@ impl TemperatureModel {
             layer(0.5, 0.285_714_3),
             layer(0.25, 0.571_428_6),
         ];
-        let mut biomes = std::collections::HashMap::new();
+        let mut raw_biomes = Vec::new();
+        let mut max_id = 0usize;
         if let Ok(entries) = std::fs::read_dir(r.worldgen_dir.join("biome")) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -177,17 +178,20 @@ impl TemperatureModel {
                     continue;
                 };
                 let frozen = json["temperature_modifier"].as_str() == Some("frozen");
-                biomes.insert(
-                    (r.biome_id)(&format!("minecraft:{stem}")),
-                    (temperature as f32, frozen),
-                );
+                let id = (r.biome_id)(&format!("minecraft:{stem}"));
+                max_id = max_id.max(id as usize);
+                raw_biomes.push((id as usize, (temperature as f32, frozen)));
             }
+        }
+        let mut biomes = vec![None; max_id + 1];
+        for (id, entry) in raw_biomes {
+            biomes[id] = Some(entry);
         }
         Self {
             frost,
             info: SimplexNoise::new(&mut LegacyRandom::new(2345)),
             height_noise: SimplexNoise::new(&mut LegacyRandom::new(1234)),
-            biomes,
+            biomes: biomes.into_boxed_slice(),
             sea_level: r.sea_level,
         }
     }
@@ -213,7 +217,7 @@ impl TemperatureModel {
 
     /// `Biome.getTemperature(pos, seaLevel)`.
     fn at(&self, biome: u32, x: i32, y: i32, z: i32) -> f32 {
-        let Some(&(base, frozen)) = self.biomes.get(&biome) else {
+        let Some(&(base, frozen)) = self.biomes.get(biome as usize).and_then(|x| x.as_ref()) else {
             return 0.5;
         };
         let temp = if frozen {
@@ -691,16 +695,28 @@ struct JitterMemo {
     data: Vec<[f64; 3]>,
 }
 
+thread_local! {
+    static JITTER_POOL: std::cell::RefCell<Vec<Vec<[f64; 3]>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl JitterMemo {
     const WIDTH: i32 = 6;
 
     fn new(min_x: i32, min_y: i32, min_z: i32, height: usize) -> Self {
+        let len = height * (Self::WIDTH * Self::WIDTH) as usize;
+        let data = JITTER_POOL.with(|cell| {
+            let mut v = cell.borrow_mut().pop().unwrap_or_default();
+            v.clear();
+            v.resize(len, [f64::NAN; 3]);
+            v
+        });
         Self {
             min_x,
             min_y,
             min_z,
             height,
-            data: vec![[f64::NAN; 3]; height * (Self::WIDTH * Self::WIDTH) as usize],
+            data,
         }
     }
 
@@ -721,6 +737,46 @@ impl JitterMemo {
             *slot
         } else {
             corner_fiddle(seed, x, y, z)
+        }
+    }
+}
+
+impl Drop for JitterMemo {
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        JITTER_POOL.with(|cell| {
+            let mut pool = cell.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(data);
+            }
+        });
+    }
+}
+
+thread_local! {
+    static CTX_NOISE_2D_POOL: std::cell::RefCell<Vec<(i32, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CTX_NOISE_3D_POOL: std::cell::RefCell<Vec<(i64, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl<E: SurfaceEnv + ?Sized> Drop for Ctx<'_, E> {
+    fn drop(&mut self) {
+        let v2 = std::mem::take(&mut self.noise_2d);
+        if v2.capacity() > 0 {
+            let _ = CTX_NOISE_2D_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    *pool = v2;
+                }
+            });
+        }
+        let v3 = std::mem::take(&mut self.noise_3d);
+        if v3.capacity() > 0 {
+            let _ = CTX_NOISE_3D_POOL.try_with(|cell| {
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    *pool = v3;
+                }
+            });
         }
     }
 }
@@ -1196,13 +1252,21 @@ impl MaterialSystem {
             }
         };
         // `Heightmap.WORLD_SURFACE_WG`: one above the highest non-air block.
+        // Scan y-outer, col-inner so reads stay sequential in L1 cache and stop once all 256
+        // columns have found their surface block.
         let mut heights = [min_y; 256];
-        for (col, h) in heights.iter_mut().enumerate() {
-            for y in (min_y..=max_y).rev() {
-                if chunk.blocks[index(y, col)] != air {
-                    *h = y + 1;
-                    break;
+        let mut remaining = 256usize;
+        for y in (min_y..=max_y).rev() {
+            let base = ((y - min_y) as usize) * 256;
+            let row = &chunk.blocks[base..base + 256];
+            for (col, &b) in row.iter().enumerate() {
+                if heights[col] == min_y && b != air {
+                    heights[col] = y + 1;
+                    remaining -= 1;
                 }
+            }
+            if remaining == 0 {
+                break;
             }
         }
         let (base_x, base_z) = (chunk.chunk_x * 16, chunk.chunk_z * 16);
@@ -1218,13 +1282,31 @@ impl MaterialSystem {
         // Below the preliminary surface only the bedrock/deepslate gradients and the ore veins
         // can apply; heights where none of them can are skipped without evaluating a rule.
         let anchors = (chunk.min_gen_y, chunk.gen_depth);
-        let below_may_apply: Vec<bool> = (min_y..=max_y)
-            .map(|y| rule_may_apply(&self.rule_below, y, anchors, &mut *ctx.env))
-            .collect();
+        let height_len = (max_y - min_y + 1).max(0) as usize;
+        let mut below_stack = [false; 512];
+        let mut below_heap = if height_len > below_stack.len() {
+            vec![false; height_len]
+        } else {
+            Vec::new()
+        };
+        let below_may_apply: &mut [bool] = if height_len <= below_stack.len() {
+            &mut below_stack[..height_len]
+        } else {
+            &mut below_heap[..height_len]
+        };
+        for (slot, y) in below_may_apply.iter_mut().zip(min_y..=max_y) {
+            *slot = rule_may_apply(&self.rule_below, y, anchors, &mut *ctx.env);
+        }
+        let z_coords: [f64; 16] = std::array::from_fn(|lz| f64::from(base_z + lz as i32));
         for lx in 0..16usize {
-            for lz in 0..16usize {
+            let wx = base_x + lx as i32;
+            let x_coords = [f64::from(wx); 16];
+            let mut sd_noise = [0.0f64; 16];
+            self.surface_noise
+                .get_batch_xz(&x_coords, 0.0, &z_coords, &mut sd_noise);
+            for (lz, &sd_n) in sd_noise.iter().enumerate() {
                 let col = lz * 16 + lx;
-                let (wx, wz) = (base_x + lx as i32, base_z + lz as i32);
+                let wz = base_z + lz as i32;
                 let starting_height = heights[col] + 1;
                 let surface_biome = self.biome_at(ctx.env, wx, starting_height, wz);
                 let height_now = if Some(surface_biome) == self.eroded_badlands {
@@ -1251,7 +1333,8 @@ impl MaterialSystem {
                 ctx.z = wz;
                 ctx.gradient_x = gx;
                 ctx.gradient_z = gz;
-                ctx.surface_depth = self.surface_depth(wx, wz);
+                ctx.surface_depth =
+                    (sd_n * 2.75 + 3.0 + self.noise_random.next_f64_at(wx, 0, wz) * 0.25) as i32;
                 ctx.secondary = None;
                 ctx.min_surface_level = None;
                 let mut stone_above = 0;
@@ -1326,6 +1409,24 @@ impl MaterialSystem {
         min_gen_y: i32,
         gen_depth: i32,
     ) -> Ctx<'a, E> {
+        let mut noise_2d = CTX_NOISE_2D_POOL
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut p| std::mem::take(&mut *p))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        noise_2d.clear();
+        noise_2d.resize(self.noises.len(), (i32::MIN, 0.0));
+        let mut noise_3d = CTX_NOISE_3D_POOL
+            .try_with(|cell| {
+                cell.try_borrow_mut()
+                    .map(|mut p| std::mem::take(&mut *p))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        noise_3d.clear();
+        noise_3d.resize(self.noises.len(), (i64::MIN, 0.0));
         Ctx {
             sys: self,
             env,
@@ -1348,8 +1449,8 @@ impl MaterialSystem {
             quart_jitter: [[0.0; 3]; 8],
             jitter_memo: None,
             uniform_cell: None,
-            noise_2d: vec![(i32::MIN, 0.0); self.noises.len()],
-            noise_3d: vec![(i64::MIN, 0.0); self.noises.len()],
+            noise_2d,
+            noise_3d,
         }
     }
 
@@ -1604,7 +1705,7 @@ mod tests {
             ],
             info: SimplexNoise::new(&mut LegacyRandom::new(2345)),
             height_noise: SimplexNoise::new(&mut LegacyRandom::new(1234)),
-            biomes: [(1, (base, frozen))].into_iter().collect(),
+            biomes: [None, Some((base, frozen))].into_iter().collect(),
             sea_level: 63,
         }
     }

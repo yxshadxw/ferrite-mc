@@ -193,14 +193,14 @@ type BlockSnapshot = (&'static str, &'static [(&'static str, &'static str)]);
 pub static LAST_BLOCK: Mutex<BTreeMap<Uuid, BlockSnapshot>> = Mutex::new(BTreeMap::new());
 
 fn id_matches(list: &[String], kind: &str, id: &str) -> bool {
-    let short = |s: &str| {
-        s.strip_prefix("minecraft:")
-            .map(str::to_owned)
-            .unwrap_or_else(|| s.to_owned())
-    };
+    #[inline]
+    fn short(s: &str) -> &str {
+        s.strip_prefix("minecraft:").unwrap_or(s)
+    }
+    let id_short = short(id);
     list.iter().any(|wanted| match wanted.strip_prefix('#') {
-        Some(tag) => ferrite_data::tags::contains(kind, &short(tag), &short(id)),
-        None => short(wanted) == short(id),
+        Some(tag) => ferrite_data::tags::contains(kind, short(tag), id_short),
+        None => short(wanted) == id_short,
     })
 }
 
@@ -538,16 +538,19 @@ pub fn criteria_for_block(record: &BlockRecord) -> Vec<String> {
 }
 
 /// Advancement criteria completed by the unconditioned `tick` trigger.
-pub fn criteria_for_tick() -> Vec<String> {
-    let mut out = Vec::new();
-    for rule in rules() {
-        for (name, criterion) in &rule.criteria {
-            if matches!(criterion, Criterion::Ticks) {
-                out.push(format!("{}#{name}", rule.id));
+pub fn criteria_for_tick() -> &'static [String] {
+    static TICK_CRITERIA: OnceLock<Vec<String>> = OnceLock::new();
+    TICK_CRITERIA.get_or_init(|| {
+        let mut out = Vec::new();
+        for rule in rules() {
+            for (name, criterion) in &rule.criteria {
+                if matches!(criterion, Criterion::Ticks) {
+                    out.push(format!("{}#{name}", rule.id));
+                }
             }
         }
-    }
-    out
+        out
+    })
 }
 
 /// Blocks players placed since the last drain (the state they were placed with).

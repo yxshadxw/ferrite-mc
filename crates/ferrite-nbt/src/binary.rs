@@ -47,7 +47,8 @@ pub fn write_named(name: &str, tag: &Tag) -> Result<Vec<u8>> {
     Ok(w)
 }
 pub fn write_network(tag: &Tag) -> Result<Vec<u8>> {
-    let mut w = vec![tag.id()];
+    let mut w = Vec::with_capacity(256);
+    w.push(tag.id());
     write_tag(&mut w, tag, 0)?;
     Ok(w)
 }
@@ -145,19 +146,25 @@ pub fn zlib_decompress(bytes: &[u8], limit: usize, size_hint: usize) -> std::io:
 
 pub fn read_compressed(bytes: &[u8], compression: Compression) -> Result<(String, Tag)> {
     let hint = bytes.len().saturating_mul(2).min(MAX_BYTES);
-    let out = match compression {
-        Compression::Zlib => zlib_decompress(bytes, MAX_BYTES, hint)?,
-        Compression::None | Compression::Gzip => {
-            let source: Box<dyn Read + '_> = match compression {
-                Compression::Gzip => Box::new(flate2::read::GzDecoder::new(bytes)),
-                _ => Box::new(bytes),
-            };
-            let mut out = Vec::with_capacity(hint);
-            source.take((MAX_BYTES + 1) as u64).read_to_end(&mut out)?;
-            out
+    match compression {
+        Compression::None => {
+            if bytes.len() > MAX_BYTES {
+                return Err(Error::Invalid("size limit"));
+            }
+            read_named(bytes)
         }
-    };
-    read_named(&out)
+        Compression::Zlib => {
+            let out = zlib_decompress(bytes, MAX_BYTES, hint)?;
+            read_named(&out)
+        }
+        Compression::Gzip => {
+            let mut out = Vec::with_capacity(hint);
+            flate2::read::GzDecoder::new(bytes)
+                .take((MAX_BYTES + 1) as u64)
+                .read_to_end(&mut out)?;
+            read_named(&out)
+        }
+    }
 }
 pub fn write_compressed(name: &str, tag: &Tag, compression: Compression) -> Result<Vec<u8>> {
     let bytes = write_named(name, tag)?;

@@ -552,15 +552,15 @@ impl MobKind {
     }
 
     /// Melee damage, from the type's default `minecraft:attack_damage` attribute.
+    #[inline]
     pub fn attack_damage(self) -> f32 {
-        entity_props::default_attribute(self.entity_type(), "attack_damage").unwrap_or(2.0) as f32
+        self.meta().4
     }
 
     /// How far the mob notices and follows a player (`follow_range` attribute).
+    #[inline]
     pub fn follow_range(self) -> f64 {
-        entity_props::default_attribute(self.entity_type(), "follow_range")
-            .unwrap_or(16.0)
-            .clamp(8.0, 48.0)
+        self.meta().3
     }
 
     /// Mobs whose melee uses vanilla's default attack box (`Mob.DEFAULT_ATTACK_REACH`) rather
@@ -605,29 +605,75 @@ impl MobKind {
         }
     }
 
+    fn meta(self) -> &'static (&'static EntityProps, f32, f64, f64, f32, f64) {
+        type MobMeta = (&'static EntityProps, f32, f64, f64, f32, f64);
+        static TABLE: std::sync::OnceLock<Box<[MobMeta]>> = std::sync::OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let max_disc = Self::ALL_MOBS
+                .iter()
+                .map(|k| *k as usize)
+                .max()
+                .unwrap_or(0);
+            let fallback = entity_props::by_name(Self::Pig.name())
+                .expect("the vanilla data knows every mob kind");
+            let mut entries =
+                vec![(fallback, 10.0f32, 0.25f64, 16.0f64, 2.0f32, 0.42f64); max_disc + 1];
+            for &kind in &Self::ALL_MOBS {
+                let props = entity_props::by_name(kind.name())
+                    .expect("the vanilla data knows every mob kind");
+                let max_health =
+                    entity_props::default_attribute(props.id, "max_health").unwrap_or(10.0) as f32;
+                let move_speed =
+                    entity_props::default_attribute(props.id, "movement_speed").unwrap_or(0.25);
+                let follow_range = entity_props::default_attribute(props.id, "follow_range")
+                    .unwrap_or(16.0)
+                    .clamp(8.0, 48.0);
+                let attack_damage = entity_props::default_attribute(props.id, "attack_damage")
+                    .unwrap_or(2.0) as f32;
+                let jump_strength =
+                    entity_props::default_attribute(props.id, "jump_strength").unwrap_or(0.42);
+                entries[kind as usize] = (
+                    props,
+                    max_health,
+                    move_speed,
+                    follow_range,
+                    attack_damage,
+                    jump_strength,
+                );
+            }
+            entries.into_boxed_slice()
+        });
+        &table[self as usize]
+    }
+
     /// Vanilla properties of this entity type.
+    #[inline]
     pub fn props(self) -> &'static EntityProps {
-        entity_props::by_name(self.name()).expect("the vanilla data knows every mob kind")
+        self.meta().0
     }
 
     /// Global protocol id of the entity type.
+    #[inline]
     pub fn entity_type(self) -> u16 {
-        self.props().id
+        self.meta().0.id
     }
 
     /// Base maximum health, from the type's default `minecraft:max_health` attribute.
+    #[inline]
     pub fn max_health(self) -> f32 {
-        entity_props::default_attribute(self.entity_type(), "max_health").unwrap_or(10.0) as f32
+        self.meta().1
     }
 
     /// Base movement speed, from the type's default `minecraft:movement_speed` attribute.
+    #[inline]
     pub fn movement_speed(self) -> f64 {
-        entity_props::default_attribute(self.entity_type(), "movement_speed").unwrap_or(0.25)
+        self.meta().2
     }
 
     /// Jump impulse, from the type's default `minecraft:jump_strength` attribute.
+    #[inline]
     pub fn jump_strength(self) -> f64 {
-        entity_props::default_attribute(self.entity_type(), "jump_strength").unwrap_or(0.42)
+        self.meta().5
     }
 
     /// The entity loot table, e.g. `minecraft:entities/cow`.
@@ -2424,11 +2470,12 @@ pub fn drop_chances(
 }
 
 /// Whether a live, non-removed mob of one of the modelled kinds is at `key`.
+#[inline]
 pub fn is_mob(store: &EntityStore, key: EntityKey) -> bool {
-    store.data(key).is_some_and(|data| data.mob.is_some())
-        && store
-            .flags(key)
-            .is_some_and(|flags| !flags.has(Flags::REMOVED))
+    let Some(dense) = store.dense(key) else {
+        return false;
+    };
+    store.data_slice()[dense].mob.is_some() && !store.all_flags()[dense].has(Flags::REMOVED)
 }
 
 /// Applies vanilla `LivingEntity.hurt` rules, simplified to a half-second hurt cooldown:
@@ -2492,6 +2539,49 @@ pub fn hurt_with(
         (amount, true)
     };
     let raw_amount = amount + if full_hit { 0.0 } else { state.last_hurt };
+    // `Wolf.actuallyHurt` -> `canArmorAbsorb`: worn `minecraft:wolf_armor` absorbs non-bypassing
+    // damage in full, taking `ceil(amount)` durability until it breaks at max damage (64).
+    if state.kind == MobKind::Wolf && !bypass_armor {
+        let mut absorbed = false;
+        let mut broke = false;
+        if let Some(data) = store.data_mut(key)
+            && let Some(mut armor) = data.equipment.get(crate::EquipmentSlot::Body).cloned()
+            && armor.name() == Some("minecraft:wolf_armor")
+            && let Some(max_dmg) = armor.max_damage()
+        {
+            absorbed = true;
+            let next_dmg = armor.damage() + (amount.ceil().max(1.0) as i32);
+            if next_dmg >= max_dmg {
+                broke = true;
+                data.equipment.set(crate::EquipmentSlot::Body, None);
+            } else {
+                let comp = ferrite_item::Component::Damage(next_dmg);
+                if let Some(id) = comp.type_id() {
+                    armor.components.insert(id, comp);
+                }
+                data.equipment.set(crate::EquipmentSlot::Body, Some(armor));
+            }
+        }
+        if absorbed {
+            if let Some(mob) = state_mut(store, key) {
+                mob.last_damage = None;
+                mob.last_hurt = raw_amount;
+                if full_hit {
+                    mob.hurt_time = HURT_COOLDOWN;
+                }
+                if broke {
+                    mob.armor = 0;
+                    mob.armor_points = 0.0;
+                }
+            }
+            if let Some(source) = source {
+                knockback(store, key, source);
+            }
+            return Some(Hurt::Survived {
+                health: state.health,
+            });
+        }
+    }
     // `CombatRules.getDamageAfterAbsorb` + `getDamageAfterMagicAbsorb`: combine body armor
     // (`state.armor_points`, e.g. horse/wolf armor) with worn humanoid armor defense, toughness,
     // and generic Protection EPF.
@@ -2499,7 +2589,9 @@ pub fn hurt_with(
         let armor_stats = store
             .data(key)
             .map(|data| {
-                let mut stacks = Vec::with_capacity(4);
+                let empty = ferrite_item::ItemStack::empty();
+                let mut stacks = [&empty; 4];
+                let mut len = 0usize;
                 for slot in [
                     crate::EquipmentSlot::Feet,
                     crate::EquipmentSlot::Legs,
@@ -2507,10 +2599,11 @@ pub fn hurt_with(
                     crate::EquipmentSlot::Head,
                 ] {
                     if let Some(stack) = data.equipment.get(slot) {
-                        stacks.push(stack);
+                        stacks[len] = stack;
+                        len += 1;
                     }
                 }
-                crate::combat::armor_stats(&stacks)
+                crate::combat::armor_stats(&stacks[..len])
             })
             .unwrap_or_default();
         // Vanilla `Shulker.COVERED_ARMOR_MODIFIER`: a closed shulker (`PEEK == 0`) gains +20 armor.
@@ -3273,10 +3366,13 @@ pub fn check_despawn(
     peaceful: bool,
     rng: &mut Rng,
 ) -> bool {
-    let Some(mob) = state(store, key).copied() else {
+    let Some(data) = store.data(key) else {
         return false;
     };
-    if mob.is_dead() || !is_mob(store, key) {
+    let Some(mob) = data.mob.as_ref() else {
+        return false;
+    };
+    if mob.is_dead() {
         return false;
     }
     if peaceful {
@@ -3284,24 +3380,29 @@ pub fn check_despawn(
         return mob.kind.is_hostile() && remove(store, key);
     }
     // `Mob.checkDespawn` stops at `isPersistenceRequired`: name tags, leashes and the flag.
-    let named_or_leashed = store
-        .data(key)
-        .is_some_and(|data| data.custom_name.is_some() || mob.leash.is_some());
-    if !mob.despawns || mob.persistent || named_or_leashed {
+    if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
         return false;
     }
     // `Entity.distanceToSqr` is three-dimensional, and the instant-despawn distance is the
     // category's (`MobCategory.getDespawnDistance`: 64 for water ambient, else 128).
     let at = store.pos(key).unwrap_or_default();
-    let nearest = players
-        .iter()
-        .map(|player| {
-            let dx = player.x - at.x;
-            let dy = player.y - at.y;
-            let dz = player.z - at.z;
-            dx * dx + dy * dy + dz * dz
-        })
-        .fold(f64::INFINITY, f64::min);
+    let no_despawn = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;
+    let mut nearest = f64::INFINITY;
+    for player in players {
+        let dx = player.x - at.x;
+        let dy = player.y - at.y;
+        let dz = player.z - at.z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < no_despawn {
+            if let Some(mob) = state_mut(store, key) {
+                mob.no_action_time = 0;
+            }
+            return false;
+        }
+        if d2 < nearest {
+            nearest = d2;
+        }
+    }
     check_despawn_with_nearest_sqr(store, key, nearest, peaceful, rng)
 }
 
@@ -3314,19 +3415,19 @@ pub fn check_despawn_with_nearest_sqr(
     peaceful: bool,
     rng: &mut Rng,
 ) -> bool {
-    let Some(mob) = state(store, key).copied() else {
+    let Some(data) = store.data(key) else {
         return false;
     };
-    if mob.is_dead() || !is_mob(store, key) {
+    let Some(mob) = data.mob.as_ref() else {
+        return false;
+    };
+    if mob.is_dead() {
         return false;
     }
     if peaceful {
         return mob.kind.is_hostile() && remove(store, key);
     }
-    let named_or_leashed = store
-        .data(key)
-        .is_some_and(|data| data.custom_name.is_some() || mob.leash.is_some());
-    if !mob.despawns || mob.persistent || named_or_leashed {
+    if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
         return false;
     }
     let no_despawn = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;
@@ -4348,6 +4449,47 @@ mod tests {
             z_before - state(&store, zombie).unwrap().health < 10.0,
             "zombie natural +2 armor should reduce incoming damage"
         );
+    }
+
+    #[test]
+    fn wolf_armor_absorbs_damage_until_it_breaks() {
+        let mut store = EntityStore::default();
+        let mut rng = Rng::new(11);
+        let wolf = store.insert(new_mob(MobKind::Wolf, Vec3::ZERO, &mut rng));
+        let armor = ferrite_item::ItemStack::from_name("minecraft:wolf_armor").unwrap();
+        let max_dmg = armor.max_damage().unwrap();
+        store
+            .data_mut(wolf)
+            .unwrap()
+            .equipment
+            .set(crate::EquipmentSlot::Body, Some(armor));
+        let before = state(&store, wolf).unwrap().health;
+        // Absorbs 10 damage without losing HP.
+        hurt(&mut store, wolf, 10.0, None);
+        assert_eq!(state(&store, wolf).unwrap().health, before);
+        let worn = store
+            .data(wolf)
+            .unwrap()
+            .equipment
+            .get(crate::EquipmentSlot::Body)
+            .unwrap();
+        assert_eq!(worn.damage(), 10);
+        // Clear cooldown and hit for remaining durability to break the armor.
+        state_mut(&mut store, wolf).unwrap().hurt_time = 0;
+        hurt(&mut store, wolf, (max_dmg - 10) as f32, None);
+        assert!(
+            store
+                .data(wolf)
+                .unwrap()
+                .equipment
+                .get(crate::EquipmentSlot::Body)
+                .is_none(),
+            "wolf armor should break once damage reaches max_damage"
+        );
+        // Subsequent hit damages wolf HP.
+        state_mut(&mut store, wolf).unwrap().hurt_time = 0;
+        hurt(&mut store, wolf, 4.0, None);
+        assert!(state(&store, wolf).unwrap().health < before);
     }
 }
 

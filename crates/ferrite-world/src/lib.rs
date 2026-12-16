@@ -152,11 +152,11 @@ fn count_state(
 fn pack_lut_runs<const PER: usize>(
     data: &mut [u64],
     states: &[u16],
-    lut: &[(u32, u8); 64],
+    lut: &[(u32, u8); 256],
     bits: usize,
 ) {
     debug_assert_eq!(PER, 64 / bits);
-    let index = |s: u16| u64::from(lut[(usize::from(s).wrapping_mul(0x9e37) >> 10) & 63].1);
+    let index = |s: u16| u64::from(lut[(usize::from(s).wrapping_mul(0x9e37) >> 8) & 255].1);
     let (chunks, tail) = states.as_chunks::<PER>();
     let mut prev: Option<(&[u16; PER], u64)> = None;
     for (dst, chunk) in data.iter_mut().zip(chunks) {
@@ -313,11 +313,11 @@ impl PalettedContainer {
             // pack all 4,096 blocks with O(1) table lookup and zero per-block search branches.
             // `u32::MAX` is not a representable state id, unlike `u16::MAX`, so the
             // empty marker can never collide with a real entry.
-            let mut lut = [(u32::MAX, 0u8); 64];
+            let mut lut = [(u32::MAX, 0u8); 256];
             let mut lut_ok = counts_u16.len() <= 32;
             if lut_ok {
                 for (idx, &(s, _)) in counts_u16.iter().enumerate() {
-                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 10) & 63;
+                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 8) & 255;
                     if lut[h].0 != u32::MAX {
                         lut_ok = false;
                         break;
@@ -341,7 +341,7 @@ impl PalettedContainer {
                 let mut lane = 0usize;
                 let mut word = 0u64;
                 for &s in states {
-                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 10) & 63;
+                    let h = (usize::from(s).wrapping_mul(0x9e37) >> 8) & 255;
                     let raw = u64::from(lut[h].1);
                     word |= raw << (lane * usize::from(bits));
                     lane += 1;
@@ -511,15 +511,21 @@ impl PalettedContainer {
             .binary_search_by_key(&value, |&(k, _)| k)
             .is_ok()
     }
+    #[inline]
     pub fn get(&self, index: usize) -> Option<u32> {
         if index >= self.kind.len() {
             return None;
         }
-        if self.bits == 0 {
+        let bits = self.bits;
+        if bits == 0 {
             return Some(self.palette[0]);
         }
-        let raw = lane_read(self.bits, &self.data, index);
-        if self.bits == self.global_bits {
+        if bits == 4 {
+            let raw = ((self.data[index >> 4] >> ((index & 15) << 2)) & 0xF) as usize;
+            return self.palette.get(raw).copied();
+        }
+        let raw = lane_read(bits, &self.data, index);
+        if bits == self.global_bits {
             Some(raw)
         } else {
             self.palette.get(raw as usize).copied()
@@ -741,6 +747,13 @@ fn lane_read(bits: u8, data: &[u64], index: usize) -> u32 {
         6 => bits_read::<6>(data, index),
         7 => bits_read::<7>(data, index),
         8 => bits_read::<8>(data, index),
+        9 => bits_read::<9>(data, index),
+        10 => bits_read::<10>(data, index),
+        11 => bits_read::<11>(data, index),
+        12 => bits_read::<12>(data, index),
+        13 => bits_read::<13>(data, index),
+        14 => bits_read::<14>(data, index),
+        15 => bits_read::<15>(data, index),
         16 => bits_read::<16>(data, index),
         32 => bits_read::<32>(data, index),
         _ => {
@@ -764,6 +777,13 @@ fn lane_write(bits: u8, data: &mut [u64], index: usize, value: u32) {
         6 => bits_write::<6>(data, index, value),
         7 => bits_write::<7>(data, index, value),
         8 => bits_write::<8>(data, index, value),
+        9 => bits_write::<9>(data, index, value),
+        10 => bits_write::<10>(data, index, value),
+        11 => bits_write::<11>(data, index, value),
+        12 => bits_write::<12>(data, index, value),
+        13 => bits_write::<13>(data, index, value),
+        14 => bits_write::<14>(data, index, value),
+        15 => bits_write::<15>(data, index, value),
         16 => bits_write::<16>(data, index, value),
         32 => bits_write::<32>(data, index, value),
         _ => {

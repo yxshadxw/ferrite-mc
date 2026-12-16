@@ -282,13 +282,9 @@ pub struct Translatable(pub String);
 impl Encode for Translatable {
     fn encode(&self, out: &mut Vec<u8>) {
         10u8.encode(out);
-        let mut key = Vec::new();
-        PlainText("translate".into()).encode(&mut key);
-        // A named compound entry: the tag type, the name, then the string payload.
-        out.extend_from_slice(&key);
-        let mut value = Vec::new();
-        PlainText(self.0.clone()).encode(&mut value);
-        out.extend_from_slice(&value[1..]);
+        8u8.encode(out);
+        encode_mutf8_str("translate", out);
+        encode_mutf8_str(&self.0, out);
         0u8.encode(out);
     }
 }
@@ -322,7 +318,10 @@ pub enum NetworkText {
 impl Encode for NetworkText {
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Plain(text) => PlainText(text.clone()).encode(out),
+            Self::Plain(text) => {
+                8u8.encode(out);
+                encode_mutf8_str(text, out);
+            }
             Self::Rich(tag) => out.extend(
                 ferrite_nbt::binary::write_network(tag).expect("component NBT is encodable"),
             ),
@@ -364,6 +363,13 @@ fn next_spec_field<'a>(rest: &mut &'a str) -> Option<&'a str> {
 }
 
 fn encode_mutf8_str(text: &str, out: &mut Vec<u8>) {
+    if text.bytes().all(|b| (1..=0x7f).contains(&b)) {
+        u16::try_from(text.len())
+            .expect("NBT string exceeds 65535 bytes")
+            .encode(out);
+        out.extend_from_slice(text.as_bytes());
+        return;
+    }
     let mut bytes = Vec::with_capacity(text.len());
     for c in text.encode_utf16() {
         if (1..=0x7f).contains(&c) {

@@ -885,7 +885,7 @@ impl FworldIndexV5 {
         let expected_toc_bytes = count
             .checked_mul(TOC_ENTRY_LEN_V5)
             .ok_or(BlobError::Truncated)? as u64;
-        if toc_offset + expected_toc_bytes != expected_trailer_start {
+        if toc_offset.checked_add(expected_toc_bytes) != Some(expected_trailer_start) {
             return Err(BlobError::Truncated);
         }
 
@@ -1426,6 +1426,28 @@ mod tests {
         assert_eq!(index.read_chunk(0, 0).unwrap().unwrap(), vec![7u8; 1024]);
         assert_eq!(index.read_chunk(-2, 3).unwrap().unwrap(), vec![9u8; 2048]);
         assert!(index.read_chunk(1, 1).unwrap().is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn v5_open_rejects_an_overflowing_toc_offset() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrite_fworld_v5_overflow_{}.fworld",
+            std::process::id()
+        ));
+        let mut cold = FworldColdStore::new([0, 64, 0], BlobCompression::Lz4);
+        cold.insert_raw(0, 0, &[1u8; 64]).unwrap();
+        cold.write_file_atomic_v5(&path).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let trailer_start = bytes.len() - FOOTER_TRAILER_LEN_V5;
+        // A crafted footer can put the TOC at the very end of the u64 range. This used to
+        // panic in debug builds and wrap in release before the trailer check rejected it.
+        bytes[trailer_start..trailer_start + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            FworldIndexV5::open(&path),
+            Err(BlobError::Truncated)
+        ));
         let _ = std::fs::remove_file(&path);
     }
 

@@ -563,6 +563,11 @@ impl Chunk {
         let mut last_mask = 0u8;
         for y_idx in (0..total_h).rev() {
             let row = &blocks[y_idx * 256..(y_idx + 1) * 256];
+            if let Ok(arr) = <&[u16; 256]>::try_from(row)
+                && crate::simd_heightmap::row_is_all_u16(arr, 0)
+            {
+                continue;
+            }
             let h = (y_idx + 1) as u16;
             for col in 0..256 {
                 let rem = remaining[col];

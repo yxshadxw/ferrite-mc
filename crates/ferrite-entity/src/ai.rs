@@ -403,8 +403,21 @@ fn tick_school(
     }
     let count = followers_of(store, me);
     if count > 0 {
-        if rng.next_int(200) == 1 && near(store).is_empty() {
-            for k in store.keys().to_vec() {
+        if rng.next_int(200) == 1
+            && !store.query_any(
+                ferrite_math::AABB::new(
+                    at.x - 8.0,
+                    at.y - 8.0,
+                    at.z - 8.0,
+                    at.x + 8.0,
+                    at.y + 8.0,
+                    at.z + 8.0,
+                ),
+                |k| k != key && mob::state(store, k).is_some_and(|s| s.kind == kind),
+            )
+        {
+            for i in 0..store.keys().len() {
+                let k = store.keys()[i];
                 if let Some(s) = mob::state_mut(store, k)
                     && s.school_leader == Some(me)
                 {
@@ -457,15 +470,18 @@ fn entity_by_uuid(store: &EntityStore, uuid: Uuid) -> Option<crate::EntityKey> {
 
 /// Whether following `key` upwards reaches `uuid` or an existing loop.
 fn caravan_contains(store: &EntityStore, key: crate::EntityKey, uuid: Uuid) -> bool {
-    let mut seen = ferrite_math::fx::FxSet::default();
+    let mut seen = [Uuid::nil(); CARAVAN_LIMIT];
+    let mut seen_len = 0usize;
     let mut current = Some(key);
     while let Some(key) = current {
         let Some(data) = store.data(key) else {
             return false;
         };
-        if data.uuid == uuid || !seen.insert(data.uuid) {
+        if data.uuid == uuid || seen[..seen_len].contains(&data.uuid) || seen_len >= CARAVAN_LIMIT {
             return true;
         }
+        seen[seen_len] = data.uuid;
+        seen_len += 1;
         current = mob::state(store, key)
             .and_then(|state| state.caravan)
             .and_then(|next| entity_by_uuid(store, next));
@@ -475,12 +491,15 @@ fn caravan_contains(store: &EntityStore, key: crate::EntityKey, uuid: Uuid) -> b
 
 fn caravan_chain_len(store: &EntityStore, key: crate::EntityKey) -> usize {
     let mut length = 1;
-    let mut seen = ferrite_math::fx::FxSet::default();
+    let mut seen = [Uuid::nil(); CARAVAN_LIMIT];
+    let mut seen_len = 0usize;
     let mut current = key;
     while let Some(uuid) = mob::state(store, current).and_then(|state| state.caravan) {
-        if length >= CARAVAN_LIMIT || !seen.insert(uuid) {
+        if length >= CARAVAN_LIMIT || seen[..seen_len].contains(&uuid) {
             return CARAVAN_LIMIT;
         }
+        seen[seen_len] = uuid;
+        seen_len += 1;
         let Some(parent) = entity_by_uuid(store, uuid) else {
             return length;
         };
@@ -493,12 +512,15 @@ fn caravan_chain_len(store: &EntityStore, key: crate::EntityKey) -> usize {
 /// Number of links between `key` and the head of its line (0 for a free llama or head).
 fn caravan_depth(store: &EntityStore, key: crate::EntityKey) -> usize {
     let mut depth = 0;
-    let mut seen = ferrite_math::fx::FxSet::default();
+    let mut seen = [Uuid::nil(); CARAVAN_LIMIT];
+    let mut seen_len = 0usize;
     let mut current = key;
     while let Some(uuid) = mob::state(store, current).and_then(|state| state.caravan) {
-        if depth >= CARAVAN_LIMIT || !seen.insert(uuid) {
+        if depth >= CARAVAN_LIMIT || seen[..seen_len].contains(&uuid) {
             break;
         }
+        seen[seen_len] = uuid;
+        seen_len += 1;
         let Some(parent) = entity_by_uuid(store, uuid) else {
             break;
         };
@@ -955,20 +977,23 @@ fn look_at_within(
     max_distance: f64,
 ) -> Option<(f32, f32)> {
     let eye = pos.y + eye_height;
-    let mut best: Option<(f64, Vec3)> = None;
+    let max_sq = max_distance * max_distance;
+    let mut best_sq = f64::INFINITY;
+    let mut best_target: Option<Vec3> = None;
     for player in players {
         let dx = player.x - pos.x;
         let dz = player.z - pos.z;
-        let horizontal = (dx * dx + dz * dz).sqrt();
-        if horizontal > max_distance || (dx == 0.0 && dz == 0.0 && player.y == eye) {
+        let dist_sq = dx * dx + dz * dz;
+        if dist_sq > max_sq || (dx == 0.0 && dz == 0.0 && player.y == eye) {
             continue;
         }
-        if best.is_none_or(|(distance, _)| horizontal < distance) {
-            best = Some((horizontal, *player));
+        if dist_sq < best_sq {
+            best_sq = dist_sq;
+            best_target = Some(*player);
         }
     }
-    let (horizontal, target) = best?;
-    look_at_point(pos, eye_height, target, horizontal)
+    let target = best_target?;
+    look_at_point(pos, eye_height, target, best_sq.sqrt())
 }
 
 fn look_at_point(pos: Vec3, eye_height: f64, target: Vec3, horizontal: f64) -> Option<(f32, f32)> {
@@ -1420,7 +1445,6 @@ pub fn tick_full_with_scratch(
     player_positions.clear();
     player_positions.extend(players.iter().map(|target| target.pos));
     owners.clear();
-    owners.extend(players.iter().map(|target| (target.uuid, target.pos)));
     cats.clear();
     wolves.clear();
     llamas.clear();
@@ -1441,6 +1465,8 @@ pub fn tick_full_with_scratch(
     target_grid.rebuild(hostile_targets);
     // One walk over the dense columns collects every animal and threat position the goals below
     // read; nothing has moved yet, so dense order is the order of `keys`.
+    let mut has_sulfur_cube = false;
+    let mut has_tamed = false;
     for ((&k, data), &p) in store
         .keys()
         .iter()
@@ -1450,6 +1476,7 @@ pub fn tick_full_with_scratch(
         if let Some(s) = data.mob.as_ref()
             && s.health > 0.0
         {
+            has_tamed |= s.owner.is_some();
             if s.kind == MobKind::Cat {
                 cats.push(p);
             } else if s.kind == MobKind::Wolf {
@@ -1458,8 +1485,13 @@ pub fn tick_full_with_scratch(
                 llamas.push((p, crate::horse::llama_strength(store, k)));
             } else if is_villager_threat(s.kind) {
                 villager_threats.push(p);
+            } else if s.kind == MobKind::SulfurCube {
+                has_sulfur_cube = true;
             }
         }
+    }
+    if has_tamed {
+        owners.extend(players.iter().map(|target| (target.uuid, target.pos)));
     }
     static BOW_AND_CROSSBOW: std::sync::OnceLock<(u16, u16)> = std::sync::OnceLock::new();
     let &(bow_item_id, crossbow_item_id) = BOW_AND_CROSSBOW.get_or_init(|| {
@@ -1470,17 +1502,31 @@ pub fn tick_full_with_scratch(
     });
     stare_candidates.clear();
     piglin_candidates.clear();
+    let look_at_player = |pos: Vec3, eye_height: f64| -> Option<(f32, f32)> {
+        if target_grid.active && untargetable.is_empty() {
+            target_grid.look_at_within(players, pos, eye_height, LOOK_DISTANCE)
+        } else {
+            look_at(pos, eye_height, player_positions.as_slice())
+        }
+    };
     for &key in keys.iter() {
-        if !mob::is_mob(store, key) {
+        let Some(dense) = store.dense(key) else {
+            continue;
+        };
+        if store.data_at(dense).mob.is_none() || store.flags_at(dense).has(crate::Flags::REMOVED) {
             continue;
         }
         mob::tick_clock(store, key);
         // Vanilla `LivingEntity.tick`: a dead mob stops running goals and moving at once, plays
         // its 20-tick death animation (entity event 3) and leaves the world at `deathTime == 20`.
-        if let Some(state) = mob::state(store, key)
-            && state.is_dead()
-        {
-            let announce = state.death_time == 0;
+        let (is_dead, death_time, kind) = {
+            let Some(state) = store.data_at(dense).mob.as_ref() else {
+                continue;
+            };
+            (state.is_dead(), state.death_time, state.kind)
+        };
+        if is_dead {
+            let announce = death_time == 0;
             let expired = mob::tick_death(store, key);
             if announce {
                 events.push(MobEvent::Status {
@@ -1494,10 +1540,7 @@ pub fn tick_full_with_scratch(
             continue;
         }
         let events_start = events.len();
-        let Some(kind) = mob::state(store, key).map(|state| state.kind) else {
-            continue;
-        };
-        let bbox = store.bbox(key);
+        let bbox = Some(store.bbox_at(dense));
         let fluid_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, false));
         let in_water = fluid_depth > 0.0;
         let lava_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, true));
@@ -1512,9 +1555,7 @@ pub fn tick_full_with_scratch(
         }
         // Vanilla `Entity.lavaHurt`: lava ignites for 15s and deals 4 damage to non-fire-immune
         // mobs (Fire Resistance suppresses the damage while still allowing ignition).
-        let fire_res = store
-            .data(key)
-            .is_some_and(|data| data.effects.fire_resistance());
+        let fire_res = store.data_at(dense).effects.fire_resistance();
         if in_lava && !kind.is_fire_immune() {
             mob::ignite(store, key, 300);
             if !fire_res {
@@ -1527,26 +1568,18 @@ pub fn tick_full_with_scratch(
         if tick_block_hazards(store, key, kind, blocks, fire_res) {
             continue;
         }
-        if matches!(kind, MobKind::Zombie | MobKind::Husk) && bbox.is_some() {
-            let mut converted = false;
-            if let Some(state) = mob::state_mut(store, key) {
-                if in_water {
-                    state.in_water_time = state.in_water_time.saturating_add(1);
-                    if state.in_water_time == DROWNED_CONVERSION_TICKS {
-                        converted = true;
-                    }
-                } else {
-                    state.in_water_time = state.in_water_time.saturating_sub(2);
-                }
-            }
-            if converted {
-                events.push(MobEvent::DrownedConvert { key });
-            }
+        let mut lay_egg: Option<Option<u8>> = None;
+        let mut converted = false;
+        let mut love_heart = false;
+        let mut is_silverfish_idle = false;
+        let mut silverfish_timer = 0u8;
+        if kind.is_animal() {
+            crate::breed::tick_age(store, key);
         }
         if is_water_animal(kind) {
             tick_water_animal_air(store, key, in_water);
         } else if can_drown(kind) {
-            let baby_scale = if mob::state(store, key).is_some_and(|s| s.age < 0) {
+            let baby_scale = if store.data_at(dense).mob.as_ref().is_some_and(|s| s.age < 0) {
                 0.5
             } else {
                 1.0
@@ -1556,57 +1589,33 @@ pub fn tick_full_with_scratch(
                 continue;
             }
         }
-        if kind.is_animal() {
-            crate::breed::tick_age(store, key);
-            // Vanilla `Chicken.aiStep`: an adult lays an egg every 6000 to 11999 ticks.
-            if kind == MobKind::Chicken {
-                let mut lay = false;
-                let mut egg_variant = None;
-                if let Some(state) = mob::state_mut(store, key)
-                    && state.age >= 0
-                    && !state.is_chicken_jockey
-                {
-                    state.egg_time = state.egg_time.saturating_sub(1);
-                    if state.egg_time == 0 {
-                        state.egg_time =
-                            mob::CHICKEN_EGG_MIN + rng.next_int(mob::CHICKEN_EGG_SPAN) as u32;
-                        lay = true;
-                        egg_variant = state.variant;
-                    }
-                }
-                if lay && let Some(at) = store.pos(key) {
-                    events.push(MobEvent::LayEgg {
-                        at,
-                        variant: egg_variant,
-                    });
-                }
-            }
-            // Vanilla `Animal.aiStep`: hearts every half second while in love (event 18).
-            if mob::state(store, key).is_some_and(|s| s.love > 0 && s.love % 10 == 0) {
-                events.push(MobEvent::Status { key, status: 18 });
-            }
-        }
-        if kind == MobKind::EnderDragon {
-            crate::dragon::fly(store, key, players, rng, &mut events);
-            continue;
-        }
-        let mut directed = false;
-        let mut eating = false;
-        let mut blaze_hover_up = false;
-        let start = store.pos(key).unwrap_or_default();
-        let flags = store.flags(key).unwrap_or_default();
-        let was_on_ground = flags.has(Flags::ON_GROUND);
-        let mut walking = None;
-        // Body yaw when it differs from the walking direction (a strafing archer faces its target).
-        let mut body_yaw: Option<f32> = None;
-        let mut look = None;
-        let mut speed = 1.0;
-        let mut flying_to: Option<f64> = None;
-
         {
             let Some(state) = mob::state_mut(store, key) else {
                 continue;
             };
+            if matches!(kind, MobKind::Zombie | MobKind::Husk) && bbox.is_some() {
+                if in_water {
+                    state.in_water_time = state.in_water_time.saturating_add(1);
+                    if state.in_water_time == DROWNED_CONVERSION_TICKS {
+                        converted = true;
+                    }
+                } else {
+                    state.in_water_time = state.in_water_time.saturating_sub(2);
+                }
+            }
+            // Vanilla `Chicken.aiStep`: an adult lays an egg every 6000 to 11999 ticks.
+            if kind == MobKind::Chicken && state.age >= 0 && !state.is_chicken_jockey {
+                state.egg_time = state.egg_time.saturating_sub(1);
+                if state.egg_time == 0 {
+                    state.egg_time =
+                        mob::CHICKEN_EGG_MIN + rng.next_int(mob::CHICKEN_EGG_SPAN) as u32;
+                    lay_egg = Some(state.variant);
+                }
+            }
+            // Vanilla `Animal.aiStep`: hearts every half second while in love (event 18).
+            if kind.is_animal() && state.love > 0 && state.love % 10 == 0 {
+                love_heart = true;
+            }
             state.attack_cooldown = state.attack_cooldown.saturating_sub(1);
             state.bow_timer = state.bow_timer.saturating_sub(1);
             state.panic = state.panic.saturating_sub(1);
@@ -1628,20 +1637,56 @@ pub fn tick_full_with_scratch(
                     state.target = None;
                 }
             }
-        }
-        if kind == MobKind::Silverfish {
-            let (timer, idle) =
-                mob::state(store, key).map_or((0, false), |s| (s.friend_timer, s.target.is_none()));
-            if timer > 0 {
-                if let Some(state) = mob::state_mut(store, key) {
+            if kind == MobKind::Silverfish {
+                silverfish_timer = state.friend_timer;
+                is_silverfish_idle = state.target.is_none();
+                if state.friend_timer > 0 {
                     state.friend_timer -= 1;
                 }
-                if timer == 1 {
+            }
+        }
+        if converted {
+            events.push(MobEvent::DrownedConvert { key });
+        }
+        if is_water_animal(kind) {
+            tick_water_animal_air(store, key, in_water);
+        }
+        if let Some(egg_variant) = lay_egg
+            && let Some(at) = store.pos(key)
+        {
+            events.push(MobEvent::LayEgg {
+                at,
+                variant: egg_variant,
+            });
+        }
+        if love_heart {
+            events.push(MobEvent::Status { key, status: 18 });
+        }
+        if kind == MobKind::EnderDragon {
+            crate::dragon::fly(store, key, players, rng, &mut events);
+            continue;
+        }
+        let mut directed = false;
+        let mut eating = false;
+        let mut blaze_hover_up = false;
+        let start = store.pos(key).unwrap_or_default();
+        let flags = store.flags(key).unwrap_or_default();
+        let was_on_ground = flags.has(Flags::ON_GROUND);
+        let mut walking = None;
+        // Body yaw when it differs from the walking direction (a strafing archer faces its target).
+        let mut body_yaw: Option<f32> = None;
+        let mut look = None;
+        let mut speed = 1.0;
+        let mut flying_to: Option<f64> = None;
+
+        if kind == MobKind::Silverfish {
+            if silverfish_timer > 0 {
+                if silverfish_timer == 1 {
                     events.push(MobEvent::SilverfishWake {
                         center: store.pos(key).unwrap_or_default(),
                     });
                 }
-            } else if *griefing && idle && rng.next_int(10) == 0 {
+            } else if *griefing && is_silverfish_idle && rng.next_int(10) == 0 {
                 // `SilverfishMergeWithStoneGoal.canUse`: look at one random neighbouring block.
                 let at = store.pos(key).unwrap_or_default();
                 let (dx, dy, dz) = [
@@ -1755,6 +1800,7 @@ pub fn tick_full_with_scratch(
         let start_by = start.y.floor() as i32;
         let start_bz = start.z.floor() as i32;
         let bright_now = *monsters_burn
+            && kind.is_bow_skeleton()
             && bright_outside.unwrap_or_else(|| {
                 blocks
                     .brightness(start_bx, start_by + 1, start_bz)
@@ -1803,7 +1849,8 @@ pub fn tick_full_with_scratch(
             }
             crate::enderman::sync(store, key);
         }
-        let killer_bunny = mob::state(store, key).is_some_and(crate::rabbit::is_killer_bunny);
+        let killer_bunny = kind == MobKind::Rabbit
+            && mob::state(store, key).is_some_and(crate::rabbit::is_killer_bunny);
         if kind == MobKind::Piglin {
             let ended = if let Some(state) = mob::state_mut(store, key)
                 && state.dancing
@@ -2034,11 +2081,7 @@ pub fn tick_full_with_scratch(
                     directed = true;
                     walking = Some(yaw_towards(away.x, away.z));
                     speed = 1.2;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Shulker
                     && target.is_none()
                     && let Some((_, victim_pos)) =
@@ -2799,13 +2842,11 @@ pub fn tick_full_with_scratch(
                         }
                         MobKind::SulfurCube => {
                             directed = true;
-                            let absorbed = store
-                                .data(key)
-                                .map(|data| data.absorbed.clone())
-                                .unwrap_or_default();
                             // Only an explosive archetype (TNT) can prime and explode. A primed
                             // cube keeps its fuse burning even when the target moves away.
-                            let explosion = crate::sulfur::explosion(&absorbed);
+                            let explosion = store
+                                .data(key)
+                                .and_then(|data| crate::sulfur::explosion(&data.absorbed));
                             let primed =
                                 mob::state(store, key).is_some_and(|state| state.special_timer > 0);
                             if let Some(explosion) = explosion {
@@ -3429,11 +3470,7 @@ pub fn tick_full_with_scratch(
                             if kind.is_spider_like() && has_rider {
                                 // `SpiderAttackGoal.canUse` returns false when `isVehicle` (jockey):
                                 // let the spider wander normally while its rider shoots.
-                                look = look_at(
-                                    start,
-                                    f64::from(kind.props().eye_height),
-                                    player_positions.as_slice(),
-                                );
+                                look = look_at_player(start, f64::from(kind.props().eye_height));
                             } else {
                                 directed = true;
                                 if kind.is_spider_like() {
@@ -3659,37 +3696,21 @@ pub fn tick_full_with_scratch(
                         speed = 1.2;
                     }
                     crate::creeper::sync(store, key);
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Blaze {
                     reset_blaze_goal(store, key);
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Witch {
                     if let Some(state) = mob::state_mut(store, key) {
                         state.see_time = 0;
                     }
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Piglin {
                     reset_piglin_charge(store, key);
                     if crate::piglin::is_admiring(store, key) {
                         directed = true;
                     }
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Enderman {
                     // `EndermanTakeBlockGoal` and `EndermanLeaveBlockGoal`: the region applies the
                     // actual block change after its `mobGriefing`, support and entity checks.
@@ -3727,11 +3748,7 @@ pub fn tick_full_with_scratch(
                     {
                         events.push(MobEvent::Teleport { from, to });
                     }
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind.is_bow_skeleton()
                     && let Some(shade) = crate::sun::tick_flee_sun_restrict(
                         store, key, blocks, start, bright_now, rng,
@@ -3751,22 +3768,14 @@ pub fn tick_full_with_scratch(
                         ),
                         &path_opts,
                     );
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if let Some(goal) = crate::raid::pathfind_to_raid(store, key, start, rng) {
                     // `PathfindToRaidGoal`: walk toward the raid centre until inside the village.
                     directed = true;
                     walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                         .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                     speed = 1.0;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if let Some(goal) = crate::raid::move_through_village(store, key, start, rng)
                 {
                     // `RaiderMoveThroughVillageGoal`: walk from point of interest to point of interest.
@@ -3774,11 +3783,7 @@ pub fn tick_full_with_scratch(
                     walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                         .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                     speed = crate::raid::VILLAGE_SPEED;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Drowned
                     && let Some(goal) =
                         crate::drowned::daylight_target(blocks, start, in_water, bright_now, rng)
@@ -3788,17 +3793,9 @@ pub fn tick_full_with_scratch(
                     walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                         .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                     speed = 1.0;
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else {
-                    look = look_at(
-                        start,
-                        f64::from(kind.props().eye_height),
-                        player_positions.as_slice(),
-                    );
+                    look = look_at_player(start, f64::from(kind.props().eye_height));
                 }
             }
         } else {
@@ -3965,7 +3962,7 @@ pub fn tick_full_with_scratch(
                                 start.y + 2.65,
                                 start.z + 7.35,
                             );
-                            scary = store.query_vec(area).into_iter().any(|other| {
+                            scary = store.query_any(area, |other| {
                                 other != key
                                     && mob::state(store, other)
                                         .is_some_and(|m| m.kind.is_undead() && !m.is_dead())
@@ -4332,37 +4329,34 @@ pub fn tick_full_with_scratch(
                 }
                 MobKind::Strider => {
                     // Vanilla `Strider`: prefers lava and avoids water.
-                    let in_water = blocks
-                        .block_state(
-                            start.x.floor() as i32,
-                            start.y.floor() as i32,
-                            start.z.floor() as i32,
-                        )
-                        .is_some_and(|s| {
-                            ferrite_data::blocks::state(s)
-                                .is_some_and(|(n, _)| n == "minecraft:water")
-                        });
-                    if in_water && let Some(state) = mob::state_mut(store, key) {
+                    let block_at = blocks.block_state(
+                        start.x.floor() as i32,
+                        start.y.floor() as i32,
+                        start.z.floor() as i32,
+                    );
+                    let fluid = block_at.and_then(|s| ferrite_data::block_props::get(s).fluid);
+                    let in_water_here = matches!(
+                        fluid,
+                        Some((
+                            ferrite_data::block_props::FluidKind::Water
+                                | ferrite_data::block_props::FluidKind::FlowingWater,
+                            _,
+                            _
+                        ))
+                    );
+                    if in_water_here && let Some(state) = mob::state_mut(store, key) {
                         state.special_timer = state.special_timer.saturating_add(1);
                     }
                     // `StriderGoToLavaGoal` (priority 4, speed 1.0).
-                    let in_lava = blocks
-                        .block_state(
-                            start.x.floor() as i32,
-                            start.y.floor() as i32,
-                            start.z.floor() as i32,
-                        )
-                        .is_some_and(|s| {
-                            matches!(
-                                ferrite_data::block_props::get(s).fluid,
-                                Some((
-                                    ferrite_data::block_props::FluidKind::Lava
-                                        | ferrite_data::block_props::FluidKind::FlowingLava,
-                                    _,
-                                    _
-                                ))
-                            )
-                        });
+                    let in_lava = matches!(
+                        fluid,
+                        Some((
+                            ferrite_data::block_props::FluidKind::Lava
+                                | ferrite_data::block_props::FluidKind::FlowingLava,
+                            _,
+                            _
+                        ))
+                    );
                     if panic == 0
                         && let Some(goal) =
                             crate::strider::go_to_lava(store, key, blocks, start, in_lava, rng)
@@ -4435,7 +4429,13 @@ pub fn tick_full_with_scratch(
                     let ready =
                         mob::state(store, key).is_some_and(|state| state.attack_cooldown == 0);
                     if ready {
-                        mob::hurt(store, victim, crate::tame::TAMED_BITE, Some(start));
+                        if mob::hurt(store, victim, crate::tame::TAMED_BITE, Some(start)).is_some()
+                            && let Some(owner) = mob::state(store, key).and_then(|s| s.owner)
+                        {
+                            // Vanilla `LivingEntity.hurtServer`: a tamed wolf's bite credits its
+                            // owner for XP, `killed_by_player` loot, and advancements.
+                            mob::credit(store, victim, owner);
+                        }
                         if let Some(state) = mob::state_mut(store, key) {
                             state.attack_cooldown = MELEE_COOLDOWN;
                         }
@@ -5219,13 +5219,18 @@ pub fn tick_full_with_scratch(
             } else {
                 kind.movement_speed() * effect_speed * speed
             };
+            let grounded = was_on_ground && !in_water && !kind.is_aquatic();
+            let legacy = kind.is_aquatic() || flying_to.is_some() || is_flyer(kind);
+            let friction = if grounded && !legacy {
+                ground_friction_at(blocks, start)
+            } else {
+                0.6
+            };
             let acceleration = walk_acceleration(
-                move_speed,
-                was_on_ground && !in_water && !kind.is_aquatic(),
-                ground_friction_at(blocks, start),
+                move_speed, grounded, friction,
                 // Swimmers and flyers have their own move controls, modelled by the old
                 // linear push; walkers that are airborne or swimming get the flying speed.
-                kind.is_aquatic() || flying_to.is_some() || is_flyer(kind),
+                legacy,
             );
             let (sin, cos) = f64::from(yaw).to_radians().sin_cos();
             vel.x -= sin * acceleration;
@@ -5402,16 +5407,13 @@ pub fn tick_full_with_scratch(
                 vel.y *= drag;
             }
         }
-        // `SlimeBlock.fallOn` suppresses fall damage; the rebound itself is
-        // `physics::landing_restitution` inside the move.
-        let end = store.pos(key).unwrap_or_default();
         let landing_block = on_ground
             .then(|| {
                 blocks
                     .block_state(
-                        end.x.floor() as i32,
-                        (end.y - 0.2).floor() as i32,
-                        end.z.floor() as i32,
+                        end_pos.x.floor() as i32,
+                        (end_pos.y - 0.2).floor() as i32,
+                        end_pos.z.floor() as i32,
                     )
                     .and_then(ferrite_data::blocks::state)
                     .map(|(name, _)| name)
@@ -5445,7 +5447,7 @@ pub fn tick_full_with_scratch(
         store.set_vel(key, vel);
 
         // Fall distance grows while airborne and hurts on the landing tick.
-        let fallen = (start.y - end.y).max(0.0) as f32;
+        let fallen = (start.y - end_pos.y).max(0.0) as f32;
         let Some(state) = mob::state_mut(store, key) else {
             continue;
         };
@@ -5469,17 +5471,28 @@ pub fn tick_full_with_scratch(
         } else {
             state.fall_distance += fallen;
         }
-        if mob::is_mob(store, key) {
-            if target_grid.active && untargetable.is_empty() {
+        let can_despawn = store.data(key).is_some_and(|data| {
+            data.custom_name.is_none()
+                && data.mob.as_ref().is_some_and(|m| {
+                    !m.is_dead()
+                        && (*peaceful || (m.despawns && !m.persistent && m.leash.is_none()))
+                })
+        });
+        if can_despawn {
+            if *peaceful {
+                mob::check_despawn_with_nearest_sqr(store, key, 0.0, true, rng);
+            } else if target_grid.active && untargetable.is_empty() {
                 let at = store.pos(key).unwrap_or_default();
                 let nearest = target_grid.nearest_despawn_dist_sqr(players, at);
-                mob::check_despawn_with_nearest_sqr(store, key, nearest, *peaceful, rng);
+                mob::check_despawn_with_nearest_sqr(store, key, nearest, false, rng);
             } else {
-                mob::check_despawn(store, key, player_positions.as_slice(), *peaceful, rng);
+                mob::check_despawn(store, key, player_positions.as_slice(), false, rng);
             }
         }
     }
-    tick_sulfur_contact(store, players, keys, &mut events);
+    if has_sulfur_cube {
+        tick_sulfur_contact(store, players, keys, &mut events);
+    }
     events
 }
 
@@ -6361,12 +6374,25 @@ fn flee_ground(blocks: &impl BlockGetter, x: f64, y: f64, z: f64) -> Option<f64>
             return Some(f64::from(by));
         };
         if !crate::spawn::is_solid(state) {
-            let name = ferrite_data::blocks::state(state).map_or("", |(name, _)| name);
-            let hostile = name.contains("water")
-                || name.contains("lava")
-                || name.contains("fire")
-                || name == "minecraft:cactus"
-                || name == "minecraft:magma_block";
+            static HOSTILE_FLEE_BLOCKS: std::sync::OnceLock<Box<[bool]>> =
+                std::sync::OnceLock::new();
+            let hostile_lut = HOSTILE_FLEE_BLOCKS.get_or_init(|| {
+                let mut lut = vec![false; ferrite_data::blocks::STATE_COUNT];
+                for (id, slot) in lut.iter_mut().enumerate() {
+                    if let Ok(state_id) = u16::try_from(id)
+                        && (ferrite_data::block_props::get(state_id).fluid.is_some()
+                            || ferrite_data::blocks::state(state_id).is_some_and(|(name, _)| {
+                                name.contains("fire")
+                                    || name == "minecraft:cactus"
+                                    || name == "minecraft:magma_block"
+                            }))
+                    {
+                        *slot = true;
+                    }
+                }
+                lut.into_boxed_slice()
+            });
+            let hostile = hostile_lut.get(state as usize).copied().unwrap_or(false);
             return (!hostile).then_some(f64::from(by));
         }
     }
@@ -8343,6 +8369,8 @@ mod tests {
         }
         let after = mob::state(&store, zombie).map_or(0.0, |m| m.health);
         assert!(after < before, "{after} >= {before}");
+        // Vanilla `LivingEntity.hurtServer`: the tamed wolf's bite credits its owner.
+        assert_eq!(mob::state(&store, zombie).unwrap().last_killer, Some(owner));
     }
 
     #[test]

@@ -1685,6 +1685,12 @@ impl ComponentPatch {
         self.values.get(&id).and_then(Option::as_ref)
     }
 
+    /// Single-lookup entry query: `None` if absent from the patch, `Some(None)` if explicitly
+    /// removed from defaults, `Some(Some(component))` if added or overridden.
+    pub fn get_entry(&self, id: u16) -> Option<Option<&Component>> {
+        self.values.get(&id).map(Option::as_ref)
+    }
+
     /// Whether the patch removes a component type from the item's defaults.
     pub fn is_removed(&self, id: u16) -> bool {
         matches!(self.values.get(&id), Some(None))

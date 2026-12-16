@@ -185,6 +185,28 @@ impl FluidTicks {
     pub fn advance(&mut self, world: &mut impl FluidWorld) {
         self.run_until(world, self.now.saturating_add(1));
     }
+    /// Advances `now` by one tick without touching `world` if no ticks are parked or due
+    /// in `now..=now+1`. Returns `true` when skipped.
+    pub fn advance_if_idle(&mut self) -> bool {
+        if !self.parked.is_empty() {
+            return false;
+        }
+        let t0 = self.now;
+        let t1 = t0.saturating_add(1);
+        let mask = (1u64 << (t0 & 63)) | (1u64 << (t1 & 63));
+        if self.wheel_mask & mask != 0 {
+            return false;
+        }
+        if self
+            .queue
+            .peek()
+            .is_some_and(|&Reverse((due, _, _))| due <= t1)
+        {
+            return false;
+        }
+        self.now = t1;
+        true
+    }
     /// Processes due work in due-time then insertion order; later work remains queued.
     pub fn run_until(&mut self, world: &mut impl FluidWorld, tick: u64) {
         assert!(tick >= self.now, "cannot rewind fluid ticks");
@@ -209,8 +231,11 @@ impl FluidTicks {
                 remaining.clear();
                 for (due, seq, pos) in entries.drain(..) {
                     if due <= cursor {
-                        if self.pending.get(&pos) == Some(&(due, seq)) {
-                            self.pending.remove(&pos);
+                        if let std::collections::hash_map::Entry::Occupied(entry) =
+                            self.pending.entry(pos)
+                            && *entry.get() == (due, seq)
+                        {
+                            entry.remove();
                             self.now = due;
                             self.tick(world, pos);
                         }
@@ -229,12 +254,13 @@ impl FluidTicks {
                     break;
                 }
                 self.queue.pop();
-                if self.pending.get(&pos) != Some(&(due, seq)) {
-                    continue;
+                if let std::collections::hash_map::Entry::Occupied(entry) = self.pending.entry(pos)
+                    && *entry.get() == (due, seq)
+                {
+                    entry.remove();
+                    self.now = due;
+                    self.tick(world, pos);
                 }
-                self.pending.remove(&pos);
-                self.now = due;
-                self.tick(world, pos);
             }
             cursor = match cursor.checked_add(1) {
                 Some(next) => next,
@@ -251,26 +277,41 @@ impl FluidTicks {
     fn changed(&mut self, world: &mut impl FluidWorld, pos: Position, kind: FluidKind) {
         // Waterlogged blocks also schedule fluid ticks (SimpleWaterloggedBlock.placeLiquid).
         // Their source water spreads while the containing block remains intact.
-        let delay = u64::from(tick_delay(kind, world.ultrawarm()));
+        let mut has_lava = kind == FluidKind::Lava;
+        let ultrawarm = world.ultrawarm();
+        let delay = u64::from(tick_delay(kind, ultrawarm));
         if delay > 0 && world.owns(pos.0, pos.2) {
             self.schedule(pos, delay);
         }
+        let mut lava_neighbors = [(0, 0, 0); 6];
+        let mut lava_count = 0usize;
         for d in NEIGHBORS {
             if let Some(n) = offset(pos, d) {
-                let state = block(world, n);
-                if world.owns(n.0, n.2) && fluid_state(state).kind != FluidKind::Empty {
-                    let f = fluid_state(state);
-                    self.schedule(n, u64::from(tick_delay(f.kind, world.ultrawarm())));
+                let f = fluid_state(block(world, n));
+                if f.kind != FluidKind::Empty {
+                    if world.owns(n.0, n.2) {
+                        self.schedule(n, u64::from(tick_delay(f.kind, ultrawarm)));
+                    }
+                    if f.kind == FluidKind::Lava {
+                        has_lava = true;
+                        lava_neighbors[lava_count] = n;
+                        lava_count += 1;
+                    }
                 }
             }
         }
-        for n in std::iter::once(Some(pos))
-            .chain(NEIGHBORS.into_iter().map(|d| offset(pos, d)))
-            .flatten()
-        {
-            let f = fluid_state(block(world, n));
-            if f.kind == FluidKind::Lava {
-                self.lava_reaction(world, n, f);
+        if has_lava {
+            if kind == FluidKind::Lava {
+                let f = fluid_state(block(world, pos));
+                if f.kind == FluidKind::Lava {
+                    self.lava_reaction(world, pos, f);
+                }
+            }
+            for &n in &lava_neighbors[..lava_count] {
+                let f = fluid_state(block(world, n));
+                if f.kind == FluidKind::Lava {
+                    self.lava_reaction(world, n, f);
+                }
             }
         }
     }

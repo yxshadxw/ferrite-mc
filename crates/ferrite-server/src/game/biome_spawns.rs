@@ -51,13 +51,27 @@ pub fn world_gen_probability(biome: &str) -> Option<f32> {
 }
 
 /// The spawn list a structure (`minecraft:swamp_hut`) overrides a category with.
+#[cfg(test)]
 pub fn structure(id: &str, category: Category) -> Option<&'static [SpawnEntry]> {
     structures().get(id)?.by_category[index(category)].as_deref()
 }
 
-/// The structure ids that override at least one category.
-pub fn structure_ids() -> impl Iterator<Item = &'static str> {
-    structures().keys().map(String::as_str)
+type StructureSpawnList = (&'static str, &'static [SpawnEntry]);
+
+/// The structures that override `category`, with their spawn list (possibly empty).
+pub fn structures_for(category: Category) -> &'static [StructureSpawnList] {
+    static BY_CATEGORY: OnceLock<[Vec<StructureSpawnList>; 7]> = OnceLock::new();
+    &BY_CATEGORY.get_or_init(|| {
+        std::array::from_fn(|i| {
+            structures()
+                .iter()
+                .filter_map(|(id, over)| {
+                    let list = over.by_category[i].as_deref()?;
+                    Some((id.as_str(), list))
+                })
+                .collect()
+        })
+    })[index(category)]
 }
 
 fn data_dir(sub: &str) -> std::path::PathBuf {

@@ -90,30 +90,19 @@ impl ItemStack {
     /// the item's default. A removed `max_stack_size` falls back to vanilla's missing-component
     /// default of 1.
     pub fn max_stack_size(&self) -> i32 {
-        match self.components.get(ids::MAX_STACK_SIZE) {
-            Some(Component::MaxStackSize(size)) => *size,
+        match self.components.get_entry(ids::MAX_STACK_SIZE) {
+            Some(Some(Component::MaxStackSize(size))) => *size,
             Some(_) => 1,
-            None => {
-                if self.components.is_removed(ids::MAX_STACK_SIZE) {
-                    1
-                } else {
-                    item_defaults(self.item).map_or(1, |defaults| defaults.max_stack_size)
-                }
-            }
+            None => item_defaults(self.item).map_or(1, |defaults| defaults.max_stack_size),
         }
     }
 
     /// The item's durability, from the `minecraft:max_damage` component, if it can take damage.
     pub fn max_damage(&self) -> Option<i32> {
-        match self.components.get(ids::MAX_DAMAGE) {
-            Some(Component::MaxDamage(value)) => Some(*value),
-            _ => {
-                if self.components.is_removed(ids::MAX_DAMAGE) {
-                    None
-                } else {
-                    item_defaults(self.item).and_then(|defaults| defaults.max_damage)
-                }
-            }
+        match self.components.get_entry(ids::MAX_DAMAGE) {
+            Some(Some(Component::MaxDamage(value))) => Some(*value),
+            Some(_) => None,
+            None => item_defaults(self.item).and_then(|defaults| defaults.max_damage),
         }
     }
 
@@ -132,15 +121,10 @@ impl ItemStack {
 
     /// Rarity, from the `minecraft:rarity` component or the item's default.
     pub fn rarity(&self) -> Rarity {
-        match self.components.get(ids::RARITY) {
-            Some(Component::Rarity(rarity)) => *rarity,
-            _ => {
-                if self.components.is_removed(ids::RARITY) {
-                    Rarity::Common
-                } else {
-                    item_defaults(self.item).map_or(Rarity::Common, |defaults| defaults.rarity)
-                }
-            }
+        match self.components.get_entry(ids::RARITY) {
+            Some(Some(Component::Rarity(rarity))) => *rarity,
+            Some(_) => Rarity::Common,
+            None => item_defaults(self.item).map_or(Rarity::Common, |defaults| defaults.rarity),
         }
     }
 

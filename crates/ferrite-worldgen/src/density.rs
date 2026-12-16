@@ -971,6 +971,50 @@ impl DensityFunction {
                     });
                 }
             }
+            DensityFunction::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let mut inp = [0.0f64; 32];
+                input.compute_batch_xz(xs, y, zs, noises, cache, &mut inp[..len]);
+                let mut any_in = false;
+                let mut any_out = false;
+                for &v in &inp[..len] {
+                    if v >= *min_inclusive && v < *max_exclusive {
+                        any_in = true;
+                    } else {
+                        any_out = true;
+                    }
+                }
+                if !any_out {
+                    when_in_range.compute_batch_xz(xs, y, zs, noises, cache, out);
+                } else if !any_in {
+                    when_out_of_range.compute_batch_xz(xs, y, zs, noises, cache, out);
+                } else {
+                    let mut in_buf = [0.0f64; 32];
+                    let mut out_buf = [0.0f64; 32];
+                    when_in_range.compute_batch_xz(xs, y, zs, noises, cache, &mut in_buf[..len]);
+                    when_out_of_range.compute_batch_xz(
+                        xs,
+                        y,
+                        zs,
+                        noises,
+                        cache,
+                        &mut out_buf[..len],
+                    );
+                    for i in 0..len {
+                        let v = inp[i];
+                        out[i] = if v >= *min_inclusive && v < *max_exclusive {
+                            in_buf[i]
+                        } else {
+                            out_buf[i]
+                        };
+                    }
+                }
+            }
             _ => {
                 for i in 0..len {
                     out[i] =
@@ -1870,6 +1914,72 @@ mod tests {
     }
 }
 
+/// A single-input pure outer expression (e.g. `squeeze(interpolated)`) recognised at setup so
+/// the per-block loop can evaluate it without walking the AST.
+#[derive(Debug, Clone, Copy)]
+pub enum OuterSingle {
+    Identity,
+    Abs,
+    Square,
+    Cube,
+    HalfNegative,
+    QuarterNegative,
+    Squeeze,
+    Negate,
+}
+
+impl OuterSingle {
+    pub fn detect(node: &DensityFunction) -> Option<Self> {
+        match node {
+            DensityFunction::Interpolated(_) => Some(Self::Identity),
+            DensityFunction::Wrapper(inner) => Self::detect(inner),
+            DensityFunction::Mapped { op, input }
+                if matches!(input.as_ref(), DensityFunction::Interpolated(_)) =>
+            {
+                Some(match op {
+                    MappedOp::Abs => Self::Abs,
+                    MappedOp::Square => Self::Square,
+                    MappedOp::Cube => Self::Cube,
+                    MappedOp::HalfNegative => Self::HalfNegative,
+                    MappedOp::QuarterNegative => Self::QuarterNegative,
+                    MappedOp::Squeeze => Self::Squeeze,
+                    MappedOp::Negate => Self::Negate,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn eval(self, x: f32) -> f32 {
+        match self {
+            Self::Identity => x,
+            Self::Abs => x.abs(),
+            Self::Square => x * x,
+            Self::Cube => x * x * x,
+            Self::HalfNegative => {
+                if x > 0.0 {
+                    x
+                } else {
+                    x * 0.5
+                }
+            }
+            Self::QuarterNegative => {
+                if x > 0.0 {
+                    x
+                } else {
+                    x * 0.25
+                }
+            }
+            Self::Squeeze => {
+                let c = x.clamp(-1.0, 1.0);
+                c / 2.0 - c * c * c / 24.0
+            }
+            Self::Negate => -x,
+        }
+    }
+}
+
 /// Flat stack-machine instruction for pure outer expressions around `interpolated` inputs.
 #[derive(Debug, Clone, Copy)]
 enum OuterOp {
@@ -1885,11 +1995,87 @@ enum OuterOp {
     Jump(u16),
 }
 
+/// Recognises the vanilla Overworld `noodle` outer expression:
+/// `range_choice(input0, -1e6..0, 64.0, input1 + max(|input2|, |input3|) * 1.5)`.
+fn is_noodle_outer(root: &DensityFunction) -> bool {
+    let DensityFunction::RangeChoice {
+        input,
+        min_inclusive,
+        max_exclusive,
+        when_in_range,
+        when_out_of_range,
+    } = root
+    else {
+        return false;
+    };
+    if !matches!(input.as_ref(), DensityFunction::Interpolated(_))
+        || *min_inclusive != -1_000_000.0
+        || *max_exclusive != 0.0
+    {
+        return false;
+    }
+    let DensityFunction::Constant(in_range) = when_in_range.as_ref() else {
+        return false;
+    };
+    if *in_range != 64.0 {
+        return false;
+    }
+    let DensityFunction::Binary {
+        op: BinaryOp::Add,
+        arg1,
+        arg2,
+    } = when_out_of_range.as_ref()
+    else {
+        return false;
+    };
+    if !matches!(arg1.as_ref(), DensityFunction::Interpolated(_)) {
+        return false;
+    }
+    let DensityFunction::Binary {
+        op: BinaryOp::Mul,
+        arg1: mul_left,
+        arg2: mul_right,
+    } = arg2.as_ref()
+    else {
+        return false;
+    };
+    let DensityFunction::Constant(scale) = mul_right.as_ref() else {
+        return false;
+    };
+    if *scale != 1.5 {
+        return false;
+    }
+    let DensityFunction::Binary {
+        op: BinaryOp::Max,
+        arg1: max_left,
+        arg2: max_right,
+    } = mul_left.as_ref()
+    else {
+        return false;
+    };
+    let is_abs_interpolated = |node: &DensityFunction| -> bool {
+        matches!(
+            node,
+            DensityFunction::Mapped {
+                op: MappedOp::Abs,
+                input,
+            } if matches!(input.as_ref(), DensityFunction::Interpolated(_))
+        )
+    };
+    is_abs_interpolated(max_left) && is_abs_interpolated(max_right)
+}
+
 /// Compiled flat RPN bytecode for `eval_outer_multi_f32` expressions, replacing per-block AST
 /// recursion with a branch-skipping stack VM.
 #[derive(Debug, Clone)]
 pub struct OuterProgram {
     ops: Vec<OuterOp>,
+    fast: Option<OuterFast>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OuterFast {
+    Noodle,
 }
 
 impl OuterProgram {
@@ -1899,7 +2085,8 @@ impl OuterProgram {
         if !Self::emit(root, &mut ops, &mut input_idx) {
             return None;
         }
-        Some(Self { ops })
+        let fast = is_noodle_outer(root).then_some(OuterFast::Noodle);
+        Some(Self { ops, fast })
     }
 
     fn emit(node: &DensityFunction, ops: &mut Vec<OuterOp>, input_idx: &mut usize) -> bool {
@@ -1975,6 +2162,38 @@ impl OuterProgram {
 
     #[inline]
     pub fn eval(&self, vals: &[f32]) -> f32 {
+        if let Some(OuterFast::Noodle) = self.fast {
+            let v0 = vals[0];
+            if f64::from(v0) >= -1_000_000.0 && f64::from(v0) < 0.0 {
+                return 64.0;
+            }
+            let a = vals[2].abs();
+            let b = vals[3].abs();
+            let m = a.max(b);
+            return vals[1] + (m * 1.5f32);
+        }
+        self.eval_with(vals.len(), |idx| vals[idx])
+    }
+
+    /// Evaluates directly from the per-cell interpolated node grids (`grids[node][block]`), so the
+    /// per-block loop does not copy every input into a scratch array.
+    #[inline]
+    pub fn eval_cells(&self, grids: &[[f32; 512]; 8], block: usize) -> f32 {
+        if let Some(OuterFast::Noodle) = self.fast {
+            let v0 = grids[0][block];
+            if f64::from(v0) >= -1_000_000.0 && f64::from(v0) < 0.0 {
+                return 64.0;
+            }
+            let a = grids[2][block].abs();
+            let b = grids[3][block].abs();
+            let m = a.max(b);
+            return grids[1][block] + (m * 1.5f32);
+        }
+        self.eval_with(grids.len(), |idx| grids[idx][block])
+    }
+
+    #[inline]
+    fn eval_with(&self, input_len: usize, input: impl Fn(usize) -> f32) -> f32 {
         let mut stack = [0.0f32; 32];
         let mut sp = 0usize;
         let mut pc = 0usize;
@@ -1986,7 +2205,9 @@ impl OuterProgram {
                     pc += 1;
                 }
                 OuterOp::Input(idx) => {
-                    stack[sp] = vals[usize::from(idx)];
+                    let idx = usize::from(idx);
+                    debug_assert!(idx < input_len);
+                    stack[sp] = input(idx);
                     sp += 1;
                     pc += 1;
                 }

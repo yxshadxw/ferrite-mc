@@ -871,11 +871,11 @@ impl LightEngine {
         const DELTA: [isize; 6] = [-1, 1, -256, 256, -16, 16];
         while let Some(item) = self.queue.pop_front() {
             let (x, y, z, mask) = Self::unpack_item(item);
-            let level = self.level_at(kind, x, y, z);
+            let i = Self::index(x, y, z);
+            let level = self.level_in(kind as usize, (i >> 12) + 9, i & 4095);
             if level <= 1 {
                 continue;
             }
-            let i = Self::index(x, y, z);
             let from = self.blocks[i];
             // A cell with every neighbour in its own section needs no bounds, loaded-chunk or
             // pending-edge handling.
@@ -885,7 +885,9 @@ impl LightEngine {
             if interior {
                 let section = (i >> 12) + 9;
                 for (direction, &delta) in DELTA.iter().enumerate() {
-                    if mask & (1 << direction) == 0 {
+                    if mask & (1 << direction) == 0
+                        || (from.emission == 0 && from.faces[direction] == 1)
+                    {
                         continue;
                     }
                     let n = i.wrapping_add_signed(delta);
@@ -902,7 +904,9 @@ impl LightEngine {
                 continue;
             }
             for (direction, &(dx, dy, dz)) in DIRECTIONS.iter().enumerate() {
-                if mask & (1 << direction) == 0 {
+                if mask & (1 << direction) == 0
+                    || (from.emission == 0 && from.faces[direction] == 1)
+                {
                     continue;
                 }
                 let nx = x as i32 + dx;

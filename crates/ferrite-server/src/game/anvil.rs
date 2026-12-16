@@ -43,6 +43,38 @@ fn read_column(
     column_from_nbt_bytes(&data, dimension, registry).map(Some)
 }
 
+/// Flat lookup table of vanilla pressure-plate block states so `AnvilChunkSource` can prove in
+/// O(1) that no pressure plates exist in the world and let regions skip per-entity plate probing.
+fn is_pressure_plate_state(state: u32) -> bool {
+    static TABLE: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = vec![false; ferrite_data::blocks::STATE_COUNT];
+        for (id, slot) in t.iter_mut().enumerate() {
+            if let Some((name, _)) = ferrite_data::blocks::state(id as u16)
+                && name.ends_with("_pressure_plate")
+            {
+                *slot = true;
+            }
+        }
+        t.into_boxed_slice()
+    });
+    table.get(state as usize).copied().unwrap_or(false)
+}
+
+fn chunk_has_pressure_plate(chunk: &Chunk) -> bool {
+    chunk.sections().iter().any(|section| {
+        if section.block_count() == 0 {
+            return false;
+        }
+        let palette = section.blocks().palette();
+        if !palette.is_empty() {
+            palette.iter().any(|&id| is_pressure_plate_state(id))
+        } else {
+            (0..4096).any(|i| section.blocks().get(i).is_some_and(is_pressure_plate_state))
+        }
+    })
+}
+
 /// One ready or failed chunk frame returned by [`ChunkSource::get_frames_batch`].
 pub type BatchFrameEntry = (usize, i32, i32, Result<Arc<SharedFrame>, String>);
 
@@ -195,6 +227,7 @@ struct Dirty {
     light: LightData,
     frame: Option<Arc<SharedFrame>>,
     version: u64,
+    encoding: bool,
 }
 
 /// What a cache lookup found.
@@ -265,12 +298,51 @@ pub struct AnvilChunkSource {
     light_pool: Mutex<Option<(usize, Arc<ferrite_light::LightPool>)>>,
     /// Shared wire frame encoder used to pre-compress cached chunk packets once per chunk.
     shared_encoder: RwLock<Arc<FrameEncoder>>,
+    /// True once `set_shared_compression` has configured the live server's wire compression.
+    has_shared_compression: AtomicBool,
+    /// Monotonically incremented whenever a block entity is mutated or a chunk carrying block
+    /// entities enters the cache, allowing regions to skip held-chunk scans when unchanged.
+    block_entity_rev: AtomicU64,
+    /// Chunks known to contain at least one pressure plate block, plus a monotonic revision so
+    /// regions can cache a local copy and skip per-entity plate probing on all other chunks.
+    plate_chunks: RwLock<FxSet<(i32, i32)>>,
+    plate_chunks_rev: AtomicU64,
     /// Set once for a runtime world, so code holding only the source resolves the right world.
     runtime_id: std::sync::OnceLock<uuid::Uuid>,
     /// Chunks whose chunk-generation animal spawn already ran (`claim_generation_spawn`).
     gen_spawned: Mutex<FxSet<(i32, i32)>>,
 }
 impl AnvilChunkSource {
+    #[inline]
+    pub fn block_entity_rev(&self) -> u64 {
+        self.block_entity_rev.load(Ordering::Acquire)
+    }
+    #[inline]
+    pub fn plate_chunks_rev(&self) -> u64 {
+        self.plate_chunks_rev.load(Ordering::Acquire)
+    }
+    pub fn copy_plate_chunks_into(&self, dst: &mut FxSet<(i32, i32)>) {
+        dst.clear();
+        let guard = self.plate_chunks.read().unwrap();
+        dst.extend(guard.iter().copied());
+    }
+    #[inline]
+    fn note_block_state(&self, cx: i32, cz: i32, state: u32) {
+        if is_pressure_plate_state(state) {
+            let mut guard = self.plate_chunks.write().unwrap();
+            if guard.insert((cx, cz)) {
+                self.plate_chunks_rev.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    fn note_chunk_plates(&self, cx: i32, cz: i32, chunk: &Chunk) {
+        if chunk_has_pressure_plate(chunk) {
+            let mut guard = self.plate_chunks.write().unwrap();
+            if guard.insert((cx, cz)) {
+                self.plate_chunks_rev.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
     #[inline]
     /// A counter that grows whenever a block or block entity in the cache shard holding chunk
     /// `(cx, cz)` is written. Equal values at two moments prove nothing in those chunks changed
@@ -336,6 +408,10 @@ impl AnvilChunkSource {
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
+            has_shared_compression: AtomicBool::new(false),
+            block_entity_rev: AtomicU64::new(1),
+            plate_chunks: RwLock::new(FxSet::default()),
+            plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         })
@@ -384,6 +460,10 @@ impl AnvilChunkSource {
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
+            has_shared_compression: AtomicBool::new(false),
+            block_entity_rev: AtomicU64::new(1),
+            plate_chunks: RwLock::new(FxSet::default()),
+            plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         }))
@@ -432,6 +512,10 @@ impl AnvilChunkSource {
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
+            has_shared_compression: AtomicBool::new(false),
+            block_entity_rev: AtomicU64::new(1),
+            plate_chunks: RwLock::new(FxSet::default()),
+            plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
             gen_spawned: Mutex::new(FxSet::default()),
         })
@@ -885,6 +969,23 @@ impl AnvilChunkSource {
         }
         shard.ready_column(x, z).map(|col| Arc::clone(&col.chunk))
     }
+    /// Returns `(Arc<Chunk>, ticking_section_mask)` only when the loaded chunk has at least one
+    /// randomly-ticking section, avoiding `Arc` refcount churn on empty/non-ticking chunks.
+    pub(super) fn ticking_chunk_arc(&self, x: i32, z: i32) -> Option<(Arc<Chunk>, u32)> {
+        let shard = self.shard(x, z).read();
+        let chunk = if let Some(dirty) = shard.dirty.get(&(x, z)) {
+            &dirty.chunk
+        } else {
+            &shard.ready_column(x, z)?.chunk
+        };
+        let mut mask = 0u32;
+        for (i, section) in chunk.sections().iter().enumerate() {
+            if i < 32 && section.is_randomly_ticking() {
+                mask |= 1u32 << i;
+            }
+        }
+        (mask != 0).then(|| (Arc::clone(chunk), mask))
+    }
     /// Whether the chunk is resident in this source right now (loaded and readable).
     pub fn chunk_resident(&self, x: i32, z: i32) -> bool {
         self.with_loaded_chunk(x, z, |_| ()).is_some()
@@ -1016,13 +1117,19 @@ impl AnvilChunkSource {
     fn open_sky_light(&self, x: i32, y: i32, z: i32) -> Option<u8> {
         let min_y = self.dimension.min_y();
         let max_y = min_y + self.dimension.height() - 1;
-        for scan in y.clamp(min_y, max_y)..=max_y {
-            let state = self.block(x, scan, z)?;
-            if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
-                return Some(0);
+        let lx = x.rem_euclid(16) as u8;
+        let lz = z.rem_euclid(16) as u8;
+        let start = y.clamp(min_y, max_y);
+        self.with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
+            for scan in start..=max_y {
+                let state = chunk.block(lx, scan, lz)?;
+                if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
+                    return Some(0);
+                }
             }
-        }
-        Some(15)
+            Some(15)
+        })
+        .flatten()
     }
     /// The biome name at a block, from the chunk's biome cells. The flat test world has no
     /// biome source and reports its generated plains column.
@@ -1201,14 +1308,19 @@ impl AnvilChunkSource {
     }
     /// The highest non-air block in a loaded column.
     pub fn highest_block_y(&self, x: i32, z: i32) -> Option<i32> {
-        self.block(x, 0, z)?;
-        for y in (-64..=319).rev() {
-            let state = self.block(x, y, z)?;
-            if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
-                return Some(y);
+        let lx = x.rem_euclid(16) as u8;
+        let lz = z.rem_euclid(16) as u8;
+        self.with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
+            for y in (-64..=319).rev() {
+                if let Some(state) = chunk.block(lx, y, lz)
+                    && let Ok(id) = u16::try_from(state)
+                    && !ferrite_data::block_props::get(id).is_air
+                {
+                    return y;
+                }
             }
-        }
-        Some(-64)
+            -64
+        })
     }
     /// The block entity at a block, when its chunk is loaded and has one.
     pub fn block_entity(&self, x: i32, y: i32, z: i32) -> Option<ferrite_world::BlockEntity> {
@@ -1258,19 +1370,34 @@ impl AnvilChunkSource {
 
     /// Positions of loaded block entities inside `held` chunks matching `predicate`, probing only
     /// shards owned by `held` without cloning NBT compounds or scanning empty `block_entities` maps.
-    pub fn block_entity_positions_in_held(
+    pub fn block_entity_positions_in_held<H: std::hash::BuildHasher>(
         &self,
-        held: &std::collections::HashMap<ferrite_region::ChunkPos, usize>,
+        held: &std::collections::HashMap<ferrite_region::ChunkPos, usize, H>,
         mut predicate: impl FnMut([i32; 3], &ferrite_world::BlockEntity) -> bool,
     ) -> Vec<[i32; 3]> {
+        let mut out = Vec::new();
+        self.for_each_block_entity_in_held(held, |pos, entity| {
+            if predicate(pos, entity) {
+                out.push(pos);
+            }
+        });
+        out
+    }
+
+    /// Visits every loaded block entity inside `held` chunks without cloning NBT compounds or
+    /// scanning empty `block_entities` maps.
+    pub fn for_each_block_entity_in_held<H: std::hash::BuildHasher>(
+        &self,
+        held: &std::collections::HashMap<ferrite_region::ChunkPos, usize, H>,
+        mut visit: impl FnMut([i32; 3], &ferrite_world::BlockEntity),
+    ) {
         if held.is_empty() {
-            return Vec::new();
+            return;
         }
         thread_local! {
             static HELD_BUCKETS: std::cell::RefCell<[Vec<(i32, i32)>; CACHE_SHARDS]> =
                 std::cell::RefCell::new(std::array::from_fn(|_| Vec::new()));
         }
-        let mut out = Vec::new();
         HELD_BUCKETS.with(|cell| {
             let mut buckets = cell.borrow_mut();
             for b in buckets.iter_mut() {
@@ -1297,10 +1424,7 @@ impl AnvilChunkSource {
                             continue;
                         }
                         for (&(x, y, z), entity) in &chunk.block_entities {
-                            let pos = [cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)];
-                            if predicate(pos, entity) {
-                                out.push(pos);
-                            }
+                            visit([cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)], entity);
                         }
                     }
                 } else {
@@ -1311,10 +1435,7 @@ impl AnvilChunkSource {
                             continue;
                         }
                         for (&(x, y, z), entity) in &dirty.chunk.block_entities {
-                            let pos = [cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)];
-                            if predicate(pos, entity) {
-                                out.push(pos);
-                            }
+                            visit([cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)], entity);
                         }
                     }
                     for (&(cx, cz), entry) in &shard.entries {
@@ -1326,17 +1447,13 @@ impl AnvilChunkSource {
                                 continue;
                             }
                             for (&(x, y, z), entity) in &column.chunk.block_entities {
-                                let pos = [cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)];
-                                if predicate(pos, entity) {
-                                    out.push(pos);
-                                }
+                                visit([cx * 16 + i32::from(x), y, cz * 16 + i32::from(z)], entity);
                             }
                         }
                     }
                 }
             }
         });
-        out
     }
 
     fn for_each_block_entity(&self, mut f: impl FnMut([i32; 3], &ferrite_world::BlockEntity)) {
@@ -1402,6 +1519,7 @@ impl AnvilChunkSource {
         } else {
             chunk_mut.block_entities.remove(&local);
         }
+        self.block_entity_rev.fetch_add(1, Ordering::Release);
         self.stats.encodes.fetch_add(1, Ordering::Relaxed);
         let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
         let frame = encode_column_packet(key.0, key.1, &chunk, &light, &encoder)?;
@@ -1414,6 +1532,7 @@ impl AnvilChunkSource {
                 light,
                 frame: Some(frame),
                 version,
+                encoding: false,
             },
         );
         Ok(result)
@@ -1429,6 +1548,7 @@ impl AnvilChunkSource {
         expected: Option<u32>,
         state: u32,
     ) -> anyhow::Result<()> {
+        self.note_block_state(x >> 4, z >> 4, state);
         let key = (x >> 4, z >> 4);
         let lx = (x & 15) as u8;
         let lz = (z & 15) as u8;
@@ -1478,6 +1598,7 @@ impl AnvilChunkSource {
                 light,
                 frame: Some(frame),
                 version,
+                encoding: false,
             },
         );
         if self.lighting_pool.load(Ordering::Relaxed) {
@@ -1496,6 +1617,7 @@ impl AnvilChunkSource {
         expected: Option<u32>,
         state: u32,
     ) -> anyhow::Result<()> {
+        self.note_block_state(x >> 4, z >> 4, state);
         let key = (x >> 4, z >> 4);
         let lx = (x & 15) as u8;
         let lz = (z & 15) as u8;
@@ -1539,6 +1661,7 @@ impl AnvilChunkSource {
                 light,
                 frame: None,
                 version,
+                encoding: false,
             },
         );
         if self.lighting_pool.load(Ordering::Relaxed) {
@@ -1567,6 +1690,9 @@ impl AnvilChunkSource {
 
     /// Atomically applies a set of expected-state block changes to loaded chunks.
     pub fn compare_set_blocks(&self, changes: &[([i32; 3], u32, u32)]) -> anyhow::Result<()> {
+        for &([x, _, z], _, state) in changes {
+            self.note_block_state(x >> 4, z >> 4, state);
+        }
         let mut positions = FxSet::default();
         let mut shard_mask = 0u32;
         for &(pos @ [x, _, z], _, _) in changes {
@@ -1646,6 +1772,7 @@ impl AnvilChunkSource {
                     light,
                     frame: Some(frame),
                     version,
+                    encoding: false,
                 },
             );
             if track_relight {
@@ -1670,6 +1797,15 @@ impl AnvilChunkSource {
             level,
             skip_incompressible,
         ));
+        self.has_shared_compression.store(true, Ordering::Release);
+    }
+
+    /// Returns the shared wire frame encoder when `set_shared_compression` has been configured
+    /// for a live server, or `None` in standalone tests that inspect raw `Outbound::Packet`s.
+    pub fn shared_encoder_if_configured(&self) -> Option<Arc<FrameEncoder>> {
+        self.has_shared_compression
+            .load(Ordering::Acquire)
+            .then(|| Arc::clone(&self.shared_encoder.read().unwrap()))
     }
 
     fn light_pool(&self, workers: usize) -> Arc<ferrite_light::LightPool> {
@@ -1796,6 +1932,7 @@ impl AnvilChunkSource {
                         light,
                         frame: Some(frame),
                         version,
+                        encoding: false,
                     },
                 );
             } else {
@@ -1950,6 +2087,7 @@ impl AnvilChunkSource {
                     light,
                     frame: Some(frame),
                     version,
+                    encoding: false,
                 },
             );
             chunks.push((x, z));
@@ -1986,6 +2124,7 @@ impl AnvilChunkSource {
                 light: light.clone(),
                 frame: Some(frame),
                 version,
+                encoding: false,
             },
         );
         Ok(())
@@ -2052,7 +2191,7 @@ impl AnvilChunkSource {
                         }
                     };
                     let hint = self.biome_hint.load(Ordering::Relaxed);
-                    let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                    let now = self.clock.load(Ordering::Relaxed);
                     shard.entries.insert(
                         (x, z),
                         Entry::Ready(
@@ -2247,7 +2386,7 @@ impl AnvilChunkSource {
                                         )?
                                     }
                                 };
-                                let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                                let now = self.clock.load(Ordering::Relaxed);
                                 shard.entries.insert(
                                     (x, z),
                                     Entry::Ready(
@@ -2453,7 +2592,7 @@ impl AnvilChunkSource {
                                     )?
                                 }
                             };
-                            let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                            let now = self.clock.load(Ordering::Relaxed);
                             shard.entries.insert(
                                 (x, z),
                                 Entry::Ready(
@@ -2647,18 +2786,20 @@ impl AnvilChunkSource {
                                 break;
                             }
                         }
-                        FastSlot::Slow => match self.lookup(x, z, biome) {
-                            Lookup::Ready(frame) => out.push((idx, x, z, Ok(frame))),
-                            Lookup::Failed(error) => {
-                                out.push((idx, x, z, Err(error)));
-                                break;
-                            }
-                            Lookup::Loading => {
-                                if idx == 0 && require_first {
+                        FastSlot::Slow => {
+                            match self.lookup_inner(x, z, biome, !(idx == 0 && require_first)) {
+                                Lookup::Ready(frame) => out.push((idx, x, z, Ok(frame))),
+                                Lookup::Failed(error) => {
+                                    out.push((idx, x, z, Err(error)));
                                     break;
                                 }
+                                Lookup::Loading => {
+                                    if idx == 0 && require_first {
+                                        break;
+                                    }
+                                }
                             }
-                        },
+                        }
                     }
                 }
                 slots.clear();
@@ -2888,7 +3029,7 @@ impl AnvilChunkSource {
                 } else {
                     for &(ord, key) in misses.iter() {
                         let mut shard = self.shard(key.0, key.1).write();
-                        let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                        let now = self.clock.load(Ordering::Relaxed);
                         if shard.dirty.contains_key(&key) {
                             batch_hits += 1;
                             any_ready = true;
@@ -2989,10 +3130,19 @@ impl AnvilChunkSource {
                     shard.entries.get(&(x, z)),
                     Some(Entry::Pending { version, .. }) if *version == request
                 ) {
+                    let has_be = result
+                        .as_ref()
+                        .is_ok_and(|c| !c.chunk.block_entities.is_empty());
+                    if let Ok(col) = &result {
+                        source.note_chunk_plates(x, z, &col.chunk);
+                    }
                     shard.entries.insert(
                         (x, z),
                         Entry::Ready(result.map(Box::new), AtomicU64::new(now)),
                     );
+                    if has_be {
+                        source.block_entity_rev.fetch_add(1, Ordering::Release);
+                    }
                     source.pending.fetch_sub(1, Ordering::Release);
                 }
                 drop(shard);
@@ -3012,10 +3162,19 @@ impl AnvilChunkSource {
                         shard.entries.get(&(x, z)),
                         Some(Entry::Pending { version, .. }) if *version == request
                     ) {
+                        let has_be = result
+                            .as_ref()
+                            .is_ok_and(|c| !c.chunk.block_entities.is_empty());
+                        if let Ok(col) = &result {
+                            source.note_chunk_plates(x, z, &col.chunk);
+                        }
                         shard.entries.insert(
                             (x, z),
                             Entry::Ready(result.map(Box::new), AtomicU64::new(now)),
                         );
+                        if has_be {
+                            source.block_entity_rev.fetch_add(1, Ordering::Release);
+                        }
                         source.pending.fetch_sub(1, Ordering::Release);
                     }
                     drop(shard);
@@ -3027,6 +3186,10 @@ impl AnvilChunkSource {
         (any_ready, accepted)
     }
     fn lookup(self: &Arc<Self>, x: i32, z: i32, biome: i32) -> Lookup {
+        self.lookup_inner(x, z, biome, false)
+    }
+
+    fn lookup_inner(self: &Arc<Self>, x: i32, z: i32, biome: i32, offload_dirty: bool) -> Lookup {
         let key = (x, z);
         let flat_mode = self.terrain.is_none();
         let lookups = self.stats.lookups.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3046,7 +3209,7 @@ impl AnvilChunkSource {
         // Fast path: shared read lock for cache hits and already-pending loads.
         {
             let shard = shard_lock.read();
-            let now = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = self.clock.load(Ordering::Relaxed);
             if let Some(dirty) = shard.dirty.get(&key) {
                 if let Some(frame) = &dirty.frame {
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -3083,12 +3246,46 @@ impl AnvilChunkSource {
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 return Lookup::Ready(Arc::clone(frame));
             }
+            if offload_dirty {
+                if !dirty.encoding {
+                    dirty.encoding = true;
+                    let chunk = Arc::clone(&dirty.chunk);
+                    let light = dirty.light.clone();
+                    let ver = dirty.version;
+                    drop(shard);
+                    let source = Arc::clone(self);
+                    spawn_chunk_gen(move || {
+                        let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
+                        let encoded = encode_column_packet(x, z, &chunk, &light, &encoder);
+                        let mut shard = source.shard(x, z).write();
+                        if let Some(dirty) = shard.dirty.get_mut(&key) {
+                            dirty.encoding = false;
+                            if dirty.version == ver
+                                && let Ok(frame) = encoded
+                            {
+                                source.stats.encodes.fetch_add(1, Ordering::Relaxed);
+                                dirty.frame = Some(frame);
+                            }
+                        }
+                    });
+                }
+                return Lookup::Loading;
+            }
+            let chunk = Arc::clone(&dirty.chunk);
+            let light = dirty.light.clone();
+            let ver = dirty.version;
+            drop(shard);
             let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-            return match encode_column_packet(x, z, &dirty.chunk, &dirty.light, &encoder) {
+            return match encode_column_packet(x, z, &chunk, &light, &encoder) {
                 Ok(frame) => {
                     self.stats.encodes.fetch_add(1, Ordering::Relaxed);
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    dirty.frame = Some(Arc::clone(&frame));
+                    let mut shard = shard_lock.write();
+                    if let Some(dirty) = shard.dirty.get_mut(&key)
+                        && dirty.version == ver
+                    {
+                        dirty.frame = Some(Arc::clone(&frame));
+                    }
                     Lookup::Ready(frame)
                 }
                 Err(error) => Lookup::Failed(format!("{error:#}")),
@@ -3163,9 +3360,18 @@ impl AnvilChunkSource {
                 shard.entries.get(&key),
                 Some(Entry::Pending { version, .. }) if *version == request
             ) {
+                let has_be = result
+                    .as_ref()
+                    .is_ok_and(|c| !c.chunk.block_entities.is_empty());
+                if let Ok(col) = &result {
+                    source.note_chunk_plates(key.0, key.1, &col.chunk);
+                }
                 shard
                     .entries
                     .insert(key, Entry::Ready(result.map(Box::new), AtomicU64::new(now)));
+                if has_be {
+                    source.block_entity_rev.fetch_add(1, Ordering::Release);
+                }
                 source.pending.fetch_sub(1, Ordering::Release);
             }
             drop(shard);
