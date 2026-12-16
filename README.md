@@ -46,6 +46,7 @@ Measured on 2026-12-16 on a shared 12-vCPU Xeon 8358. Lower is better except for
 | Chunk fan-out, 200 players | **195.2×** faster (`69.34 → 0.36 ms`) | SharedFrame vs per-socket zlib |
 
 Wave 46 cut terrain+surface generation by ~17% (3.95–3.99 → 3.26–3.33 ms/chunk, same hash) and raised 12-thread Overworld worldgen to **176.9 ch/s** (+4.0%) while the 13-scenario bot matrix stayed flat within shared-host drift (12 of 13 scenarios at `0` ticks over 50 ms; 400 superflat logged 1 tick over 50 ms, 0 over 100 ms).
+Post-release (Wave 47, 2026-12-16): a dense player-cell grid plus deferred nearest-player lookup cut the `mobs/natural` stage by 62.8% (1.245 → 0.465 ms/call at 800/view 10); single-run tick time measured **9.54 / 19.20 ms** at 800/view 10 and **4.36 / 9.41 ms** at 1,000/view 2 (single runs; see the [post-release section](docs/perf/v1.2.13/README.md#post-release-tick-path-optimizations-wave-47-2026-12-16)).
 Latest report & full 13-scenario matrix: [v1.2.13 report](docs/perf/v1.2.13/README.md) · Previous baseline: [v1.2.12 report](docs/perf/v1.2.12/README.md).
 
 **Against other servers** (details and limits in [Why Ferrite is faster](#why-ferrite-is-faster)):

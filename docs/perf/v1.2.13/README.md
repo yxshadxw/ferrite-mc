@@ -65,6 +65,38 @@ and process thread count moved between `−6.5%` and `+5.0%`. Twelve of 13 scena
 - **Host load:** the recorded 1-minute load at run start was `0.96–10.58`; the high end includes
   decay from the previous in-process 800–1,000-bot run and is not a matched-load A/B.
 
+## Post-release tick-path optimizations (Wave 47, 2026-12-16)
+
+This section records follow-up work on the `yxshadxw/main` development branch after the v1.2.13
+release; it is **not** part of the release medians above. The build is `--release`
+(`lto = "fat"`, `codegen-units = 1`) and the two scenarios were run once each (30 s walk,
+`BOTS_ONLY_FIXTURE=1`) on the same shared host, so the tick totals are single runs and should
+be read with the host drift noted above.
+
+| Area | Change |
+|---|---|
+| `ferrite-entity` natural spawn | 16-block dense player-cell grid; a boolean `any_player_within_min` check (24-block threshold) runs before the spawn table lookup and the full nearest-player distance is deferred until an entry is actually picked; empty biome/structure tables no longer scan every player three times per chunk. Per-category structure override lists avoid probing structures that have no override for the category. |
+| `ferrite-server` spawn/region | Spawn-chunk candidate filter uses a player bounding-box lower bound instead of a per-chunk bitmap. Tracking keeps adaptive dirty-target/observer scans and skips static observer emits; empty-hand name lookups and sleep scans short-circuit; extra `mobs/*` stage timers were added. |
+
+| Scenario (single run) | v1.2.13 release median avg / p99 | Post-release avg / p99 (ms) | Delta avg / p99 | Peak RSS (post) | Ticks > 50 ms |
+|---|---:|---:|---:|---:|---:|
+| 800 bots · fixture · view 10 | `10.38 / 20.10` | **`9.54 / 19.20`** | `−8.1% / −4.5%` | `1,135 MiB` | 0 |
+| 1,000 bots · fixture · view 2 | `4.45 / 9.87` | **`4.36 / 9.41`** | `−2.1% / −4.7%` | `1,064 MiB` | 1 |
+
+Stage timings per region call (same `--release` binary before and after this pass):
+
+| Scope | Before (ms/call) | After (ms/call) | Change |
+|---|---:|---:|---:|
+| `mobs/natural` (800 / view 10) | `1.245` (`946.5 ms / 760`) | **`0.465`** (`351.7 ms / 756`) | **`−62.8%`** |
+| `mobs/natural` (1,000 / view 2) | `0.190` (`148.5 ms / 783`) | **`0.131`** (`103.1 ms / 788`) | **`−31.0%`** |
+| `region-tick/entities` (800 / view 10) | `2.908` | **`2.158`** | **`−25.8%`** |
+| `track/core` (800 / view 10) | `1.354` | `1.405` | `+3.8%` (drift) |
+| `region-tick/players` self (800 / view 10) | `0.754` | `0.763` | `+1.2%` (drift) |
+
+Raw logs for the post-release runs are kept outside the repository
+(`/tmp/bench_opt4/` and `/tmp/bench_opt5/` on the build host) and were not added to the
+committed report matrix.
+
 ## Worldgen (`v1.2.12 → v1.2.13`)
 
 | Workload | `v1.2.12` | **`v1.2.13`** | Delta |

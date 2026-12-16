@@ -12,6 +12,13 @@
 > previous in-process bot run decays into the next average. Raw logs and `metrics.json` are committed
 > next to the report.
 >
+> **Post-release (Wave 47, 2026-12-16):** follow-up tick-path work on `yxshadxw/main` cut the
+> `mobs/natural` stage by `62.8%` at 800/view 10 (`1.245 → 0.465 ms/call`) via a dense
+> player-cell grid and deferring full nearest-player distances until a spawn entry is picked;
+> single-run 800/view 10 measured `9.54 / 19.20 ms` and 1,000/view 2 measured `4.36 / 9.41 ms`.
+> These are single runs, not release medians; details and caveats are in
+> [`v1.2.13/README.md`](v1.2.13/README.md#post-release-tick-path-optimizations-wave-47-2026-12-16).
+>
 > **Previous release rerun: [`v1.2.12/README.md`](v1.2.12/README.md).** 800 bots view 10 at
 > `10.64 / 19.58 ms`, 1,000 view 2 at `4.31 / 10.66 ms`, worldgen `170.1 ch/s` at 12T and the same
 > terrain hash. All 13 scenarios stayed at 0 ticks over 50 ms; average tick time fell in 8 of 13 and
