@@ -1,5 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-label="Ferrite — a Minecraft server written in Rust">
-  <rect x="0.5" y="0.5" width="1199" height="339" rx="24" fill="#0a0a0b" stroke="#1e1e22"/>
+  <defs>
+    <radialGradient id="glow" cx="84%" cy="6%" r="70%">
+      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#e11d48" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cool" cx="6%" cy="112%" r="60%">
+      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="frame"><rect x="0.5" y="0.5" width="1199" height="339" rx="24"/></clipPath>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1199" height="339" rx="24" fill="#0a0a0b" stroke="#24242b"/>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="340" fill="url(#glow)"/>
+    <rect width="1200" height="340" fill="url(#cool)"/>
+  </g>
   <rect x="72" y="52" width="1056" height="1" fill="#1a1a1e"/>
 
   <!-- Brand -->
@@ -14,25 +31,25 @@
   <text x="70" y="190" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
         font-size="58" font-weight="700" letter-spacing="-2.2" fill="#f4f4f5">A Minecraft server</text>
   <text x="70" y="252" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="58" font-weight="700" letter-spacing="-2.2" fill="#f4f4f5">written in <tspan fill="#e11d48">Rust</tspan>.</text>
+        font-size="58" font-weight="700" letter-spacing="-2.2" fill="#f4f4f5">written in <tspan fill="#fb7185">Rust</tspan>.</text>
   <text x="72" y="288" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="15" fill="#8b8b94">Folia-style region threading · native protocol · vanilla-true worldgen</text>
+        font-size="15" fill="#8b8b94">Folia-style region threading · native protocol · vanilla-true worldgen · v1.2.12</text>
 
   <!-- Spec block -->
   <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
     <text x="842" y="132" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#5f5f68">REGIONS</text>
+          font-size="9" letter-spacing="1.6" fill="#7a7a85">REGIONS</text>
     <text x="842" y="152" font-size="13" fill="#d8d8dd">Folia-style, in parallel</text>
-    <rect x="842" y="166" width="286" height="1" fill="#1c1c21"/>
+    <rect x="842" y="166" width="286" height="1" fill="#1f1f25"/>
 
     <text x="842" y="190" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#5f5f68">RUNTIME</text>
-    <text x="842" y="210" font-size="13" fill="#d8d8dd">Pure Rust, no JVM</text>
-    <rect x="842" y="224" width="286" height="1" fill="#1c1c21"/>
+          font-size="9" letter-spacing="1.6" fill="#7a7a85">STORAGE</text>
+    <text x="842" y="210" font-size="13" fill="#d8d8dd">.fworld v4 zstd · Anvil</text>
+    <rect x="842" y="224" width="286" height="1" fill="#1f1f25"/>
 
     <text x="842" y="248" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#5f5f68">STORAGE</text>
-    <text x="842" y="268" font-size="13" fill="#d8d8dd">.fworld v3 · Anvil</text>
+          font-size="9" letter-spacing="1.6" fill="#7a7a85">v1.2.12</text>
+    <text x="842" y="268" font-size="13" fill="#d8d8dd">10.64 ms @ 800 bots · pure Rust</text>
   </g>
 
   <!-- Footer -->

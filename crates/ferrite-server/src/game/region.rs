@@ -7637,18 +7637,25 @@ impl Player {
                 ServerboundPlay::CommandSuggestion(p) => {
                     // Respond to `AskServer` tab-completion requests with matching online player
                     // names or basic entity selectors for the trailing token.
+                    // The wire `start`/`length` fields are character indices, not byte offsets,
+                    // and the list is capped like the vanilla client's visible suggestion set.
+                    const MAX_SUGGESTIONS: usize = 64;
                     let raw = p.command.strip_prefix('/').unwrap_or(&p.command);
                     let token_start = raw.rfind(' ').map_or(0, |i| i + 1);
                     let prefix = &raw[token_start..];
-                    let prefix_lower = prefix.to_ascii_lowercase();
-                    let offset = p.command.len() - raw.len() + token_start;
+                    let offset = p.command.chars().count() - raw.chars().count()
+                        + raw[..token_start].chars().count();
+                    let length = prefix.chars().count();
                     let mut entries = Vec::new();
                     {
                         let meta = CROSS_REGION_VIEWER_META
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         for (_, _, name) in meta.values() {
-                            if name.to_ascii_lowercase().starts_with(&prefix_lower) {
+                            if name
+                                .get(..prefix.len())
+                                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                            {
                                 entries.push(
                                     ferrite_protocol::packets::play::CommandSuggestionEntry {
                                         text: name.clone(),
@@ -7659,12 +7666,13 @@ impl Player {
                         }
                     }
                     entries.sort_by(|a, b| a.text.cmp(&b.text));
+                    entries.truncate(MAX_SUGGESTIONS);
                     send(
                         self,
                         &ferrite_protocol::packets::play::CommandSuggestions {
                             id: p.id,
                             start: VarInt(offset as i32),
-                            length: VarInt(prefix.len() as i32),
+                            length: VarInt(length as i32),
                             suggestions: entries,
                         },
                     );

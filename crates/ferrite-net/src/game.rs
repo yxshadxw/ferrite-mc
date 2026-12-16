@@ -575,6 +575,11 @@ impl OutboundReceiver {
 pub fn decode_play(data: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> {
     let mut b = data;
     let id = VarInt::decode(&mut b)?.0;
+    decode_play_after_id(id, b)
+}
+
+/// Decodes a play packet body when the caller already read its packet id.
+pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> {
     Ok(match id {
         0 => Some(ServerboundPlay::Confirm(ConfirmTeleport::decode(&mut b)?)),
         6 => Some(ServerboundPlay::ChatAck(ServerboundChatAck::decode(

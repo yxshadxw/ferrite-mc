@@ -49,11 +49,16 @@ pub struct SamplePlayer {
 #[derive(Debug, Default)]
 pub struct StatusState {
     players: parking_lot::RwLock<Vec<(u64, SamplePlayer)>>,
+    /// Bumped on every join/leave. The cached status frame is keyed by this revision so a
+    /// frame built just before a join cannot overwrite the cache with a stale player list.
+    revision: std::sync::atomic::AtomicU64,
     /// Pre-framed `StatusResponse` wire bytes invalidated on player join/leave.
     cached_wire: parking_lot::RwLock<Option<(u64, Arc<[u8]>)>>,
 }
 impl StatusState {
     fn invalidate_cache(&self) {
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.cached_wire.write() = None;
     }
     pub fn join(&self, session: u64, name: impl Into<String>, id: uuid::Uuid) {
@@ -87,9 +92,10 @@ impl StatusState {
     }
 }
 
-fn status_config_fingerprint(config: &ServerConfig) -> u64 {
+fn status_config_fingerprint(config: &ServerConfig, status_revision: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    status_revision.hash(&mut h);
     config.max_players.hash(&mut h);
     (config.enforce_secure_profile && config.online_mode).hash(&mut h);
     config.motd.hash(&mut h);
@@ -104,7 +110,13 @@ fn status_config_fingerprint(config: &ServerConfig) -> u64 {
 /// Returns pre-framed wire bytes for `StatusResponse`, reusing the cached frame until
 /// `StatusState` or status-relevant config fields change.
 fn status_wire_frame(config: &ServerConfig) -> Arc<[u8]> {
-    let fp = status_config_fingerprint(config);
+    let fp = status_config_fingerprint(
+        config,
+        config
+            .status
+            .revision
+            .load(std::sync::atomic::Ordering::SeqCst),
+    );
     {
         let guard = config.status.cached_wire.read();
         if let Some((cached_fp, frame)) = &*guard
@@ -364,24 +376,38 @@ async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
 ) -> Result<(bool, Option<game::ServerboundPlay>)> {
     loop {
         if let Some(frame) = decoder.next_frame_ref()? {
-            let ka = settings::is_keepalive_answer(frame);
-            let pkt = match game::decode_play(frame) {
+            // Read the packet id once: keepalive answers are handled here and the decoder
+            // starts from the body instead of decoding the id a second time.
+            let mut body = frame;
+            let packet_id = match ferrite_protocol::VarInt::decode(&mut body) {
+                Ok(id) => id.0,
+                Err(error) => {
+                    tracing::warn!(
+                        len = frame.len(),
+                        %error,
+                        "closing connection after malformed play packet"
+                    );
+                    return Err(anyhow::anyhow!("malformed play packet (id -1): {error}"));
+                }
+            };
+            if packet_id == 28 {
+                return Ok((true, None));
+            }
+            let pkt = match game::decode_play_after_id(packet_id, body) {
                 Ok(pkt) => pkt,
                 Err(error) => {
-                    let mut id_slice = frame;
-                    let packet_id = ferrite_protocol::VarInt::decode(&mut id_slice)
-                        .map(|v| v.0)
-                        .unwrap_or(-1);
                     tracing::warn!(
                         packet_id,
                         len = frame.len(),
                         %error,
-                        "ignoring malformed play packet instead of closing connection"
+                        "closing connection after malformed play packet"
                     );
-                    None
+                    return Err(anyhow::anyhow!(
+                        "malformed play packet (id {packet_id}): {error}"
+                    ));
                 }
             };
-            return Ok((ka, pkt));
+            return Ok((false, pkt));
         }
         let n = stream.read_buf(decoder.read_buf_mut()).await?;
         if n == 0 {

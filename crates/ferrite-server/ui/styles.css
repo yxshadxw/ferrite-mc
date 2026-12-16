@@ -1067,3 +1067,115 @@ kbd { font: 9px var(--mono); opacity: .65; }
 .start-error details { margin-top: 6px; font-size: 11px; color: var(--ink-3); }
 .start-error summary { cursor: pointer; user-select: none; }
 .start-error pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font: 10.5px var(--mono); user-select: text; max-height: 120px; overflow: auto; }
+
+/* ==========================================================================
+   Modern polish layer (v1.2.12)
+   Additive refinements only: brand accent tokens, ambient depth, numeric
+   alignment, keyboard focus, slim scrollbars, high contrast, reduced motion,
+   and a solid fallback when the WebView has no backdrop-filter.
+   ========================================================================== */
+
+:root {
+  --accent: #e11d48;
+  --accent-soft: rgba(225, 29, 72, 0.12);
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+body[data-theme="light"] {
+  --accent: #be123c;
+  --accent-soft: rgba(190, 18, 60, 0.09);
+}
+
+/* Subtle rose glow behind the console, matching the project site. */
+.view-console {
+  background:
+    radial-gradient(900px 420px at 88% -12%, var(--accent-soft), transparent 62%),
+    radial-gradient(760px 420px at 0% 110%, rgba(99, 102, 241, 0.06), transparent 60%),
+    var(--surface);
+}
+
+/* Align digits in telemetry, progress and player readouts. */
+.meta-chip, .dock-meta, .uptime-mini, .pregen-percent, .pregen-stats b,
+.field-input.num, .player-detail-head p, .inv-slot b {
+  font-variant-numeric: tabular-nums;
+}
+.welcome h1, .settings-head h2 { text-wrap: balance; }
+
+/* Soft lift on cards. */
+.bento-card, .player-detail, .player-list, .plugin-empty, .plugin-editor {
+  transition: border-color .2s ease, box-shadow .25s var(--ease-out), transform .25s var(--ease-out);
+}
+.bento-card:hover, .player-detail:hover {
+  border-color: rgba(225, 29, 72, 0.26);
+  box-shadow: var(--glass-specular), 0 18px 44px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(225, 29, 72, 0.07);
+}
+body[data-theme="light"] .bento-card:hover,
+body[data-theme="light"] .player-detail:hover {
+  border-color: rgba(190, 18, 60, 0.22);
+  box-shadow: var(--glass-specular), 0 16px 36px rgba(0, 0, 0, 0.09);
+}
+
+/* Keyboard focus ring. Pointer focus stays clean; text fields keep their look. */
+:where(button, select, a, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.field-input:focus-visible, .search-pill:focus-visible, #commandInput:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-soft), 0 0 0 1px var(--accent);
+}
+
+/* One slim scrollbar style for every scrollable surface. */
+.view-settings, .player-list, .plugin-list, .glass {
+  scrollbar-width: thin;
+  scrollbar-color: var(--glass-border) transparent;
+}
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb {
+  background: var(--glass-border);
+  border: 3px solid transparent;
+  background-clip: content-box;
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-3);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+@media (max-width: 980px) {
+  .topbar { padding-left: 12px; }
+  .dock-tab { padding: 0 12px; }
+  .floating-toolbar { left: 12px; right: 12px; }
+  .floating-dock { left: 12px; right: 12px; }
+}
+
+/* WebView/browser without backdrop-filter gets opaque glass instead of unreadable blur. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass, .topbar, .floating-toolbar, .floating-dock { background: var(--surface); }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --ink-3: #b9b9c4;
+    --glass-border: rgba(255, 255, 255, 0.28);
+    --glass-border-subtle: rgba(255, 255, 255, 0.18);
+  }
+  body[data-theme="light"] {
+    --ink-3: #4b4b55;
+    --glass-border: rgba(0, 0, 0, 0.24);
+    --glass-border-subtle: rgba(0, 0, 0, 0.16);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .brand-mark:hover, .icon-pill:hover, .power-btn:hover:not(:disabled),
+  .chip-btn:hover:not(:disabled), .meta-chip.clickable:hover,
+  .glass-toggle:hover, .ghost-pill:hover { transform: none; }
+}

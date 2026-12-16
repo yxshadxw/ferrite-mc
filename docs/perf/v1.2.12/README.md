@@ -77,6 +77,12 @@ Peak RSS fell in 12 of 13 scenarios, and process thread count fell in all 13 by 
 The 1,000 chunks/s worldgen stretch goal was **not** reached; output remains bit-identical to
 vanilla. Raw worldgen rows are in [`worldgen-1212-full.csv`](worldgen-1212-full.csv).
 
+> **Host topology note (checked 2026-12-16).** The 12 logical CPUs are 6 physical Xeon 8358
+> cores with 2 SMT threads each (`/sys/devices/system/cpu/cpu*/topology/thread_siblings_list`
+> pairs `0-1` … `10-11`). The 12-thread result of `6.07×` is therefore about `100%` of the
+> physical-core scaling (`6` cores), not a `50.6%` parallel-efficiency shortfall. More threads
+> cannot raise this number on this host; only single-thread speedups can.
+
 ## Microbenchmarks (carried from 1.2.2, unchanged)
 
 | Workload | Result |
