@@ -85,9 +85,11 @@ impl ChunkSection {
     pub fn randomly_ticking_fluid_count(&self) -> u16 {
         self.random_fluids
     }
+    #[inline]
     pub fn is_randomly_ticking(&self) -> bool {
         self.random_blocks != 0 || self.random_fluids != 0
     }
+    #[inline]
     pub fn blocks(&self) -> &PalettedContainer {
         &self.blocks
     }
@@ -272,9 +274,15 @@ impl Chunk {
             (local % 16) * 256 + usize::from(z) * 16 + usize::from(x),
         ))
     }
+    #[inline]
     pub fn block(&self, x: u8, y: i32, z: u8) -> Option<u32> {
-        let (s, i) = self.coords(x, y, z).ok()?;
-        self.sections[s].blocks.get(i)
+        if x >= 16 || z >= 16 || y < self.min_y || y >= self.min_y + self.height as i32 {
+            return None;
+        }
+        let local = (y - self.min_y) as usize;
+        let section = self.sections.get(local >> 4)?;
+        let index = ((local & 15) << 8) | (usize::from(z) << 4) | usize::from(x);
+        Some(section.blocks.get_in_bounds(index))
     }
     pub fn height(&self, kind: HeightmapKind, x: u8, z: u8) -> Option<u16> {
         if x >= 16 || z >= 16 {

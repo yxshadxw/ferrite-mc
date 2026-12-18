@@ -12,7 +12,6 @@
 //! written when it lies inside the chunk. Not modelled: the `capped` processor, template
 //! entities, waterlogging beyond `waterlogged` blocks standing in water.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -22,9 +21,14 @@ use serde_json::Value;
 
 use super::assembly::Piece;
 use super::fortress::Legacy;
+use crate::game::fx::{FxMap, FxSet};
 use crate::game::structure_template::{Mirror, Rotation, Template, transform_state};
 
-type Members = Arc<std::collections::HashSet<String>>;
+type Members = Arc<FxSet<String>>;
+
+fn tag_members(tag: &str) -> Option<Members> {
+    crate::game::block_tags::members(tag).map(|set| Arc::new(set.iter().cloned().collect()))
+}
 
 /// `RuleTest`: one input or location predicate.
 enum Test {
@@ -116,7 +120,7 @@ fn parse_test(json: &Value) -> Test {
         "tag_match" => Test::TagMatch(
             json.get("tag")
                 .and_then(Value::as_str)
-                .and_then(crate::game::block_tags::members),
+                .and_then(tag_members),
         ),
         "blockstate_match" => Test::StateMatch(json.get("block_state").and_then(parse_state_json)),
         _ => Test::AlwaysTrue,
@@ -149,13 +153,13 @@ fn parse_processor(json: &Value) -> Processor {
         "protected_blocks" => Processor::Protected(
             json.get("value")
                 .and_then(Value::as_str)
-                .and_then(crate::game::block_tags::members),
+                .and_then(tag_members),
         ),
         "block_rot" => Processor::BlockRot {
             rottable: json
                 .get("rottable_blocks")
                 .and_then(Value::as_str)
-                .and_then(crate::game::block_tags::members),
+                .and_then(tag_members),
             integrity: json.get("integrity").and_then(Value::as_f64).unwrap_or(1.0) as f32,
         },
         "capped" => Processor::Capped {
@@ -173,7 +177,7 @@ fn parse_processor(json: &Value) -> Processor {
 
 /// The processors of a pool element's `processors` field: a list name or an inline list.
 fn processors(root: &Path, spec: &Value) -> Arc<Vec<Processor>> {
-    type Cache = Mutex<HashMap<String, Arc<Vec<Processor>>>>;
+    type Cache = Mutex<FxMap<String, Arc<Vec<Processor>>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let key = spec.to_string();
     if let Some(hit) = CACHE
@@ -209,16 +213,18 @@ fn processors(root: &Path, spec: &Value) -> Arc<Vec<Processor>> {
 }
 
 fn template(location: &str) -> Option<Arc<Template>> {
-    type Cache = Mutex<HashMap<String, Option<Arc<Template>>>>;
+    type Cache = Mutex<FxMap<String, Option<Arc<Template>>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    cache
-        .entry(location.to_owned())
-        .or_insert_with(|| Template::load(location).map(Arc::new))
-        .clone()
+    if let Some(hit) = cache.get(location) {
+        return hit.clone();
+    }
+    let loaded = Template::load(location).map(Arc::new);
+    cache.insert(location.to_owned(), loaded.clone());
+    loaded
 }
 
 /// The chunk a piece is placed into: its blocks and the first free height of each column.
@@ -262,8 +268,7 @@ fn rule_test(test: &Test, state: Option<u16>, random: &mut Legacy) -> bool {
             block_name(state) == block && random.next_float() < *probability
         }
         Test::TagMatch(Some(tag)) => {
-            let name = block_name(state);
-            tag.contains(name) || tag.contains(&format!("minecraft:{name}"))
+            ferrite_data::blocks::state(state).is_some_and(|(name, _)| tag.contains(name))
         }
         Test::TagMatch(None) => false,
         Test::StateMatch(expected) => *expected == Some(state),
@@ -271,8 +276,7 @@ fn rule_test(test: &Test, state: Option<u16>, random: &mut Legacy) -> bool {
 }
 
 fn in_tag(tag: &Members, state: u16) -> bool {
-    let name = block_name(state);
-    tag.contains(name) || tag.contains(&format!("minecraft:{name}"))
+    ferrite_data::blocks::state(state).is_some_and(|(name, _)| tag.contains(name))
 }
 
 /// `waterlogged=false` becomes `true` for a block standing in water.

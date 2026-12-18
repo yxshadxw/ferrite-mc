@@ -113,6 +113,8 @@
       }
       state = payload;
       fillScenarios();
+      // Set the default status before render() so its "showing top N" notice is not overwritten.
+      status.textContent = t("bench.officialBase");
       render();
       const official = state.records.filter((r) => r.official).length;
       const submitted = state.records.length - official;
@@ -121,7 +123,6 @@
         submitted,
         official,
       });
-      status.textContent = t("bench.officialBase");
     } catch (error) {
       body.innerHTML = emptyRow(t("bench.error"));
       meta.textContent = t("bench.connectionFailed");

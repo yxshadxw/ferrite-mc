@@ -97,20 +97,26 @@ pub fn tick_falling_blocks_into(
         return;
     }
     let kind = falling_type();
-    let keys = store.keys().to_vec();
-    for key in keys {
-        let Some(data) = store.data_mut(key) else {
-            continue;
+    // Walk the dense columns directly: the old `keys().to_vec()` scan allocated and then did
+    // three hash lookups per non-falling entity every tick. `tick_falling` only sets flags and
+    // updates positions, so dense indices stay valid for the whole pass.
+    let mut dense = 0;
+    while dense < store.len() {
+        let key = store.keys()[dense];
+        let (is_falling, removed) = {
+            let data = store.data_at(dense);
+            (
+                data.kind == kind && data.block_state.is_some(),
+                store.flags_at(dense).has(Flags::REMOVED),
+            )
         };
-        if data.kind != kind || data.block_state.is_none() {
-            continue;
-        }
-        if store.flags(key).unwrap().has(Flags::REMOVED) {
-            continue;
-        }
-        if let Some(hit) = tick_falling(store, key, world, min_y, max_y) {
+        if is_falling
+            && !removed
+            && let Some(hit) = tick_falling(store, key, world, min_y, max_y)
+        {
             landed.push(hit);
         }
+        dense += 1;
     }
 }
 
@@ -140,8 +146,54 @@ fn tick_falling(
         (data.block_state.unwrap(), data.tick_count)
     };
     let before = store.pos(key).unwrap_or_default();
-    // `applyGravity` then `move(MoverType.SELF, delta)`.
     let mut vel = store.vel(key).unwrap_or_default();
+    // A resting falling block whose own cell is a full collision shape is wedged inside a
+    // block: gravity cannot move it and the block cannot be replaced for landing. Reproduce
+    // `move_entity`'s result directly instead of running the collision search every tick.
+    let flags_before = store.flags(key).unwrap_or_default();
+    if flags_before.has(Flags::ON_GROUND) && vel.x == 0.0 && vel.y == 0.0 && vel.z == 0.0 {
+        let bx = before.x.floor() as i32;
+        let by = before.y.floor() as i32;
+        let bz = before.z.floor() as i32;
+        if world.block_state(bx, by, bz).is_some_and(|state| {
+            usize::from(state) < ferrite_data::blocks::STATE_COUNT
+                && ferrite_data::block_props::get(state).full_collision
+        }) {
+            if let Some(flags) = store.flags_mut(key) {
+                flags.set(Flags::ON_GROUND, true);
+                flags.set(Flags::VERTICAL_COLLISION, true);
+                flags.set(Flags::HORIZONTAL_COLLISION, false);
+            }
+            if tick_count > 600 {
+                store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
+            }
+            return None;
+        }
+        // Resting exactly on the top face of a full block, in a cell that is neither solid nor
+        // replaceable (rail, carpet, dripleaf): the downward move is clipped to nothing and the
+        // landing check cannot pass, so the block just sits there until the 600-tick cleanup.
+        if before.y == f64::from(by)
+            && world.block_state(bx, by, bz).is_some_and(|state| {
+                usize::from(state) < ferrite_data::blocks::STATE_COUNT
+                    && !ferrite_data::block_props::get(state).replaceable
+            })
+            && world.block_state(bx, by - 1, bz).is_some_and(|state| {
+                usize::from(state) < ferrite_data::blocks::STATE_COUNT
+                    && ferrite_data::block_props::get(state).full_collision
+            })
+        {
+            if let Some(flags) = store.flags_mut(key) {
+                flags.set(Flags::ON_GROUND, true);
+                flags.set(Flags::VERTICAL_COLLISION, true);
+                flags.set(Flags::HORIZONTAL_COLLISION, false);
+            }
+            if by < min_y || by > max_y || tick_count > 600 {
+                store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
+            }
+            return None;
+        }
+    }
+    // `applyGravity` then `move(MoverType.SELF, delta)`.
     vel.y -= GRAVITY;
     store.set_vel(key, vel);
     physics::move_entity(store, key, vel, world);
@@ -288,6 +340,30 @@ mod tests {
             .map(|(pos, _)| *pos)
             .expect("the powder was placed");
         assert!(at.1 >= 60, "placed at the surface, not the floor: {at:?}");
+    }
+
+    #[test]
+    fn a_block_resting_in_a_rail_cell_stays_put_until_the_cleanup_tick() {
+        let rail = ferrite_data::blocks::default_state("rail").unwrap();
+        let mut store = EntityStore::default();
+        let key = store.insert(new_falling(Vec3::new(0.5, 64.0, 0.5), sand()));
+        let mut world = Grid {
+            floor: 64,
+            placed: HashMap::from([((0, 64, 0), rail)]),
+        };
+        for _ in 0..50 {
+            tick_falling_blocks(&mut store, &mut world, -64, 320);
+        }
+        let flags = store.flags(key).unwrap();
+        assert!(flags.has(Flags::ON_GROUND) && flags.has(Flags::VERTICAL_COLLISION));
+        assert!(!flags.has(Flags::REMOVED));
+        assert_eq!(store.pos(key).unwrap().y, 64.0);
+        assert_eq!(world.placed.get(&(0, 64, 0)), Some(&rail));
+        for _ in 0..560 {
+            tick_falling_blocks(&mut store, &mut world, -64, 320);
+        }
+        assert!(store.flags(key).unwrap().has(Flags::REMOVED));
+        assert_eq!(world.placed.get(&(0, 64, 0)), Some(&rail));
     }
 
     #[test]

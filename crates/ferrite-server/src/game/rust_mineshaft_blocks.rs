@@ -15,7 +15,6 @@
 //! block and its random draws. As in vanilla, which pass is first follows the chunk generation
 //! order.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::decorate::DecoratedBlockEntity;
@@ -37,7 +36,7 @@ const SOUTH: u8 = 2;
 const WEST: u8 = 3;
 
 fn st(text: &'static str) -> u16 {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, u16>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<crate::game::fx::FxMap<&'static str, u16>>> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()

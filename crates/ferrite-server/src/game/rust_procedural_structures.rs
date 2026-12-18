@@ -5,7 +5,6 @@
 //! `DesertPyramidPiece`, `JungleTemplePiece`, `OceanMonumentPieces`), clipped to the chunk
 //! currently being generated.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use ferrite_nbt::{Compound, List, Tag};
@@ -25,7 +24,7 @@ pub(super) fn has_procedural_structure(short: &str) -> bool {
 }
 
 fn st(text: &'static str) -> u16 {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, u16>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<crate::game::fx::FxMap<&'static str, u16>>> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()

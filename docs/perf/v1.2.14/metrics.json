@@ -1,0 +1,2329 @@
+{
+  "version": "1.2.14",
+  "generatedAt": "2026-12-18T21:36:01Z",
+  "host": {
+    "cpu": "Intel Xeon Platinum 8358",
+    "logicalCpus": 12,
+    "ramGiB": 62,
+    "os": "Linux",
+    "rust": "1.100.0",
+    "profile": "release, lto=fat, codegen-units=1, mimalloc"
+  },
+  "session": {
+    "date": "2026-12-18",
+    "tree": "Ferrite 1.2.14 tree (Waves 47-59): tick-path entity/spawn/container/wake/falling optimizations, ore-feature tile/prefilter/origin-cache replay, terrain noise/material/program optimizations; terrain_bench ~2.28 ms/chunk or lower",
+    "note": "rerun on an otherwise idle host (recorded 1-min load at start includes decay from the previous in-process bot run); per-metric median of 2 runs (3 for 800/view 10); storage/SLP/pregen carried from 1.2.2",
+    "loadMin": 1.92,
+    "loadMax": 10.13
+  },
+  "scenarios": [
+    {
+      "id": "v1214-sf100",
+      "label": "100 bots \u00b7 superflat",
+      "note": "per-metric median of 2 runs",
+      "bots": 100,
+      "world": "superflat",
+      "serverView": 2,
+      "clientView": 10,
+      "still": false,
+      "staggerMs": 2,
+      "forceload": null,
+      "joined": 100,
+      "walked": 100,
+      "elapsedS": 30.2,
+      "hostCpus": 12,
+      "threads": 66,
+      "joinP50": 1.802,
+      "joinP90": 3.181,
+      "joinP99": 4.727,
+      "joinMax": 8.049,
+      "joinPhaseP99": 1.293,
+      "joinsPerSec": 490.4,
+      "avgMspt": 0.375,
+      "p50Mspt": 0.338,
+      "p90Mspt": 0.429,
+      "p99Mspt": 0.892,
+      "p99_9Mspt": 2.544,
+      "maxMspt": 8.662,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 0.8,
+      "rssMb": 138.3,
+      "rssPeakMb": 138.3,
+      "rssGrowthMb": 26.6,
+      "cpuPct": 38.7,
+      "cpuSeconds": 11.7,
+      "cpuPerBot": 0.1,
+      "cacheHit": 99.2,
+      "encodes": 65,
+      "lookups": 22529,
+      "receivedMiB": 66.17,
+      "kibPerBot": 677.5,
+      "mibPerBotS": 0.022,
+      "throughput": 2.19,
+      "kibPerSecPerBot": 22.4,
+      "walkLatenessP50": 1.153,
+      "walkLatenessP90": 1.216,
+      "walkLatenessP99": 1.709,
+      "walkLatenessMax": 3.293,
+      "stormLatenessP99": 2.011,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 0.0,
+      "load": [
+        2.36,
+        3.95
+      ],
+      "raw": "raw/full/reps/sf100-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 120.209,
+          "pctTick": 240.4,
+          "calls": 665,
+          "selfMs": 76.851
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 65.406,
+          "pctTick": 130.8,
+          "calls": 665,
+          "selfMs": 65.406
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 18.346,
+          "pctTick": 36.7,
+          "calls": 665,
+          "selfMs": 18.346
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 11.019,
+          "pctTick": 22.0,
+          "calls": 665,
+          "selfMs": 11.019
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 13.677,
+          "pctTick": 27.4,
+          "calls": 665,
+          "selfMs": 2.767
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 1.607,
+          "pctTick": 3.2,
+          "calls": 665,
+          "selfMs": 1.607
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 1.489,
+          "pctTick": 3.0,
+          "calls": 665,
+          "selfMs": 1.489
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 0.761,
+          "pctTick": 1.5,
+          "calls": 665,
+          "selfMs": 0.761
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 0.721,
+          "pctTick": 1.4,
+          "calls": 665,
+          "selfMs": 0.721
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 0.71,
+          "pctTick": 1.4,
+          "calls": 665,
+          "selfMs": 0.71
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.666,
+          "pctTick": 1.3,
+          "calls": 665,
+          "selfMs": 0.666
+        },
+        {
+          "scope": "region-tick/explosions",
+          "totalMs": 0.149,
+          "pctTick": 0.3,
+          "calls": 665,
+          "selfMs": 0.149
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": 0.5,
+        "p99Mspt": 65.8,
+        "rssPeakMb": 6.0,
+        "joinP50": -0.3,
+        "joinP99": -14.5,
+        "throughput": -0.5
+      }
+    },
+    {
+      "id": "v1214-sf400",
+      "label": "400 bots \u00b7 superflat",
+      "note": "per-metric median of 2 runs",
+      "bots": 400,
+      "world": "superflat",
+      "serverView": 2,
+      "clientView": 10,
+      "still": false,
+      "staggerMs": 2,
+      "forceload": null,
+      "joined": 400,
+      "walked": 400,
+      "elapsedS": 30.8,
+      "hostCpus": 12,
+      "threads": 80,
+      "joinP50": 2.756,
+      "joinP90": 16.894,
+      "joinP99": 47.165,
+      "joinMax": 57.859,
+      "joinPhaseP99": 1.392,
+      "joinsPerSec": 482.6,
+      "avgMspt": 1.152,
+      "p50Mspt": 0.974,
+      "p90Mspt": 1.102,
+      "p99Mspt": 6.952,
+      "p99_9Mspt": 12.032,
+      "maxMspt": 33.661,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 2.3,
+      "rssMb": 247.4,
+      "rssPeakMb": 259.1,
+      "rssGrowthMb": 142.1,
+      "cpuPct": 400.8,
+      "cpuSeconds": 123.5,
+      "cpuPerBot": 0.3,
+      "cacheHit": 99.8,
+      "encodes": 71,
+      "lookups": 82666,
+      "receivedMiB": 1021.91,
+      "kibPerBot": 2616.1,
+      "mibPerBotS": 0.083,
+      "throughput": 33.18,
+      "kibPerSecPerBot": 84.9,
+      "walkLatenessP50": 1.2,
+      "walkLatenessP90": 4.819,
+      "walkLatenessP99": 16.142,
+      "walkLatenessMax": 49.478,
+      "stormLatenessP99": 12.552,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 15.5,
+      "load": [
+        2.75,
+        5.21
+      ],
+      "raw": "raw/full/reps/sf400-r2.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 420.384,
+          "pctTick": 840.8,
+          "calls": 677,
+          "selfMs": 268.99
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 248.038,
+          "pctTick": 496.1,
+          "calls": 678,
+          "selfMs": 248.038
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 42.665,
+          "pctTick": 85.3,
+          "calls": 677,
+          "selfMs": 42.665
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 24.744,
+          "pctTick": 49.5,
+          "calls": 677,
+          "selfMs": 24.744
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 54.524,
+          "pctTick": 109.0,
+          "calls": 677,
+          "selfMs": 15.192
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 7.823,
+          "pctTick": 15.6,
+          "calls": 677,
+          "selfMs": 7.823
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 4.02,
+          "pctTick": 8.0,
+          "calls": 677,
+          "selfMs": 4.02
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 2.873,
+          "pctTick": 5.7,
+          "calls": 677,
+          "selfMs": 2.873
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 0.755,
+          "pctTick": 1.5,
+          "calls": 677,
+          "selfMs": 0.755
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 0.735,
+          "pctTick": 1.5,
+          "calls": 677,
+          "selfMs": 0.735
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.702,
+          "pctTick": 1.4,
+          "calls": 677,
+          "selfMs": 0.702
+        },
+        {
+          "scope": "region-tick/explosions",
+          "totalMs": 0.145,
+          "pctTick": 0.3,
+          "calls": 677,
+          "selfMs": 0.145
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -9.3,
+        "p99Mspt": -28.3,
+        "rssPeakMb": 7.1,
+        "joinP50": 2.1,
+        "joinP99": -11.8,
+        "throughput": -0.2
+      }
+    },
+    {
+      "id": "v1214-fix100",
+      "label": "100 bots \u00b7 fixture \u00b7 view 2",
+      "note": "per-metric median of 2 runs",
+      "bots": 100,
+      "world": "fixture",
+      "serverView": 2,
+      "clientView": 2,
+      "still": false,
+      "staggerMs": 2,
+      "forceload": null,
+      "joined": 100,
+      "walked": 100,
+      "elapsedS": 30.2,
+      "hostCpus": 12,
+      "threads": 66,
+      "joinP50": 1.958,
+      "joinP90": 3.212,
+      "joinP99": 5.308,
+      "joinMax": 7.156,
+      "joinPhaseP99": 3.928,
+      "joinsPerSec": 492.4,
+      "avgMspt": 0.939,
+      "p50Mspt": 0.797,
+      "p90Mspt": 1.412,
+      "p99Mspt": 2.546,
+      "p99_9Mspt": 3.785,
+      "maxMspt": 11.449,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 1.9,
+      "rssMb": 172.1,
+      "rssPeakMb": 172.1,
+      "rssGrowthMb": 48.6,
+      "cpuPct": 43.9,
+      "cpuSeconds": 13.2,
+      "cpuPerBot": 0.1,
+      "cacheHit": 98.1,
+      "encodes": 163,
+      "lookups": 22766,
+      "receivedMiB": 104.12,
+      "kibPerBot": 1066.2,
+      "mibPerBotS": 0.035,
+      "throughput": 3.45,
+      "kibPerSecPerBot": 35.3,
+      "walkLatenessP50": 1.155,
+      "walkLatenessP90": 1.219,
+      "walkLatenessP99": 1.761,
+      "walkLatenessMax": 3.446,
+      "stormLatenessP99": 2.06,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 0.0,
+      "load": [
+        2.95,
+        4.46
+      ],
+      "raw": "raw/full/reps/fix100-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 131.009,
+          "pctTick": 262.0,
+          "calls": 665,
+          "selfMs": 83.02
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 69.213,
+          "pctTick": 138.4,
+          "calls": 665,
+          "selfMs": 69.213
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 64.681,
+          "pctTick": 129.4,
+          "calls": 665,
+          "selfMs": 64.681
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 23.352,
+          "pctTick": 46.7,
+          "calls": 665,
+          "selfMs": 23.352
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 21.224,
+          "pctTick": 42.4,
+          "calls": 665,
+          "selfMs": 21.224
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 12.76,
+          "pctTick": 25.5,
+          "calls": 665,
+          "selfMs": 12.76
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 116.168,
+          "pctTick": 232.3,
+          "calls": 665,
+          "selfMs": 5.121
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 182.536,
+          "pctTick": 365.1,
+          "calls": 665,
+          "selfMs": 3.901
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 2.958,
+          "pctTick": 5.9,
+          "calls": 135,
+          "selfMs": 2.958
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 0.778,
+          "pctTick": 1.6,
+          "calls": 665,
+          "selfMs": 0.778
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.752,
+          "pctTick": 1.5,
+          "calls": 665,
+          "selfMs": 0.752
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 0.718,
+          "pctTick": 1.4,
+          "calls": 665,
+          "selfMs": 0.718
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": 6.1,
+        "p99Mspt": 14.3,
+        "rssPeakMb": 0.7,
+        "joinP50": -8.5,
+        "joinP99": -8.5,
+        "throughput": 0.0
+      }
+    },
+    {
+      "id": "v1214-fix400v2",
+      "label": "400 bots \u00b7 fixture \u00b7 view 2",
+      "note": "per-metric median of 2 runs",
+      "bots": 400,
+      "world": "fixture",
+      "serverView": 2,
+      "clientView": 2,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 400,
+      "walked": 400,
+      "elapsedS": 32.0,
+      "hostCpus": 12,
+      "threads": 73,
+      "joinP50": 2.541,
+      "joinP90": 10.694,
+      "joinP99": 45.052,
+      "joinMax": 59.108,
+      "joinPhaseP99": 13.082,
+      "joinsPerSec": 197.8,
+      "avgMspt": 2.429,
+      "p50Mspt": 2.183,
+      "p90Mspt": 3.062,
+      "p99Mspt": 11.442,
+      "p99_9Mspt": 13.095,
+      "maxMspt": 15.044,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 4.8,
+      "rssMb": 331.3,
+      "rssPeakMb": 353.0,
+      "rssGrowthMb": 207.4,
+      "cpuPct": 404.5,
+      "cpuSeconds": 129.6,
+      "cpuPerBot": 0.3,
+      "cacheHit": 99.3,
+      "encodes": 215,
+      "lookups": 83047,
+      "receivedMiB": 1131.57,
+      "kibPerBot": 2896.8,
+      "mibPerBotS": 0.088,
+      "throughput": 35.36,
+      "kibPerSecPerBot": 90.6,
+      "walkLatenessP50": 1.2,
+      "walkLatenessP90": 4.8,
+      "walkLatenessP99": 16.544,
+      "walkLatenessMax": 42.453,
+      "stormLatenessP99": 9.385,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 18.0,
+      "load": [
+        1.92,
+        2.04
+      ],
+      "raw": "raw/full/reps/fix400v2-r2.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 427.253,
+          "pctTick": 854.5,
+          "calls": 701,
+          "selfMs": 267.032
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 232.834,
+          "pctTick": 465.7,
+          "calls": 701,
+          "selfMs": 232.834
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 63.423,
+          "pctTick": 126.8,
+          "calls": 701,
+          "selfMs": 63.423
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 49.277,
+          "pctTick": 98.6,
+          "calls": 701,
+          "selfMs": 49.277
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 33.234,
+          "pctTick": 66.5,
+          "calls": 701,
+          "selfMs": 33.234
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 32.486,
+          "pctTick": 65.0,
+          "calls": 701,
+          "selfMs": 32.486
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 23.648,
+          "pctTick": 47.3,
+          "calls": 701,
+          "selfMs": 23.648
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 434.859,
+          "pctTick": 869.7,
+          "calls": 701,
+          "selfMs": 6.791
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 386.319,
+          "pctTick": 772.6,
+          "calls": 701,
+          "selfMs": 5.821
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 3.597,
+          "pctTick": 7.2,
+          "calls": 153,
+          "selfMs": 3.597
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.794,
+          "pctTick": 1.6,
+          "calls": 701,
+          "selfMs": 0.794
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 0.747,
+          "pctTick": 1.5,
+          "calls": 701,
+          "selfMs": 0.747
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": 6.3,
+        "p99Mspt": 2.4,
+        "rssPeakMb": 6.1,
+        "joinP50": -7.2,
+        "joinP99": 22.3,
+        "throughput": -0.3
+      }
+    },
+    {
+      "id": "v1214-fix400v6",
+      "label": "400 bots \u00b7 fixture \u00b7 view 6",
+      "note": "per-metric median of 2 runs",
+      "bots": 400,
+      "world": "fixture",
+      "serverView": 6,
+      "clientView": 6,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 400,
+      "walked": 400,
+      "elapsedS": 32.0,
+      "hostCpus": 12,
+      "threads": 82,
+      "joinP50": 2.762,
+      "joinP90": 26.288,
+      "joinP99": 51.93,
+      "joinMax": 64.15,
+      "joinPhaseP99": 24.767,
+      "joinsPerSec": 197.1,
+      "avgMspt": 4.555,
+      "p50Mspt": 3.956,
+      "p90Mspt": 6.028,
+      "p99Mspt": 14.085,
+      "p99_9Mspt": 17.918,
+      "maxMspt": 32.691,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 9.1,
+      "rssMb": 467.9,
+      "rssPeakMb": 506.8,
+      "rssGrowthMb": 330.2,
+      "cpuPct": 493.2,
+      "cpuSeconds": 158.0,
+      "cpuPerBot": 0.4,
+      "cacheHit": 98.8,
+      "encodes": 2263,
+      "lookups": 305373,
+      "receivedMiB": 1607.63,
+      "kibPerBot": 4115.6,
+      "mibPerBotS": 0.126,
+      "throughput": 50.24,
+      "kibPerSecPerBot": 128.6,
+      "walkLatenessP50": 1.208,
+      "walkLatenessP90": 5.749,
+      "walkLatenessP99": 19.841,
+      "walkLatenessMax": 52.535,
+      "stormLatenessP99": 14.668,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 22.5,
+      "load": [
+        2.62,
+        3.67
+      ],
+      "raw": "raw/full/reps/fix400v6-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 550.79,
+          "pctTick": 1101.6,
+          "calls": 701,
+          "selfMs": 320.032
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 257.382,
+          "pctTick": 514.8,
+          "calls": 701,
+          "selfMs": 257.382
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 156.939,
+          "pctTick": 313.9,
+          "calls": 701,
+          "selfMs": 156.939
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 106.696,
+          "pctTick": 213.4,
+          "calls": 701,
+          "selfMs": 106.696
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 82.712,
+          "pctTick": 165.4,
+          "calls": 526,
+          "selfMs": 82.712
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 80.105,
+          "pctTick": 160.2,
+          "calls": 701,
+          "selfMs": 80.105
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 63.772,
+          "pctTick": 127.5,
+          "calls": 701,
+          "selfMs": 63.772
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 52.439,
+          "pctTick": 104.9,
+          "calls": 701,
+          "selfMs": 52.439
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 868.367,
+          "pctTick": 1736.7,
+          "calls": 701,
+          "selfMs": 17.132
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 654.165,
+          "pctTick": 1308.3,
+          "calls": 701,
+          "selfMs": 13.941
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 8.486,
+          "pctTick": 17.0,
+          "calls": 701,
+          "selfMs": 8.486
+        },
+        {
+          "scope": "region-fluids/updates",
+          "totalMs": 1.407,
+          "pctTick": 2.8,
+          "calls": 526,
+          "selfMs": 1.407
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -8.9,
+        "p99Mspt": -6.2,
+        "rssPeakMb": 3.4,
+        "joinP50": -3.6,
+        "joinP99": -17.5,
+        "throughput": -2.0
+      }
+    },
+    {
+      "id": "v1214-fix800v6",
+      "label": "800 bots \u00b7 fixture \u00b7 view 6",
+      "note": "per-metric median of 2 runs",
+      "bots": 800,
+      "world": "fixture",
+      "serverView": 6,
+      "clientView": 6,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 800,
+      "walked": 800,
+      "elapsedS": 35.3,
+      "hostCpus": 12,
+      "threads": 84,
+      "joinP50": 37.961,
+      "joinP90": 639.413,
+      "joinP99": 1056.226,
+      "joinMax": 1265.38,
+      "joinPhaseP99": 27.878,
+      "joinsPerSec": 152.0,
+      "avgMspt": 6.266,
+      "p50Mspt": 5.335,
+      "p90Mspt": 9.014,
+      "p99Mspt": 17.218,
+      "p99_9Mspt": 45.466,
+      "maxMspt": 63.434,
+      "tickSamples": 600,
+      "tickOver50Ms": 1,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 12.6,
+      "rssMb": 689.1,
+      "rssPeakMb": 1015.4,
+      "rssGrowthMb": 551.8,
+      "cpuPct": 695.2,
+      "cpuSeconds": 245.2,
+      "cpuPerBot": 0.3,
+      "cacheHit": 99.2,
+      "encodes": 2550,
+      "lookups": 521586,
+      "receivedMiB": 2335.07,
+      "kibPerBot": 2988.9,
+      "mibPerBotS": 0.083,
+      "throughput": 66.15,
+      "kibPerSecPerBot": 84.7,
+      "walkLatenessP50": 1.174,
+      "walkLatenessP90": 30.671,
+      "walkLatenessP99": 285.79,
+      "walkLatenessMax": 1467.774,
+      "stormLatenessP99": 82.515,
+      "keepaliveP50": 158.0,
+      "keepaliveP99": 920.0,
+      "load": [
+        6.01,
+        7.84
+      ],
+      "raw": "raw/full/reps/fix800v6-r2.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 905.902,
+          "pctTick": 1811.8,
+          "calls": 766,
+          "selfMs": 619.727
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 440.188,
+          "pctTick": 880.4,
+          "calls": 766,
+          "selfMs": 440.188
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 167.192,
+          "pctTick": 334.4,
+          "calls": 766,
+          "selfMs": 167.192
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 137.535,
+          "pctTick": 275.1,
+          "calls": 766,
+          "selfMs": 137.535
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 114.378,
+          "pctTick": 228.8,
+          "calls": 766,
+          "selfMs": 114.378
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 96.735,
+          "pctTick": 193.5,
+          "calls": 766,
+          "selfMs": 96.735
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 89.165,
+          "pctTick": 178.3,
+          "calls": 538,
+          "selfMs": 89.165
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 1313.876,
+          "pctTick": 2627.8,
+          "calls": 766,
+          "selfMs": 21.482
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 20.853,
+          "pctTick": 41.7,
+          "calls": 766,
+          "selfMs": 20.853
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 1511.908,
+          "pctTick": 3023.8,
+          "calls": 766,
+          "selfMs": 17.419
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 14.675,
+          "pctTick": 29.4,
+          "calls": 766,
+          "selfMs": 14.675
+        },
+        {
+          "scope": "region-fluids/updates",
+          "totalMs": 1.414,
+          "pctTick": 2.8,
+          "calls": 538,
+          "selfMs": 1.414
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -3.3,
+        "p99Mspt": 22.9,
+        "rssPeakMb": -5.4,
+        "joinP50": 14.7,
+        "joinP99": -33.7,
+        "throughput": 4.0
+      }
+    },
+    {
+      "id": "v1214-fix400v10",
+      "label": "400 bots \u00b7 fixture \u00b7 view 10",
+      "note": "per-metric median of 2 runs",
+      "bots": 400,
+      "world": "fixture",
+      "serverView": 10,
+      "clientView": 10,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 400,
+      "walked": 400,
+      "elapsedS": 32.0,
+      "hostCpus": 12,
+      "threads": 82,
+      "joinP50": 3.514,
+      "joinP90": 25.26,
+      "joinP99": 61.869,
+      "joinMax": 77.833,
+      "joinPhaseP99": 27.818,
+      "joinsPerSec": 198.2,
+      "avgMspt": 6.768,
+      "p50Mspt": 6.338,
+      "p90Mspt": 8.302,
+      "p99Mspt": 16.267,
+      "p99_9Mspt": 18.934,
+      "maxMspt": 26.308,
+      "tickSamples": 601,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 13.5,
+      "rssMb": 537.8,
+      "rssPeakMb": 570.0,
+      "rssGrowthMb": 396.5,
+      "cpuPct": 696.2,
+      "cpuSeconds": 222.9,
+      "cpuPerBot": 0.6,
+      "cacheHit": 99.4,
+      "encodes": 2909,
+      "lookups": 851569,
+      "receivedMiB": 2239.73,
+      "kibPerBot": 5733.7,
+      "mibPerBotS": 0.175,
+      "throughput": 69.99,
+      "kibPerSecPerBot": 179.2,
+      "walkLatenessP50": 1.502,
+      "walkLatenessP90": 23.059,
+      "walkLatenessP99": 94.114,
+      "walkLatenessMax": 476.445,
+      "stormLatenessP99": 13.545,
+      "keepaliveP50": 60.0,
+      "keepaliveP99": 271.0,
+      "load": [
+        7.95,
+        8.06
+      ],
+      "raw": "raw/full/reps/fix400v10-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 637.748,
+          "pctTick": 1275.5,
+          "calls": 701,
+          "selfMs": 373.114
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 276.667,
+          "pctTick": 553.3,
+          "calls": 670,
+          "selfMs": 276.667
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 275.161,
+          "pctTick": 550.3,
+          "calls": 701,
+          "selfMs": 275.161
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 243.526,
+          "pctTick": 487.1,
+          "calls": 701,
+          "selfMs": 243.526
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 201.901,
+          "pctTick": 403.8,
+          "calls": 701,
+          "selfMs": 201.901
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 186.247,
+          "pctTick": 372.5,
+          "calls": 701,
+          "selfMs": 186.247
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 58.523,
+          "pctTick": 117.0,
+          "calls": 701,
+          "selfMs": 58.523
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 25.945,
+          "pctTick": 51.9,
+          "calls": 701,
+          "selfMs": 25.945
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 687.645,
+          "pctTick": 1375.3,
+          "calls": 701,
+          "selfMs": 24.367
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 1243.183,
+          "pctTick": 2486.4,
+          "calls": 701,
+          "selfMs": 11.154
+        },
+        {
+          "scope": "region-fluids/updates",
+          "totalMs": 5.423,
+          "pctTick": 10.8,
+          "calls": 670,
+          "selfMs": 5.423
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 1.043,
+          "pctTick": 2.1,
+          "calls": 701,
+          "selfMs": 1.043
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -18.2,
+        "p99Mspt": 0.2,
+        "rssPeakMb": -5.3,
+        "joinP50": 8.6,
+        "joinP99": 3.5,
+        "throughput": -1.2
+      }
+    },
+    {
+      "id": "v1214-fix800v10",
+      "label": "800 bots \u00b7 fixture \u00b7 view 10",
+      "note": "per-metric median of 3 runs",
+      "bots": 800,
+      "world": "fixture",
+      "serverView": 10,
+      "clientView": 10,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 800,
+      "walked": 800,
+      "elapsedS": 35.8,
+      "hostCpus": 12,
+      "threads": 87,
+      "joinP50": 51.806,
+      "joinP90": 814.022,
+      "joinP99": 1068.134,
+      "joinMax": 1607.605,
+      "joinPhaseP99": 20.208,
+      "joinsPerSec": 137.5,
+      "avgMspt": 8.17,
+      "p50Mspt": 7.633,
+      "p90Mspt": 10.299,
+      "p99Mspt": 16.774,
+      "p99_9Mspt": 37.239,
+      "maxMspt": 48.577,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 16.3,
+      "rssMb": 703.2,
+      "rssPeakMb": 934.0,
+      "rssGrowthMb": 560.0,
+      "cpuPct": 710.2,
+      "cpuSeconds": 254.4,
+      "cpuPerBot": 0.3,
+      "cacheHit": 99.4,
+      "encodes": 4899,
+      "lookups": 1474141,
+      "receivedMiB": 2510.82,
+      "kibPerBot": 3213.8,
+      "mibPerBotS": 0.087,
+      "throughput": 69.36,
+      "kibPerSecPerBot": 88.8,
+      "walkLatenessP50": 1.159,
+      "walkLatenessP90": 20.712,
+      "walkLatenessP99": 423.756,
+      "walkLatenessMax": 2197.274,
+      "stormLatenessP99": 112.302,
+      "keepaliveP50": 463.0,
+      "keepaliveP99": 2365.0,
+      "load": [
+        8.37,
+        9.04,
+        10.13
+      ],
+      "raw": "raw/full/reps/fix800v10-r2.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 800.768,
+          "pctTick": 1601.5,
+          "calls": 785,
+          "selfMs": 563.59
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 364.87,
+          "pctTick": 729.7,
+          "calls": 750,
+          "selfMs": 364.87
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 272.184,
+          "pctTick": 544.4,
+          "calls": 785,
+          "selfMs": 272.184
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 256.885,
+          "pctTick": 513.8,
+          "calls": 785,
+          "selfMs": 256.885
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 230.616,
+          "pctTick": 461.2,
+          "calls": 785,
+          "selfMs": 230.616
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 204.076,
+          "pctTick": 408.2,
+          "calls": 785,
+          "selfMs": 204.076
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 118.982,
+          "pctTick": 238.0,
+          "calls": 785,
+          "selfMs": 118.982
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 42.617,
+          "pctTick": 85.2,
+          "calls": 785,
+          "selfMs": 42.617
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 36.738,
+          "pctTick": 73.5,
+          "calls": 785,
+          "selfMs": 36.738
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 1177.053,
+          "pctTick": 2354.1,
+          "calls": 785,
+          "selfMs": 25.003
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 1776.596,
+          "pctTick": 3553.2,
+          "calls": 785,
+          "selfMs": 17.076
+        },
+        {
+          "scope": "region-fluids/updates",
+          "totalMs": 7.343,
+          "pctTick": 14.7,
+          "calls": 750,
+          "selfMs": 7.343
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -21.3,
+        "p99Mspt": -16.6,
+        "rssPeakMb": -33.2,
+        "joinP50": 21.7,
+        "joinP99": -37.1,
+        "throughput": -0.3
+      }
+    },
+    {
+      "id": "v1214-fix200v16",
+      "label": "200 bots \u00b7 fixture \u00b7 view 16",
+      "note": "per-metric median of 2 runs",
+      "bots": 200,
+      "world": "fixture",
+      "serverView": 16,
+      "clientView": 16,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 200,
+      "walked": 200,
+      "elapsedS": 31.0,
+      "hostCpus": 12,
+      "threads": 81,
+      "joinP50": 4.207,
+      "joinP90": 10.52,
+      "joinP99": 17.633,
+      "joinMax": 25.939,
+      "joinPhaseP99": 10.248,
+      "joinsPerSec": 198.3,
+      "avgMspt": 5.738,
+      "p50Mspt": 5.362,
+      "p90Mspt": 7.611,
+      "p99Mspt": 10.613,
+      "p99_9Mspt": 16.032,
+      "maxMspt": 23.476,
+      "tickSamples": 601,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 11.4,
+      "rssMb": 450.5,
+      "rssPeakMb": 450.5,
+      "rssGrowthMb": 311.0,
+      "cpuPct": 329.7,
+      "cpuSeconds": 102.2,
+      "cpuPerBot": 0.5,
+      "cacheHit": 99.5,
+      "encodes": 1990,
+      "lookups": 1206810,
+      "receivedMiB": 1199.8,
+      "kibPerBot": 6142.9,
+      "mibPerBotS": 0.194,
+      "throughput": 38.7,
+      "kibPerSecPerBot": 198.2,
+      "walkLatenessP50": 1.176,
+      "walkLatenessP90": 2.038,
+      "walkLatenessP99": 8.012,
+      "walkLatenessMax": 48.662,
+      "stormLatenessP99": 4.548,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 11.5,
+      "load": [
+        7.29,
+        8.71
+      ],
+      "raw": "raw/full/reps/fix200v16-r2.log",
+      "stages": [
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 281.716,
+          "pctTick": 563.4,
+          "calls": 681,
+          "selfMs": 281.716
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 263.374,
+          "pctTick": 526.7,
+          "calls": 651,
+          "selfMs": 263.374
+        },
+        {
+          "scope": "region-tick/players",
+          "totalMs": 342.174,
+          "pctTick": 684.3,
+          "calls": 681,
+          "selfMs": 218.64
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 203.943,
+          "pctTick": 407.9,
+          "calls": 681,
+          "selfMs": 203.943
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 185.557,
+          "pctTick": 371.1,
+          "calls": 681,
+          "selfMs": 185.557
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 121.689,
+          "pctTick": 243.4,
+          "calls": 681,
+          "selfMs": 121.689
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 106.622,
+          "pctTick": 213.2,
+          "calls": 681,
+          "selfMs": 106.622
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 958.223,
+          "pctTick": 1916.4,
+          "calls": 681,
+          "selfMs": 40.745
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 32.295,
+          "pctTick": 64.6,
+          "calls": 681,
+          "selfMs": 32.295
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 412.577,
+          "pctTick": 825.2,
+          "calls": 681,
+          "selfMs": 24.845
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 20.069,
+          "pctTick": 40.1,
+          "calls": 681,
+          "selfMs": 20.069
+        },
+        {
+          "scope": "region-fluids/updates",
+          "totalMs": 4.43,
+          "pctTick": 8.9,
+          "calls": 651,
+          "selfMs": 4.43
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -15.6,
+        "p99Mspt": -6.0,
+        "rssPeakMb": 0.3,
+        "joinP50": 3.6,
+        "joinP99": -4.8,
+        "throughput": -1.5
+      }
+    },
+    {
+      "id": "v1214-fix1000v2",
+      "label": "1,000 bots \u00b7 fixture \u00b7 view 2",
+      "note": "per-metric median of 2 runs",
+      "bots": 1000,
+      "world": "fixture",
+      "serverView": 2,
+      "clientView": 2,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 1000,
+      "walked": 1000,
+      "elapsedS": 36.0,
+      "hostCpus": 12,
+      "threads": 84,
+      "joinP50": 27.816,
+      "joinP90": 775.447,
+      "joinP99": 1167.936,
+      "joinMax": 1476.534,
+      "joinPhaseP99": 14.809,
+      "joinsPerSec": 168.2,
+      "avgMspt": 4.369,
+      "p50Mspt": 3.925,
+      "p90Mspt": 5.852,
+      "p99Mspt": 11.271,
+      "p99_9Mspt": 31.534,
+      "maxMspt": 38.809,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 8.7,
+      "rssMb": 749.5,
+      "rssPeakMb": 1048.2,
+      "rssGrowthMb": 625.9,
+      "cpuPct": 686.2,
+      "cpuSeconds": 246.7,
+      "cpuPerBot": 0.2,
+      "cacheHit": 99.7,
+      "encodes": 224,
+      "lookups": 163674,
+      "receivedMiB": 1783.16,
+      "kibPerBot": 1825.9,
+      "mibPerBotS": 0.05,
+      "throughput": 49.61,
+      "kibPerSecPerBot": 50.8,
+      "walkLatenessP50": 1.179,
+      "walkLatenessP90": 34.764,
+      "walkLatenessP99": 264.135,
+      "walkLatenessMax": 1421.273,
+      "stormLatenessP99": 80.453,
+      "keepaliveP50": 172.5,
+      "keepaliveP99": 868.0,
+      "load": [
+        4.54,
+        6.51
+      ],
+      "raw": "raw/full/reps/fix1000v2-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 1038.193,
+          "pctTick": 2076.4,
+          "calls": 781,
+          "selfMs": 725.694
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 509.214,
+          "pctTick": 1018.4,
+          "calls": 781,
+          "selfMs": 509.214
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 160.12,
+          "pctTick": 320.2,
+          "calls": 781,
+          "selfMs": 160.12
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 70.803,
+          "pctTick": 141.6,
+          "calls": 781,
+          "selfMs": 70.803
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 49.299,
+          "pctTick": 98.6,
+          "calls": 781,
+          "selfMs": 49.299
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 31.457,
+          "pctTick": 62.9,
+          "calls": 781,
+          "selfMs": 31.457
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 21.197,
+          "pctTick": 42.4,
+          "calls": 781,
+          "selfMs": 21.197
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 729.972,
+          "pctTick": 1459.9,
+          "calls": 781,
+          "selfMs": 16.624
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 716.442,
+          "pctTick": 1432.9,
+          "calls": 781,
+          "selfMs": 7.261
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 4.6,
+          "pctTick": 9.2,
+          "calls": 144,
+          "selfMs": 4.6
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 0.855,
+          "pctTick": 1.7,
+          "calls": 781,
+          "selfMs": 0.855
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.768,
+          "pctTick": 1.5,
+          "calls": 781,
+          "selfMs": 0.768
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -1.7,
+        "p99Mspt": 14.3,
+        "rssPeakMb": 4.2,
+        "joinP50": -17.7,
+        "joinP99": -30.2,
+        "throughput": 6.2
+      }
+    },
+    {
+      "id": "v1214-storm",
+      "label": "400 bots \u00b7 1 ms join storm",
+      "note": "per-metric median of 2 runs",
+      "bots": 400,
+      "world": "fixture",
+      "serverView": 2,
+      "clientView": 2,
+      "still": false,
+      "staggerMs": 1,
+      "forceload": null,
+      "joined": 400,
+      "walked": 400,
+      "elapsedS": 30.4,
+      "hostCpus": 12,
+      "threads": 82,
+      "joinP50": 4.498,
+      "joinP90": 46.052,
+      "joinP99": 86.125,
+      "joinMax": 92.951,
+      "joinPhaseP99": 4.973,
+      "joinsPerSec": 895.3,
+      "avgMspt": 2.476,
+      "p50Mspt": 2.076,
+      "p90Mspt": 2.944,
+      "p99Mspt": 11.716,
+      "p99_9Mspt": 20.128,
+      "maxMspt": 48.003,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 5.0,
+      "rssMb": 345.6,
+      "rssPeakMb": 352.5,
+      "rssGrowthMb": 217.2,
+      "cpuPct": 435.8,
+      "cpuSeconds": 132.7,
+      "cpuPerBot": 0.3,
+      "cacheHit": 99.2,
+      "encodes": 209,
+      "lookups": 83081,
+      "receivedMiB": 1141.27,
+      "kibPerBot": 2921.6,
+      "mibPerBotS": 0.094,
+      "throughput": 37.48,
+      "kibPerSecPerBot": 96.0,
+      "walkLatenessP50": 1.188,
+      "walkLatenessP90": 4.97,
+      "walkLatenessP99": 20.828,
+      "walkLatenessMax": 58.27,
+      "stormLatenessP99": 17.531,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 19.5,
+      "load": [
+        7.57,
+        8.94
+      ],
+      "raw": "raw/full/reps/storm-r2.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 420.365,
+          "pctTick": 840.7,
+          "calls": 669,
+          "selfMs": 264.083
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 240.873,
+          "pctTick": 481.7,
+          "calls": 670,
+          "selfMs": 240.873
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 63.785,
+          "pctTick": 127.6,
+          "calls": 669,
+          "selfMs": 63.785
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 50.608,
+          "pctTick": 101.2,
+          "calls": 669,
+          "selfMs": 50.608
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 34.485,
+          "pctTick": 69.0,
+          "calls": 669,
+          "selfMs": 34.485
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 34.478,
+          "pctTick": 69.0,
+          "calls": 669,
+          "selfMs": 34.478
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 13.712,
+          "pctTick": 27.4,
+          "calls": 669,
+          "selfMs": 13.712
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 381.138,
+          "pctTick": 762.3,
+          "calls": 669,
+          "selfMs": 6.871
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 296.345,
+          "pctTick": 592.7,
+          "calls": 669,
+          "selfMs": 5.759
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 3.654,
+          "pctTick": 7.3,
+          "calls": 146,
+          "selfMs": 3.654
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 0.758,
+          "pctTick": 1.5,
+          "calls": 669,
+          "selfMs": 0.758
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.747,
+          "pctTick": 1.5,
+          "calls": 669,
+          "selfMs": 0.747
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": 6.6,
+        "p99Mspt": 51.2,
+        "rssPeakMb": 6.9,
+        "joinP50": 6.2,
+        "joinP99": 9.1,
+        "throughput": -1.0
+      }
+    },
+    {
+      "id": "v1214-still",
+      "label": "800 bots \u00b7 standing still",
+      "note": "per-metric median of 2 runs",
+      "bots": 800,
+      "world": "fixture",
+      "serverView": 6,
+      "clientView": 6,
+      "still": true,
+      "staggerMs": 5,
+      "forceload": null,
+      "joined": 800,
+      "walked": 800,
+      "elapsedS": 34.0,
+      "hostCpus": 12,
+      "threads": 80,
+      "joinP50": 3.062,
+      "joinP90": 19.727,
+      "joinP99": 37.867,
+      "joinMax": 61.007,
+      "joinPhaseP99": 28.636,
+      "joinsPerSec": 198.7,
+      "avgMspt": 4.312,
+      "p50Mspt": 3.247,
+      "p90Mspt": 6.121,
+      "p99Mspt": 17.78,
+      "p99_9Mspt": 22.048,
+      "maxMspt": 32.673,
+      "tickSamples": 600,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 8.6,
+      "rssMb": 496.6,
+      "rssPeakMb": 686.0,
+      "rssGrowthMb": 357.7,
+      "cpuPct": 217.8,
+      "cpuSeconds": 74.1,
+      "cpuPerBot": 0.1,
+      "cacheHit": 99.5,
+      "encodes": 908,
+      "lookups": 305921,
+      "receivedMiB": 880.43,
+      "kibPerBot": 1127.0,
+      "mibPerBotS": 0.032,
+      "throughput": 25.89,
+      "kibPerSecPerBot": 33.1,
+      "walkLatenessP50": 1.157,
+      "walkLatenessP90": 1.345,
+      "walkLatenessP99": 5.311,
+      "walkLatenessMax": 15.877,
+      "stormLatenessP99": 11.308,
+      "keepaliveP50": 0.0,
+      "keepaliveP99": 3.5,
+      "load": [
+        4.42,
+        7.92
+      ],
+      "raw": "raw/full/reps/still-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 518.768,
+          "pctTick": 1037.5,
+          "calls": 741,
+          "selfMs": 350.658
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 172.724,
+          "pctTick": 345.4,
+          "calls": 741,
+          "selfMs": 172.724
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 171.912,
+          "pctTick": 343.8,
+          "calls": 741,
+          "selfMs": 171.912
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 96.835,
+          "pctTick": 193.7,
+          "calls": 741,
+          "selfMs": 96.835
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 91.967,
+          "pctTick": 183.9,
+          "calls": 741,
+          "selfMs": 91.967
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 83.707,
+          "pctTick": 167.4,
+          "calls": 741,
+          "selfMs": 83.707
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 76.937,
+          "pctTick": 153.9,
+          "calls": 741,
+          "selfMs": 76.937
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 763.594,
+          "pctTick": 1527.2,
+          "calls": 741,
+          "selfMs": 14.56
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 889.025,
+          "pctTick": 1778.0,
+          "calls": 741,
+          "selfMs": 13.209
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 7.482,
+          "pctTick": 15.0,
+          "calls": 175,
+          "selfMs": 7.482
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 6.354,
+          "pctTick": 12.7,
+          "calls": 741,
+          "selfMs": 6.354
+        },
+        {
+          "scope": "region-tick/vaults",
+          "totalMs": 0.736,
+          "pctTick": 1.5,
+          "calls": 741,
+          "selfMs": 0.736
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -15.3,
+        "p99Mspt": -2.4,
+        "rssPeakMb": 1.8,
+        "joinP50": -0.4,
+        "joinP99": -25.9,
+        "throughput": -5.2
+      }
+    },
+    {
+      "id": "v1214-forceload",
+      "label": "400 bots \u00b7 10 forceloaded chunks",
+      "note": "per-metric median of 2 runs",
+      "bots": 400,
+      "world": "fixture",
+      "serverView": 6,
+      "clientView": 6,
+      "still": false,
+      "staggerMs": 5,
+      "forceload": 10,
+      "joined": 400,
+      "walked": 400,
+      "elapsedS": 32.0,
+      "hostCpus": 12,
+      "threads": 82,
+      "joinP50": 2.883,
+      "joinP90": 27.274,
+      "joinP99": 64.029,
+      "joinMax": 82.375,
+      "joinPhaseP99": 22.147,
+      "joinsPerSec": 196.7,
+      "avgMspt": 4.493,
+      "p50Mspt": 4.04,
+      "p90Mspt": 5.788,
+      "p99Mspt": 12.67,
+      "p99_9Mspt": 15.869,
+      "maxMspt": 30.526,
+      "tickSamples": 603,
+      "tickOver50Ms": 0,
+      "tickOver100Ms": 0,
+      "tickBudgetPct": 8.9,
+      "rssMb": 491.0,
+      "rssPeakMb": 529.1,
+      "rssGrowthMb": 349.6,
+      "cpuPct": 502.6,
+      "cpuSeconds": 161.0,
+      "cpuPerBot": 0.4,
+      "cacheHit": 98.8,
+      "encodes": 2302,
+      "lookups": 305498,
+      "receivedMiB": 1607.01,
+      "kibPerBot": 4114.0,
+      "mibPerBotS": 0.125,
+      "throughput": 50.22,
+      "kibPerSecPerBot": 128.6,
+      "walkLatenessP50": 1.212,
+      "walkLatenessP90": 6.197,
+      "walkLatenessP99": 20.373,
+      "walkLatenessMax": 55.449,
+      "stormLatenessP99": 13.847,
+      "keepaliveP50": 0.5,
+      "keepaliveP99": 19.0,
+      "load": [
+        2.51,
+        5.19
+      ],
+      "raw": "raw/full/reps/forceload-r1.log",
+      "stages": [
+        {
+          "scope": "region-tick/players",
+          "totalMs": 540.016,
+          "pctTick": 1080.0,
+          "calls": 705,
+          "selfMs": 315.671
+        },
+        {
+          "scope": "global-tick/entity-tracking",
+          "totalMs": 270.763,
+          "pctTick": 541.5,
+          "calls": 702,
+          "selfMs": 270.763
+        },
+        {
+          "scope": "region-tick/buttons-and-block-updates",
+          "totalMs": 154.567,
+          "pctTick": 309.1,
+          "calls": 705,
+          "selfMs": 154.567
+        },
+        {
+          "scope": "region-tick/finish",
+          "totalMs": 111.96,
+          "pctTick": 223.9,
+          "calls": 704,
+          "selfMs": 111.96
+        },
+        {
+          "scope": "region-tick/gravity-redstone",
+          "totalMs": 85.9,
+          "pctTick": 171.8,
+          "calls": 705,
+          "selfMs": 85.9
+        },
+        {
+          "scope": "region-fluids/advance",
+          "totalMs": 82.221,
+          "pctTick": 164.4,
+          "calls": 514,
+          "selfMs": 82.221
+        },
+        {
+          "scope": "region-tick/containers",
+          "totalMs": 55.107,
+          "pctTick": 110.2,
+          "calls": 705,
+          "selfMs": 55.107
+        },
+        {
+          "scope": "region-tick/fire",
+          "totalMs": 21.941,
+          "pctTick": 43.9,
+          "calls": 705,
+          "selfMs": 21.941
+        },
+        {
+          "scope": "region-tick/hoppers",
+          "totalMs": 18.96,
+          "pctTick": 37.9,
+          "calls": 705,
+          "selfMs": 18.96
+        },
+        {
+          "scope": "region-tick/track-entities",
+          "totalMs": 683.323,
+          "pctTick": 1366.6,
+          "calls": 705,
+          "selfMs": 13.872
+        },
+        {
+          "scope": "region-tick/entities",
+          "totalMs": 905.616,
+          "pctTick": 1811.2,
+          "calls": 705,
+          "selfMs": 9.595
+        },
+        {
+          "scope": "region-fluids/updates",
+          "totalMs": 1.396,
+          "pctTick": 2.8,
+          "calls": 514,
+          "selfMs": 1.396
+        }
+      ],
+      "deltaVs1213": {
+        "avgMspt": -8.2,
+        "p99Mspt": -6.9,
+        "rssPeakMb": 5.1,
+        "joinP50": 6.0,
+        "joinP99": 3.4,
+        "throughput": -1.5
+      }
+    }
+  ],
+  "extra800v10": [
+    {
+      "log": "raw/full/reps/fix800v10-r1.log",
+      "avgMspt": 7.841,
+      "p99Mspt": 16.512,
+      "p99_9Mspt": 37.239,
+      "rssPeakMb": 930.1,
+      "cpuPct": 710.2,
+      "load": 8.37
+    },
+    {
+      "log": "raw/full/reps/fix800v10-r2.log",
+      "avgMspt": 8.17,
+      "p99Mspt": 20.186,
+      "p99_9Mspt": 47.616,
+      "rssPeakMb": 950.7,
+      "cpuPct": 708.0,
+      "load": 9.04
+    },
+    {
+      "log": "raw/full/reps/fix800v10-r3.log",
+      "avgMspt": 8.364,
+      "p99Mspt": 16.774,
+      "p99_9Mspt": 23.038,
+      "rssPeakMb": 934.0,
+      "cpuPct": 727.4,
+      "load": 10.13
+    }
+  ],
+  "worldgen": {
+    "scaling": [
+      {
+        "threads": 1,
+        "cps": 55.6,
+        "min": 36.5,
+        "max": 55.9,
+        "speedup": 1.0,
+        "efficiency": 100.0,
+        "p50": 17.08,
+        "p99": 35.63
+      },
+      {
+        "threads": 2,
+        "cps": 110.6,
+        "min": 108.5,
+        "max": 111.8,
+        "speedup": 1.99,
+        "efficiency": 99.4,
+        "p50": 17.07,
+        "p99": 35.73
+      },
+      {
+        "threads": 3,
+        "cps": 164.1,
+        "min": 162.0,
+        "max": 165.4,
+        "speedup": 2.95,
+        "efficiency": 98.4,
+        "p50": 17.17,
+        "p99": 36.89
+      },
+      {
+        "threads": 4,
+        "cps": 217.4,
+        "min": 216.0,
+        "max": 220.3,
+        "speedup": 3.91,
+        "efficiency": 97.7,
+        "p50": 17.21,
+        "p99": 36.19
+      },
+      {
+        "threads": 5,
+        "cps": 265.8,
+        "min": 264.2,
+        "max": 270.5,
+        "speedup": 4.78,
+        "efficiency": 95.6,
+        "p50": 17.51,
+        "p99": 36.59
+      },
+      {
+        "threads": 6,
+        "cps": 311.7,
+        "min": 302.5,
+        "max": 317.4,
+        "speedup": 5.6,
+        "efficiency": 93.4,
+        "p50": 17.69,
+        "p99": 39.09
+      },
+      {
+        "threads": 7,
+        "cps": 318.3,
+        "min": 288.5,
+        "max": 323.3,
+        "speedup": 5.72,
+        "efficiency": 81.8,
+        "p50": 18.99,
+        "p99": 44.29
+      },
+      {
+        "threads": 8,
+        "cps": 321.6,
+        "min": 312.9,
+        "max": 332.2,
+        "speedup": 5.78,
+        "efficiency": 72.3,
+        "p50": 22.55,
+        "p99": 53.67
+      },
+      {
+        "threads": 9,
+        "cps": 332.8,
+        "min": 328.0,
+        "max": 336.8,
+        "speedup": 5.98,
+        "efficiency": 66.5,
+        "p50": 24.87,
+        "p99": 61.0
+      },
+      {
+        "threads": 10,
+        "cps": 340.3,
+        "min": 323.5,
+        "max": 344.6,
+        "speedup": 6.12,
+        "efficiency": 61.2,
+        "p50": 27.98,
+        "p99": 63.94
+      },
+      {
+        "threads": 11,
+        "cps": 346.4,
+        "min": 327.8,
+        "max": 350.8,
+        "speedup": 6.23,
+        "efficiency": 56.6,
+        "p50": 30.01,
+        "p99": 68.34
+      },
+      {
+        "threads": 12,
+        "cps": 351.3,
+        "min": 348.2,
+        "max": 357.0,
+        "speedup": 6.32,
+        "efficiency": 52.6,
+        "p50": 31.03,
+        "p99": 76.51
+      }
+    ],
+    "dimensions": [
+      {
+        "dimension": "Overworld",
+        "1": {
+          "dimension": "Overworld",
+          "threads": 1,
+          "cps": 54.2,
+          "min": 53.7,
+          "max": 54.6,
+          "msPerChunk": 18.453,
+          "p99": 25.51
+        },
+        "4": {
+          "dimension": "Overworld",
+          "threads": 4,
+          "cps": 207.4,
+          "min": 201.6,
+          "max": 212.2,
+          "msPerChunk": 4.821,
+          "p99": 28.45
+        },
+        "12": {
+          "dimension": "Overworld",
+          "threads": 12,
+          "cps": 340.8,
+          "min": 333.7,
+          "max": 342.0,
+          "msPerChunk": 2.935,
+          "p99": 63.83
+        }
+      },
+      {
+        "dimension": "Nether",
+        "1": {
+          "dimension": "Nether",
+          "threads": 1,
+          "cps": 118.7,
+          "min": 56.5,
+          "max": 121.4,
+          "msPerChunk": 8.428,
+          "p99": 12.48
+        },
+        "4": {
+          "dimension": "Nether",
+          "threads": 4,
+          "cps": 465.2,
+          "min": 456.3,
+          "max": 473.8,
+          "msPerChunk": 2.15,
+          "p99": 13.19
+        },
+        "12": {
+          "dimension": "Nether",
+          "threads": 12,
+          "cps": 724.1,
+          "min": 712.4,
+          "max": 741.1,
+          "msPerChunk": 1.381,
+          "p99": 29.8
+        }
+      },
+      {
+        "dimension": "End",
+        "1": {
+          "dimension": "End",
+          "threads": 1,
+          "cps": 739.1,
+          "min": 700.5,
+          "max": 761.9,
+          "msPerChunk": 1.353,
+          "p99": 2.12
+        },
+        "4": {
+          "dimension": "End",
+          "threads": 4,
+          "cps": 2820.2,
+          "min": 2722.0,
+          "max": 2903.9,
+          "msPerChunk": 0.355,
+          "p99": 2.41
+        },
+        "12": {
+          "dimension": "End",
+          "threads": 12,
+          "cps": 4485.6,
+          "min": 4231.6,
+          "max": 4553.2,
+          "msPerChunk": 0.223,
+          "p99": 5.37
+        }
+      }
+    ]
+  },
+  "slp": {
+    "sequential": {
+      "n": 2000,
+      "elapsedS": 0.225,
+      "rps": 8881.5,
+      "meanUs": 112.6
+    },
+    "pipelined": {
+      "n": 2000,
+      "elapsedS": 0.164,
+      "rps": 12218.7,
+      "meanUs": 81.8
+    }
+  },
+  "storage": {
+    "anvilSerialZlibMs": 64.4,
+    "anvilSerialLz4Ms": 57.65,
+    "anvilParallelZlibMs": 61.93,
+    "anvilParallelLz4Ms": 35.59,
+    "fworld": {
+      "zstd": {
+        "fullMs": 45.68,
+        "incrMs": 1.78,
+        "coldMs": 0.15,
+        "decodeMs": 1.28,
+        "sizeB": 502795
+      },
+      "lz4": {
+        "fullMs": 65.17,
+        "incrMs": 1.36,
+        "coldMs": 0.23,
+        "decodeMs": 1.27,
+        "sizeB": 768880
+      },
+      "zlib": {
+        "fullMs": 56.89,
+        "incrMs": 1.88,
+        "coldMs": 0.22,
+        "decodeMs": 2.28,
+        "sizeB": 731042
+      },
+      "gzip": {
+        "fullMs": 55.16,
+        "incrMs": 1.87,
+        "coldMs": 0.22,
+        "decodeMs": 2.53,
+        "sizeB": 731810
+      },
+      "none": {
+        "fullMs": 54.87,
+        "incrMs": 4.95,
+        "coldMs": 2.07,
+        "decodeMs": 9.61,
+        "sizeB": 8853582
+      }
+    }
+  },
+  "hotpath": {
+    "fanout": {
+      "rawBytes": 73367,
+      "zlibMs": 69.34,
+      "sharedMs": 0.36,
+      "speedup": 195.2
+    },
+    "heightmaps": {
+      "ms": 15.31,
+      "usPerChunk": 15.3
+    },
+    "raycasts": {
+      "ms": 2.05,
+      "nsPerRay": 41.0
+    }
+  }
+}

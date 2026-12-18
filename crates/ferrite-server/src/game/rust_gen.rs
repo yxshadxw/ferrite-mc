@@ -1,5 +1,6 @@
 //! Pure-Rust, lock-free, parallelizable [`ChunkGenerator`] backed by `ferrite-worldgen`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -180,8 +181,32 @@ fn zoomed_quart(zoom_seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
         .wrapping_add(increment)
     }
     fn fiddle(rand: i64) -> f64 {
-        let d = (rand >> 24).rem_euclid(1024) as f64 / 1024.0;
+        let d = ((rand >> 24) & 1023) as f64 / 1024.0;
         (d - 0.5) * 0.9
+    }
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn corner(
+        zoom_seed: i64,
+        r2: i64,
+        xi: i64,
+        yi: i64,
+        zi: i64,
+        xf: f64,
+        yf: f64,
+        zf: f64,
+    ) -> f64 {
+        let mut rand = next(r2, zi);
+        rand = next(rand, xi);
+        rand = next(rand, yi);
+        rand = next(rand, zi);
+        let fx = fiddle(rand);
+        rand = next(rand, zoom_seed);
+        let fy = fiddle(rand);
+        rand = next(rand, zoom_seed);
+        let fz = fiddle(rand);
+        let (dx, dy, dz) = (xf + fx, yf + fy, zf + fz);
+        dz * dz + dy * dy + dx * dx
     }
     let (x, y, z) = (x - 2, y - 2, z - 2);
     let (xx, yy, zz) = (x >> 2, y >> 2, z >> 2);
@@ -190,36 +215,45 @@ fn zoomed_quart(zoom_seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
         f64::from(y & 3) / 4.0,
         f64::from(z & 3) / 4.0,
     );
-    let (mut best, mut best_distance) = (0, f64::INFINITY);
-    for i in 0..8 {
-        let (xe, ye, ze) = (i & 4 == 0, i & 2 == 0, i & 1 == 0);
-        let (xi, yi, zi) = (
-            if xe { xx } else { xx + 1 },
-            if ye { yy } else { yy + 1 },
-            if ze { zz } else { zz + 1 },
-        );
-        let (xf, yf, zf) = (
-            if xe { xr } else { xr - 1.0 },
-            if ye { yr } else { yr - 1.0 },
-            if ze { zr } else { zr - 1.0 },
-        );
-        let mut rand = next(zoom_seed, i64::from(xi));
-        rand = next(rand, i64::from(yi));
-        rand = next(rand, i64::from(zi));
-        rand = next(rand, i64::from(xi));
-        rand = next(rand, i64::from(yi));
-        rand = next(rand, i64::from(zi));
-        let fx = fiddle(rand);
-        rand = next(rand, zoom_seed);
-        let fy = fiddle(rand);
-        rand = next(rand, zoom_seed);
-        let fz = fiddle(rand);
-        let distance = (zf + fz).powi(2) + (yf + fy).powi(2) + (xf + fx).powi(2);
-        if best_distance > distance {
-            best = i;
-            best_distance = distance;
-        }
+    let (x0, x1) = (i64::from(xx), i64::from(xx + 1));
+    let (y0, y1) = (i64::from(yy), i64::from(yy + 1));
+    let (z0, z1) = (i64::from(zz), i64::from(zz + 1));
+    // The first three LCG steps share prefixes across the eight corners.
+    let r1x0 = next(zoom_seed, x0);
+    let r1x1 = next(zoom_seed, x1);
+    let r2x0y0 = next(r1x0, y0);
+    let r2x0y1 = next(r1x0, y1);
+    let r2x1y0 = next(r1x1, y0);
+    let r2x1y1 = next(r1x1, y1);
+    let (xf0, xf1) = (xr, xr - 1.0);
+    let (yf0, yf1) = (yr, yr - 1.0);
+    let (zf0, zf1) = (zr, zr - 1.0);
+    let d0 = corner(zoom_seed, r2x0y0, x0, y0, z0, xf0, yf0, zf0);
+    let d1 = corner(zoom_seed, r2x0y0, x0, y0, z1, xf0, yf0, zf1);
+    let d2 = corner(zoom_seed, r2x0y1, x0, y1, z0, xf0, yf1, zf0);
+    let d3 = corner(zoom_seed, r2x0y1, x0, y1, z1, xf0, yf1, zf1);
+    let d4 = corner(zoom_seed, r2x1y0, x1, y0, z0, xf1, yf0, zf0);
+    let d5 = corner(zoom_seed, r2x1y0, x1, y0, z1, xf1, yf0, zf1);
+    let d6 = corner(zoom_seed, r2x1y1, x1, y1, z0, xf1, yf1, zf0);
+    let d7 = corner(zoom_seed, r2x1y1, x1, y1, z1, xf1, yf1, zf1);
+    macro_rules! pick {
+        ($ai:expr, $ad:expr, $bi:expr, $bd:expr) => {{
+            let better = $bd < $ad;
+            let mask = 0usize.wrapping_sub(usize::from(better));
+            let idx = ($ai & !mask) | ($bi & mask);
+            let keep = $ad.to_bits();
+            let take = $bd.to_bits();
+            let m64 = 0u64.wrapping_sub(u64::from(better));
+            (idx, f64::from_bits((keep & !m64) | (take & m64)))
+        }};
     }
+    let (i01, d01) = pick!(0usize, d0, 1usize, d1);
+    let (i23, d23) = pick!(2usize, d2, 3usize, d3);
+    let (i45, d45) = pick!(4usize, d4, 5usize, d5);
+    let (i67, d67) = pick!(6usize, d6, 7usize, d7);
+    let (ia, da) = pick!(i01, d01, i23, d23);
+    let (ib, db) = pick!(i45, d45, i67, d67);
+    let (best, _) = pick!(ia, da, ib, db);
     (
         if best & 4 == 0 { xx } else { xx + 1 },
         if best & 2 == 0 { yy } else { yy + 1 },
@@ -268,7 +302,7 @@ struct Prebuilt {
 type LastTerrain = ((i32, i32), *const Terrain);
 
 /// The biome names present in one chunk, shared between decoration steps.
-type BiomeNames = Arc<std::collections::HashSet<String>>;
+type BiomeNames = Arc<FxSet<String>>;
 
 /// The world around an overworld chunk as the ore features see it.
 struct OreHost<'a> {
@@ -285,6 +319,7 @@ struct OreHost<'a> {
 impl OreHost<'_> {
     /// Runs `f` against a neighbouring chunk's terrain without cloning its `Arc` on every block
     /// read. The `seen` cache owns the allocation for the host's whole lifetime.
+    #[inline]
     fn with_terrain<R>(&self, chunk: (i32, i32), f: impl FnOnce(&Terrain) -> R) -> R {
         if let Some((at, ptr)) = self.last.get()
             && at == chunk
@@ -293,22 +328,23 @@ impl OreHost<'_> {
             // for the duration of `f`.
             return f(unsafe { &*ptr });
         }
-        let terrain = self
-            .seen
-            .borrow_mut()
-            .entry(chunk)
-            .or_insert_with(|| self.generator.terrain_for_features(chunk.0, chunk.1))
-            .clone();
-        let ptr = Arc::as_ptr(&terrain);
+        let ptr = {
+            let mut seen = self.seen.borrow_mut();
+            let terrain = seen
+                .entry(chunk)
+                .or_insert_with(|| self.generator.terrain_for_features(chunk.0, chunk.1));
+            Arc::as_ptr(terrain)
+        };
         self.last.set(Some((chunk, ptr)));
+        // SAFETY: `seen` holds the `Arc` for the host's lifetime and never removes entries.
         f(unsafe { &*ptr })
     }
 }
 
 impl ore_features::Host for OreHost<'_> {
     fn ocean_floor(&self, origin: (i32, i32), x: i32, z: i32) -> i32 {
-        let chunk = (x.div_euclid(16), z.div_euclid(16));
-        let column = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+        let chunk = (x >> 4, z >> 4);
+        let column = (((z & 15) << 4) | (x & 15)) as usize;
         self.with_terrain(chunk, |terrain| {
             // The origin chunk's structures are placed before its ores; a neighbour's only if it
             // was decorated first, which is taken as not.
@@ -320,25 +356,74 @@ impl ore_features::Host for OreHost<'_> {
         })
     }
 
+    fn ocean_floor_reaches(
+        &self,
+        origin: (i32, i32),
+        x0: i32,
+        x1: i32,
+        z0: i32,
+        z1: i32,
+        y_min: i32,
+    ) -> bool {
+        let cx0 = x0 >> 4;
+        let cx1 = x1 >> 4;
+        let cz0 = z0 >> 4;
+        let cz1 = z1 >> 4;
+        for cz in cz0..=cz1 {
+            for cx in cx0..=cx1 {
+                let chunk = (cx, cz);
+                let hit = self.with_terrain(chunk, |terrain| {
+                    let heights = if chunk == origin {
+                        &terrain.built_floors
+                    } else {
+                        &terrain.floors
+                    };
+                    let lx0 = (x0 - cx * 16).clamp(0, 15) as usize;
+                    let lx1 = (x1 - cx * 16).clamp(0, 15) as usize;
+                    let lz0 = (z0 - cz * 16).clamp(0, 15) as usize;
+                    let lz1 = (z1 - cz * 16).clamp(0, 15) as usize;
+                    let ptr = heights.as_ptr();
+                    for lz in lz0..=lz1 {
+                        let row = lz * 16;
+                        for lx in lx0..=lx1 {
+                            // SAFETY: `lz`, `lx` are clamped to 0..=15 and `heights` has 256 lanes.
+                            if unsafe { *ptr.add(row + lx) } >= y_min {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if hit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        let chunk = (x.div_euclid(16), z.div_euclid(16));
-        let column = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+        let chunk = (x >> 4, z >> 4);
+        let column = (((z & 15) << 4) | (x & 15)) as usize;
         self.with_terrain(chunk, |terrain| {
-            let layer = usize::try_from(y - terrain.min_y).ok()?;
+            let layer = y - terrain.min_y;
+            if layer < 0 {
+                return None;
+            }
             // Above the generated sections the terrain is air.
-            Some(
-                terrain
-                    .blocks
-                    .get(layer * 256 + column)
-                    .copied()
-                    .unwrap_or(self.generator.deco.air as u16),
-            )
+            let index = layer as usize * 256 + column;
+            if index < terrain.blocks.len() {
+                // SAFETY: bounds checked just above.
+                Some(unsafe { *terrain.blocks.get_unchecked(index) })
+            } else {
+                Some(self.generator.deco.air as u16)
+            }
         })
     }
 
-    fn biome(&self, x: i32, y: i32, z: i32) -> String {
+    fn biome(&self, x: i32, y: i32, z: i32) -> Cow<'_, str> {
         let quart = zoomed_quart(self.generator.zoom_seed, x, y, z);
-        let chunk = (quart.0.div_euclid(4), quart.2.div_euclid(4));
+        let chunk = (quart.0 >> 2, quart.2 >> 2);
         if let Some(id) = self.with_terrain(chunk, |terrain| {
             let block_y = quart.1 * 4 - terrain.min_y;
             if block_y < 0 {
@@ -346,15 +431,40 @@ impl ore_features::Host for OreHost<'_> {
             }
             let section = (block_y >> 4) as usize;
             let index = section * 64
-                + (((block_y >> 2) & 3) * 4 + quart.2.rem_euclid(4)) as usize * 4
-                + quart.0.rem_euclid(4) as usize;
+                + (((block_y >> 2) & 3) * 4 + (quart.2 & 3)) as usize * 4
+                + (quart.0 & 3) as usize;
             terrain.biomes.get(index).copied()
         }) {
-            return self.generator.biome_name_of(id);
+            return Cow::Borrowed(self.generator.biome_name_of(id));
         }
-        self.generator
-            .biome_at(Dimension::Overworld, quart.0 * 4, quart.1 * 4, quart.2 * 4)
-            .unwrap_or_default()
+        Cow::Owned(
+            self.generator
+                .biome_at(Dimension::Overworld, quart.0 * 4, quart.1 * 4, quart.2 * 4)
+                .unwrap_or_default(),
+        )
+    }
+
+    fn biome_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let quart = zoomed_quart(self.generator.zoom_seed, x, y, z);
+        let chunk = (quart.0 >> 2, quart.2 >> 2);
+        self.with_terrain(chunk, |terrain| {
+            let block_y = quart.1 * 4 - terrain.min_y;
+            if block_y < 0 {
+                return None;
+            }
+            let section = (block_y >> 4) as usize;
+            let index = section * 64
+                + (((block_y >> 2) & 3) * 4 + (quart.2 & 3)) as usize * 4
+                + (quart.0 & 3) as usize;
+            terrain.biomes.get(index).copied()
+        })
+        .or_else(|| {
+            let name = self
+                .generator
+                .biome_at(Dimension::Overworld, quart.0 * 4, quart.1 * 4, quart.2 * 4)
+                .unwrap_or_default();
+            self.generator.registry.biome_id(&name)
+        })
     }
 
     fn chunk_biomes(&self, cx: i32, cz: i32) -> Option<BiomeNames> {
@@ -363,10 +473,10 @@ impl ore_features::Host for OreHost<'_> {
         }
         let names = Arc::new(self.with_terrain((cx, cz), |terrain| {
             let mut seen_ids = FxSet::default();
-            let mut names = std::collections::HashSet::new();
+            let mut names = FxSet::default();
             for &id in &terrain.biomes {
                 if seen_ids.insert(id) {
-                    names.insert(self.generator.biome_name_of(id));
+                    names.insert(self.generator.biome_name_of(id).to_owned());
                 }
             }
             names
@@ -378,11 +488,57 @@ impl ore_features::Host for OreHost<'_> {
     }
 
     fn block_top_y(&self, x: i32, z: i32) -> Option<i32> {
-        let chunk = (x.div_euclid(16), z.div_euclid(16));
+        let chunk = (x >> 4, z >> 4);
         self.with_terrain(chunk, |terrain| {
             let layers = (terrain.blocks.len() / 256) as i32;
             Some(terrain.min_y + layers - 1)
         })
+    }
+
+    fn raw_chunk(&self, cx: i32, cz: i32) -> Option<(&[u16], i32, u16)> {
+        let chunk = (cx, cz);
+        let ptr = if let Some((at, ptr)) = self.last.get()
+            && at == chunk
+        {
+            ptr
+        } else {
+            let ptr = {
+                let mut seen = self.seen.borrow_mut();
+                let terrain = seen
+                    .entry(chunk)
+                    .or_insert_with(|| self.generator.terrain_for_features(chunk.0, chunk.1));
+                Arc::as_ptr(terrain)
+            };
+            self.last.set(Some((chunk, ptr)));
+            ptr
+        };
+        // SAFETY: `seen` owns the `Arc` for the lifetime of `self` and never removes entries,
+        // so `ptr` stays valid and its block buffer is never reallocated.
+        let terrain = unsafe { &*ptr };
+        let blocks =
+            unsafe { std::slice::from_raw_parts(terrain.blocks.as_ptr(), terrain.blocks.len()) };
+        Some((blocks, terrain.min_y, self.generator.deco.air as u16))
+    }
+
+    fn origin_cache_get(
+        &self,
+        step: usize,
+        origin: (i32, i32),
+    ) -> Option<Arc<ore_features::OriginOutput>> {
+        self.generator
+            .feature_origins
+            .get_cloned(&(step, origin.0, origin.1))
+    }
+
+    fn origin_cache_put(
+        &self,
+        step: usize,
+        origin: (i32, i32),
+        output: Arc<ore_features::OriginOutput>,
+    ) {
+        self.generator
+            .feature_origins
+            .insert((step, origin.0, origin.1), output);
     }
 }
 
@@ -437,10 +593,10 @@ impl DimHost<'_> {
 
 impl ore_features::Host for DimHost<'_> {
     fn ocean_floor(&self, _origin: (i32, i32), x: i32, z: i32) -> i32 {
-        let chunk = (x.div_euclid(16), z.div_euclid(16));
-        let col = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+        let chunk = (x >> 4, z >> 4);
+        let col = (((z & 15) << 4) | (x & 15)) as usize;
         let blocks = self.chunk_blocks(chunk);
-        let height = (blocks.len() / 256) as i32;
+        let height = (blocks.len() >> 8) as i32;
         for y in (0..height).rev() {
             let st = blocks[y as usize * 256 + col];
             if !ferrite_data::block_props::get(st).is_air {
@@ -451,23 +607,41 @@ impl ore_features::Host for DimHost<'_> {
     }
 
     fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        let chunk = (x.div_euclid(16), z.div_euclid(16));
-        let layer = usize::try_from(y - self.min_y).ok()?;
-        let col = (z.rem_euclid(16) * 16 + x.rem_euclid(16)) as usize;
+        let chunk = (x >> 4, z >> 4);
+        let layer = y - self.min_y;
+        if layer < 0 {
+            return None;
+        }
+        let col = (((z & 15) << 4) | (x & 15)) as usize;
         let blocks = self.chunk_blocks(chunk);
         Some(
             blocks
-                .get(layer * 256 + col)
+                .get(layer as usize * 256 + col)
                 .copied()
                 .unwrap_or(self.generator.deco.air as u16),
         )
     }
 
-    fn biome(&self, x: i32, y: i32, z: i32) -> String {
+    fn biome(&self, x: i32, y: i32, z: i32) -> Cow<'_, str> {
+        let id = self.biome_id(x, y, z).unwrap_or(0);
+        Cow::Borrowed(self.generator.biome_name_of(id))
+    }
+
+    fn biome_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let quart = zoomed_quart(self.generator.zoom_seed, x, y, z);
-        self.generator
-            .biome_at(self.dimension, quart.0 * 4, quart.1 * 4, quart.2 * 4)
-            .unwrap_or_default()
+        Some(self.generator.generator_for(self.dimension).biome_id_at(
+            quart.0 * 4,
+            quart.1 * 4,
+            quart.2 * 4,
+        ))
+    }
+
+    fn raw_chunk(&self, cx: i32, cz: i32) -> Option<(&[u16], i32, u16)> {
+        let blocks = self.chunk_blocks((cx, cz));
+        // SAFETY: `chunk_blocks` keeps an `Arc` of the buffer in `self.seen` (and the generator's
+        // caches) for the lifetime of the host; those entries are never removed or reallocated.
+        let slice = unsafe { std::slice::from_raw_parts(blocks.as_ptr(), blocks.len()) };
+        Some((slice, self.min_y, self.generator.deco.air as u16))
     }
 }
 
@@ -1131,7 +1305,7 @@ fn structure_bounds(spec: &StructureSpec, chunk_x: i32, chunk_z: i32) -> [i32; 6
 struct StructureTerrain<'a> {
     generator: &'a RustGenerator,
     dimension: Dimension,
-    tag: &'a str,
+    allowed_biomes: Vec<u32>,
 }
 
 impl assembly::Terrain for StructureTerrain<'_> {
@@ -1141,14 +1315,11 @@ impl assembly::Terrain for StructureTerrain<'_> {
 
     fn could_exist_in_column(&self, x: i32, z: i32) -> bool {
         let settings = &self.generator.generator_for(self.dimension).settings;
-        let allowed = self
-            .generator
-            .resolve_biome_targets(&format!("#{}", self.tag));
         let generator = self.generator.generator_for(self.dimension);
         let mut quart_y = (settings.min_y - 1) >> 2;
         while quart_y <= (settings.min_y + settings.height) >> 2 {
             let id = generator.biome_id_at((x >> 2) << 2, quart_y << 2, (z >> 2) << 2);
-            if allowed.contains(&id) {
+            if self.allowed_biomes.contains(&id) {
                 return true;
             }
             quart_y += 1;
@@ -1187,7 +1358,7 @@ pub struct RustGenerator {
     nether: std::sync::OnceLock<NoiseChunkGenerator>,
     end: std::sync::OnceLock<NoiseChunkGenerator>,
     registry: Arc<RuntimeRegistry>,
-    biome_tags: HashMap<String, Vec<u32>>,
+    biome_tags: FxMap<String, Vec<u32>>,
     deco: decorate::DecorationPalette,
     /// `minecraft:cave_air`, what the carvers leave; counts as air everywhere.
     cave_air: u16,
@@ -1216,6 +1387,9 @@ pub struct RustGenerator {
     portal_terrain: ShardedMap<(i32, i32), Arc<Terrain>>,
     /// Terrain built for a neighbour's ore step, kept for the chunk's own `generate`.
     prebuilt: ShardedMap<(Dimension, i32, i32), Prebuilt>,
+    /// Writes of each decoration origin's features, shared across the neighbouring target chunks
+    /// that replay it (keyed by decoration step and origin chunk).
+    feature_origins: ShardedMap<(usize, i32, i32), Arc<ore_features::OriginOutput>>,
     /// The 128 stronghold start chunks of this seed, filled on first use. Per generator, so
     /// concurrent chunk workers share one `OnceLock` instead of hashing a global map under a
     /// single mutex on every structure probe.
@@ -1237,7 +1411,8 @@ struct StructureFeatures<'a> {
     host: &'a dyn ore_features::Host,
     /// The chunk's `_WG` heightmaps, frozen before the `FEATURES` status.
     frozen: Option<&'a ore_features::WorldgenHeights>,
-    overlay: &'a mut FxMap<[i32; 3], u16>,
+    overlay: &'a mut ore_features::OverlayMap,
+    tile: Option<&'a ore_features::Tile>,
 }
 
 /// Which steps' structures [`RustGenerator::place_structure_blocks`] writes.
@@ -1392,13 +1567,17 @@ impl RustGenerator {
                 ore_features::VEGETAL_DECORATION_STEP,
                 ore_features::TOP_LAYER_MODIFICATION_STEP,
             ];
+            let resolve = |name: &str| self.registry.biome_id(name);
             let mut loaded: Vec<Option<ore_features::Features>> = std::thread::scope(|s| {
                 let handles: Vec<_> = steps
                     .into_iter()
                     .map(|step| {
                         let data_mc = &data_mc;
                         let biomes = &biomes;
-                        s.spawn(move || ore_features::Features::load_biomes(data_mc, biomes, step))
+                        let resolve = &resolve;
+                        s.spawn(move || {
+                            ore_features::Features::load_biomes_with(data_mc, biomes, step, resolve)
+                        })
                     })
                     .collect();
                 handles
@@ -1436,13 +1615,17 @@ impl RustGenerator {
                 ore_features::UNDERGROUND_DECORATION_STEP,
                 ore_features::VEGETAL_DECORATION_STEP,
             ];
+            let resolve = |name: &str| self.registry.biome_id(name);
             std::thread::scope(|s| {
                 let handles: Vec<_> = steps
                     .into_iter()
                     .map(|step| {
                         let data_mc = &data_mc;
                         let biomes = &biomes;
-                        s.spawn(move || ore_features::Features::load_biomes(data_mc, biomes, step))
+                        let resolve = &resolve;
+                        s.spawn(move || {
+                            ore_features::Features::load_biomes_with(data_mc, biomes, step, resolve)
+                        })
                     })
                     .collect();
                 handles
@@ -1472,14 +1655,18 @@ impl RustGenerator {
                 ore_features::VEGETAL_DECORATION_STEP,
                 ore_features::TOP_LAYER_MODIFICATION_STEP,
             ];
+            let resolve = |name: &str| self.registry.biome_id(name);
             std::thread::scope(|s| {
                 let handles: Vec<_> = steps
                     .into_iter()
                     .map(|step| {
                         let data_mc = &data_mc;
                         let end_biomes = &end_biomes;
+                        let resolve = &resolve;
                         s.spawn(move || {
-                            ore_features::Features::load_biomes(data_mc, end_biomes, step)
+                            ore_features::Features::load_biomes_with(
+                                data_mc, end_biomes, step, resolve,
+                            )
                         })
                     })
                     .collect();
@@ -1604,7 +1791,15 @@ impl RustGenerator {
     /// Whether the biome at a block position is in a biome tag, sampled like vanilla at the
     /// quart position.
     fn biome_in_tag(&self, dimension: Dimension, tag: &str, x: i32, y: i32, z: i32) -> bool {
-        let allowed = self.resolve_biome_targets(&format!("#{tag}"));
+        let tag = tag.strip_prefix('#').unwrap_or(tag);
+        let key = if tag.contains(':') {
+            std::borrow::Cow::Borrowed(tag)
+        } else {
+            std::borrow::Cow::Owned(format!("minecraft:{tag}"))
+        };
+        let Some(allowed) = self.biome_tags.get(key.as_ref()) else {
+            return false;
+        };
         let id =
             self.generator_for(dimension)
                 .biome_id_at((x >> 2) << 2, (y >> 2) << 2, (z >> 2) << 2);
@@ -1700,7 +1895,7 @@ impl RustGenerator {
             let terrain = StructureTerrain {
                 generator: self,
                 dimension,
-                tag,
+                allowed_biomes: self.resolve_biome_targets(&format!("#{tag}")),
             };
             self.assembly
                 .assemble(id, self.seed, cx, cz, &terrain)
@@ -1889,12 +2084,14 @@ impl RustGenerator {
                             let key = (lx as u8, by, lz as u8);
                             entities.retain(|(k, _): &((u8, i32, u8), BlockEntity)| *k != key);
                             if let Some(mut nbt) = block.nbt
-                                && let Some(Tag::String(id)) = nbt.get("id").cloned()
+                                && let Some(id) =
+                                    nbt.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                                        ("id", Tag::String(id)) => Some(id.clone()),
+                                        _ => None,
+                                    })
                                 && let Some(type_id) = self.registry.entity_id(&id)
                             {
-                                for field in ["id", "x", "y", "z"] {
-                                    nbt.shift_remove(field);
-                                }
+                                nbt.retain(|k, _| !matches!(k.as_str(), "id" | "x" | "y" | "z"));
                                 entities.push((key, BlockEntity { type_id, data: nbt }));
                             }
                         }
@@ -1935,6 +2132,7 @@ impl RustGenerator {
                                     fx.host,
                                     fx.frozen,
                                     &mut *fx.overlay,
+                                    fx.tile,
                                     random,
                                     piece.position,
                                 );
@@ -3077,6 +3275,7 @@ impl RustGenerator {
             portal_spills: ShardedMap::new(1024),
             portal_terrain: ShardedMap::new(1024),
             prebuilt: ShardedMap::new(2048),
+            feature_origins: ShardedMap::new(4096),
             stronghold: std::sync::OnceLock::new(),
             nether_terrain: ShardedMap::new(2048),
             zoom_seed: zoom_seed_of(seed),
@@ -3292,14 +3491,21 @@ impl RustGenerator {
         })
     }
 
-    fn biome_name_of(&self, id: u32) -> String {
+    fn biome_name_of(&self, id: u32) -> &str {
         if let Some(name) = self.registry.biome_name(id) {
-            return name.to_owned();
+            return name;
         }
-        ferrite_data::registries::data_entries("worldgen/biome")
-            .and_then(|all| all.get(id as usize).copied())
-            .map(|n| format!("minecraft:{n}"))
-            .unwrap_or_else(|| "minecraft:plains".to_owned())
+        /// Fallback names for biomes missing from the runtime registry, built once per process
+        /// so the borrowed name stays valid for as long as any generator reads it.
+        static FALLBACK: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let names = FALLBACK.get_or_init(|| {
+            ferrite_data::registries::data_entries("worldgen/biome")
+                .map(|all| all.iter().map(|n| format!("minecraft:{n}")).collect())
+                .unwrap_or_default()
+        });
+        names
+            .get(id as usize)
+            .map_or("minecraft:plains", String::as_str)
     }
 
     fn remember_terrain(&self, x: i32, z: i32, terrain: Arc<Terrain>) {
@@ -3317,11 +3523,10 @@ impl RustGenerator {
 
     fn resolve_biome_targets(&self, target: &str) -> Vec<u32> {
         if let Some(tag) = target.strip_prefix('#') {
-            let key = if tag.contains(':') {
-                tag.to_owned()
-            } else {
-                format!("minecraft:{tag}")
-            };
+            if tag.contains(':') {
+                return self.biome_tags.get(tag).cloned().unwrap_or_default();
+            }
+            let key = format!("minecraft:{tag}");
             return self.biome_tags.get(&key).cloned().unwrap_or_default();
         }
         let full = if target.contains(':') {
@@ -3343,7 +3548,7 @@ impl RustGenerator {
 fn load_biome_tags<F: Fn(&str) -> u32>(
     tag_dir: &Path,
     resolve_biome: F,
-) -> HashMap<String, Vec<u32>> {
+) -> FxMap<String, Vec<u32>> {
     let mut raw: HashMap<String, Vec<String>> = HashMap::new();
     fn walk(root: &Path, dir: &Path, out: &mut HashMap<String, Vec<String>>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -3400,7 +3605,7 @@ fn load_biome_tags<F: Fn(&str) -> u32>(
         }
     }
 
-    let mut resolved = HashMap::new();
+    let mut resolved = FxMap::default();
     for key in raw.keys() {
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
@@ -3909,8 +4114,8 @@ impl ore_features::Host for super::anvil::AnvilChunkSource {
             .and_then(|state| u16::try_from(state).ok())
     }
 
-    fn biome(&self, x: i32, y: i32, z: i32) -> String {
-        self.biome_name(x, y, z).unwrap_or_default()
+    fn biome(&self, x: i32, y: i32, z: i32) -> Cow<'_, str> {
+        Cow::Owned(self.biome_name(x, y, z).unwrap_or_default())
     }
 }
 
@@ -3998,7 +4203,15 @@ impl ChunkGenerator for RustGenerator {
         // read is the snapshot before both (`terrain_of` cannot place them without recursing), so
         // the result does not depend on which chunk was generated first.
         let mut feature_entities = Vec::new();
-        let mut cross_chunk_overlay = FxMap::default();
+        // Sized from the previous chunk on this thread: the overlay takes one cross-chunk write
+        // at a time across all feature steps, so starting from zero meant repeated rehashes.
+        thread_local! {
+            static CROSS_CHUNK_OVERLAY_HINT: std::cell::Cell<usize> =
+                const { std::cell::Cell::new(0) };
+        }
+        let mut cross_chunk_overlay =
+            ore_features::OverlayMap::with_capacity(CROSS_CHUNK_OVERLAY_HINT.get());
+        let mut feature_tile: Option<ore_features::Tile> = None;
         let shared_ore_host = exact_ores.then(|| {
             let mut seen = FxMap::default();
             if let (Some(blocks_snap), Some(floors), Some(biomes)) =
@@ -4036,6 +4249,8 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     worldgen_heights.as_ref(),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    true,
                 ));
             }
             if let Some(geodes) = &ow.geode {
@@ -4048,6 +4263,8 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     worldgen_heights.as_ref(),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    true,
                 ));
             }
         }
@@ -4076,6 +4293,7 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     frozen: worldgen_heights.as_ref(),
                     overlay: &mut cross_chunk_overlay,
+                    tile: feature_tile.as_ref(),
                 }),
             StructureSteps::Underground,
         );
@@ -4093,6 +4311,8 @@ impl ChunkGenerator for RustGenerator {
                 host,
                 worldgen_heights.as_ref(),
                 &mut cross_chunk_overlay,
+                &mut feature_tile,
+                true,
             ));
         }
         if let (Some(host), Some(ow)) = (&shared_ore_host, ow_feats)
@@ -4107,6 +4327,8 @@ impl ChunkGenerator for RustGenerator {
                 host,
                 worldgen_heights.as_ref(),
                 &mut cross_chunk_overlay,
+                &mut feature_tile,
+                true,
             ));
         }
 
@@ -4175,6 +4397,7 @@ impl ChunkGenerator for RustGenerator {
                         host,
                         frozen: worldgen_heights.as_ref(),
                         overlay: &mut cross_chunk_overlay,
+                        tile: feature_tile.as_ref(),
                     }),
                 StructureSteps::Later,
             ),
@@ -4277,6 +4500,8 @@ impl ChunkGenerator for RustGenerator {
                 host,
                 worldgen_heights.as_ref(),
                 &mut cross_chunk_overlay,
+                &mut feature_tile,
+                true,
             );
             drop(ore_timer);
             let _ug_timer = stage::enter(Stage::UgDeco);
@@ -4290,6 +4515,8 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     worldgen_heights.as_ref(),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    true,
                 );
             }
             // `fluid_springs` runs after `underground_ores`: a spring only fills the stone the
@@ -4306,6 +4533,8 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     worldgen_heights.as_ref(),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    true,
                 );
             }
             drop(_spring_timer);
@@ -4320,6 +4549,8 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     worldgen_heights.as_ref(),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    false,
                 );
             }
             drop(_veg_timer);
@@ -4334,6 +4565,8 @@ impl ChunkGenerator for RustGenerator {
                     host,
                     worldgen_heights.as_ref(),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    false,
                 );
             }
         } else if let Some(nf) = nether_feats
@@ -4361,6 +4594,8 @@ impl ChunkGenerator for RustGenerator {
                     &host,
                     Some(&frozen),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    true,
                 );
             }
         } else if let Some(ef) = end_feats
@@ -4386,9 +4621,12 @@ impl ChunkGenerator for RustGenerator {
                     &host,
                     Some(&frozen),
                     &mut cross_chunk_overlay,
+                    &mut feature_tile,
+                    true,
                 );
             }
         }
+        CROSS_CHUNK_OVERLAY_HINT.set(cross_chunk_overlay.len());
         apply_bubble_columns(&mut raw_blocks);
         for (pos, entity) in fortress_entities {
             deco_block_entities.push((
@@ -4534,7 +4772,7 @@ impl ChunkGenerator for RustGenerator {
 
     fn biome_at(&self, dimension: Dimension, x: i32, y: i32, z: i32) -> anyhow::Result<String> {
         let id = self.generator_for(dimension).biome_id_at(x, y, z);
-        Ok(self.biome_name_of(id))
+        Ok(self.biome_name_of(id).to_owned())
     }
 
     fn worldgen_data(&self) -> Option<std::path::PathBuf> {
@@ -6092,18 +6330,16 @@ mod tests {
             }
             total += 256;
             exact += same;
-            // A few columns differ where a feature (tree, grass) or a village block (path, farm
-            // soil) sits on the terrain: the village pieces are placed now, features are not
-            // vanilla's yet.
-            // Surface granite / andesite / gravel veins of the exact ore step are not in the
-            // "natural" set, so a column where one side has a vein and the other not differs.
-            assert!(
-                same >= 240,
+            // Every non-village column must match the 26.3 server exactly: surface features,
+            // village terrain and the exact ore/vein pass are all aligned now.
+            assert_eq!(
+                same, 256,
                 "chunk {cx},{cz}: only {same}/256 columns match the server"
             );
         }
         eprintln!("village terrain parity: {exact}/{total} columns in {chunks} chunks");
         assert!(chunks > 0);
+        assert_eq!(exact, total, "non-village terrain columns must all match");
     }
 
     /// Count and hash of the fortress-only blocks (bricks, fences, stairs, chests, spawners) of a

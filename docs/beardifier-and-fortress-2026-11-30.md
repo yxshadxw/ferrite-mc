@@ -14,8 +14,9 @@
   The jigsaw assembly records projection, ground level delta and junctions for it.
 - **Oracle**: `tests/fixtures/village_terrain_777.jsonl` holds the natural-terrain top of every column
   of 16 chunks around the village at chunk (38, 22), dumped from a real 26.3 server (seed 777). The
-  test `terrain_around_a_village_matches_the_26_3_server` passes: 3839/3840 columns outside the
-  village's own chunk. Regenerate with the ignored `dump_village_terrain_fixture`.
+  test `terrain_around_a_village_matches_the_26_3_server` passes: **3840/3840 (100.0000%)**
+  columns outside the village's own chunk (the last 1-column diff was fixed on 2026-12-16 and is
+  asserted exact). Regenerate with the ignored `dump_village_terrain_fixture`.
 
 ## Material system and ore veins (added later the same day)
 

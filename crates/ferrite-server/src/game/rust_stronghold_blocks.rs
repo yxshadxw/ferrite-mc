@@ -7,7 +7,6 @@
 //! (`setDecorationSeed` + `setFeatureSeed`), shared by all pieces of the stronghold in the
 //! chunk, so the stone brick variants and the chest seeds match the server.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::ore_features::WorldgenRandom;
@@ -21,7 +20,7 @@ use crate::game::structure_template::{Mirror, Rotation, parse_state, transform_s
 const STEP: i64 = 4;
 
 fn st(text: &'static str) -> u16 {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, u16>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<crate::game::fx::FxMap<&'static str, u16>>> = OnceLock::new();
     let mut cache = CACHE
         .get_or_init(Default::default)
         .lock()

@@ -9,8 +9,15 @@
 //! allocated at runtime, and names are accepted with or without the `minecraft:` namespace.
 
 /// Strips an optional `minecraft:` namespace so lookups accept both spellings of a name.
+#[inline]
 fn key(name: &str) -> &str {
-    name.strip_prefix("minecraft:").unwrap_or(name)
+    const PREFIX: &[u8; 10] = b"minecraft:";
+    let bytes = name.as_bytes();
+    if bytes.len() >= 10 && bytes[..10] == *PREFIX {
+        &name[10..]
+    } else {
+        name
+    }
 }
 
 pub mod blocks {
@@ -49,6 +56,7 @@ pub mod blocks {
     ///
     /// Returns `None` for an unknown block, an unknown or misspelled property, or a value that
     /// the property does not take.
+    #[inline]
     pub fn state_id(name: &str, props: &[(&str, &str)]) -> Option<u16> {
         let block = locate(name)?;
         // Unknown property names are an error rather than being silently dropped.
@@ -72,16 +80,27 @@ pub mod blocks {
     }
 
     /// Global block state id of the default state of a block.
+    #[inline]
     pub fn default_state(name: &str) -> Option<u16> {
         state_id(name, &[])
     }
 
     /// Name and property list of a state id.
+    #[inline]
     pub fn state(id: u16) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
         let index = id as usize;
         let block = BLOCKS.get(*STATE_BLOCK.get(index)? as usize)?;
         let props = PROP_SETS.get(*STATE_PROP_SET.get(index)? as usize)?;
         Some((block.name, props))
+    }
+
+    /// Whether two state ids belong to the same block (properties ignored).
+    #[inline]
+    pub fn same_block(a: u16, b: u16) -> bool {
+        let Some(block_a) = STATE_BLOCK.get(usize::from(a)) else {
+            return false;
+        };
+        STATE_BLOCK.get(usize::from(b)) == Some(block_a)
     }
 }
 
@@ -375,6 +394,7 @@ pub mod block_props {
     ///
     /// Panics when `state` is not a valid state id; [`crate::blocks::STATE_COUNT`] is the
     /// number of valid ids.
+    #[inline]
     pub fn get(state: u16) -> &'static BlockProps {
         &PROPS[usize::from(STATE_PROPS[usize::from(state)])]
     }

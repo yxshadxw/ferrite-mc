@@ -539,9 +539,30 @@ fn transform_rail_shape(shape: &str, mirror: Mirror, steps: u8) -> String {
     }
 }
 
+thread_local! {
+    /// Direct-mapped memo of [`transform_state_uncached`]; templates repeat the same few states.
+    static TRANSFORM_CACHE: std::cell::RefCell<[(u32, u16); 1024]> =
+        const { std::cell::RefCell::new([(u32::MAX, 0); 1024]) };
+}
+
 /// Rotates and mirrors the directional properties of a state (`facing`, `axis`, `rotation`,
 /// rail `shape` and the `north/east/south/west` connections). Stair shapes and similar are left as they are.
 pub fn transform_state(state: u16, rotation: Rotation, mirror: Mirror) -> u16 {
+    let key = u32::from(state) | (u32::from(rotation.steps()) << 16) | ((mirror as u32) << 18);
+    let slot = (key.wrapping_mul(0x9E37_79B1) >> 22) as usize & 1023;
+    let hit = TRANSFORM_CACHE.with(|cell| {
+        let entry = cell.borrow()[slot];
+        (entry.0 == key).then_some(entry.1)
+    });
+    if let Some(transformed) = hit {
+        return transformed;
+    }
+    let transformed = transform_state_uncached(state, rotation, mirror);
+    TRANSFORM_CACHE.with(|cell| cell.borrow_mut()[slot] = (key, transformed));
+    transformed
+}
+
+fn transform_state_uncached(state: u16, rotation: Rotation, mirror: Mirror) -> u16 {
     let Some((name, props)) = ferrite_data::blocks::state(state) else {
         return state;
     };

@@ -516,19 +516,26 @@ impl PalettedContainer {
         if index >= self.kind.len() {
             return None;
         }
+        Some(self.get_in_bounds(index))
+    }
+    /// Reads a state at an index already known to be inside this container (used by `Chunk`
+    /// after its own bounds checks, avoiding a duplicate bounds check and `Option` wrap).
+    #[inline]
+    pub fn get_in_bounds(&self, index: usize) -> u32 {
+        debug_assert!(index < self.kind.len());
         let bits = self.bits;
         if bits == 0 {
-            return Some(self.palette[0]);
+            return self.palette[0];
         }
         if bits == 4 {
             let raw = ((self.data[index >> 4] >> ((index & 15) << 2)) & 0xF) as usize;
-            return self.palette.get(raw).copied();
+            return self.palette[raw];
         }
         let raw = lane_read(bits, &self.data, index);
         if bits == self.global_bits {
-            Some(raw)
+            raw
         } else {
-            self.palette.get(raw as usize).copied()
+            self.palette[raw as usize]
         }
     }
     pub fn set(&mut self, index: usize, value: u32) -> Result<(), PaletteError> {

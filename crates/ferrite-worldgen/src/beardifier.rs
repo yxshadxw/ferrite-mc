@@ -77,6 +77,7 @@ fn kernel() -> &'static [f32] {
 }
 
 /// `Mth.fastInvSqrt`.
+#[inline]
 fn fast_inv_sqrt(x: f64) -> f64 {
     let half = 0.5 * x;
     let bits = x.to_bits() as i64;
@@ -85,35 +86,46 @@ fn fast_inv_sqrt(x: f64) -> f64 {
     x * (1.5 - half * x * x)
 }
 
+#[inline]
 fn bury(dx: f32, dy: f32, dz: f32) -> f32 {
     let distance_sq = dx * dx + dy * dy + dz * dz;
-    if distance_sq >= 36.0 {
-        0.0
-    } else {
-        1.0 - distance_sq.sqrt() / 6.0
-    }
+    (1.0 - distance_sq.sqrt() / 6.0).max(0.0)
 }
 
-fn beard(dx: i32, dy: i32, dz: i32, y_to_ground: i32) -> f32 {
+#[inline]
+fn beard(k: &[f32], dx: i32, dy: i32, dz: i32, y_to_ground: i32) -> f32 {
     let (xi, yi, zi) = (dx + RADIUS, dy + RADIUS, dz + RADIUS);
-    let range = 0..SIZE as i32;
-    if range.contains(&xi) && range.contains(&yi) && range.contains(&zi) {
+    if ((xi as u32) < SIZE as u32) & ((yi as u32) < SIZE as u32) & ((zi as u32) < SIZE as u32) {
         let dy_offset = y_to_ground as f32 + 0.5;
         let (fx, fz) = (dx as f32, dz as f32);
         let distance_sq = fx * fx + dy_offset * dy_offset + fz * fz;
         let value = -dy_offset * fast_inv_sqrt(f64::from(distance_sq / 2.0)) as f32 / 2.0;
-        value * kernel()[zi as usize * SIZE * SIZE + xi as usize * SIZE + yi as usize]
+        let idx = zi as usize * SIZE * SIZE + xi as usize * SIZE + yi as usize;
+        // SAFETY: the three bounds checks above prove xi, yi, zi are in 0..24.
+        value * unsafe { *k.get_unchecked(idx) }
     } else {
         0.0
     }
 }
 
 /// The density contribution of every structure piece near one chunk.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Beardifier {
     rigids: Vec<Rigid>,
     junctions: Vec<[i32; 3]>,
     affected: Option<[i32; 6]>,
+    kernel: &'static [f32],
+}
+
+impl Default for Beardifier {
+    fn default() -> Self {
+        Self {
+            rigids: Vec::new(),
+            junctions: Vec::new(),
+            affected: None,
+            kernel: kernel(),
+        }
+    }
 }
 
 impl Beardifier {
@@ -194,6 +206,7 @@ impl Beardifier {
             rigids,
             junctions,
             affected,
+            kernel: kernel(),
         }
     }
 
@@ -222,32 +235,42 @@ impl Beardifier {
             return 0.0;
         }
         let mut noise = 0.0f32;
+        let k = self.kernel;
         for rigid in &self.rigids {
             let b = rigid.bounds;
             let dx = 0.max((b[0] - x).max(x - b[3]));
             let dz = 0.max((b[2] - z).max(z - b[5]));
             let ground_y = b[1] + rigid.ground_level_delta;
             let dy_to_ground = y - ground_y;
-            let dy = match rigid.adjustment {
-                TerrainAdjustment::None => 0,
-                TerrainAdjustment::Bury | TerrainAdjustment::BeardThin => dy_to_ground,
-                TerrainAdjustment::BeardBox => 0.max((ground_y - y).max(y - b[4])),
-                TerrainAdjustment::Encapsulate => 0.max((b[1] - y).max(y - b[4])),
-            };
-            noise += match rigid.adjustment {
-                TerrainAdjustment::None => 0.0,
-                TerrainAdjustment::Bury => bury(dx as f32, dy as f32 / 2.0, dz as f32),
-                TerrainAdjustment::BeardThin | TerrainAdjustment::BeardBox => {
-                    beard(dx, dy, dz, dy_to_ground) * 0.8
+            match rigid.adjustment {
+                TerrainAdjustment::None => {}
+                TerrainAdjustment::Bury => {
+                    if dx < 6 && dz < 6 && dy_to_ground > -12 && dy_to_ground < 12 {
+                        noise += bury(dx as f32, dy_to_ground as f32 / 2.0, dz as f32);
+                    }
+                }
+                TerrainAdjustment::BeardThin => {
+                    if dx < 12 && dz < 12 && (-12..=11).contains(&dy_to_ground) {
+                        noise += beard(k, dx, dy_to_ground, dz, dy_to_ground) * 0.8;
+                    }
+                }
+                TerrainAdjustment::BeardBox => {
+                    let dy = 0.max((ground_y - y).max(y - b[4]));
+                    if dx < 12 && dy < 12 && dz < 12 {
+                        noise += beard(k, dx, dy, dz, dy_to_ground) * 0.8;
+                    }
                 }
                 TerrainAdjustment::Encapsulate => {
-                    bury(dx as f32 / 2.0, dy as f32 / 2.0, dz as f32 / 2.0) * 0.8
+                    let dy = 0.max((b[1] - y).max(y - b[4]));
+                    if dx < 12 && dy < 12 && dz < 12 {
+                        noise += bury(dx as f32 / 2.0, dy as f32 / 2.0, dz as f32 / 2.0) * 0.8;
+                    }
                 }
-            };
+            }
         }
         for j in &self.junctions {
             let (dx, dy, dz) = (x - j[0], y - j[1], z - j[2]);
-            noise += beard(dx, dy, dz, dy) * 0.4;
+            noise += beard(k, dx, dy, dz, dy) * 0.4;
         }
         noise
     }

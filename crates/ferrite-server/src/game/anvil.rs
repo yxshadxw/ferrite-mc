@@ -183,6 +183,15 @@ enum Entry {
     Pending { version: u64, biome: i32 },
     Ready(Result<Box<Column>, String>, AtomicU64),
 }
+fn ticking_mask_of(chunk: &Chunk) -> u32 {
+    let mut mask = 0u32;
+    for (i, section) in chunk.sections().iter().enumerate() {
+        if i < 32 && section.is_randomly_ticking() {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
 struct Column {
     chunk: Arc<Chunk>,
     light: LightData,
@@ -195,6 +204,28 @@ struct Column {
     /// Anvil file. A disk-backed source writes it on chunk unload or server shutdown even when
     /// no block changed, matching vanilla, which saves every generated chunk.
     generated: bool,
+    /// Section mask of randomly-ticking sections; ready columns are immutable, so this is
+    /// computed once instead of rescanning every section on every random-tick pass.
+    ticking_mask: u32,
+}
+impl Column {
+    fn new(
+        chunk: Arc<Chunk>,
+        light: LightData,
+        frame: Arc<SharedFrame>,
+        biome: i32,
+        generated: bool,
+    ) -> Self {
+        let ticking_mask = ticking_mask_of(&chunk);
+        Self {
+            chunk,
+            light,
+            frame,
+            biome,
+            generated,
+            ticking_mask,
+        }
+    }
 }
 struct CacheShard {
     entries: FxMap<(i32, i32), Entry>,
@@ -973,17 +1004,12 @@ impl AnvilChunkSource {
     /// randomly-ticking section, avoiding `Arc` refcount churn on empty/non-ticking chunks.
     pub(super) fn ticking_chunk_arc(&self, x: i32, z: i32) -> Option<(Arc<Chunk>, u32)> {
         let shard = self.shard(x, z).read();
-        let chunk = if let Some(dirty) = shard.dirty.get(&(x, z)) {
-            &dirty.chunk
+        let (chunk, mask) = if let Some(dirty) = shard.dirty.get(&(x, z)) {
+            (&dirty.chunk, ticking_mask_of(&dirty.chunk))
         } else {
-            &shard.ready_column(x, z)?.chunk
+            let column = shard.ready_column(x, z)?;
+            (&column.chunk, column.ticking_mask)
         };
-        let mut mask = 0u32;
-        for (i, section) in chunk.sections().iter().enumerate() {
-            if i < 32 && section.is_randomly_ticking() {
-                mask |= 1u32 << i;
-            }
-        }
         (mask != 0).then(|| (Arc::clone(chunk), mask))
     }
     /// Whether the chunk is resident in this source right now (loaded and readable).
@@ -1939,13 +1965,9 @@ impl AnvilChunkSource {
                 shard.entries.insert(
                     (cx, cz),
                     Entry::Ready(
-                        Ok(Box::new(Column {
-                            chunk,
-                            light,
-                            frame,
-                            biome: col_biome,
-                            generated,
-                        })),
+                        Ok(Box::new(Column::new(
+                            chunk, light, frame, col_biome, generated,
+                        ))),
                         AtomicU64::new(version),
                     ),
                 );
@@ -2195,13 +2217,13 @@ impl AnvilChunkSource {
                     shard.entries.insert(
                         (x, z),
                         Entry::Ready(
-                            Ok(Box::new(Column {
-                                chunk: flushed.chunk,
-                                light: flushed.light,
+                            Ok(Box::new(Column::new(
+                                flushed.chunk,
+                                flushed.light,
                                 frame,
-                                biome: hint,
-                                generated: false,
-                            })),
+                                hint,
+                                false,
+                            ))),
                             AtomicU64::new(now),
                         ),
                     );
@@ -2390,13 +2412,13 @@ impl AnvilChunkSource {
                                 shard.entries.insert(
                                     (x, z),
                                     Entry::Ready(
-                                        Ok(Box::new(Column {
-                                            chunk: flushed.chunk,
-                                            light: flushed.light,
+                                        Ok(Box::new(Column::new(
+                                            flushed.chunk,
+                                            flushed.light,
                                             frame,
-                                            biome: hint,
-                                            generated: false,
-                                        })),
+                                            hint,
+                                            false,
+                                        ))),
                                         AtomicU64::new(now),
                                     ),
                                 );
@@ -2596,13 +2618,13 @@ impl AnvilChunkSource {
                             shard.entries.insert(
                                 (x, z),
                                 Entry::Ready(
-                                    Ok(Box::new(Column {
-                                        chunk: flushed.chunk,
-                                        light: flushed.light,
+                                    Ok(Box::new(Column::new(
+                                        flushed.chunk,
+                                        flushed.light,
                                         frame,
-                                        biome: hint,
-                                        generated: false,
-                                    })),
+                                        hint,
+                                        false,
+                                    ))),
                                     AtomicU64::new(now),
                                 ),
                             );
@@ -3455,13 +3477,7 @@ fn load_or_generate_column(
             };
             source.stats.encodes.fetch_add(1, Ordering::Relaxed);
             let frame = encode_column_packet(x, z, &chunk, &light, encoder)?;
-            Ok(Column {
-                chunk: Arc::new(chunk),
-                light,
-                frame,
-                biome,
-                generated,
-            })
+            Ok(Column::new(Arc::new(chunk), light, frame, biome, generated))
         },
     ))
     .map_err(|_| "chunk loading task panicked".to_owned())
