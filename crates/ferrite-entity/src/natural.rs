@@ -782,7 +782,7 @@ fn sky_through_water(env: &impl SpawnEnv, x: i32, y: i32, z: i32) -> bool {
 
 fn biome_has_tag(env: &impl SpawnEnv, x: i32, y: i32, z: i32, tag: &str) -> bool {
     env.biome(x, y, z)
-        .is_some_and(|b| ferrite_data::tags::contains("worldgen/biome", tag, &b))
+        .is_some_and(|b| ferrite_data::tags::contains("worldgen/biome", tag, b))
 }
 
 /// `checkSpawnRules` of the registered placement for each kind, evaluated on a natural spawn.
@@ -1272,19 +1272,16 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         false
     }
 
-    /// Exact nearest-player squared distance; called only after a spawn table entry is picked.
-    fn nearest_player_sq(&self, x: f64, y: f64, z: f64) -> Option<f64> {
-        let players = self.params.players;
-        if players.is_empty() {
-            return None;
-        }
-        players
-            .iter()
-            .map(|p| {
-                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
-                dx * dx + dy * dy + dz * dz
-            })
-            .min_by(|a, b| a.total_cmp(b))
+    /// Whether any player is within the category's despawn distance (inclusive) of a position.
+    /// The spawn checks only compare against `despawn * despawn`, so an early-exit scan gives the
+    /// same decision as a full nearest-player search without visiting every player once one is
+    /// inside the radius (at hundreds of players that full scan dominated the spawn pass).
+    fn player_within_despawn(&self, x: f64, y: f64, z: f64, despawn: f64) -> bool {
+        let limit = despawn * despawn;
+        self.params.players.iter().any(|p| {
+            let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+            dx * dx + dy * dy + dz * dz <= limit
+        })
     }
 
     fn table(&self, category: Category, x: i32, y: i32, z: i32) -> Option<&[SpawnEntry]> {
@@ -1347,11 +1344,17 @@ impl<E: SpawnEnv> Cycle<'_, E> {
                     }
                 };
                 let kind = entry.kind;
-                let dist_sq = self
-                    .nearest_player_sq(xx, f64::from(y), zz)
-                    .unwrap_or(f64::INFINITY);
-                if !self.valid_for_type(kind, [x, y, z], dist_sq, rng)
-                    || !self.valid_for_mob(kind, [x, y, z], dist_sq)
+                let dist_needed =
+                    !kind.props().can_spawn_far_from_player || removes_when_far_away(kind);
+                let far = dist_needed
+                    && !self.player_within_despawn(
+                        xx,
+                        f64::from(y),
+                        zz,
+                        category.despawn_distance(),
+                    );
+                if !self.valid_for_type(kind, [x, y, z], far, rng)
+                    || !self.valid_for_mob(kind, [x, y, z], far)
                 {
                     continue;
                 }
@@ -1393,13 +1396,9 @@ impl<E: SpawnEnv> Cycle<'_, E> {
     }
 
     /// `isValidSpawnPostitionForType` plus the spawn-cost filter.
-    fn valid_for_type(&mut self, kind: MobKind, at: [i32; 3], dist_sq: f64, rng: &mut Rng) -> bool {
+    fn valid_for_type(&mut self, kind: MobKind, at: [i32; 3], far: bool, rng: &mut Rng) -> bool {
         let props = kind.props();
-        let Some(category) = category_of(kind) else {
-            return false;
-        };
-        let despawn = category.despawn_distance();
-        if !props.can_spawn_far_from_player && dist_sq > despawn * despawn {
+        if category_of(kind).is_none() || (!props.can_spawn_far_from_player && far) {
             return false;
         }
         let [x, y, z] = at;
@@ -1421,12 +1420,8 @@ impl<E: SpawnEnv> Cycle<'_, E> {
     }
 
     /// `isValidPositionForMob`: the mob would not despawn at once, and nothing obstructs it.
-    fn valid_for_mob(&self, kind: MobKind, at: [i32; 3], dist_sq: f64) -> bool {
-        let Some(category) = category_of(kind) else {
-            return false;
-        };
-        let despawn = category.despawn_distance();
-        if dist_sq > despawn * despawn && removes_when_far_away(kind) {
+    fn valid_for_mob(&self, kind: MobKind, at: [i32; 3], far: bool) -> bool {
+        if category_of(kind).is_none() || (far && removes_when_far_away(kind)) {
             return false;
         }
         (placement_of(kind) != Placement::OnGround
@@ -1606,8 +1601,8 @@ mod tests {
         fn height(&self, _x: i32, _z: i32) -> Option<i32> {
             Some(self.floor_y.max(self.water_to) + 1)
         }
-        fn biome(&self, _x: i32, _y: i32, _z: i32) -> Option<String> {
-            self.biome.map(str::to_owned)
+        fn biome(&self, _x: i32, _y: i32, _z: i32) -> Option<&str> {
+            self.biome
         }
         fn biome_spawns(
             &self,

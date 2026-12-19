@@ -56,7 +56,7 @@ pub trait SpawnEnv: BlockGetter {
     }
 
     /// The biome name at a block (`minecraft:plains`), when the world has biome data.
-    fn biome(&self, _x: i32, _y: i32, _z: i32) -> Option<String> {
+    fn biome(&self, _x: i32, _y: i32, _z: i32) -> Option<&str> {
         None
     }
 

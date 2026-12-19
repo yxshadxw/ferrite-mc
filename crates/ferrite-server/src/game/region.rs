@@ -2052,6 +2052,9 @@ pub struct Region {
     scratch_seam_inside: Vec<u32>,
     scratch_seam_outside: Vec<u32>,
     scratch_seam_gravity: Vec<[i32; 3]>,
+    /// Palette-level seam flags per section of the chunk being woken and of each neighbour.
+    scratch_seam_inside_meta: Vec<u8>,
+    scratch_seam_outside_meta: Vec<u8>,
     scratch_gravity_targets: Vec<[i32; 3]>,
     scratch_gravity_seen: FxSet<[i32; 3]>,
     /// Last feet block probed for pressure plates, per player. A stationary player only
@@ -2264,6 +2267,8 @@ impl RegionData for Region {
             scratch_seam_inside: Vec::new(),
             scratch_seam_outside: Vec::new(),
             scratch_seam_gravity: Vec::new(),
+            scratch_seam_inside_meta: Vec::new(),
+            scratch_seam_outside_meta: Vec::new(),
             scratch_gravity_targets: Vec::new(),
             scratch_gravity_seen: FxSet::default(),
             ai_scratch: ai::AiScratch::default(),
@@ -8447,6 +8452,27 @@ struct SeamInfo {
     holds_lava: bool,
 }
 
+/// Palette-level seam flags for one chunk section, so a face whose palettes cannot interact
+/// (for example pure water against pure water or stone) is skipped without reading any cell.
+const SEAM_WATER: u8 = 1;
+const SEAM_LAVA: u8 = 2;
+const SEAM_HOLDS_WATER: u8 = 4;
+const SEAM_HOLDS_LAVA: u8 = 8;
+const SEAM_WALL: u8 = 16;
+const SEAM_GRAVITY: u8 = 32;
+
+/// Whether a cell pair across a seam between sections with flags `inside` and `outside` can make
+/// `wake_seam_cell` do work: wake a fluid the other side can hold, re-check wall support or queue
+/// a gravity block.
+#[inline]
+fn seam_sections_interact(inside: u8, outside: u8) -> bool {
+    ((inside & SEAM_WATER) != 0 && (outside & SEAM_HOLDS_WATER) != 0)
+        || ((inside & SEAM_LAVA) != 0 && (outside & SEAM_HOLDS_LAVA) != 0)
+        || ((outside & SEAM_WATER) != 0 && (inside & SEAM_HOLDS_WATER) != 0)
+        || ((outside & SEAM_LAVA) != 0 && (inside & SEAM_HOLDS_LAVA) != 0)
+        || ((inside | outside) & (SEAM_WALL | SEAM_GRAVITY)) != 0
+}
+
 /// Bitmask of the sections a seam wakes in. Vanilla dimension heights top out at 4064
 /// blocks (254 sections), so four words cover every column a server can load.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -8465,15 +8491,6 @@ impl SeamSections {
     #[inline]
     fn is_empty(self) -> bool {
         self.0 == [0; 4]
-    }
-    #[inline]
-    fn union(self, other: Self) -> Self {
-        Self([
-            self.0[0] | other.0[0],
-            self.0[1] | other.0[1],
-            self.0[2] | other.0[2],
-            self.0[3] | other.0[3],
-        ])
     }
 }
 
@@ -8746,35 +8763,56 @@ impl Region {
         let mut inside_cells = std::mem::take(&mut self.scratch_seam_inside);
         let mut outside_cells = std::mem::take(&mut self.scratch_seam_outside);
         let mut gravity_changed = std::mem::take(&mut self.scratch_seam_gravity);
+        let mut inside_meta = std::mem::take(&mut self.scratch_seam_inside_meta);
+        let mut outside_meta = std::mem::take(&mut self.scratch_seam_outside_meta);
+        let wake_timings = self.timings.clone();
         for chunk in pending {
             if !self.held_chunks.contains_key(&chunk) {
                 continue;
             }
-            // Which sections of a chunk hold a fluid, a non-full block or a gravity block,
-            // read from the section palettes alone (one lock per chunk).
-            let mask = |at: ChunkPos| {
+            // Per-section palette summary: which seam wakes a section can take part in, read
+            // from the palette alone (one lock per chunk).
+            let mask = |at: ChunkPos, meta: &mut Vec<u8>| {
                 source.with_loaded_chunk(at.0, at.1, |chunk| {
-                    let mut bits = SeamSections::default();
-                    for (index, section) in chunk.sections().iter().enumerate() {
-                        if section
-                            .blocks()
-                            .palette()
-                            .iter()
-                            .any(|&state| info(state).interesting)
-                        {
-                            bits.insert(index);
+                    meta.clear();
+                    for section in chunk.sections().iter() {
+                        let mut flags = 0u8;
+                        for &state in section.blocks().palette().iter() {
+                            let i = info(state);
+                            if i.liquid_kind == 1 {
+                                flags |= SEAM_WATER;
+                            } else if i.liquid_kind == 2 {
+                                flags |= SEAM_LAVA;
+                            }
+                            if i.holds_water {
+                                flags |= SEAM_HOLDS_WATER;
+                            }
+                            if i.holds_lava {
+                                flags |= SEAM_HOLDS_LAVA;
+                            }
+                            if i.wall {
+                                flags |= SEAM_WALL;
+                            }
+                            if i.gravity {
+                                flags |= SEAM_GRAVITY;
+                            }
                         }
+                        meta.push(flags);
                     }
-                    (chunk.min_y(), bits, chunk.sections().len() as u32)
+                    (chunk.min_y(), chunk.sections().len() as u32)
                 })
             };
-            let Some((min_y, inside_mask, inside_len)) = mask(chunk) else {
+            let Some((min_y, inside_len)) = ({
+                let _scope = wake_timings.as_ref().map(|t| t.scope("wake/mask"));
+                mask(chunk, &mut inside_meta)
+            }) else {
                 continue;
             };
             if inside_len == 0 {
                 continue;
             }
             gravity_changed.clear();
+            let _fluid_scope = wake_timings.as_ref().map(|t| t.scope("wake/fluid"));
             // Vanilla `LevelChunk.postProcessGeneration` runs the fluid tick of every generated
             // fluid that the aquifer left next to open space. Fluid placed by worldgen never got
             // a tick here, so a pool or waterfall beside a cave opening stayed frozen until a
@@ -8817,6 +8855,37 @@ impl Region {
                     let water_active = active(water_source, ferrite_fluid::FluidKind::Water);
                     let lava_active = active(lava_source, ferrite_fluid::FluidKind::Lava);
                     if !water_active && !lava_active {
+                        continue;
+                    }
+                    if palette.len() == 1 {
+                        // A homogeneous source section has no open cell inside it, so only the
+                        // bottom layer can touch an open block below. Skip the 4096-cell scan.
+                        let only = palette[0];
+                        let kind = if water_active && Some(only) == water_source {
+                            Some(ferrite_fluid::FluidKind::Water)
+                        } else if lava_active && Some(only) == lava_source {
+                            Some(ferrite_fluid::FluidKind::Lava)
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = kind
+                            && index > 0
+                        {
+                            let base = min + index as i32 * 16;
+                            let below = sections[index - 1].blocks();
+                            for idx in 0..256usize {
+                                if below
+                                    .get((15 << 8) | idx)
+                                    .is_some_and(|state| open_for(state, kind))
+                                {
+                                    out.push((
+                                        chunk.0 * 16 + (idx & 15) as i32,
+                                        base,
+                                        chunk.1 * 16 + (idx >> 4) as i32,
+                                    ));
+                                }
+                            }
+                        }
                         continue;
                     }
                     let base = min + index as i32 * 16;
@@ -8903,15 +8972,28 @@ impl Region {
             for pos in fluid_wakes.unwrap_or_default() {
                 self.schedule_fluid(pos);
             }
+            drop(_fluid_scope);
+            let _seam_scope = wake_timings.as_ref().map(|t| t.scope("wake/seams"));
             let (x0, z0) = (chunk.0 * 16, chunk.1 * 16);
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let outside_chunk = ChunkPos(chunk.0 + dx, chunk.1 + dz);
                 // Still unloaded: nothing has become readable on that side.
-                let Some((_, outside_mask, _)) = mask(outside_chunk) else {
+                let Some((_, _)) = ({
+                    let _scope = wake_timings.as_ref().map(|t| t.scope("wake/mask"));
+                    mask(outside_chunk, &mut outside_meta)
+                }) else {
                     continue;
                 };
-                // The sections where either side could need a wake.
-                let active = inside_mask.union(outside_mask);
+                // The sections where the two palettes can interact; every other section's face
+                // is skipped without reading a cell.
+                let mut active = SeamSections::default();
+                for index in 0..inside_len as usize {
+                    let a = inside_meta.get(index).copied().unwrap_or(0);
+                    let b = outside_meta.get(index).copied().unwrap_or(0);
+                    if seam_sections_interact(a, b) {
+                        active.insert(index);
+                    }
+                }
                 if active.is_empty() {
                     continue;
                 }
@@ -8924,37 +9006,40 @@ impl Region {
                     (0, 1) => ((None, Some(15)), (None, Some(0))),
                     _ => ((None, Some(0)), (None, Some(15))),
                 };
-                let read =
-                    |at: ChunkPos, fixed: (Option<u8>, Option<u8>), cells: &mut Vec<u32>| -> bool {
-                        source
-                            .with_loaded_chunk(at.0, at.1, |chunk| {
-                                cells.clear();
-                                let sections = chunk.sections();
-                                for index in 0..inside_len as usize {
-                                    if !active.contains(index) {
-                                        continue;
-                                    }
-                                    let section = sections.get(index);
-                                    for t in 0..16u8 {
-                                        let (x, z) = (fixed.0.unwrap_or(t), fixed.1.unwrap_or(t));
-                                        let row = usize::from(z) * 16 + usize::from(x);
-                                        if let Some(section) = section {
-                                            let blocks = section.blocks();
-                                            for ly in 0..16usize {
-                                                cells.push(
-                                                    blocks.get((ly << 8) | row).unwrap_or(u32::MAX),
-                                                );
-                                            }
-                                        } else {
-                                            for _ in 0..16 {
-                                                cells.push(u32::MAX);
-                                            }
-                                        }
+                let read = |at: ChunkPos,
+                            fixed: (Option<u8>, Option<u8>),
+                            cells: &mut Vec<u32>|
+                 -> bool {
+                    source
+                        .with_loaded_chunk(at.0, at.1, |chunk| {
+                            cells.clear();
+                            let sections = chunk.sections();
+                            for index in 0..inside_len as usize {
+                                if !active.contains(index) {
+                                    continue;
+                                }
+                                let Some(section) = sections.get(index) else {
+                                    cells.extend(std::iter::repeat_n(u32::MAX, 256));
+                                    continue;
+                                };
+                                let blocks = section.blocks();
+                                let palette = blocks.palette();
+                                if palette.len() == 1 {
+                                    // A single-valued section's whole face is one state.
+                                    cells.extend(std::iter::repeat_n(palette[0], 256));
+                                    continue;
+                                }
+                                for t in 0..16u8 {
+                                    let (x, z) = (fixed.0.unwrap_or(t), fixed.1.unwrap_or(t));
+                                    let row = usize::from(z) * 16 + usize::from(x);
+                                    for ly in 0..16usize {
+                                        cells.push(blocks.get((ly << 8) | row).unwrap_or(u32::MAX));
                                     }
                                 }
-                            })
-                            .is_some()
-                    };
+                            }
+                        })
+                        .is_some()
+                };
                 if !read(chunk, inside_face, &mut inside_cells)
                     || !read(outside_chunk, outside_face, &mut outside_cells)
                 {
@@ -8995,6 +9080,21 @@ impl Region {
                             {
                                 continue;
                             }
+                            // Skip pairs where the wake would do nothing: no fluid that the
+                            // other side can hold, no wall support and no gravity block.
+                            let fluid_wake = (inside_info.liquid_kind == 1
+                                && outside_info.holds_water)
+                                || (inside_info.liquid_kind == 2 && outside_info.holds_lava)
+                                || (outside_info.liquid_kind == 1 && inside_info.holds_water)
+                                || (outside_info.liquid_kind == 2 && inside_info.holds_lava);
+                            if !fluid_wake
+                                && !inside_info.wall
+                                && !outside_info.wall
+                                && !inside_info.gravity
+                                && !outside_info.gravity
+                            {
+                                continue;
+                            }
                             self.wake_seam_cell(
                                 source,
                                 signals,
@@ -9015,6 +9115,8 @@ impl Region {
         self.scratch_seam_inside = inside_cells;
         self.scratch_seam_outside = outside_cells;
         self.scratch_seam_gravity = gravity_changed;
+        self.scratch_seam_inside_meta = inside_meta;
+        self.scratch_seam_outside_meta = outside_meta;
     }
 
     /// The wake-up for one pair of cells that touch across a chunk seam: `inside` is in a
@@ -19029,18 +19131,29 @@ impl Region {
     /// `Level.markAndNotifyBlock` -> `Block.updateNeighbourShapes`). Unsupported blocks break
     /// here; their loot drops as item entities through the normal loot tables.
     fn tick_block_updates(&mut self, ctx: &TickContext) -> Vec<[i32; 3]> {
-        let mut changed = std::mem::take(&mut self.command_changes);
-        for p in self.players.values_mut() {
-            changed.append(&mut p.changed_blocks);
-        }
+        let timings = self.timings.clone();
+        let mut changed = {
+            let _scope = timings.as_ref().map(|t| t.scope("bu/drain"));
+            let mut changed = std::mem::take(&mut self.command_changes);
+            for p in self.players.values_mut() {
+                changed.append(&mut p.changed_blocks);
+            }
+            changed
+        };
         let Some(source) = ctx.source.as_deref() else {
             return changed;
         };
-        for pos in &changed {
-            self.updates.block_changed(*pos);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("bu/queue"));
+            for pos in &changed {
+                self.updates.block_changed(*pos);
+            }
         }
         let mut removed = Vec::new();
-        self.apply_neighbor_updates(source, ctx, &mut removed);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("bu/apply"));
+            self.apply_neighbor_updates(source, ctx, &mut removed);
+        }
         for (pos, state) in removed {
             self.spawn_block_drops(source, pos, state);
             self.wake_fluid(ctx, pos);
@@ -23746,14 +23859,17 @@ impl Region {
             }
         };
         self.universal_anger = rules.universal_anger;
-        self.refresh_ticking(ctx, spectator_chunks);
-        for player in self.players.values_mut() {
-            if player.spectators_generate_chunks != spectator_chunks {
-                player.spectators_generate_chunks = spectator_chunks;
-                // The rule toggled; a spectator refreshes now so turning it on starts loading
-                // and turning it off cancels queued requests without discarding loaded chunks.
-                if player.gamemode == 3 {
-                    player.refresh_chunks();
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("region/refresh"));
+            self.refresh_ticking(ctx, spectator_chunks);
+            for player in self.players.values_mut() {
+                if player.spectators_generate_chunks != spectator_chunks {
+                    player.spectators_generate_chunks = spectator_chunks;
+                    // The rule toggled; a spectator refreshes now so turning it on starts loading
+                    // and turning it off cancels queued requests without discarding loaded chunks.
+                    if player.gamemode == 3 {
+                        player.refresh_chunks();
+                    }
                 }
             }
         }
@@ -24047,27 +24163,37 @@ impl Region {
         stage!("buttons-and-block-updates");
         // Vanilla `ButtonBlock` scheduled release ticks.
         let mut button_changed = Vec::new();
-        if self.buttons.is_empty() {
-            self.buttons.advance_clock();
-        } else if let Some(source) = ctx.source.as_deref() {
-            let mut world =
-                super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
-                    .with_ticking(&self.ticking);
-            self.buttons.tick(&mut world, &mut button_changed);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("block/buttons"));
+            if self.buttons.is_empty() {
+                self.buttons.advance_clock();
+            } else if let Some(source) = ctx.source.as_deref() {
+                let mut world =
+                    super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                        .with_ticking(&self.ticking);
+                self.buttons.tick(&mut world, &mut button_changed);
+            }
         }
         for pos in &button_changed {
             self.updates.block_changed(*pos);
         }
         // Vanilla `Level.scheduledTick` work owned by this region.
-        self.tick_block_ticks(ctx, &mut button_changed);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("block/scheduled"));
+            self.tick_block_ticks(ctx, &mut button_changed);
+        }
         // A chunk this region just took may have fluid, support or gravity cells that were
         // stopped at its edge while the neighbour was unloaded.
         if !self.pending_chunk_loads.is_empty()
             && let Some(source) = ctx.source.as_deref()
         {
+            let _scope = timings.as_ref().map(|t| t.scope("block/wake"));
             self.wake_loaded_chunks(source, &ctx.signals);
         }
-        let mut changed = self.tick_block_updates(ctx);
+        let mut changed = {
+            let _scope = timings.as_ref().map(|t| t.scope("block/updates"));
+            self.tick_block_updates(ctx)
+        };
         changed.extend(button_changed);
         stage!("vaults");
         // Vanilla `VaultBlockEntity.Server.tick`: a vault wakes up near players and runs its
@@ -24249,7 +24375,11 @@ impl Region {
             self.schedule_gravity(source, &remote);
         }
         stage!("gravity-redstone");
-        self.tick_gravity(ctx);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("gr/gravity"));
+            self.tick_gravity(ctx);
+        }
+        let _scan_scope = timings.as_ref().map(|t| t.scope("gr/scan"));
         // Single contiguous pass over `EntityData` computes which entity categories exist in this
         // region so absent subsystems (`item_frames`, `arrows`, `bobbers`, `vehicles`, `villagers`,
         // `allays`, `items`, `effects`, `orbs`, `falling`, `tnt`, `fangs`, `fireworks`, `eyes`,
@@ -24319,14 +24449,25 @@ impl Region {
             }
         }
         let pre_redstone_entities = self.entities.len();
-        self.tick_redstone(ctx, &blocks, &mut changed, has_item_frame);
-        self.tick_dispensers(ctx);
-        self.tick_command_blocks(ctx, &changed);
+        drop(_scan_scope);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("gr/redstone"));
+            self.tick_redstone(ctx, &blocks, &mut changed, has_item_frame);
+        }
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("gr/dispensers"));
+            self.tick_dispensers(ctx);
+        }
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("gr/command-blocks"));
+            self.tick_command_blocks(ctx, &changed);
+        }
         if !changed.is_empty() || !remote.is_empty() {
             blocks.seen.borrow_mut().clear();
         }
         // `/tick freeze` stops every entity but players (vanilla `TickRateManager.isEntityFrozen`).
         if entities_run && (has_item || self.entities.len() != pre_redstone_entities) {
+            let _scope = timings.as_ref().map(|t| t.scope("gr/items"));
             item::tick_items(&mut self.entities, &blocks, &mut self.rng);
         }
         stage!("entities");
@@ -24641,26 +24782,36 @@ impl Region {
         self.scratch_alive = alive;
         self.unpark_frozen_entities();
         stage!("containers");
-        self.beacon_clock = self.beacon_clock.wrapping_add(1);
-        let tickers = ctx
-            .source
-            .as_deref()
-            .map(|source| self.container_tickers(source))
-            .unwrap_or_default();
-        self.tick_beacons(ctx, &tickers.beacons);
-        self.tick_conduits(ctx, &tickers.conduits);
-        self.tick_campfires_at(ctx, &tickers.campfires);
-        self.tick_beehives_at_with_bee(ctx, day_time, &tickers.hives, Some(has_bee));
-        for p in self.players.values_mut() {
-            p.tick_containers();
+        let tickers = {
+            let _scope = timings.as_ref().map(|t| t.scope("containers/tickers"));
+            self.beacon_clock = self.beacon_clock.wrapping_add(1);
+            ctx.source
+                .as_deref()
+                .map(|source| self.container_tickers(source))
+                .unwrap_or_default()
+        };
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("containers/world"));
+            self.tick_beacons(ctx, &tickers.beacons);
+            self.tick_conduits(ctx, &tickers.conduits);
+            self.tick_campfires_at(ctx, &tickers.campfires);
+            self.tick_beehives_at_with_bee(ctx, day_time, &tickers.hives, Some(has_bee));
+        }
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("containers/players"));
+            for p in self.players.values_mut() {
+                p.tick_containers();
+            }
         }
         stage!("track-entities");
         self.track_entities(ctx);
-        self.entities.sweep_removed();
-        let held = &self.held_chunks;
-        let crossing = self
-            .entities
-            .take_crossing_outside(|cx, cz| held.contains_key(&ChunkPos(cx, cz)));
+        let crossing = {
+            let _scope = timings.as_ref().map(|t| t.scope("track/sweep"));
+            self.entities.sweep_removed();
+            let held = &self.held_chunks;
+            self.entities
+                .take_crossing_outside(|cx, cz| held.contains_key(&ChunkPos(cx, cz)))
+        };
         for entity in crossing {
             let (x, z) = entity.chunk();
             let _ = ctx.signals.send(Signal::EntityTransfer {
@@ -24670,9 +24821,15 @@ impl Region {
             });
         }
         stage!("finish");
-        self.publish_command_entities(&ctx.command_entities, ctx.dimension, ctx.world_id);
-        self.update_dragon_bar(has_dragon);
-        self.update_wither_bar(has_wither);
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("finish/command-sync"));
+            self.publish_command_entities(&ctx.command_entities, ctx.dimension, ctx.world_id);
+        }
+        {
+            let _scope = timings.as_ref().map(|t| t.scope("finish/boss-bars"));
+            self.update_dragon_bar(has_dragon);
+            self.update_wither_bar(has_wither);
+        }
     }
 
     /// Refreshes the cached positions of ticking block entities in held chunks whenever either
@@ -26278,8 +26435,8 @@ impl BlockGetter for RegionSpawnEnv<'_> {
 }
 
 impl SpawnEnv for RegionSpawnEnv<'_> {
-    fn biome(&self, x: i32, y: i32, z: i32) -> Option<String> {
-        self.blocks.source?.biome_name(x, y, z)
+    fn biome(&self, x: i32, y: i32, z: i32) -> Option<&str> {
+        self.blocks.source?.biome_name_ref(x, y, z)
     }
 
     fn biome_spawns(
@@ -26289,7 +26446,7 @@ impl SpawnEnv for RegionSpawnEnv<'_> {
         y: i32,
         z: i32,
     ) -> Option<&[ferrite_entity::spawn::SpawnEntry]> {
-        super::biome_spawns::spawns(&self.blocks.source?.biome_name(x, y, z)?, category)
+        super::biome_spawns::spawns(self.blocks.source?.biome_name_ref(x, y, z)?, category)
     }
 
     fn structure_spawns(
@@ -26314,7 +26471,7 @@ impl SpawnEnv for RegionSpawnEnv<'_> {
         y: i32,
         z: i32,
     ) -> Option<ferrite_entity::natural::SpawnCost> {
-        super::biome_spawns::cost(&self.blocks.source?.biome_name(x, y, z)?, kind)
+        super::biome_spawns::cost(self.blocks.source?.biome_name_ref(x, y, z)?, kind)
     }
 
     fn sky_light(&self, x: i32, y: i32, z: i32) -> u8 {
@@ -26365,8 +26522,8 @@ impl SpawnEnv for RegionSpawnEnv<'_> {
     fn creature_world_gen_probability(&self, x: i32, y: i32, z: i32) -> f32 {
         self.blocks
             .source
-            .and_then(|s| s.biome_name(x, y, z))
-            .and_then(|biome| super::biome_spawns::world_gen_probability(&biome))
+            .and_then(|s| s.biome_name_ref(x, y, z))
+            .and_then(super::biome_spawns::world_gen_probability)
             .unwrap_or(0.1)
     }
 

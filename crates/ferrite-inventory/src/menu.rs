@@ -3273,11 +3273,10 @@ impl Menu {
 
     /// Vanilla `broadcastChanges`: a `container_set_slot` (with a fresh state id) for every slot
     /// the client shows differently, then `set_cursor_item` if the cursor differs.
-    pub fn broadcast_changes(&mut self, inventory: &PlayerInventory) -> Vec<Sync> {
-        // The plain inventory menu is the overwhelmingly common case (every player has one
-        // open even with no container). If no slot changed and the cursor/data are still in
-        // sync, there is nothing to diff or clone.
-        if self.kind == MenuKind::Inventory
+    /// Whether the plain inventory menu already matches `inventory`, its cursor and its data
+    /// slots, so a tick has nothing to send. This is the idle player's common state.
+    pub fn inventory_in_sync(&self, inventory: &PlayerInventory) -> bool {
+        self.kind == MenuKind::Inventory
             && self.inventory_revision == inventory.revision()
             && self.remote_carried.matches(&self.carried)
             && self
@@ -3285,7 +3284,13 @@ impl Menu {
                 .iter()
                 .enumerate()
                 .all(|(id, value)| self.remote_data.get(id).copied() == Some(*value))
-        {
+    }
+
+    pub fn broadcast_changes(&mut self, inventory: &PlayerInventory) -> Vec<Sync> {
+        // The plain inventory menu is the overwhelmingly common case (every player has one
+        // open even with no container). If no slot changed and the cursor/data are still in
+        // sync, there is nothing to diff or clone.
+        if self.inventory_in_sync(inventory) {
             return Vec::new();
         }
         // The table's buttons follow the item in its slot (vanilla `slotsChanged`).

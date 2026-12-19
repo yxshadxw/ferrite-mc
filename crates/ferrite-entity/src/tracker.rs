@@ -254,6 +254,11 @@ fn encode_arc<P: Packet>(packet: &P, buf: &mut Vec<u8>) -> Arc<[u8]> {
 
 /// Below this many viewers a plain scan is cheaper than the grid.
 const GRID_MIN_VIEWERS: usize = 16;
+
+/// Above this viewer count, computing the per-viewer safe margin costs more than the skip ticks
+/// it enables: the smallest margin over that many viewers is almost always below one tick of
+/// movement, so the pairing is re-evaluated every tick anyway.
+const MARGIN_MAX_VIEWERS: usize = 64;
 #[cfg(test)]
 const GRID_CELL: f64 = 64.0;
 
@@ -1930,8 +1935,10 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                 let mut pairing_packets: Option<Vec<Arc<[u8]>>> = None;
                 let erange = info.range;
                 // Compute a full-row `safe_margin` whenever we evaluate all viewers in `vis_bits`
-                // (either the entity moved or every viewer in the roster changed this tick).
-                let full_margin = entity_moved || view.all_viewers_changed;
+                // (either the entity moved or every viewer in the roster changed this tick) and
+                // the roster is small enough for the smallest margin to be useful.
+                let full_margin =
+                    (entity_moved || view.all_viewers_changed) && vx.len() <= MARGIN_MAX_VIEWERS;
                 let uniform_range = view.min_vrange >= erange;
                 let ur = f64::from(erange);
                 let ur2 = ur * ur;
@@ -1959,7 +1966,24 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                     } else {
                         vis_w
                     };
-                    if uniform_range {
+                    if entity_moved
+                        && uniform_range
+                        && !full_margin
+                        && vis_w == !0u64
+                        && base_vi + 64 <= vx.len()
+                    {
+                        // A full word of viewers all see the chunk: compare the 64 viewers
+                        // directly instead of walking the set bits.
+                        let xs = &vx[base_vi..base_vi + 64];
+                        let zs = &vz[base_vi..base_vi + 64];
+                        for (j, (&x, &z)) in xs.iter().zip(zs.iter()).enumerate() {
+                            let dx = x - px;
+                            let dz = z - pz;
+                            if dx * dx + dz * dz <= ur2 {
+                                new_w |= 1u64 << j;
+                            }
+                        }
+                    } else if uniform_range {
                         while m != 0 {
                             let tz = m.trailing_zeros() as usize;
                             m &= m - 1;
