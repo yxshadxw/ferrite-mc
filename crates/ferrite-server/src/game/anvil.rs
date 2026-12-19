@@ -1159,7 +1159,7 @@ impl AnvilChunkSource {
     }
     /// The biome name at a block, from the chunk's biome cells. The flat test world has no
     /// biome source and reports its generated plains column.
-    pub fn biome_name(&self, x: i32, y: i32, z: i32) -> Option<String> {
+    pub fn biome_name_ref(&self, x: i32, y: i32, z: i32) -> Option<&str> {
         let biome = self
             .with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
                 let section = usize::try_from(y.div_euclid(16) + 4).ok()?;
@@ -1172,9 +1172,13 @@ impl AnvilChunkSource {
         if let Some(id) = biome
             && let Some(name) = self.registry.biome_name(id)
         {
-            return Some(name.to_owned());
+            return Some(name);
         }
-        self.is_flat().then(|| "minecraft:plains".to_owned())
+        self.is_flat().then_some("minecraft:plains")
+    }
+
+    pub fn biome_name(&self, x: i32, y: i32, z: i32) -> Option<String> {
+        self.biome_name_ref(x, y, z).map(str::to_owned)
     }
 
     /// The configured features a bone meal on grass may place in `biome`, in vanilla order

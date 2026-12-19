@@ -438,6 +438,9 @@ impl Player {
     /// Once per tick, like `ServerPlayer.tick`: `containerMenu.broadcastChanges()`, then the
     /// open menu closes if it is no longer valid.
     pub fn tick_containers(&mut self) {
+        if self.menus.open.is_none() && self.menus.inventory.inventory_in_sync(&self.inventory) {
+            return;
+        }
         self.load_shared_contents();
         // Vanilla ticks the furnace block entity even without a viewer; this server advances the
         // open menu, which owns the same items and timers while it is open.
