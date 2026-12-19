@@ -24435,17 +24435,17 @@ impl Region {
                 has_eye |= data.eye.is_some();
                 has_lightning |= Some(data.kind) == lightning_id;
                 has_fang |= Some(data.kind) == fangs_id;
-                has_dolphin |= data
-                    .mob
-                    .as_ref()
-                    .is_some_and(|m| m.kind == MobKind::Dolphin);
-                has_dragon |= data
-                    .mob
-                    .as_ref()
-                    .is_some_and(|m| m.kind == MobKind::EnderDragon);
-                has_wither |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Wither);
-                has_horse |= data.mob.as_ref().is_some_and(|m| m.kind.is_equine());
-                has_bee |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Bee);
+                let Some(mob) = data.mob.as_ref() else {
+                    continue;
+                };
+                match mob.kind {
+                    MobKind::Dolphin => has_dolphin = true,
+                    MobKind::EnderDragon => has_dragon = true,
+                    MobKind::Wither => has_wither = true,
+                    MobKind::Bee => has_bee = true,
+                    kind if kind.is_equine() => has_horse = true,
+                    _ => {}
+                }
             }
         }
         let pre_redstone_entities = self.entities.len();
@@ -24732,16 +24732,16 @@ impl Region {
                     has_firework |= data.firework.is_some();
                     has_eye |= data.eye.is_some();
                     has_fang |= Some(data.kind) == fangs_id;
-                    has_dolphin |= data
-                        .mob
-                        .as_ref()
-                        .is_some_and(|m| m.kind == MobKind::Dolphin);
-                    has_dragon |= data
-                        .mob
-                        .as_ref()
-                        .is_some_and(|m| m.kind == MobKind::EnderDragon);
-                    has_wither |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Wither);
-                    has_bee |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Bee);
+                    let Some(mob) = data.mob.as_ref() else {
+                        continue;
+                    };
+                    match mob.kind {
+                        MobKind::Dolphin => has_dolphin = true,
+                        MobKind::EnderDragon => has_dragon = true,
+                        MobKind::Wither => has_wither = true,
+                        MobKind::Bee => has_bee = true,
+                        _ => {}
+                    }
                 }
             }
             if has_orb {
@@ -29789,6 +29789,15 @@ mod tests {
                 ferrite_math::Vec3::new(0.5, 64.0, 0.5),
                 &mut region.rng,
             ));
+            // `new_mob` rolls the default Hard-mode main-hand weapon for zombies (5% chance),
+            // and an equipped slot adds `1..=3` bonus XP in vanilla. Clear the rolled gear so
+            // this test checks the base reward only.
+            mob::set_equipment_stack(
+                &mut region.entities,
+                key,
+                ferrite_entity::EquipmentSlot::MainHand,
+                None,
+            );
             {
                 let state = mob::state_mut(&mut region.entities, key).unwrap();
                 state.health = 0.0;

@@ -2000,12 +2000,15 @@ impl RandomTicks {
                             seen_gen = world.fluid.write_gen();
                             section = chunk_arc.sections().get(sec_idx).map(|s| s.blocks());
                         }
-                        let Some(state) = section.and_then(|blocks| blocks.get(index)) else {
+                        let Some(blocks) = section else {
                             continue;
                         };
-                        let Ok(id) = u16::try_from(state) else {
+                        // `index` is `next_int(4096)`, always inside the 16x16x16 section.
+                        let state = blocks.get_in_bounds(index);
+                        if state > u32::from(u16::MAX) {
                             continue;
-                        };
+                        }
+                        let id = state as u16;
                         let Some(action) = actions_lut.get(usize::from(id)).copied() else {
                             continue;
                         };

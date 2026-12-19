@@ -1052,27 +1052,42 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
             }
             let y0 = fy;
             let y1 = fy - 1.0;
-            let distance = |i: usize| {
-                let dy = (if i & 2 == 0 { y0 } else { y1 }) + self.jitter_jy[i];
-                self.jitter_z2[i] + dy * dy + self.jitter_x2[i]
-            };
-            let mut low_i = 0usize;
-            let mut low = distance(0);
-            for i in 1..4 {
-                let d = distance(i);
-                if low > d {
-                    low_i = i;
-                    low = d;
-                }
+            let jy = &self.jitter_jy;
+            let z2 = &self.jitter_z2;
+            let x2 = &self.jitter_x2;
+            let d0 = z2[0] + (y0 + jy[0]) * (y0 + jy[0]) + x2[0];
+            let d1 = z2[1] + (y0 + jy[1]) * (y0 + jy[1]) + x2[1];
+            let d2 = z2[2] + (y1 + jy[2]) * (y1 + jy[2]) + x2[2];
+            let d3 = z2[3] + (y1 + jy[3]) * (y1 + jy[3]) + x2[3];
+            let d4 = z2[4] + (y0 + jy[4]) * (y0 + jy[4]) + x2[4];
+            let d5 = z2[5] + (y0 + jy[5]) * (y0 + jy[5]) + x2[5];
+            let d6 = z2[6] + (y1 + jy[6]) * (y1 + jy[6]) + x2[6];
+            let d7 = z2[7] + (y1 + jy[7]) * (y1 + jy[7]) + x2[7];
+            let (mut low_i, mut low) = (0usize, d0);
+            if low > d1 {
+                low_i = 1;
+                low = d1;
             }
-            let mut high_i = 4usize;
-            let mut high = distance(4);
-            for i in 5..8 {
-                let d = distance(i);
-                if high > d {
-                    high_i = i;
-                    high = d;
-                }
+            if low > d2 {
+                low_i = 2;
+                low = d2;
+            }
+            if low > d3 {
+                low_i = 3;
+                low = d3;
+            }
+            let (mut high_i, mut high) = (4usize, d4);
+            if high > d5 {
+                high_i = 5;
+                high = d5;
+            }
+            if high > d6 {
+                high_i = 6;
+                high = d6;
+            }
+            if high > d7 {
+                high_i = 7;
+                high = d7;
             }
             let min_i = if low <= high { low_i } else { high_i };
             self.env.noise_biome(

@@ -435,16 +435,18 @@ impl EntityIndex {
             let meta_rev = data.metadata.revision();
             let equip_rev = data.equipment.revision();
             let effects_len = data.effects.len();
-            let body_armor = data
-                .mob
-                .as_ref()
-                .filter(|mob| mob.armor != 0)
-                .map(|mob| mob.armor);
-            let mob_eq_tag = data.mob.as_ref().map_or(0u64, |mob| {
-                let mut h = u64::from(mob.armor)
+            let mob = data.mob.as_ref();
+            let body_armor = mob.filter(|mob| mob.armor != 0).map(|mob| mob.armor);
+            let mob_eq_tag = mob.map_or(0u64, |mob| {
+                let eq = mob.equipment;
+                let h = u64::from(mob.armor)
                     | (u64::from(mob.saddled) << 16)
-                    | (u64::from(mob.equipment[0]) << 17);
-                for (idx, &id) in mob.equipment.iter().enumerate().skip(1) {
+                    | (u64::from(eq[0]) << 17);
+                if eq[1] == 0 && eq[2] == 0 && eq[3] == 0 && eq[4] == 0 && eq[5] == 0 {
+                    return h;
+                }
+                let mut h = h;
+                for (idx, &id) in eq.iter().enumerate().skip(1) {
                     h ^= u64::from(id).rotate_left((idx as u32) * 9);
                 }
                 h
@@ -488,14 +490,11 @@ impl EntityIndex {
                 if ce.custom_name != data.custom_name {
                     ce.custom_name = data.custom_name.clone();
                 }
-                ce.health = data.mob.as_ref().map(|mob| mob.health);
-                ce.attacker = data.mob.as_ref().and_then(|mob| mob.last_killer);
-                ce.owner = data.mob.as_ref().and_then(|mob| mob.owner);
-                ce.leasher = data
-                    .mob
-                    .as_ref()
-                    .and_then(|mob| mob.leash.map(|(holder, _)| holder));
-                ce.target = data.mob.as_ref().and_then(|mob| mob.target);
+                ce.health = mob.map(|mob| mob.health);
+                ce.attacker = mob.and_then(|mob| mob.last_killer);
+                ce.owner = mob.and_then(|mob| mob.owner);
+                ce.leasher = mob.and_then(|mob| mob.leash.map(|(holder, _)| holder));
+                ce.target = mob.and_then(|mob| mob.target);
 
                 snap.pos = pos;
                 snap.vel = vel;
@@ -529,14 +528,11 @@ impl EntityIndex {
                 dimension,
                 tags: data.tags.clone(),
                 custom_name: data.custom_name.clone(),
-                health: data.mob.as_ref().map(|mob| mob.health),
-                attacker: data.mob.as_ref().and_then(|mob| mob.last_killer),
-                owner: data.mob.as_ref().and_then(|mob| mob.owner),
-                leasher: data
-                    .mob
-                    .as_ref()
-                    .and_then(|mob| mob.leash.map(|(holder, _)| holder)),
-                target: data.mob.as_ref().and_then(|mob| mob.target),
+                health: mob.map(|mob| mob.health),
+                attacker: mob.and_then(|mob| mob.last_killer),
+                owner: mob.and_then(|mob| mob.owner),
+                leasher: mob.and_then(|mob| mob.leash.map(|(holder, _)| holder)),
+                target: mob.and_then(|mob| mob.target),
             });
             entry.slots.clear();
             entry.equipment = None;
@@ -545,7 +541,7 @@ impl EntityIndex {
                     .slots
                     .push(("armor.body", ferrite_item::ItemStack::new(armor)));
             }
-            let has_mob_eq = data.mob.as_ref().is_some_and(|mob| {
+            let has_mob_eq = mob.is_some_and(|mob| {
                 mob.equipment.iter().any(|&id| id != 0) || mob.armor != 0 || mob.saddled
             });
             if !data.equipment.is_empty() || has_mob_eq || data.equipment.has_custom_drop_chances()

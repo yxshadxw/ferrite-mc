@@ -14,7 +14,7 @@
 
 # Documentation map
 
-Current as of **2026-12-18 (`v1.2.14`)**.
+Current as of **2026-12-19 (`v1.2.15`; latest full benchmark matrix is `v1.2.14`)**.
 
 Start with the [v1.2.14 benchmark report](perf/v1.2.14/README.md) for measured numbers,
 then use the tables below to find the document for a task. The only open work queue is
@@ -46,12 +46,13 @@ then use the tables below to find the document for a task. The only open work qu
 ## Release notes
 
 Only some releases have standalone notes. For `v1.2.6`–`v1.2.13` there are no separate
-notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.14` has standalone
-notes in [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
+notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.15` and `v1.2.14` have standalone
+notes in [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
 
 | Release | Notes |
 |---|---|
-| [v1.2.14](release-notes-v1.2.14.md) | **Latest standalone release notes.** Waves 47–59: 800-bot tick/RSS cuts, worldgen ~2×, detailed benchmarks and comparison with Bukkit-family servers. |
+| [v1.2.15](release-notes-v1.2.15.md) | **Latest standalone release notes.** CI zombie XP test fix, tick-path and worldgen micro-optimizations, release-dev measurements and verification. |
+| [v1.2.14](release-notes-v1.2.14.md) | Waves 47–59: 800-bot tick/RSS cuts, worldgen ~2×, detailed benchmarks and comparison with Bukkit-family servers. |
 | [v1.2.5](release-notes-v1.2.5.md) | Earlier standalone release notes. |
 | [v1.2.4](release-notes-v1.2.4.md) | Batched fluid/gravity writes, viewer-major entity tracker, new outbound queue, waypoint pre-encoding, streaming chunk save, faster light engine and worldgen ore shortcuts; parity and RCON/console fixes. |
 | [v1.2.3](release-notes-v1.2.3.md) | Region gamerule snapshots, scheduler timer leader, Fx mailboxes, 32-shard Anvil cache, plugin inbound fast path, reused configure timers, full 13-scenario rerun. |
