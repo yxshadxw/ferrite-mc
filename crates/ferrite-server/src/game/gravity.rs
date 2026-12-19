@@ -135,6 +135,8 @@ pub fn is_free(state: Option<u16>) -> bool {
     })
 }
 
+type FrozenChecks = HashMap<(i32, i32), Vec<([i32; 3], u32)>>;
+
 /// Scheduled gravity checks for one region.
 #[derive(Debug, Default)]
 pub(super) struct Gravity {
@@ -142,6 +144,9 @@ pub(super) struct Gravity {
     /// Pending checks ordered by due time (a fixed delay keeps pushes in order; `merge` re-sorts),
     /// so a tick looks only at the front instead of scanning every entry.
     due: VecDeque<([i32; 3], u32)>,
+    /// Checks waiting in chunks outside the simulation distance, grouped by chunk so a steady
+    /// tick does not re-test every frozen check.
+    frozen: FrozenChecks,
     pub(super) scheduled: HashSet<[i32; 3]>,
 }
 
@@ -159,6 +164,7 @@ impl Gravity {
         let mut out = Self {
             clock: self.clock,
             due: VecDeque::new(),
+            frozen: HashMap::new(),
             scheduled: HashSet::new(),
         };
         let mut moved = Vec::new();
@@ -175,6 +181,17 @@ impl Gravity {
             out.scheduled.insert(pos);
             out.due.push_back((pos, due));
         }
+        for (chunk, entries) in std::mem::take(&mut self.frozen) {
+            for (pos, due) in entries {
+                if keep(pos[0], pos[2]) {
+                    self.scheduled.remove(&pos);
+                    out.scheduled.insert(pos);
+                    out.due.push_back((pos, due));
+                } else {
+                    self.frozen.entry(chunk).or_default().push((pos, due));
+                }
+            }
+        }
         out
     }
 
@@ -182,8 +199,13 @@ impl Gravity {
     /// so each one is re-based on this region's clock by its remaining delay.
     pub fn merge(&mut self, other: Self) {
         let base = self.clock;
-        for (pos, due) in other.due {
-            let remaining = due.saturating_sub(other.clock);
+        let other_clock = other.clock;
+        for (pos, due) in other
+            .due
+            .into_iter()
+            .chain(other.frozen.into_values().flatten())
+        {
+            let remaining = due.saturating_sub(other_clock);
             if self.scheduled.insert(pos) {
                 self.due.push_back((pos, base.saturating_add(remaining)));
             }
@@ -202,6 +224,22 @@ impl Gravity {
         ticking: &super::chunk_level::TickingChunks,
     ) -> Vec<[i32; 3]> {
         self.clock = self.clock.wrapping_add(1);
+        if !self.frozen.is_empty() {
+            let ready: Vec<(i32, i32)> = self
+                .frozen
+                .keys()
+                .copied()
+                .filter(|&(cx, cz)| ticking.block_ticking(ChunkPos(cx, cz)))
+                .collect();
+            if !ready.is_empty() {
+                for chunk in ready {
+                    if let Some(entries) = self.frozen.remove(&chunk) {
+                        self.due.extend(entries);
+                    }
+                }
+                self.due.make_contiguous().sort_by_key(|&(_, due)| due);
+            }
+        }
         // Nothing due yet: no world view, no scan.
         if self.due.front().is_none_or(|&(_, due)| due > self.clock) {
             return Vec::new();
@@ -212,16 +250,18 @@ impl Gravity {
         // loop. The blocks themselves are written immediately, so later checks read them.
         let mut world = RegionFluidWorld::new(source, held, tracking).with_batched_updates();
         let air = ferrite_data::blocks::default_state("air").expect("vanilla air");
-        // Checks due in a chunk outside the simulation distance stay queued, in order, until a
+        // Checks due in a chunk outside the simulation distance are parked by chunk until a
         // player comes close.
-        let mut frozen = Vec::new();
         while let Some(&(pos, due)) = self.due.front() {
             if due > self.clock {
                 break;
             }
             self.due.pop_front();
             if !ticking.block_ticking(ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16))) {
-                frozen.push((pos, due));
+                self.frozen
+                    .entry((pos[0].div_euclid(16), pos[2].div_euclid(16)))
+                    .or_default()
+                    .push((pos, due));
                 continue;
             }
             self.scheduled.remove(&pos);
@@ -256,9 +296,6 @@ impl Gravity {
             removed.push(pos);
         }
         world.flush_updates();
-        for entry in frozen.into_iter().rev() {
-            self.due.push_front(entry);
-        }
         removed
     }
 }

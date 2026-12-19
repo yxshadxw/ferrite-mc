@@ -3698,6 +3698,9 @@ struct Scratch {
     /// Blocks written in this chunk by the running replay, so the vegetarian branch can merge
     /// only real changes instead of rescanning every block of every origin.
     writes: Vec<usize>,
+    /// Reused position buffers for vegetation patches (ground cells and waterlogged cells).
+    vegetation_ground: Vec<[i32; 3]>,
+    vegetation_enclosed: Vec<[i32; 3]>,
     track_writes: bool,
     /// The geode noise (`NormalNoise.createParity(-4, 1.0)` on `LegacyRandomSource(seed)`).
     geode_noise: Option<Arc<ferrite_worldgen::noise::NormalNoise>>,
@@ -4417,7 +4420,7 @@ impl World<'_> {
         None
     }
 
-    #[inline]
+    #[inline(always)]
     fn index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
         let lx = (x - self.chunk.0 * 16) as u32;
         let lz = (z - self.chunk.1 * 16) as u32;
@@ -4460,12 +4463,17 @@ impl World<'_> {
 
     /// The block at a position: the chunk being written, else the dense tile, else this origin's
     /// layered writes, else the cross-step neighbour overlay, else its neighbours' raw terrain.
-    #[inline]
+    #[inline(always)]
     fn block_at(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         if let Some(i) = self.index(x, y, z) {
             // SAFETY: `index` returns a position inside `blocks`.
             return Some(unsafe { *self.blocks.get_unchecked(i) });
         }
+        self.block_at_outside(x, y, z)
+    }
+
+    #[inline]
+    fn block_at_outside(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         if let Some(tile) = self.tile
             && let Some(at) = tile.index(x, y, z)
         {
@@ -4593,6 +4601,7 @@ impl World<'_> {
 
     /// Writes a block into this chunk if inside bounds, or records it into the cross-step
     /// neighbor overlay so subsequent steps in the 3×3 neighborhood observe it.
+    #[inline(always)]
     fn set_world_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
         if let Some(at) = self.index(x, y, z) {
             if self.scratch.capturing {
@@ -4610,7 +4619,14 @@ impl World<'_> {
                     self.scratch.writes.push(at);
                 }
             }
-        } else if y >= self.min_y && y < self.min_y + self.depth {
+            return;
+        }
+        self.set_world_block_outside(x, y, z, state);
+    }
+
+    #[inline]
+    fn set_world_block_outside(&mut self, x: i32, y: i32, z: i32, state: u16) {
+        if y >= self.min_y && y < self.min_y + self.depth {
             if self.scratch.layering {
                 let tile = self.tile;
                 let scratch = &mut *self.scratch;
@@ -5328,7 +5344,12 @@ impl World<'_> {
         let rz = patch.xz_radius.sample(random) + 1;
         let dir = patch.surface_dir;
         let opp = -dir;
-        let mut ground_positions: Vec<[i32; 3]> = Vec::new();
+        let (chunk_x0, chunk_z0) = (self.chunk.0 * 16, self.chunk.1 * 16);
+        let height_layers = (self.blocks.len() >> 8) as i32;
+        let mut ground_positions = std::mem::take(&mut self.scratch.vegetation_ground);
+        ground_positions.clear();
+        let mut enclosed = std::mem::take(&mut self.scratch.vegetation_enclosed);
+        enclosed.clear();
         for dx in -rx..=rx {
             let x_edge = dx == -rx || dx == rx;
             for dz in -rz..=rz {
@@ -5347,7 +5368,6 @@ impl World<'_> {
                 }
                 let mut cur = [origin[0] + dx, origin[1], origin[2] + dz];
                 let (col_x, col_z) = (cur[0], cur[2]);
-                let (chunk_x0, chunk_z0) = (self.chunk.0 * 16, self.chunk.1 * 16);
                 let lx = col_x - chunk_x0;
                 let lz = col_z - chunk_z0;
                 let in_chunk_col = ((lx | lz) as u32) < 16;
@@ -5356,7 +5376,6 @@ impl World<'_> {
                 } else {
                     0
                 };
-                let height_layers = (self.blocks.len() >> 8) as i32;
                 let air = |this: &Self, y: i32| -> bool {
                     let ly = y - this.min_y;
                     if in_chunk_col && ly >= 0 && ly < height_layers {
@@ -5439,8 +5458,7 @@ impl World<'_> {
         // `WaterloggedVegetationPatchFeature.placeGroundPatch`: ground cells with no open face
         // become water, and only those cells grow vegetation (the returned set).
         let vegetation_positions = if patch.waterlogged {
-            let mut enclosed = Vec::new();
-            for pos in ground_positions {
+            for &pos in &ground_positions {
                 let exposed = [(-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1), (0, -1, 0)]
                     .iter()
                     .any(|&(dx, dy, dz)| {
@@ -5455,11 +5473,11 @@ impl World<'_> {
             for &pos in &enclosed {
                 self.set_world_block(pos[0], pos[1], pos[2], water);
             }
-            enclosed
+            &enclosed
         } else {
-            ground_positions
+            &ground_positions
         };
-        for pos in &vegetation_positions {
+        for pos in vegetation_positions {
             if patch.vegetation_chance > 0.0 && random.next_f32() < patch.vegetation_chance {
                 // The waterlogged override runs the plant one cell below the usual spot and then
                 // waterlogs the cell above the new plant when it supports the property.
@@ -5491,7 +5509,10 @@ impl World<'_> {
                 }
             }
         }
-        !vegetation_positions.is_empty()
+        let placed_any = !vegetation_positions.is_empty();
+        self.scratch.vegetation_ground = ground_positions;
+        self.scratch.vegetation_enclosed = enclosed;
+        placed_any
     }
 
     /// `AbstractHugeMushroomFeature.place`: the cap is written before the trunk, and a block is

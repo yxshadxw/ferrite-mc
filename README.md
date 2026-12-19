@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.14-e11d48?style=flat-square" alt="v1.2.14"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.15-e11d48?style=flat-square" alt="v1.2.15"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -45,6 +45,8 @@ Measured on 2026-12-18 on a shared 12-vCPU Xeon 8358. Lower is better except for
 | Terrain+surface (`terrain_bench`) | **2.27 ms/ch** | `−30.5%` vs 3.26–3.33 ms/ch · hash `7f1092f91dd440a0` |
 | 100-bot join p50 (repo harness) | **1.80 ms** | `138.3 MiB` peak RSS |
 | Chunk fan-out, 200 players | **195.2×** faster (`69.34 → 0.36 ms`) | SharedFrame vs per-socket zlib (1.2.2) |
+
+v1.2.15 fixes the flaky hard-mode zombie XP test and adds tick-path and worldgen micro-optimizations (inline chunk-local feature reads/writes, unrolled biome-corner selection, fewer per-tick entity lookups and snapshot copies, parked out-of-range gravity checks, faster random-tick sampling). In same-host `release-dev` profile runs, 800-bot view-10 average tick was 8.47 ms vs 8.86 ms in the previous profile run, p99 14.47 vs 16.41 ms, and terrain+surface 2.32 vs 2.33 ms/chunk with the same hash; these are single shared-host runs, not a matched A/B. See the [v1.2.15 release notes](docs/release-notes-v1.2.15.md).
 
 v1.2.14 (Waves 47–59) cut 800-bot view-10 average tick time by 21.3% and peak RSS by 33.2%, nearly doubled pure-Rust worldgen throughput (12 threads 351.3 cps) and cut terrain+surface time by 30.5% with bit-identical 26.3 output. Average tick time fell in 9 of 13 bot scenarios, p99 in 6 of 13 and peak RSS in 3 of 13; small moves in lighter scenarios are within shared-host drift. The [v1.2.14 report](docs/perf/v1.2.14/README.md) records the full 13-scenario matrix, detailed worldgen scaling (1–12 threads, all dimensions), and the comparison with other Bukkit-family servers.
 Latest report & full 13-scenario matrix: [v1.2.14 report](docs/perf/v1.2.14/README.md) · Previous baseline: [v1.2.13 report](docs/perf/v1.2.13/README.md).

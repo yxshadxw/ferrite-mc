@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.14-e11d48?style=flat-square" alt="v1.2.14"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.15-e11d48?style=flat-square" alt="v1.2.15"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -45,6 +45,8 @@
 | 지형+표면 (`terrain_bench`) | **2.27 ms/청크** | 3.26–3.33 ms/청크 대비 `−30.5%` · 해시 `7f1092f91dd440a0` |
 | 100봇 접속 p50 (저장소 하니스) | **1.80 ms** | 피크 RSS `138.3 MiB` |
 | 청크 팬아웃, 200명 | **195.2×** 빠름 (`69.34 → 0.36 ms`) | SharedFrame 대 소켓별 zlib (1.2.2) |
+
+v1.2.15는 하드 모드 좀비 경험치 테스트의 플레이크를 고치고 틱 경로와 월드젠 미세 최적화를 추가했습니다(청크 로컬 피처 읽기/쓰기 인라인, 바이옴 코너 선택 언롤, 틱당 엔티티 조회·스냅샷 복사 감소, 시뮬레이션 거리 밖 중력 검사 파킹, 랜덤 틱 샘플링 단순화). 같은 호스트의 `release-dev` 프로파일 실행에서 800봇 view 10 평균 틱은 이전 프로파일 실행 8.86 ms 대비 8.47 ms, p99는 16.41 ms 대비 14.47 ms, 지형+표면은 2.33 ms/청크 대비 2.32 ms/청크였고 해시는 같습니다. 단일 공유 호스트 실행이며 통제된 A/B는 아닙니다. [v1.2.15 릴리즈 노트](docs/release-notes-v1.2.15.md)를 참고하세요.
 
 v1.2.14(Waves 47–59)는 800봇 view 10 평균 틱 시간을 21.3%, 피크 RSS를 33.2% 줄이고, 순수 Rust 월드젠 처리량을 거의 두 배(12스레드 351.3 cps)로 올렸으며, 지형+표면 생성 시간을 30.5% 줄였습니다(26.3 출력 비트 동일). 봇 13개 시나리오 중 평균 틱 시간은 9개, p99는 6개, 피크 RSS는 3개에서 줄었고 가벼운 시나리오의 작은 변화는 공유 호스트 편차 범위입니다. [v1.2.14 리포트](docs/perf/v1.2.14/README.md)에 13개 시나리오 전체 매트릭스, 1~12스레드·전 차원 월드젠 스케일링, 다른 Bukkit 계열 서버와의 비교를 자세히 기록했습니다.
 최신 리포트이자 전체 13개 시나리오 매트릭스: [v1.2.14 리포트](docs/perf/v1.2.14/README.md) · 이전 기준선: [v1.2.13 리포트](docs/perf/v1.2.13/README.md).
