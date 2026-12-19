@@ -141,6 +141,28 @@ enum Which {
     Surface,
 }
 
+/// Cached candidate set of one anchor (see [`Aquifer::ensure_candidates`]).
+#[derive(Clone, Copy)]
+struct AnchorCache {
+    valid: bool,
+    anchor: [i32; 3],
+    idx: [usize; 12],
+    x: [i32; 12],
+    y: [i32; 12],
+    z: [i32; 12],
+}
+
+impl AnchorCache {
+    const EMPTY: Self = Self {
+        valid: false,
+        anchor: [0; 3],
+        idx: [0; 12],
+        x: [0; 12],
+        y: [0; 12],
+        z: [0; 12],
+    };
+}
+
 /// A per-chunk aquifer instance (vanilla builds one `NoiseChunk` aquifer per chunk volume).
 pub struct Aquifer<'a> {
     config: &'a AquiferConfig,
@@ -160,11 +182,16 @@ pub struct Aquifer<'a> {
     /// The anchor triple whose 12 candidate cells were last resolved, and the (cell cache slot,
     /// location) of each. Adjacent blocks share an anchor, so this turns the 12-slot location
     /// scan of `computeSubstance` into a single array compare for most blocks.
+    last_valid: bool,
     last_anchor: [i32; 3],
     last_cand_idx: [usize; 12],
     last_cand_x: [i32; 12],
     last_cand_y: [i32; 12],
     last_cand_z: [i32; 12],
+    /// Small fully-associative cache of recent anchors: the block loop revisits the same anchors
+    /// in and around cell boundaries, so a hit avoids the 12-slot location scan.
+    anchor_cache: [AnchorCache; 4],
+    anchor_next: usize,
     use_avx2: bool,
 }
 
@@ -246,11 +273,14 @@ impl<'a> Aquifer<'a> {
                 v.resize(total, None);
                 v
             }),
+            last_valid: false,
             last_anchor: [i32::MIN; 3],
             last_cand_idx: [0; 12],
             last_cand_x: [0; 12],
             last_cand_y: [0; 12],
             last_cand_z: [0; 12],
+            anchor_cache: [AnchorCache::EMPTY; 4],
+            anchor_next: 0,
             #[cfg(target_arch = "x86_64")]
             use_avx2: std::arch::is_x86_feature_detected!("avx2"),
             #[cfg(not(target_arch = "x86_64"))]
@@ -335,12 +365,49 @@ impl<'a> Aquifer<'a> {
         ((y * self.grid_size_z + z) * self.grid_size_x + x) as usize
     }
 
+    fn remember_last_anchor(&mut self) {
+        if !self.last_valid
+            || self
+                .anchor_cache
+                .iter()
+                .any(|e| e.valid && e.anchor == self.last_anchor)
+        {
+            return;
+        }
+        let slot = self.anchor_next & 3;
+        self.anchor_cache[slot] = AnchorCache {
+            valid: true,
+            anchor: self.last_anchor,
+            idx: self.last_cand_idx,
+            x: self.last_cand_x,
+            y: self.last_cand_y,
+            z: self.last_cand_z,
+        };
+        self.anchor_next = self.anchor_next.wrapping_add(1);
+    }
+
     /// Populates `last_cand_*` for `anchor` if it differs from `last_anchor`.
     #[inline]
     fn ensure_candidates(&mut self, anchor: [i32; 3]) {
-        if anchor == self.last_anchor {
+        if anchor == self.last_anchor && self.last_valid {
             return;
         }
+        let hit = self
+            .anchor_cache
+            .iter()
+            .position(|e| e.valid && e.anchor == anchor);
+        if let Some(slot) = hit {
+            let entry = self.anchor_cache[slot];
+            self.remember_last_anchor();
+            self.last_valid = true;
+            self.last_anchor = anchor;
+            self.last_cand_idx = entry.idx;
+            self.last_cand_x = entry.x;
+            self.last_cand_y = entry.y;
+            self.last_cand_z = entry.z;
+            return;
+        }
+        self.remember_last_anchor();
         let mut slot = 0usize;
         for x1 in 0..=1 {
             for y1 in -1..=1 {
@@ -368,6 +435,7 @@ impl<'a> Aquifer<'a> {
                 }
             }
         }
+        self.last_valid = true;
         self.last_anchor = anchor;
     }
 
@@ -408,6 +476,70 @@ impl<'a> Aquifer<'a> {
         );
         unsafe { _mm_storeu_si128(out.as_mut_ptr().add(8).cast(), d1) };
         out
+    }
+
+    fn top3_scalar(dists: &[i32; 12], cand_idx: &[usize; 12]) -> ([i32; 3], [usize; 3]) {
+        let mut distance = [i32::MAX; 3];
+        let mut closest = [0usize; 3];
+        for i in 0..12 {
+            let d = dists[i];
+            if d > distance[2] {
+                continue;
+            }
+            let idx = cand_idx[i];
+            if d <= distance[0] {
+                distance[2] = distance[1];
+                closest[2] = closest[1];
+                distance[1] = distance[0];
+                closest[1] = closest[0];
+                distance[0] = d;
+                closest[0] = idx;
+            } else if d <= distance[1] {
+                distance[2] = distance[1];
+                closest[2] = closest[1];
+                distance[1] = d;
+                closest[1] = idx;
+            } else {
+                distance[2] = d;
+                closest[2] = idx;
+            }
+        }
+        (distance, closest)
+    }
+
+    /// Three smallest `(distance, late-first)` keys of the 12 candidates, AVX2.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn top3_avx2(dists: &[i32; 12], cand_idx: &[usize; 12]) -> ([i32; 3], [usize; 3]) {
+        use core::arch::x86_64::*;
+        unsafe {
+            let tie0 = _mm256_setr_epi32(11, 10, 9, 8, 7, 6, 5, 4);
+            let tie1 = _mm256_setr_epi32(3, 2, 1, 0, 0, 0, 0, 0);
+            let maxv = _mm256_set1_epi32(i32::MAX);
+            let d0 = _mm256_slli_epi32(_mm256_loadu_si256(dists.as_ptr().cast()), 4);
+            let mut k0 = _mm256_or_si256(d0, tie0);
+            let low4 = _mm_loadu_si128(dists.as_ptr().add(8).cast());
+            let d1 = _mm256_slli_epi32(_mm256_castsi128_si256(low4), 4);
+            let mut k1 = _mm256_or_si256(d1, tie1);
+            k1 = _mm256_blend_epi32::<0xF0>(k1, maxv);
+            let mut distance = [0i32; 3];
+            let mut closest = [0usize; 3];
+            for slot in 0..3 {
+                let m01 = _mm256_min_epi32(k0, k1);
+                let m01 = _mm256_min_epi32(m01, _mm256_permute2x128_si256::<0x01>(m01, m01));
+                let m01 = _mm256_min_epi32(m01, _mm256_shuffle_epi32::<0x4E>(m01));
+                let m01 = _mm256_min_epi32(m01, _mm256_shuffle_epi32::<0xB1>(m01));
+                let m = _mm_cvtsi128_si32(_mm256_castsi256_si128(m01));
+                distance[slot] = m >> 4;
+                closest[slot] = *cand_idx.get_unchecked(11 - (m & 15) as usize);
+                let vm = _mm256_set1_epi32(m);
+                let eq0 = _mm256_cmpeq_epi32(k0, vm);
+                let eq1 = _mm256_cmpeq_epi32(k1, vm);
+                k0 = _mm256_blendv_epi8(k0, maxv, eq0);
+                k1 = _mm256_blendv_epi8(k1, maxv, eq1);
+            }
+            (distance, closest)
+        }
     }
 
     /// `computeSubstance` for a block with the (float) final density `density`.
@@ -462,21 +594,19 @@ impl<'a> Aquifer<'a> {
                 d
             }
         };
-        let mut distance = [i32::MAX; 3];
-        let mut closest = [0usize; 3];
-        for i in 0..12 {
-            let new_distance = dists[i];
-            if distance[0] >= new_distance {
-                closest = [self.last_cand_idx[i], closest[0], closest[1]];
-                distance = [new_distance, distance[0], distance[1]];
-            } else if distance[1] >= new_distance {
-                closest = [closest[0], self.last_cand_idx[i], closest[1]];
-                distance = [distance[0], new_distance, distance[1]];
-            } else if distance[2] >= new_distance {
-                closest[2] = self.last_cand_idx[i];
-                distance[2] = new_distance;
+        let (distance, closest) = {
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: AVX2 support was verified in `Aquifer::new`.
+                unsafe { Self::top3_avx2(&dists, &self.last_cand_idx) }
+            } else {
+                Self::top3_scalar(&dists, &self.last_cand_idx)
             }
-        }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                Self::top3_scalar(&dists, &self.last_cand_idx)
+            }
+        };
 
         let status1 = self.status(closest[0]);
         let fluid = status1.at(y);
@@ -567,10 +697,16 @@ impl<'a> Aquifer<'a> {
         2.0 * (noise_value + gradient)
     }
 
+    #[inline(always)]
     fn status(&mut self, index: usize) -> Status {
         if let Some(status) = self.status_cache[index] {
             return status;
         }
+        self.status_slow(index)
+    }
+
+    #[inline(never)]
+    fn status_slow(&mut self, index: usize) -> Status {
         let location = self.location_cache[index].expect("aquifer location is cached");
         let status = self.compute_fluid(location[0], location[1], location[2]);
         self.status_cache[index] = Some(status);

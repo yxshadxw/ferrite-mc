@@ -66,6 +66,10 @@
       rankingTitle: "글로벌 랭킹", copyJson: "JSON 복사", exportJson: "JSON 저장",
       paramsTitle: "상세 파라미터 설정", profilerTitle: "프로파일러 상세 (상위 틱 구간)",
       historyTitle: "실행 기록",
+      lblBots: "봇 수 (Bots)", lblWorld: "월드 모드", lblServerView: "서버 시야 (chunks)",
+      lblClientView: "클라 시야 (chunks)", lblWalkSecs: "주행 시간 (초)", lblStagger: "접속 간격 (ms)",
+      lblQueueMb: "송신 큐 (MiB)", lblExternal: "외부 서버 주소 (선택)",
+      lblStill: "정지 모드 (BOTS_STILL=1)", lblForceload: "포스로드 10회 사이클",
     },
     en: {
       idle: "Idle", running: "Running", stopping: "Stopping", done: "Done", error: "Error",
@@ -82,6 +86,10 @@
       rankingTitle: "Global Ranking", copyJson: "Copy JSON", exportJson: "Export JSON",
       paramsTitle: "Detailed Parameters", profilerTitle: "Profiler Breakdown (Top Tick Stages)",
       historyTitle: "Run History",
+      lblBots: "Bots", lblWorld: "World mode", lblServerView: "Server view (chunks)",
+      lblClientView: "Client view (chunks)", lblWalkSecs: "Walk time (s)", lblStagger: "Join stagger (ms)",
+      lblQueueMb: "Send queue (MiB)", lblExternal: "External server address (optional)",
+      lblStill: "Still mode (BOTS_STILL=1)", lblForceload: "Forceload 10 cycles",
     },
   };
 

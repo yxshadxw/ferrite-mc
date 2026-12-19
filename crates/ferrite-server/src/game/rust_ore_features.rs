@@ -10,6 +10,7 @@
 //! for the chunk itself only.
 
 use ferrite_data::block_props::FluidKind;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +18,139 @@ use std::sync::Arc;
 use ferrite_worldgen::random::XoroshiroRandom;
 use serde_json::Value;
 
-use crate::game::fx::FxMap;
+use crate::game::fx::{FxMap, FxSet};
+
+/// Finaliser for packed overlay keys: FxHash's single multiply leaves the low bucket bits
+/// dependent only on the low key bits (x alone), so high bits (y/z) must be folded down first.
+#[derive(Default)]
+struct OverlayHasher(u64);
+
+impl std::hash::Hasher for OverlayHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut state = self.0;
+        for &b in bytes {
+            state = (state.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = state;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, mut x: u64) {
+        // MurmurHash3 fmix64 (fold high bits into the low bucket bits).
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        self.0 = x;
+    }
+}
+
+/// Cross-chunk feature-write overlay keyed by a packed single `u64` block position, so the
+/// hash is one `write_u64` instead of hashing three `i32`s separately. Coordinates use the
+/// full vanilla world bounds: x/z in 26-bit signed, y in 12-bit signed offset by 2048.
+#[derive(Default)]
+pub(super) struct OverlayMap {
+    map: std::collections::HashMap<u64, u16, std::hash::BuildHasherDefault<OverlayHasher>>,
+}
+
+/// One block write made by a single feature origin, replayed verbatim when a neighbouring chunk
+/// reuses that origin's cached result. `direct` marks a write that bypasses the chunk routing
+/// (some feature kinds assign their own chunk's block array after an `index` check).
+#[derive(Clone, Copy)]
+pub(super) struct OriginWrite {
+    key: u64,
+    state: u16,
+    direct: bool,
+}
+
+/// The writes and block-entity candidates produced by one `(step, origin)` run.
+pub(super) struct OriginOutput {
+    writes: Box<[OriginWrite]>,
+    entities: Box<[([i32; 3], super::decorate::DecoratedBlockEntity)]>,
+}
+
+impl OverlayMap {
+    #[inline(always)]
+    pub(super) fn pack(pos: [i32; 3]) -> u64 {
+        let x = (pos[0] as u32) & 0x03ff_ffff;
+        let z = (pos[2] as u32) & 0x03ff_ffff;
+        let y = (pos[1].wrapping_add(2048) as u32) & 0xfff;
+        u64::from(x) | (u64::from(z) << 26) | (u64::from(y) << 52)
+    }
+
+    #[inline(always)]
+    pub(super) fn unpack(key: u64) -> [i32; 3] {
+        let x = (((key & 0x03ff_ffff) as u32) << 6) as i32 >> 6;
+        let z = ((((key >> 26) & 0x03ff_ffff) as u32) << 6) as i32 >> 6;
+        let y = ((key >> 52) & 0xfff) as i32 - 2048;
+        [x, y, z]
+    }
+
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            map: std::collections::HashMap::with_capacity_and_hasher(capacity, Default::default()),
+        }
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, pos: [i32; 3], state: u16) {
+        self.map.insert(Self::pack(pos), state);
+    }
+
+    #[inline]
+    pub(super) fn insert_packed(&mut self, key: u64, state: u16) {
+        self.map.insert(key, state);
+    }
+
+    #[inline]
+    pub(super) fn get(&self, pos: &[i32; 3]) -> Option<&u16> {
+        self.map.get(&Self::pack(*pos))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(super) fn reserve(&mut self, additional: usize) {
+        self.map.reserve(additional);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = ([i32; 3], u16)> + '_ {
+        self.map
+            .iter()
+            .map(|(&key, &state)| (Self::unpack(key), state))
+    }
+
+    pub(super) fn drain_packed(&mut self) -> impl Iterator<Item = (u64, u16)> + '_ {
+        self.map.drain()
+    }
+}
+
+impl IntoIterator for OverlayMap {
+    type Item = ([i32; 3], u16);
+    type IntoIter = std::vec::IntoIter<([i32; 3], u16)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map
+            .into_iter()
+            .map(|(key, state)| (Self::unpack(key), state))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
 
 /// `GenerationStep.Decoration.RAW_GENERATION`.
 pub(super) const RAW_GENERATION_STEP: usize = 0;
@@ -46,12 +179,18 @@ pub(super) trait Host {
     fn ocean_floor(&self, origin: (i32, i32), x: i32, z: i32) -> i32;
     /// The terrain block of a position outside the chunk being written, if known.
     fn block(&self, x: i32, y: i32, z: i32) -> Option<u16>;
-    /// The biome name at a block position.
-    fn biome(&self, x: i32, y: i32, z: i32) -> String;
+    /// The biome name at a block position. Borrowed when the host's name table owns it, so a
+    /// biome-filter check does not allocate a `String` per candidate position.
+    fn biome(&self, x: i32, y: i32, z: i32) -> Cow<'_, str>;
+    /// The host's numeric biome id at a block position, when the host has id sets for biome
+    /// filters. `biome` remains the name-based fallback.
+    fn biome_id(&self, _x: i32, _y: i32, _z: i32) -> Option<u32> {
+        None
+    }
     /// Optional set of all biome names present in chunk `(cx, cz)`, used to skip biome-filtered
     /// features that cannot match anywhere in the 3×3 decoration neighborhood. Shared so the
     /// per-chunk set is built once and never deep-cloned by the callers.
-    fn chunk_biomes(&self, _cx: i32, _cz: i32) -> Option<Arc<HashSet<String>>> {
+    fn chunk_biomes(&self, _cx: i32, _cz: i32) -> Option<Arc<FxSet<String>>> {
         None
     }
     /// Optional highest non-air terrain Y for column `(x, z)` in a neighbor chunk, used to avoid
@@ -59,6 +198,34 @@ pub(super) trait Host {
     fn block_top_y(&self, _x: i32, _z: i32) -> Option<i32> {
         None
     }
+    /// The raw terrain blocks of chunk `(cx, cz)` for hosts that keep a per-chunk block slice:
+    /// `(blocks, min_y, air)`, where `blocks` is indexed
+    /// `(y - min_y) * 256 + (z & 15) * 16 + (x & 15)` and positions past the slice are `air`.
+    /// The slice must stay valid for the host's whole lifetime (entries are never removed or
+    /// reallocated). `None` falls back to `block`.
+    fn raw_chunk(&self, _cx: i32, _cz: i32) -> Option<(&[u16], i32, u16)> {
+        None
+    }
+    /// Whether any column in the inclusive rectangle `x0..=x1`, `z0..=z1` has
+    /// `ocean_floor(origin, x, z) >= y_min`.
+    fn ocean_floor_reaches(
+        &self,
+        origin: (i32, i32),
+        x0: i32,
+        x1: i32,
+        z0: i32,
+        z1: i32,
+        y_min: i32,
+    ) -> bool {
+        (x0..=x1).any(|x| (z0..=z1).any(|z| self.ocean_floor(origin, x, z) >= y_min))
+    }
+    /// Cached writes of one decoration origin for this decoration step, when the host keeps a
+    /// cross-chunk cache. Default `None` recomputes every origin.
+    fn origin_cache_get(&self, _step: usize, _origin: (i32, i32)) -> Option<Arc<OriginOutput>> {
+        None
+    }
+    /// Stores the writes of one decoration origin in the host's cross-chunk cache.
+    fn origin_cache_put(&self, _step: usize, _origin: (i32, i32), _output: Arc<OriginOutput>) {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -270,10 +437,9 @@ enum Modifier {
 /// A `BlockPredicate`, evaluated at a position plus its offset.
 enum Predicate {
     True,
-    Blocks(HashSet<String>, [i32; 3]),
+    Blocks(Arc<Vec<bool>>, [i32; 3]),
     BlockTag(Arc<Vec<bool>>, [i32; 3]),
-    Fluids(HashSet<String>, [i32; 3]),
-    Solid([i32; 3]),
+    Fluids(Arc<Vec<bool>>, [i32; 3]),
     InsideWorldBounds([i32; 3]),
     WouldSurvive(u16, [i32; 3]),
     HasSturdyFace([i32; 3]),
@@ -565,7 +731,7 @@ struct Spring {
     rock_count: i32,
     hole_count: i32,
     requires_block_below: bool,
-    valid_blocks: HashSet<String>,
+    valid_blocks: FxSet<String>,
     state: u16,
 }
 
@@ -586,7 +752,7 @@ impl Spring {
         current: &str,
         below: &str,
         sides: [&str; 4],
-        cannot_replace: &HashSet<String>,
+        cannot_replace: &FxSet<String>,
     ) -> bool {
         if !is_air_block(above) {
             return false;
@@ -661,7 +827,7 @@ struct MultifaceGrowth {
     can_place_on_ceiling: bool,
     can_place_on_wall: bool,
     chance_of_spreading: f32,
-    can_be_placed_on: HashSet<String>,
+    can_be_placed_on: FxSet<String>,
 }
 
 struct ReplaceBlobs {
@@ -673,7 +839,7 @@ struct ReplaceBlobs {
 struct RandomNeighborSpread {
     block: StateProvider,
     can_replace: Predicate,
-    accepted_neighbors: HashSet<String>,
+    accepted_neighbors: FxSet<String>,
     attempts: IntProvider,
     xz_offset: IntProvider,
     y_offset: IntProvider,
@@ -872,10 +1038,11 @@ enum Rule {
     AnyOf(Vec<Rule>),
     AllOf(Vec<Rule>),
     Not(Box<Rule>),
-    /// Whether each block state id is in the tag (one lookup per block instead of a name hash).
-    Tag(Arc<Vec<bool>>),
-    /// Exact block name match (`minecraft:block_match`, used by Nether ores).
-    Block(String),
+    /// Whether each block state id is in the tag, as a bitset (one lookup per block instead of
+    /// a name hash; the 4 KB bitmaps stay cache-resident across every rule).
+    Tag(Arc<Vec<u64>>),
+    /// Exact block name match (`minecraft:block_match`, used by Nether ores), as a state bitset.
+    Block(Arc<Vec<u64>>),
     Height(i32, i32),
 }
 
@@ -923,16 +1090,64 @@ struct Entry {
     modifiers: Arc<[Modifier]>,
     kind: Arc<Kind>,
     /// The biomes with this feature; `None` when every biome of the dimension has it.
-    biomes: Option<HashSet<String>>,
+    biomes: Option<FxSet<String>>,
+    /// The same biome set as sorted host ids, when the loader could resolve every name. A
+    /// biome-filter check then compares one integer instead of hashing the biome name string.
+    biome_ids: Option<Box<[u32]>>,
     /// Whether the feature writes only at its origin, so neighbouring chunks never need it.
     local_only: bool,
+    /// Whether every `biome` placement modifier is guaranteed to test a position inside the
+    /// origin chunk, so a chunk whose biomes are disjoint from this entry's set can skip it.
+    biome_local: bool,
+}
+
+/// Whether every `Modifier::Biome` test reached from the origin corner stays inside the origin
+/// chunk. Returns `false` when no biome modifier is present (nothing to filter against).
+fn biome_filter_stays_local(modifiers: &[Modifier]) -> bool {
+    // 0 = origin chunk corner (lx = lz = 0), 1 = inside the origin chunk, 2 = possibly outside.
+    let mut state = 0u8;
+    let mut saw_biome = false;
+    for modifier in modifiers {
+        match modifier {
+            Modifier::Biome => {
+                saw_biome = true;
+                if state == 2 {
+                    return false;
+                }
+            }
+            Modifier::InSquare | Modifier::CountOnEveryLayer(_) => {
+                state = if state == 0 { 1 } else { 2 };
+            }
+            Modifier::Offset(_) | Modifier::Cuboid { .. } | Modifier::FixedPlacement(_) => {
+                state = 2
+            }
+            Modifier::RandomlySelected(list)
+                if list.iter().any(|sub| matches!(sub, Modifier::Offset(_))) =>
+            {
+                state = 2;
+            }
+            _ => {}
+        }
+    }
+    saw_biome
+}
+
+#[inline]
+fn entry_active_for_origin(entry: &Entry, origin_biomes: Option<&Arc<FxSet<String>>>) -> bool {
+    if !entry.biome_local {
+        return true;
+    }
+    match (&entry.biomes, origin_biomes) {
+        (Some(required), Some(present)) => !required.is_disjoint(present),
+        _ => true,
+    }
 }
 
 /// The features of one decoration step of the overworld, in vanilla order.
 pub(super) struct Features {
     step: usize,
     entries: Vec<Entry>,
-    climates: Arc<HashMap<String, BiomeClimate>>,
+    climates: Arc<FxMap<String, BiomeClimate>>,
 }
 
 /// Parsed worldgen JSON, keyed by path. Vanilla data is static for the life of the process, and
@@ -1064,7 +1279,7 @@ fn predicate(value: &Value) -> Option<Predicate> {
     match value["type"].as_str()?.trim_start_matches("minecraft:") {
         "true" => Some(Predicate::True),
         "matching_blocks" => Some(Predicate::Blocks(
-            name_set(&value["blocks"])?,
+            name_bitmap(&name_set(&value["blocks"])?),
             offset_of(value),
         )),
         "matching_block_tag" => Some(Predicate::BlockTag(
@@ -1072,10 +1287,10 @@ fn predicate(value: &Value) -> Option<Predicate> {
             offset_of(value),
         )),
         "matching_fluids" => Some(Predicate::Fluids(
-            name_set(&value["fluids"])?,
+            name_bitmap(&name_set(&value["fluids"])?),
             offset_of(value),
         )),
-        "solid" => Some(Predicate::Solid(offset_of(value))),
+        "solid" => Some(Predicate::Blocks(solid_bitmap(), offset_of(value))),
         "inside_world_bounds" => Some(Predicate::InsideWorldBounds(offset_of(value))),
         "would_survive" => Some(Predicate::WouldSurvive(
             super::structure_blocks::parse_state_json(&value["state"])?,
@@ -1479,24 +1694,82 @@ fn rule(value: &Value) -> Option<Rule> {
         "any_of" => Some(Rule::AnyOf(list("rules")?)),
         "all_of" => Some(Rule::AllOf(list("rules")?)),
         "not" => Some(Rule::Not(Box::new(rule(&value["rule"])?))),
-        "block_match" => Some(Rule::Block(value["block"].as_str()?.to_owned())),
-        "tag_match" => {
-            let members = crate::game::block_tags::members(value["tag"].as_str()?)?;
-            Some(Rule::Tag(Arc::new(
-                (0..ferrite_data::blocks::STATE_COUNT)
-                    .map(|id| {
-                        ferrite_data::blocks::state(id as u16)
-                            .is_some_and(|(name, _)| members.contains(name))
-                    })
-                    .collect(),
-            )))
-        }
+        "block_match" => Some(Rule::Block(block_rule_bitmap(value["block"].as_str()?))),
+        "tag_match" => Some(Rule::Tag(tag_rule_bitmap(value["tag"].as_str()?)?)),
         "height_match" => Some(Rule::Height(
             value["min_inclusive"].as_i64()? as i32,
             value["max_inclusive"].as_i64()? as i32,
         )),
         _ => None,
     }
+}
+
+/// Per-state membership of the block tag `tag`, shared across every parsed rule that names it.
+/// Deduplicating the 32 KB bitmaps keeps all ore target rules on the same few cache-resident
+/// arrays instead of allocating one fresh copy per target/predicate.
+fn tag_rule_bitmap(tag: &str) -> Option<Arc<Vec<u64>>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<Vec<u64>>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|cache| cache.get(tag).cloned()) {
+        return Some(hit);
+    }
+    let members = crate::game::block_tags::members(tag)?;
+    let mut bits = vec![0u64; ferrite_data::blocks::STATE_COUNT.div_ceil(64)];
+    for id in 0..ferrite_data::blocks::STATE_COUNT {
+        if ferrite_data::blocks::state(id as u16).is_some_and(|(name, _)| members.contains(name)) {
+            bits[id >> 6] |= 1u64 << (id & 63);
+        }
+    }
+    let bits = Arc::new(bits);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(tag.to_owned(), Arc::clone(&bits));
+    }
+    Some(bits)
+}
+
+/// Per-state membership of the exact block name `name`, cached and shared by all rules for it.
+fn block_rule_bitmap(name: &str) -> Arc<Vec<u64>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Arc<Vec<u64>>>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().ok().and_then(|cache| cache.get(name).cloned()) {
+        return hit;
+    }
+    let mut bits = vec![0u64; ferrite_data::blocks::STATE_COUNT.div_ceil(64)];
+    for id in 0..ferrite_data::blocks::STATE_COUNT {
+        if ferrite_data::blocks::state(id as u16).is_some_and(|(block, _)| block == name) {
+            bits[id >> 6] |= 1u64 << (id & 63);
+        }
+    }
+    let bits = Arc::new(bits);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(name.to_owned(), Arc::clone(&bits));
+    }
+    bits
+}
+
+/// Whether each state is solid (`solid`: not air, water, or lava).
+fn solid_bitmap() -> Arc<Vec<bool>> {
+    static BITS: std::sync::OnceLock<Arc<Vec<bool>>> = std::sync::OnceLock::new();
+    Arc::clone(BITS.get_or_init(|| {
+        Arc::new(
+            (0..ferrite_data::blocks::STATE_COUNT)
+                .map(|id| {
+                    ferrite_data::blocks::state(id as u16).is_some_and(|(name, _)| {
+                        !matches!(
+                            name,
+                            "minecraft:air"
+                                | "minecraft:cave_air"
+                                | "minecraft:void_air"
+                                | "minecraft:water"
+                                | "minecraft:lava"
+                        )
+                    })
+                })
+                .collect(),
+        )
+    }))
 }
 
 fn tag_bitmap(tag: &str) -> Option<Arc<Vec<bool>>> {
@@ -1509,6 +1782,80 @@ fn tag_bitmap(tag: &str) -> Option<Arc<Vec<bool>>> {
             })
             .collect(),
     ))
+}
+
+/// [`ferrite_data::blocks::default_state`] for literal block names, memoized per thread. Feature
+/// code asks for a few constants (water, ice, snow, bedrock, ...) on every invocation; the binary
+/// search and namespace strip are not worth repeating each time.
+#[inline]
+fn cached_state(name: &'static str) -> u16 {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<Vec<(usize, usize, u16)>> = const { RefCell::new(Vec::new()) };
+    }
+    let key = (name.as_ptr() as usize, name.len());
+    if let Some(hit) = CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(ptr, len, _)| (*ptr, *len) == key)
+            .map(|(_, _, state)| *state)
+    }) {
+        return hit;
+    }
+    let state = ferrite_data::blocks::default_state(name).unwrap_or(0);
+    CACHE.with(|cache| cache.borrow_mut().push((key.0, key.1, state)));
+    state
+}
+
+/// Per-state membership of the block tag `tag`, built once per process and cached per thread.
+///
+/// `tag_has` runs per candidate block of every feature; going through `block_tags::members`
+/// each time cost a global read lock, two SipHash string lookups and an `Arc` clone, and then
+/// one more string hash for the member test. An unknown tag yields an empty slice, so every
+/// state is "not a member" exactly like the old `None` path.
+fn tag_state_bitmap(tag: &'static str) -> &'static [bool] {
+    use std::cell::RefCell;
+    use std::sync::Mutex;
+    thread_local! {
+        static LOCAL: RefCell<Vec<(usize, usize, &'static [bool])>> = const { RefCell::new(Vec::new()) };
+    }
+    static GLOBAL: std::sync::OnceLock<Mutex<HashMap<&'static str, &'static [bool]>>> =
+        std::sync::OnceLock::new();
+    let key = (tag.as_ptr() as usize, tag.len());
+    if let Some(hit) = LOCAL.with(|local| {
+        local
+            .borrow()
+            .iter()
+            .find(|(ptr, len, _)| (*ptr, *len) == key)
+            .map(|(_, _, bits)| *bits)
+    }) {
+        return hit;
+    }
+    let bits: &'static [bool] = {
+        let mut global = GLOBAL
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        global.entry(tag).or_insert_with(|| match tag_bitmap(tag) {
+            Some(map) => Box::leak(map.as_ref().clone().into_boxed_slice()),
+            None => &[],
+        })
+    };
+    LOCAL.with(|local| local.borrow_mut().push((key.0, key.1, bits)));
+    bits
+}
+
+/// Per-state membership of a set of block (or fluid) names, for the `matching_blocks` and
+/// `matching_fluids` predicates: one array load per test instead of a string hash.
+fn name_bitmap(names: &HashSet<String>) -> Arc<Vec<bool>> {
+    Arc::new(
+        (0..ferrite_data::blocks::STATE_COUNT)
+            .map(|id| {
+                ferrite_data::blocks::state(id as u16).is_some_and(|(name, _)| names.contains(name))
+            })
+            .collect(),
+    )
 }
 
 fn range_of(value: &Value, default: (i32, i32)) -> (i32, i32) {
@@ -1630,7 +1977,7 @@ fn spring(value: &Value) -> Option<Spring> {
         rock_count: value["rock_count"].as_i64().unwrap_or(4) as i32,
         hole_count: value["hole_count"].as_i64().unwrap_or(1) as i32,
         requires_block_below: value["requires_block_below"].as_bool().unwrap_or(true),
-        valid_blocks: name_set(&value["valid_blocks"])?,
+        valid_blocks: name_set(&value["valid_blocks"])?.into_iter().collect(),
         state: spring_state(&value["state"])?,
     })
 }
@@ -1978,7 +2325,7 @@ pub(super) fn place_bone_meal_feature(
     };
     let mut blocks = vec![0u16; 256];
     let mut scratch = Scratch::default();
-    let mut overlay = FxMap::default();
+    let mut overlay = OverlayMap::default();
     let mut world = World {
         seed,
         // Off the target chunk: the whole placement goes through `host` and `overlay`.
@@ -1990,8 +2337,9 @@ pub(super) fn place_bone_meal_feature(
         host,
         frozen: None,
         scratch: &mut scratch,
-        climates: &HashMap::new(),
+        climates: &FxMap::default(),
         overlay: &mut overlay,
+        tile: None,
     };
     let mut random = WorldgenRandom::new(seed);
     world.place_simple_block(&provider, &mut random, pos);
@@ -2145,7 +2493,10 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
         "vines" => Some(Kind::Vines),
         "multiface_growth" => {
             let block = super::structure_blocks::parse_state_json(&value["block"])?;
-            let can_be_placed_on = name_set(&value["can_be_placed_on"]).unwrap_or_default();
+            let can_be_placed_on: FxSet<String> = name_set(&value["can_be_placed_on"])
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             Some(Kind::MultifaceGrowth(Box::new(MultifaceGrowth {
                 block,
                 search_range: value["search_range"].as_i64().unwrap_or(10) as i32,
@@ -2273,7 +2624,10 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
             Some(Kind::RandomNeighborSpread(Box::new(RandomNeighborSpread {
                 block: state_provider(Some(data_root), &value["block"])?,
                 can_replace: predicate(&value["can_replace"]).unwrap_or(Predicate::True),
-                accepted_neighbors: name_set(&value["accepted_neighbors"]).unwrap_or_default(),
+                accepted_neighbors: name_set(&value["accepted_neighbors"])
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
                 attempts: int_provider(&value["attempts"])?,
                 xz_offset: int_provider(&value["xz_offset"])?,
                 y_offset: int_provider(&value["y_offset"])?,
@@ -2622,18 +2976,63 @@ fn random_direction_step(random: &mut WorldgenRandom, pos: [i32; 3]) -> [i32; 3]
 /// `Direction.values()` names in order: down, up, north, south, west, east.
 const DIRECTION_NAMES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
 
+type PropertyCache = HashMap<u64, Vec<(u16, String, String, u16)>>;
+
 fn set_property(state: u16, key: &str, value: &str) -> u16 {
-    let Some((name, props)) = ferrite_data::blocks::state(state) else {
-        return state;
-    };
-    if !props.iter().any(|(k, _)| *k == key) {
-        return state;
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<PropertyCache> = RefCell::new(HashMap::new());
     }
-    let refs: Vec<(&str, &str)> = props
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in u16::to_le_bytes(state)
         .iter()
-        .map(|(k, v)| if *k == key { (*k, value) } else { (*k, *v) })
-        .collect();
-    ferrite_data::blocks::state_id(name, &refs).unwrap_or(state)
+        .chain(key.as_bytes())
+        .chain(&[0xff])
+        .chain(value.as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    if let Some(hit) = CACHE.with(|cache| {
+        cache.borrow().get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .find(|(s, k, v, _)| *s == state && k == key && v == value)
+                .map(|(_, _, _, out)| *out)
+        })
+    }) {
+        return hit;
+    }
+    let out = {
+        let Some((name, props)) = ferrite_data::blocks::state(state) else {
+            return state;
+        };
+        if !props.iter().any(|(k, _)| *k == key) {
+            return state;
+        }
+        let mut refs = [("", ""); 12];
+        if props.len() <= refs.len() {
+            for (i, (k, v)) in props.iter().enumerate() {
+                refs[i] = (*k, if *k == key { value } else { *v });
+            }
+            ferrite_data::blocks::state_id(name, &refs[..props.len()]).unwrap_or(state)
+        } else {
+            let refs: Vec<(&str, &str)> = props
+                .iter()
+                .map(|(k, v)| if *k == key { (*k, value) } else { (*k, *v) })
+                .collect();
+            ferrite_data::blocks::state_id(name, &refs).unwrap_or(state)
+        }
+    };
+    CACHE.with(|cache| {
+        cache.borrow_mut().entry(hash).or_default().push((
+            state,
+            key.to_owned(),
+            value.to_owned(),
+            out,
+        ));
+    });
+    out
 }
 
 /// `FluidState.isSource` of a block state: a still water block or a waterlogged block.
@@ -2727,7 +3126,21 @@ fn sin_table(value: f64) -> f32 {
 }
 
 fn floor(v: f64) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if (-2_147_483_648.0..2_147_483_648.0).contains(&v) {
+        // SAFETY: SSE2 is baseline on x86_64 and `v` fits in `i32`.
+        let i = unsafe { core::arch::x86_64::_mm_cvttsd_si32(core::arch::x86_64::_mm_set_sd(v)) };
+        return i - i32::from(v - f64::from(i) < 0.0);
+    }
     v.floor() as i32
+}
+
+/// The biome filter carried through a feature's modifier walk: the host's id set when numeric
+/// ids were resolved at load, else the name set, else unrestricted.
+#[derive(Clone, Copy, Default)]
+struct BiomeFilter<'a> {
+    names: Option<&'a FxSet<String>>,
+    ids: Option<&'a [u32]>,
 }
 
 impl Features {
@@ -2756,9 +3169,20 @@ impl Features {
 
     /// Loads `step` from `data_root` for an explicit ordered list of biome IDs (Overworld, Nether,
     /// or End).
+    #[cfg(test)]
     pub(super) fn load_biomes(data_root: &Path, biomes: &[String], step: usize) -> Option<Self> {
+        Self::load_biomes_with(data_root, biomes, step, &|_| None)
+    }
+
+    /// Like [`Self::load_biomes`], resolving each biome name to the host's numeric biome id.
+    pub(super) fn load_biomes_with(
+        data_root: &Path,
+        biomes: &[String],
+        step: usize,
+        resolve: &(dyn Fn(&str) -> Option<u32> + Sync),
+    ) -> Option<Self> {
         let (order, membership) = sorted_step(data_root, biomes, step)?;
-        let mut climates = HashMap::new();
+        let mut climates = FxMap::default();
         for biome in biomes {
             let short = biome.strip_prefix("minecraft:").unwrap_or(biome);
             if let Some(json) = read_json(&data_root.join(format!("worldgen/biome/{short}.json"))) {
@@ -2779,15 +3203,30 @@ impl Features {
             let Some((modifiers, kind)) = parse_placed(data_root, short) else {
                 continue;
             };
-            let have = membership.get(name).cloned().unwrap_or_default();
+            let have: FxSet<String> = membership
+                .get(name)
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
             let have = (have.len() < biomes.len()).then_some(have);
+            let biome_ids = have.as_ref().and_then(|set| {
+                let mut ids = Vec::with_capacity(set.len());
+                for name in set {
+                    ids.push(resolve(name)?);
+                }
+                ids.sort_unstable();
+                ids.dedup();
+                Some(ids.into_boxed_slice())
+            });
             let local_only = matches!(&*kind, Kind::Spring(_) | Kind::FreezeTopLayer);
+            let biome_local = biome_filter_stays_local(&modifiers);
             entries.push(Entry {
                 index,
                 modifiers,
                 kind,
                 biomes: have,
+                biome_ids,
                 local_only,
+                biome_local,
             });
         }
         (!entries.is_empty()).then_some(Self {
@@ -2813,7 +3252,8 @@ impl Features {
         blocks: &mut [u16],
         host: &dyn Host,
         frozen: Option<&WorldgenHeights>,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
+        tile: Option<&Tile>,
         random: &mut WorldgenRandom,
         pos: [i32; 3],
     ) {
@@ -2830,8 +3270,16 @@ impl Features {
             scratch: &mut scratch,
             climates: &self.climates,
             overlay,
+            tile,
         };
-        world.run_modifiers(&feature.modifiers, &feature.kind, None, random, 0, pos);
+        world.run_modifiers(
+            &feature.modifiers,
+            &feature.kind,
+            BiomeFilter::default(),
+            random,
+            0,
+            pos,
+        );
     }
 
     /// Places the features of the 3x3 chunks around `chunk` into its `blocks` (`min_y` is the
@@ -2846,8 +3294,20 @@ impl Features {
         blocks: &mut [u16],
         host: &dyn Host,
     ) -> Vec<([i32; 3], super::decorate::DecoratedBlockEntity)> {
-        let mut overlay = FxMap::default();
-        self.apply_with_overlay(seed, chunk, min_y, depth, blocks, host, None, &mut overlay)
+        let mut overlay = OverlayMap::default();
+        let mut tile = None;
+        self.apply_with_overlay(
+            seed,
+            chunk,
+            min_y,
+            depth,
+            blocks,
+            host,
+            None,
+            &mut overlay,
+            &mut tile,
+            true,
+        )
     }
 
     /// Like [`Self::apply`], sharing a caller-owned `overlay` of neighbor-chunk writes across
@@ -2863,25 +3323,26 @@ impl Features {
         blocks: &mut [u16],
         host: &dyn Host,
         frozen: Option<&WorldgenHeights>,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
+        tile: &mut Option<Tile>,
+        propagate: bool,
     ) -> Vec<([i32; 3], super::decorate::DecoratedBlockEntity)> {
-        // Pre-collect the union of biomes present in the 3×3 neighborhood so biome-restricted
-        // entries that cannot match anywhere nearby are skipped in O(1) without RNG/heightmap work.
-        let mut nearby_biomes: Option<HashSet<String>> = None;
-        let mut all_known = true;
+        // The biome-name sets of the 3×3 neighborhood, shared `Arc`s from the host, so
+        // biome-restricted entries that cannot match anywhere nearby are skipped without RNG or
+        // heightmap work. Keep the sets instead of cloning all names into one union set per step.
+        let mut nearby_biomes: Option<Vec<Arc<FxSet<String>>>> = Some(Vec::with_capacity(9));
         for oz in chunk.1 - 1..=chunk.1 + 1 {
             for ox in chunk.0 - 1..=chunk.0 + 1 {
                 if let Some(set) = host.chunk_biomes(ox, oz) {
-                    nearby_biomes
-                        .get_or_insert_with(HashSet::new)
-                        .extend(set.iter().cloned());
+                    if let Some(sets) = nearby_biomes.as_mut() {
+                        sets.push(set);
+                    }
                 } else {
-                    all_known = false;
+                    nearby_biomes = None;
                     break;
                 }
             }
-            if !all_known {
-                nearby_biomes = None;
+            if nearby_biomes.is_none() {
                 break;
             }
         }
@@ -2889,24 +3350,37 @@ impl Features {
             .entries
             .iter()
             .filter(|entry| match (&entry.biomes, &nearby_biomes) {
-                (Some(req), Some(present)) => !req.is_disjoint(present),
+                (Some(req), Some(sets)) => sets.iter().any(|set| !req.is_disjoint(set)),
                 _ => true,
             })
             .collect();
         if active_entries.is_empty() {
             return Vec::new();
         }
-        let mut scratch = Scratch {
-            tile: Some(Tile::new(chunk, min_y, depth)),
-            ..Scratch::default()
-        };
+        // The top-layer step (`freeze_top_layer`) only reads and writes its own chunk, so it never
+        // touches the neighbour tile: skip the 1.77 MB fill and the overlay copy for it.
+        let needs_tile = self.step != TOP_LAYER_MODIFICATION_STEP
+            || active_entries
+                .iter()
+                .any(|entry| !matches!(&*entry.kind, Kind::FreezeTopLayer));
+        // Keep one dense tile for the whole chunk generation: every feature write stays valid
+        // across steps, while cells no feature has written yet still read raw neighbour terrain
+        // from the host. Only the small presence bitmap is zeroed per chunk; the value buffer is
+        // reused with stale entries ignored.
+        let fresh_tile = needs_tile && tile.is_none();
+        if fresh_tile {
+            *tile = Some(Tile::new(chunk, min_y, depth));
+        }
+        let tile_ref = if needs_tile { tile.as_ref() } else { None };
         // Earlier steps' cross-chunk writes live in `overlay`; `block_at` reads only the tile, so
-        // copy them in once per step.
-        if let Some(tile) = scratch.tile.as_ref() {
-            for (&pos, &state) in overlay.iter() {
+        // copy them in. (Probing the overlay lazily on every tile miss was slower: the first read
+        // of every raw neighbour cell paid a hash probe.)
+        if fresh_tile && let Some(tile) = tile_ref {
+            for (pos, state) in overlay.iter() {
                 tile.set(pos[0], pos[1], pos[2], state);
             }
         }
+        let mut scratch = Scratch::default();
         if self.step == VEGETAL_DECORATION_STEP {
             // Every origin starts from the same pre-step state: copies of the chunk's blocks and
             // one shared overlay. The overlay is not cloned per origin (42k entries) any more —
@@ -2914,17 +3388,30 @@ impl Features {
             // origin's cross-chunk writes go to `local` so no origin can observe another's work.
             let base_blocks = blocks.to_vec();
             let mut merged_blocks = base_blocks.clone();
-            let mut merged_overlay: FxMap<[i32; 3], u16> = FxMap::default();
+            // Ordered writes; applying them after the origin loop gives the same last-write-wins
+            // result as a map, without hashing every write twice.
+            let mut merged_overlay: Vec<(u64, u16)> = MERGED_OVERLAY_POOL.with(|cell| {
+                let mut v = cell.take();
+                v.clear();
+                v
+            });
             scratch.layering = true;
-            scratch.local = Some(FxMap::default());
+            scratch.local = Some(OverlayMap::default());
             scratch.track_writes = true;
             for (ox, oz) in replay_order(chunk) {
                 scratch.writes.clear();
                 if let Some(local) = scratch.local.as_mut() {
                     local.clear();
                 }
+                let origin_biomes = nearby_biomes.as_ref().and_then(|sets| {
+                    let idx = (oz - (chunk.1 - 1)) as usize * 3 + (ox - (chunk.0 - 1)) as usize;
+                    sets.get(idx)
+                });
                 for &entry in &active_entries {
                     if entry.local_only && (ox, oz) != chunk {
+                        continue;
+                    }
+                    if !entry_active_for_origin(entry, origin_biomes) {
                         continue;
                     }
                     let mut random =
@@ -2941,6 +3428,7 @@ impl Features {
                         scratch: &mut scratch,
                         climates: &self.climates,
                         overlay,
+                        tile: tile_ref,
                     };
                     world.run(entry, &mut random, 0, [ox * 16, min_y, oz * 16]);
                 }
@@ -2948,19 +3436,25 @@ impl Features {
                     merged_blocks[idx] = blocks[idx];
                     blocks[idx] = base_blocks[idx];
                 }
-                if let Some(tile) = scratch.tile.as_ref() {
-                    // Final value of every layered cell, then put the cells back.
-                    for &(at, _, pos) in &scratch.undo {
-                        merged_overlay.insert(pos, tile.blocks[at].get());
+                if let Some(tile) = tile_ref {
+                    if propagate {
+                        // Final value of every layered cell, then put the cells back.
+                        for &(at, _, key) in &scratch.undo {
+                            merged_overlay.push((key, tile.value_at(at)));
+                        }
                     }
                     for &(at, previous, _) in scratch.undo.iter().rev() {
-                        tile.blocks[at].set(previous);
+                        if previous == TILE_EMPTY {
+                            tile.clear_present(at);
+                        } else {
+                            tile.set_value(at, previous);
+                        }
                     }
                     scratch.undo.clear();
                 }
-                if let Some(local) = scratch.local.as_mut() {
-                    for (pos, state) in local.drain() {
-                        merged_overlay.insert(pos, state);
+                if propagate && let Some(local) = scratch.local.as_mut() {
+                    for (key, state) in local.drain_packed() {
+                        merged_overlay.push((key, state));
                     }
                 }
             }
@@ -2968,12 +3462,58 @@ impl Features {
             scratch.layering = false;
             scratch.local = None;
             blocks.copy_from_slice(&merged_blocks);
-            overlay.extend(merged_overlay);
+            if propagate {
+                overlay.reserve(merged_overlay.len());
+                for (key, state) in merged_overlay.drain(..) {
+                    overlay.insert_packed(key, state);
+                }
+            } else {
+                merged_overlay.clear();
+            }
+            MERGED_OVERLAY_POOL.with(|cell| *cell.borrow_mut() = merged_overlay);
         } else {
             scratch.track_writes = false;
+            // Lakes/geodes (step 1) and underground decoration (step 7) read blocks written by
+            // earlier origins in the same step, so their origin outputs are context-dependent and
+            // are recomputed. Local modifications and the structure steps only depend on raw
+            // terrain and the origin seed, so their writes replay exactly across target chunks.
+            let cacheable = matches!(
+                self.step,
+                LOCAL_MODIFICATIONS_STEP | UNDERGROUND_STRUCTURES_STEP | SURFACE_STRUCTURES_STEP
+            ) && !active_entries.iter().any(|entry| entry.local_only);
             for (ox, oz) in replay_order(chunk) {
+                if cacheable && let Some(cached) = host.origin_cache_get(self.step, (ox, oz)) {
+                    let mut world = World {
+                        seed,
+                        chunk,
+                        origin: (ox, oz),
+                        min_y,
+                        depth,
+                        blocks: &mut *blocks,
+                        host,
+                        frozen,
+                        scratch: &mut scratch,
+                        climates: &self.climates,
+                        overlay,
+                        tile: tile_ref,
+                    };
+                    world.replay_origin(&cached);
+                    continue;
+                }
+                if cacheable {
+                    scratch.capture_writes.clear();
+                    scratch.capture_entities.clear();
+                    scratch.capturing = true;
+                }
+                let origin_biomes = nearby_biomes.as_ref().and_then(|sets| {
+                    let idx = (oz - (chunk.1 - 1)) as usize * 3 + (ox - (chunk.0 - 1)) as usize;
+                    sets.get(idx)
+                });
                 for &entry in &active_entries {
                     if entry.local_only && (ox, oz) != chunk {
+                        continue;
+                    }
+                    if !entry_active_for_origin(entry, origin_biomes) {
                         continue;
                     }
                     let mut random =
@@ -2990,8 +3530,17 @@ impl Features {
                         scratch: &mut scratch,
                         climates: &self.climates,
                         overlay,
+                        tile: tile_ref,
                     };
                     world.run(entry, &mut random, 0, [ox * 16, min_y, oz * 16]);
+                }
+                if cacheable {
+                    scratch.capturing = false;
+                    let output = Arc::new(OriginOutput {
+                        writes: std::mem::take(&mut scratch.capture_writes).into_boxed_slice(),
+                        entities: std::mem::take(&mut scratch.capture_entities).into_boxed_slice(),
+                    });
+                    host.origin_cache_put(self.step, (ox, oz), output);
                 }
             }
         }
@@ -3012,65 +3561,131 @@ fn replay_order(chunk: (i32, i32)) -> impl Iterator<Item = (i32, i32)> {
 
 /// "Not cached" marker for [`Tile`]; `u16::MAX` is not a block state (see `blocks::state`).
 const TILE_EMPTY: u16 = u16::MAX;
+/// Width of the dense tile in blocks (centred on the 3×3 chunk area: ±16).
+const TILE_WIDTH: i32 = 48;
 
 thread_local! {
-    /// The last tile's cells, so a step refills one buffer instead of allocating megabytes.
-    static SPARE_TILE: std::cell::Cell<Vec<std::cell::Cell<u16>>> =
+    /// The last tile's value cells, reused across chunks. Stale values are ignored while the
+    /// presence bit is clear, so the buffer does not need clearing.
+    static SPARE_TILE_VALUES: std::cell::Cell<Vec<std::cell::Cell<u16>>> =
         const { std::cell::Cell::new(Vec::new()) };
+    /// The last tile's presence bitmap words, zeroed when a new tile is created.
+    static SPARE_TILE_PRESENT: std::cell::Cell<Vec<std::cell::Cell<u64>>> =
+        const { std::cell::Cell::new(Vec::new()) };
+    /// Reusable buffer for the vegetation step's ordered cross-chunk writes.
+    static MERGED_OVERLAY_POOL: std::cell::RefCell<Vec<(u64, u16)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Drop for Tile {
     fn drop(&mut self) {
-        SPARE_TILE.set(std::mem::take(&mut self.blocks));
+        SPARE_TILE_VALUES.set(std::mem::take(&mut self.values));
+        SPARE_TILE_PRESENT.set(std::mem::take(&mut self.present));
     }
 }
 
-/// Dense 3×3-chunk cache of the blocks a feature step reads and writes.
+/// Dense 3×3-chunk write buffer of the feature steps.
 ///
 /// Features read the neighbours' terrain for every candidate block of every vein, and the
 /// cross-chunk writes they make there must be visible to later reads. Keeping that state in the
-/// `FxMap` overlay meant one hash probe (plus a rehash every few thousand writes) per block; a
-/// dense tile turns those into one array load and keeps the whole working set in one allocation.
-/// Cells are filled lazily from the host on the first read, so the tile starts empty and costs
-/// nothing for chunks whose features stay inside their own chunk.
-struct Tile {
+/// `FxMap` overlay meant one hash probe (plus a rehash every few thousand writes) per block.
+/// The dense tile instead keeps a small presence bitmap (one bit per cell) plus the written
+/// values: raw neighbour terrain cells stay absent and are read from the host, so a read does not
+/// touch the sparse 1.77 MB value array unless a feature wrote that cell, and the value array's
+/// stale data never needs clearing between chunks.
+pub(super) struct Tile {
     x0: i32,
     z0: i32,
     min_y: i32,
     depth: i32,
-    blocks: Vec<std::cell::Cell<u16>>,
+    /// One bit per cell: `0` = read raw neighbour terrain from the host, `1` = `values[cell]`.
+    present: Vec<std::cell::Cell<u64>>,
+    /// Written states indexed like `blocks`; only cells with their `present` bit set are read.
+    values: Vec<std::cell::Cell<u16>>,
 }
 
 impl Tile {
     fn new(chunk: (i32, i32), min_y: i32, depth: i32) -> Self {
-        let mut blocks = SPARE_TILE.take();
-        blocks.clear();
-        blocks.resize(48 * 48 * depth as usize, std::cell::Cell::new(TILE_EMPTY));
+        let cells = (TILE_WIDTH as usize) * (TILE_WIDTH as usize) * (depth as usize);
+        let mut values = SPARE_TILE_VALUES.take();
+        if values.len() < cells {
+            values.resize(cells, std::cell::Cell::new(0));
+        } else {
+            values.truncate(cells);
+        }
+        let mut present = SPARE_TILE_PRESENT.take();
+        present.clear();
+        present.resize(cells.div_ceil(64), std::cell::Cell::new(0));
         Self {
             x0: (chunk.0 - 1) * 16,
             z0: (chunk.1 - 1) * 16,
             min_y,
             depth,
-            blocks,
+            present,
+            values,
         }
     }
 
     #[inline]
     fn index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
-        let lx = x - self.x0;
-        let lz = z - self.z0;
-        let ly = y - self.min_y;
-        if (0..48).contains(&lx) && (0..48).contains(&lz) && (0..self.depth).contains(&ly) {
-            Some((ly as usize * 48 + lz as usize) * 48 + lx as usize)
+        let lx = (x - self.x0) as u32;
+        let lz = (z - self.z0) as u32;
+        let ly = (y - self.min_y) as u32;
+        if lx < TILE_WIDTH as u32 && lz < TILE_WIDTH as u32 && ly < self.depth as u32 {
+            // x-y-z row-major: z is contiguous, y has a 96 B stride and x a slice of y*96 B,
+            // so sphere rows and vertical scans stay compact and prefetchable.
+            Some(
+                (lx as usize * self.depth as usize + ly as usize) * TILE_WIDTH as usize
+                    + lz as usize,
+            )
         } else {
             None
         }
     }
 
+    #[inline(always)]
+    fn is_present(&self, at: usize) -> bool {
+        // SAFETY: `at` comes from `index`; `present` has one word per 64 of `cells`.
+        let word = unsafe { self.present.get_unchecked(at >> 6) }.get();
+        (word >> (at & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn set_present(&self, at: usize) {
+        // SAFETY: `at` comes from `index`.
+        let word = unsafe { self.present.get_unchecked(at >> 6) };
+        word.set(word.get() | (1u64 << (at & 63)));
+    }
+
+    #[inline(always)]
+    fn clear_present(&self, at: usize) {
+        // SAFETY: `at` comes from `index` or a previous `set_world_block` write.
+        let word = unsafe { self.present.get_unchecked(at >> 6) };
+        word.set(word.get() & !(1u64 << (at & 63)));
+    }
+
+    #[inline(always)]
+    fn value_at(&self, at: usize) -> u16 {
+        // SAFETY: `at` comes from `index`; callers check the presence bit where required.
+        unsafe { self.values.get_unchecked(at).get() }
+    }
+
+    #[inline(always)]
+    fn set_value(&self, at: usize, state: u16) {
+        // SAFETY: `at` comes from `index`.
+        unsafe { self.values.get_unchecked(at) }.set(state);
+    }
+
+    #[inline(always)]
+    fn set_at(&self, at: usize, state: u16) {
+        self.set_value(at, state);
+        self.set_present(at);
+    }
+
     #[inline]
     fn set(&self, x: i32, y: i32, z: i32, state: u16) {
         if let Some(index) = self.index(x, y, z) {
-            self.blocks[index].set(state);
+            self.set_at(index, state);
         }
     }
 }
@@ -3088,19 +3703,51 @@ struct Scratch {
     geode_noise: Option<Arc<ferrite_worldgen::noise::NormalNoise>>,
     /// Block entities emitted by features placed inside this chunk (e.g. dungeon spawners/chests).
     block_entities: Vec<([i32; 3], super::decorate::DecoratedBlockEntity)>,
-    /// Dense cache of the 3×3 chunks around the target, shared by every origin replay of the
-    /// step (see [`Tile`]).
-    tile: Option<Tile>,
     /// While the vegetation step runs, each origin's cross-chunk writes land here instead of the
     /// shared overlay, so one origin cannot see another's placement (the per-origin overlay
     /// clones this replaces). Cleared between origins.
-    local: Option<FxMap<[i32; 3], u16>>,
+    local: Option<OverlayMap>,
     /// Tile cells written by the running origin while `layering`: `(cell, previous, position)`,
     /// in write order. Undone at the end of the origin so the next one starts from the step's
     /// state without a second dense array or a per-read hash probe.
-    undo: Vec<(usize, u16, [i32; 3])>,
+    undo: Vec<(usize, u16, u64)>,
     /// `true` while writes go to `local` / the tile's undo layer.
     layering: bool,
+    /// Last raw neighbour chunk looked up through [`Host::raw_chunk`] (see [`RawChunk`]).
+    raw_chunk: std::cell::Cell<Option<RawChunk>>,
+    /// While recording one origin on a cache miss, every attempted write in execution order.
+    capturing: bool,
+    capture_writes: Vec<OriginWrite>,
+    capture_entities: Vec<([i32; 3], super::decorate::DecoratedBlockEntity)>,
+}
+
+/// Cached raw neighbour chunk for [`World::host_block`]: the chunk coordinates and a pointer into
+/// the host-owned block slice. [`Host::raw_chunk`] keeps the slice valid while the host is alive.
+#[derive(Clone, Copy)]
+struct RawChunk {
+    chunk: (i32, i32),
+    ptr: *const u16,
+    len: usize,
+    min_y: i32,
+    air: u16,
+}
+
+impl RawChunk {
+    #[inline]
+    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let layer = y - self.min_y;
+        if layer < 0 {
+            return None;
+        }
+        let column = (((z & 15) << 4) | (x & 15)) as usize;
+        let index = layer as usize * 256 + column;
+        if index < self.len {
+            // SAFETY: bounds checked above; the host keeps the slice valid while it is alive.
+            Some(unsafe { *self.ptr.add(index) })
+        } else {
+            Some(self.air)
+        }
+    }
 }
 
 struct World<'a> {
@@ -3116,8 +3763,9 @@ struct World<'a> {
     /// [`WorldgenHeights`]). `None` keeps the old live scan for dimensions that do not pass them.
     frozen: Option<&'a WorldgenHeights>,
     scratch: &'a mut Scratch,
-    climates: &'a HashMap<String, BiomeClimate>,
-    overlay: &'a mut FxMap<[i32; 3], u16>,
+    climates: &'a FxMap<String, BiomeClimate>,
+    overlay: &'a mut OverlayMap,
+    tile: Option<&'a Tile>,
 }
 
 fn temperature_noise() -> &'static ferrite_worldgen::noise::SimplexNoise {
@@ -3191,13 +3839,156 @@ fn biome_info_noise() -> &'static ferrite_worldgen::noise::SimplexNoise {
     })
 }
 
+/// Applies vanilla's `OreFeature` pair pruning to the SoA `[xs | ys | zs | rs]` rows.
+/// SAFETY: `ptr` must point to `4 * size` initialized `f64` values.
+unsafe fn prune_ore_pairs_scalar(ptr: *mut f64, size: usize) {
+    let xs = ptr;
+    let ys = unsafe { ptr.add(size) };
+    let zs = unsafe { ptr.add(2 * size) };
+    let rs = unsafe { ptr.add(3 * size) };
+    for i1 in 0..size.saturating_sub(1) {
+        // SAFETY: `i1 < size`.
+        let r1 = unsafe { *rs.add(i1) };
+        if r1 <= 0.0 {
+            continue;
+        }
+        let (x1, y1, z1) = unsafe { (*xs.add(i1), *ys.add(i1), *zs.add(i1)) };
+        for i2 in i1 + 1..size {
+            // SAFETY: `i1 < i2 < size`.
+            let r2 = unsafe { *rs.add(i2) };
+            if r2 <= 0.0 {
+                continue;
+            }
+            let dr = r1 - r2;
+            let dx = x1 - unsafe { *xs.add(i2) };
+            let dy = y1 - unsafe { *ys.add(i2) };
+            let dz = z1 - unsafe { *zs.add(i2) };
+            if dr * dr > dx * dx + dy * dy + dz * dz {
+                if dr > 0.0 {
+                    // SAFETY: `i2 < size`.
+                    unsafe { *rs.add(i2) = -1.0 };
+                } else {
+                    // SAFETY: `i1 < size`.
+                    unsafe { *rs.add(i1) = -1.0 };
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn prune_ore_pairs_avx2(ptr: *mut f64, size: usize) {
+    use std::arch::x86_64::*;
+    let xs = ptr;
+    let ys = unsafe { ptr.add(size) };
+    let zs = unsafe { ptr.add(2 * size) };
+    let rs = unsafe { ptr.add(3 * size) };
+    let zero = _mm256_setzero_pd();
+    for i1 in 0..size.saturating_sub(1) {
+        // SAFETY: `i1 < size`.
+        let r1 = unsafe { *rs.add(i1) };
+        if r1 <= 0.0 {
+            continue;
+        }
+        let x1 = unsafe { *xs.add(i1) };
+        let y1 = unsafe { *ys.add(i1) };
+        let z1 = unsafe { *zs.add(i1) };
+        let vr1 = _mm256_set1_pd(r1);
+        let vx1 = _mm256_set1_pd(x1);
+        let vy1 = _mm256_set1_pd(y1);
+        let vz1 = _mm256_set1_pd(z1);
+        let mut i2 = i1 + 1;
+        let mut killed = false;
+        while i2 + 4 <= size {
+            // SAFETY: `i2 + 4 <= size` and each row has `size` elements.
+            let (x2, y2, z2, r2) = unsafe {
+                (
+                    _mm256_loadu_pd(xs.add(i2)),
+                    _mm256_loadu_pd(ys.add(i2)),
+                    _mm256_loadu_pd(zs.add(i2)),
+                    _mm256_loadu_pd(rs.add(i2)),
+                )
+            };
+            let active = _mm256_cmp_pd::<_CMP_GT_OQ>(r2, zero);
+            let dr = _mm256_sub_pd(vr1, r2);
+            let dx = _mm256_sub_pd(vx1, x2);
+            let dy = _mm256_sub_pd(vy1, y2);
+            let dz = _mm256_sub_pd(vz1, z2);
+            let dist = _mm256_add_pd(
+                _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dy, dy)),
+                _mm256_mul_pd(dz, dz),
+            );
+            let cond = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GT_OQ>(_mm256_mul_pd(dr, dr), dist),
+                active,
+            );
+            let dr_pos = _mm256_cmp_pd::<_CMP_GT_OQ>(dr, zero);
+            let kill2 = _mm256_and_pd(cond, dr_pos);
+            let kill1 = _mm256_andnot_pd(dr_pos, cond);
+            let k1mask = _mm256_movemask_pd(kill1) as u32;
+            if k1mask != 0 {
+                let first = k1mask.trailing_zeros();
+                let lower = if first == 0 { 0 } else { (1u32 << first) - 1 };
+                let mut k2mask = (_mm256_movemask_pd(kill2) as u32) & lower;
+                while k2mask != 0 {
+                    let lane = k2mask.trailing_zeros();
+                    k2mask &= k2mask - 1;
+                    // SAFETY: `lane < first < 4` and `i2 + lane < size`.
+                    unsafe { *rs.add(i2 + lane as usize) = -1.0 };
+                }
+                // SAFETY: `i1 < size`.
+                unsafe { *rs.add(i1) = -1.0 };
+                killed = true;
+                break;
+            }
+            let mut k2mask = _mm256_movemask_pd(kill2) as u32;
+            while k2mask != 0 {
+                let lane = k2mask.trailing_zeros();
+                k2mask &= k2mask - 1;
+                // SAFETY: `lane < 4` and `i2 + lane < size`.
+                unsafe { *rs.add(i2 + lane as usize) = -1.0 };
+            }
+            i2 += 4;
+        }
+        if killed {
+            continue;
+        }
+        while i2 < size {
+            // SAFETY: `i1 < i2 < size`.
+            let r2 = unsafe { *rs.add(i2) };
+            if r2 > 0.0 {
+                let dr = r1 - r2;
+                let dx = x1 - unsafe { *xs.add(i2) };
+                let dy = y1 - unsafe { *ys.add(i2) };
+                let dz = z1 - unsafe { *zs.add(i2) };
+                if dr * dr > dx * dx + dy * dy + dz * dz {
+                    if dr > 0.0 {
+                        // SAFETY: `i2 < size`.
+                        unsafe { *rs.add(i2) = -1.0 };
+                    } else {
+                        // SAFETY: `i1 < size`.
+                        unsafe { *rs.add(i1) = -1.0 };
+                        break;
+                    }
+                }
+            }
+            i2 += 1;
+        }
+    }
+}
+
 impl World<'_> {
     /// The depth-first walk of `FeaturePlacer.place` through the modifiers.
     fn run(&mut self, entry: &Entry, random: &mut WorldgenRandom, at: usize, pos: [i32; 3]) {
         self.run_modifiers(
             &entry.modifiers,
             &entry.kind,
-            entry.biomes.as_ref(),
+            BiomeFilter {
+                names: entry.biomes.as_ref(),
+                ids: entry.biome_ids.as_deref(),
+            },
             random,
             at,
             pos,
@@ -3208,7 +3999,7 @@ impl World<'_> {
         &mut self,
         modifiers: &[Modifier],
         kind: &Kind,
-        biomes: Option<&HashSet<String>>,
+        biomes: BiomeFilter<'_>,
         random: &mut WorldgenRandom,
         at: usize,
         pos: [i32; 3],
@@ -3378,9 +4169,17 @@ impl World<'_> {
                 self.run_modifiers(modifiers, kind, biomes, random, at + 1, [pos[0], y, pos[2]])
             }
             Modifier::Biome => {
-                let keep = match biomes {
-                    None => true,
-                    Some(set) => set.contains(&self.host.biome(pos[0], pos[1], pos[2])),
+                let keep = match (biomes.ids, biomes.names) {
+                    (Some(ids), names) => match self.host.biome_id(pos[0], pos[1], pos[2]) {
+                        Some(id) => ids.binary_search(&id).is_ok(),
+                        None => names.is_none_or(|set| {
+                            set.contains(self.host.biome(pos[0], pos[1], pos[2]).as_ref())
+                        }),
+                    },
+                    (None, None) => true,
+                    (None, Some(set)) => {
+                        set.contains(self.host.biome(pos[0], pos[1], pos[2]).as_ref())
+                    }
                 };
                 keep && self.run_modifiers(modifiers, kind, biomes, random, at + 1, pos)
             }
@@ -3601,7 +4400,7 @@ impl World<'_> {
 
     /// `CountOnEveryLayerPlacement.findOnGroundYPosition`.
     fn find_on_ground_y(&self, x: i32, start_y: i32, z: i32, target_layer: i32) -> Option<i32> {
-        let bedrock = ferrite_data::blocks::default_state("minecraft:bedrock").unwrap_or(0);
+        let bedrock = cached_state("minecraft:bedrock");
         let is_empty = |s: u16| ferrite_data::block_props::get(s).is_air || is_fluid_state(s);
         let mut layer = 0;
         let mut above = self.block_at(x, start_y, z).unwrap_or(0);
@@ -3618,101 +4417,266 @@ impl World<'_> {
         None
     }
 
+    #[inline]
     fn index(&self, x: i32, y: i32, z: i32) -> Option<usize> {
-        let (lx, lz) = (x - self.chunk.0 * 16, z - self.chunk.1 * 16);
-        let height = (self.blocks.len() / 256) as i32;
-        if !(0..16).contains(&lx)
-            || !(0..16).contains(&lz)
-            || y < self.min_y
-            || y >= self.min_y + height
-        {
-            return None;
+        let lx = (x - self.chunk.0 * 16) as u32;
+        let lz = (z - self.chunk.1 * 16) as u32;
+        let ly = (y - self.min_y) as u32;
+        let height = (self.blocks.len() >> 8) as u32;
+        if (lx | lz) < 16 && ly < height {
+            Some(ly as usize * 256 + lz as usize * 16 + lx as usize)
+        } else {
+            None
         }
-        Some((y - self.min_y) as usize * 256 + lz as usize * 16 + lx as usize)
     }
 
+    #[inline(always)]
     fn rule_matches(&self, rule: &Rule, state: u16, y: i32) -> bool {
+        match rule {
+            Rule::Tag(set) | Rule::Block(set) => {
+                let id = usize::from(state);
+                id < ferrite_data::blocks::STATE_COUNT
+                    && (unsafe { *set.get_unchecked(id >> 6) } >> (id & 63)) & 1 != 0
+            }
+            Rule::Height(min, max) => *min <= y && y <= *max,
+            _ => self.rule_matches_slow(rule, state, y),
+        }
+    }
+
+    #[inline(never)]
+    fn rule_matches_slow(&self, rule: &Rule, state: u16, y: i32) -> bool {
         match rule {
             Rule::AnyOf(rules) => rules.iter().any(|r| self.rule_matches(r, state, y)),
             Rule::AllOf(rules) => rules.iter().all(|r| self.rule_matches(r, state, y)),
             Rule::Not(inner) => !self.rule_matches(inner, state, y),
-            Rule::Tag(set) => set.get(usize::from(state)).copied().unwrap_or(false),
-            Rule::Block(target) => {
-                ferrite_data::blocks::state(state).is_some_and(|(name, _)| name == target)
+            Rule::Tag(set) | Rule::Block(set) => {
+                let id = usize::from(state);
+                id < ferrite_data::blocks::STATE_COUNT
+                    && (unsafe { *set.get_unchecked(id >> 6) } >> (id & 63)) & 1 != 0
             }
-            Rule::Height(min, max) => (*min..=*max).contains(&y),
+            Rule::Height(min, max) => *min <= y && y <= *max,
         }
     }
 
-    /// The block at a position: the chunk being written, else this origin's layered writes, else
-    /// the dense tile, else the cross-step neighbour overlay, else its neighbours' raw terrain.
+    /// The block at a position: the chunk being written, else the dense tile, else this origin's
+    /// layered writes, else the cross-step neighbour overlay, else its neighbours' raw terrain.
+    #[inline]
     fn block_at(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         if let Some(i) = self.index(x, y, z) {
-            return Some(self.blocks[i]);
+            // SAFETY: `index` returns a position inside `blocks`.
+            return Some(unsafe { *self.blocks.get_unchecked(i) });
         }
-        if let Some(tile) = self.scratch.tile.as_ref()
+        if let Some(tile) = self.tile
             && let Some(at) = tile.index(x, y, z)
         {
-            // The tile already holds the overlay (copied in at the start of the step), every
-            // write since, and this origin's layered writes, so an empty cell can only be raw
-            // neighbour terrain: no hash probe on this path.
-            let value = tile.blocks[at].get();
-            if value != TILE_EMPTY {
-                return Some(value);
+            // The tile holds the overlay (copied in at the start of the step) and every write
+            // since, including this origin's layered writes. A cell without its presence bit has
+            // no feature write, so it still reads raw neighbour terrain from the host.
+            if tile.is_present(at) {
+                return Some(tile.value_at(at));
             }
-            let state = self.host.block(x, y, z);
-            if let Some(state) = state {
-                tile.blocks[at].set(state);
+            // Most neighbour reads stay in one chunk; keep that fast path inline and leave the
+            // chunk switch / dynamic host lookup in a cold outlined function.
+            let chunk = (x >> 4, z >> 4);
+            if let Some(raw) = self.scratch.raw_chunk.get()
+                && raw.chunk == chunk
+            {
+                return raw.block(x, y, z);
             }
-            return state;
+            return self.load_outside_tile(x, y, z);
         }
+        self.load_outside_slow(x, y, z)
+    }
+
+    #[inline(never)]
+    fn load_outside_tile(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.host_block(x, y, z)
+    }
+
+    /// Raw host terrain read, caching the last neighbour chunk's block slice so a run of reads in
+    /// one chunk skips the dynamic host call and its chunk lookup.
+    #[inline]
+    fn host_block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let chunk = (x >> 4, z >> 4);
+        if let Some(raw) = self.scratch.raw_chunk.get()
+            && raw.chunk == chunk
+        {
+            return raw.block(x, y, z);
+        }
+        if let Some((blocks, min_y, air)) = self.host.raw_chunk(chunk.0, chunk.1) {
+            let raw = RawChunk {
+                chunk,
+                ptr: blocks.as_ptr(),
+                len: blocks.len(),
+                min_y,
+                air,
+            };
+            self.scratch.raw_chunk.set(Some(raw));
+            return raw.block(x, y, z);
+        }
+        self.host.block(x, y, z)
+    }
+
+    #[inline(never)]
+    fn load_outside_slow(&self, x: i32, y: i32, z: i32) -> Option<u16> {
         if let Some(local) = &self.scratch.local
+            && !local.is_empty()
             && let Some(state) = local.get(&[x, y, z])
         {
             return Some(*state);
         }
-        if let Some(state) = self.overlay.get(&[x, y, z]).copied() {
+        if !self.overlay.is_empty()
+            && let Some(state) = self.overlay.get(&[x, y, z]).copied()
+        {
             return Some(state);
         }
-        self.host.block(x, y, z)
+        self.host_block(x, y, z)
+    }
+
+    /// Replays the recorded writes of one cached feature origin on the current target chunk.
+    fn replay_origin(&mut self, output: &OriginOutput) {
+        for &write in output.writes.iter() {
+            let [x, y, z] = OverlayMap::unpack(write.key);
+            if write.direct {
+                if let Some(at) = self.index(x, y, z) {
+                    // SAFETY: `index` returns a position inside `blocks`.
+                    let slot = unsafe { self.blocks.get_unchecked_mut(at) };
+                    if *slot != write.state {
+                        *slot = write.state;
+                    }
+                }
+            } else {
+                self.set_world_block(x, y, z, write.state);
+            }
+        }
+        for (pos, entity) in output.entities.iter() {
+            if self.index(pos[0], pos[1], pos[2]).is_some() {
+                self.scratch.block_entities.push((*pos, entity.clone()));
+            }
+        }
+    }
+
+    /// A feature's direct write into its own chunk after an `index` check: it never routes to a
+    /// neighbour tile.
+    #[inline]
+    fn write_direct(&mut self, x: i32, y: i32, z: i32, state: u16) {
+        if let Some(at) = self.index(x, y, z) {
+            // SAFETY: `index` returns a position inside `blocks`.
+            let slot = unsafe { self.blocks.get_unchecked_mut(at) };
+            if *slot != state {
+                *slot = state;
+            }
+        }
+        if self.scratch.capturing {
+            self.scratch.capture_writes.push(OriginWrite {
+                key: OverlayMap::pack([x, y, z]),
+                state,
+                direct: true,
+            });
+        }
+    }
+
+    /// Records a feature block entity, including attempts outside the current target so the
+    /// cached origin can be replayed into a target chunk that contains the position.
+    fn record_block_entity(
+        &mut self,
+        pos: [i32; 3],
+        entity: super::decorate::DecoratedBlockEntity,
+    ) {
+        if self.scratch.capturing {
+            self.scratch.capture_entities.push((pos, entity.clone()));
+        }
+        if self.index(pos[0], pos[1], pos[2]).is_some() {
+            self.scratch.block_entities.push((pos, entity));
+        }
     }
 
     /// Writes a block into this chunk if inside bounds, or records it into the cross-step
     /// neighbor overlay so subsequent steps in the 3×3 neighborhood observe it.
     fn set_world_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
         if let Some(at) = self.index(x, y, z) {
-            if self.blocks[at] != state {
-                self.blocks[at] = state;
+            if self.scratch.capturing {
+                self.scratch.capture_writes.push(OriginWrite {
+                    key: OverlayMap::pack([x, y, z]),
+                    state,
+                    direct: false,
+                });
+            }
+            // SAFETY: `index` returns a position inside `blocks`.
+            let slot = unsafe { self.blocks.get_unchecked_mut(at) };
+            if *slot != state {
+                *slot = state;
                 if self.scratch.track_writes {
                     self.scratch.writes.push(at);
                 }
             }
         } else if y >= self.min_y && y < self.min_y + self.depth {
             if self.scratch.layering {
+                let tile = self.tile;
                 let scratch = &mut *self.scratch;
-                match scratch
-                    .tile
-                    .as_ref()
-                    .and_then(|t| t.index(x, y, z).map(|i| (t, i)))
-                {
+                match tile.and_then(|t| t.index(x, y, z).map(|i| (t, i))) {
                     Some((tile, at)) => {
+                        if scratch.capturing {
+                            scratch.capture_writes.push(OriginWrite {
+                                key: OverlayMap::pack([x, y, z]),
+                                state,
+                                direct: false,
+                            });
+                        }
                         // Layer the write in the tile itself; `undo` restores the cell when the
-                        // origin ends (see `apply_with_overlay`).
-                        scratch.undo.push((at, tile.blocks[at].get(), [x, y, z]));
-                        tile.blocks[at].set(state);
+                        // origin ends (see `apply_with_overlay`). `TILE_EMPTY` records that the
+                        // cell had no feature value and goes back to raw neighbour terrain.
+                        let previous = if tile.is_present(at) {
+                            tile.value_at(at)
+                        } else {
+                            TILE_EMPTY
+                        };
+                        if previous != state {
+                            scratch
+                                .undo
+                                .push((at, previous, OverlayMap::pack([x, y, z])));
+                            tile.set_at(at, state);
+                        }
                     }
                     None => {
+                        if scratch.capturing {
+                            scratch.capture_writes.push(OriginWrite {
+                                key: OverlayMap::pack([x, y, z]),
+                                state,
+                                direct: false,
+                            });
+                        }
                         scratch
                             .local
-                            .get_or_insert_with(FxMap::default)
+                            .get_or_insert_with(OverlayMap::default)
                             .insert([x, y, z], state);
                     }
                 }
-            } else {
-                self.overlay.insert([x, y, z], state);
-                if let Some(tile) = self.scratch.tile.as_ref() {
-                    tile.set(x, y, z, state);
+            } else if let Some(tile) = self.tile
+                && let Some(at) = tile.index(x, y, z)
+            {
+                if self.scratch.capturing {
+                    self.scratch.capture_writes.push(OriginWrite {
+                        key: OverlayMap::pack([x, y, z]),
+                        state,
+                        direct: false,
+                    });
                 }
+                if tile.is_present(at) && tile.value_at(at) == state {
+                    return;
+                }
+                // The persistent tile is the authoritative copy for every position it covers,
+                // so later steps read the write from the cell without an overlay hash insert.
+                tile.set_at(at, state);
+            } else {
+                if self.scratch.capturing {
+                    self.scratch.capture_writes.push(OriginWrite {
+                        key: OverlayMap::pack([x, y, z]),
+                        state,
+                        direct: false,
+                    });
+                }
+                self.overlay.insert([x, y, z], state);
             }
         }
     }
@@ -3723,17 +4687,18 @@ impl World<'_> {
             .map(|(name, _)| name)
     }
 
+    #[inline]
     fn is_air(&self, x: i32, y: i32, z: i32) -> bool {
         self.block_at(x, y, z)
             .is_some_and(|state| ferrite_data::block_props::get(state).is_air)
     }
 
     /// The block ids of `FEATURES_CANNOT_REPLACE`, read once.
-    fn cannot_replace() -> &'static HashSet<String> {
-        static SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    fn cannot_replace() -> &'static FxSet<String> {
+        static SET: std::sync::OnceLock<FxSet<String>> = std::sync::OnceLock::new();
         SET.get_or_init(|| {
             crate::game::block_tags::members("minecraft:features_cannot_replace")
-                .map(|set| (*set).clone())
+                .map(|set| set.iter().cloned().collect())
                 .unwrap_or_default()
         })
     }
@@ -3762,9 +4727,8 @@ impl World<'_> {
             below,
             [west, east, north, south],
             Self::cannot_replace(),
-        ) && let Some(at) = self.index(x, y, z)
-        {
-            self.blocks[at] = spring.state;
+        ) {
+            self.write_direct(x, y, z, spring.state);
         }
     }
 
@@ -3837,8 +4801,7 @@ impl World<'_> {
                     .unwrap_or(self.min_y + self.depth - 1);
                 for y in (self.min_y..=top).rev() {
                     if self
-                        .host
-                        .block(x, y, z)
+                        .host_block(x, y, z)
                         .is_some_and(|s| !ferrite_data::block_props::get(s).is_air)
                     {
                         return y + 1;
@@ -3915,10 +4878,10 @@ impl World<'_> {
     }
 
     fn tag_has(tag: &'static str, state: u16) -> bool {
-        let Some((name, _)) = ferrite_data::blocks::state(state) else {
-            return false;
-        };
-        crate::game::block_tags::members(tag).is_some_and(|set| set.contains(name))
+        tag_state_bitmap(tag)
+            .get(usize::from(state))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Vanilla `BlockState.canSurvive` for the vegetation blocks placed in `vegetal_decoration`.
@@ -4063,28 +5026,13 @@ impl World<'_> {
     }
 
     fn test(&self, predicate: &Predicate, pos: [i32; 3]) -> bool {
-        let name_at = |by: &[i32; 3]| {
-            self.block_at(pos[0] + by[0], pos[1] + by[1], pos[2] + by[2])
-                .and_then(ferrite_data::blocks::state)
-                .map(|(name, _)| name)
-        };
         match predicate {
             Predicate::True => true,
-            Predicate::Blocks(set, by) => name_at(by).is_some_and(|n| set.contains(n)),
-            Predicate::BlockTag(set, by) => self
+            Predicate::Blocks(set, by)
+            | Predicate::BlockTag(set, by)
+            | Predicate::Fluids(set, by) => self
                 .block_at(pos[0] + by[0], pos[1] + by[1], pos[2] + by[2])
                 .is_some_and(|s| set.get(usize::from(s)).copied().unwrap_or(false)),
-            Predicate::Fluids(set, by) => name_at(by).is_some_and(|n| set.contains(n)),
-            Predicate::Solid(by) => name_at(by).is_some_and(|n| {
-                !matches!(
-                    n,
-                    "minecraft:air"
-                        | "minecraft:cave_air"
-                        | "minecraft:void_air"
-                        | "minecraft:water"
-                        | "minecraft:lava"
-                )
-            }),
             Predicate::InsideWorldBounds(by) => {
                 let y = pos[1] + by[1];
                 y >= self.min_y && y < self.min_y + self.depth
@@ -4398,20 +5346,49 @@ impl World<'_> {
                     continue;
                 }
                 let mut cur = [origin[0] + dx, origin[1], origin[2] + dz];
+                let (col_x, col_z) = (cur[0], cur[2]);
+                let (chunk_x0, chunk_z0) = (self.chunk.0 * 16, self.chunk.1 * 16);
+                let lx = col_x - chunk_x0;
+                let lz = col_z - chunk_z0;
+                let in_chunk_col = ((lx | lz) as u32) < 16;
+                let col = if in_chunk_col {
+                    lz as usize * 16 + lx as usize
+                } else {
+                    0
+                };
+                let height_layers = (self.blocks.len() >> 8) as i32;
+                let air = |this: &Self, y: i32| -> bool {
+                    let ly = y - this.min_y;
+                    if in_chunk_col && ly >= 0 && ly < height_layers {
+                        // SAFETY: the column is inside this chunk and `ly < height_layers`.
+                        let state = unsafe { *this.blocks.get_unchecked(ly as usize * 256 + col) };
+                        ferrite_data::block_props::get(state).is_air
+                    } else {
+                        this.is_air(col_x, y, col_z)
+                    }
+                };
                 let mut steps = 0;
-                while steps < patch.vertical_range && self.is_air(cur[0], cur[1], cur[2]) {
+                while steps < patch.vertical_range && air(self, cur[1]) {
                     cur[1] += dir;
                     steps += 1;
                 }
                 steps = 0;
-                while steps < patch.vertical_range && !self.is_air(cur[0], cur[1], cur[2]) {
+                let mut cur_is_air = false;
+                while steps < patch.vertical_range {
+                    if air(self, cur[1]) {
+                        cur_is_air = true;
+                        break;
+                    }
                     cur[1] += opp;
                     steps += 1;
                 }
-                let below = [cur[0], cur[1] + dir, cur[2]];
-                if !self.is_air(cur[0], cur[1], cur[2]) {
+                if !cur_is_air && steps >= patch.vertical_range {
+                    cur_is_air = air(self, cur[1]);
+                }
+                if !cur_is_air {
                     continue;
                 }
+                let below = [cur[0], cur[1] + dir, cur[2]];
                 let sturdy = self
                     .block_at(below[0], below[1], below[2])
                     .is_some_and(|s| ferrite_data::block_props::get(s).full_collision);
@@ -4434,8 +5411,7 @@ impl World<'_> {
                     let Some(existing) = self.block_at(gpos[0], gpos[1], gpos[2]) else {
                         break;
                     };
-                    let same_block = ferrite_data::blocks::state(gstate).map(|(n, _)| n)
-                        == ferrite_data::blocks::state(existing).map(|(n, _)| n);
+                    let same_block = ferrite_data::blocks::same_block(gstate, existing);
                     if same_block {
                         if i == 0 {
                             placed_any = true;
@@ -4475,7 +5451,7 @@ impl World<'_> {
                     enclosed.push(pos);
                 }
             }
-            let water = ferrite_data::blocks::default_state("minecraft:water").unwrap_or(0);
+            let water = cached_state("minecraft:water");
             for &pos in &enclosed {
                 self.set_world_block(pos[0], pos[1], pos[2], water);
             }
@@ -4495,7 +5471,7 @@ impl World<'_> {
                 let placed = self.run_modifiers(
                     &patch.vegetation_feature.modifiers,
                     &patch.vegetation_feature.kind,
-                    None,
+                    BiomeFilter::default(),
                     random,
                     0,
                     veg_pos,
@@ -4691,7 +5667,14 @@ impl World<'_> {
 
     /// One placed feature of a `coral_tree`/`coral_claw` config (`PlacedFeature.place`).
     fn place_sub(&mut self, sub: &SubPlaced, random: &mut WorldgenRandom, pos: [i32; 3]) -> bool {
-        self.run_modifiers(&sub.modifiers, &sub.kind, None, random, 0, pos)
+        self.run_modifiers(
+            &sub.modifiers,
+            &sub.kind,
+            BiomeFilter::default(),
+            random,
+            0,
+            pos,
+        )
     }
 
     /// `CoralTreeFeature.place`.
@@ -4923,10 +5906,10 @@ impl World<'_> {
         if origin[1] > SEA_LEVEL - 1 {
             return;
         }
-        let water = ferrite_data::blocks::default_state("minecraft:water").unwrap_or(0);
-        let packed_ice = ferrite_data::blocks::default_state("minecraft:packed_ice").unwrap_or(0);
-        let ice = ferrite_data::blocks::default_state("minecraft:ice").unwrap_or(0);
-        let blue_ice = ferrite_data::blocks::default_state("minecraft:blue_ice").unwrap_or(0);
+        let water = cached_state("minecraft:water");
+        let packed_ice = cached_state("minecraft:packed_ice");
+        let ice = cached_state("minecraft:ice");
+        let blue_ice = cached_state("minecraft:blue_ice");
         if blue_ice == 0 {
             return;
         }
@@ -4957,7 +5940,7 @@ impl World<'_> {
         if !touches_packed {
             return;
         }
-        let mut overlay: FxMap<[i32; 3], u16> = FxMap::default();
+        let mut overlay = OverlayMap::default();
         overlay.insert(origin, blue_ice);
         self.set_world_block(origin[0], origin[1], origin[2], blue_ice);
         for _ in 0..200 {
@@ -5033,17 +6016,13 @@ impl World<'_> {
                         continue;
                     }
                     let p_up = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
-                    if self.test(&spike.can_replace, p_up)
-                        && let Some(at) = self.index(p_up[0], p_up[1], p_up[2])
-                    {
-                        self.blocks[at] = spike.state;
+                    if self.test(&spike.can_replace, p_up) {
+                        self.write_direct(p_up[0], p_up[1], p_up[2], spike.state);
                     }
                     if dy != 0 && rad > 1 {
                         let p_dn = [origin[0] + dx, origin[1] - dy, origin[2] + dz];
-                        if self.test(&spike.can_replace, p_dn)
-                            && let Some(at) = self.index(p_dn[0], p_dn[1], p_dn[2])
-                        {
-                            self.blocks[at] = spike.state;
+                        if self.test(&spike.can_replace, p_dn) {
+                            self.write_direct(p_dn[0], p_dn[1], p_dn[2], spike.state);
                         }
                     }
                 }
@@ -5068,9 +6047,7 @@ impl World<'_> {
                     if !self.test(&spike.can_replace, p) && st != spike.state {
                         break;
                     }
-                    if let Some(at) = self.index(p[0], p[1], p[2]) {
-                        self.blocks[at] = spike.state;
-                    }
+                    self.write_direct(p[0], p[1], p[2], spike.state);
                     y -= 1;
                     steps -= 1;
                     if steps <= 0 {
@@ -5126,11 +6103,11 @@ impl World<'_> {
         if !(1..=5).contains(&openings) {
             return;
         }
-        let cave_air = ferrite_data::blocks::default_state("minecraft:cave_air").unwrap_or(0);
-        let cobble = ferrite_data::blocks::default_state("minecraft:cobblestone").unwrap_or(0);
-        let mossy = ferrite_data::blocks::default_state("minecraft:mossy_cobblestone").unwrap_or(0);
-        let chest = ferrite_data::blocks::default_state("minecraft:chest").unwrap_or(0);
-        let spawner = ferrite_data::blocks::default_state("minecraft:spawner").unwrap_or(0);
+        let cave_air = cached_state("minecraft:cave_air");
+        let cobble = cached_state("minecraft:cobblestone");
+        let mossy = cached_state("minecraft:mossy_cobblestone");
+        let chest = cached_state("minecraft:chest");
+        let spawner = cached_state("minecraft:spawner");
         let cannot_replace = |s: u16| Self::tag_has("minecraft:features_cannot_replace", s);
 
         for dx in min_x..=max_x {
@@ -5172,15 +6149,13 @@ impl World<'_> {
                     if adj_solid == 1 {
                         let loot_seed = random.next_i64();
                         self.set_world_block(cx, cy, cz, chest);
-                        if self.index(cx, cy, cz).is_some() {
-                            self.scratch.block_entities.push((
-                                [cx, cy, cz],
-                                super::decorate::DecoratedBlockEntity::LootChest {
-                                    loot_table: "minecraft:chests/simple_dungeon",
-                                    seed: loot_seed,
-                                },
-                            ));
-                        }
+                        self.record_block_entity(
+                            [cx, cy, cz],
+                            super::decorate::DecoratedBlockEntity::LootChest {
+                                loot_table: "minecraft:chests/simple_dungeon",
+                                seed: loot_seed,
+                            },
+                        );
                         break;
                     }
                 }
@@ -5197,12 +6172,10 @@ impl World<'_> {
         let at_origin = self.block_at(origin[0], origin[1], origin[2]).unwrap_or(0);
         if !cannot_replace(at_origin) {
             self.set_world_block(origin[0], origin[1], origin[2], spawner);
-            if self.index(origin[0], origin[1], origin[2]).is_some() {
-                self.scratch.block_entities.push((
-                    origin,
-                    super::decorate::DecoratedBlockEntity::MobSpawner { entity_id },
-                ));
-            }
+            self.record_block_entity(
+                origin,
+                super::decorate::DecoratedBlockEntity::MobSpawner { entity_id },
+            );
         }
     }
 
@@ -5210,8 +6183,8 @@ impl World<'_> {
     /// water to `ice`, places 1-layer `snow` on snowable surfaces, and sets `snowy=true` below.
     fn place_freeze_top_layer(&mut self, origin: [i32; 3]) {
         const SEA_LEVEL: i32 = 63;
-        let ice = ferrite_data::blocks::default_state("minecraft:ice").unwrap_or(0);
-        let snow = ferrite_data::blocks::default_state("minecraft:snow").unwrap_or(0);
+        let ice = cached_state("minecraft:ice");
+        let snow = cached_state("minecraft:snow");
         let max_y = self.min_y + self.depth - 1;
         for lx in 0..16 {
             for lz in 0..16 {
@@ -5220,7 +6193,7 @@ impl World<'_> {
                 let top_y = self.heightmap_at(HeightmapKind::MotionBlocking, wx, wz);
                 let below_y = top_y - 1;
                 let biome_name = self.host.biome(wx, top_y, wz);
-                let Some(&climate) = self.climates.get(&biome_name) else {
+                let Some(&climate) = self.climates.get(biome_name.as_ref()) else {
                     continue;
                 };
                 // shouldFreeze(level, belowPos, false)
@@ -5229,9 +6202,8 @@ impl World<'_> {
                     && biome_temperature(climate, wx, below_y, wz, SEA_LEVEL) < 0.15
                     && let Some(below_st) = self.block_at(wx, below_y, wz)
                     && is_water_source(below_st)
-                    && let Some(at) = self.index(wx, below_y, wz)
                 {
-                    self.blocks[at] = ice;
+                    self.write_direct(wx, below_y, wz, ice);
                 }
                 // shouldSnow(level, topPos)
                 if climate.has_precipitation
@@ -5244,14 +6216,11 @@ impl World<'_> {
                     if top_ok
                         && let Some(below_st) = self.block_at(wx, below_y, wz)
                         && self.snow_can_survive_on(below_st)
-                        && let Some(top_at) = self.index(wx, top_y, wz)
                     {
-                        self.blocks[top_at] = snow;
+                        self.write_direct(wx, top_y, wz, snow);
                         let snowy_below = set_property(below_st, "snowy", "true");
-                        if snowy_below != below_st
-                            && let Some(below_at) = self.index(wx, below_y, wz)
-                        {
-                            self.blocks[below_at] = snowy_below;
+                        if snowy_below != below_st {
+                            self.write_direct(wx, below_y, wz, snowy_below);
                         }
                     }
                 }
@@ -5306,9 +6275,7 @@ impl World<'_> {
                 {
                     break;
                 }
-                if let Some(at) = self.index(p[0], p[1], p[2]) {
-                    self.blocks[at] = target.state;
-                }
+                self.write_direct(p[0], p[1], p[2], target.state);
                 break;
             }
         }
@@ -5336,7 +6303,7 @@ impl World<'_> {
         random: &mut WorldgenRandom,
         origin: [i32; 3],
     ) {
-        let magma = ferrite_data::blocks::default_state("minecraft:magma_block").unwrap_or(0);
+        let magma = cached_state("minecraft:magma_block");
         if magma == 0 {
             return;
         }
@@ -5547,11 +6514,13 @@ impl World<'_> {
             for dx in -rx..=rx {
                 for dy in -ry..=ry {
                     for dz in -rz..=rz {
-                        if (dx * dx + dy * dy + dz * dz) as f32 <= rad_sq
-                            && let Some(at) =
-                                self.index(origin[0] + dx, origin[1] + dy, origin[2] + dz)
-                        {
-                            self.blocks[at] = cfg.state;
+                        if (dx * dx + dy * dy + dz * dz) as f32 <= rad_sq {
+                            self.write_direct(
+                                origin[0] + dx,
+                                origin[1] + dy,
+                                origin[2] + dz,
+                                cfg.state,
+                            );
                         }
                     }
                 }
@@ -5579,7 +6548,7 @@ impl World<'_> {
             return;
         }
         let height = random.next_i32_bound(12) + 5;
-        let podzol = ferrite_data::blocks::default_state("minecraft:podzol").unwrap_or(0);
+        let podzol = cached_state("minecraft:podzol");
         if random.next_f32() < probability && podzol != 0 {
             let rad = random.next_i32_bound(4) + 1;
             for wx in origin[0] - rad..=origin[0] + rad {
@@ -5590,15 +6559,14 @@ impl World<'_> {
                         let top = self.heightmap_at(HeightmapKind::WorldSurfaceWg, wx, wz) - 1;
                         if let Some(st) = self.block_at(wx, top, wz)
                             && Self::tag_has("minecraft:dirt", st)
-                            && let Some(at) = self.index(wx, top, wz)
                         {
-                            self.blocks[at] = podzol;
+                            self.write_direct(wx, top, wz, podzol);
                         }
                     }
                 }
             }
         }
-        let bamboo_none = ferrite_data::blocks::default_state("minecraft:bamboo").unwrap_or(0);
+        let bamboo_none = cached_state("minecraft:bamboo");
         let bamboo_large = set_property(bamboo_none, "leaves", "large");
         let bamboo_small = set_property(bamboo_none, "leaves", "small");
         let bamboo_top = set_property(bamboo_large, "stage", "1");
@@ -5611,21 +6579,13 @@ impl World<'_> {
             {
                 break;
             }
-            if let Some(at) = self.index(origin[0], y, origin[2]) {
-                self.blocks[at] = bamboo_none;
-            }
+            self.write_direct(origin[0], y, origin[2], bamboo_none);
             h = i + 1;
         }
         if h >= 3 {
-            if let Some(at) = self.index(origin[0], origin[1] + h - 1, origin[2]) {
-                self.blocks[at] = bamboo_top;
-            }
-            if let Some(at) = self.index(origin[0], origin[1] + h - 2, origin[2]) {
-                self.blocks[at] = bamboo_large;
-            }
-            if let Some(at) = self.index(origin[0], origin[1] + h - 3, origin[2]) {
-                self.blocks[at] = bamboo_small;
-            }
+            self.write_direct(origin[0], origin[1] + h - 1, origin[2], bamboo_top);
+            self.write_direct(origin[0], origin[1] + h - 2, origin[2], bamboo_large);
+            self.write_direct(origin[0], origin[1] + h - 3, origin[2], bamboo_small);
         }
     }
 
@@ -5637,7 +6597,7 @@ impl World<'_> {
         {
             return;
         }
-        let vine = ferrite_data::blocks::default_state("minecraft:vine").unwrap_or(0);
+        let vine = cached_state("minecraft:vine");
         if vine == 0 {
             return;
         }
@@ -5923,7 +6883,7 @@ impl World<'_> {
         random: &mut WorldgenRandom,
         origin: [i32; 3],
     ) {
-        let sculk = ferrite_data::blocks::default_state("minecraft:sculk").unwrap_or(0);
+        let sculk = cached_state("minecraft:sculk");
         if sculk == 0 {
             return;
         }
@@ -6347,7 +7307,7 @@ impl World<'_> {
             && self.speleo_can_place_pool(at(fy), b)
         {
             floor = Some(fy - 1);
-            let water = ferrite_data::blocks::default_state("minecraft:water").unwrap_or(0);
+            let water = cached_state("minecraft:water");
             self.set_world_block(pos[0], fy, pos[2], water);
         }
         let column_height = match (floor, ceiling) {
@@ -6409,7 +7369,7 @@ impl World<'_> {
 
     /// `LargeDripstoneFeature.place`: large dripstone stalactites/stalagmites.
     fn place_large_dripstone(&mut self, random: &mut WorldgenRandom, origin: [i32; 3]) {
-        let drip = ferrite_data::blocks::default_state("minecraft:dripstone_block").unwrap_or(0);
+        let drip = cached_state("minecraft:dripstone_block");
         if drip == 0 {
             return;
         }
@@ -6423,9 +7383,8 @@ impl World<'_> {
                         && self
                             .block_at(origin[0] + dx, origin[1] + dy, origin[2] + dz)
                             .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
-                        && let Some(at) = self.index(origin[0] + dx, origin[1] + dy, origin[2] + dz)
                     {
-                        self.blocks[at] = drip;
+                        self.write_direct(origin[0] + dx, origin[1] + dy, origin[2] + dz, drip);
                     }
                 }
             }
@@ -6436,7 +7395,7 @@ impl World<'_> {
     fn place_root_system(
         &mut self,
         cfg: &RootSystem,
-        biomes: Option<&HashSet<String>>,
+        biomes: BiomeFilter<'_>,
         random: &mut WorldgenRandom,
         origin: [i32; 3],
     ) {
@@ -6504,9 +7463,7 @@ impl World<'_> {
                     && Self::tag_has("minecraft:azalea_root_replaceable", st)
                 {
                     let root = self.sample_provider(&cfg.root_state_provider, random, [wx, y, wz]);
-                    if let Some(at) = self.index(wx, y, wz) {
-                        self.blocks[at] = root;
-                    }
+                    self.write_direct(wx, y, wz, root);
                 }
             }
         }
@@ -6526,9 +7483,7 @@ impl World<'_> {
             {
                 let hst =
                     self.sample_provider(&cfg.hanging_root_state_provider, random, [wx, wy, wz]);
-                if let Some(at) = self.index(wx, wy, wz) {
-                    self.blocks[at] = hst;
-                }
+                self.write_direct(wx, wy, wz, hst);
             }
         }
     }
@@ -6717,7 +7672,7 @@ impl World<'_> {
             return;
         }
         let huge = !cfg.planted && random.next_f32() < 0.06;
-        let air = ferrite_data::blocks::default_state("minecraft:air").unwrap_or(0);
+        let air = cached_state("minecraft:air");
         self.set_world_block(origin[0], origin[1], origin[2], air);
         self.place_fungus_stem(cfg, random, origin, height, huge);
         self.place_fungus_hat(cfg, random, origin, height, huge);
@@ -6878,7 +7833,7 @@ impl World<'_> {
     fn place_single_block_pillar(
         &mut self,
         cfg: &SingleBlockPillar,
-        biomes: Option<&HashSet<String>>,
+        biomes: BiomeFilter<'_>,
         random: &mut WorldgenRandom,
         origin: [i32; 3],
     ) {
@@ -6995,10 +7950,8 @@ impl World<'_> {
                 continue;
             }
             let (wx, wy, wz) = (origin[0] + rel[0], origin[1] + rel[1], origin[2] + rel[2]);
-            if let Some(at) = self.index(wx, wy, wz)
-                && !cannot_replace(self.blocks[at])
-            {
-                self.blocks[at] = st;
+            if !cannot_replace(self.block_at(wx, wy, wz).unwrap_or(0)) {
+                self.write_direct(wx, wy, wz, st);
             }
         }
         if let Some(ov) = overlay_tpl {
@@ -7007,10 +7960,8 @@ impl World<'_> {
                     continue;
                 }
                 let (wx, wy, wz) = (origin[0] + rel[0], origin[1] + rel[1], origin[2] + rel[2]);
-                if let Some(at) = self.index(wx, wy, wz)
-                    && !cannot_replace(self.blocks[at])
-                {
-                    self.blocks[at] = st;
+                if !cannot_replace(self.block_at(wx, wy, wz).unwrap_or(0)) {
+                    self.write_direct(wx, wy, wz, st);
                 }
             }
         }
@@ -7045,9 +7996,7 @@ impl World<'_> {
             .0
         {
             let (wx, wy, wz) = (origin[0] + rel[0], origin[1] + rel[1], origin[2] + rel[2]);
-            if let Some(at) = self.index(wx, wy, wz) {
-                self.blocks[at] = st;
-            }
+            self.write_direct(wx, wy, wz, st);
         }
     }
 
@@ -7056,9 +8005,9 @@ impl World<'_> {
     fn place_end_spike(&mut self, origin: [i32; 3]) {
         use ferrite_worldgen::random::LegacyRandom;
         let obsidian = ferrite_data::blocks::default_state("minecraft:obsidian").unwrap_or(0);
-        let bedrock = ferrite_data::blocks::default_state("minecraft:bedrock").unwrap_or(0);
+        let bedrock = cached_state("minecraft:bedrock");
         let iron_bars = ferrite_data::blocks::default_state("minecraft:iron_bars").unwrap_or(0);
-        let air = ferrite_data::blocks::default_state("minecraft:air").unwrap_or(0);
+        let air = cached_state("minecraft:air");
         if obsidian == 0 {
             return;
         }
@@ -7150,9 +8099,9 @@ impl World<'_> {
 
     /// `EndGatewayFeature.place`: return gateway on outer End islands.
     fn place_end_gateway(&mut self, origin: [i32; 3]) {
-        let bedrock = ferrite_data::blocks::default_state("minecraft:bedrock").unwrap_or(0);
+        let bedrock = cached_state("minecraft:bedrock");
         let gateway = ferrite_data::blocks::default_state("minecraft:end_gateway").unwrap_or(0);
-        let air = ferrite_data::blocks::default_state("minecraft:air").unwrap_or(0);
+        let air = cached_state("minecraft:air");
         for dx in -1..=1 {
             for dy in -2..=2 {
                 for dz in -1..=1 {
@@ -7200,7 +8149,7 @@ impl World<'_> {
     /// `EndPlatformFeature.place`: 5×5 obsidian spawn platform at (100, 48, 0) with 3 air layers above.
     fn place_end_platform(&mut self, origin: [i32; 3]) {
         let obsidian = ferrite_data::blocks::default_state("minecraft:obsidian").unwrap_or(0);
-        let air = ferrite_data::blocks::default_state("minecraft:air").unwrap_or(0);
+        let air = cached_state("minecraft:air");
         for dz in -2..=2 {
             for dx in -2..=2 {
                 for dy in -1..3 {
@@ -8249,7 +9198,7 @@ impl World<'_> {
         random: &mut WorldgenRandom,
         logs: &[[i32; 3]],
     ) {
-        let vine = ferrite_data::blocks::default_state("minecraft:vine").unwrap_or(0);
+        let vine = cached_state("minecraft:vine");
         for dec in &tree.decorators {
             match dec {
                 TreeDecorator::TrunkVine => {
@@ -8604,7 +9553,7 @@ impl World<'_> {
     }
 
     fn air_state(&self) -> u16 {
-        ferrite_data::blocks::default_state("minecraft:air").unwrap_or(0)
+        cached_state("minecraft:air")
     }
 
     fn cave_air_state(&self) -> u16 {
@@ -8635,7 +9584,7 @@ impl World<'_> {
         let radius_top = (height + random.next_i32_bound(7) - random.next_i32_bound(5)).min(11);
         let max_r = if is_ellipse { ellipse_a } else { 11 };
 
-        let mut overlay: FxMap<[i32; 3], u16> = FxMap::default();
+        let mut overlay = OverlayMap::default();
         let states = IcebergStates::load(main_block);
 
         for dx in -max_r..max_r {
@@ -8731,14 +9680,14 @@ impl World<'_> {
         }
     }
 
-    fn iceberg_get(&self, overlay: &FxMap<[i32; 3], u16>, p: [i32; 3]) -> Option<u16> {
+    fn iceberg_get(&self, overlay: &OverlayMap, p: [i32; 3]) -> Option<u16> {
         overlay
             .get(&p)
             .copied()
             .or_else(|| self.block_at(p[0], p[1], p[2]))
     }
 
-    fn iceberg_set(&mut self, overlay: &mut FxMap<[i32; 3], u16>, p: [i32; 3], state: u16) {
+    fn iceberg_set(&mut self, overlay: &mut OverlayMap, p: [i32; 3], state: u16) {
         overlay.insert(p, state);
         self.set_world_block(p[0], p[1], p[2], state);
     }
@@ -8746,7 +9695,7 @@ impl World<'_> {
     #[allow(clippy::too_many_arguments)]
     fn iceberg_gen_block(
         &mut self,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
         states: &IcebergStates,
         random: &mut WorldgenRandom,
         pos: [i32; 3],
@@ -8797,7 +9746,7 @@ impl World<'_> {
     #[allow(clippy::too_many_arguments)]
     fn iceberg_set_block(
         &mut self,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
         states: &IcebergStates,
         p: [i32; 3],
         random: &mut WorldgenRandom,
@@ -8832,7 +9781,7 @@ impl World<'_> {
     #[allow(clippy::too_many_arguments)]
     fn iceberg_smooth(
         &mut self,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
         states: &IcebergStates,
         pos: [i32; 3],
         radius_top: i32,
@@ -8885,7 +9834,7 @@ impl World<'_> {
     #[allow(clippy::too_many_arguments)]
     fn iceberg_cutout(
         &mut self,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
         states: &IcebergStates,
         random: &mut WorldgenRandom,
         radius_top: i32,
@@ -8937,7 +9886,7 @@ impl World<'_> {
     #[allow(clippy::too_many_arguments)]
     fn iceberg_carve(
         &mut self,
-        overlay: &mut FxMap<[i32; 3], u16>,
+        overlay: &mut OverlayMap,
         states: &IcebergStates,
         radius: i32,
         dy: i32,
@@ -9137,10 +10086,14 @@ impl World<'_> {
         let z_start = origin[2] - spread_xy.ceil() as i32 - max_radius;
         let size_xz = 2 * (spread_xy.ceil() as i32 + max_radius);
         let size_y = 2 * (2 + max_radius);
-        let reachable = (x_start..=x_start + size_xz).any(|x| {
-            (z_start..=z_start + size_xz)
-                .any(|z| y_start <= self.host.ocean_floor(self.origin, x, z))
-        });
+        let reachable = self.host.ocean_floor_reaches(
+            self.origin,
+            x_start,
+            x_start + size_xz,
+            z_start,
+            z_start + size_xz,
+            y_start,
+        );
         if !reachable {
             return;
         }
@@ -9168,6 +10121,11 @@ impl World<'_> {
         let mut data = std::mem::take(&mut self.scratch.ore_data);
         data.clear();
         data.resize(size * 4, 0.0);
+        let ptr = data.as_mut_ptr();
+        // Struct-of-arrays layout: `[xs | ys | zs | rs]`, each `size` elements.
+        let ys_ptr = unsafe { ptr.add(size) };
+        let zs_ptr = unsafe { ptr.add(2 * size) };
+        let rs_ptr = unsafe { ptr.add(3 * size) };
         for i in 0..size {
             let step = i as f32 / size as f32;
             let s = f64::from(step);
@@ -9177,29 +10135,28 @@ impl World<'_> {
             let ss = random.next_f64() * f64::from(ore.size) / 16.0;
             let wave = f64::from(sin_table(f64::from(std::f32::consts::PI * step)) + 1.0f32);
             let r = (wave * ss + 1.0) / 2.0;
-            data[i * 4..i * 4 + 4].copy_from_slice(&[xx, yy, zz, r]);
-        }
-        for i1 in 0..size.saturating_sub(1) {
-            if data[i1 * 4 + 3] <= 0.0 {
-                continue;
-            }
-            for i2 in i1 + 1..size {
-                if data[i2 * 4 + 3] <= 0.0 {
-                    continue;
-                }
-                let dr = data[i1 * 4 + 3] - data[i2 * 4 + 3];
-                let dx = data[i1 * 4] - data[i2 * 4];
-                let dy = data[i1 * 4 + 1] - data[i2 * 4 + 1];
-                let dz = data[i1 * 4 + 2] - data[i2 * 4 + 2];
-                if dr * dr > dx * dx + dy * dy + dz * dz {
-                    if dr > 0.0 {
-                        data[i2 * 4 + 3] = -1.0;
-                    } else {
-                        data[i1 * 4 + 3] = -1.0;
-                    }
-                }
+            // SAFETY: `data` has `size * 4` elements and `i < size`.
+            unsafe {
+                *ptr.add(i) = xx;
+                *ys_ptr.add(i) = yy;
+                *zs_ptr.add(i) = zz;
+                *rs_ptr.add(i) = r;
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        if use_avx2 {
+            // SAFETY: AVX2 support checked above and `data` holds four `size`-element arrays.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                prune_ore_pairs_avx2(ptr, size)
+            }
+        } else {
+            unsafe { prune_ore_pairs_scalar(ptr, size) }
+        }
+        let xs_ptr = ptr;
         let max_y = self.min_y + self.depth - 1;
         // Vanilla walks every cell of every sphere and skips the ones already tried. Here a
         // row of z cells is one bit mask, so only new cells are visited, in the same
@@ -9210,49 +10167,98 @@ impl World<'_> {
         debug_assert!(size_xz < 63, "vanilla ores are at most 64 blocks large");
         tested.clear();
         tested.resize(rows * layers, 0);
+        let mut x_squares = [0.0f64; 64];
         let mut y_squares = [0.0f64; 64];
         let mut z_squares = [0.0f64; 64];
+        let mut masks = [0u64; 64];
         for i in 0..size {
-            let r = data[i * 4 + 3];
+            // SAFETY: `i < size` and the four SoA rows cover `size` elements each.
+            let r = unsafe { *rs_ptr.add(i) };
             if r < 0.0 {
                 continue;
             }
-            let (xx, yy, zz) = (data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
-            let x_min = floor(xx - r).max(x_start);
-            let y_min = floor(yy - r).max(y_start);
-            let z_min = floor(zz - r).max(z_start);
-            let x_max = floor(xx + r).max(x_min);
-            let y_max = floor(yy + r).max(y_min);
-            let z_max = floor(zz + r).max(z_min);
+            let (xx, yy, zz) = unsafe { (*xs_ptr.add(i), *ys_ptr.add(i), *zs_ptr.add(i)) };
+            // Cells are tested at their centres `(x + 0.5, y + 0.5, z + 0.5)`, so use the
+            // centre-based bounds; the same strict comparisons still guard every cell.
+            let x_min = (floor(xx - r - 0.5) + 1).max(x_start);
+            let z_min = (floor(zz - r - 0.5) + 1).max(z_start);
+            let x_max = (-floor(-(xx + r - 0.5)) - 1).min(x_start + size_xz);
+            let z_max = (-floor(-(zz + r - 0.5)) - 1).min(z_start + size_xz);
+            if x_min > x_max || z_min > z_max {
+                continue;
+            }
+            let y_min = floor(yy - r - 0.5).max(y_start).max(self.min_y);
+            let y_max = (-floor(-(yy + r - 0.5)) - 1)
+                .min(y_start + size_y)
+                .min(max_y);
+            if y_min > y_max {
+                continue;
+            }
+            let x_count = (x_max - x_min + 1).min(64) as usize;
             let y_count = (y_max - y_min + 1).min(64) as usize;
             let z_count = (z_max - z_min + 1).min(64) as usize;
-            for (k, square) in y_squares[..y_count].iter_mut().enumerate() {
-                let yd = (f64::from(y_min + k as i32) + 0.5 - yy) / r;
-                *square = yd * yd;
+            if z_count == 0 {
+                continue;
             }
-            for (k, square) in z_squares[..z_count].iter_mut().enumerate() {
-                let zd = (f64::from(z_min + k as i32) + 0.5 - zz) / r;
-                *square = zd * zd;
+            if use_avx2 {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    fill_squares_avx2(x_min, x_count, xx, r, &mut x_squares[..x_count]);
+                    fill_squares_avx2(y_min, y_count, yy, r, &mut y_squares[..y_count]);
+                    fill_squares_avx2(z_min, z_count, zz, r, &mut z_squares[..z_count]);
+                }
+            } else {
+                fill_squares(x_min, x_count, xx, r, &mut x_squares[..x_count]);
+                fill_squares(y_min, y_count, yy, r, &mut y_squares[..y_count]);
+                fill_squares(z_min, z_count, zz, r, &mut z_squares[..z_count]);
             }
-            for x in x_min..=x_max {
-                let xd = (f64::from(x) + 0.5 - xx) / r;
-                if xd * xd >= 1.0 {
+            // Pad to a multiple of four with values outside every sphere (`xy + 2.0 >= 1.0`)
+            // so the SSE2 mask loop never runs its scalar tail.
+            let z_pad = (z_count + 3) & !3;
+            for square in &mut z_squares[z_count..z_pad] {
+                *square = 2.0;
+            }
+            let shift = (z_min - z_start) as u32;
+            let z_slice = &z_squares[..z_pad];
+            for (xi, &xd2) in x_squares[..x_count].iter().enumerate() {
+                if xd2 >= 1.0 {
                     continue;
                 }
-                for (k, &y_square) in y_squares[..y_count].iter().enumerate() {
-                    let y = y_min + k as i32;
-                    let xy = xd * xd + y_square;
-                    if xy >= 1.0 || y < self.min_y || y > max_y {
+                let x = x_min + xi as i32;
+                let row_base = (x - x_start) as usize * layers;
+                if use_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    // SAFETY: AVX2 support checked above, all slices have at most 64 entries.
+                    unsafe {
+                        sphere_row_masks_avx2(xd2, &y_squares[..y_count], z_slice, &mut masks);
+                    }
+                }
+                for k in 0..y_count {
+                    // SAFETY: `k < y_count <= 64`; `fill_squares`/the mask helper filled it.
+                    let inside = if use_avx2 {
+                        unsafe { *masks.get_unchecked(k) }
+                    } else {
+                        let y_square = unsafe { *y_squares.get_unchecked(k) };
+                        let xy = xd2 + y_square;
+                        if xy >= 1.0 {
+                            continue;
+                        }
+                        inside_mask(xy, z_slice)
+                    };
+                    if inside == 0 {
                         continue;
                     }
-                    let mut inside = 0u64;
-                    for (bit, &z_square) in z_squares[..z_count].iter().enumerate() {
-                        inside |= u64::from(xy + z_square < 1.0) << bit;
+                    let y = y_min + k as i32;
+                    // SAFETY: `x <= x_start + size_xz` and `y <= y_start + size_y` bound the row
+                    // inside `tested = rows * layers`.
+                    let row =
+                        unsafe { tested.get_unchecked_mut(row_base + (y - y_start) as usize) };
+                    let fresh = (inside << shift) & !*row;
+                    if fresh == 0 {
+                        continue;
                     }
-                    let shift = (z_min - z_start) as u32;
-                    let row = &mut tested[(x - x_start) as usize * layers + (y - y_start) as usize];
-                    let mut fresh = (inside << shift) & !*row;
                     *row |= fresh;
+                    let mut fresh = fresh;
                     while fresh != 0 {
                         let z = z_start + fresh.trailing_zeros() as i32;
                         fresh &= fresh - 1;
@@ -9265,6 +10271,7 @@ impl World<'_> {
         self.scratch.ore_data = data;
     }
 
+    #[inline(never)]
     fn try_block(&mut self, ore: &Ore, random: &mut WorldgenRandom, pos: [i32; 3]) {
         let [x, y, z] = pos;
         // Outside the chunk being written the vein is replayed on the neighbours' terrain so the
@@ -9272,8 +10279,21 @@ impl World<'_> {
         let Some(state) = self.block_at(x, y, z) else {
             return;
         };
+        let id = usize::from(state);
+        let (word, bit, valid) = (
+            id >> 6,
+            1u64 << (id & 63),
+            id < ferrite_data::blocks::STATE_COUNT,
+        );
         for target in &ore.targets {
-            if !self.rule_matches(&target.rule, state, y) {
+            let matched = match &target.rule {
+                Rule::Tag(set) | Rule::Block(set) => {
+                    valid && (unsafe { *set.get_unchecked(word) } & bit) != 0
+                }
+                Rule::Height(min, max) => *min <= y && y <= *max,
+                rule => self.rule_matches_slow(rule, state, y),
+            };
+            if !matched {
                 continue;
             }
             let skip = if ore.discard <= 0.0 {
@@ -9284,22 +10304,167 @@ impl World<'_> {
                 random.next_f32() >= ore.discard
             };
             if !skip
-                && [
-                    (1, 0, 0),
-                    (-1, 0, 0),
-                    (0, 1, 0),
-                    (0, -1, 0),
-                    (0, 0, 1),
-                    (0, 0, -1),
-                ]
-                .iter()
-                .any(|(dx, dy, dz)| self.is_air(x + dx, y + dy, z + dz))
+                && (self.is_air(x + 1, y, z)
+                    || self.is_air(x - 1, y, z)
+                    || self.is_air(x, y + 1, z)
+                    || self.is_air(x, y - 1, z)
+                    || self.is_air(x, y, z + 1)
+                    || self.is_air(x, y, z - 1))
             {
                 continue;
             }
             self.set_world_block(x, y, z, target.state);
             return;
         }
+    }
+}
+
+/// Fills `out[k] = ((start + k + 0.5 - origin) / r)^2` for `k < count`, AVX2 on x86-64.
+#[inline]
+fn fill_squares(start: i32, count: usize, origin: f64, r: f64, out: &mut [f64]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support checked above and `out.len() == count`.
+        unsafe {
+            fill_squares_avx2(start, count, origin, r, out);
+        }
+        return;
+    }
+    for (k, square) in out.iter_mut().enumerate().take(count) {
+        let d = (f64::from(start + k as i32) + 0.5 - origin) / r;
+        *square = d * d;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_squares_avx2(start: i32, count: usize, origin: f64, r: f64, out: &mut [f64]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let half = _mm256_set1_pd(0.5);
+        let origin_v = _mm256_set1_pd(origin);
+        let r_v = _mm256_set1_pd(r);
+        let mut k = 0usize;
+        while k + 4 <= count {
+            let base = start + k as i32;
+            let idx = _mm_setr_epi32(base, base + 1, base + 2, base + 3);
+            let values = _mm256_cvtepi32_pd(idx);
+            let d = _mm256_div_pd(_mm256_sub_pd(_mm256_add_pd(values, half), origin_v), r_v);
+            let sq = _mm256_mul_pd(d, d);
+            _mm256_storeu_pd(out.as_mut_ptr().add(k), sq);
+            k += 4;
+        }
+        while k < count {
+            let d = (f64::from(start + k as i32) + 0.5 - origin) / r;
+            *out.get_unchecked_mut(k) = d * d;
+            k += 1;
+        }
+    }
+}
+
+/// Computes the inside masks of all `y_squares` rows for one x in a single AVX2 call.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sphere_row_masks_avx2(
+    xd2: f64,
+    y_squares: &[f64],
+    z_squares: &[f64],
+    out: &mut [u64; 64],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let one = _mm256_set1_pd(1.0);
+        let zlen = z_squares.len();
+        let zptr = z_squares.as_ptr();
+        for (k, &y_square) in y_squares.iter().enumerate() {
+            // Every z square is non-negative, so a row already at distance 1 from the centre
+            // has no inside z cells; skip its z scan.
+            if xd2 + y_square >= 1.0 {
+                *out.get_unchecked_mut(k) = 0;
+                continue;
+            }
+            let base = _mm256_set1_pd(xd2 + y_square);
+            let mut mask = 0u64;
+            let mut i = 0usize;
+            while i + 4 <= zlen {
+                let c = _mm256_cmp_pd::<_CMP_LT_OQ>(
+                    _mm256_add_pd(base, _mm256_loadu_pd(zptr.add(i))),
+                    one,
+                );
+                mask |= (_mm256_movemask_pd(c) as u64) << i;
+                i += 4;
+            }
+            while i < zlen {
+                mask |= u64::from(xd2 + y_square + *zptr.add(i) < 1.0) << i;
+                i += 1;
+            }
+            *out.get_unchecked_mut(k) = mask;
+        }
+    }
+}
+
+/// Bit `k` is `xy + z_squares[k] < 1.0`, vectorised with AVX2/SSE2 on x86-64.
+#[inline]
+fn inside_mask(xy: f64, z_squares: &[f64]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support checked above; loads stay inside `z_squares`.
+            return unsafe { inside_mask_avx2(xy, z_squares) };
+        }
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86-64 baseline, and the loads stay inside `z_squares`.
+        unsafe {
+            let one = _mm_set1_pd(1.0);
+            let base = _mm_set1_pd(xy);
+            let mut mask = 0u64;
+            let mut i = 0usize;
+            while i + 4 <= z_squares.len() {
+                let ptr = z_squares.as_ptr().add(i);
+                let c0 = _mm_cmplt_pd(_mm_add_pd(base, _mm_loadu_pd(ptr)), one);
+                let c1 = _mm_cmplt_pd(_mm_add_pd(base, _mm_loadu_pd(ptr.add(2))), one);
+                let m0 = _mm_movemask_pd(c0) as u64;
+                let m1 = _mm_movemask_pd(c1) as u64;
+                mask |= (m0 | (m1 << 2)) << i;
+                i += 4;
+            }
+            while i < z_squares.len() {
+                mask |= u64::from(xy + z_squares[i] < 1.0) << i;
+                i += 1;
+            }
+            mask
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut mask = 0u64;
+        for (bit, &z_square) in z_squares.iter().enumerate() {
+            mask |= u64::from(xy + z_square < 1.0) << bit;
+        }
+        mask
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn inside_mask_avx2(xy: f64, z_squares: &[f64]) -> u64 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let one = _mm256_set1_pd(1.0);
+        let base = _mm256_set1_pd(xy);
+        let mut mask = 0u64;
+        let mut i = 0usize;
+        while i + 4 <= z_squares.len() {
+            let ptr = z_squares.as_ptr().add(i);
+            let c = _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_add_pd(base, _mm256_loadu_pd(ptr)), one);
+            mask |= (_mm256_movemask_pd(c) as u64) << i;
+            i += 4;
+        }
+        while i < z_squares.len() {
+            mask |= u64::from(xy + *z_squares.get_unchecked(i) < 1.0) << i;
+            i += 1;
+        }
+        mask
     }
 }
 
@@ -9449,6 +10614,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn state_bitmaps_match_the_name_based_tag_and_block_tests() {
+        for tag in [
+            "minecraft:leaves",
+            "minecraft:dirt",
+            "minecraft:logs",
+            "minecraft:supports_vegetation",
+            "minecraft:base_stone_overworld",
+            "minecraft:no_such_tag_at_all",
+        ] {
+            let members = crate::game::block_tags::members(tag);
+            for id in 0..ferrite_data::blocks::STATE_COUNT {
+                let by_name = ferrite_data::blocks::state(id as u16)
+                    .is_some_and(|(name, _)| members.as_ref().is_some_and(|m| m.contains(name)));
+                assert_eq!(
+                    World::tag_has(tag, id as u16),
+                    by_name,
+                    "tag {tag} state {id}"
+                );
+            }
+        }
+        let names = HashSet::from(["minecraft:water".to_owned(), "minecraft:stone".to_owned()]);
+        let bits = name_bitmap(&names);
+        for id in 0..ferrite_data::blocks::STATE_COUNT {
+            let by_name = ferrite_data::blocks::state(id as u16)
+                .is_some_and(|(name, _)| names.contains(name));
+            assert_eq!(bits[id], by_name, "state {id}");
+        }
+        assert!(!World::tag_has("minecraft:leaves", u16::MAX));
+    }
 
     /// Regression: features that fail to parse are dropped silently, and `small_basalt_columns`
     /// and `large_basalt_columns` (`stepped_column_cluster`, `height_range` predicate,
@@ -9636,8 +10832,8 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 10 { self.0 } else { self.1 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:ocean".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:ocean".into()
             }
         }
 
@@ -9660,10 +10856,11 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
-        let water_set = HashSet::from(["minecraft:water".to_owned()]);
+        let water_set = name_bitmap(&HashSet::from(["minecraft:water".to_owned()]));
         let column = BlockColumn {
             direction: 1,
             allowed_placement: Predicate::AllOf(vec![
@@ -9710,8 +10907,8 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 10 { self.0 } else { self.1 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:forest".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:forest".into()
             }
         }
 
@@ -9736,8 +10933,9 @@ mod tests {
                 host: &host,
                 frozen: None,
                 scratch: &mut scratch,
-                climates: &HashMap::new(),
-                overlay: &mut FxMap::default(),
+                climates: &FxMap::default(),
+                overlay: &mut OverlayMap::default(),
+                tile: None,
             };
             let mut random = WorldgenRandom::new(7);
             assert!(
@@ -9796,7 +10994,7 @@ mod tests {
             "minecraft:packed_ice",
             "minecraft:packed_ice",
         ];
-        let none = HashSet::new();
+        let none = FxSet::default();
         assert!(parsed.fits(
             "minecraft:air",
             "minecraft:air",
@@ -9915,8 +11113,8 @@ mod tests {
             fn block(&self, _: i32, _: i32, _: i32) -> Option<u16> {
                 Some(self.0)
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
 
@@ -9950,7 +11148,7 @@ mod tests {
         let mut blocks = vec![stone; 16 * 32];
         let host = BorderHost(stone);
         let mut scratch = Scratch::default();
-        let mut overlay = FxMap::default();
+        let mut overlay = OverlayMap::default();
         let mut world = World {
             seed: 1,
             chunk: (0, 0),
@@ -9961,8 +11159,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
+            climates: &FxMap::default(),
             overlay: &mut overlay,
+            tile: None,
         };
         let g = geode(Vec::new());
         world.geode_set(&g, [16, 5, 5], amethyst);
@@ -9974,7 +11173,7 @@ mod tests {
         let mut cannot = vec![false; usize::from(bedrock) + 1];
         cannot[usize::from(bedrock)] = true;
         let host = BorderHost(bedrock);
-        let mut overlay = FxMap::default();
+        let mut overlay = OverlayMap::default();
         let mut world = World {
             seed: 1,
             chunk: (0, 0),
@@ -9985,8 +11184,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
+            climates: &FxMap::default(),
             overlay: &mut overlay,
+            tile: None,
         };
         world.geode_set(&geode(cannot), [16, 5, 5], amethyst);
         assert!(overlay.is_empty());
@@ -10010,8 +11210,8 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 63 { self.water } else { self.air })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:frozen_ocean".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:frozen_ocean".into()
             }
         }
 
@@ -10033,8 +11233,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
         let mut rng = WorldgenRandom::new(12345);
         world.place_iceberg(packed_ice, &mut rng, [8, 0, 8]);
@@ -10112,8 +11313,8 @@ mod tests {
                 let tunnel = z == 8 && (1..=2).contains(&y) && (10..=14).contains(&x);
                 Some(if tunnel { self.1 } else { self.0 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
         let host = TunnelHost(stone, air);
@@ -10128,7 +11329,7 @@ mod tests {
                     }
                 }
             }
-            let mut overlay = FxMap::default();
+            let mut overlay = OverlayMap::default();
             let mut scratch = Scratch::default();
             let mut world = World {
                 seed,
@@ -10140,8 +11341,9 @@ mod tests {
                 host: &host,
                 frozen: None,
                 scratch: &mut scratch,
-                climates: &HashMap::new(),
+                climates: &FxMap::default(),
                 overlay: &mut overlay,
+                tile: None,
             };
             let mut rng = WorldgenRandom::new(seed);
             world.place_monster_room(&mut rng, [16, 1, 8]);
@@ -10155,12 +11357,7 @@ mod tests {
                     ]);
                 }
             }
-            found.extend(
-                overlay
-                    .iter()
-                    .filter(|&(_, &b)| b == chest)
-                    .map(|(p, _)| *p),
-            );
+            found.extend(overlay.iter().filter(|&(_, b)| b == chest).map(|(p, _)| p));
             found
         };
         let mut with_chests = 0;
@@ -10188,8 +11385,8 @@ mod tests {
             fn block(&self, _: i32, _: i32, _: i32) -> Option<u16> {
                 Some(self.0)
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
         let ore = Ore {
@@ -10197,12 +11394,12 @@ mod tests {
             discard: 0.0,
             targets: vec![Target {
                 state: gravel,
-                rule: Rule::Block("minecraft:stone".to_owned()),
+                rule: Rule::Block(block_rule_bitmap("minecraft:stone")),
             }],
         };
         let host = StoneHost(stone);
         let mut blocks = vec![stone; 16 * 256];
-        let mut overlay = FxMap::default();
+        let mut overlay = OverlayMap::default();
         let mut scratch = Scratch::default();
         let mut world = World {
             seed: 777,
@@ -10214,13 +11411,14 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
+            climates: &FxMap::default(),
             overlay: &mut overlay,
+            tile: None,
         };
         // The vein starts on the western edge of this chunk, so part of it lies in chunk (-1, 0).
         world.place_ore(&ore, &mut WorldgenRandom::new(5), [1, 8, 8]);
         assert!(
-            overlay.iter().any(|(p, &b)| p[0] < 0 && b == gravel),
+            overlay.iter().any(|(p, b)| p[0] < 0 && b == gravel),
             "the part of the vein beyond the chunk border was dropped"
         );
         assert!(
@@ -10237,8 +11435,8 @@ mod tests {
         fn block(&self, _: i32, _: i32, _: i32) -> Option<u16> {
             None
         }
-        fn biome(&self, _: i32, _: i32, _: i32) -> String {
-            "minecraft:plains".to_owned()
+        fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+            "minecraft:plains".into()
         }
     }
 
@@ -10324,8 +11522,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
         let mut random = WorldgenRandom::new(1);
         world.place_simple_block(&StateProvider::Simple(potent), &mut random, [4, 8, 4]);
@@ -10362,8 +11561,9 @@ mod tests {
                 host: &host,
                 frozen: None,
                 scratch: &mut scratch,
-                climates: &HashMap::new(),
-                overlay: &mut FxMap::default(),
+                climates: &FxMap::default(),
+                overlay: &mut OverlayMap::default(),
+                tile: None,
             };
             // Only one neighbour is a base block, so the tip direction is fixed.
             let mut random = WorldgenRandom::new(7);
@@ -10399,7 +11599,7 @@ mod tests {
         let run = || {
             let mut blocks = cave_blocks(24, 7, 20, sulfur, air);
             let mut scratch = Scratch::default();
-            let mut overlay = FxMap::default();
+            let mut overlay = OverlayMap::default();
             let mut world = World {
                 seed: 1,
                 chunk: (0, 0),
@@ -10410,8 +11610,9 @@ mod tests {
                 host: &host,
                 frozen: None,
                 scratch: &mut scratch,
-                climates: &HashMap::new(),
+                climates: &FxMap::default(),
                 overlay: &mut overlay,
+                tile: None,
             };
             let mut random = WorldgenRandom::new(3);
             world.place_speleothem_cluster(&cfg, &mut random, [8, 12, 8]);
@@ -10478,7 +11679,7 @@ mod tests {
         let run = |seed: u64| {
             let mut blocks = cave_blocks(16, 4, 12, stone, air);
             let mut scratch = Scratch::default();
-            let mut overlay = FxMap::default();
+            let mut overlay = OverlayMap::default();
             let mut world = World {
                 seed: 1,
                 chunk: (0, 0),
@@ -10489,8 +11690,9 @@ mod tests {
                 host: &host,
                 frozen: None,
                 scratch: &mut scratch,
-                climates: &HashMap::new(),
+                climates: &FxMap::default(),
                 overlay: &mut overlay,
+                tile: None,
             };
             let mut random = WorldgenRandom::new(seed);
             for _ in 0..40 {
@@ -10607,8 +11809,8 @@ mod tests {
             fn block(&self, _: i32, _: i32, _: i32) -> Option<u16> {
                 Some(self.0)
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
 
@@ -10632,8 +11834,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
         let mut rng = WorldgenRandom::new(42);
         world.place_lake(&cfg, &mut rng, [8, 16, 8]);
@@ -10663,8 +11866,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
         let mut rng2 = WorldgenRandom::new(42);
         world2.place_lake(&cfg, &mut rng2, [8, 16, 8]);
@@ -10708,8 +11912,8 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 10 { self.0 } else { self.1 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
 
@@ -10725,7 +11929,7 @@ mod tests {
         };
         let host = FlatHost(grass, air);
         let mut scratch = Scratch::default();
-        let mut overlay = FxMap::default();
+        let mut overlay = OverlayMap::default();
         overlay.insert([40, 19, 40], stone);
         let world = World {
             seed: 777,
@@ -10737,8 +11941,9 @@ mod tests {
             host: &host,
             frozen: Some(&frozen),
             scratch: &mut scratch,
-            climates: &HashMap::new(),
+            climates: &FxMap::default(),
             overlay: &mut overlay,
+            tile: None,
         };
         assert_eq!(world.heightmap_at(HeightmapKind::WorldSurfaceWg, 8, 8), 10);
         assert_eq!(world.heightmap_at(HeightmapKind::OceanFloorWg, 8, 8), 10);
@@ -10768,8 +11973,8 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 10 { self.0 } else { self.1 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
 
@@ -10789,8 +11994,9 @@ mod tests {
             host: &host,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
         let mut rng = WorldgenRandom::new(1);
         world.place_simple_block(&StateProvider::Simple(short_grass), &mut rng, [4, 10, 4]);
@@ -10831,8 +12037,8 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 10 { self.0 } else { self.1 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:forest".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:forest".into()
             }
         }
 
@@ -10884,8 +12090,9 @@ mod tests {
                 host: &host,
                 frozen: None,
                 scratch: &mut scratch,
-                climates: &HashMap::new(),
-                overlay: &mut FxMap::default(),
+                climates: &FxMap::default(),
+                overlay: &mut OverlayMap::default(),
+                tile: None,
             };
             let mut rng = WorldgenRandom::new(99);
             world.place_tree(&tree, &mut rng, [8, 10, 8]);
@@ -10927,22 +12134,22 @@ mod tests {
             fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
                 Some(if y < 10 { self.0 } else { self.1 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
         let host = FlatHost(grass, air);
         let features = Features {
             step: 4,
             entries: Vec::new(),
-            climates: Arc::new(HashMap::new()),
+            climates: Arc::new(FxMap::default()),
         };
         let run = |seed: u64| {
             let mut blocks = vec![air; 32 * 256];
             for col in 0..256usize {
                 blocks[9 * 256 + col] = grass;
             }
-            let mut overlay = FxMap::default();
+            let mut overlay = OverlayMap::default();
             let mut random = WorldgenRandom::new(seed);
             features.place_standalone(
                 &feature,
@@ -10955,6 +12162,7 @@ mod tests {
                 &host,
                 None,
                 &mut overlay,
+                None,
                 &mut random,
                 [8, 10, 8],
             );
@@ -10980,7 +12188,7 @@ mod tests {
 
         // `origin.getY() < minY + 5` places nothing.
         let mut blocks = vec![air; 32 * 256];
-        let mut overlay = FxMap::default();
+        let mut overlay = OverlayMap::default();
         features.place_standalone(
             &feature,
             777,
@@ -10992,6 +12200,7 @@ mod tests {
             &host,
             None,
             &mut overlay,
+            None,
             &mut WorldgenRandom::new(5),
             [8, 4, 8],
         );
@@ -11015,8 +12224,8 @@ mod tests {
             fn block(&self, _: i32, _: i32, _: i32) -> Option<u16> {
                 None
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                String::new()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "".into()
             }
         }
         let mut blocks = vec![air; 16 * 256];
@@ -11031,8 +12240,9 @@ mod tests {
             host: &Nothing,
             frozen: None,
             scratch: &mut scratch,
-            climates: &HashMap::new(),
-            overlay: &mut FxMap::default(),
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
         };
         let mut random = WorldgenRandom::new(3);
         let mut mirror = WorldgenRandom::new(3);
@@ -11103,8 +12313,8 @@ mod tests {
                     _ => self.other,
                 })
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:plains".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:plains".into()
             }
         }
         let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap();
@@ -11197,14 +12407,14 @@ mod tests {
             fn block(&self, _: i32, _: i32, _: i32) -> Option<u16> {
                 None
             }
-            fn biome(&self, _: i32, _: i32, _: i32) -> String {
-                "minecraft:deep_dark".to_owned()
+            fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+                "minecraft:deep_dark".into()
             }
         }
         let mut rng = WorldgenRandom::new(42);
         let mut scratch = Scratch::default();
-        let climates = HashMap::new();
-        let mut overlay = FxMap::default();
+        let climates = FxMap::default();
+        let mut overlay = OverlayMap::default();
         {
             let mut world = World {
                 seed: 42,
@@ -11218,6 +12428,7 @@ mod tests {
                 scratch: &mut scratch,
                 climates: &climates,
                 overlay: &mut overlay,
+                tile: None,
             };
             // Floating air at y=10 cannot spread (no solid neighbor).
             world.place_sculk_patch(10, 32, 64, 1, 1, 0.5, (1, 2), &mut rng, [8, 10, 8]);
@@ -11241,6 +12452,7 @@ mod tests {
                 scratch: &mut scratch,
                 climates: &climates,
                 overlay: &mut overlay,
+                tile: None,
             };
             world.place_sculk_patch(10, 32, 64, 1, 1, 0.5, (2, 2), &mut rng, [8, 6, 8]);
         }

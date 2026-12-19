@@ -357,7 +357,7 @@ impl RustGenerator {
         let cold = setup.can_be_cold
             && !in_nether
             && is_cold_portal_biome(
-                &self.biome_name_of(
+                self.biome_name_of(
                     self.generator_for(dimension)
                         .biome_id_at(origin[0], origin[1], origin[2]),
                 ),

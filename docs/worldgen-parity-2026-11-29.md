@@ -2,6 +2,9 @@
 
 > Note (2026-12-05): the `debug_*` oracle harnesses this report names were deleted from
 > `rust_gen.rs`; their numbers are historical measurements, not runnable checks.
+> Note (2026-12-16): the remaining 1-column overworld diff is fixed; the current
+> `terrain_around_a_village_matches_the_26_3_server` asserts **3840/3840 (100.0000%)**
+> non-village columns exact.
 
 Oracle method: a real 26.3 server run (flat/normal worlds, datapack force-load), region files read
 with `mca.py`, compared against Rust tests that embed checksums. Vanilla sources were decompiled
@@ -17,7 +20,7 @@ locally with Vineflower; nothing from Mojang is committed.
 | Nether structure starts (fossils, ruined portals, bastions, fortresses, ...) | `nether_structure_starts_match_the_26_3_server`: 83/83 starts, FNV-1a pinned |
 | Overworld structure starts (mineshaft, buried treasure, shipwreck, ocean ruin, swamp hut, jigsaw) | `overworld_structure_starts_match_the_26_3_server`: 319/322 starts vs `tests/fixtures/overworld_structure_starts.jsonl` (eight oracle areas; two savanna villages and one desert village differ); x/z and piece layout exact, y only up to the placement-time offset |
 | Overworld surface (fixture) | 99.24 % exact `OCEAN_FLOOR` columns, 100 % biomes |
-| Beardifier (villages, fossils, all jigsaw structures) | `terrain_around_a_village_matches_the_26_3_server`: 3839/3840 columns |
+| Beardifier (villages, fossils, all jigsaw structures) | `terrain_around_a_village_matches_the_26_3_server`: 3840/3840 columns (100.0000%, exact assertion) |
 | Nether fortress blocks | 191/195 oracle blocks (details in `beardifier-and-fortress-2026-11-30.md`) |
 | Surface rules (`material.rs`) | nether layers (soul sand valley, nylium, basalt, gravel) exact in the inspected columns; bedrock gradients exact |
 | Ore veins (`ore_vein.rs`) | `debug_overworld_veins`: 32/32 raw iron/copper block positions in 120 chunks |

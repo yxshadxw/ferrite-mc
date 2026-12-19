@@ -15,8 +15,8 @@ pub fn quantize(v: f32) -> i64 {
 }
 
 #[inline]
-fn quantize_target(target: [f32; 6]) -> [i64; 6] {
-    target.map(quantize)
+fn quantize_target(target: [f32; 6]) -> [i32; 6] {
+    target.map(|v| quantize(v) as i32)
 }
 
 /// A 1D parameter range `[min, max]` in climate space.
@@ -242,8 +242,8 @@ impl ClimateSampler {
 /// Storing quantised `i64` bounds avoids 14 `f32 -> i64` conversions on every R-tree node visit.
 #[derive(Debug, Clone, Copy)]
 struct QBox {
-    min: [i64; 6],
-    max: [i64; 6],
+    min: [i32; 6],
+    max: [i32; 6],
     offset_dist_sq: i64,
 }
 
@@ -253,20 +253,20 @@ impl QBox {
         let d6 = b[6].distance(0);
         Self {
             min: [
-                quantize(b[0].min),
-                quantize(b[1].min),
-                quantize(b[2].min),
-                quantize(b[3].min),
-                quantize(b[4].min),
-                quantize(b[5].min),
+                quantize(b[0].min) as i32,
+                quantize(b[1].min) as i32,
+                quantize(b[2].min) as i32,
+                quantize(b[3].min) as i32,
+                quantize(b[4].min) as i32,
+                quantize(b[5].min) as i32,
             ],
             max: [
-                quantize(b[0].max),
-                quantize(b[1].max),
-                quantize(b[2].max),
-                quantize(b[3].max),
-                quantize(b[4].max),
-                quantize(b[5].max),
+                quantize(b[0].max) as i32,
+                quantize(b[1].max) as i32,
+                quantize(b[2].max) as i32,
+                quantize(b[3].max) as i32,
+                quantize(b[4].max) as i32,
+                quantize(b[5].max) as i32,
             ],
             offset_dist_sq: d6 * d6,
         }
@@ -277,27 +277,27 @@ impl QBox {
         let off = quantize(p.offset);
         Self {
             min: [
-                quantize(p.temperature.min),
-                quantize(p.humidity.min),
-                quantize(p.continentalness.min),
-                quantize(p.erosion.min),
-                quantize(p.depth.min),
-                quantize(p.weirdness.min),
+                quantize(p.temperature.min) as i32,
+                quantize(p.humidity.min) as i32,
+                quantize(p.continentalness.min) as i32,
+                quantize(p.erosion.min) as i32,
+                quantize(p.depth.min) as i32,
+                quantize(p.weirdness.min) as i32,
             ],
             max: [
-                quantize(p.temperature.max),
-                quantize(p.humidity.max),
-                quantize(p.continentalness.max),
-                quantize(p.erosion.max),
-                quantize(p.depth.max),
-                quantize(p.weirdness.max),
+                quantize(p.temperature.max) as i32,
+                quantize(p.humidity.max) as i32,
+                quantize(p.continentalness.max) as i32,
+                quantize(p.erosion.max) as i32,
+                quantize(p.depth.max) as i32,
+                quantize(p.weirdness.max) as i32,
             ],
             offset_dist_sq: off * off,
         }
     }
 
     #[inline(always)]
-    fn dist_sq(&self, target: [i64; 6]) -> i64 {
+    fn dist_sq(&self, target: [i32; 6]) -> i64 {
         let d0 = axis_dist(self.min[0], self.max[0], target[0]);
         let d1 = axis_dist(self.min[1], self.max[1], target[1]);
         let d2 = axis_dist(self.min[2], self.max[2], target[2]);
@@ -306,13 +306,48 @@ impl QBox {
         let d5 = axis_dist(self.min[5], self.max[5], target[5]);
         d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4 + d5 * d5 + self.offset_dist_sq
     }
+
+    /// Like [`Self::dist_sq`], but stops as soon as the partial sum reaches `limit`. Returns a
+    /// value `>= limit` when the box cannot beat it, otherwise the exact squared distance.
+    #[inline(always)]
+    fn dist_sq_limited(&self, target: [i32; 6], limit: i64) -> i64 {
+        let mut sum = self.offset_dist_sq;
+        if sum >= limit {
+            return sum;
+        }
+        let d = axis_dist(self.min[0], self.max[0], target[0]);
+        sum += d * d;
+        if sum >= limit {
+            return sum;
+        }
+        let d = axis_dist(self.min[1], self.max[1], target[1]);
+        sum += d * d;
+        if sum >= limit {
+            return sum;
+        }
+        let d = axis_dist(self.min[2], self.max[2], target[2]);
+        sum += d * d;
+        if sum >= limit {
+            return sum;
+        }
+        let d = axis_dist(self.min[3], self.max[3], target[3]);
+        sum += d * d;
+        if sum >= limit {
+            return sum;
+        }
+        let d = axis_dist(self.min[5], self.max[5], target[5]);
+        sum += d * d;
+        if sum >= limit {
+            return sum;
+        }
+        let d = axis_dist(self.min[4], self.max[4], target[4]);
+        sum + d * d
+    }
 }
 
 #[inline(always)]
-fn axis_dist(min: i64, max: i64, target: i64) -> i64 {
-    let above = target - max;
-    let below = min - target;
-    if above > 0 { above } else { below.max(0) }
+fn axis_dist(min: i32, max: i32, target: i32) -> i64 {
+    i64::from((target - max).max(min - target).max(0))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,6 +355,16 @@ struct QLeaf {
     qbox: QBox,
     id: u32,
     is_zero_depth: bool,
+}
+
+/// Search state: `leaf` is the winning leaf's index in `FlatRTree::leaves` (if a new winner was
+/// found in this search), kept small so recursive calls do not copy a whole `QLeaf`.
+#[derive(Clone, Copy)]
+struct RTreeBest {
+    id: u32,
+    dist: i64,
+    is_zero: bool,
+    leaf: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -429,30 +474,30 @@ impl FlatRTree {
     /// `Climate.RTree.Node.search`: a node descends only into children strictly closer than the
     /// current best, so an equal-distance tie keeps the earlier leaf (or the seeded `lastResult`).
     #[inline]
-    fn search(&self, target: [i64; 6], best: &mut (u32, i64, bool, Option<QLeaf>)) {
-        if self.nodes.is_empty() || best.1 == 0 {
+    fn search(&self, target: [i32; 6], best: &mut RTreeBest) {
+        if self.nodes.is_empty() || best.dist == 0 {
+            return;
+        }
+        if self.nodes[0].bounds.dist_sq_limited(target, best.dist) >= best.dist {
             return;
         }
         self.search_node(0, target, best);
     }
 
-    fn search_node(
-        &self,
-        idx: usize,
-        target: [i64; 6],
-        best: &mut (u32, i64, bool, Option<QLeaf>),
-    ) {
+    /// Visits `idx` whose bounds are already known to beat `best.dist`, so pruned children do
+    /// not pay a recursive call and stack frame just to fail the same check.
+    fn search_node(&self, idx: usize, target: [i32; 6], best: &mut RTreeBest) {
         let node = &self.nodes[idx];
-        if node.bounds.dist_sq(target) >= best.1 {
-            return;
-        }
         let start = node.start as usize;
         let end = start + node.len as usize;
         if node.is_leaf {
-            for leaf in &self.leaves[start..end] {
-                let d = leaf.qbox.dist_sq(target);
-                if d < best.1 {
-                    *best = (leaf.id, d, leaf.is_zero_depth, Some(*leaf));
+            for (i, leaf) in self.leaves[start..end].iter().enumerate() {
+                let d = leaf.qbox.dist_sq_limited(target, best.dist);
+                if d < best.dist {
+                    best.id = leaf.id;
+                    best.dist = d;
+                    best.is_zero = leaf.is_zero_depth;
+                    best.leaf = Some((start + i) as u32);
                     if d == 0 {
                         return;
                     }
@@ -460,8 +505,12 @@ impl FlatRTree {
             }
         } else {
             for child_idx in start..end {
+                let child = &self.nodes[child_idx];
+                if child.bounds.dist_sq_limited(target, best.dist) >= best.dist {
+                    continue;
+                }
                 self.search_node(child_idx, target, best);
-                if best.1 == 0 {
+                if best.dist == 0 {
                     return;
                 }
             }
@@ -627,6 +676,18 @@ fn build_rtree(entries: Vec<(ParameterPoint, u32)>) -> Option<RTreeNode> {
     Some(build_node(RTREE_DIMS, leaves, RTREE_MAX_CHILDREN))
 }
 
+/// Horizontal identity of a parameter box (all channels except depth), used to match the
+/// depth-1 surface copies against the depth-0 entries when the fast cave query is available.
+fn surface_key(bounds: &[Parameter; 7], id: u32) -> ([i32; 5], [i32; 5], i64, u32) {
+    let q = QBox::from_bounds(bounds);
+    (
+        [q.min[0], q.min[1], q.min[2], q.min[3], q.min[5]],
+        [q.max[0], q.max[1], q.max[2], q.max[3], q.max[5]],
+        q.offset_dist_sq,
+        id,
+    )
+}
+
 /// Nearest-neighbor biome lookup in 6D climate space.
 #[derive(Debug, Clone)]
 pub struct MultiNoiseBiomeSource {
@@ -635,6 +696,11 @@ pub struct MultiNoiseBiomeSource {
     zero_depth_tree: Option<Box<FlatRTree>>,
     non_zero_depth_tree: Option<Box<FlatRTree>>,
     zero_depth_invariant: bool,
+    /// When every depth-1 non-zero entry is an exact horizontal copy of a depth-0 entry (same
+    /// biome, bounds and offset), the vertical column query only has to compare those surface
+    /// boxes (whose best distance is the column's `zero_dist + (d - 1)^2`) against the remaining
+    /// few non-surface entries (cave biomes) instead of searching the full non-zero R-tree.
+    fast_caves: Option<Vec<(QBox, u32)>>,
 }
 
 impl MultiNoiseBiomeSource {
@@ -643,7 +709,7 @@ impl MultiNoiseBiomeSource {
             && entries
                 .iter()
                 .all(|(p, _)| (p.depth.min == 0.0 && p.depth.max == 0.0) || p.depth.min > 0.0);
-        let (zero_depth_tree, non_zero_depth_tree) = if zero_depth_invariant {
+        let (zero_depth_tree, non_zero_depth_tree, fast_caves) = if zero_depth_invariant {
             let zero_entries: Vec<_> = entries
                 .iter()
                 .copied()
@@ -654,12 +720,29 @@ impl MultiNoiseBiomeSource {
                 .copied()
                 .filter(|(p, _)| p.depth.min > 0.0)
                 .collect();
+            let mut zero_keys: Vec<_> = zero_entries
+                .iter()
+                .map(|(p, id)| surface_key(&p.as_array(), *id))
+                .collect();
+            let mut surface_keys = Vec::new();
+            let mut caves = Vec::new();
+            for (p, id) in &non_zero_entries {
+                if p.depth.min == 1.0 && p.depth.max == 1.0 {
+                    surface_keys.push(surface_key(&p.as_array(), *id));
+                } else {
+                    caves.push((QBox::from_point(p), *id));
+                }
+            }
+            zero_keys.sort_unstable();
+            surface_keys.sort_unstable();
+            let fast = (!zero_keys.is_empty() && zero_keys == surface_keys).then_some(caves);
             (
                 build_rtree(zero_entries).map(|n| Box::new(FlatRTree::from_node(&n))),
                 build_rtree(non_zero_entries).map(|n| Box::new(FlatRTree::from_node(&n))),
+                fast,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let tree = build_rtree(entries.clone()).map(|n| Box::new(FlatRTree::from_node(&n)));
         Self {
@@ -668,6 +751,7 @@ impl MultiNoiseBiomeSource {
             zero_depth_tree,
             non_zero_depth_tree,
             zero_depth_invariant,
+            fast_caves,
         }
     }
 
@@ -694,15 +778,15 @@ impl MultiNoiseBiomeSource {
         let key = std::ptr::from_ref(tree.as_ref()) as usize;
         let mut best = last_rtree_hint(key, q, true);
         tree.search(q, &mut best);
-        if let Some(leaf) = best.3 {
-            store_rtree_hint(key, leaf);
+        if let Some(leaf) = best.leaf {
+            store_rtree_hint(key, tree.leaves[leaf as usize]);
         }
-        Some((best.0, best.1))
+        Some((best.id, best.dist))
     }
 
     /// Given the precomputed best `depth == [0.0, 0.0]` surface biome `(zero_biome, zero_dist_sq_5d)`
-    /// for a column, returns the winning biome at `target` by checking only non-zero-depth (cave)
-    /// biomes when `target[4] > 0.0`.
+    /// for a column, returns the winning biome at `target` by checking only the non-zero-depth
+    /// entries when `target[4] > 0.0` (see [`Self::fast_caves`] for the column fast path).
     #[inline]
     pub fn find_biome_with_column_zero_depth(
         &self,
@@ -711,16 +795,42 @@ impl MultiNoiseBiomeSource {
         zero_dist_sq_5d: i64,
     ) -> u32 {
         let q = quantize_target(target);
-        let d = q[4];
+        let d = i64::from(q[4]);
         if target[4] <= 0.0 {
             return zero_biome;
+        }
+        if let Some(caves) = &self.fast_caves {
+            let mut best_dist = zero_dist_sq_5d + d * d;
+            let mut best_id = zero_biome;
+            // The depth-1 copies share the zero-depth best horizontal box, so they improve the
+            // seed from `d^2` to `(d - 1)^2` when `d > 0.5`, without changing the biome.
+            if d > 5000 {
+                let dd = d - 10000;
+                let surface = zero_dist_sq_5d + dd * dd;
+                if surface < best_dist {
+                    best_dist = surface;
+                }
+            }
+            for &(ref box_, id) in caves {
+                let dist = box_.dist_sq(q);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_id = id;
+                }
+            }
+            return best_id;
         }
         let Some(cave_tree) = &self.non_zero_depth_tree else {
             return zero_biome;
         };
-        let mut best = (zero_biome, zero_dist_sq_5d + d * d, true, None);
+        let mut best = RTreeBest {
+            id: zero_biome,
+            dist: zero_dist_sq_5d + d * d,
+            is_zero: true,
+            leaf: None,
+        };
         cave_tree.search(q, &mut best);
-        best.0
+        best.id
     }
 
     /// Evaluates the winning biome at `target` and returns `(biome_id, holds_for_all_non_positive_depth)`.
@@ -733,16 +843,17 @@ impl MultiNoiseBiomeSource {
             let key = std::ptr::from_ref(tree.as_ref()) as usize;
             let mut best = last_rtree_hint(key, q, false);
             tree.search(q, &mut best);
-            if let Some(leaf) = best.3 {
-                store_rtree_hint(key, leaf);
+            if let Some(leaf) = best.leaf {
+                store_rtree_hint(key, tree.leaves[leaf as usize]);
             }
-            return (best.0, self.zero_depth_invariant && best.2);
+            return (best.id, self.zero_depth_invariant && best.is_zero);
         }
         let mut best_id = 0u32;
         let mut best_dist = i64::MAX;
         let mut best_zero = false;
+        let q64 = q.map(i64::from);
         for &(point, biome_id) in &self.entries {
-            let d = point.fitness(q);
+            let d = point.fitness(q64);
             if d < best_dist {
                 best_dist = d;
                 best_id = biome_id;
@@ -761,22 +872,23 @@ thread_local! {
 }
 
 #[inline]
-fn last_rtree_hint(
-    key: usize,
-    target: [i64; 6],
-    default_zero: bool,
-) -> (u32, i64, bool, Option<QLeaf>) {
+fn last_rtree_hint(key: usize, target: [i32; 6], default_zero: bool) -> RTreeBest {
     if let Some((k, leaf)) = RTREE_LAST.with(std::cell::Cell::get)
         && k == key
     {
-        return (
-            leaf.id,
-            leaf.qbox.dist_sq(target),
-            leaf.is_zero_depth,
-            Some(leaf),
-        );
+        return RTreeBest {
+            id: leaf.id,
+            dist: leaf.qbox.dist_sq(target),
+            is_zero: leaf.is_zero_depth,
+            leaf: None,
+        };
     }
-    (0u32, i64::MAX, default_zero, None)
+    RTreeBest {
+        id: 0,
+        dist: i64::MAX,
+        is_zero: default_zero,
+        leaf: None,
+    }
 }
 
 #[inline]

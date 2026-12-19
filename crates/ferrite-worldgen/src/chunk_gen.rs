@@ -288,7 +288,7 @@ impl<'a> GenSurfaceEnv<'a> {
 }
 
 impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
-    #[inline]
+    #[inline(always)]
     fn uniform_quart_biome(&self, px: i32, py: i32, pz: i32) -> Option<u32> {
         let dx = px - self.min_quart_x;
         let dz = pz - self.min_quart_z;
@@ -299,22 +299,28 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
         let py1 = (py + 1).clamp(self.min_quart_y, self.max_quart_y);
         let dy0 = (py0 - self.min_quart_y) as usize;
         let base0 = (dy0 * 6 + dz as usize) * 6 + dx as usize;
-        let b = self.biomes_grid[base0];
+        // SAFETY: `dx, dz < 5` and `dy0, dy1 <= max - min`, so `base{0,1} + 7` is inside the
+        // `quart_height * 36` grid.
+        let grid = self.biomes_grid.as_slice();
+        let b = unsafe { *grid.get_unchecked(base0) };
         if b == u32::MAX
-            || self.biomes_grid[base0 + 1] != b
-            || self.biomes_grid[base0 + 6] != b
-            || self.biomes_grid[base0 + 7] != b
+            || unsafe {
+                *grid.get_unchecked(base0 + 1) != b
+                    || *grid.get_unchecked(base0 + 6) != b
+                    || *grid.get_unchecked(base0 + 7) != b
+            }
         {
             return None;
         }
         if py1 != py0 {
             let dy1 = (py1 - self.min_quart_y) as usize;
             let base1 = (dy1 * 6 + dz as usize) * 6 + dx as usize;
-            if self.biomes_grid[base1] != b
-                || self.biomes_grid[base1 + 1] != b
-                || self.biomes_grid[base1 + 6] != b
-                || self.biomes_grid[base1 + 7] != b
-            {
+            if unsafe {
+                *grid.get_unchecked(base1) != b
+                    || *grid.get_unchecked(base1 + 1) != b
+                    || *grid.get_unchecked(base1 + 6) != b
+                    || *grid.get_unchecked(base1 + 7) != b
+            } {
                 return None;
             }
         }
@@ -330,7 +336,9 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
         let grid_idx = if in_grid {
             let dy = (quart_y - self.min_quart_y) as usize;
             let idx = (dy * 6 + dz as usize) * 6 + dx as usize;
-            let cached = self.biomes_grid[idx];
+            // SAFETY: `in_grid` proves `dx, dz < 6`, and `quart_y` is clamped to
+            // `min_quart_y..=max_quart_y`, so `idx < quart_height * 36`.
+            let cached = unsafe { *self.biomes_grid.get_unchecked(idx) };
             if cached != u32::MAX {
                 return cached;
             }
@@ -352,7 +360,8 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
             let ctx_2d = FunctionContext::new(wx, settings.sea_level + 4, wz);
             let (base_2d, col_zero) = if in_grid {
                 let col_idx = dz as usize * 6 + dx as usize;
-                if let Some(entry) = self.columns_grid[col_idx] {
+                // SAFETY: `in_grid` proves `col_idx < 36`.
+                if let Some(entry) = *unsafe { self.columns_grid.get_unchecked(col_idx) } {
                     entry
                 } else {
                     let base_2d = settings.climate.sample_2d_channels_cached(
@@ -364,7 +373,10 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
                         base_2d,
                         settings.biome_source.find_zero_depth_column_biome(base_2d),
                     );
-                    self.columns_grid[col_idx] = Some(entry);
+                    // SAFETY: `in_grid` proves `col_idx < 36`.
+                    unsafe {
+                        *self.columns_grid.get_unchecked_mut(col_idx) = Some(entry);
+                    }
                     entry
                 }
             } else {
@@ -404,29 +416,39 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
             generator.biome_from_sample(wx, wz, target)
         };
         if let Some(idx) = grid_idx {
-            self.biomes_grid[idx] = biome;
+            // SAFETY: `grid_idx` came from the checked in-grid index computation above.
+            unsafe {
+                *self.biomes_grid.get_unchecked_mut(idx) = biome;
+            }
         } else {
             self.biomes_extra.insert((quart_x, quart_y, quart_z), biome);
         }
         biome
     }
 
+    #[inline]
     fn vein_density(&mut self, vein: usize, x: i32, y: i32, z: i32) -> f32 {
-        if self.vein_gate(vein).is_some() {
-            let generator = self.generator;
-            let mut ctx = crate::ore_vein::VeinContext {
-                noises: &generator.noises,
-                cache: &mut *self.cache,
-                base_x: self.base_x,
-                base_z: self.base_z,
-                min_y: generator.settings.min_y,
-            };
-            let gate = self.vein_gates[vein].as_ref().and_then(Option::as_ref);
-            if let Some(value) = gate.and_then(|g| g.quick(&mut self.veins, &mut ctx, x, y, z)) {
-                return value;
-            }
+        if self.vein_gates.len() <= vein || self.vein_gates[vein].is_none() {
+            let _ = self.vein_gate(vein);
         }
-        self.vein_value(vein, x, y, z, |v| &v.density)
+        let generator = self.generator;
+        let min_y = generator.settings.min_y;
+        let mut ctx = crate::ore_vein::VeinContext {
+            noises: &generator.noises,
+            cache: &mut *self.cache,
+            base_x: self.base_x,
+            base_z: self.base_z,
+            min_y,
+        };
+        if let Some(Some(gate)) = self.vein_gates[vein].as_ref()
+            && let Some(value) = gate.quick(&mut self.veins, &mut ctx, x, y, z)
+        {
+            return value;
+        }
+        let Some(functions) = generator.settings.ore_veins.get(vein) else {
+            return 0.0;
+        };
+        crate::ore_vein::sample_block(&mut self.veins, &mut ctx, &functions.density, x, y, z)
     }
 
     fn vein_may_apply(&mut self, vein: usize, y: i32) -> bool {
@@ -472,6 +494,72 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
         let v0 = lerp(az, corners[0][0], corners[0][1]);
         let v1 = lerp(az, corners[1][0], corners[1][1]);
         lerp(ax, v0, v1)
+    }
+}
+
+/// Evaluates `min(primary(in), noodle)` for a whole cell (8 blocks at a time) with AVX2. The
+/// scalar expression is bit-identical: same operation order, no FMA, finite inputs only.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn transform_cell_outer_avx2(
+    primary: OuterSingle,
+    dens: &mut [f32],
+    nodes: &[[f32; 512]; 8],
+) {
+    use core::arch::x86_64::*;
+    let sign = _mm256_set1_ps(-0.0);
+    let one = _mm256_set1_ps(1.0);
+    let neg1 = _mm256_set1_ps(-1.0);
+    let half = _mm256_set1_ps(0.5);
+    let quarter = _mm256_set1_ps(0.25);
+    let twentyfour = _mm256_set1_ps(24.0);
+    let zero = _mm256_setzero_ps();
+    let lo = _mm256_set1_ps(-1_000_000.0);
+    let scale = _mm256_set1_ps(1.5);
+    let sixtyfour = _mm256_set1_ps(64.0);
+    let len = dens.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let x = unsafe { _mm256_loadu_ps(dens.as_ptr().add(i)) };
+        let p = match primary {
+            OuterSingle::Identity => x,
+            OuterSingle::Abs => _mm256_andnot_ps(sign, x),
+            OuterSingle::Square => _mm256_mul_ps(x, x),
+            OuterSingle::Cube => _mm256_mul_ps(_mm256_mul_ps(x, x), x),
+            OuterSingle::HalfNegative => {
+                let mask = _mm256_cmp_ps::<_CMP_GT_OQ>(x, zero);
+                _mm256_blendv_ps(_mm256_mul_ps(x, half), x, mask)
+            }
+            OuterSingle::QuarterNegative => {
+                let mask = _mm256_cmp_ps::<_CMP_GT_OQ>(x, zero);
+                _mm256_blendv_ps(_mm256_mul_ps(x, quarter), x, mask)
+            }
+            OuterSingle::Squeeze => {
+                let c = _mm256_min_ps(_mm256_max_ps(x, neg1), one);
+                let cf = _mm256_mul_ps(c, half);
+                let c2 = _mm256_mul_ps(c, c);
+                let c3 = _mm256_mul_ps(c2, c);
+                let cdiv = _mm256_div_ps(c3, twentyfour);
+                _mm256_sub_ps(cf, cdiv)
+            }
+            OuterSingle::Negate => _mm256_xor_ps(x, sign),
+        };
+        let g0 = unsafe { _mm256_loadu_ps(nodes[0].as_ptr().add(i)) };
+        let g1 = unsafe { _mm256_loadu_ps(nodes[1].as_ptr().add(i)) };
+        let g2 = unsafe { _mm256_loadu_ps(nodes[2].as_ptr().add(i)) };
+        let g3 = unsafe { _mm256_loadu_ps(nodes[3].as_ptr().add(i)) };
+        let a = _mm256_andnot_ps(sign, g2);
+        let b = _mm256_andnot_ps(sign, g3);
+        let m = _mm256_max_ps(a, b);
+        let other = _mm256_add_ps(g1, _mm256_mul_ps(m, scale));
+        let ge = _mm256_cmp_ps::<_CMP_GE_OQ>(g0, lo);
+        let lt = _mm256_cmp_ps::<_CMP_LT_OQ>(g0, zero);
+        let cond = _mm256_and_ps(ge, lt);
+        let noodle = _mm256_blendv_ps(other, sixtyfour, cond);
+        let res = _mm256_min_ps(p, noodle);
+        unsafe { _mm256_storeu_ps(dens.as_mut_ptr().add(i), res) };
+        i += 8;
     }
 }
 
@@ -1078,6 +1166,20 @@ impl NoiseChunkGenerator {
         } else {
             None
         };
+        let cell_volume = cell_w * cell_w * cell_h;
+        #[cfg(target_arch = "x86_64")]
+        let fast_outer = min_exact.is_some()
+            && primary_fast.is_some()
+            && sec_pure
+            && sec_nodes.len() == 4
+            && sec_prog
+                .as_ref()
+                .is_some_and(crate::density::OuterProgram::is_noodle_fast)
+            && cell_volume.is_multiple_of(8)
+            && cell_volume <= 512
+            && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let fast_outer = false;
         if min_exact.is_some() {
             inner_c.clear();
             inner_c.resize(corner_count, 0.0);
@@ -1420,6 +1522,9 @@ impl NoiseChunkGenerator {
                         let inv_xz = 1.0f32 / cell_w as f32;
                         let inv_y = 1.0f32 / cell_h as f32;
                         let [v000, v100, v010, v110, v001, v101, v011, v111] = v;
+                        let y_stride = cell_w * cell_w;
+                        debug_assert!(cell_h * y_stride <= 512);
+                        let out_ptr = out.as_mut_ptr();
                         for dz in 0..cell_w {
                             let az = dz as f32 * inv_xz;
                             let v00 = lerp(az, v000, v001);
@@ -1432,8 +1537,11 @@ impl NoiseChunkGenerator {
                                 let v_1 = lerp(ax, v01, v11);
                                 let step = (v_1 - v_0) * inv_y;
                                 let mut value = v_0;
-                                for dy in 0..cell_h {
-                                    out[(dy * cell_w + dz) * cell_w + dx] = value;
+                                let mut at = dz * cell_w + dx;
+                                for _ in 0..cell_h {
+                                    // SAFETY: `cell_h * cell_w * cell_w <= 512`, the slice length.
+                                    unsafe { *out_ptr.add(at) = value };
+                                    at += y_stride;
                                     value += step;
                                 }
                             }
@@ -1463,6 +1571,17 @@ impl NoiseChunkGenerator {
                         } else {
                             fill(&mut cell_sec, pick(&sec_c));
                         }
+                        if fast_outer {
+                            #[cfg(target_arch = "x86_64")]
+                            // SAFETY: AVX2 was detected above and `primary_fast` is set.
+                            unsafe {
+                                transform_cell_outer_avx2(
+                                    primary_fast.unwrap(),
+                                    &mut cell_dens[..cell_volume],
+                                    &cell_nodes,
+                                );
+                            }
+                        }
                     } else {
                         fill(
                             &mut cell_dens,
@@ -1478,17 +1597,25 @@ impl NoiseChunkGenerator {
                             ],
                         );
                     }
+                    let x_base = base_x + (cx * cell_w) as i32;
+                    let z_base = base_z + (cz * cell_w) as i32;
                     for dy in 0..cell_h {
                         let wy = cell_wy_base + dy as i32;
                         let y_off = ((wy - min_y) as usize) * 256;
                         for dz in 0..cell_w {
                             let lz = cz * cell_w + dz;
                             let z_off = y_off + lz * 16;
+                            let wz = z_base + dz as i32;
                             for dx in 0..cell_w {
                                 let lx = cx * cell_w + dx;
-                                let interpolated = cell_dens[(dy * cell_w + dz) * cell_w + dx];
-                                let density = if let Some((primary, secondary)) = min_exact {
-                                    let i = (dy * cell_w + dz) * cell_w + dx;
+                                let wx = x_base + dx as i32;
+                                let cell = (dy * cell_w + dz) * cell_w + dx;
+                                // SAFETY: `cell < cell_w * cell_w * cell_h <= 512`.
+                                let interpolated = unsafe { *cell_dens.get_unchecked(cell) };
+                                let density = if fast_outer {
+                                    f64::from(interpolated)
+                                } else if let Some((primary, secondary)) = min_exact {
+                                    let i = cell;
                                     let other = if sec_pure {
                                         if let Some(prog) = &sec_prog {
                                             prog.eval_cells(&cell_nodes, i)
@@ -1516,20 +1643,12 @@ impl NoiseChunkGenerator {
                                 };
 
                                 let density = match beardifier {
-                                    Some(b) => f64::from(
-                                        density as f32
-                                            + b.sample(base_x + lx as i32, wy, base_z + lz as i32),
-                                    ),
+                                    Some(b) => f64::from(density as f32 + b.sample(wx, wy, wz)),
                                     None => density,
                                 };
                                 let state = match dim {
                                     DimensionKind::Overworld => {
-                                        let is_bedrock = density > 0.0
-                                            && is_bedrock(
-                                                base_x + lx as i32,
-                                                wy,
-                                                base_z + lz as i32,
-                                            );
+                                        let is_bedrock = density > 0.0 && is_bedrock(wx, wy, wz);
                                         if is_bedrock {
                                             pal.bedrock
                                         } else if density > 0.0 {
@@ -1538,12 +1657,7 @@ impl NoiseChunkGenerator {
                                             let substance = if wy > aquifer_skip_y {
                                                 Some(aq.global_fluid_at(wy))
                                             } else {
-                                                aq.compute_substance(
-                                                    base_x + lx as i32,
-                                                    wy,
-                                                    base_z + lz as i32,
-                                                    density,
-                                                )
+                                                aq.compute_substance(wx, wy, wz, density)
                                             };
                                             match substance {
                                                 None if wy < 0 => pal.deepslate,
@@ -1833,9 +1947,6 @@ impl NoiseChunkGenerator {
                 let _ = chunk.sections_mut()[sy].set_biomes_u32(&section_biomes[sy]);
             }
         }
-        GEN_BIOMES.with(|cell| {
-            *cell.borrow_mut() = section_biomes;
-        });
         drop(biomes_timer);
 
         // Biome-aware top-down surface pass starting from each column's highest solid block.
@@ -1986,6 +2097,9 @@ impl NoiseChunkGenerator {
             veins: Default::default(),
             vein_gates: Vec::new(),
         };
+        GEN_BIOMES.with(|cell| {
+            *cell.borrow_mut() = section_biomes;
+        });
         let material = self.settings.material.as_deref();
         let surface_timer = crate::stage::enter(crate::stage::Stage::SurfaceRules);
         let surface_heights = material.map(|material| {

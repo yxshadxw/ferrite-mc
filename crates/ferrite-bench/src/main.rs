@@ -47,4 +47,23 @@ mod ui_tests {
         let ui = include_str!("../ui/app.js");
         assert!(ui.contains(r"rss_mb=([\d.]+),.*?\bcpu_percent="));
     }
+
+    /// Every `data-i18n` label on the page must exist in both the Korean and English tables;
+    /// a missing entry silently kept the Korean text on the English UI.
+    #[test]
+    fn every_translated_label_has_korean_and_english_text() {
+        let html = include_str!("../ui/index.html");
+        let ui = include_str!("../ui/app.js");
+        for part in html.split("data-i18n=\"").skip(1) {
+            let key = part.split('"').next().unwrap_or("");
+            if key.is_empty() {
+                continue;
+            }
+            let marker = format!("{key}:");
+            assert!(
+                ui.matches(&marker).count() >= 2,
+                "missing Korean or English text for {key}"
+            );
+        }
+    }
 }

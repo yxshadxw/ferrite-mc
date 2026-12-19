@@ -494,13 +494,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
                     viewers,
                     &view,
                     &mut scratch,
-                    &mut |vi, key, pkt| {
-                        if let Some(vi) = vi {
-                            per_viewer[vi].push(Arc::clone(pkt));
-                        } else {
-                            offline.push((key, Arc::clone(pkt)));
-                        }
-                    },
+                    &mut |target, pkt| emit_target_to_batch(target, pkt, per_viewer, offline),
                 );
             });
             for (vi, pkts) in per_viewer[..viewers.len()].iter_mut().enumerate() {
@@ -559,13 +553,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
             task.viewers,
             task.view,
             scratch,
-            &mut |vi, key, pkt| {
-                if let Some(vi) = vi {
-                    per_viewer[vi].push(Arc::clone(pkt));
-                } else {
-                    offline.push((key, Arc::clone(pkt)));
-                }
-            },
+            &mut |target, pkt| emit_target_to_batch(target, pkt, per_viewer, offline),
         );
     }
 
@@ -642,13 +630,7 @@ pub fn track_arc_batched_cached<S: std::hash::BuildHasher + Sync>(
                     viewers,
                     &view,
                     &mut scratch,
-                    &mut |vi, key, pkt| {
-                        if let Some(vi) = vi {
-                            per_viewer[vi].push(Arc::clone(pkt));
-                        } else {
-                            offline.push((key, Arc::clone(pkt)));
-                        }
-                    },
+                    &mut |target, pkt| emit_target_to_batch(target, pkt, per_viewer, offline),
                 );
             });
 
@@ -708,7 +690,7 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
     viewers: &[Viewer<'_, S>],
     cache: &mut VisibilityCache,
     encoder: &FrameEncoder,
-    on_framed: &mut impl FnMut(usize, ViewerKey, &mut Vec<u8>),
+    on_framed: &mut impl FnMut(usize, ViewerKey, &mut Vec<u8>, Option<&Arc<[u8]>>),
     on_offline: &mut impl FnMut(ViewerKey, &Arc<[u8]>),
 ) {
     if store.is_empty() {
@@ -734,6 +716,7 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
             let SingleBatchBuf {
                 per_viewer_framed,
                 offline,
+                shared_framed,
                 ..
             } = &mut *batch;
             if per_viewer_framed.len() < viewers.len() {
@@ -743,36 +726,41 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
                 v.clear();
             }
             offline.clear();
-            let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
-            let mut framed_pkt = Vec::with_capacity(64);
-            TRACK_SCRATCH.with(|sc| {
-                let mut scratch = sc.borrow_mut();
-                track_slice_with(
-                    pos,
-                    vel,
-                    flags,
-                    data,
-                    viewers,
-                    &view,
-                    &mut scratch,
-                    &mut |vi, key, pkt| {
-                        if let Some(vi) = vi {
-                            let pk = (pkt.as_ptr(), pkt.len());
-                            if pk != last_key {
-                                last_key = pk;
-                                framed_pkt.clear();
-                                encoder.encode(pkt, &mut framed_pkt);
-                            }
-                            per_viewer_framed[vi].extend_from_slice(&framed_pkt);
-                        } else {
-                            offline.push((key, Arc::clone(pkt)));
-                        }
-                    },
-                );
-            });
+            shared_framed.clear();
+            {
+                let mut emit = FramedEmit {
+                    encoder,
+                    per_viewer_framed,
+                    offline,
+                    framed_pkt: Vec::with_capacity(64),
+                    last_key: (std::ptr::null(), 0),
+                    shared: shared_framed,
+                    viewer_count: viewers.len(),
+                };
+                TRACK_SCRATCH.with(|sc| {
+                    let mut scratch = sc.borrow_mut();
+                    track_slice_with(
+                        pos,
+                        vel,
+                        flags,
+                        data,
+                        viewers,
+                        &view,
+                        &mut scratch,
+                        &mut |target, pkt| emit.emit(target, pkt),
+                    );
+                });
+            }
+            let shared_arc = if shared_framed.is_empty() {
+                None
+            } else {
+                let arc: Arc<[u8]> = Arc::from(shared_framed.as_slice());
+                shared_framed.clear();
+                Some(arc)
+            };
             for (vi, buf) in per_viewer_framed[..viewers.len()].iter_mut().enumerate() {
-                if !buf.is_empty() {
-                    on_framed(vi, viewers[vi].key, buf);
+                if !buf.is_empty() || shared_arc.is_some() {
+                    on_framed(vi, viewers[vi].key, buf, shared_arc.as_ref());
                     buf.clear();
                 }
             }
@@ -806,6 +794,7 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
         let SingleBatchBuf {
             per_viewer_framed,
             offline,
+            shared_framed,
             ..
         } = batch;
         let n_viewers = task.viewers.len();
@@ -816,8 +805,16 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
             v.clear();
         }
         offline.clear();
-        let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
-        let mut framed_pkt = Vec::with_capacity(64);
+        shared_framed.clear();
+        let mut emit = FramedEmit {
+            encoder: task.encoder,
+            per_viewer_framed,
+            offline,
+            framed_pkt: Vec::with_capacity(64),
+            last_key: (std::ptr::null(), 0),
+            shared: shared_framed,
+            viewer_count: n_viewers,
+        };
         track_slice_with(
             task.pos,
             task.vel,
@@ -826,19 +823,7 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
             task.viewers,
             task.view,
             scratch,
-            &mut |vi, key, pkt| {
-                if let Some(vi) = vi {
-                    let pk = (pkt.as_ptr(), pkt.len());
-                    if pk != last_key {
-                        last_key = pk;
-                        framed_pkt.clear();
-                        task.encoder.encode(pkt, &mut framed_pkt);
-                    }
-                    per_viewer_framed[vi].extend_from_slice(&framed_pkt);
-                } else {
-                    offline.push((key, Arc::clone(pkt)));
-                }
-            },
+            &mut |target, pkt| emit.emit(target, pkt),
         );
     }
 
@@ -894,6 +879,7 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
         let SingleBatchBuf {
             per_viewer_framed,
             offline,
+            shared_framed,
             ..
         } = &mut *batch;
         if per_viewer_framed.len() < viewers.len() {
@@ -903,33 +889,31 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
             v.clear();
         }
         offline.clear();
-        let mut last_key: (*const u8, usize) = (std::ptr::null(), 0);
-        let mut framed_pkt = Vec::with_capacity(64);
-        TRACK_SCRATCH.with(|sc| {
-            let mut scratch = sc.borrow_mut();
-            track_slice_with(
-                p0,
-                v0,
-                f0,
-                d0,
-                viewers,
-                &view,
-                &mut scratch,
-                &mut |vi, key, pkt| {
-                    if let Some(vi) = vi {
-                        let pk = (pkt.as_ptr(), pkt.len());
-                        if pk != last_key {
-                            last_key = pk;
-                            framed_pkt.clear();
-                            encoder.encode(pkt, &mut framed_pkt);
-                        }
-                        per_viewer_framed[vi].extend_from_slice(&framed_pkt);
-                    } else {
-                        offline.push((key, Arc::clone(pkt)));
-                    }
-                },
-            );
-        });
+        shared_framed.clear();
+        {
+            let mut emit = FramedEmit {
+                encoder,
+                per_viewer_framed,
+                offline,
+                framed_pkt: Vec::with_capacity(64),
+                last_key: (std::ptr::null(), 0),
+                shared: shared_framed,
+                viewer_count: viewers.len(),
+            };
+            TRACK_SCRATCH.with(|sc| {
+                let mut scratch = sc.borrow_mut();
+                track_slice_with(
+                    p0,
+                    v0,
+                    f0,
+                    d0,
+                    viewers,
+                    &view,
+                    &mut scratch,
+                    &mut |target, pkt| emit.emit(target, pkt),
+                );
+            });
+        }
 
         let mut completed = {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -951,6 +935,24 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
         for w_batch in &mut completed {
             offline.append(&mut w_batch.offline);
         }
+        let shared_arc = {
+            let mut total_shared = shared_framed.len();
+            for w_batch in &completed {
+                total_shared += w_batch.shared_framed.len();
+            }
+            if total_shared == 0 {
+                None
+            } else {
+                shared_framed.reserve(total_shared.saturating_sub(shared_framed.len()));
+                for w_batch in &mut completed {
+                    shared_framed.extend_from_slice(&w_batch.shared_framed);
+                    w_batch.shared_framed.clear();
+                }
+                let arc: Arc<[u8]> = Arc::from(shared_framed.as_slice());
+                shared_framed.clear();
+                Some(arc)
+            }
+        };
         for (vi, main_buf) in per_viewer_framed[..viewers.len()].iter_mut().enumerate() {
             let mut total = main_buf.len();
             let mut single_worker: Option<usize> = None;
@@ -964,15 +966,19 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
                     worker_count += 1;
                 }
             }
+            let shared = shared_arc.as_ref();
             if total == 0 {
+                if shared.is_some() {
+                    on_framed(vi, viewers[vi].key, main_buf, shared);
+                }
                 continue;
             }
             if worker_count == 0 {
-                on_framed(vi, viewers[vi].key, main_buf);
+                on_framed(vi, viewers[vi].key, main_buf, shared);
                 main_buf.clear();
             } else if main_buf.is_empty() && worker_count == 1 {
                 let buf = &mut completed[single_worker.unwrap()].per_viewer_framed[vi];
-                on_framed(vi, viewers[vi].key, buf);
+                on_framed(vi, viewers[vi].key, buf, shared);
                 buf.clear();
             } else {
                 main_buf.reserve(total.saturating_sub(main_buf.len()));
@@ -984,7 +990,7 @@ pub fn track_framed_cached<S: std::hash::BuildHasher + Sync>(
                         bytes.clear();
                     }
                 }
-                on_framed(vi, viewers[vi].key, main_buf);
+                on_framed(vi, viewers[vi].key, main_buf, shared);
                 main_buf.clear();
             }
         }
@@ -1193,6 +1199,107 @@ struct SingleBatchBuf {
     per_viewer: Vec<Vec<Arc<[u8]>>>,
     per_viewer_framed: Vec<Vec<u8>>,
     offline: Vec<(ViewerKey, Arc<[u8]>)>,
+    shared_framed: Vec<u8>,
+}
+
+/// One packet delivery target produced by the tracker core.
+enum EmitTarget<'a> {
+    Offline(ViewerKey),
+    Bits { words: &'a [u64], base: usize },
+}
+
+#[inline]
+fn emit_target_to_batch(
+    target: EmitTarget<'_>,
+    pkt: &Arc<[u8]>,
+    per_viewer: &mut [Vec<Arc<[u8]>>],
+    offline: &mut Vec<(ViewerKey, Arc<[u8]>)>,
+) {
+    match target {
+        EmitTarget::Offline(key) => offline.push((key, Arc::clone(pkt))),
+        EmitTarget::Bits { words, base } => {
+            for (w, &word) in words.iter().enumerate() {
+                let mut m = word;
+                let b = base + (w << 6);
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    if let Some(pkts) = per_viewer.get_mut(b + tz) {
+                        pkts.push(Arc::clone(pkt));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn bits_cover_all(words: &[u64], base: usize, n: usize) -> bool {
+    if n == 0 || base != 0 {
+        return false;
+    }
+    let needed = n.div_ceil(64);
+    if words.len() < needed {
+        return false;
+    }
+    let full = n / 64;
+    for (w, &word) in words.iter().take(needed).enumerate() {
+        let expected = if w < full {
+            u64::MAX
+        } else {
+            (1u64 << (n % 64)) - 1
+        };
+        if word != expected {
+            return false;
+        }
+    }
+    true
+}
+
+struct FramedEmit<'a> {
+    encoder: &'a FrameEncoder,
+    per_viewer_framed: &'a mut [Vec<u8>],
+    offline: &'a mut Vec<(ViewerKey, Arc<[u8]>)>,
+    framed_pkt: Vec<u8>,
+    last_key: (*const u8, usize),
+    shared: &'a mut Vec<u8>,
+    viewer_count: usize,
+}
+
+impl FramedEmit<'_> {
+    fn frame(&mut self, pkt: &Arc<[u8]>) {
+        let pk = (pkt.as_ptr(), pkt.len());
+        if pk != self.last_key {
+            self.last_key = pk;
+            self.framed_pkt.clear();
+            self.encoder.encode(pkt, &mut self.framed_pkt);
+        }
+    }
+
+    fn emit(&mut self, target: EmitTarget<'_>, pkt: &Arc<[u8]>) {
+        match target {
+            EmitTarget::Offline(key) => self.offline.push((key, Arc::clone(pkt))),
+            EmitTarget::Bits { words, base } => {
+                if bits_cover_all(words, base, self.viewer_count) {
+                    self.frame(pkt);
+                    self.shared.extend_from_slice(&self.framed_pkt);
+                    return;
+                }
+                self.frame(pkt);
+                for (w, &word) in words.iter().enumerate() {
+                    let mut m = word;
+                    let b = base + (w << 6);
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if let Some(buf) = self.per_viewer_framed.get_mut(b + tz) {
+                            buf.extend_from_slice(&self.framed_pkt);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Read-only snapshot of the current tick's viewer roster, SoA coordinates, dirty mask, and
@@ -1271,9 +1378,6 @@ pub struct VisibilityCache {
     vx: Vec<f64>,
     vz: Vec<f64>,
     vrange: Vec<i32>,
-    prev_vx: Vec<f64>,
-    prev_vz: Vec<f64>,
-    prev_vrange: Vec<i32>,
     v_changed_bits: Vec<u64>,
     any_viewer_changed: bool,
     all_viewers_changed: bool,
@@ -1300,9 +1404,6 @@ impl Default for VisibilityCache {
             vx: Vec::new(),
             vz: Vec::new(),
             vrange: Vec::new(),
-            prev_vx: Vec::new(),
-            prev_vz: Vec::new(),
-            prev_vrange: Vec::new(),
             v_changed_bits: Vec::new(),
             any_viewer_changed: true,
             all_viewers_changed: true,
@@ -1375,9 +1476,6 @@ impl VisibilityCache {
         self.last_full = !same;
         if same {
             self.refresh_incremental(pos, viewers, vis_words);
-            self.vx.clear();
-            self.vz.clear();
-            self.vrange.clear();
             self.v_changed_bits.clear();
             self.v_changed_bits.resize(vis_words, 0);
             let mut any_chg = false;
@@ -1385,6 +1483,8 @@ impl VisibilityCache {
             let mut min_vr = i32::MAX;
             let mut max_step = 0.0f64;
             let mut any_vr = false;
+            // The previous viewer coordinates live in `vx/vz/vrange` until this loop replaces
+            // them in place, so a steady roster needs no second copy of the arrays.
             for (vi, viewer) in viewers.iter().enumerate() {
                 let x = viewer.pos.x;
                 let z = viewer.pos.z;
@@ -1392,32 +1492,27 @@ impl VisibilityCache {
                 if r < min_vr {
                     min_vr = r;
                 }
-                self.vx.push(x);
-                self.vz.push(z);
-                self.vrange.push(r);
-                let dx = (x - self.prev_vx[vi]).abs();
-                let dz = (z - self.prev_vz[vi]).abs();
+                let prev_r = self.vrange[vi];
+                let dx = (x - self.vx[vi]).abs();
+                let dz = (z - self.vz[vi]).abs();
                 let step = dx + dz;
                 if step > max_step {
                     max_step = step;
                 }
-                if r != self.prev_vrange[vi] {
+                if r != prev_r {
                     any_vr = true;
                 }
                 let chunk_chg =
                     viewer.chunks_epoch == 0 || viewer.chunks_epoch != self.viewers[vi].1;
-                if chunk_chg || step > 0.0 || r != self.prev_vrange[vi] {
+                if chunk_chg || step > 0.0 || r != prev_r {
                     self.v_changed_bits[vi >> 6] |= 1u64 << (vi & 63);
                     any_chg = true;
                     changed_count += 1;
                 }
+                self.vx[vi] = x;
+                self.vz[vi] = z;
+                self.vrange[vi] = r;
             }
-            self.prev_vx.clear();
-            self.prev_vx.extend_from_slice(&self.vx);
-            self.prev_vz.clear();
-            self.prev_vz.extend_from_slice(&self.vz);
-            self.prev_vrange.clear();
-            self.prev_vrange.extend_from_slice(&self.vrange);
             self.any_viewer_changed = any_chg;
             self.all_viewers_changed = changed_count == n;
             self.min_vrange = if n == 0 { 0 } else { min_vr };
@@ -1443,12 +1538,6 @@ impl VisibilityCache {
                 self.vz.push(viewer.pos.z);
                 self.vrange.push(r);
             }
-            self.prev_vx.clear();
-            self.prev_vx.extend_from_slice(&self.vx);
-            self.prev_vz.clear();
-            self.prev_vz.extend_from_slice(&self.vz);
-            self.prev_vrange.clear();
-            self.prev_vrange.extend_from_slice(&self.vrange);
             self.v_changed_bits.clear();
             self.v_changed_bits.resize(vis_words, !0u64);
             self.any_viewer_changed = true;
@@ -1663,6 +1752,7 @@ thread_local! {
                 per_viewer: Vec::new(),
                 per_viewer_framed: Vec::new(),
                 offline: Vec::new(),
+                shared_framed: Vec::new(),
             })
         };
     static SHARED_VIS: std::cell::RefCell<SharedVisCache> =
@@ -1678,7 +1768,7 @@ fn track_slice_with<S: std::hash::BuildHasher>(
     viewers: &[Viewer<'_, S>],
     view: &RosterView<'_>,
     scratch: &mut TrackScratch,
-    emit: &mut impl FnMut(Option<usize>, ViewerKey, &Arc<[u8]>),
+    emit: &mut impl FnMut(EmitTarget<'_>, &Arc<[u8]>),
 ) {
     let TrackScratch {
         pkt_buf,
@@ -1766,18 +1856,20 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                     pkt_buf,
                 );
                 for (w, word) in state.seen_bits.iter_mut().enumerate() {
-                    let mut m = *word;
-                    *word = 0;
-                    let base = w << 6;
-                    while m != 0 {
-                        let tz = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let vi = base | tz;
-                        emit(Some(vi), viewers[vi].key, &packet);
+                    let m = std::mem::take(word);
+                    if m != 0 {
+                        let bits = [m];
+                        emit(
+                            EmitTarget::Bits {
+                                words: &bits,
+                                base: w << 6,
+                            },
+                            &packet,
+                        );
                     }
                 }
                 for (key, _) in state.absent.drain(..) {
-                    emit(None, key, &packet);
+                    emit(EmitTarget::Offline(key), &packet);
                 }
             }
             continue;
@@ -1797,7 +1889,7 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                             pkt_buf,
                         )
                     });
-                    emit(None, *key, pkt);
+                    emit(EmitTarget::Offline(*key), pkt);
                     false
                 } else {
                     true
@@ -1936,14 +2028,15 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                             }
                             build_pairing_packets(data, pos, pkt_buf, paired_equipment)
                         });
+                        let bit_words = [started_w];
                         for pkt in pkts.iter() {
-                            let mut sm = started_w;
-                            while sm != 0 {
-                                let tz = sm.trailing_zeros() as usize;
-                                sm &= sm - 1;
-                                let vi = base_vi | tz;
-                                emit(Some(vi), viewers[vi].key, pkt);
-                            }
+                            emit(
+                                EmitTarget::Bits {
+                                    words: &bit_words,
+                                    base: base_vi,
+                                },
+                                pkt,
+                            );
                         }
                     }
                     if stopped_w != 0 {
@@ -1955,13 +2048,14 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                                 pkt_buf,
                             )
                         });
-                        let mut sm = stopped_w;
-                        while sm != 0 {
-                            let tz = sm.trailing_zeros() as usize;
-                            sm &= sm - 1;
-                            let vi = base_vi | tz;
-                            emit(Some(vi), viewers[vi].key, pkt);
-                        }
+                        let bit_words = [stopped_w];
+                        emit(
+                            EmitTarget::Bits {
+                                words: &bit_words,
+                                base: base_vi,
+                            },
+                            pkt,
+                        );
                     }
                     data.tracker.seen_bits[w] = new_w;
                 }
@@ -1973,9 +2067,23 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                 data.tracker.safe_margin = if full_margin { min_margin } else { 0.0 };
             }
         }
-        send_changes_arc(data, pos, vel, &mut flags, info, pkt_buf, &mut |vi, pkt| {
-            emit(Some(vi), viewers[vi].key, pkt)
-        });
+        send_changes_arc(
+            data,
+            pos,
+            vel,
+            &mut flags,
+            info,
+            pkt_buf,
+            &mut |bits, pkt| {
+                emit(
+                    EmitTarget::Bits {
+                        words: bits,
+                        base: 0,
+                    },
+                    pkt,
+                )
+            },
+        );
         flags_slice[i] = flags;
     }
 }
@@ -2015,22 +2123,14 @@ fn send_changes_arc(
     flags: &mut Flags,
     info: TrackingInfo,
     pkt_buf: &mut Vec<u8>,
-    emit_viewer: &mut impl FnMut(usize, &Arc<[u8]>),
+    emit_bits: &mut impl FnMut(&[u64], &Arc<[u8]>),
 ) {
     let id = VarInt(data.id);
     let on_ground = flags.has(Flags::ON_GROUND);
     let seen_bits = &data.tracker.seen_bits;
     let has_present = seen_bits.iter().any(|&w| w != 0);
     let mut broadcast_pkt = |packet: &Arc<[u8]>| {
-        for (w, &word) in seen_bits.iter().enumerate() {
-            let mut m = word;
-            let base = w << 6;
-            while m != 0 {
-                let tz = m.trailing_zeros() as usize;
-                m &= m - 1;
-                emit_viewer(base | tz, packet);
-            }
-        }
+        emit_bits(seen_bits, packet);
     };
     // `track_slice` already synced the state-backed metadata for this tick before pairing.
     let base = &mut data.tracker.base;
@@ -2359,6 +2459,74 @@ mod tests {
             chunks_epoch: 0,
             chunks_delta: None,
         }
+    }
+
+    #[test]
+    fn framed_tracking_shares_full_broadcasts_and_sends_partial_views_to_their_viewers() {
+        let chunks = HashSet::from([(0, 0)]);
+        let keys = [
+            (Uuid::from_u128(1), 0),
+            (Uuid::from_u128(2), 0),
+            (Uuid::from_u128(3), 0),
+        ];
+        let encoder = FrameEncoder::new_compressed(None, 6, false);
+
+        // All viewers see the entity: one shared framed stream, no per-viewer bytes.
+        let mut store = EntityStore::default();
+        spawn(&mut store, Vec3::new(8.0, 64.0, 8.0));
+        let viewers = [
+            viewer(keys[0], 10.0, 10.0, 10, &chunks),
+            viewer(keys[1], 10.0, 10.0, 10, &chunks),
+        ];
+        let mut cache = VisibilityCache::new();
+        let mut shared: [Option<Arc<[u8]>>; 2] = [None, None];
+        let mut personal: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        track_framed_cached(
+            &mut store,
+            &viewers,
+            &mut cache,
+            &encoder,
+            &mut |vi, _, buf, shared_pkt| {
+                shared[vi] = shared_pkt.cloned();
+                personal[vi] = buf.clone();
+            },
+            &mut |_, _| {},
+        );
+        assert!(shared[0].as_ref().is_some_and(|b| !b.is_empty()));
+        assert!(Arc::ptr_eq(
+            shared[0].as_ref().unwrap(),
+            shared[1].as_ref().unwrap()
+        ));
+        assert!(personal.iter().all(Vec::is_empty));
+
+        // A third loaded viewer outside range gets none of the pairing stream: the remaining
+        // two viewers receive their own framed copy instead of a shared broadcast.
+        let mut store = EntityStore::default();
+        spawn(&mut store, Vec3::new(8.0, 64.0, 8.0));
+        let viewers = [
+            viewer(keys[0], 10.0, 10.0, 10, &chunks),
+            viewer(keys[1], 10.0, 10.0, 10, &chunks),
+            viewer(keys[2], 105.0, 8.0, 10, &chunks),
+        ];
+        let mut cache = VisibilityCache::new();
+        let mut called = [false; 3];
+        let mut shared_seen = [false; 3];
+        let mut personal_lens = [0usize; 3];
+        track_framed_cached(
+            &mut store,
+            &viewers,
+            &mut cache,
+            &encoder,
+            &mut |vi, _, buf, shared_pkt| {
+                called[vi] = true;
+                shared_seen[vi] = shared_pkt.is_some();
+                personal_lens[vi] = buf.len();
+            },
+            &mut |_, _| {},
+        );
+        assert!(called[0] && called[1] && !called[2]);
+        assert!(!shared_seen[0] && !shared_seen[1]);
+        assert!(personal_lens[0] > 0 && personal_lens[1] > 0);
     }
 
     #[test]

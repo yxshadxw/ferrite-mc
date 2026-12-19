@@ -239,28 +239,37 @@ impl TemperatureModel {
 /// Fast biome membership test: O(1) bitmask for standard biome IDs `< 128`, with Vec fallback.
 #[derive(Clone, Debug)]
 pub struct BiomeSet {
-    mask: u128,
+    mask_lo: u64,
+    mask_hi: u64,
     extra: Vec<u32>,
 }
 
 impl BiomeSet {
     fn from_ids(ids: Vec<u32>) -> Self {
-        let mut mask = 0u128;
+        let (mut mask_lo, mut mask_hi) = (0u64, 0u64);
         let mut extra = Vec::new();
         for id in ids {
-            if id < 128 {
-                mask |= 1u128 << id;
+            if id < 64 {
+                mask_lo |= 1u64 << id;
+            } else if id < 128 {
+                mask_hi |= 1u64 << (id - 64);
             } else {
                 extra.push(id);
             }
         }
-        Self { mask, extra }
+        Self {
+            mask_lo,
+            mask_hi,
+            extra,
+        }
     }
 
     #[inline(always)]
     fn contains(&self, id: u32) -> bool {
-        if id < 128 {
-            (self.mask & (1u128 << id)) != 0
+        if id < 64 {
+            (self.mask_lo & (1u64 << id)) != 0
+        } else if id < 128 {
+            (self.mask_hi & (1u64 << (id - 64))) != 0
         } else {
             self.extra.contains(&id)
         }
@@ -268,42 +277,47 @@ impl BiomeSet {
 }
 
 /// `MaterialCondition`, compiled.
+///
+/// The discriminants are spaced out on purpose: a dense enum lets LLVM lower the condition
+/// dispatch in `Ctx::test` to one indirect jump whose target changes with every condition, while
+/// sparse tags lower to direct comparisons that the branch predictor handles better.
 #[derive(Clone, Debug)]
+#[repr(u8)]
 pub enum Cond {
-    Biome(BiomeSet),
+    Biome(BiomeSet) = 0,
     Noise {
         noise: usize,
         min: f64,
         max: f64,
         is_3d: bool,
-    },
+    } = 13,
     Gradient {
         random: usize,
         true_at: Anchor,
         false_at: Anchor,
-    },
+    } = 89,
     Y {
         anchor: Anchor,
         surface_depth_multiplier: i32,
         add_stone_depth: bool,
-    },
+    } = 31,
     Water {
         offset: i32,
         surface_depth_multiplier: i32,
         add_stone_depth: bool,
-    },
-    Steep,
-    Not(Box<Cond>),
-    Hole,
-    AbovePreliminarySurface,
+    } = 59,
+    Steep = 73,
+    Not(Box<Cond>) = 97,
+    Hole = 109,
+    AbovePreliminarySurface = 127,
     /// `TemperatureCondition`: `Biome.coldEnoughToSnow` at the block.
-    Temperature,
+    Temperature = 211,
     StoneDepth {
         offset: i32,
         add_surface_depth: bool,
         secondary_depth_range: i32,
         ceiling: bool,
-    },
+    } = 47,
 }
 
 /// `MaterialRule`, compiled.
@@ -490,12 +504,94 @@ fn rule_may_apply<E: SurfaceEnv + ?Sized>(
     }
 }
 
+/// Instruction token tags of the flat program stream. A token with `ACTION_BIT` clear is a
+/// condition index (its fail target is the next `u32`); set bits select an action.
+const ACTION_BIT: u32 = 1 << 31;
+const KIND_MASK: u32 = 3 << 29;
+const BLOCK_KIND: u32 = 0;
+const BANDLANDS_KIND: u32 = 1 << 29;
+const OREVEIN_KIND: u32 = 2 << 29;
+
+/// A rule tree flattened into a linear decision list of `u32` tokens plus side tables for the
+/// conditions and ore veins. Nested sequences and conditions run in one loop without recursive
+/// `apply` calls; a failed `OreVein` falls through to the next alternative. Keeping the hot
+/// `Test` path as a plain token check avoids the indirect jump table of a large enum dispatch.
+#[derive(Clone, Debug)]
+struct Program {
+    code: Vec<u32>,
+    conds: Vec<Cond>,
+    veins: Vec<OreVein>,
+}
+
+impl Program {
+    fn compile(rule: &Rule) -> Self {
+        fn emit(
+            rule: &Rule,
+            code: &mut Vec<u32>,
+            conds: &mut Vec<Cond>,
+            veins: &mut Vec<OreVein>,
+        ) -> Vec<usize> {
+            match rule {
+                Rule::Block(state) => {
+                    code.push(ACTION_BIT | BLOCK_KIND | u32::from(*state));
+                    Vec::new()
+                }
+                Rule::Bandlands => {
+                    code.push(ACTION_BIT | BANDLANDS_KIND);
+                    Vec::new()
+                }
+                Rule::OreVein(vein) => {
+                    let idx = veins.len() as u32;
+                    veins.push(vein.clone());
+                    code.push(ACTION_BIT | OREVEIN_KIND | idx);
+                    Vec::new()
+                }
+                Rule::Sequence(rules) => {
+                    let mut escapes = Vec::new();
+                    for (i, child) in rules.iter().enumerate() {
+                        let child_escapes = emit(child, code, conds, veins);
+                        if i + 1 == rules.len() {
+                            escapes.extend(child_escapes);
+                        } else {
+                            let next = code.len() as u32;
+                            for idx in child_escapes {
+                                code[idx] = next;
+                            }
+                        }
+                    }
+                    escapes
+                }
+                Rule::Condition(cond, then) => {
+                    let cond_idx = conds.len() as u32;
+                    conds.push(cond.clone());
+                    code.push(cond_idx);
+                    let fail = code.len();
+                    code.push(u32::MAX);
+                    let mut escapes = vec![fail];
+                    escapes.extend(emit(then, code, conds, veins));
+                    escapes
+                }
+            }
+        }
+        let mut code = Vec::new();
+        let mut conds = Vec::new();
+        let mut veins = Vec::new();
+        let escapes = emit(rule, &mut code, &mut conds, &mut veins);
+        let end = code.len() as u32;
+        for idx in escapes {
+            code[idx] = end;
+        }
+        Self { code, conds, veins }
+    }
+}
+
 /// `MaterialSystem`.
 pub struct MaterialSystem {
-    rule: Rule,
+    rule: Program,
     /// `rule` for blocks below the preliminary surface: every `above_preliminary_surface` branch
     /// is false there, so it is dropped.
     rule_below: Rule,
+    rule_below_program: Program,
     noise_names: Vec<String>,
     noises: Vec<Arc<NormalNoise>>,
     gradients: Vec<PositionalRandom>,
@@ -693,10 +789,14 @@ struct JitterMemo {
     height: usize,
     /// `NaN` in the first slot marks an unfilled corner (real values are within +-0.45).
     data: Vec<[f64; 3]>,
+    /// One bit per quart cell whose eight corners have all been checked this chunk.
+    cells: Vec<u64>,
 }
 
+type JitterPoolEntry = (Vec<[f64; 3]>, Vec<u64>);
+
 thread_local! {
-    static JITTER_POOL: std::cell::RefCell<Vec<Vec<[f64; 3]>>> =
+    static JITTER_POOL: std::cell::RefCell<Vec<JitterPoolEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -705,10 +805,13 @@ impl JitterMemo {
 
     fn new(min_x: i32, min_y: i32, min_z: i32, height: usize) -> Self {
         let len = height * (Self::WIDTH * Self::WIDTH) as usize;
-        let data = JITTER_POOL.with(|cell| {
+        let cells_len = height.saturating_sub(1) * ((Self::WIDTH - 1) * (Self::WIDTH - 1)) as usize;
+        let (data, cells) = JITTER_POOL.with(|cell| {
             let mut v = cell.borrow_mut().pop().unwrap_or_default();
-            v.clear();
-            v.resize(len, [f64::NAN; 3]);
+            v.0.clear();
+            v.0.resize(len, [f64::NAN; 3]);
+            v.1.clear();
+            v.1.resize(cells_len.div_ceil(64), 0);
             v
         });
         Self {
@@ -717,6 +820,47 @@ impl JitterMemo {
             min_z,
             height,
             data,
+            cells,
+        }
+    }
+
+    /// Fills the 8 jitter corners of quart cell `(px, py, pz)` in one pass.
+    /// The common chunk path has all corners inside the memo grid; other cells fall back per corner.
+    #[inline]
+    fn fill_corners(&mut self, seed: i64, px: i32, py: i32, pz: i32, out: &mut [[f64; 3]; 8]) {
+        let dx = px - self.min_x;
+        let dy = py - self.min_y;
+        let dz = pz - self.min_z;
+        if dx >= 0
+            && dx + 1 < Self::WIDTH
+            && dz >= 0
+            && dz + 1 < Self::WIDTH
+            && dy >= 0
+            && (dy as usize) + 1 < self.height
+        {
+            let base = ((dy as usize) * Self::WIDTH as usize + dz as usize) * Self::WIDTH as usize
+                + dx as usize;
+            for (i, out_slot) in out.iter_mut().enumerate() {
+                let bx = (i >> 2) & 1;
+                let by = (i >> 1) & 1;
+                let bz = i & 1;
+                let idx = base
+                    + bx
+                    + bz * Self::WIDTH as usize
+                    + by * Self::WIDTH as usize * Self::WIDTH as usize;
+                let slot = &mut self.data[idx];
+                if slot[0].is_nan() {
+                    *slot = corner_fiddle(seed, px + bx as i32, py + by as i32, pz + bz as i32);
+                }
+                *out_slot = *slot;
+            }
+        } else {
+            for (i, out_slot) in out.iter_mut().enumerate() {
+                let bx = if i & 4 == 0 { 0 } else { 1 };
+                let by = if i & 2 == 0 { 0 } else { 1 };
+                let bz = if i & 1 == 0 { 0 } else { 1 };
+                *out_slot = self.corner(seed, px + bx, py + by, pz + bz);
+            }
         }
     }
 
@@ -744,10 +888,11 @@ impl JitterMemo {
 impl Drop for JitterMemo {
     fn drop(&mut self) {
         let data = std::mem::take(&mut self.data);
+        let cells = std::mem::take(&mut self.cells);
         JITTER_POOL.with(|cell| {
             let mut pool = cell.borrow_mut();
             if pool.len() < 4 {
-                pool.push(data);
+                pool.push((data, cells));
             }
         });
     }
@@ -802,10 +947,18 @@ struct Ctx<'a, E: SurfaceEnv + ?Sized> {
     biome: Option<u32>,
     quart_jitter_key: (i32, i32, i32),
     quart_jitter: [[f64; 3]; 8],
+    /// Per-column-cell cache of the eight jitter corner contributions: `(cols_stamp, px, py, pz)`
+    /// keys the pre-squared x/z terms (in the same order as the distance sum) and raw y jitter.
+    jitter_terms_key: (i32, i32, i32, i32),
+    jitter_x2: [f64; 8],
+    jitter_z2: [f64; 8],
+    jitter_jy: [f64; 8],
     jitter_memo: Option<JitterMemo>,
     /// The last quart cell whose eight corners were uniform, and its biome. A cell found uniform
     /// stays so (the grid only ever gains entries), so the lookup is skipped for the next blocks.
     uniform_cell: Option<((i32, i32, i32), u32)>,
+    /// The last quart cell known not to be uniform; rechecked only when the cell changes.
+    uniform_miss: Option<(i32, i32, i32)>,
     noise_2d: Vec<(i32, f64)>,
     noise_3d: Vec<(i64, f64)>,
 }
@@ -816,59 +969,118 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
         if let Some(b) = self.biome {
             return b;
         }
+        let b = self.biome_slow();
+        self.biome = Some(b);
+        b
+    }
+
+    /// Queries (and caches) whether the quart cell containing `(x, y, z)` is uniform, so the
+    /// surface loop can reuse a uniform biome across all blocks of a cell.
+    #[inline]
+    fn cached_uniform_biome(&mut self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let key = ((x - 2) >> 2, (y - 2) >> 2, (z - 2) >> 2);
+        if let Some((cached_key, biome)) = self.uniform_cell
+            && cached_key == key
+        {
+            return Some(biome);
+        }
+        let found = self.env.uniform_quart_biome(key.0, key.1, key.2);
+        // A non-uniform cell can become uniform later as the lazily filled biome grid gains
+        // entries, so only cache the uniform result (the same rule as `uniform_cell` before).
+        if let Some(biome) = found {
+            self.uniform_cell = Some((key, biome));
+            self.uniform_miss = None;
+        } else {
+            self.uniform_miss = Some(key);
+        }
+        found
+    }
+
+    #[inline(never)]
+    fn biome_slow(&mut self) -> u32 {
         let (abs_x, abs_y, abs_z) = (self.x - 2, self.y - 2, self.z - 2);
         let (px, py, pz) = (abs_x >> 2, abs_y >> 2, abs_z >> 2);
+        let key = (px, py, pz);
         let uniform = match self.uniform_cell {
-            Some((key, biome)) if key == (px, py, pz) => Some(biome),
+            Some((cached, biome)) if cached == key => Some(biome),
+            _ if self.uniform_miss == Some(key) => None,
             _ => {
                 let found = self.env.uniform_quart_biome(px, py, pz);
                 if let Some(biome) = found {
-                    self.uniform_cell = Some(((px, py, pz), biome));
+                    self.uniform_cell = Some((key, biome));
+                    self.uniform_miss = None;
+                } else {
+                    self.uniform_miss = Some(key);
                 }
                 found
             }
         };
-        let b = if let Some(uniform) = uniform {
+        if let Some(uniform) = uniform {
             uniform
         } else {
-            if self.quart_jitter_key != (px, py, pz) {
-                self.quart_jitter_key = (px, py, pz);
-                let seed = self.sys.biome_zoom_seed;
-                for (i, slot) in self.quart_jitter.iter_mut().enumerate() {
-                    let cx = if i & 4 == 0 { px } else { px + 1 };
-                    let cy = if i & 2 == 0 { py } else { py + 1 };
-                    let cz = if i & 1 == 0 { pz } else { pz + 1 };
-                    *slot = match &mut self.jitter_memo {
-                        Some(memo) => memo.corner(seed, cx, cy, cz),
-                        None => corner_fiddle(seed, cx, cy, cz),
-                    };
+            let fx = f64::from(abs_x & 3) * 0.25;
+            let fy = f64::from(abs_y & 3) * 0.25;
+            let fz = f64::from(abs_z & 3) * 0.25;
+            let seed = self.sys.biome_zoom_seed;
+            let terms_key = (self.col_stamp, px, py, pz);
+            if self.jitter_terms_key != terms_key {
+                self.jitter_terms_key = terms_key;
+                if self.quart_jitter_key != (px, py, pz) {
+                    self.quart_jitter_key = (px, py, pz);
+                    match &mut self.jitter_memo {
+                        Some(memo) => memo.fill_corners(seed, px, py, pz, &mut self.quart_jitter),
+                        None => {
+                            for (i, slot) in self.quart_jitter.iter_mut().enumerate() {
+                                let cx = if i & 4 == 0 { px } else { px + 1 };
+                                let cy = if i & 2 == 0 { py } else { py + 1 };
+                                let cz = if i & 1 == 0 { pz } else { pz + 1 };
+                                *slot = corner_fiddle(seed, cx, cy, cz);
+                            }
+                        }
+                    }
+                }
+                let (x0, x1) = (fx, fx - 1.0);
+                let (z0, z1) = (fz, fz - 1.0);
+                for i in 0..8 {
+                    let [jx, jy, jz] = self.quart_jitter[i];
+                    let dx = (if i & 4 == 0 { x0 } else { x1 }) + jx;
+                    let dz = (if i & 1 == 0 { z0 } else { z1 }) + jz;
+                    self.jitter_x2[i] = dx * dx;
+                    self.jitter_z2[i] = dz * dz;
+                    self.jitter_jy[i] = jy;
                 }
             }
-            let (fx, fy, fz) = (
-                f64::from(abs_x & 3) * 0.25,
-                f64::from(abs_y & 3) * 0.25,
-                f64::from(abs_z & 3) * 0.25,
-            );
-            let mut min_i = 0;
-            let mut min_distance = f64::INFINITY;
-            for (i, &[jx, jy, jz]) in self.quart_jitter.iter().enumerate() {
-                let dx = (if i & 4 == 0 { fx } else { fx - 1.0 }) + jx;
-                let dy = (if i & 2 == 0 { fy } else { fy - 1.0 }) + jy;
-                let dz = (if i & 1 == 0 { fz } else { fz - 1.0 }) + jz;
-                let distance = dz * dz + dy * dy + dx * dx;
-                if min_distance > distance {
-                    min_i = i;
-                    min_distance = distance;
+            let y0 = fy;
+            let y1 = fy - 1.0;
+            let distance = |i: usize| {
+                let dy = (if i & 2 == 0 { y0 } else { y1 }) + self.jitter_jy[i];
+                self.jitter_z2[i] + dy * dy + self.jitter_x2[i]
+            };
+            let mut low_i = 0usize;
+            let mut low = distance(0);
+            for i in 1..4 {
+                let d = distance(i);
+                if low > d {
+                    low_i = i;
+                    low = d;
                 }
             }
+            let mut high_i = 4usize;
+            let mut high = distance(4);
+            for i in 5..8 {
+                let d = distance(i);
+                if high > d {
+                    high_i = i;
+                    high = d;
+                }
+            }
+            let min_i = if low <= high { low_i } else { high_i };
             self.env.noise_biome(
                 if min_i & 4 == 0 { px } else { px + 1 },
                 if min_i & 2 == 0 { py } else { py + 1 },
                 if min_i & 1 == 0 { pz } else { pz + 1 },
             )
-        };
-        self.biome = Some(b);
-        b
+        }
     }
 
     #[inline]
@@ -921,7 +1133,7 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn test(&mut self, cond: &Cond) -> bool {
         match cond {
             Cond::Biome(ids) => {
@@ -1021,6 +1233,7 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
     }
 
     /// `OreVeinRule.compile`'s evaluator.
+    #[inline]
     fn apply_vein(&mut self, vein: &OreVein) -> Option<u16> {
         let (x, y, z) = (self.x, self.y, self.z);
         let density = self.env.vein_density(vein.vein, x, y, z);
@@ -1043,20 +1256,37 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
         }
     }
 
-    fn apply(&mut self, rule: &Rule) -> Option<u16> {
-        match rule {
-            Rule::Block(state) => Some(*state),
-            Rule::Bandlands => Some(self.sys.band(self.x, self.y, self.z)),
-            Rule::Sequence(rules) => rules.iter().find_map(|r| self.apply(r)),
-            Rule::Condition(cond, then) => {
+    fn apply(&mut self, program: &Program) -> Option<u16> {
+        let code = &program.code;
+        let mut pc = 0usize;
+        while pc < code.len() {
+            // SAFETY: the loop condition proves `pc` is inside `code`; fail targets are patched
+            // to valid instruction or end offsets by `Program::compile`.
+            let token = unsafe { *code.get_unchecked(pc) };
+            if token & ACTION_BIT == 0 {
+                let cond = unsafe { program.conds.get_unchecked(token as usize) };
                 if self.test(cond) {
-                    self.apply(then)
+                    pc += 2;
                 } else {
-                    None
+                    pc = unsafe { *code.get_unchecked(pc + 1) } as usize;
                 }
+                continue;
             }
-            Rule::OreVein(vein) => self.apply_vein(vein),
+            match token & KIND_MASK {
+                BLOCK_KIND => return Some(token as u16),
+                BANDLANDS_KIND => return Some(self.sys.band(self.x, self.y, self.z)),
+                OREVEIN_KIND => {
+                    let idx = (token & !(ACTION_BIT | KIND_MASK)) as usize;
+                    let vein = unsafe { program.veins.get_unchecked(idx) };
+                    if let Some(state) = self.apply_vein(vein) {
+                        return Some(state);
+                    }
+                    pc += 1;
+                }
+                _ => return None,
+            }
         }
+        None
     }
 }
 
@@ -1155,9 +1385,13 @@ impl MaterialSystem {
             }),
             _ => None,
         };
+        let rule_below = prune_above_surface(&compiled).unwrap_or(Rule::Sequence(Vec::new()));
+        let rule = Program::compile(&compiled);
+        let rule_below_program = Program::compile(&rule_below);
         Some(Self {
-            rule_below: prune_above_surface(&compiled).unwrap_or(Rule::Sequence(Vec::new())),
-            rule: compiled,
+            rule_below,
+            rule_below_program,
+            rule,
             noise_names: compiler.noise_names,
             noises,
             gradients,
@@ -1244,13 +1478,6 @@ impl MaterialSystem {
         let air = self.states.air;
         let is_fluid = |s: u16| s == self.states.water || s == self.states.lava;
         let index = |y: i32, col: usize| ((y - min_y) as usize) * 256 + col;
-        let block_at = |blocks: &[u16], y: i32, col: usize| {
-            if y < min_y || y > max_y {
-                air
-            } else {
-                blocks[index(y, col)]
-            }
-        };
         // `Heightmap.WORLD_SURFACE_WG`: one above the highest non-air block.
         // Scan y-outer, col-inner so reads stay sequential in L1 cache and stop once all 256
         // columns have found their surface block.
@@ -1308,7 +1535,11 @@ impl MaterialSystem {
                 let col = lz * 16 + lx;
                 let wz = base_z + lz as i32;
                 let starting_height = heights[col] + 1;
-                let surface_biome = self.biome_at(ctx.env, wx, starting_height, wz);
+                ctx.x = wx;
+                ctx.y = starting_height;
+                ctx.z = wz;
+                ctx.biome = None;
+                let surface_biome = ctx.biome();
                 let height_now = if Some(surface_biome) == self.eroded_badlands {
                     self.eroded_badlands_extension(chunk, col, wx, wz, starting_height);
                     let mut h = heights[col];
@@ -1340,8 +1571,15 @@ impl MaterialSystem {
                 let mut stone_above = 0;
                 let mut water_height = i32::MIN;
                 let mut next_ceiling_stone_y = i32::MAX;
+                let mut biome_cell_py = i32::MIN;
+                let mut cell_uniform_biome: Option<u32> = None;
                 for y in (min_y..=top).rev() {
-                    let old = block_at(chunk.blocks, y, col);
+                    let old = if y > max_y {
+                        air
+                    } else {
+                        // SAFETY: the loop bound proves `y >= min_y`, and `y <= max_y` was checked.
+                        unsafe { *chunk.blocks.get_unchecked(index(y, col)) }
+                    };
                     if old == air {
                         stone_above = 0;
                         water_height = i32::MIN;
@@ -1353,13 +1591,22 @@ impl MaterialSystem {
                         if next_ceiling_stone_y >= y {
                             next_ceiling_stone_y = i32::MIN;
                             let mut look = y - 1;
-                            while look >= min_y - 1 {
-                                let next = block_at(chunk.blocks, look, col);
-                                if next == air || is_fluid(next) {
-                                    next_ceiling_stone_y = look + 1;
-                                    break;
+                            if look > max_y {
+                                next_ceiling_stone_y = look + 1;
+                            } else {
+                                while look >= min_y {
+                                    // SAFETY: `look` is inside `min_y..=max_y`.
+                                    let next =
+                                        unsafe { *chunk.blocks.get_unchecked(index(look, col)) };
+                                    if next == air || is_fluid(next) {
+                                        next_ceiling_stone_y = look + 1;
+                                        break;
+                                    }
+                                    look -= 1;
                                 }
-                                look -= 1;
+                                if look < min_y {
+                                    next_ceiling_stone_y = min_y;
+                                }
                             }
                         }
                         stone_above += 1;
@@ -1370,16 +1617,21 @@ impl MaterialSystem {
                         ctx.stone_above = stone_above;
                         ctx.stone_below = y.wrapping_sub(next_ceiling_stone_y).wrapping_add(1);
                         ctx.water_height = water_height;
-                        ctx.biome = None;
-                        let rule = if y < ctx.min_surface_level() {
+                        let py = (y - 2) >> 2;
+                        if py != biome_cell_py {
+                            biome_cell_py = py;
+                            cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
+                        }
+                        ctx.biome = cell_uniform_biome;
+                        let program = if y < ctx.min_surface_level() {
                             if !below_may_apply[(y - min_y) as usize] {
                                 continue;
                             }
-                            &self.rule_below
+                            &self.rule_below_program
                         } else {
                             &self.rule
                         };
-                        if let Some(state) = ctx.apply(rule) {
+                        if let Some(state) = ctx.apply(program) {
                             chunk.blocks[index(y, col)] = state;
                         }
                     }
@@ -1447,8 +1699,13 @@ impl MaterialSystem {
             biome: None,
             quart_jitter_key: (i32::MIN, i32::MIN, i32::MIN),
             quart_jitter: [[0.0; 3]; 8],
+            jitter_terms_key: (i32::MIN, i32::MIN, i32::MIN, i32::MIN),
+            jitter_x2: [0.0; 8],
+            jitter_z2: [0.0; 8],
+            jitter_jy: [0.0; 8],
             jitter_memo: None,
             uniform_cell: None,
+            uniform_miss: None,
             noise_2d,
             noise_3d,
         }

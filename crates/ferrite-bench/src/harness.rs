@@ -349,6 +349,18 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
         copy_dir_all(src, dir.path()).unwrap();
         dir
     });
+    // Match the server's default wire compression so tracking and fluid broadcasts use the
+    // shared pre-framed path instead of compressing each packet once per bot connection.
+    let compression = ServerConfig::default();
+    let shared_compression = (!compression.disable_compression).then_some((
+        Some(compression.compression_threshold),
+        compression.compression_level,
+        compression.skip_incompressible,
+    ));
+    let world_settings = ferrite_server::game::WorldSettings {
+        shared_compression,
+        ..Default::default()
+    };
     let world = if let Some(dir) = &_temp_fixture {
         let path = dir.path().to_path_buf();
         let registry =
@@ -364,9 +376,9 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
         if std::env::var("BOTS_LIGHTING_POOL").is_ok_and(|v| v == "1") {
             source.enable_lighting_pool(true);
         }
-        ferrite_server::game::World::start_with(Some(source), spawn)
+        ferrite_server::game::World::start_configured(Some(source), spawn, world_settings)
     } else {
-        ferrite_server::game::World::start()
+        ferrite_server::game::World::start_configured(None, [0, 65, 0], world_settings)
     };
     let listener = ferrite_net::bind_listener("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

@@ -3,7 +3,7 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="perf/v1.2.13/README.md"><b>v1.2.13 benchmark report</b></a> ·
+  <a href="perf/v1.2.14/README.md"><b>v1.2.14 benchmark report</b></a> ·
   <a href="BACKLOG.md">Open work queue</a> ·
   <a href="../README.md">README (EN)</a> ·
   <a href="../README.ko.md">README (KO)</a> ·
@@ -14,9 +14,9 @@
 
 # Documentation map
 
-Current as of **2026-12-16 (`v1.2.13`)**.
+Current as of **2026-12-18 (`v1.2.14`)**.
 
-Start with the [v1.2.13 benchmark report](perf/v1.2.13/README.md) for measured numbers,
+Start with the [v1.2.14 benchmark report](perf/v1.2.14/README.md) for measured numbers,
 then use the tables below to find the document for a task. The only open work queue is
 [`BACKLOG.md`](BACKLOG.md).
 
@@ -36,8 +36,8 @@ then use the tables below to find the document for a task. The only open work qu
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | **Latest full matrix (2026-12-16).** 800 bots view 10: 10.38 ms avg / 20.10 ms p99. 1,000 bots view 2: 4.45 ms / 1,006 MiB. Worldgen 176.9 cps at 12 threads; terrain 3.26–3.33 ms/chunk. Charts, tick stages, raw logs and `metrics.json`. |
-| [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) | v1.2.12 baseline that v1.2.13 compares against. |
+| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | **Latest full matrix (2026-12-18).** 800 bots view 10: 8.17 ms avg / 16.77 ms p99, 934 MiB peak RSS. 1,000 bots view 2: 4.37 ms / 1,048 MiB. Worldgen 351.3 cps at 12 threads (1 thread 55.6); terrain 2.27 ms/chunk. Detailed 1–12 thread and per-dimension worldgen, 13-scenario bot matrix, charts, tick stages, comparison with Paper/Folia/Purpur/Leaf, raw logs and `metrics.json`. |
+| [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | v1.2.13 baseline that v1.2.14 compares against. |
 | [`../README.md`](../README.md) · [`../README.ko.md`](../README.ko.md) | Project overview: key results, quick start, highlights, architecture, vanilla parity, crate map. |
 | [`BACKLOG.md`](BACKLOG.md) | The single open work queue, including optimization candidates. |
 | [`COMMANDS-STATUS.md`](COMMANDS-STATUS.md) | Command-tree parity and remaining command blockers. |
@@ -46,11 +46,13 @@ then use the tables below to find the document for a task. The only open work qu
 ## Release notes
 
 Only some releases have standalone notes. For `v1.2.6`–`v1.2.13` there are no separate
-notes; use [`perf/`](perf/README.md), the release page, and `git log`.
+notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.14` has standalone
+notes in [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
 
 | Release | Notes |
 |---|---|
-| [v1.2.5](release-notes-v1.2.5.md) | Latest standalone release notes. |
+| [v1.2.14](release-notes-v1.2.14.md) | **Latest standalone release notes.** Waves 47–59: 800-bot tick/RSS cuts, worldgen ~2×, detailed benchmarks and comparison with Bukkit-family servers. |
+| [v1.2.5](release-notes-v1.2.5.md) | Earlier standalone release notes. |
 | [v1.2.4](release-notes-v1.2.4.md) | Batched fluid/gravity writes, viewer-major entity tracker, new outbound queue, waypoint pre-encoding, streaming chunk save, faster light engine and worldgen ore shortcuts; parity and RCON/console fixes. |
 | [v1.2.3](release-notes-v1.2.3.md) | Region gamerule snapshots, scheduler timer leader, Fx mailboxes, 32-shard Anvil cache, plugin inbound fast path, reused configure timers, full 13-scenario rerun. |
 | [v1.2.2](release-notes-v1.2.2.md) | `.fworld` v4 zstd storage, direct-to-disk pregen, worldgen hash/Arc/biome pass, zero-copy broadcast. |
@@ -67,7 +69,8 @@ notes; use [`perf/`](perf/README.md), the release page, and `git log`.
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | 13-scenario matrix, join/RSS/CPU charts, tick stages, worldgen scaling, comparison charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | 13-scenario matrix, join/RSS/CPU charts, tick stages, 1–12 thread and per-dimension worldgen, terrain hash, Bukkit-family comparison, raw logs and `metrics.json`. |
+| [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | Previous v1.2.13 matrix and post-release Wave 47 notes. |
 | [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) · [`perf/v1.2.10/README.md`](perf/v1.2.10/README.md) · [`perf/v1.2.9/README.md`](perf/v1.2.9/README.md) · [`perf/v1.2.5/README.md`](perf/v1.2.5/README.md) | 1.2.5–1.2.12 reports. |
 | [`perf/v1.2.4/README.md`](perf/v1.2.4/README.md) | 1.2.4 rerun with worldgen scaling and terrain hash; storage, SLP and pregen carried over. |
 | [`perf/v1.2.3/README.md`](perf/v1.2.3/README.md) · [`perf/v1.2.2/README.md`](perf/v1.2.2/README.md) · [`perf/v1.2.1/README.md`](perf/v1.2.1/README.md) · [`perf/v1.2.0/README.md`](perf/v1.2.0/README.md) | 1.2.0–1.2.3 reports (matrix, worldgen, pregen, storage, SLP; archives). |

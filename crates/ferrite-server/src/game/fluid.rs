@@ -43,6 +43,9 @@ impl Default for ChunkReadCache {
 impl ChunkReadCache {
     #[inline]
     pub(super) fn clear(&mut self) {
+        if self.chunks.is_empty() {
+            return;
+        }
         self.slots.fill(None);
         self.chunks.clear();
     }

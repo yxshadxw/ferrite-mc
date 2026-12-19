@@ -322,6 +322,47 @@ impl SplineValue {
     }
 }
 
+/// Evaluates the common leaf nodes without the full recursive frame of [`DensityFunction::compute_cached`].
+/// Semantically identical: transparent wrappers are peeled the same way.
+#[inline(always)]
+fn cached_child(
+    df: &DensityFunction,
+    ctx: FunctionContext,
+    noises: &NoiseMap,
+    cache: &mut EvalCache,
+) -> f64 {
+    let mut df = df;
+    while let DensityFunction::Wrapper(inner) | DensityFunction::Interpolated(inner) = df {
+        df = inner;
+    }
+    match df {
+        DensityFunction::Constant(v) => *v,
+        DensityFunction::Gradient {
+            axis,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } => {
+            let coord = match axis {
+                Axis::X => ctx.x,
+                Axis::Y => ctx.y,
+                Axis::Z => ctx.z,
+            };
+            if coord <= *from_coordinate {
+                *from_value
+            } else if coord >= *to_coordinate {
+                *to_value
+            } else {
+                let t =
+                    (coord - *from_coordinate) as f64 / (*to_coordinate - *from_coordinate) as f64;
+                from_value + t * (to_value - from_value)
+            }
+        }
+        _ => DensityFunction::compute_cached_peeled(df, ctx, noises, cache),
+    }
+}
+
 impl DensityFunction {
     /// Pre-binds `Arc<NormalNoise>` pointers on all noise nodes so evaluation avoids string
     /// `HashMap` lookups in the inner worldgen loop.
@@ -1339,7 +1380,20 @@ impl DensityFunction {
         noises: &NoiseMap,
         cache: &mut EvalCache,
     ) -> f64 {
-        match self {
+        let mut df = self;
+        while let DensityFunction::Wrapper(inner) | DensityFunction::Interpolated(inner) = df {
+            df = inner;
+        }
+        Self::compute_cached_peeled(df, ctx, noises, cache)
+    }
+
+    fn compute_cached_peeled(
+        df: &DensityFunction,
+        ctx: FunctionContext,
+        noises: &NoiseMap,
+        cache: &mut EvalCache,
+    ) -> f64 {
+        match df {
             DensityFunction::Constant(v) => *v,
             DensityFunction::Gradient {
                 axis,
@@ -1375,7 +1429,7 @@ impl DensityFunction {
                     {
                         return val;
                     }
-                    let val = input.compute_cached(ctx, noises, cache);
+                    let val = cached_child(input, ctx, noises, cache);
                     if let Some(slot) = cache.slots_2d.get_mut(slot_idx) {
                         *slot = (cur_gen, ctx.x, ctx.z, val);
                     }
@@ -1389,19 +1443,16 @@ impl DensityFunction {
                     {
                         return val;
                     }
-                    let val = input.compute_cached(ctx, noises, cache);
+                    let val = cached_child(input, ctx, noises, cache);
                     if let Some(slot) = cache.slots_3d.get_mut(*id) {
                         *slot = (cur_gen, ctx.x, ctx.y, ctx.z, val);
                     }
                     val
                 }
             }
-            DensityFunction::Wrapper(inner) | DensityFunction::Interpolated(inner) => {
-                inner.compute_cached(ctx, noises, cache)
-            }
             DensityFunction::Spline(spline) => spline.evaluate_cached(ctx, noises, cache),
             DensityFunction::Mapped { op, input } => {
-                let v = input.compute_cached(ctx, noises, cache);
+                let v = cached_child(input, ctx, noises, cache);
                 match op {
                     MappedOp::Abs => v.abs(),
                     MappedOp::Square => v * v,
@@ -1428,8 +1479,8 @@ impl DensityFunction {
                 }
             }
             DensityFunction::Binary { op, arg1, arg2 } => {
-                let a = arg1.compute_cached(ctx, noises, cache);
-                let b = arg2.compute_cached(ctx, noises, cache);
+                let a = cached_child(arg1, ctx, noises, cache);
+                let b = cached_child(arg2, ctx, noises, cache);
                 match op {
                     BinaryOp::Add => a + b,
                     BinaryOp::Sub => a - b,
@@ -1450,13 +1501,13 @@ impl DensityFunction {
                 first,
                 second,
             } => {
-                let t = alpha.compute_cached(ctx, noises, cache);
-                let a = first.compute_cached(ctx, noises, cache);
-                let b = second.compute_cached(ctx, noises, cache);
+                let t = cached_child(alpha, ctx, noises, cache);
+                let a = cached_child(first, ctx, noises, cache);
+                let b = cached_child(second, ctx, noises, cache);
                 a + t * (b - a)
             }
             DensityFunction::Clamp { input, min, max } => {
-                input.compute_cached(ctx, noises, cache).clamp(*min, *max)
+                cached_child(input, ctx, noises, cache).clamp(*min, *max)
             }
             DensityFunction::Noise {
                 noise_id,
@@ -1468,11 +1519,11 @@ impl DensityFunction {
             } => {
                 let sx = shift_x
                     .as_ref()
-                    .map(|f| f.compute_cached(ctx, noises, cache))
+                    .map(|f| cached_child(f, ctx, noises, cache))
                     .unwrap_or(0.0);
                 let sz = shift_z
                     .as_ref()
-                    .map(|f| f.compute_cached(ctx, noises, cache))
+                    .map(|f| cached_child(f, ctx, noises, cache))
                     .unwrap_or(0.0);
                 let resolved = noise
                     .as_deref()
@@ -1496,9 +1547,9 @@ impl DensityFunction {
                 shift_y,
                 shift_z,
             } => {
-                let x = ctx.x as f64 * xz_scale + shift_x.compute_cached(ctx, noises, cache);
-                let y = ctx.y as f64 * y_scale + shift_y.compute_cached(ctx, noises, cache);
-                let z = ctx.z as f64 * xz_scale + shift_z.compute_cached(ctx, noises, cache);
+                let x = ctx.x as f64 * xz_scale + cached_child(shift_x, ctx, noises, cache);
+                let y = ctx.y as f64 * y_scale + cached_child(shift_y, ctx, noises, cache);
+                let z = ctx.z as f64 * xz_scale + cached_child(shift_z, ctx, noises, cache);
                 let resolved = noise
                     .as_deref()
                     .or_else(|| noises.get(noise_id).map(|n| &**n));
@@ -1514,7 +1565,7 @@ impl DensityFunction {
                     Axis::Y => FunctionContext::new(ctx.x, *coordinate, ctx.z),
                     Axis::Z => FunctionContext::new(ctx.x, ctx.y, *coordinate),
                 };
-                input.compute_cached(sliced, noises, cache)
+                cached_child(input, sliced, noises, cache)
             }
             DensityFunction::RangeChoice {
                 input,
@@ -1523,11 +1574,11 @@ impl DensityFunction {
                 when_in_range,
                 when_out_of_range,
             } => {
-                let v = input.compute_cached(ctx, noises, cache);
+                let v = cached_child(input, ctx, noises, cache);
                 if v >= *min_inclusive && v < *max_exclusive {
-                    when_in_range.compute_cached(ctx, noises, cache)
+                    cached_child(when_in_range, ctx, noises, cache)
                 } else {
-                    when_out_of_range.compute_cached(ctx, noises, cache)
+                    cached_child(when_out_of_range, ctx, noises, cache)
                 }
             }
             DensityFunction::IntervalSelect {
@@ -1538,12 +1589,39 @@ impl DensityFunction {
                 if functions.is_empty() {
                     return 0.0;
                 }
-                let v = input.compute_cached(ctx, noises, cache);
+                let v = cached_child(input, ctx, noises, cache);
                 let idx = thresholds.partition_point(|&th| th <= v);
                 let f = &functions[idx.min(functions.len() - 1)];
-                f.compute_cached(ctx, noises, cache)
+                cached_child(f, ctx, noises, cache)
             }
-            _ => self.compute(ctx, noises),
+            DensityFunction::ShiftA { noise_id, noise } => {
+                let resolved = noise
+                    .as_deref()
+                    .or_else(|| noises.get(noise_id).map(|n| &**n));
+                resolved
+                    .map(|n| n.get_value(ctx.x as f64 * 0.25, 0.0, ctx.z as f64 * 0.25) * 4.0)
+                    .unwrap_or(0.0)
+            }
+            DensityFunction::ShiftB { noise_id, noise } => {
+                let resolved = noise
+                    .as_deref()
+                    .or_else(|| noises.get(noise_id).map(|n| &**n));
+                resolved
+                    .map(|n| n.get_value(ctx.z as f64 * 0.25, ctx.x as f64 * 0.25, 0.0) * 4.0)
+                    .unwrap_or(0.0)
+            }
+            DensityFunction::OldBlendedNoise { blended } => blended
+                .as_ref()
+                .map(|b| b.sample(ctx.x, ctx.y, ctx.z))
+                .unwrap_or(0.0),
+            DensityFunction::DistanceToPoint { point } => {
+                let dx = ctx.x as f64 - point[0];
+                let dy = ctx.y as f64 - point[1];
+                let dz = ctx.z as f64 - point[2];
+                (dx * dx + dy * dy + dz * dz).sqrt()
+            }
+            DensityFunction::EndOuterIslands(simplex) => simplex.end_island_density(ctx.x, ctx.z),
+            _ => df.compute(ctx, noises),
         }
     }
 
@@ -2079,6 +2157,12 @@ enum OuterFast {
 }
 
 impl OuterProgram {
+    /// Whether this program is the recognised Overworld noodle fast path (four inputs).
+    #[inline]
+    pub fn is_noodle_fast(&self) -> bool {
+        matches!(self.fast, Some(OuterFast::Noodle))
+    }
+
     pub fn compile(root: &DensityFunction) -> Option<Self> {
         let mut ops = Vec::new();
         let mut input_idx = 0usize;

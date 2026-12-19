@@ -33,7 +33,7 @@
   <text x="70" y="252" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
         font-size="58" font-weight="700" letter-spacing="-2.2" fill="#f4f4f5">written in <tspan fill="#fb7185">Rust</tspan>.</text>
   <text x="72" y="288" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="15" fill="#8b8b94">Folia-style region threading · native protocol · vanilla-true worldgen · v1.2.13</text>
+        font-size="15" fill="#8b8b94">Folia-style region threading · native protocol · vanilla-true worldgen · v1.2.14</text>
 
   <!-- Spec block -->
   <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
@@ -48,7 +48,7 @@
     <rect x="842" y="224" width="286" height="1" fill="#1f1f25"/>
 
     <text x="842" y="248" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#7a7a85">v1.2.13</text>
+          font-size="9" letter-spacing="1.6" fill="#7a7a85">v1.2.14</text>
     <text x="842" y="268" font-size="13" fill="#d8d8dd">10.64 ms @ 800 bots · pure Rust</text>
   </g>
 

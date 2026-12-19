@@ -1,25 +1,23 @@
 # Performance benchmark reports
 
-> **Latest release rerun: [`v1.2.13/README.md`](v1.2.13/README.md).** The full 13-scenario matrix on
-> the 1.2.13 tree (2026-12-16), rerun with per-metric medians (3 runs per scenario, 5 for 800/view 10):
-> 800 bots view 10 at `10.38 / 20.10 ms` (v1.2.12: `10.64 / 19.58 ms`) with `1,398 MiB` peak RSS,
-> 1,000 view 2 at `4.45 / 9.87 ms` with `1,006 MiB` peak RSS (−4.0% vs 1.2.12), worldgen `176.9 ch/s`
-> at 12T (6.23×; Nether `300.2`, End `3,084.4`) and terrain+surface `3.26–3.33 ms/chunk` with the same
-> terrain hash `7f1092f91dd440a0`. Twelve of 13 scenarios stayed at 0 ticks over 50 ms (400 superflat:
-> 1 tick over 50 ms, 0 over 100 ms); average tick time fell in 7 of 13 and p99 in 11 of 13 (host
-> drift), while peak RSS fell in 11 of 13. The 1,000 ch/s worldgen goal was not reached. Storage, SLP
-> and pregen were carried from 1.2.2. The recorded 1-minute load at start was `0.96–10.58` because the
-> previous in-process bot run decays into the next average. Raw logs and `metrics.json` are committed
-> next to the report.
+> **Latest release rerun: [`v1.2.14/README.md`](v1.2.14/README.md).** The full 13-scenario matrix on
+> the 1.2.14 tree (2026-12-18), per-metric medians (2 runs per scenario, 3 for 800/view 10):
+> 800 bots view 10 at `8.17 / 16.77 ms` (v1.2.13: `10.38 / 20.10 ms`, −21.3% / −16.6%) with `934 MiB`
+> peak RSS (−33.2%) and 87 threads, 1,000 view 2 at `4.37 / 11.27 ms` with `1,048 MiB` peak RSS,
+> worldgen `351.3 ch/s` at 12T (6.32×; 1T `55.6`, Nether `724.1`, End `4,485.6`; 1–12 thread and all
+> dimensions benchmarked in two combined runs) and terrain+surface `2.27 ms/chunk` median with the
+> same terrain hash `7f1092f91dd440a0`. Average tick time fell in 9 of 13 scenarios, p99 in 6 of 13 and
+> peak RSS in 3 of 13; no scenario recorded a tick over 100 ms (800/view 6 logged 1 tick over 50 ms;
+> one 800/view 10 rep logged 1 over 50 ms). The 1,000 ch/s worldgen goal was not reached. Storage, SLP
+> and pregen were carried from 1.2.2. The recorded 1-minute load at start was `1.92–10.13` because the
+> previous in-process bot run decays into the next average. Raw logs, `metrics.json` and the
+> Paper/Folia/Purpur/Leaf comparison (snapshot, not rerun) are committed next to the report.
 >
-> **Post-release (Wave 47, 2026-12-16):** follow-up tick-path work on `yxshadxw/main` cut the
-> `mobs/natural` stage by `62.8%` at 800/view 10 (`1.245 → 0.465 ms/call`) via a dense
-> player-cell grid and deferring full nearest-player distances until a spawn entry is picked;
-> single-run 800/view 10 measured `9.54 / 19.20 ms` and 1,000/view 2 measured `4.36 / 9.41 ms`.
-> These are single runs, not release medians; details and caveats are in
-> [`v1.2.13/README.md`](v1.2.13/README.md#post-release-tick-path-optimizations-wave-47-2026-12-16).
+> **Previous release rerun: [`v1.2.13/README.md`](v1.2.13/README.md).** 800 bots view 10 at
+> `10.38 / 20.10 ms` with `1,398 MiB` peak RSS, 1,000 view 2 at `4.45 / 9.87 ms`, worldgen `176.9 ch/s`
+> at 12T and terrain+surface `3.26–3.33 ms/chunk`. Includes post-release Wave 47 tick-path notes.
 >
-> **Previous release rerun: [`v1.2.12/README.md`](v1.2.12/README.md).** 800 bots view 10 at
+> **Earlier release rerun: [`v1.2.12/README.md`](v1.2.12/README.md).** 800 bots view 10 at
 > `10.64 / 19.58 ms`, 1,000 view 2 at `4.31 / 10.66 ms`, worldgen `170.1 ch/s` at 12T and the same
 > terrain hash. All 13 scenarios stayed at 0 ticks over 50 ms; average tick time fell in 8 of 13 and
 > p99 in 5 of 13 (mostly host drift), peak RSS fell in 12 of 13 and thread count fell in all 13 by
@@ -65,7 +63,7 @@
 > the [locator-bar A/B](2026-12-07/README.md), [`2026-12-06`](2026-12-06/README.md) and
 > [`2026-12-06-extreme`](2026-12-06-extreme/README.md), and the original
 > [2026-12-01 five-way snapshot](2026-12-01/README.md). They are retained as archives; the
-> current numbers are the v1.2.13 matrix above.
+> current numbers are the v1.2.14 matrix above.
 
 Machine: Linux 7.0 x86_64, Intel Xeon Platinum 8358 (12 logical CPUs), 62 GiB RAM.
 Server and bots share one process (`examples/bots.rs`), so CPU and RSS include the 800 bot

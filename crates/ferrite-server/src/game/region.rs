@@ -2047,6 +2047,13 @@ pub struct Region {
     scratch_mob_positions: Vec<ferrite_math::Vec3>,
     scratch_holder_positions: Vec<(Uuid, ferrite_math::Vec3)>,
     scratch_mob_falling: Vec<(ferrite_entity::EntityKey, f32)>,
+    /// Reused seam-wake buffers: face states read from the two chunks and gravity targets
+    /// collected across the four seams before one batched schedule pass.
+    scratch_seam_inside: Vec<u32>,
+    scratch_seam_outside: Vec<u32>,
+    scratch_seam_gravity: Vec<[i32; 3]>,
+    scratch_gravity_targets: Vec<[i32; 3]>,
+    scratch_gravity_seen: FxSet<[i32; 3]>,
     /// Last feet block probed for pressure plates, per player. A stationary player only
     /// needs a new probe when a chunk loads or their feet block changes.
     redstone_probe_feet: FxMap<Uuid, [i32; 3]>,
@@ -2254,6 +2261,11 @@ impl RegionData for Region {
             scratch_redstone_probe: Vec::new(),
             explosion_source: None,
             scratch_mob_falling: Vec::new(),
+            scratch_seam_inside: Vec::new(),
+            scratch_seam_outside: Vec::new(),
+            scratch_seam_gravity: Vec::new(),
+            scratch_gravity_targets: Vec::new(),
+            scratch_gravity_seen: FxSet::default(),
             ai_scratch: ai::AiScratch::default(),
             block_entity_cache: TickBlockEntityCache::default(),
             cached_plate_chunks: (0, FxSet::default()),
@@ -8427,9 +8439,42 @@ type Face = (Option<u8>, Option<u8>);
 #[derive(Clone, Copy, Default)]
 struct SeamInfo {
     interesting: bool,
-    fluid: bool,
+    /// 0 for a non-liquid state, 1 for water, 2 for lava.
+    liquid_kind: u8,
     gravity: bool,
     wall: bool,
+    holds_water: bool,
+    holds_lava: bool,
+}
+
+/// Bitmask of the sections a seam wakes in. Vanilla dimension heights top out at 4064
+/// blocks (254 sections), so four words cover every column a server can load.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SeamSections([u64; 4]);
+impl SeamSections {
+    #[inline]
+    fn insert(&mut self, index: usize) {
+        if index < 256 {
+            self.0[index >> 6] |= 1u64 << (index & 63);
+        }
+    }
+    #[inline]
+    fn contains(&self, index: usize) -> bool {
+        index < 256 && (self.0[index >> 6] >> (index & 63)) & 1 != 0
+    }
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.0 == [0; 4]
+    }
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
 }
 
 impl Region {
@@ -8656,6 +8701,15 @@ impl Region {
                     let props = ferrite_data::block_props::get(small);
                     let fluid = props.fluid.is_some();
                     let gravity = super::gravity::is_gravity(small);
+                    let liquid_kind = if ferrite_fluid::is_liquid_block(raw as u32) {
+                        match ferrite_fluid::fluid_state(raw as u32).kind {
+                            ferrite_fluid::FluidKind::Water => 1,
+                            ferrite_fluid::FluidKind::Lava => 2,
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
                     // Cave and void air are separate states and are not full blocks; without this
                     // check every underground cave section would look interesting.
                     let air = matches!(
@@ -8664,7 +8718,7 @@ impl Region {
                     );
                     SeamInfo {
                         interesting: !air && (fluid || !props.can_occlude || gravity),
-                        fluid,
+                        liquid_kind,
                         gravity,
                         // The support rules that read a horizontal neighbour
                         // (`neighbors::wall_support`: wall torches, wall signs, wall buttons)
@@ -8673,6 +8727,14 @@ impl Region {
                         wall: ferrite_data::blocks::state(small).is_some_and(|(_, props)| {
                             props.iter().any(|(name, _)| *name == "facing")
                         }),
+                        holds_water: ferrite_fluid::can_hold_fluid(
+                            raw as u32,
+                            ferrite_fluid::FluidKind::Water,
+                        ),
+                        holds_lava: ferrite_fluid::can_hold_fluid(
+                            raw as u32,
+                            ferrite_fluid::FluidKind::Lava,
+                        ),
                     }
                 })
                 .collect::<Vec<_>>()
@@ -8681,7 +8743,9 @@ impl Region {
         let info = |state: u32| -> SeamInfo {
             seam_table.get(state as usize).copied().unwrap_or_default()
         };
-        let interesting = |state: u32| info(state).interesting;
+        let mut inside_cells = std::mem::take(&mut self.scratch_seam_inside);
+        let mut outside_cells = std::mem::take(&mut self.scratch_seam_outside);
+        let mut gravity_changed = std::mem::take(&mut self.scratch_seam_gravity);
         for chunk in pending {
             if !self.held_chunks.contains_key(&chunk) {
                 continue;
@@ -8690,26 +8754,27 @@ impl Region {
             // read from the section palettes alone (one lock per chunk).
             let mask = |at: ChunkPos| {
                 source.with_loaded_chunk(at.0, at.1, |chunk| {
-                    let bits: Vec<bool> = chunk
-                        .sections()
-                        .iter()
-                        .map(|section| {
-                            section
-                                .blocks()
-                                .palette()
-                                .iter()
-                                .any(|&state| interesting(state))
-                        })
-                        .collect();
-                    (chunk.min_y(), bits)
+                    let mut bits = SeamSections::default();
+                    for (index, section) in chunk.sections().iter().enumerate() {
+                        if section
+                            .blocks()
+                            .palette()
+                            .iter()
+                            .any(|&state| info(state).interesting)
+                        {
+                            bits.insert(index);
+                        }
+                    }
+                    (chunk.min_y(), bits, chunk.sections().len() as u32)
                 })
             };
-            let Some((min_y, inside_mask)) = mask(chunk) else {
+            let Some((min_y, inside_mask, inside_len)) = mask(chunk) else {
                 continue;
             };
-            if inside_mask.is_empty() {
+            if inside_len == 0 {
                 continue;
             }
+            gravity_changed.clear();
             // Vanilla `LevelChunk.postProcessGeneration` runs the fluid tick of every generated
             // fluid that the aquifer left next to open space. Fluid placed by worldgen never got
             // a tick here, so a pool or waterfall beside a cave opening stayed frozen until a
@@ -8719,44 +8784,39 @@ impl Region {
                 let min = loaded.min_y();
                 let sections = loaded.sections();
                 let mut out: Vec<(i32, i32, i32)> = Vec::new();
+                let open_for = |state: u32, kind: ferrite_fluid::FluidKind| {
+                    !ferrite_fluid::is_liquid_block(state)
+                        && ferrite_fluid::can_hold_fluid(state, kind)
+                };
                 for (index, section) in sections.iter().enumerate() {
                     let palette = section.blocks().palette();
-                    let mut has_water_source = false;
-                    let mut has_lava_source = false;
+                    let mut water_source = None;
+                    let mut lava_source = None;
                     for &state in palette {
                         if ferrite_fluid::is_liquid_block(state) {
                             let fluid = ferrite_fluid::fluid_state(state);
                             if fluid.source {
                                 match fluid.kind {
-                                    ferrite_fluid::FluidKind::Water => has_water_source = true,
-                                    ferrite_fluid::FluidKind::Lava => has_lava_source = true,
+                                    ferrite_fluid::FluidKind::Water => water_source = Some(state),
+                                    ferrite_fluid::FluidKind::Lava => lava_source = Some(state),
                                     ferrite_fluid::FluidKind::Empty => {}
                                 }
                             }
                         }
                     }
-                    if !has_water_source && !has_lava_source {
+                    if water_source.is_none() && lava_source.is_none() {
                         continue;
                     }
-                    let has_open_in_palette = |pal: &[u32]| {
-                        pal.iter().any(|&n| {
-                            !ferrite_fluid::is_liquid_block(n)
-                                && ((has_water_source
-                                    && ferrite_fluid::can_hold_fluid(
-                                        n,
-                                        ferrite_fluid::FluidKind::Water,
-                                    ))
-                                    || (has_lava_source
-                                        && ferrite_fluid::can_hold_fluid(
-                                            n,
-                                            ferrite_fluid::FluidKind::Lava,
-                                        )))
-                        })
+                    let below_palette = (index > 0).then(|| sections[index - 1].blocks().palette());
+                    let active = |source: Option<u32>, kind: ferrite_fluid::FluidKind| {
+                        source.is_some()
+                            && (palette.iter().any(|&n| open_for(n, kind))
+                                || below_palette
+                                    .is_some_and(|p| p.iter().any(|&n| open_for(n, kind))))
                     };
-                    let self_has_open = has_open_in_palette(palette);
-                    let below_has_open =
-                        index > 0 && has_open_in_palette(sections[index - 1].blocks().palette());
-                    if !self_has_open && !below_has_open {
+                    let water_active = active(water_source, ferrite_fluid::FluidKind::Water);
+                    let lava_active = active(lava_source, ferrite_fluid::FluidKind::Lava);
+                    if !water_active && !lava_active {
                         continue;
                     }
                     let base = min + index as i32 * 16;
@@ -8766,45 +8826,71 @@ impl Region {
                     } else {
                         None
                     };
-                    let y_end = if self_has_open { 16usize } else { 1usize };
-                    for ly in 0..y_end {
-                        let y = base + ly as i32;
-                        for lz in 0..16usize {
-                            for lx in 0..16usize {
-                                let idx = (ly << 8) | (lz << 4) | lx;
-                                let Some(state) = blocks.get(idx) else {
-                                    continue;
-                                };
-                                if !ferrite_fluid::is_liquid_block(state) {
-                                    continue;
-                                }
-                                let fluid = ferrite_fluid::fluid_state(state);
-                                // A source starts every flow; flowing cells already settled.
-                                if !fluid.source {
-                                    continue;
-                                }
-                                let kind = fluid.kind;
-                                let is_open = |n: Option<u32>| {
-                                    n.is_some_and(|n| {
-                                        !ferrite_fluid::is_liquid_block(n)
-                                            && ferrite_fluid::can_hold_fluid(n, kind)
+                    // One palette pass builds source/open bitsets; checking the four sides
+                    // and the cell below then costs bit tests instead of four more palette
+                    // lookups for every water cell in an ocean section.
+                    let mut sources = [[0u64; 64]; 2];
+                    let mut opens = [[0u64; 64]; 2];
+                    let water_kind = ferrite_fluid::FluidKind::Water;
+                    let lava_kind = ferrite_fluid::FluidKind::Lava;
+                    for idx in 0..4096usize {
+                        let Some(state) = blocks.get(idx) else {
+                            continue;
+                        };
+                        let bit = 1u64 << (idx & 63);
+                        let word = idx >> 6;
+                        if water_active && Some(state) == water_source {
+                            sources[0][word] |= bit;
+                        } else if lava_active && Some(state) == lava_source {
+                            sources[1][word] |= bit;
+                        } else if water_active && open_for(state, water_kind) {
+                            opens[0][word] |= bit;
+                        } else if lava_active && open_for(state, lava_kind) {
+                            opens[1][word] |= bit;
+                        }
+                    }
+                    for kind_index in 0..2 {
+                        let active_kind = if kind_index == 0 {
+                            water_active
+                        } else {
+                            lava_active
+                        };
+                        if !active_kind {
+                            continue;
+                        }
+                        let kind = if kind_index == 0 {
+                            water_kind
+                        } else {
+                            lava_kind
+                        };
+                        let src = sources[kind_index];
+                        let open = opens[kind_index];
+                        for (word, &src_word) in src.iter().enumerate() {
+                            let mut m = src_word;
+                            while m != 0 {
+                                let bit = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let idx = (word << 6) | bit;
+                                let ly = idx >> 8;
+                                let lz = (idx >> 4) & 15;
+                                let lx = idx & 15;
+                                let is_open = |i: usize| (open[i >> 6] >> (i & 63)) & 1 != 0;
+                                let below_open = if ly > 0 {
+                                    is_open(idx - 256)
+                                } else {
+                                    below_blocks.is_some_and(|b| {
+                                        b.get((15 << 8) | (lz << 4) | lx)
+                                            .is_some_and(|n| open_for(n, kind))
                                     })
                                 };
-                                let below_open = if ly > 0 {
-                                    is_open(blocks.get(idx - 256))
-                                } else {
-                                    below_blocks
-                                        .is_some_and(|b| is_open(b.get((15 << 8) | (lz << 4) | lx)))
-                                };
-                                let side_open = self_has_open
-                                    && ((lx < 15 && is_open(blocks.get(idx + 1)))
-                                        || (lx > 0 && is_open(blocks.get(idx - 1)))
-                                        || (lz < 15 && is_open(blocks.get(idx + 16)))
-                                        || (lz > 0 && is_open(blocks.get(idx - 16))));
+                                let side_open = (lx < 15 && is_open(idx + 1))
+                                    || (lx > 0 && is_open(idx - 1))
+                                    || (lz < 15 && is_open(idx + 16))
+                                    || (lz > 0 && is_open(idx - 16));
                                 if below_open || side_open {
                                     out.push((
                                         chunk.0 * 16 + lx as i32,
-                                        y,
+                                        base + ly as i32,
                                         chunk.1 * 16 + lz as i32,
                                     ));
                                 }
@@ -8821,16 +8907,12 @@ impl Region {
             for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let outside_chunk = ChunkPos(chunk.0 + dx, chunk.1 + dz);
                 // Still unloaded: nothing has become readable on that side.
-                let Some((_, outside_mask)) = mask(outside_chunk) else {
+                let Some((_, outside_mask, _)) = mask(outside_chunk) else {
                     continue;
                 };
                 // The sections where either side could need a wake.
-                let sections: Vec<usize> = (0..inside_mask.len())
-                    .filter(|&index| {
-                        inside_mask[index] || outside_mask.get(index).copied().unwrap_or(false)
-                    })
-                    .collect();
-                if sections.is_empty() {
+                let active = inside_mask.union(outside_mask);
+                if active.is_empty() {
                     continue;
                 }
                 // The two faces of the seam, read straight from the chunks' paletted containers
@@ -8842,28 +8924,47 @@ impl Region {
                     (0, 1) => ((None, Some(15)), (None, Some(0))),
                     _ => ((None, Some(0)), (None, Some(15))),
                 };
-                let read = |at: ChunkPos, fixed: (Option<u8>, Option<u8>)| {
-                    source.with_loaded_chunk(at.0, at.1, |chunk| {
-                        let mut cells: Vec<u32> = Vec::with_capacity(sections.len() * 256);
-                        for &index in &sections {
-                            let base = min_y + index as i32 * 16;
-                            for t in 0..16u8 {
-                                let (x, z) = (fixed.0.unwrap_or(t), fixed.1.unwrap_or(t));
-                                for y in base..base + 16 {
-                                    cells.push(chunk.block(x, y, z).unwrap_or(u32::MAX));
+                let read =
+                    |at: ChunkPos, fixed: (Option<u8>, Option<u8>), cells: &mut Vec<u32>| -> bool {
+                        source
+                            .with_loaded_chunk(at.0, at.1, |chunk| {
+                                cells.clear();
+                                let sections = chunk.sections();
+                                for index in 0..inside_len as usize {
+                                    if !active.contains(index) {
+                                        continue;
+                                    }
+                                    let section = sections.get(index);
+                                    for t in 0..16u8 {
+                                        let (x, z) = (fixed.0.unwrap_or(t), fixed.1.unwrap_or(t));
+                                        let row = usize::from(z) * 16 + usize::from(x);
+                                        if let Some(section) = section {
+                                            let blocks = section.blocks();
+                                            for ly in 0..16usize {
+                                                cells.push(
+                                                    blocks.get((ly << 8) | row).unwrap_or(u32::MAX),
+                                                );
+                                            }
+                                        } else {
+                                            for _ in 0..16 {
+                                                cells.push(u32::MAX);
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        cells
-                    })
-                };
-                let (Some(inside_cells), Some(outside_cells)) =
-                    (read(chunk, inside_face), read(outside_chunk, outside_face))
-                else {
+                            })
+                            .is_some()
+                    };
+                if !read(chunk, inside_face, &mut inside_cells)
+                    || !read(outside_chunk, outside_face, &mut outside_cells)
+                {
                     continue;
-                };
-                let mut cell = 0;
-                for &index in &sections {
+                }
+                let mut cell = 0usize;
+                for index in 0..inside_len as usize {
+                    if !active.contains(index) {
+                        continue;
+                    }
                     let base = min_y + index as i32 * 16;
                     for t in 0..16i32 {
                         let (x, z) = if dx != 0 {
@@ -8879,9 +8980,19 @@ impl Region {
                             if inside_state == u32::MAX || outside_state == u32::MAX {
                                 continue;
                             }
+                            let (inside_info, outside_info) =
+                                (info(inside_state), info(outside_state));
                             // A pair of full blocks (or air) cannot need a fluid, support or
                             // gravity wake; this keeps the pass on the surface.
-                            if !interesting(inside_state) && !interesting(outside_state) {
+                            if !inside_info.interesting && !outside_info.interesting {
+                                continue;
+                            }
+                            // The same liquid on both sides of a chunk seam is settled water or
+                            // lava; liquids are neither wall-supported nor gravity blocks, so
+                            // there is nothing to wake. Skipping it avoids a call per ocean cell.
+                            if inside_info.liquid_kind != 0
+                                && inside_info.liquid_kind == outside_info.liquid_kind
+                            {
                                 continue;
                             }
                             self.wake_seam_cell(
@@ -8890,17 +9001,25 @@ impl Region {
                                 outside_chunk,
                                 ([x, y, z], inside_state),
                                 ([ox, y, oz], outside_state),
-                                (info(inside_state), info(outside_state)),
+                                (inside_info, outside_info),
+                                &mut gravity_changed,
                             );
                         }
                     }
                 }
             }
+            if !gravity_changed.is_empty() {
+                self.schedule_gravity(source, &gravity_changed);
+            }
         }
+        self.scratch_seam_inside = inside_cells;
+        self.scratch_seam_outside = outside_cells;
+        self.scratch_seam_gravity = gravity_changed;
     }
 
     /// The wake-up for one pair of cells that touch across a chunk seam: `inside` is in a
     /// chunk this region just took, `outside` is across the seam in `outside_chunk`.
+    #[allow(clippy::too_many_arguments)]
     fn wake_seam_cell(
         &mut self,
         source: &super::anvil::AnvilChunkSource,
@@ -8909,6 +9028,7 @@ impl Region {
         inside: ([i32; 3], u32),
         outside: ([i32; 3], u32),
         (inside_info, outside_info): (SeamInfo, SeamInfo),
+        gravity_changed: &mut Vec<[i32; 3]>,
     ) {
         let dimension = source.dimension();
         let ([x, y, z], inside_state) = inside;
@@ -8916,29 +9036,25 @@ impl Region {
         // Only fluid that could not move because the other side was unloaded needs a wake. An
         // ocean border with the same fluid on both sides was generated settled and does not
         // (that case alone is what made the join-time scan schedule 130k ticks).
-        let same_fluid = inside_info.fluid
-            && outside_info.fluid
-            && ferrite_fluid::is_liquid_block(inside_state)
-            && ferrite_fluid::is_liquid_block(outside_state)
-            && ferrite_fluid::fluid_state(inside_state).kind
-                == ferrite_fluid::fluid_state(outside_state).kind;
+        let same_fluid =
+            inside_info.liquid_kind != 0 && inside_info.liquid_kind == outside_info.liquid_kind;
         if !same_fluid
-            && inside_info.fluid
-            && ferrite_fluid::is_liquid_block(inside_state)
-            && ferrite_fluid::can_hold_fluid(
-                outside_state,
-                ferrite_fluid::fluid_state(inside_state).kind,
-            )
+            && inside_info.liquid_kind != 0
+            && if inside_info.liquid_kind == 1 {
+                outside_info.holds_water
+            } else {
+                outside_info.holds_lava
+            }
         {
             self.schedule_fluid((x, y, z));
         }
         if !same_fluid
-            && outside_info.fluid
-            && ferrite_fluid::is_liquid_block(outside_state)
-            && ferrite_fluid::can_hold_fluid(
-                inside_state,
-                ferrite_fluid::fluid_state(outside_state).kind,
-            )
+            && outside_info.liquid_kind != 0
+            && if outside_info.liquid_kind == 1 {
+                inside_info.holds_water
+            } else {
+                inside_info.holds_lava
+            }
         {
             if self.held_chunks.contains_key(&outside_chunk) {
                 self.schedule_fluid((ox, y, oz));
@@ -8976,7 +9092,8 @@ impl Region {
             }
         }
         if inside_info.gravity || outside_info.gravity {
-            self.schedule_gravity(source, &[[x, y, z], [ox, y, oz]]);
+            gravity_changed.push([x, y, z]);
+            gravity_changed.push([ox, y, oz]);
         }
     }
     /// Knocks the entity with `uuid` away from `source`, for a hit another region's shield
@@ -19135,6 +19252,16 @@ impl Region {
     /// Vanilla `FallingBlock.onPlace`/`neighborChanged`: schedules a free gravity block. The
     /// changed block and its six neighbors are the blocks vanilla notifies.
     fn schedule_gravity(&mut self, source: &super::anvil::AnvilChunkSource, changed: &[[i32; 3]]) {
+        if changed.is_empty() {
+            return;
+        }
+        // Neighboring changed cells share most of their seven notified positions (a seam row
+        // overlaps the next cell's probes). Collect the unique held targets first, preserving
+        // first-seen order, then read each block once.
+        let mut seen = std::mem::take(&mut self.scratch_gravity_seen);
+        let mut targets = std::mem::take(&mut self.scratch_gravity_targets);
+        seen.clear();
+        targets.clear();
         for &pos in changed {
             for (dx, dy, dz) in [
                 (0, 0, 0),
@@ -19150,23 +19277,30 @@ impl Region {
                 if !self.held_chunks.contains_key(&chunk) {
                     continue;
                 }
-                let Some(state) = source
-                    .block(target[0], target[1], target[2])
-                    .and_then(|s| u16::try_from(s).ok())
-                else {
-                    continue;
-                };
-                if !super::gravity::is_gravity(state) {
-                    continue;
-                }
-                let below = source
-                    .block(target[0], target[1] - 1, target[2])
-                    .and_then(|s| u16::try_from(s).ok());
-                if super::gravity::is_free(below) {
-                    self.gravity.schedule(target);
+                if seen.insert(target) {
+                    targets.push(target);
                 }
             }
         }
+        for target in targets.drain(..) {
+            let Some(state) = source
+                .block(target[0], target[1], target[2])
+                .and_then(|s| u16::try_from(s).ok())
+            else {
+                continue;
+            };
+            if !super::gravity::is_gravity(state) {
+                continue;
+            }
+            let below = source
+                .block(target[0], target[1] - 1, target[2])
+                .and_then(|s| u16::try_from(s).ok());
+            if super::gravity::is_free(below) {
+                self.gravity.schedule(target);
+            }
+        }
+        self.scratch_gravity_seen = seen;
+        self.scratch_gravity_targets = targets;
     }
 
     /// Vanilla `ConcretePowderBlock.updateShape`/`getStateForPlacement`: powder that touches
@@ -23209,8 +23343,19 @@ impl Region {
                 &viewers,
                 &mut self.tracker_visibility,
                 &encoder,
-                &mut |vi, _viewer, buf| {
-                    if !buf.is_empty() {
+                &mut |vi, _viewer, buf, shared| {
+                    if let Some(shared) = shared {
+                        if buf.is_empty() {
+                            let _ = outbound_senders[vi]
+                                .send(Outbound::SharedFramedBytes(Arc::clone(shared)));
+                        } else {
+                            let personal: Arc<[u8]> = Arc::from(buf.as_slice());
+                            let _ = outbound_senders[vi].send(Outbound::SharedFramedBatch(vec![
+                                Arc::clone(shared),
+                                personal,
+                            ]));
+                        }
+                    } else if !buf.is_empty() {
                         let _ = outbound_senders[vi]
                             .send(Outbound::SharedFramedBytes(Arc::from(buf.as_slice())));
                     }
@@ -24433,36 +24578,61 @@ impl Region {
         );
         if entities_run {
             let spawned_during_tick = self.entities.len() != pre_redstone_entities;
-            if has_orb || spawned_during_tick {
+            // `spawned_during_tick` is true whenever any entity was added (for example a
+            // naturally spawned mob). Refresh the per-category flags from the live store so
+            // adding a mob does not force the falling/item/projectile passes to run when
+            // those categories are still empty.
+            if spawned_during_tick && !self.entities.is_empty() {
+                for data in self.entities.tracking_slices_mut().3.iter() {
+                    has_item |= data.item.is_some();
+                    has_orb |= data.orb.is_some();
+                    has_falling |= data.block_state.is_some();
+                    has_tnt |= data.fuse.is_some();
+                    has_firework |= data.firework.is_some();
+                    has_eye |= data.eye.is_some();
+                    has_fang |= Some(data.kind) == fangs_id;
+                    has_dolphin |= data
+                        .mob
+                        .as_ref()
+                        .is_some_and(|m| m.kind == MobKind::Dolphin);
+                    has_dragon |= data
+                        .mob
+                        .as_ref()
+                        .is_some_and(|m| m.kind == MobKind::EnderDragon);
+                    has_wither |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Wither);
+                    has_bee |= data.mob.as_ref().is_some_and(|m| m.kind == MobKind::Bee);
+                }
+            }
+            if has_orb {
                 let _scope = timings.as_ref().map(|t| t.scope("after/orbs"));
                 experience::tick_orbs(&mut self.entities, &blocks, &alive, &mut self.rng);
                 self.pick_up_experience(ctx);
             }
-            if has_item || spawned_during_tick {
+            if has_item {
                 let _scope = timings.as_ref().map(|t| t.scope("after/items"));
                 self.pick_up_items(ctx);
             }
-            if has_falling || spawned_during_tick {
+            if has_falling {
                 let _scope = timings.as_ref().map(|t| t.scope("after/falling"));
                 self.tick_falling(ctx);
             }
-            if has_tnt || spawned_during_tick {
+            if has_tnt {
                 let _scope = timings.as_ref().map(|t| t.scope("after/tnt"));
                 self.tick_tnt(ctx);
             }
-            if has_fang || spawned_during_tick {
+            if has_fang {
                 let _scope = timings.as_ref().map(|t| t.scope("after/fangs"));
                 self.tick_fangs(ctx);
             }
-            if has_firework || spawned_during_tick {
+            if has_firework {
                 let _scope = timings.as_ref().map(|t| t.scope("after/fireworks"));
                 self.tick_fireworks(ctx);
             }
-            if has_eye || spawned_during_tick {
+            if has_eye {
                 let _scope = timings.as_ref().map(|t| t.scope("after/eyes"));
                 self.tick_eyes(ctx);
             }
-            if has_dolphin || spawned_during_tick {
+            if has_dolphin {
                 let _scope = timings.as_ref().map(|t| t.scope("after/dolphin"));
                 self.tick_dolphin_treasure(ctx);
             }
@@ -24565,27 +24735,24 @@ impl Region {
 
     /// The block entities the container stage ticks, found in one pass over the held chunks.
     /// None of those ticks adds or removes one of these, so one list serves them all.
-    fn container_tickers(&self, source: &super::anvil::AnvilChunkSource) -> ContainerTickers {
-        let mut found = ContainerTickers::default();
+    fn container_tickers(&mut self, source: &super::anvil::AnvilChunkSource) -> ContainerTickers {
+        // Reuse the block-entity cache refreshed once per source revision instead of scanning
+        // every held chunk's block entities on every region tick.
+        self.refresh_block_entity_cache(source);
         let ticking = self.ticking.block_set();
-        source.block_entity_positions_in_held(&self.held_chunks, |pos, entity| {
-            let Some(ferrite_nbt::Tag::String(id)) = entity.data.get("id") else {
-                return false;
-            };
-            let list = match id.as_str() {
-                "minecraft:beacon" => &mut found.beacons,
-                super::conduit::BLOCK => &mut found.conduits,
-                "minecraft:campfire" => &mut found.campfires,
-                super::beehive::BLOCK_ENTITY => &mut found.hives,
-                _ => return false,
-            };
-            let chunk = ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16));
-            if ticking.as_ref().is_none_or(|set| set.contains(&chunk)) {
-                list.push(pos);
-            }
-            false
-        });
-        found
+        let keep = |pos: &[i32; 3]| {
+            ticking.as_ref().is_none_or(|set| {
+                set.contains(&ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16)))
+            })
+        };
+        let cache = &self.block_entity_cache;
+        let pick = |list: &[[i32; 3]]| list.iter().copied().filter(keep).collect();
+        ContainerTickers {
+            beacons: pick(&cache.beacons),
+            conduits: pick(&cache.conduits),
+            campfires: pick(&cache.campfires),
+            hives: pick(&cache.beehives),
+        }
     }
 
     #[cfg(test)]

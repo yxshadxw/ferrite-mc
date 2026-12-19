@@ -10,6 +10,11 @@
 //! Only the piece boxes are produced (what spawn overrides test), not their blocks.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
+
+use ferrite_math::fx::FxHasher;
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -122,19 +127,33 @@ struct Jigsaw {
     top: Dir,
     rollable: bool,
     /// `None` for the feature element's built-in jigsaw.
-    name: Option<String>,
-    pool: String,
-    target: String,
+    name: Option<Arc<str>>,
+    pool: Arc<str>,
+    target: Arc<str>,
     placement_priority: i32,
     selection_priority: i32,
 }
 
-impl Jigsaw {
+/// A jigsaw placed at a position/rotation. It borrows the template's strings so shuffling does
+/// not touch the reference counts of every template jigsaw on each placement attempt.
+struct PlacedJigsaw<'a> {
+    pos: [i32; 3],
+    front: Dir,
+    top: Dir,
+    rollable: bool,
+    name: Option<&'a str>,
+    pool: &'a str,
+    target: &'a str,
+    placement_priority: i32,
+    selection_priority: i32,
+}
+
+impl PlacedJigsaw<'_> {
     /// `JigsawBlock.canAttach`.
     fn can_attach(&self, target: &Self) -> bool {
         self.front == target.front.opposite()
             && (self.rollable || self.top == target.top)
-            && target.name.as_ref().is_none_or(|name| *name == self.target)
+            && target.name.is_none_or(|name| name == self.target)
     }
 }
 
@@ -252,22 +271,22 @@ impl Element {
 
     /// `getShuffledJigsawBlocks`: the template's jigsaws placed at `position`/`rotation`,
     /// shuffled with `Util.shuffle` and stably sorted by selection priority, highest first.
-    fn shuffled_jigsaws(
-        &self,
+    fn shuffled_jigsaws<'a>(
+        &'a self,
         position: [i32; 3],
         rotation: u8,
         random: &mut Legacy,
-    ) -> Vec<Jigsaw> {
+    ) -> Vec<PlacedJigsaw<'a>> {
         match self {
             Self::Empty => Vec::new(),
-            Self::Feature { .. } => vec![Jigsaw {
+            Self::Feature { .. } => vec![PlacedJigsaw {
                 pos: position,
                 front: Dir::Down,
                 top: Dir::South,
                 rollable: true,
                 name: None,
-                pool: "minecraft:empty".to_owned(),
-                target: "minecraft:empty".to_owned(),
+                pool: "minecraft:empty",
+                target: "minecraft:empty",
                 placement_priority: 0,
                 selection_priority: 0,
             }],
@@ -276,16 +295,21 @@ impl Element {
                 .map(|e| e.shuffled_jigsaws(position, rotation, random))
                 .unwrap_or_default(),
             Self::Single { template, .. } => {
-                let mut jigsaws: Vec<Jigsaw> = template
+                let mut jigsaws: Vec<PlacedJigsaw<'a>> = template
                     .jigsaws
                     .iter()
                     .map(|j| {
                         let p = transform(j.pos, rotation);
-                        Jigsaw {
+                        PlacedJigsaw {
                             pos: [p[0] + position[0], p[1] + position[1], p[2] + position[2]],
                             front: j.front.rotated(rotation),
                             top: j.top.rotated(rotation),
-                            ..j.clone()
+                            rollable: j.rollable,
+                            name: j.name.as_deref(),
+                            pool: j.pool.as_ref(),
+                            target: j.target.as_ref(),
+                            placement_priority: j.placement_priority,
+                            selection_priority: j.selection_priority,
                         }
                     })
                     .collect();
@@ -316,8 +340,8 @@ impl Pool {
         self.templates.len()
     }
 
-    fn shuffled(&self, random: &mut Legacy) -> Vec<Arc<Element>> {
-        let mut copy = self.templates.clone();
+    fn shuffled<'a>(&'a self, random: &mut Legacy) -> Vec<&'a Arc<Element>> {
+        let mut copy: Vec<&'a Arc<Element>> = self.templates.iter().collect();
         shuffle(&mut copy, random);
         copy
     }
@@ -393,7 +417,7 @@ impl Alias {
     }
 
     /// `PoolAliasBinding.forEachResolved`.
-    fn resolve(&self, random: &mut Legacy, out: &mut HashMap<String, String>) {
+    fn resolve(&self, random: &mut Legacy, out: &mut FxMap<String, String>) {
         match self {
             Self::Direct { alias, target } => {
                 out.insert(alias.clone(), target.clone());
@@ -502,20 +526,20 @@ pub(super) struct Start {
 /// Lazy loader and cache of the pool, template and structure data.
 pub(super) struct Library {
     root: PathBuf,
-    templates: Mutex<HashMap<String, Option<Arc<Template>>>>,
-    pools: Mutex<HashMap<String, Option<Arc<Pool>>>>,
-    defs: Mutex<HashMap<String, Option<Arc<Def>>>>,
+    templates: Mutex<FxMap<String, Option<Arc<Template>>>>,
+    pools: Mutex<FxMap<String, Option<Arc<Pool>>>>,
+    defs: Mutex<FxMap<String, Option<Arc<Def>>>>,
     /// Structure id to `(index in its generation step, step ordinal)`, read on first use.
-    decoration: std::sync::OnceLock<HashMap<String, (i64, i64)>>,
+    decoration: std::sync::OnceLock<FxMap<String, (i64, i64)>>,
 }
 
 impl Library {
     pub(super) fn new(vanilla_data: &Path) -> Self {
         Self {
             root: vanilla_data.join("data/minecraft"),
-            templates: Mutex::new(HashMap::new()),
-            pools: Mutex::new(HashMap::new()),
-            defs: Mutex::new(HashMap::new()),
+            templates: Mutex::new(FxMap::default()),
+            pools: Mutex::new(FxMap::default()),
+            defs: Mutex::new(FxMap::default()),
             decoration: std::sync::OnceLock::new(),
         }
     }
@@ -560,15 +584,16 @@ impl Library {
     }
 
     fn pool(&self, id: &str) -> Option<Arc<Pool>> {
-        let short = id.strip_prefix("minecraft:").unwrap_or(id).to_owned();
+        let short = id.strip_prefix("minecraft:").unwrap_or(id);
         if let Some(hit) = self
             .pools
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&short)
+            .get(short)
         {
             return hit.clone();
         }
+        let short = short.to_owned();
         let loaded = std::fs::read_to_string(
             self.root
                 .join(format!("worldgen/template_pool/{short}.json")),
@@ -660,15 +685,16 @@ impl Library {
     }
 
     fn template(&self, id: &str) -> Option<Arc<Template>> {
-        let short = id.strip_prefix("minecraft:").unwrap_or(id).to_owned();
+        let short = id.strip_prefix("minecraft:").unwrap_or(id);
         if let Some(hit) = self
             .templates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&short)
+            .get(short)
         {
             return hit.clone();
         }
+        let short = short.to_owned();
         let loaded = std::fs::read(self.root.join(format!("structure/{short}.nbt")))
             .ok()
             .and_then(|bytes| binary::read_compressed(&bytes, binary::Compression::Gzip).ok())
@@ -758,7 +784,7 @@ impl Library {
                 let jigsaws = center_element.shuffled_jigsaws(position, center_rotation, random);
                 jigsaws
                     .into_iter()
-                    .find(|j| j.name.as_deref() == Some(name))?
+                    .find(|j| j.name == Some(name.as_str()))?
                     .pos
             }
             None => position,
@@ -849,7 +875,7 @@ impl Library {
 }
 
 /// `(index in step, step ordinal)` of every structure under `<root>/worldgen/structure`.
-fn decoration_indices(root: &Path) -> HashMap<String, (i64, i64)> {
+fn decoration_indices(root: &Path) -> FxMap<String, (i64, i64)> {
     const STEPS: [&str; 11] = [
         "raw_generation",
         "lakes",
@@ -885,7 +911,7 @@ fn decoration_indices(root: &Path) -> HashMap<String, (i64, i64)> {
             by_step[at].push(name.to_owned());
         }
     }
-    let mut map = HashMap::new();
+    let mut map = FxMap::default();
     for (step, names) in by_step.iter_mut().enumerate() {
         names.sort();
         for (index, name) in names.iter().enumerate() {
@@ -896,8 +922,8 @@ fn decoration_indices(root: &Path) -> HashMap<String, (i64, i64)> {
 }
 
 /// `PoolAliasLookup.create`.
-fn alias_lookup(aliases: &[Alias], pos: [i32; 3], seed: u64) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+fn alias_lookup(aliases: &[Alias], pos: [i32; 3], seed: u64) -> FxMap<String, String> {
+    let mut map = FxMap::default();
     if aliases.is_empty() {
         return map;
     }
@@ -1053,9 +1079,11 @@ fn parse_template(root: &Tag) -> Option<Template> {
             front,
             top,
             rollable,
-            name: Some(normalise(&text(nbt, "name").unwrap_or_else(empty))),
-            pool: normalise(&text(nbt, "pool").unwrap_or_else(empty)),
-            target: normalise(&text(nbt, "target").unwrap_or_else(empty)),
+            name: Some(Arc::from(normalise(
+                &text(nbt, "name").unwrap_or_else(empty),
+            ))),
+            pool: Arc::from(normalise(&text(nbt, "pool").unwrap_or_else(empty))),
+            target: Arc::from(normalise(&text(nbt, "target").unwrap_or_else(empty))),
             placement_priority: int(nbt, "placement_priority"),
             selection_priority: int(nbt, "selection_priority"),
         });
@@ -1162,7 +1190,7 @@ impl Placer<'_> {
             ];
             let source_local_y = source_jigsaw.pos[1] - source_box_y;
             let mut source_base_height = i32::MIN;
-            let pool_name = (self.lookup)(&source_jigsaw.pool);
+            let pool_name = (self.lookup)(source_jigsaw.pool);
             let Some(target_pool) = self.library.pool(&pool_name) else {
                 continue;
             };
@@ -1194,14 +1222,14 @@ impl Placer<'_> {
             } else {
                 context_free
             };
-            let mut target_elements: Vec<Arc<Element>> = Vec::new();
+            let mut target_elements: Vec<&Arc<Element>> = Vec::new();
             if depth != self.def.max_depth {
                 target_elements.extend(target_pool.shuffled(self.random));
             }
             target_elements.extend(fallback.shuffled(self.random));
             let placement_priority = source_jigsaw.placement_priority;
             for target_element in target_elements {
-                if matches!(*target_element, Element::Empty) {
+                if matches!(&**target_element, Element::Empty) {
                     break;
                 }
                 let mut rotations = [0_u8, 1, 2, 3];
@@ -1219,7 +1247,7 @@ impl Placer<'_> {
                                 if !bounds_inside(&hb, front) {
                                     return 0;
                                 }
-                                let child_pool = self.library.pool(&(self.lookup)(&j.pool));
+                                let child_pool = self.library.pool(&(self.lookup)(j.pool));
                                 let size = child_pool.as_ref().map_or(0, |p| p.max_size());
                                 let fallback_size = child_pool
                                     .as_ref()
@@ -1291,7 +1319,7 @@ impl Placer<'_> {
                             target_jigsaw_pos[2],
                         ]);
                         self.pieces.push(Placed {
-                            element: Arc::clone(&target_element),
+                            element: Arc::clone(target_element),
                             position: target_position,
                             ground_level_delta: target_ground,
                             rotation: target_rotation,

@@ -1,7 +1,8 @@
 //! Clean-room loader and Jigsaw assembler for Mojang 26.3 structure `.nbt` files
 //! and `worldgen/template_pool/*.json` definitions under `vanilla/<ver>/generated/`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::game::fx::FxMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -149,9 +150,9 @@ fn default_weight() -> u32 {
 pub(super) struct JigsawLibrary {
     data_root: PathBuf,
     registry: Arc<RuntimeRegistry>,
-    templates: Mutex<HashMap<String, Option<Arc<StructureNbt>>>>,
-    pools: Mutex<HashMap<String, Option<Arc<TemplatePool>>>>,
-    structures: Mutex<HashMap<String, Option<StructureDef>>>,
+    templates: Mutex<FxMap<String, Option<Arc<StructureNbt>>>>,
+    pools: Mutex<FxMap<String, Option<Arc<TemplatePool>>>>,
+    structures: Mutex<FxMap<String, Option<StructureDef>>>,
 }
 
 impl JigsawLibrary {
@@ -159,9 +160,9 @@ impl JigsawLibrary {
         Self {
             data_root: vanilla_data.join("data/minecraft"),
             registry,
-            templates: Mutex::new(HashMap::new()),
-            pools: Mutex::new(HashMap::new()),
-            structures: Mutex::new(HashMap::new()),
+            templates: Mutex::new(FxMap::default()),
+            pools: Mutex::new(FxMap::default()),
+            structures: Mutex::new(FxMap::default()),
         }
     }
 

@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.13-e11d48?style=flat-square" alt="v1.2.13"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.14-e11d48?style=flat-square" alt="v1.2.14"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -34,20 +34,20 @@
 
 ## Key results
 
-Measured on 2026-12-16 on a shared 12-vCPU Xeon 8358. Lower is better except for worldgen.
+Measured on 2026-12-18 on a shared 12-vCPU Xeon 8358. Lower is better except for worldgen.
 
-| Metric | **v1.2.13** | vs v1.2.12 / v1.2.9 |
+| Metric | **v1.2.14** | vs v1.2.13 |
 |---|---:|---:|
-| 800 bots · view 10, average tick | **10.38 ms** | `−2.4%` vs 1.2.12 (`10.64 ms`) · `105` threads |
-| 800 bots · view 10, p99 tick | **20.10 ms** | `0` ticks > 50 ms · peak RSS `1,398 MiB` (`+8.0%`) |
-| 1,000 bots · view 2, average / peak RSS | **4.45 ms / 1,006 MiB** | p99 `9.87 ms` (`−7.5%`) · **−4.0% RSS** vs 1.2.12 (`1,048 MiB`) |
-| Worldgen, overworld / end, 12 threads | **176.9 / 3,084.4 cps** | Terrain **3.26–3.33 ms/ch** (`7f1092f91dd440a0`) |
-| 100-bot join p50 | **1.81 ms** | `130.5 MiB` peak RSS (1.2.13) |
-| Chunk fan-out, 200 players | **195.2×** faster (`69.34 → 0.36 ms`) | SharedFrame vs per-socket zlib |
+| 800 bots · view 10, average tick | **8.17 ms** | `−21.3%` vs 1.2.13 (`10.38 ms`) · `87` threads (`105`) |
+| 800 bots · view 10, p99 tick | **16.77 ms** | `−16.6%` · peak RSS **`934 MiB`** (`−33.2%`) |
+| 1,000 bots · view 2, average / peak RSS | **4.37 ms / 1,048 MiB** | p99 `11.27 ms` (mixed/noise) · avg `−1.7%` |
+| Worldgen, 1 / 12 threads | **55.6 / 351.3 cps** | `+95.8% / +98.6%` vs 1.2.13 · Nether `724.1`, End `4,485.6` cps |
+| Terrain+surface (`terrain_bench`) | **2.27 ms/ch** | `−30.5%` vs 3.26–3.33 ms/ch · hash `7f1092f91dd440a0` |
+| 100-bot join p50 (repo harness) | **1.80 ms** | `138.3 MiB` peak RSS |
+| Chunk fan-out, 200 players | **195.2×** faster (`69.34 → 0.36 ms`) | SharedFrame vs per-socket zlib (1.2.2) |
 
-Wave 46 cut terrain+surface generation by ~17% (3.95–3.99 → 3.26–3.33 ms/chunk, same hash) and raised 12-thread Overworld worldgen to **176.9 ch/s** (+4.0%) while the 13-scenario bot matrix stayed flat within shared-host drift (12 of 13 scenarios at `0` ticks over 50 ms; 400 superflat logged 1 tick over 50 ms, 0 over 100 ms).
-Post-release (Wave 47, 2026-12-16): a dense player-cell grid plus deferred nearest-player lookup cut the `mobs/natural` stage by 62.8% (1.245 → 0.465 ms/call at 800/view 10); single-run tick time measured **9.54 / 19.20 ms** at 800/view 10 and **4.36 / 9.41 ms** at 1,000/view 2 (single runs; see the [post-release section](docs/perf/v1.2.13/README.md#post-release-tick-path-optimizations-wave-47-2026-12-16)).
-Latest report & full 13-scenario matrix: [v1.2.13 report](docs/perf/v1.2.13/README.md) · Previous baseline: [v1.2.12 report](docs/perf/v1.2.12/README.md).
+v1.2.14 (Waves 47–59) cut 800-bot view-10 average tick time by 21.3% and peak RSS by 33.2%, nearly doubled pure-Rust worldgen throughput (12 threads 351.3 cps) and cut terrain+surface time by 30.5% with bit-identical 26.3 output. Average tick time fell in 9 of 13 bot scenarios, p99 in 6 of 13 and peak RSS in 3 of 13; small moves in lighter scenarios are within shared-host drift. The [v1.2.14 report](docs/perf/v1.2.14/README.md) records the full 13-scenario matrix, detailed worldgen scaling (1–12 threads, all dimensions), and the comparison with other Bukkit-family servers.
+Latest report & full 13-scenario matrix: [v1.2.14 report](docs/perf/v1.2.14/README.md) · Previous baseline: [v1.2.13 report](docs/perf/v1.2.13/README.md).
 
 **Against other servers** (details and limits in [Why Ferrite is faster](#why-ferrite-is-faster)):
 
@@ -65,17 +65,22 @@ Not a same-run A/B for the first two rows; Ferrite uses 2-4x more CPU than the J
 
 ```sh
 source tools/env.sh                          # Linux / Git Bash  (PowerShell: . .\tools\env.ps1)
-cargo run -p ferrite-fetch                   # extract 26.3 data locally (first run only)
+cargo run -p ferrite-fetch                   # first-build bootstrap: extract 26.3 data locally
+cargo run --release -p ferrite-server -- fetch  # refresh vanilla data through the unified server CLI
 cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-pool
 ```
 
 On first run, Ferrite creates `eula.txt` and exits. Read the
 [Minecraft EULA](https://aka.ms/MinecraftEULA), set `eula=true`, and start again.
 
-**Prerequisites:** Rust stable (Edition 2024); Java 25 JDK (one-time local extraction of vanilla 26.3 data into `vanilla/` via `ferrite-fetch`); WebView2 (Windows GUI only, not required for `--headless` or Linux).
+`fetch`, `convert`, and `plugin-convert` are subcommands of `ferrite-server`. The standalone
+`ferrite-fetch` binary remains only as a first-build bootstrap: the server crate reads `vanilla/`
+at compile time, so a fresh checkout must extract the data before `ferrite-server` can build.
 
-**Docker:** the bundled [`Dockerfile`](Dockerfile) builds both `ferrite-server` and `ferrite-convert` into a
-minimal `debian:bookworm-slim` runtime exposing `:25565` (Minecraft), `:25575` (RCON), and `:9100`
+**Prerequisites:** Rust stable (Edition 2024); Java 25 JDK (fresh source checkout: one-time extraction of vanilla 26.3 data into `vanilla/` before `ferrite-server` builds; release packages extract it automatically on first launch); WebView2 (Windows GUI only, not required for `--headless` or Linux).
+
+**Docker:** the bundled [`Dockerfile`](Dockerfile) builds `ferrite-server` (including the `fetch`,
+`convert`, and `plugin-convert` subcommands) into a minimal `debian:bookworm-slim` runtime exposing `:25565` (Minecraft), `:25575` (RCON), and `:9100`
 (Prometheus `/metrics`). For bare-metal Linux, a hardened unit file is in [`deploy/ferrite.service`](deploy/ferrite.service).
 
 ```sh
@@ -144,49 +149,49 @@ Copy [`ferrite.toml.example`](ferrite.toml.example) to `ferrite.toml` in your wo
 
 ## Performance
 
-All charts: v1.2.12 in gray, v1.2.13 in blue, same shared host. Source data is in [`docs/perf/v1.2.13/metrics.json`](docs/perf/v1.2.13/metrics.json).
+All charts: v1.2.13 in gray, v1.2.14 in blue, same shared host. Source data is in [`docs/perf/v1.2.14/metrics.json`](docs/perf/v1.2.14/metrics.json). Detailed tables and comparison notes: [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md).
 
 ### Tick time per scenario
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/latency-tail.png" alt="Average and p99 tick time for all 13 scenarios, v1.2.12 vs v1.2.13: 800 bots at view 10 held 10.38 ms average and 20.10 ms p99" width="100%">
+  <img src="docs/perf/v1.2.14/latency-tail.png" alt="Average and p99 tick time for all 13 scenarios, v1.2.13 vs v1.2.14: 800 bots at view 10 averaged 8.17 ms with 16.77 ms p99" width="100%">
 </p>
 
-*Twelve of 13 scenarios stayed at 0 ticks over 50 ms (400 superflat logged 1 tick over 50 ms, 0 over 100 ms). Average tick time fell in 7 of 13 scenarios and p99 in 11 of 13; peak RSS fell in 11 of 13. Small moves in both directions are within shared-host noise.*
+*No scenario recorded a tick over 100 ms. Average tick time fell in 9 of 13 scenarios, p99 in 6 of 13 and peak RSS in 3 of 13. The high-load rows improved most (800/view 10: −21.3% average, −16.6% p99, −33.2% peak RSS; 400/view 10: −18.2% average; 200/view 16: −15.6% average); small moves in lighter scenarios are shared-host drift and p99 variance. 800/view 6 recorded 1 tick over 50 ms in its median run set; one of the three 800/view 10 reps also logged 1 tick over 50 ms (median 0).*
 
 ### Release trend
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/bench-version-delta.png" alt="Average tick time across releases for 800 bots at view 10, 1,000 bots at view 2 and 100 bots on superflat" width="100%">
+  <img src="docs/perf/v1.2.14/bench-version-delta.png" alt="Average tick time across releases for 800 bots at view 10, 1,000 bots at view 2 and 100 bots on superflat" width="100%">
 </p>
 
-*800 bots at view 10 (10.38 ms) is flat with v1.2.12 (10.64 ms); 1,000 bots at view 2 averaged 4.45 ms with p99 9.87 ms, and 1,000-bot peak RSS fell to 1,006 MiB (−4.0% vs v1.2.12).*
+*v1.2.14 is the first release after the Wave 47–59 tick-path and worldgen work: 800 bots at view 10 fell to 8.17 ms (−21.3%) with p99 16.77 ms and 934 MiB peak RSS; 1,000 bots at view 2 averaged 4.37 ms with p99 11.27 ms (mixed within host drift); terrain+surface is 2.27 ms/chunk.*
 
 ### Where the time goes
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/bench-stages.png" alt="Per-region-tick stage time for 800 bots at view 10, v1.2.12 vs v1.2.13" width="100%">
+  <img src="docs/perf/v1.2.14/bench-stages.png" alt="Per-region-tick stage time for 800 bots at view 10, v1.2.13 vs v1.2.14" width="100%">
 </p>
 
-*Per-tick stage times stayed within host drift (`region-tick/entities` 3.03 → 2.86 ms, `global-tick/entity-tracking` 0.81 → 0.84 ms, `region-tick/track-entities` 1.79 → 1.82 ms).*
+*Per-region-call stage changes at 800/view 10: `region-tick/entities` 2.86 → 2.26 ms (−20.9%), `region-tick/track-entities` 1.82 → 1.50 ms (−17.7%), `global-tick/entity-tracking` 0.84 → 0.33 ms (−61.1%), `region-tick/gravity-redstone` 0.41 → 0.29 ms (−28.3%), `region-tick/buttons-and-block-updates` 0.44 → 0.35 ms (−20.3%), `region-tick/players` 1.01 → 1.02 ms.*
 
 ### Worldgen
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/bench-worldgen.png" alt="Overworld worldgen thread scaling and per-dimension chunks per second, v1.2.12 vs v1.2.13" width="100%">
+  <img src="docs/perf/v1.2.14/bench-worldgen.png" alt="Overworld worldgen thread scaling and per-dimension chunks per second, v1.2.13 vs v1.2.14" width="100%">
 </p>
 
-*Overworld throughput is 176.9 chunks/s at 12 threads (6.23× over one thread; peak at 12), Nether 300.2 cps (+0.0%), and End 3,084.4 cps (+10.3%), with bit-exact terrain hash `7f1092f91dd440a0`.*
+*Overworld throughput is 351.3 chunks/s at 12 threads (6.32× over one thread, peak at 12), 55.6 chunks/s at 1 thread (+95.8% vs v1.2.13), Nether 724.1 cps (+141.2%), End 4,485.6 cps (+45.4%), and terrain+surface 2.27 ms/chunk (median of five release runs; hash `7f1092f91dd440a0`).*
 
 ### Compared with Paper, Folia, Pumpkin and Vanilla
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/compare-join-memory.png" alt="100-bot join time p50 and peak memory for Ferrite, Pumpkin, Vanilla, Paper and Folia in the same external harness" width="100%">
+  <img src="docs/perf/v1.2.14/compare-join-memory.png" alt="100-bot join time p50 and peak memory for Ferrite, Pumpkin, Vanilla, Paper and Folia in the same external harness" width="100%">
 </p>
 
 | Server | 100-bot join p50 | 100-bot peak RSS | vs Ferrite 1.2.0, same harness |
 |---|---:|---:|---|
-| **Ferrite 1.2.13** (repo harness) | **1.81 ms** | **130.5 MiB** | not comparable, see below |
+| **Ferrite 1.2.14** (repo harness) | **1.80 ms** | **138.3 MiB** | not comparable, see below |
 | **Ferrite 1.2.0** (external harness) | **45.59 ms** | **142.8 MB** | baseline |
 | Pumpkin 0.2.2 | 114 ms | 625 MB | 2.5x slower, 4.4x more memory |
 | Vanilla 26.3 | 182 ms | 2,095 MB | 4.0x slower, 14.7x more memory |
@@ -195,23 +200,24 @@ All charts: v1.2.12 in gray, v1.2.13 in blue, same shared host. Source data is i
 
 #### Architecture & Feature Comparison
 
-| Dimension | **Ferrite v1.2.13** | Paper 26.3 | Folia 26.3 | Pumpkin 0.2.2 | Vanilla 26.3 |
+| Dimension | **Ferrite v1.2.14** | Paper 26.3 | Folia 26.3 | Pumpkin 0.2.2 | Vanilla 26.3 |
 |---|---|---|---|---|---|
 | **Language & Runtime** | **Pure Rust** (`mimalloc`, zero GC) | Java (HotSpot JVM) | Java (HotSpot JVM) | Rust | Java (HotSpot JVM) |
 | **Tick Threading** | **Folia-style parallel regions** + lock-free handoff | Single main tick thread | Regionized multithreading | Async/ECS WIP | Single main tick thread |
-| **100-bot Peak Memory** | **142.8 MB** (ext) / **130.5 MiB** (repo) | 2,586 MB | 2,527 MB | 625 MB | 2,095 MB |
+| **100-bot Peak Memory** | **142.8 MB** (ext) / **138.3 MiB** (repo 1.2.14) | 2,586 MB | 2,527 MB | 625 MB | 2,095 MB |
 | **400-bot Join p50 / TPS** | **72 ms / 20.0 TPS** (same-run `5e76edd2`) | 12,556 ms / 12.8 TPS | Closed at 275/400 bots | — | — |
-| **Worldgen Parity** | **Bit-exact 26.3** (`7f1092f91dd440a0`), AVX2 SIMD (**176.9 ch/s** 12T) | Vanilla JVM | Vanilla JVM | Partial/custom | Vanilla JVM |
+| **Worldgen Parity** | **Bit-exact 26.3** (`7f1092f91dd440a0`), AVX2 SIMD (**351.3 ch/s** 12T) | Vanilla JVM | Vanilla JVM | Partial/custom | Vanilla JVM |
 | **Chunk Fan-out** | **Zero-copy `SharedFramedBytes`** + TLS `encode_to_arc` (**195.2×**) | Per-connection / netty | Per-connection / netty | Custom | Per-connection / netty |
 | **Storage Format** | **`.fworld` v4** (incremental zstd/LZ4 + xxh32) & Anvil | Anvil (`.mca`) | Anvil (`.mca`) | Anvil (`.mca`) | Anvil (`.mca`) |
 | **Plugin Ecosystem** | **Dual-path**: Embedded JVM (`.jar`) + Auto `.jar` → **Rust C-ABI v2** | Bukkit / Spigot / Paper `.jar` | Folia-compatible `.jar` | Rust plugins (WIP) | None (datapacks only) |
 | **Operations & UI** | **Tauri 2 Windows App**, Prometheus `/metrics`, RCON, `/profile` | CLI + Spark | CLI + Spark | CLI | CLI / Swing |
 
 The like-for-like ratios are the last column: Ferrite 1.2.0 ran in the same external harness as the
-other four. The 1.2.13 row comes from the repo's own bot harness (superflat, a different client and
+other four. The 1.2.14 row comes from the repo's own bot harness (superflat, a different client and
 settings), so earlier README versions that divided the external numbers by 3.72 ms (162x, 920x)
-overstated the gap and are replaced by the table above. Details and the full method:
-[`docs/perf/2026-12-01/README.md`](docs/perf/2026-12-01/README.md).
+overstated the gap and are replaced by the table above. The full comparison, including Paper/Folia/
+Purpur/Leaf same-run and external numbers with caveats, is in
+[`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md#comparison-with-other-bukkit-family-servers).
 
 **This is not a same-run A/B.** Pumpkin, Paper and Vanilla were measured on 2026-11-25, Folia on
 2026-11-25 (join, RSS) and 2026-12-01 (boot, SLP), Ferrite 1.2.0 on 2026-12-02, all with
@@ -224,19 +230,19 @@ overstated the gap and are replaced by the table above. Details and the full met
 
 | Scenario | Average | p99 | Peak RSS |
 |---|---:|---:|---:|
-| 800 bots · Fixture view 10 | **10.38 ms** | **20.10 ms** | 1,398 MiB |
-| 400 bots · Fixture view 10 | 8.27 ms | 16.24 ms | 602 MiB |
-| 200 bots · Fixture view 16 | 6.80 ms | 11.29 ms | 449 MiB |
-| 800 bots · Fixture view 6 | 6.48 ms | 14.01 ms | 1,073 MiB |
-| 800 bots · standing still | 5.09 ms | 18.21 ms | 674 MiB |
-| 400 bots · forceload ×10 | 4.90 ms | 13.60 ms | 503 MiB |
-| 400 bots · Fixture view 6 | 5.00 ms | 15.01 ms | 490 MiB |
-| 1,000 bots · Fixture view 2 | **4.45 ms** | **9.87 ms** | 1,006 MiB |
-| 400 bots · 1 ms join storm | 2.32 ms | 7.75 ms | 330 MiB |
-| 400 bots · Fixture view 2 | 2.28 ms | 11.18 ms | 333 MiB |
-| 400 bots · Superflat | 1.27 ms | 9.69 ms | 242 MiB |
-| 100 bots · Fixture view 2 | 0.89 ms | 2.23 ms | 171 MiB |
-| 100 bots · Superflat | 0.37 ms | 0.54 ms | 131 MiB |
+| 800 bots · Fixture view 10 | **8.17 ms** | **16.77 ms** | 934 MiB |
+| 400 bots · Fixture view 10 | 6.77 ms | 16.27 ms | 570 MiB |
+| 200 bots · Fixture view 16 | 5.74 ms | 10.61 ms | 451 MiB |
+| 800 bots · Fixture view 6 | 6.27 ms | 17.22 ms | 1,015 MiB |
+| 800 bots · standing still | 4.31 ms | 17.78 ms | 686 MiB |
+| 400 bots · forceload ×10 | 4.49 ms | 12.67 ms | 529 MiB |
+| 400 bots · Fixture view 6 | 4.55 ms | 14.09 ms | 507 MiB |
+| 1,000 bots · Fixture view 2 | **4.37 ms** | 11.27 ms | 1,048 MiB |
+| 400 bots · 1 ms join storm | 2.48 ms | 11.72 ms | 353 MiB |
+| 400 bots · Fixture view 2 | 2.43 ms | 11.44 ms | 353 MiB |
+| 400 bots · Superflat | 1.15 ms | 6.95 ms | 259 MiB |
+| 100 bots · Fixture view 2 | 0.94 ms | 2.55 ms | 172 MiB |
+| 100 bots · Superflat | 0.38 ms | 0.89 ms | 138 MiB |
 
 </details>
 
@@ -245,20 +251,21 @@ overstated the gap and are replaced by the table above. Details and the full met
 
 <br>
 
-| Workload | Baseline (`v1.2.12`) | **v1.2.13** |
+| Workload | Baseline (`v1.2.13`) | **v1.2.14** |
 |---|---:|---:|
-| Worldgen, 1 / 12 threads | 28.0 / 170.1 cps | **28.4 / 176.9 cps** (terrain 3.26–3.33 ms/ch) |
-| Terrain only, 64 chunks | 3.95–3.99 ms/chunk | **3.26–3.33 ms/chunk**, hash `7f1092f91dd440a0` |
+| Worldgen, 1 / 12 threads | 28.4 / 176.9 cps | **55.6 / 351.3 cps** (terrain 2.27 ms/ch) |
+| Terrain only, 64 chunks | 3.26–3.33 ms/chunk | **2.27 ms/chunk** (2.24–2.27), hash `7f1092f91dd440a0` |
+| Nether / End, 12 threads | 300.2 / 3,084.4 cps | **724.1 / 4,485.6 cps** |
 | Pregen, 512 / 1,024 / 2,048 chunks | 118.2 / 106.7 / 113.8 cps | **unchanged** (1.2.2) |
 | `.fworld` full save, 64 chunks | 45.7 ms (zstd) | **45.7 ms (zstd)** (1.2.2) |
 | SLP sequential / pipelined | 8,881.5 / 12,218.7 req/s | **unchanged** (1.2.2) |
 
-Worldgen scales 6.23× at 12 threads (peak 176.9 cps at 12, 51.9% efficiency); the Nether reaches
-300.2 cps and the End 3,084.4 cps at 12 threads on this run. The 1,000 cps stretch goal was **not**
-reached: output stays bit-identical to vanilla, the host scales ~6× on 12 threads and one thread
-needs ~36.5 ms of CPU per chunk. Pre-generation, zstd storage and SLP were not re-measured in 1.2.13
+Worldgen scales 6.32× at 12 threads (peak 351.3 cps at 12, 52.6% efficiency); the Nether reaches
+724.1 cps and the End 4,485.6 cps at 12 threads on this run. The 1,000 cps stretch goal was **not**
+reached: output stays bit-identical to vanilla, the host scales ~6.3× on 12 threads and one thread
+needs ~18.0 ms of CPU per chunk. Pre-generation, zstd storage and SLP were not re-measured in 1.2.14
 and keep the 1.2.2 measurements (pre-generation 1.86× / 1.49× / 1.41× over the cached path; zstd
-incremental flush 1.78 ms with a 0.15 ms cold load). Worldgen baselines are 1.2.12; the pregen cached
+incremental flush 1.78 ms with a 0.15 ms cold load). Worldgen baselines are 1.2.13; the pregen cached
 path and SLP rerun remain 1.2.2.
 
 </details>
@@ -268,17 +275,16 @@ path and SLP rerun remain 1.2.2.
 
 <br>
 
-- 800 bots view 10 was run five times: per-metric medians are 10.38 / 20.10 ms (v1.2.12: 10.64 / 19.58 ms), peak RSS 1,398 MiB, 0 ticks over 50 ms, and 105 threads vs 100 in v1.2.12. Individual runs spread 9.92–10.70 ms average, 18.39–22.02 ms p99 and 1,172–1,506 MiB peak RSS. The terrain hash is unchanged.
-- 1,000 bots view 2 has median 4.45 ms (+3.2% avg), p99 9.87 ms (−7.5%), with 1,006 MiB peak RSS (−4.0% vs v1.2.12) and 93 threads.
-- Every other scenario was run three times; per-metric medians are shown. Average tick time fell in 7 of 13 scenarios and p99 in 11 of 13; most moves are within shared-host noise. 12 of 13 scenarios stayed at 0 ticks over 50 ms; 400 superflat recorded 1 tick over 50 ms and 0 over 100 ms. Peak RSS fell in 11 of 13, and thread count fell in 4 of 13 (range −6.5% to +5.0%).
-- The host was otherwise idle; the recorded 1-minute load at start was `0.96–10.58` because the previous in-process bot run decays into the next average. This is not a matched-load A/B.
-- Join and RSS/CPU charts for all 13 scenarios are in the [v1.2.13 report](docs/perf/v1.2.13/README.md).
-
+- 800 bots view 10 was run three times: per-metric medians are 8.17 / 16.77 ms (v1.2.13: 10.38 / 20.10 ms), peak RSS 934 MiB (v1.2.13: 1,398 MiB), 87 threads (105), 0 ticks over 50 ms in the median metrics. Individual runs spread 7.84–8.36 ms average, 16.51–20.19 ms p99 and 930–951 MiB peak RSS; one rep logged 1 tick over 50 ms and none over 100 ms. The terrain hash is unchanged.
+- 1,000 bots view 2 has median 4.37 ms (−1.7% avg), p99 11.27 ms (+14.3%, mixed/noise), with 1,048 MiB peak RSS (+4.2%) and 84 threads.
+- Every other scenario was run twice; per-metric medians are shown. Average tick time fell in 9 of 13 scenarios, p99 in 6 of 13 and peak RSS in 3 of 13; most lighter-scenario moves are within shared-host noise. No scenario recorded a tick over 100 ms; 800/view 6 recorded 1 tick over 50 ms and all other median run sets recorded 0.
+- The host was otherwise idle; the recorded 1-minute load at start was `1.92–10.13` because the previous in-process bot run decays into the next average. This is not a matched-load A/B.
+- Full per-scenario p50/p90/p99.9/max, join, CPU, throughput and stage tables are in the [v1.2.14 report](docs/perf/v1.2.14/README.md); raw logs are in `docs/perf/v1.2.14/raw/full/reps/`.
 </details>
 
 ### Previous benchmarks
 
-The [v1.2.13 report](docs/perf/v1.2.13/README.md) is the latest full matrix; the [v1.2.12 report](docs/perf/v1.2.12/README.md) is the previous baseline, and [1.2.2](docs/perf/v1.2.2/README.md), [1.2.1](docs/perf/v1.2.1/README.md)
+The [v1.2.14 report](docs/perf/v1.2.14/README.md) is the latest full matrix; the [v1.2.13 report](docs/perf/v1.2.13/README.md) is the previous baseline, and [1.2.2](docs/perf/v1.2.2/README.md), [1.2.1](docs/perf/v1.2.1/README.md)
 and [1.2.0](docs/perf/v1.2.0/README.md) remain the reference for the earlier microbenchmarks.
 1.1.3 and 1.1.4 are archived under [`docs/perf/`](docs/perf/README.md).
 
@@ -287,11 +293,11 @@ and [1.2.0](docs/perf/v1.2.0/README.md) remain the reference for the earlier mic
 ## Why Ferrite is faster
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/compare-same-run.png" alt="Join time, peak memory, TPS and tick time for 50 to 400 bots: Ferrite against Folia, Leaf, Paper and Purpur in one sequential run" width="100%">
+  <img src="docs/perf/v1.2.14/compare-same-run.png" alt="Join time, peak memory, TPS and tick time for 50 to 400 bots: Ferrite against Folia, Leaf, Paper and Purpur in one sequential run" width="100%">
 </p>
 
 *The only run where every server was started fresh, one after another, on the same host with the same bots
-([2026-11-23](docs/perf/2026-11-23/server-comparison.md), Ferrite build `5e76edd2`, not 1.2.13). At 400 bots
+([2026-11-23](docs/perf/2026-11-23/server-comparison.md), Ferrite build `5e76edd2`, not 1.2.14). At 400 bots
 Ferrite holds 20.0 TPS with a 72 ms median join; Paper falls to 12.8 TPS with a 12.6 s join; Folia closed the
 run at 275 of 400 players.*
 
@@ -301,20 +307,21 @@ run at 275 of 400 players.*
 |---|---|---|---|
 | 1 | Joins stay fast as load grows | 400 bots, same run: **72 ms** vs 11,107-12,556 ms (Leaf / Purpur / Paper), 154-174x. 100 bots, external harness: 45.59 ms vs Paper 602.62 ms (13.2x) | Rust server with no JVM warm-up (the JVM runs were cold-started, so JIT warm-up is inside their numbers), login and registry work prewarmed before accept, status answered in one write (`ferrite-net`). The run does not isolate which part matters most. |
 | 2 | Work spreads over all cores | **943%** CPU (about 9.4 of 12 cores) at 400 bots vs 446-473% for Leaf, Paper and Purpur; 800 bots / view 10 uses 669.8% | Regions are independent units with their own entities, fluids and redstone; the scheduler in `ferrite-region` hands the region with the earliest deadline to any free worker, one thread per logical CPU by default. This is a throughput-for-latency trade, not a CPU saving. |
-| 3 | The tick stays inside its budget | 400 bots: **20.0 TPS** vs Paper 12.8 (Leaf and Purpur also 20.0). 800 bots / view 10: 10.38 ms average, 20.10 ms p99 | Per-region ticks mean a busy area does not hold a global lock. Paper's drop includes join-storm ticks, so read it with the TPS caveat in the [2026-11-23 report](docs/perf/2026-11-23/server-comparison.md). |
+| 3 | The tick stays inside its budget | 400 bots: **20.0 TPS** vs Paper 12.8 (Leaf and Purpur also 20.0). 800 bots / view 10: 8.17 ms average, 16.77 ms p99 (1.2.14) | Per-region ticks mean a busy area does not hold a global lock. Paper's drop includes join-storm ticks, so read it with the TPS caveat in the [2026-11-23 report](docs/perf/2026-11-23/server-comparison.md). |
 | 4 | Chunks are encoded once, sent to many | 200 players: per-socket zlib **69.34 ms** vs `SharedFrame` **0.36 ms**, **195.2x** | `SharedFrame` in `ferrite-net/src/game.rs` holds the framed bytes behind an `Arc`, so N recipients reuse one compression pass. This is a Ferrite microbenchmark against its own naive path, not against another server. |
 | 5 | Per-tick bookkeeping is cache-sized | Entity tracker **4.789 to 2.287 ms** (-52.2%), fluids -46.4%, block updates -58.0%, players -28.6%, finish -45.7% (v1.2.4 to v1.2.5, 800 bots / view 10) | Viewer-major tracker with a cache, per-viewer packet batches, and a dense `SeenSet` bitset of 128 bytes per observer instead of 64 KiB of per-pair entries (`ferrite-server/src/game/global.rs`). The outbound queue (`Mutex` + `Notify`) never blocks a tick and is capped per client; the 1.2.4 microbenchmark measured packet send at -55%. |
 | 6 | Small memory footprint | 400 bots: **981 MiB** vs 2,483-4,468 MiB (2.5-4.6x). 100 bots: 142.8 MB vs Paper 2,585.6 MB (18.1x) | Native binary with `mimalloc` (`ferrite-server/src/main.rs`), lazy registry tables, no JVM heap. The JVM servers ran with `-Xms1G -Xmx4G`, so part of their figure is configured heap, not live data. |
-| 7 | Worldgen is pure Rust and parallel | **176.9 chunks/s** on 12 threads (End 3,084.4 cps, terrain 3.26–3.33 ms/chunk), bit-identical terrain hash `7f1092f91dd440a0` | Chunk generation is plain Rust with no JVM; see the limits below for how far it scales. There are no other-server worldgen numbers in the repo, so no comparison is made. |
+| 7 | Worldgen is pure Rust and parallel | **351.3 chunks/s** on 12 threads (1 thread 55.6, Nether 724.1 cps, End 4,485.6 cps, terrain 2.27 ms/chunk), bit-identical terrain hash `7f1092f91dd440a0` | Chunk generation is plain Rust with no JVM; see the limits below for how far it scales. There are no other-server worldgen numbers in the repo, so no comparison is made. |
 
 <p align="center">
-  <img src="docs/perf/v1.2.13/compare-mechanisms.png" alt="Mechanism evidence: SharedFrame fan-out 195.2x, per-region tick stage savings, worldgen thread scaling and CPU used compared with JVM servers" width="100%">
+  <img src="docs/perf/v1.2.14/compare-mechanisms.png" alt="Mechanism evidence: SharedFrame fan-out 195.2x, per-region tick stage savings, worldgen thread scaling and CPU used compared with JVM servers" width="100%">
 </p>
 
 ### Where Ferrite is not better
 
-- **Worldgen is below target.** The 1,000 chunks/s goal was not reached: 176.9 chunks/s overworld on 12 threads,
-  and the host scales only 6.23x (51.9% efficiency). One thread still spends about 36.5 ms of CPU per overworld chunk.
+- **Worldgen is below target.** The 1,000 chunks/s goal was not reached: 351.3 chunks/s overworld on 12 threads,
+  and the host scales 6.32x (52.6% efficiency). One thread now spends about 18.0 ms of CPU per overworld chunk
+  (down from ~36.5 ms in 1.2.13).
 - **More CPU, not less.** Ferrite used 919-944% CPU in the same-run test against 222-473% for the JVM servers.
   Joins are faster and TPS holds, but a host with fewer cores gets less of the advantage.
 - **No tick-time win over Leaf or Purpur is claimed.** They also held 20.0 TPS up to 400 bots; the difference there
@@ -325,10 +332,10 @@ run at 275 of 400 players.*
 - **The desktop app is Windows only.** There is no Linux desktop GUI; Linux runs `--headless`.
 - **The comparison is a snapshot, not an A/B.** Competitor numbers are from 2026-11-23 to 2026-12-01 on one shared
   host with load up to 12.2, one run per point, older Ferrite builds (1.2.0 and `5e76edd2`), and the other servers
-  were not tuned beyond the settings in the linked reports. They have not been rerun against 1.2.13.
-- Sources: [`docs/perf/2026-12-01/README.md`](docs/perf/2026-12-01/README.md),
-  [`docs/perf/2026-11-23/server-comparison.md`](docs/perf/2026-11-23/server-comparison.md),
-  [`docs/perf/v1.2.13/metrics.json`](docs/perf/v1.2.13/metrics.json).
+  were not tuned beyond the settings in the linked reports. They have not been rerun against 1.2.14.
+- Sources: [`docs/perf/v1.2.13/README.md`](docs/perf/v1.2.13/README.md) (recorded comparison sections),
+  [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md#comparison-with-other-bukkit-family-servers),
+  [`docs/perf/v1.2.14/metrics.json`](docs/perf/v1.2.14/metrics.json).
 
 ---
 
@@ -434,7 +441,7 @@ flowchart LR
 | Subsystem | Design highlights |
 |---|---|
 | **Region multithreading** | Active chunks dynamically merge/split into regions owning their entities, fluids, redstone, and scheduled ticks. Cross-region transfers use async handoff signals (`FluidPlace`, `NeighborUpdate`, `RedstoneChange`, entity teleport/portal) with zero global tick lock. |
-| **Storage & `ferrite-convert`** | Default **`.fworld` (`FWRD` v4)** packs per-chunk zstd records with `xxh32` checksums for atomic incremental flushes (`1.78 ms` / 4 chunks) and rolling snapshots. Full **Anvil (`.mca`)** compatibility plus `ferrite-convert` CLI (`anvil-to-fworld`, `fworld-to-anvil`, `snapshot`, `verify`, `recompress`). |
+| **Storage & `ferrite-server convert`** | Default **`.fworld` (`FWRD` v4)** packs per-chunk zstd records with `xxh32` checksums for atomic incremental flushes (`1.78 ms` / 4 chunks) and rolling snapshots. Full **Anvil (`.mca`)** compatibility plus `ferrite-server convert` (`anvil-to-fworld`, `fworld-to-anvil`, `snapshot`, `verify`, `recompress`). |
 | **Networking & security** | `SharedFrame` encodes and compresses multi-viewer packets once; batches ≥`4 KiB` offload compression + CFB8 encryption to blocking workers. Includes Mojang authentication, signed chat, Velocity/BungeeCord forwarding, per-player spam token buckets, and O(1) per-IP TCP connection rate limiting. |
 | **Lighting & worldgen** | `--lighting-pool` executes deterministic full-height lighting across worker-local engines. Pure-Rust worldgen batches `Noise`/`ShiftedNoise`/`ShiftA`/`ShiftB`/`Spline` onto AVX2/SIMD lanes and pre-warms 2D `Cached` density nodes across `5×5` cell corners. |
 | **Observability** | Built-in `/tps`, `/mspt`, `/profile` (with interactive HTML flamegraph export), RCON on `:25575`, and a Prometheus `/metrics` endpoint on `:9100`. |
@@ -470,7 +477,7 @@ Worldgen is verified block-by-block and biome-by-biome against an official 26.3 
 | Nether biomes, 225 chunks | 230,400 biome cells | **100.0000%** |
 | Nether blocks, 49 chunks | glowstone, quartz, gold, debris, blackstone | **100.00% recall** |
 | Frozen Ocean, 81 chunks | snow, ice, packed/blue ice | **99.67–100%** |
-| Overworld surface, 15 chunks | 3,840 non-village columns | **99.974%** (1 column diff) |
+| Overworld surface, 15 chunks | 3,840 non-village columns | **100.0000%** (`3,840 / 3,840`) |
 | Structures | Jigsaw + all 20 non-Jigsaw structures | **52 / 52** |
 
 <sub>A stored oracle is a diagnostic reference rather than a strict byte equality bound across fresh vanilla runs, because vanilla decoration order varies across chunk load sequences.</sub>
@@ -508,7 +515,7 @@ Worldgen is verified block-by-block and biome-by-biome against an official 26.3 
 | **Gameplay** | `ferrite-entity`, `ferrite-fluid`, `ferrite-inventory`, `ferrite-item`, `ferrite-recipe`, `ferrite-loot` | Mobs & AI, fluids, container menus, item components & wire codecs, crafting recipes, loot tables |
 | **Commands & Ops** | `ferrite-command`, `ferrite-admin`, `ferrite-profiler`, `ferrite-config`, `ferrite-console` | Brigadier dispatcher, gamerules, bans/ops/whitelist, `/tps`/`/mspt`/flamegraphs, TOML config, console |
 | **Plugins** | `ferrite-plugin-host`, `ferrite-jvm`, `ferrite-dynamic-plugins`, `ferrite-plugin-convert`, `ferrite-plugin-meta` | Embedded JVM Paper/Spigot host, JNI bridge, C-ABI v2 native loader, `.jar` bytecode transpiler, plugin metadata |
-| **Server Binary** | `ferrite-server` | CLI & Windows Tauri 2 desktop app, world loop wiring, RCON, Prometheus `/metrics`, `ferrite-convert` |
+| **Server Binary** | `ferrite-server` | CLI & Windows Tauri 2 desktop app, world loop wiring, RCON, Prometheus `/metrics`, plus `fetch`, `convert`, and `plugin-convert` subcommands |
 
 </details>
 
@@ -532,7 +539,8 @@ Worldgen is verified block-by-block and biome-by-biome against an official 26.3 
 | [`docs/CONFIG.md`](docs/CONFIG.md) · [`docs/CONFIG-PAPER.md`](docs/CONFIG-PAPER.md) | `ferrite.toml` & Paper/Bukkit configuration reference |
 | [`docs/COMMANDS-STATUS.md`](docs/COMMANDS-STATUS.md) | Full 94-root command coverage tracker |
 | [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) | Performance engineering & hot-path optimization log |
-| [`docs/perf/v1.2.13/README.md`](docs/perf/v1.2.13/README.md) | `v1.2.13` full matrix: 13 bot scenarios, join/RSS/CPU charts, tick stages, worldgen scaling, terrain hash and v1.2.12 deltas |
+| [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md) | `v1.2.14` full matrix: 13 bot scenarios, join/RSS/CPU charts, tick stages, 1–12 thread worldgen scaling, all dimensions, terrain hash and Bukkit-family comparison |
+| [`docs/perf/v1.2.13/README.md`](docs/perf/v1.2.13/README.md) | `v1.2.13` full matrix (previous baseline) |
 | [`docs/perf/v1.2.12/README.md`](docs/perf/v1.2.12/README.md) | `v1.2.12` full matrix: 13 bot scenarios, threads/RSS/join charts, worldgen scaling, terrain hash and v1.2.9 deltas |
 | [`docs/perf/v1.2.9/README.md`](docs/perf/v1.2.9/README.md) | `v1.2.9` full matrix: 13 bot scenarios, tick stages, worldgen, terrain hash and v1.2.5 deltas |
 | [`docs/perf/v1.2.5/README.md`](docs/perf/v1.2.5/README.md) | `v1.2.5` full matrix: 13/13 scenarios improved on avg, p99, and peak RSS; tick stages, AVX2 worldgen, terrain hash (`7f1092f91dd440a0`), and v1.2.4 deltas |

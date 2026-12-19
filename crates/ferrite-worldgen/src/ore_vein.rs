@@ -32,11 +32,19 @@ pub struct VeinGrids {
     /// A handful of entries (one per `interpolated` node of the vein trees): a linear scan beats
     /// hashing the key for every block.
     grids: Vec<(usize, Vec<f32>)>,
+    last: Option<(usize, usize)>,
 }
 
 impl VeinGrids {
-    fn grid_index(&self, key: usize) -> Option<usize> {
-        self.grids.iter().position(|(k, _)| *k == key)
+    fn grid_index(&mut self, key: usize) -> Option<usize> {
+        if let Some((last_key, at)) = self.last
+            && last_key == key
+        {
+            return Some(at);
+        }
+        let at = self.grids.iter().position(|(k, _)| *k == key)?;
+        self.last = Some((key, at));
+        Some(at)
     }
 }
 
@@ -46,6 +54,7 @@ fn lerp(a: f32, p0: f32, p1: f32) -> f32 {
 
 /// Samples `input` at the cell corners of the chunk volume and interpolates it to every block
 /// (`InterpolatedFunction.Sampler.sampleWithBlockStep` + `fillCell`).
+#[inline(never)]
 fn build_grid(
     input: &DensityFunction,
     noises: &NoiseMap,
@@ -106,7 +115,7 @@ fn build_grid(
                                 cy * CELL_Y as usize + y,
                                 cz * CELL_XZ as usize + z,
                             );
-                            out[ly * 256 + lz * 16 + lx] = value;
+                            out[(lz * 16 + lx) * height + ly] = value;
                             value += step;
                         }
                     }
@@ -127,6 +136,7 @@ pub struct VeinContext<'a> {
 }
 
 /// Evaluates a vein function at a block in vanilla's `float` arithmetic.
+#[inline(always)]
 pub fn sample_block(
     grids: &mut VeinGrids,
     ctx: &mut VeinContext<'_>,
@@ -135,6 +145,12 @@ pub fn sample_block(
     y: i32,
     z: i32,
 ) -> f32 {
+    // Peel transparent wrappers without a recursive call: `cache` wraps the toggle and mask
+    // grids, which are visited on every block of the open vein heights.
+    let mut df = df;
+    while let DensityFunction::Wrapper(inner) | DensityFunction::Cached { input: inner, .. } = df {
+        df = inner;
+    }
     match df {
         DensityFunction::Interpolated(input) => {
             let key = input.as_ref() as *const DensityFunction as usize;
@@ -149,18 +165,56 @@ pub fn sample_block(
                         input, ctx.noises, ctx.cache, ctx.base_x, ctx.base_z, ctx.min_y,
                     );
                     grids.grids.push((key, grid));
-                    grids.grids.len() - 1
+                    let at = grids.grids.len() - 1;
+                    grids.last = Some((key, at));
+                    at
                 }
             };
-            let grid = &grids.grids[at].1;
-            grid[(y - ctx.min_y) as usize * 256
-                + (z - ctx.base_z) as usize * 16
-                + (x - ctx.base_x) as usize]
+            let grid = unsafe { &grids.grids.get_unchecked(at).1 };
+            let height = (VOLUME_TOP - ctx.min_y) as usize;
+            let lx = x - ctx.base_x;
+            let lz = z - ctx.base_z;
+            debug_assert!((0..16).contains(&lx) && (0..16).contains(&lz));
+            let col = lz as usize * 16 + lx as usize;
+            let idx = col * height + (y - ctx.min_y) as usize;
+            debug_assert!(idx < grid.len());
+            // SAFETY: callers sample blocks inside the chunk whose 4x8x4 grid was built.
+            unsafe { *grid.get_unchecked(idx) }
         }
         DensityFunction::Constant(c) => *c as f32,
-        DensityFunction::Wrapper(inner) | DensityFunction::Cached { input: inner, .. } => {
-            sample_block(grids, ctx, inner, x, y, z)
+        DensityFunction::Noise {
+            noise_id,
+            noise,
+            xz_scale,
+            y_scale,
+            shift_x,
+            shift_z,
+        } if shift_x.is_none() && shift_z.is_none() => {
+            let resolved = noise
+                .as_deref()
+                .or_else(|| ctx.noises.get(noise_id).map(|n| &**n));
+            resolved.map_or(0.0, |n| {
+                n.get_value(
+                    x as f64 * xz_scale + 0.0,
+                    y as f64 * y_scale,
+                    z as f64 * xz_scale + 0.0,
+                ) as f32
+            })
         }
+        _ => sample_block_slow(grids, ctx, df, x, y, z),
+    }
+}
+
+#[inline]
+fn sample_block_slow(
+    grids: &mut VeinGrids,
+    ctx: &mut VeinContext<'_>,
+    df: &DensityFunction,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> f32 {
+    match df {
         DensityFunction::Mapped { op, input } => {
             let v = sample_block(grids, ctx, input, x, y, z);
             match op {
@@ -217,6 +271,12 @@ pub fn sample_block(
                 sample_block(grids, ctx, when_out_of_range, x, y, z)
             }
         }
+        // The wrapper peeled all transparent wrappers and handled Interpolated/Constant before
+        // calling this function, and recursive calls go back through the wrapper.
+        DensityFunction::Wrapper(_)
+        | DensityFunction::Cached { .. }
+        | DensityFunction::Interpolated(_)
+        | DensityFunction::Constant(_) => unsafe { core::hint::unreachable_unchecked() },
         leaf => leaf.compute_cached(FunctionContext::new(x, y, z), ctx.noises, ctx.cache) as f32,
     }
 }
@@ -241,7 +301,7 @@ fn is_pure_y(df: &DensityFunction) -> bool {
 /// comparison [`sample_block`] makes, so the lookup is exact.
 pub struct YGate {
     min_y: i32,
-    pass: Vec<bool>,
+    pass: Vec<u8>,
     fallback: f32,
 }
 
@@ -275,7 +335,7 @@ impl YGate {
         let pass = (min_y..=max_y)
             .map(|y| {
                 let v = sample_block(&mut grids, ctx, input, x, y, z);
-                v >= *min_inclusive as f32 && v < *max_exclusive as f32
+                u8::from(v >= *min_inclusive as f32 && v < *max_exclusive as f32)
             })
             .collect();
         Some(Self {
@@ -288,21 +348,16 @@ impl YGate {
     /// `Some(value)` when the tree evaluates to `value` at height `y` without any noise.
     #[inline]
     pub fn constant_at(&self, y: i32) -> Option<f32> {
-        let at = usize::try_from(y.wrapping_sub(self.min_y)).ok()?;
-        match self.pass.get(at) {
-            Some(false) => Some(self.fallback),
-            _ => None,
+        let rel = y.wrapping_sub(self.min_y);
+        if rel < 0 {
+            return None;
         }
-    }
-
-    /// `true` when `y` is inside the table and the top level range choice picks its inner tree.
-    #[inline]
-    fn passes(&self, y: i32) -> bool {
-        usize::try_from(y.wrapping_sub(self.min_y))
-            .ok()
-            .and_then(|at| self.pass.get(at))
-            .copied()
-            .unwrap_or(false)
+        let at = rel as usize;
+        if at < self.pass.len() && unsafe { *self.pass.get_unchecked(at) } == 0 {
+            Some(self.fallback)
+        } else {
+            None
+        }
     }
 }
 
@@ -403,13 +458,18 @@ impl<'a> VeinFast<'a> {
         y: i32,
         z: i32,
     ) -> Option<f32> {
-        if let Some(v) = self.y.constant_at(y) {
-            return Some(v);
-        }
-        let toggle = self.toggle.as_ref()?;
-        if !self.y.passes(y) {
+        let rel = y.wrapping_sub(self.y.min_y);
+        if rel < 0 {
             return None;
         }
+        let at = rel as usize;
+        if at >= self.y.pass.len() {
+            return None;
+        }
+        if unsafe { *self.y.pass.get_unchecked(at) } == 0 {
+            return Some(self.y.fallback);
+        }
+        let toggle = self.toggle.as_ref()?;
         let t = sample_block(grids, ctx, toggle.node, x, y, z);
         (t >= toggle.lo && t < toggle.hi).then_some(toggle.value)
     }

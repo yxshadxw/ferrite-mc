@@ -1727,6 +1727,55 @@ fn copper_oxidation_tick(world: &mut dyn RandomWorld, pos: Pos, state: u32, rng:
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SampleAction {
+    handler: Option<Handler>,
+    egg: bool,
+    lava: bool,
+}
+
+impl SampleAction {
+    #[inline]
+    fn skip(self) -> bool {
+        self.handler.is_none() && !self.egg && !self.lava
+    }
+}
+
+/// Precomputed per-state random-tick action: avoids the `BlockProps` lookup and turtle-egg
+/// lookup on every random sample.
+fn sample_actions() -> &'static [SampleAction] {
+    static TABLE: OnceLock<Box<[SampleAction]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let handlers_lut = handlers();
+        (0..ferrite_data::block_props::STATE_COUNT)
+            .map(|index| {
+                let Ok(id) = u16::try_from(index) else {
+                    return SampleAction::default();
+                };
+                let props = ferrite_data::block_props::get(id);
+                let randomly = props.randomly_ticking;
+                let egg = randomly && ferrite_entity::turtle::egg_props(id).is_some();
+                let handler = if randomly && !egg {
+                    handlers_lut.get(index).copied().flatten()
+                } else {
+                    None
+                };
+                let lava = matches!(
+                    props.fluid,
+                    Some((
+                        ferrite_data::block_props::FluidKind::Lava
+                            | ferrite_data::block_props::FluidKind::FlowingLava,
+                        _,
+                        _
+                    ))
+                );
+                SampleAction { handler, egg, lava }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
+}
+
 fn handlers() -> &'static [Option<Handler>] {
     static TABLE: OnceLock<Box<[Option<Handler>]>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -1910,7 +1959,7 @@ impl RandomTicks {
         );
         let mut turtle_eggs = Vec::new();
         if speed > 0 {
-            let handlers_lut = handlers();
+            let actions_lut = sample_actions();
             for chunk in held.keys() {
                 // Chunks outside the simulation distance are loaded but frozen.
                 if ticking.is_some_and(|ticking| !ticking.contains(chunk)) {
@@ -1941,6 +1990,7 @@ impl RandomTicks {
                     let sec_idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let base_y = min_y + sec_idx as i32 * 16;
+                    let mut section = chunk_arc.sections().get(sec_idx).map(|s| s.blocks());
                     for _ in 0..speed {
                         let index = self.rng.next_int(4096) as usize;
                         if world.fluid.write_gen() != seen_gen {
@@ -1948,22 +1998,18 @@ impl RandomTicks {
                                 chunk_arc = fresh;
                             }
                             seen_gen = world.fluid.write_gen();
+                            section = chunk_arc.sections().get(sec_idx).map(|s| s.blocks());
                         }
-                        let Some(state) = chunk_arc
-                            .sections()
-                            .get(sec_idx)
-                            .and_then(|s| s.blocks().get(index))
-                        else {
+                        let Some(state) = section.and_then(|blocks| blocks.get(index)) else {
                             continue;
                         };
                         let Ok(id) = u16::try_from(state) else {
                             continue;
                         };
-                        if usize::from(id) >= ferrite_data::block_props::STATE_COUNT {
+                        let Some(action) = actions_lut.get(usize::from(id)).copied() else {
                             continue;
-                        }
-                        let props = ferrite_data::block_props::get(id);
-                        if !props.randomly_ticking && props.fluid.is_none() {
+                        };
+                        if action.skip() {
                             continue;
                         }
                         let pos = (
@@ -1971,8 +2017,7 @@ impl RandomTicks {
                             base_y + ((index >> 8) & 15) as i32,
                             base_z + ((index >> 4) & 15) as i32,
                         );
-                        if props.randomly_ticking && ferrite_entity::turtle::egg_props(id).is_some()
-                        {
+                        if action.egg {
                             // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
                             use ferrite_entity::turtle::HatchStep;
                             match ferrite_entity::turtle::hatch_tick(
@@ -1994,22 +2039,11 @@ impl RandomTicks {
                                     });
                                 }
                             }
-                        } else if props.randomly_ticking
-                            && let Some(handler) =
-                                handlers_lut.get(usize::from(id)).copied().flatten()
-                        {
+                        } else if let Some(handler) = action.handler {
                             handler(&mut world, pos, state, &mut self.rng);
                         }
                         // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
-                        if matches!(
-                            props.fluid,
-                            Some((
-                                ferrite_data::block_props::FluidKind::Lava
-                                    | ferrite_data::block_props::FluidKind::FlowingLava,
-                                _,
-                                _
-                            ))
-                        ) {
+                        if action.lava {
                             lava_tick(&mut world, pos, &mut self.rng, fire);
                         }
                     }
