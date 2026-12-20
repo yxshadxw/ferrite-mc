@@ -1737,9 +1737,6 @@ pub fn tick_full_with_scratch(
         if converted {
             events.push(MobEvent::DrownedConvert { key });
         }
-        if is_water_animal(kind) {
-            tick_water_animal_air(store, key, in_water);
-        }
         if let Some(egg_variant) = lay_egg
             && let Some(at) = store.pos(key)
         {
@@ -14104,6 +14101,35 @@ mod tests {
             "hoglin must emit SpecialMelee upward fling"
         );
         store.remove(hoglin);
+    }
+
+    #[test]
+    fn a_stranded_salmon_loses_one_air_per_full_tick() {
+        let field = Field {
+            ground_y: 63,
+            water: None,
+        };
+        let mut store = EntityStore::new(5);
+        let mut rng = Rng::new(5);
+        let salmon = store.insert(new_mob(
+            MobKind::Salmon,
+            Vec3::new(0.5, 64.0, 0.5),
+            &mut rng,
+        ));
+        mob::state_mut(&mut store, salmon).unwrap().no_ai = true;
+        let full = mob::state(&store, salmon).unwrap().health;
+        // 300 ticks of air, then 19 more before the first drowning hit.
+        for _ in 0..319 {
+            tick(&mut store, &field, &[], &mut rng);
+        }
+        let state = mob::state(&store, salmon).unwrap();
+        assert_eq!(state.health, full, "not yet drowned");
+        assert_eq!(state.air, -19, "one air per tick, not two");
+        tick(&mut store, &field, &[], &mut rng);
+        assert!(
+            mob::state(&store, salmon).unwrap().health < full,
+            "the 320th dry tick drowns it for 2 damage"
+        );
     }
 
     #[test]

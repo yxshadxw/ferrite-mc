@@ -2,7 +2,7 @@
 
 > **Latest full report: [`v1.2.16/README.md`](v1.2.16/README.md) (2026-12-20).** All v1.2.16
 > bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix
-> (800/view 10: 7.34 ms avg / 13.41 ms p99, 961 MiB peak RSS; 1,000/view 2: 4.06 ms / 1,058 MiB),
+> (800/view 10: 7.68 ms avg / 13.60 ms p99, 903 MiB peak RSS; 1,000/view 2: 4.20 ms / 903 MiB; join p99 18.7 / 19.9 ms),
 > Overworld worldgen 100.7 cps at 1T and 617.6 cps at 12T (Nether 861.7, End 3,906.9 cps),
 > terrain median 1.478 ms/ch (5 runs, hash `7f1092f91dd440a0`), plus same-host external
 > comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3 at 100 and 400 bots.

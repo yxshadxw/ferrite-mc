@@ -156,8 +156,9 @@ def bench_join():
     ax.set_title("Join latency (ms)", loc="left", fontsize=F_PANEL, fontweight="bold", pad=10)
     ax.legend(frameon=False, loc="lower right", bbox_to_anchor=(1.0, 1.0), ncol=2)
     clean(ax)
-    footer(fig, height, "Measured by the in-process Ferrite client harness; bots and server share "
-           "one process. See docs/perf/v1.2.16/README.md for full tables and raw logs.")
+    footer(fig, height, "Measured by the in-process Ferrite client harness; bots wait for the full join "
+           "storm before walking, and server and bots share one process. "
+           "See docs/perf/v1.2.16/README.md for full tables and raw logs.")
     save(fig, "bench-join.png")
 
 

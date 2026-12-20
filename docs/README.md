@@ -43,7 +43,7 @@ use the tables below to find the document for a task. The only open work queue i
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **v1.2.16 full report (2026-12-20).** 13-scenario bot matrix (800/view 10: 7.34 ms avg / 13.41 ms p99, 961 MiB peak RSS; 1,000/view 2: 4.06 ms / 1,058 MiB), worldgen 1–12T & dimensions (100.7 → 617.6 cps; Nether 861.7, End 3,906.9), terrain 1.48 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **v1.2.16 full report (2026-12-20).** 13-scenario bot matrix (800/view 10: 7.68 ms avg / 13.60 ms p99, 903 MiB peak RSS; 1,000/view 2: 4.20 ms / 903 MiB; join p99 18.7 ms and 19.9 ms), worldgen 1–12T & dimensions (100.7 → 617.6 cps; Nether 861.7, End 3,906.9), terrain 1.48 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`. |
 | [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused perf note (archive, 2026-12-19). |
 | [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | Previous full matrix (2026-12-18), archived baseline with its own 13-scenario table, worldgen scaling and comparison sections. |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | v1.2.13 baseline that v1.2.14 compares against. |

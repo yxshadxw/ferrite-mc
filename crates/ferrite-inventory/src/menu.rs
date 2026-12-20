@@ -3273,12 +3273,18 @@ impl Menu {
 
     /// Vanilla `broadcastChanges`: a `container_set_slot` (with a fresh state id) for every slot
     /// the client shows differently, then `set_cursor_item` if the cursor differs.
-    /// Whether the plain inventory menu already matches `inventory`, its cursor and its data
-    /// slots, so a tick has nothing to send. This is the idle player's common state.
+    /// Whether the plain inventory menu already matches `inventory`, every menu slot (the
+    /// crafting grid and result included), its cursor and its data slots, so a tick has nothing
+    /// to send. This is the idle player's common state.
     pub fn inventory_in_sync(&self, inventory: &PlayerInventory) -> bool {
         self.kind == MenuKind::Inventory
             && self.inventory_revision == inventory.revision()
             && self.remote_carried.matches(&self.carried)
+            && (0..self.slots.len()).all(|slot| {
+                self.remote
+                    .get(slot)
+                    .is_some_and(|remote| remote.matches(self.slot(inventory, slot)))
+            })
             && self
                 .data
                 .iter()
@@ -3847,6 +3853,89 @@ mod remainder_parity_tests {
                 None
             }
         }
+    }
+
+    struct OneLogPlanksCrafter;
+    impl Crafter for OneLogPlanksCrafter {
+        fn craft(&self, grid: &[ItemStack], width: usize) -> ItemStack {
+            let logs = grid
+                .iter()
+                .filter(|stack| stack.name() == Some("minecraft:oak_log"))
+                .count();
+            let filled = grid.iter().filter(|stack| !stack.is_empty()).count();
+            if width * width == grid.len() && logs == 1 && filled == 1 {
+                let mut out = ItemStack::from_name("minecraft:oak_planks").unwrap();
+                out.count = 4;
+                out
+            } else {
+                ItemStack::empty()
+            }
+        }
+    }
+
+    #[test]
+    fn placing_a_log_in_grid_slot_three_sends_the_result_slot_update() {
+        let crafter = OneLogPlanksCrafter;
+        let mut inventory = PlayerInventory::new();
+        let mut log = ItemStack::from_name("minecraft:oak_log").unwrap();
+        log.count = 3;
+        let log_item = log.item;
+        inventory.set(0, log);
+        let mut menu = Menu::inventory();
+        let state = menu.state_id;
+        {
+            let mut clicker = Clicker::new(&mut inventory, false, &crafter);
+            // Pick up the log stack: the client predicts slot 36 empty and the carried stack.
+            let carried = HashedSlot {
+                item: log_item,
+                count: 3,
+                added: Vec::new(),
+                removed: Vec::new(),
+            };
+            menu.handle_click(
+                &mut clicker,
+                state,
+                36,
+                0,
+                ClickInput::Pickup,
+                &[(36, None)],
+                Some(carried),
+            );
+            // Right-click grid slot 3 (bottom-left of the 2x2 grid) with one log. The client
+            // predicts the grid slot and the remaining cursor stack, not the result slot.
+            let placed = HashedSlot {
+                item: log_item,
+                count: 1,
+                added: Vec::new(),
+                removed: Vec::new(),
+            };
+            let left = HashedSlot {
+                item: log_item,
+                count: 2,
+                added: Vec::new(),
+                removed: Vec::new(),
+            };
+            let syncs = menu.handle_click(
+                &mut clicker,
+                menu.state_id,
+                3,
+                1,
+                ClickInput::Pickup,
+                &[(3, Some(placed))],
+                Some(left),
+            );
+            assert!(
+                syncs.iter().any(|sync| matches!(
+                    sync,
+                    Sync::Slot { slot: 0, item, .. }
+                        if item.name() == Some("minecraft:oak_planks") && item.count == 4
+                )),
+                "grid slot 3 must broadcast the 4 planks result: {syncs:?}"
+            );
+        }
+        assert_eq!(inventory.get(0).count, 0);
+        assert_eq!(menu.slot(&inventory, 3).name(), Some("minecraft:oak_log"));
+        assert_eq!(menu.slot(&inventory, 0).count, 4);
     }
 
     #[test]

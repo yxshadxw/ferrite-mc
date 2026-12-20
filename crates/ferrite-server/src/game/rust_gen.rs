@@ -268,9 +268,12 @@ struct Terrain {
     floors: [i32; 256],
     /// The heights once the chunk's own structures stand on it (the chunk's own decoration).
     built_floors: [i32; 256],
-    /// `WORLD_SURFACE_WG` of `blocks`: one past the highest non-air block, precomputed so
-    /// neighbour heightmap modifiers do not rescan from the top section for every query.
+    /// `WORLD_SURFACE` of `blocks` (structures, portals and their spills included): one past
+    /// the highest non-air block, used as the scan bound for live neighbour heightmaps.
     world_surface: [i32; 256],
+    /// `WORLD_SURFACE_WG` of the bare terrain before structures: frozen before `FEATURES`, so
+    /// neighbour worldgen heightmap modifiers never see pieces or features.
+    world_surface_wg: [i32; 256],
     /// The chunk's biome ids by quart: section, then `(y * 4 + z) * 4 + x`.
     biomes: Vec<u32>,
     /// Bitset of the biome ids present in `biomes`; `None` when any id is 128 or above.
@@ -590,7 +593,7 @@ impl ore_features::Host for OreHost<'_> {
     fn world_surface_wg(&self, x: i32, z: i32) -> Option<i32> {
         let chunk = (x >> 4, z >> 4);
         let column = (((z & 15) << 4) | (x & 15)) as usize;
-        self.with_terrain(chunk, |terrain| Some(terrain.world_surface[column]))
+        self.with_terrain(chunk, |terrain| Some(terrain.world_surface_wg[column]))
     }
 
     fn raw_chunk(&self, cx: i32, cz: i32) -> Option<(&[u16], i32, u16)> {
@@ -2780,6 +2783,7 @@ impl RustGenerator {
                 raw.built_floors,
                 min_y,
                 raw.biomes.clone(),
+                raw.world_surface_wg,
             )
         };
         self.portal_terrain.insert((x, z), result.clone());
@@ -3678,7 +3682,15 @@ impl RustGenerator {
             // way: lichen, ores and dungeons at a chunk edge see the neighbour's pieces (trial
             // chambers 63 -> 14 differing cells, stronghold 34 -> 27).
             let structured = buffer[..active * 4096].to_vec();
-            self.terrain_from(structured, floors, built_floors, min_y, biomes)
+            let world_surface_wg = self.world_surface_of(&terrain_only, min_y);
+            self.terrain_from(
+                structured,
+                floors,
+                built_floors,
+                min_y,
+                biomes,
+                world_surface_wg,
+            )
         }))
     }
 
@@ -3689,6 +3701,7 @@ impl RustGenerator {
         built_floors: [i32; 256],
         min_y: i32,
         biomes: Vec<u32>,
+        world_surface_wg: [i32; 256],
     ) -> Arc<Terrain> {
         let blocks: Arc<[u16]> = blocks.into();
         let world_surface = self.world_surface_of(&blocks, min_y);
@@ -3709,6 +3722,7 @@ impl RustGenerator {
             floors,
             built_floors,
             world_surface,
+            world_surface_wg,
             biomes,
             biome_mask,
             blocks,
@@ -4438,9 +4452,12 @@ impl ChunkGenerator for RustGenerator {
         let mut feature_tile: Option<ore_features::Tile> = None;
         let shared_ore_host = exact_ores.then(|| {
             let mut seen = FxMap::default();
-            if let (Some(blocks_snap), Some(floors), Some(biomes)) =
-                (&terrain_only, &terrain_floors, &own_biomes)
-            {
+            if let (Some(blocks_snap), Some(floors), Some(biomes), Some(surface)) = (
+                &terrain_only,
+                &terrain_floors,
+                &own_biomes,
+                &terrain_surfaces,
+            ) {
                 seen.insert(
                     (x, z),
                     self.terrain_from(
@@ -4449,6 +4466,7 @@ impl ChunkGenerator for RustGenerator {
                         *floors,
                         min_y,
                         biomes.clone(),
+                        *surface,
                     ),
                 );
             }
@@ -4710,7 +4728,16 @@ impl ChunkGenerator for RustGenerator {
             // `OreFeature`'s reachability check flip whenever a feature (village tree) raised the
             // column, which changes how many random draws the count loop consumes and desyncs
             // the rest of the ore entry.
-            let own_terrain = self.terrain_from(terrain_only, floors, floors, min_y, own_biomes);
+            let own_terrain = self.terrain_from(
+                terrain_only,
+                floors,
+                floors,
+                min_y,
+                own_biomes,
+                worldgen_heights
+                    .as_ref()
+                    .map_or(floors, |heights| heights.world_surface),
+            );
             self.remember_terrain(x, z, own_terrain.clone());
             let host = shared_ore_host.as_ref().unwrap();
             host.seen.borrow_mut().insert((x, z), own_terrain);
@@ -7137,6 +7164,51 @@ mod tests {
         }
         let far = g.terrain_of(40, 40);
         assert!(Arc::ptr_eq(&far, &g.terrain_for_features(40, 40)));
+    }
+
+    /// `WORLD_SURFACE_WG` stays the bare terrain height after structures and ruined-portal
+    /// spills are laid into the neighbour snapshot; only the live `WORLD_SURFACE` rises.
+    #[test]
+    fn world_surface_wg_ignores_structures_and_portals() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(-540_760_265i64 as u64, Arc::new(registry), &base);
+        let raw = g.terrain_of(2, 1);
+        let seen = g.terrain_for_features(2, 1);
+        assert_eq!(raw.world_surface_wg, seen.world_surface_wg);
+        // A village chunk whose houses stand above the terrain: the live heightmap follows the
+        // houses, while the frozen worldgen heightmap stays at the bare terrain.
+        let g = RustGenerator::with_vanilla_data(
+            777,
+            Arc::new(RuntimeRegistry::load(&base).unwrap()),
+            &base,
+        );
+        let village = g.terrain_of(38, 22);
+        assert!(
+            village
+                .world_surface
+                .iter()
+                .zip(village.world_surface_wg.iter())
+                .any(|(live, wg)| live != wg),
+            "village houses must raise the live surface but not WORLD_SURFACE_WG"
+        );
+        let own = g.generate(Dimension::Overworld, 38, 22).unwrap();
+        let _ = own;
+        // Generating the village must not change its terrain-only worldgen heightmap.
+        assert_eq!(
+            g.terrain_of(38, 22).world_surface_wg,
+            village.world_surface_wg
+        );
+        assert!(
+            g.terrain_of(38, 22)
+                .world_surface_wg
+                .iter()
+                .zip(village.world_surface.iter())
+                .any(|(wg, live)| wg != live),
+            "after generation the heightmap pair must stay separated"
+        );
     }
 
     /// Only one worker is sent to build a chunk's terrain ahead of time: not a second one, and

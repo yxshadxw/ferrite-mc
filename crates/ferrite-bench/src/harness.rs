@@ -488,11 +488,12 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
     let (rss_start, cpu_start) = process_usage();
     BYTES_RX.store(0, std::sync::atomic::Ordering::Relaxed);
     let join_ms: std::sync::Arc<std::sync::Mutex<Vec<f64>>> = Default::default();
-    // Bots start playing as soon as they join; the join phase ends when the last one arrives.
-    // A barrier would park every client without reading and overflow its outbound queue at
-    // larger view distances (and its wait is not cancel-safe inside a read select).
+    // Bots wait for the whole storm to finish before walking, while still draining packets.
+    // Without that gate, early joiners start moving and inflate the join latency of later
+    // bots; the join p99 then measures walk load instead of the join phase.
     let joined_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let all_joined = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (walk_gate_tx, walk_gate_rx) = tokio::sync::watch::channel(false);
     let progress_task = if std::env::var("BOTS_PROGRESS").is_ok_and(|v| v == "1") {
         let joined = joined_count.clone();
         let walk_start_ms = progress_walk_start.clone();
@@ -526,6 +527,8 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
         let joined_count = joined_count.clone();
         let all_joined = all_joined.clone();
         let join_ms = join_ms.clone();
+        let walk_gate_tx = walk_gate_tx.clone();
+        let mut walk_gate = walk_gate_rx.clone();
         tasks.push(tokio::spawn(async move {
             // `BOTS_STAGGER_MS` spreads the connects: 800 sockets opened in one instant overflow
             // the accept backlog and are reset before the server ever sees them.
@@ -547,6 +550,13 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
                 joined_count.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             if joined_now == n {
                 all_joined.notify_waiters();
+                let _ = walk_gate_tx.send(true);
+            }
+            while !*walk_gate.borrow() {
+                tokio::select! {
+                    _ = walk_gate.changed() => {},
+                    _ = bot.next_play() => {},
+                }
             }
             let deadline =
                 tokio::time::Instant::now() + std::time::Duration::from_secs(walk_secs);
