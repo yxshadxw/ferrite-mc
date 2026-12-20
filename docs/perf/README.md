@@ -1,81 +1,22 @@
 # Performance benchmark reports
 
-> **Current release: [`v1.2.16`](../release-notes-v1.2.16.md), perf note: [`v1.2.16/README.md`](v1.2.16/README.md).**
-> v1.2.16 is a worldgen and tick-path optimization release. Release-LTO worldgen reruns on
-> 2026-12-20 measured `terrain_bench` 1.4595 / 1.4786 / 1.4793 ms/ch (hash
-> `7f1092f91dd440a0`), `worldgen_1t` steady-state 89–91 cps at 1 thread and 506–512 cps at
-> 12 threads, and the unchanged `worldgen_hash` md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`.
-> No new full 13-scenario bot matrix was run; tick rows remain v1.2.14 below.
-> **Previous focused release: [`v1.2.15`](../release-notes-v1.2.15.md), perf note: [`v1.2.15/README.md`](v1.2.15/README.md)**:
-> CI fix and tick/worldgen micro-optimizations; `release-dev` runs measured 800-bot view 10
-> average tick 8.47 ms vs 8.86 ms (previous profile), p99 14.47 ms vs 16.41 ms, terrain+surface
-> 2.32 vs 2.33 ms/chunk with the same hash. Those are single shared-host runs, not a matched A/B.
-> The latest full benchmark matrix remains v1.2.14 below.
+> **Latest full report: [`v1.2.16/README.md`](v1.2.16/README.md) (2026-12-20).** All v1.2.16
+> bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix
+> (800/view 10: 7.34 ms avg / 13.41 ms p99, 961 MiB peak RSS; 1,000/view 2: 4.06 ms / 1,058 MiB),
+> Overworld worldgen 100.7 cps at 1T and 617.6 cps at 12T (Nether 861.7, End 3,906.9 cps),
+> terrain median 1.478 ms/ch (5 runs, hash `7f1092f91dd440a0`), plus same-host external
+> comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3 at 100 and 400 bots.
+> Charts, raw logs and `metrics.json` are in this folder.
 >
-> **Latest full release rerun: [`v1.2.14/README.md`](v1.2.14/README.md).** The full 13-scenario matrix on
-> the 1.2.14 tree (2026-12-18), per-metric medians (2 runs per scenario, 3 for 800/view 10):
-> 800 bots view 10 at `8.17 / 16.77 ms` (v1.2.13: `10.38 / 20.10 ms`, −21.3% / −16.6%) with `934 MiB`
-> peak RSS (−33.2%) and 87 threads, 1,000 view 2 at `4.37 / 11.27 ms` with `1,048 MiB` peak RSS,
-> worldgen `351.3 ch/s` at 12T (6.32×; 1T `55.6`, Nether `724.1`, End `4,485.6`; 1–12 thread and all
-> dimensions benchmarked in two combined runs) and terrain+surface `2.27 ms/chunk` median with the
-> same terrain hash `7f1092f91dd440a0`. Average tick time fell in 9 of 13 scenarios, p99 in 6 of 13 and
-> peak RSS in 3 of 13; no scenario recorded a tick over 100 ms (800/view 6 logged 1 tick over 50 ms;
-> one 800/view 10 rep logged 1 over 50 ms). The 1,000 ch/s worldgen goal was not reached. Storage, SLP
-> and pregen were carried from 1.2.2. The recorded 1-minute load at start was `1.92–10.13` because the
-> previous in-process bot run decays into the next average. Raw logs, `metrics.json` and the
-> Paper/Folia/Purpur/Leaf comparison (snapshot, not rerun) are committed next to the report.
->
-> **Previous release rerun: [`v1.2.13/README.md`](v1.2.13/README.md).** 800 bots view 10 at
-> `10.38 / 20.10 ms` with `1,398 MiB` peak RSS, 1,000 view 2 at `4.45 / 9.87 ms`, worldgen `176.9 ch/s`
-> at 12T and terrain+surface `3.26–3.33 ms/chunk`. Includes post-release Wave 47 tick-path notes.
->
-> **Earlier release rerun: [`v1.2.12/README.md`](v1.2.12/README.md).** 800 bots view 10 at
-> `10.64 / 19.58 ms`, 1,000 view 2 at `4.31 / 10.66 ms`, worldgen `170.1 ch/s` at 12T and the same
-> terrain hash. All 13 scenarios stayed at 0 ticks over 50 ms; average tick time fell in 8 of 13 and
-> p99 in 5 of 13 (mostly host drift), peak RSS fell in 12 of 13 and thread count fell in all 13 by
-> 3–42%.
->
-> **Previous release rerun: [`v1.2.9/README.md`](v1.2.9/README.md).** 800 bots view 10 at
-> `10.74 / 19.84 ms`, 1,000 view 2 at `4.74 / 10.26 ms`, worldgen `169.1 ch/s` at 12T and the
-> same terrain hash. All 13 averages and 12 of 13 p99s improved against 1.2.5.
->
-> **Previous release rerun: [`v1.2.4/README.md`](v1.2.4/README.md).** 800 bots view 10 at
-> `19.72 / 36.25 ms` (best of two), worldgen `133.4 ch/s` at 12T and the same terrain hash.
->
-> **Previous release rerun: [`v1.2.3/README.md`](v1.2.3/README.md).** The full 13-scenario matrix on
-> the 1.2.3 tick-path release: 800 bots view 10 at `31.38 / 57.20 ms` (best of two), 800 view 6 at
-> `16.43 / 40.00 ms`, 1,000 view 2 at `10.06 / 28.68 ms`, 400 superflat at `1.81 / 10.49 ms`,
-> worldgen `113.5 ch/s` at 12T and the same terrain hash `7f1092f91dd440a0`. The matrix is flat
-> within host drift against 1.2.2 and does not claim a tick-time speedup; storage, SLP, pregen and
-> fan-out were not rerun. The host load moved `4.46–17.52`; raw logs, `metrics.json` and seven
-> charts are committed next to the report.
->
-> **Previous release rerun: [`v1.2.2/README.md`](v1.2.2/README.md).** The full 13-scenario matrix
-> plus worldgen, pregen, storage, SLP and fan-out reruns: 800 bots view 10 at `30.53 / 56.44 ms`,
-> 800 view 6 at `15.68 / 31.57 ms`, 1,000 view 2 at `9.20 / 28.27 ms`, worldgen `113.4 ch/s` at
-> 12T and a `.fworld` zstd full save at `45.68 ms`.
->
-> **Previous: [`v1.2.1/README.md`](v1.2.1/README.md).** The same 13 scenarios on the
-> 1.2.1 release tree: 800 bots view 10 at `29.22 / 53.89 ms` (best of three), 1,000 bots view 2 at
-> `9.32 / 29.39 ms`, and a controlled worldgen `terrain_bench` A/B of `5.01 → 4.37 ms/chunk`
-> (-13%) with an identical block hash.
->
-> **Earlier reference: [`v1.2.0/README.md`](v1.2.0/README.md).** 800 view 10 at
-> `30.25 / 54.01 ms`, 1,000 view 2 at `8.90 / 26.73 ms`, worldgen `81.8 ch/s` at 12T and SLP
-> `10,937.0 req/s` pipelined. 1.2.1 did not rerun the microbenchmarks; 1.2.2 does.
->
-> **Previous: [`v1.1.4/README.md`](v1.1.4/README.md).** Use it for the v1.1.4 → v1.2.0 comparison.
->
-> **Earlier release rerun: [`v1.1.3/README.md`](v1.1.3/README.md).** 13 scenarios, the full
-> extreme-load, worldgen, SLP and storage rerun.
-> **Earlier:** [`v1.1.2/README.md`](v1.1.2/README.md), [`v1.1.1/README.md`](v1.1.1/README.md) and
-> [`v1.1.0/README.md`](v1.1.0/README.md).
->
-> **Earlier reports:** [`v1.0.9`](v1.0.9/README.md) / [`v1.0.9-extreme`](v1.0.9-extreme/README.md),
-> the [locator-bar A/B](2026-12-07/README.md), [`2026-12-06`](2026-12-06/README.md) and
-> [`2026-12-06-extreme`](2026-12-06-extreme/README.md), and the original
-> [2026-12-01 five-way snapshot](2026-12-01/README.md). They are retained as archives; the
-> full-matrix numbers are the v1.2.14 report above; the current release is v1.2.16.
+> **Archives (reference links only):** [`v1.2.15`](v1.2.15/README.md),
+> [`v1.2.14`](v1.2.14/README.md), [`v1.2.13`](v1.2.13/README.md), [`v1.2.12`](v1.2.12/README.md),
+> [`v1.2.9`](v1.2.9/README.md), [`v1.2.2`](v1.2.2/README.md), [`v1.2.1`](v1.2.1/README.md),
+> [`v1.2.0`](v1.2.0/README.md), [`v1.1.4`](v1.1.4/README.md), [`v1.1.3`](v1.1.3/README.md),
+> [`v1.1.0`](v1.1.0/README.md), [`v1.0.9`](v1.0.9/README.md), the
+> [locator-bar A/B](2026-12-07/README.md), [`2026-12-06`](2026-12-06/README.md),
+> [`2026-12-06-extreme`](2026-12-06-extreme/README.md) and the
+> [2026-12-01 five-way snapshot](2026-12-01/README.md). The old command examples and tables below
+> are kept as historical archive material and are not current v1.2.16 results.
 
 Machine: Linux 7.0 x86_64, Intel Xeon Platinum 8358 (12 logical CPUs), 62 GiB RAM.
 Server and bots share one process (`examples/bots.rs`), so CPU and RSS include the 800 bot

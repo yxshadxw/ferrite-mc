@@ -12,7 +12,7 @@ use ferrite_protocol::{
         login::{LoginAcknowledged, LoginStart},
         play::{
             ChunkBatchReceived, ClientKeepAlive, ConfirmTeleport, MovePosition, PlayKeepAlive,
-            PositionSync, ServerboundChatCommand, SystemChat,
+            PositionSync, ServerboundChatCommand, ServerboundClientTickEnd, SystemChat,
         },
     },
 };
@@ -822,7 +822,10 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
             tokio::time::sleep(std::time::Duration::from_millis(i as u64 * stagger_ms)).await;
             let j0 = std::time::Instant::now();
             let mut bot = Bot::join(addr, &format!("Bot{i}")).await;
-            join_ms.lock().unwrap().push(j0.elapsed().as_secs_f64() * 1000.0);
+            join_ms
+                .lock()
+                .unwrap()
+                .push(j0.elapsed().as_secs_f64() * 1000.0);
             let settle = tokio::time::Instant::now() + std::time::Duration::from_secs(settle_secs);
             loop {
                 tokio::select! {
@@ -840,7 +843,15 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(deadline) => break,
-                    _ = interval.tick() => if !still { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1); let x = orig_x + (((rng >> 32) % 3) as f64 - 1.0) * 0.01; let z = orig_z + (((rng >> 40) % 3) as f64 - 1.0) * 0.01; bot.send(&MovePosition {x,y,z,flags:1}).await; },
+                    _ = interval.tick() => if !still {
+                        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let x = orig_x + (((rng >> 32) % 3) as f64 - 1.0) * 0.01;
+                        let z = orig_z + (((rng >> 40) % 3) as f64 - 1.0) * 0.01;
+                        bot.send(&MovePosition {x,y,z,flags:1}).await;
+                        // Vanilla-family servers (Paper/Folia/Purpur/Leaf) accept one position
+                        // packet per client tick and only reset that gate on client_tick_end.
+                        bot.send(&ServerboundClientTickEnd).await;
+                    },
                     _ = bot.next_play() => {},
                 }
             }

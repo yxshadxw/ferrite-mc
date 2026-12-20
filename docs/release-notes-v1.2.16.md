@@ -9,36 +9,37 @@ tightening. Worldgen output stays bit-identical to 26.3.
 
 ## Benchmarks (release LTO, 2026-12-20)
 
-Measured with the shipped `--release` profile (`lto = "fat"`, `codegen-units = 1`) on the same
-shared 12-vCPU Xeon 8358 host. Values move with host load; runs are listed instead of a single
-point. Full 13-scenario bot matrix and tick rows remain the
-[v1.2.14 report](perf/v1.2.14/README.md); they were not rerun for 1.2.16.
+The full v1.2.16 suite was rerun on the shipped `--release` profile (`lto = "fat"`,
+`codegen-units = 1`) on the same shared 12-vCPU Xeon 8358 host; no earlier release values are
+carried into these results. Full tables, raw logs and charts are in the
+[v1.2.16 performance report](perf/v1.2.16/README.md).
 
-| Workload | Previous reference | **v1.2.16 runs** | Notes |
-|---|---:|---:|---|
-| `terrain_bench` (64 chunks, best of 5) | 2.27 ms/ch (v1.2.14) | **1.4595 / 1.4786 / 1.4793 ms/ch** | median 1.4786 ms/ch, −34.9% vs 2.27 ms/ch; hash `7f1092f91dd440a0` |
-| `worldgen_1t` 256 chunks × 5 reps, 1 thread | 55.6 cps (v1.2.14 report) | **89.17 / 91.46**, **88.86 / 91.11**, **89.27 / 91.42 cps** (last two reps) | first rep after warmup 79.69–81.79 cps; harness/session differ from v1.2.14, read the delta as approximate |
-| `worldgen_1t` 2048 chunks × 2 reps, 12 threads | 351.3 cps (v1.2.14 report) | **511.79 / 506.12 / 510.84 cps** (second rep) | first rep 419.96 / 424.52 / 420.46 cps; warmup/lazy tables finish in rep 0 |
-| `worldgen_hash` (8 seed/origin configs) | md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de` | **md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`** | matches the pinned multi-seed checksum table |
+| Workload | **v1.2.16 measurement** | Notes |
+|---|---:|---|
+| 13-scenario bot matrix (27 runs) | **7.34 ms avg / 13.41 ms p99** at 800 bots/view 10 | max 40.3 ms, 0 ticks > 50 ms, 960.8 MiB peak RSS; 1,000 bots/view 2: 4.06 ms / 10.43 ms, 1,058 MiB; medians of 2 runs (3 for 800/view 10) |
+| `worldgen_bench` Overworld, 1 / 12 threads | **100.7 / 617.6 cps** | 6.13× at 12T, 51.1% efficiency; 1–12 thread scaling in the report |
+| `worldgen_bench` Nether / End at 12 threads | **861.7 / 3,906.9 cps** | 1T/4T/12T: Nether 142.9 / 559.9 / 861.7; End 624.7 / 2,466.3 / 3,906.9 |
+| `terrain_bench` (64 chunks, best of 5) | **median 1.478 ms/ch** | 5 runs 1.453–1.500 ms/ch; hash `7f1092f91dd440a0` |
+| `worldgen_hash` (8 seed/origin configs) | **md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`** | matches the pinned multi-seed checksum table |
+| Same-host external comparison, 100 bots | **4.88 ms join p50, 437 MiB peak RSS** | Paper 2,149 ms / 1,662 MiB, Folia 5,583 ms / 1,602 MiB, Purpur 2,324 ms / 1,619 MiB, Leaf 2,316 ms / 1,632 MiB |
+| Same-host external comparison, 400 bots | **10.48 ms join p50, 655 MiB peak RSS** | Paper 10,830 ms, Purpur 11,762 ms, Leaf 6,592 ms; Folia did not complete the join phase |
 
 The `terrain_bench` hash `7f1092f91dd440a0`, the pinned full-generation features hash
 `1953490932214804893`, and the multi-seed and rare-biome checksum tests all pass unchanged.
+The 1,000 cps worldgen goal remains unreached.
 
 ### Surface climate candidate A/B
 
 The surface climate change (reusing the chunk's 4×4 batched climate columns and pre-warming the
 6×6 outer ring through a pure base-column cache, with the biome R-tree lookup kept lazy) was
-compared with the pre-change release binary on the same host:
-
-- `worldgen_1t` 256×5, 1 thread: steady last rep median 91.42 cps after vs 91.47 cps before.
-- `terrain_bench`: 1.4595–1.4793 ms/ch after vs 1.4441–1.4864 ms/ch before.
-
-The ranges overlap; this A/B shows **no clear throughput gain** from the climate change. It is
-kept because it is bit-identical and neutral in these runs. An earlier attempt to precompute the
-biome R-tree `col_zero` result broke `overworld_surface_rare_biomes_checksum_is_stable` because
-the R-tree tie-break depends on call order; the shipped version resolves that lookup lazily in
-the original order. A separate legacy-noise tail-batching experiment in `noise.rs` was reverted
-after showing no gain.
+compared with the pre-change release binary in the earlier A/B session; the ranges overlapped,
+so the A/B showed **no clear throughput gain** from the climate change. It is kept because it is
+bit-identical and neutral in those runs. An earlier attempt to precompute the biome R-tree
+`col_zero` result broke `overworld_surface_rare_biomes_checksum_is_stable` because the R-tree
+tie-break depends on call order; the shipped version resolves that lookup lazily in the original
+order. A separate legacy-noise tail-batching experiment in `noise.rs` was reverted after showing
+no gain. See the [v1.2.16 performance report](perf/v1.2.16/README.md) for the fresh 2026-12-20
+measurements.
 
 ## Worldgen changes
 
@@ -71,8 +72,9 @@ after showing no gain.
 
 ## Tick and entity changes
 
-These changes are part of the release tree but were **not** benchmarked with a new full tick
-run in this session; no tick-speedup claim is made.
+These changes are part of the release tree. The fresh v1.2.16 full 13-scenario matrix is in the
+[v1.2.16 performance report](perf/v1.2.16/README.md); no isolated per-change tick-speedup claim
+is made.
 
 - **AI and natural spawning:** clustered-player target grid uses dense cells for O(1) lookup;
   natural spawn distance checks use per-chunk player lists instead of scanning the full roster.
@@ -104,7 +106,8 @@ run in this session; no tick-speedup claim is made.
 - `worldgen_hash | md5sum` — `cfa1b6d3c337f6f4e3f4da6f0afdd3de`
 - `terrain_bench` — hash `7f1092f91dd440a0`
 
-Not run in this session: full `cargo test --workspace`, the ignored surface-sweep checksum, and
-a full release bot/tick benchmark matrix.
+Not run: full `cargo test --workspace` and the ignored surface-sweep checksum. The full release
+bot matrix, worldgen scaling, terrain runs and same-host Paper/Folia/Purpur/Leaf comparison were
+rerun on 2026-12-20 and are recorded in the [v1.2.16 performance report](perf/v1.2.16/README.md).
 
 See the [v1.2.16 perf note](perf/v1.2.16/README.md) for benchmark details and links.

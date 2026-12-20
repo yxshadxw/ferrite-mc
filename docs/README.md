@@ -18,12 +18,12 @@
 
 # Documentation map
 
-Current as of **2026-12-20 (`v1.2.16`; latest full benchmark matrix is `v1.2.14`)**.
+Current as of **2026-12-20 (`v1.2.16`; full benchmark matrix, worldgen and Bukkit-family comparison rerun for `v1.2.16`)**.
 
 Start with the [v1.2.16 release notes](release-notes-v1.2.16.md) and
-[v1.2.16 perf note](perf/v1.2.16/README.md) for the latest worldgen optimization release,
-then use the [v1.2.14 benchmark report](perf/v1.2.14/README.md) for the latest full measured
-matrix (the [v1.2.15 perf note](perf/v1.2.15/README.md) covers the previous focused release);
+[v1.2.16 performance report](perf/v1.2.16/README.md) for the latest full measured matrix
+(13 bot scenarios, 1–12-thread worldgen and all dimensions, terrain hash, and same-host
+100/400-bot comparison against Paper, Folia, Purpur and Leaf). Earlier reports are archives;
 use the tables below to find the document for a task. The only open work queue is
 [`BACKLOG.md`](BACKLOG.md).
 
@@ -43,9 +43,9 @@ use the tables below to find the document for a task. The only open work queue i
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **v1.2.16 perf note (2026-12-20).** Release-LTO worldgen rerun: terrain 1.46–1.48 ms/ch, `worldgen_1t` steady-state 89–91 cps at 1 thread / 506–512 cps at 12 threads, unchanged hashes, climate A/B note. No new full 13-scenario bot matrix. |
-| [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 perf note (2026-12-19): CI fix and tick/worldgen micro-optimizations; single-host `release-dev` profile runs, no full release-binary matrix. |
-| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | **Latest full matrix (2026-12-18).** 800 bots view 10: 8.17 ms avg / 16.77 ms p99, 934 MiB peak RSS. 1,000 bots view 2: 4.37 ms / 1,048 MiB. Worldgen 351.3 cps at 12 threads (1 thread 55.6); terrain 2.27 ms/chunk. Detailed 1–12 thread and per-dimension worldgen, 13-scenario bot matrix, charts, tick stages, comparison with Paper/Folia/Purpur/Leaf, raw logs and `metrics.json`. |
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **v1.2.16 full report (2026-12-20).** 13-scenario bot matrix (800/view 10: 7.34 ms avg / 13.41 ms p99, 961 MiB peak RSS; 1,000/view 2: 4.06 ms / 1,058 MiB), worldgen 1–12T & dimensions (100.7 → 617.6 cps; Nether 861.7, End 3,906.9), terrain 1.48 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused perf note (archive, 2026-12-19). |
+| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | Previous full matrix (2026-12-18), archived baseline with its own 13-scenario table, worldgen scaling and comparison sections. |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | v1.2.13 baseline that v1.2.14 compares against. |
 | [`../README.md`](../README.md) · [`../README.ko.md`](../README.ko.md) | Project overview: key results, quick start, highlights, architecture, vanilla parity, crate map. |
 | [`BACKLOG.md`](BACKLOG.md) | The single open work queue, including optimization candidates. |
@@ -80,9 +80,9 @@ notes in [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **Latest release-LTO worldgen rerun (2026-12-20).** Terrain 1.46–1.48 ms/ch, `worldgen_1t` 89–91 cps at 1 thread / 506–512 cps at 12 threads, unchanged hashes, climate A/B note; no full bot matrix rerun. |
-| [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused-release perf note: CI fix, tick/worldgen micro-optimizations, `release-dev` profile measurements, unchanged terrain hash; no full release-binary matrix rerun. |
-| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | **Latest full matrix.** 13-scenario matrix, join/RSS/CPU charts, tick stages, 1–12 thread and per-dimension worldgen, terrain hash, Bukkit-family comparison, raw logs and `metrics.json`. |
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **Latest full report (2026-12-20).** 13-scenario bot matrix, 1–12-thread worldgen & dimensions, terrain 5-run median, Paper/Folia/Purpur/Leaf same-host 100/400-bot comparison, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused-release perf note (archive). |
+| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | Previous full matrix (archive, 2026-12-18). |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | Previous v1.2.13 matrix and post-release Wave 47 notes. |
 | [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) · [`perf/v1.2.10/README.md`](perf/v1.2.10/README.md) · [`perf/v1.2.9/README.md`](perf/v1.2.9/README.md) · [`perf/v1.2.5/README.md`](perf/v1.2.5/README.md) | 1.2.5–1.2.12 reports. |
 | [`perf/v1.2.4/README.md`](perf/v1.2.4/README.md) | 1.2.4 rerun with worldgen scaling and terrain hash; storage, SLP and pregen carried over. |
