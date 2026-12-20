@@ -1,6 +1,18 @@
 # Performance benchmark reports
 
-> **Latest release rerun: [`v1.2.14/README.md`](v1.2.14/README.md).** The full 13-scenario matrix on
+> **Current release: [`v1.2.16`](../release-notes-v1.2.16.md), perf note: [`v1.2.16/README.md`](v1.2.16/README.md).**
+> v1.2.16 is a worldgen and tick-path optimization release. Release-LTO worldgen reruns on
+> 2026-12-20 measured `terrain_bench` 1.4595 / 1.4786 / 1.4793 ms/ch (hash
+> `7f1092f91dd440a0`), `worldgen_1t` steady-state 89–91 cps at 1 thread and 506–512 cps at
+> 12 threads, and the unchanged `worldgen_hash` md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`.
+> No new full 13-scenario bot matrix was run; tick rows remain v1.2.14 below.
+> **Previous focused release: [`v1.2.15`](../release-notes-v1.2.15.md), perf note: [`v1.2.15/README.md`](v1.2.15/README.md)**:
+> CI fix and tick/worldgen micro-optimizations; `release-dev` runs measured 800-bot view 10
+> average tick 8.47 ms vs 8.86 ms (previous profile), p99 14.47 ms vs 16.41 ms, terrain+surface
+> 2.32 vs 2.33 ms/chunk with the same hash. Those are single shared-host runs, not a matched A/B.
+> The latest full benchmark matrix remains v1.2.14 below.
+>
+> **Latest full release rerun: [`v1.2.14/README.md`](v1.2.14/README.md).** The full 13-scenario matrix on
 > the 1.2.14 tree (2026-12-18), per-metric medians (2 runs per scenario, 3 for 800/view 10):
 > 800 bots view 10 at `8.17 / 16.77 ms` (v1.2.13: `10.38 / 20.10 ms`, −21.3% / −16.6%) with `934 MiB`
 > peak RSS (−33.2%) and 87 threads, 1,000 view 2 at `4.37 / 11.27 ms` with `1,048 MiB` peak RSS,
@@ -63,7 +75,7 @@
 > the [locator-bar A/B](2026-12-07/README.md), [`2026-12-06`](2026-12-06/README.md) and
 > [`2026-12-06-extreme`](2026-12-06-extreme/README.md), and the original
 > [2026-12-01 five-way snapshot](2026-12-01/README.md). They are retained as archives; the
-> current numbers are the v1.2.14 matrix above.
+> full-matrix numbers are the v1.2.14 report above; the current release is v1.2.16.
 
 Machine: Linux 7.0 x86_64, Intel Xeon Platinum 8358 (12 logical CPUs), 62 GiB RAM.
 Server and bots share one process (`examples/bots.rs`), so CPU and RSS include the 800 bot

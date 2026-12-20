@@ -638,6 +638,7 @@ pub(super) fn pick(
 /// `ConcentricRingsStructurePlacement` positions (`ChunkGeneratorStructureState
 /// .generateRingPositions`): the start chunks of the strongholds. `allowed(quart_x, quart_z)` is
 /// whether the preferred-biome tag holds at that quart column (at block y 0).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn ring_positions(
     seed: u64,
     distance: i32,
@@ -693,8 +694,111 @@ pub(super) fn ring_positions(
     positions
 }
 
+/// [`ring_positions`] with the per-column biome test batched 16 columns at a time.
+/// `allowed_batch` fills one boolean per entry of the 16-column batch (the tail of each row is
+/// padded by repeating its last column and ignored).
+pub(super) fn ring_positions_batched<F>(
+    seed: u64,
+    distance: i32,
+    spread: i32,
+    count: i32,
+    allowed_batch: &F,
+) -> Vec<(i32, i32)>
+where
+    F: Fn(&[i32; 16], &[i32; 16], &mut [bool; 16]) + Sync,
+{
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut random = Legacy::new(seed as i64);
+    let mut angle = random.next_double() * std::f64::consts::PI * 2.0;
+    let mut position_in_circle = 0;
+    let mut circle = 0;
+    let mut spread = spread;
+    let mut searches = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let dist = f64::from(4 * distance)
+            + f64::from(distance * circle * 6)
+            + (random.next_double() - 0.5) * (f64::from(distance) * 2.5);
+        let initial_x = (angle.cos() * dist + 0.5).floor() as i64 as i32;
+        let initial_z = (angle.sin() * dist + 0.5).floor() as i64 as i32;
+        let fork = Legacy::new(random.next_long());
+        searches.push((initial_x, initial_z, fork));
+        angle += std::f64::consts::PI * 2.0 / f64::from(spread);
+        position_in_circle += 1;
+        if position_in_circle == spread {
+            circle += 1;
+            position_in_circle = 0;
+            spread += 2 * spread / (circle + 1);
+            spread = spread.min(count - i);
+            angle += random.next_double() * std::f64::consts::PI * 2.0;
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    let per = searches.len().div_ceil(workers).max(1);
+    let mut positions = vec![(0, 0); searches.len()];
+    std::thread::scope(|scope| {
+        for (jobs, out) in searches.chunks_mut(per).zip(positions.chunks_mut(per)) {
+            scope.spawn(move || {
+                for ((initial_x, initial_z, fork), slot) in jobs.iter_mut().zip(out) {
+                    *slot = ring_biome_search_batched(*initial_x, *initial_z, fork, allowed_batch)
+                        .unwrap_or((*initial_x, *initial_z));
+                }
+            });
+        }
+    });
+    positions
+}
+
+fn ring_biome_search_batched<F>(
+    initial_x: i32,
+    initial_z: i32,
+    random: &mut Legacy,
+    allowed_batch: &F,
+) -> Option<(i32, i32)>
+where
+    F: Fn(&[i32; 16], &[i32; 16], &mut [bool; 16]) + Sync,
+{
+    let center_x = (initial_x * 16 + 8) >> 2;
+    let center_z = (initial_z * 16 + 8) >> 2;
+    let radius = 112 >> 2;
+    let mut result = None;
+    let mut found = 0;
+    for z in -radius..=radius {
+        let quart_z = center_z + z;
+        let mut x = -radius;
+        while x <= radius {
+            let len = (radius - x + 1).min(16) as usize;
+            let mut qxs = [0i32; 16];
+            let qzs = [quart_z; 16];
+            for (i, slot) in qxs.iter_mut().enumerate().take(len) {
+                *slot = center_x + x + i as i32;
+            }
+            let last = qxs[len - 1];
+            for slot in qxs.iter_mut().skip(len) {
+                *slot = last;
+            }
+            let mut allowed = [false; 16];
+            allowed_batch(&qxs, &qzs, &mut allowed);
+            for i in 0..len {
+                if allowed[i] {
+                    if result.is_none() || random.next_int(found + 1) == 0 {
+                        result = Some((qxs[i], quart_z));
+                    }
+                    found += 1;
+                }
+            }
+            x += 16;
+        }
+    }
+    result.map(|(quart_x, quart_z)| ((quart_x * 4) >> 4, (quart_z * 4) >> 4))
+}
+
 /// `BiomeSource.findBiomeHorizontal` (radius 112, one-quart steps, `findClosest` false): a
 /// uniformly random allowed quart column, by reservoir sampling on the forked random.
+#[cfg_attr(not(test), allow(dead_code))]
 fn ring_biome_search(
     initial_x: i32,
     initial_z: i32,

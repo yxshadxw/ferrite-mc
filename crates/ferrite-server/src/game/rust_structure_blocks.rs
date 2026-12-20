@@ -62,7 +62,7 @@ enum Processor {
 }
 
 fn norm(name: &str) -> &str {
-    name.trim_start_matches("minecraft:")
+    name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
 fn block_name(state: u16) -> &'static str {

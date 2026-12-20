@@ -309,14 +309,17 @@ struct Inner {
 }
 
 /// Queue shared by every [`OutboundSender`] clone of one connection and its receiver.
+/// The producer hot fields (`limit`, mutex, flags) share one cache line, separate from
+/// `notify` and `senders`, so a `send` touches as few remote cache lines as possible.
 #[derive(Debug)]
+#[repr(C, align(64))]
 struct Chan {
     limit: usize,
     inner: Mutex<Inner>,
-    senders: AtomicUsize,
-    notify: Notify,
     overflow: AtomicBool,
     has_items: AtomicBool,
+    notify: Notify,
+    senders: AtomicUsize,
 }
 impl Chan {
     #[inline]

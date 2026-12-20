@@ -265,7 +265,7 @@ impl BiomeSet {
     }
 
     #[inline(always)]
-    fn contains(&self, id: u32) -> bool {
+    pub(crate) fn contains(&self, id: u32) -> bool {
         if id < 64 {
             (self.mask_lo & (1u64 << id)) != 0
         } else if id < 128 {
@@ -293,8 +293,9 @@ pub enum Cond {
     } = 13,
     Gradient {
         random: usize,
-        true_at: Anchor,
-        false_at: Anchor,
+        /// Resolved against the generation range when the rule is compiled.
+        true_at: i32,
+        false_at: i32,
     } = 89,
     Y {
         anchor: Anchor,
@@ -334,6 +335,8 @@ pub enum Rule {
 #[derive(Clone, Debug)]
 pub struct OreVein {
     pub vein: usize,
+    /// `1 << vein` when `vein < 64`, else `0` (always eligible for the column mask).
+    pub bit: u64,
     pub ore: u16,
     pub raw_ore: u16,
     pub filler: u16,
@@ -402,8 +405,15 @@ pub trait SurfaceEnv {
     fn uniform_quart_biome(&self, _px: i32, _py: i32, _pz: i32) -> Option<u32> {
         None
     }
+    /// Returns `false` when none of the 8 corners of the quart cell is in `ids`, so a biome-set
+    /// test for the cell is guaranteed to fail without selecting a corner.
+    fn biome_cell_may_match(&mut self, _px: i32, _py: i32, _pz: i32, _ids: &BiomeSet) -> bool {
+        true
+    }
     /// `chunk_surface_level` at a block column (the preliminary surface height).
     fn preliminary_surface(&mut self, block_x: i32, block_z: i32) -> f32;
+    /// Pre-fills per-column climate caches for the chunk's quart columns.
+    fn prewarm_quart_columns(&mut self, _min_quart_x: i32, _min_quart_z: i32) {}
     /// The vein density, richness and filler gap functions of ore vein `vein` at a block.
     fn vein_density(&mut self, _vein: usize, _x: i32, _y: i32, _z: i32) -> f32 {
         0.0
@@ -417,6 +427,12 @@ pub trait SurfaceEnv {
     /// `false` when ore vein `vein` cannot place a block at height `y`, whatever x and z are.
     fn vein_may_apply(&mut self, _vein: usize, _y: i32) -> bool {
         true
+    }
+    /// Fills `out[i]` with `vein_may_apply(vein, min_y + i)` for every `i`.
+    fn fill_vein_may_apply(&mut self, vein: usize, min_y: i32, out: &mut [bool]) {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.vein_may_apply(vein, min_y + i as i32);
+        }
     }
 }
 
@@ -445,6 +461,172 @@ pub struct SurfaceStates {
 /// `rule` for a block that is below the preliminary surface: `above_preliminary_surface` is false
 /// there, so every `condition(above_preliminary_surface, ..)` node can never apply and is dropped.
 /// `None` when nothing is left.
+/// `rule` for a block at or above the preliminary surface: the positive
+/// `above_preliminary_surface` condition is always true there, so it is dropped.
+#[inline(always)]
+fn program_at<'a>(base: i32, by_y: &'a [Program], general: &'a Program, y: i32) -> &'a Program {
+    let off = y.wrapping_sub(base) as u32 as usize;
+    if off < by_y.len() {
+        // SAFETY: `off < by_y.len()` checked just above.
+        unsafe { by_y.get_unchecked(off) }
+    } else {
+        general
+    }
+}
+
+fn specialize_rule(rule: &Rule, y: i32) -> Option<Rule> {
+    match rule {
+        Rule::Sequence(rules) => {
+            let mut out = Vec::with_capacity(rules.len());
+            for child in rules {
+                if let Some(specialized) = specialize_rule(child, y) {
+                    out.push(specialized);
+                }
+            }
+            match out.len() {
+                0 => None,
+                1 => out.pop(),
+                _ => Some(Rule::Sequence(out)),
+            }
+        }
+        Rule::Condition(Cond::Gradient { true_at, .. }, then) if y <= *true_at => {
+            specialize_rule(then, y)
+        }
+        Rule::Condition(Cond::Gradient { false_at, .. }, _) if y >= *false_at => None,
+        Rule::Condition(cond, then) => Some(Rule::Condition(
+            cond.clone(),
+            Box::new(specialize_rule(then, y)?),
+        )),
+        other => Some(other.clone()),
+    }
+}
+
+enum BelowFast {
+    Bytecode,
+    Block(u16),
+    VeinsTail {
+        veins: Box<[OreVein]>,
+        biome: Option<BiomeSet>,
+        default: Option<u16>,
+        /// Whether any vein has a vein index >= 64, which has no mask bit.
+        has_wide_vein: bool,
+    },
+}
+
+fn flatten_sequence<'a>(rule: &'a Rule, out: &mut Vec<&'a Rule>) {
+    match rule {
+        Rule::Sequence(items) => {
+            for child in items {
+                flatten_sequence(child, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn classify_below_fast(rule: &Rule) -> BelowFast {
+    match rule {
+        Rule::Block(state) => BelowFast::Block(*state),
+        Rule::Sequence(items) => {
+            // Nested sequences are equivalent to their concatenation; flatten so the trailing
+            // default block of `overworld/underground` is seen from the root sequence.
+            let mut flat = Vec::with_capacity(items.len());
+            flatten_sequence(rule, &mut flat);
+            let mut default = None;
+            let mut end = flat.len();
+            if let Some(Rule::Block(state)) = flat.last() {
+                default = Some(*state);
+                end -= 1;
+            }
+            let mut veins = Vec::new();
+            let mut biome = None;
+            for child in &flat[..end] {
+                match child {
+                    Rule::OreVein(vein) => veins.push(vein.clone()),
+                    Rule::Condition(Cond::Biome(set), _) if biome.is_none() => {
+                        biome = Some(set.clone());
+                    }
+                    _ => return BelowFast::Bytecode,
+                }
+            }
+            let has_wide_vein = veins.iter().any(|v| v.vein >= 64);
+            BelowFast::VeinsTail {
+                veins: veins.into_boxed_slice(),
+                biome,
+                default,
+                has_wide_vein,
+            }
+        }
+        _ => BelowFast::Bytecode,
+    }
+}
+
+fn substitute_above_true(rule: &Rule) -> Rule {
+    match rule {
+        Rule::Condition(Cond::AbovePreliminarySurface, then) => substitute_above_true(then),
+        Rule::Condition(cond, then) => {
+            Rule::Condition(cond.clone(), Box::new(substitute_above_true(then)))
+        }
+        Rule::Sequence(rules) => Rule::Sequence(rules.iter().map(substitute_above_true).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Whether a rule reads the per-column floor state (`stone_above`, `stone_below`,
+/// `water_height`, gradients, holes).
+fn rule_needs_floor_context(rule: &Rule) -> bool {
+    match rule {
+        Rule::Condition(cond, then) => {
+            let cond_needs = match cond {
+                Cond::Y { .. }
+                | Cond::Water { .. }
+                | Cond::Steep
+                | Cond::Hole
+                | Cond::StoneDepth { .. } => true,
+                Cond::Not(inner) => matches!(
+                    inner.as_ref(),
+                    Cond::Y { .. }
+                        | Cond::Water { .. }
+                        | Cond::Steep
+                        | Cond::Hole
+                        | Cond::StoneDepth { .. }
+                ),
+                _ => false,
+            };
+            cond_needs || rule_needs_floor_context(then)
+        }
+        Rule::Sequence(rules) => rules.iter().any(rule_needs_floor_context),
+        _ => false,
+    }
+}
+
+/// Whether a rule can only produce blocks when `on_floor` (`stone_depth(0, floor)`) holds.
+fn rule_all_on_floor(rule: &Rule) -> bool {
+    match rule {
+        Rule::Sequence(items) => items.iter().all(rule_all_on_floor),
+        Rule::Condition(
+            Cond::StoneDepth {
+                offset: 0,
+                add_surface_depth: false,
+                secondary_depth_range: 0,
+                ceiling: false,
+            },
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Whether every `above_preliminary_surface` branch is gated by `on_floor` only.
+fn above_branches_on_floor_only(rule: &Rule) -> bool {
+    match rule {
+        Rule::Sequence(items) => items.iter().all(above_branches_on_floor_only),
+        Rule::Condition(Cond::AbovePreliminarySurface, then) => rule_all_on_floor(then),
+        Rule::Condition(_, then) => above_branches_on_floor_only(then),
+        Rule::Block(_) | Rule::Bandlands | Rule::OreVein(_) => true,
+    }
+}
+
 fn prune_above_surface(rule: &Rule) -> Option<Rule> {
     match rule {
         Rule::Condition(Cond::AbovePreliminarySurface, _) => None,
@@ -477,30 +659,51 @@ fn cond_looks_up_biomes(cond: &Cond) -> bool {
 /// Conservative test: `false` only when `rule` provably yields nothing at height `y` for every
 /// column (a `vertical_gradient` already past its false anchor, or an ore vein whose height gate
 /// is closed).
-fn rule_may_apply<E: SurfaceEnv + ?Sized>(
+fn rule_may_apply(
     rule: &Rule,
     y: i32,
     (min_gen_y, gen_depth): (i32, i32),
-    env: &mut E,
+    min_y: i32,
+    height_len: usize,
+    vein_flags: &[bool],
 ) -> bool {
     match rule {
         Rule::Block(_) | Rule::Bandlands => true,
         Rule::Sequence(rules) => rules
             .iter()
-            .any(|r| rule_may_apply(r, y, (min_gen_y, gen_depth), env)),
+            .any(|r| rule_may_apply(r, y, (min_gen_y, gen_depth), min_y, height_len, vein_flags)),
         Rule::Condition(
             Cond::Gradient {
                 true_at, false_at, ..
             },
             then,
         ) => {
-            (y <= true_at.resolve(min_gen_y, gen_depth)
-                || y < false_at.resolve(min_gen_y, gen_depth))
-                && rule_may_apply(then, y, (min_gen_y, gen_depth), env)
+            (y <= *true_at || y < *false_at)
+                && rule_may_apply(
+                    then,
+                    y,
+                    (min_gen_y, gen_depth),
+                    min_y,
+                    height_len,
+                    vein_flags,
+                )
         }
         Rule::Condition(cond, _) if cond_looks_up_biomes(cond) => true,
-        Rule::Condition(_, then) => rule_may_apply(then, y, (min_gen_y, gen_depth), env),
-        Rule::OreVein(vein) => env.vein_may_apply(vein.vein, y),
+        Rule::Condition(_, then) => rule_may_apply(
+            then,
+            y,
+            (min_gen_y, gen_depth),
+            min_y,
+            height_len,
+            vein_flags,
+        ),
+        Rule::OreVein(vein) => {
+            let off = y.wrapping_sub(min_y) as usize;
+            vein_flags
+                .get(vein.vein * height_len + off)
+                .copied()
+                .unwrap_or(true)
+        }
     }
 }
 
@@ -588,10 +791,23 @@ impl Program {
 /// `MaterialSystem`.
 pub struct MaterialSystem {
     rule: Program,
+    rule_above_program: Program,
     /// `rule` for blocks below the preliminary surface: every `above_preliminary_surface` branch
     /// is false there, so it is dropped.
     rule_below: Rule,
     rule_below_program: Program,
+    /// Per-height specializations with deterministic `vertical_gradient` branches folded and dead
+    /// ore veins dropped, indexed by `y - rule_y_base` (fallback: the general programs).
+    rule_below_by_y: Box<[Program]>,
+    /// Per-height fast paths for the common below-surface shapes (`Block`, or ore veins plus an
+    /// optional biome branch followed by a default block).
+    below_fast_by_y: Box<[BelowFast]>,
+    rule_above_by_y: Box<[Program]>,
+    /// True when every `above_preliminary_surface` branch is entirely gated by `on_floor`, so a
+    /// block with `stone_above > 1` takes the same rules as `rule_below`.
+    above_no_floor_below: bool,
+    rule_y_base: i32,
+    rule_below_context_free: bool,
     noise_names: Vec<String>,
     noises: Vec<Arc<NormalNoise>>,
     gradients: Vec<PositionalRandom>,
@@ -605,6 +821,8 @@ pub struct MaterialSystem {
     biome_zoom_seed: i64,
     states: SurfaceStates,
     eroded_badlands: Option<u32>,
+    eroded_biome_set: Option<BiomeSet>,
+    frozen_biome_set: Option<BiomeSet>,
     frozen_ocean: Option<FrozenOcean>,
     temperature: TemperatureModel,
     sea_level: i32,
@@ -636,6 +854,8 @@ pub struct Resolver<'a> {
     pub legacy_random: bool,
     pub sea_level: i32,
     pub states: SurfaceStates,
+    pub min_gen_y: i32,
+    pub gen_depth: i32,
 }
 
 #[derive(Default)]
@@ -702,8 +922,10 @@ fn compile_rule(value: &Value, r: &Resolver, c: &mut Compiler, depth: u32) -> Op
         )),
         "ore_vein" => {
             let density = value["density"].as_str()?;
+            let vein = r.vein_names.iter().position(|n| n == density)?;
             Some(Rule::OreVein(OreVein {
-                vein: r.vein_names.iter().position(|n| n == density)?,
+                vein,
+                bit: if vein < 64 { 1u64 << vein } else { 0 },
                 ore: (r.block_state)(value["ore_block"].as_str()?),
                 raw_ore: (r.block_state)(value["raw_ore_block"].as_str()?),
                 filler: (r.block_state)(value["filler_block"].as_str()?),
@@ -746,8 +968,9 @@ fn compile_cond(value: &Value, r: &Resolver, c: &mut Compiler, depth: u32) -> Op
         },
         "vertical_gradient" => Cond::Gradient {
             random: c.gradient(value["random_name"].as_str()?),
-            true_at: Anchor::parse(&value["true_at_and_below"])?,
-            false_at: Anchor::parse(&value["false_at_and_above"])?,
+            true_at: Anchor::parse(&value["true_at_and_below"])?.resolve(r.min_gen_y, r.gen_depth),
+            false_at: Anchor::parse(&value["false_at_and_above"])?
+                .resolve(r.min_gen_y, r.gen_depth),
         },
         "y_above" => Cond::Y {
             anchor: Anchor::parse(&value["anchor"])?,
@@ -959,6 +1182,8 @@ struct Ctx<'a, E: SurfaceEnv + ?Sized> {
     uniform_cell: Option<((i32, i32, i32), u32)>,
     /// The last quart cell known not to be uniform; rechecked only when the cell changes.
     uniform_miss: Option<(i32, i32, i32)>,
+    /// Bit `i` is set when vein `i` of the running program may place a block at `self.y`.
+    vein_active: u64,
     noise_2d: Vec<(i32, f64)>,
     noise_3d: Vec<(i64, f64)>,
 }
@@ -1055,41 +1280,7 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
             let jy = &self.jitter_jy;
             let z2 = &self.jitter_z2;
             let x2 = &self.jitter_x2;
-            let d0 = z2[0] + (y0 + jy[0]) * (y0 + jy[0]) + x2[0];
-            let d1 = z2[1] + (y0 + jy[1]) * (y0 + jy[1]) + x2[1];
-            let d2 = z2[2] + (y1 + jy[2]) * (y1 + jy[2]) + x2[2];
-            let d3 = z2[3] + (y1 + jy[3]) * (y1 + jy[3]) + x2[3];
-            let d4 = z2[4] + (y0 + jy[4]) * (y0 + jy[4]) + x2[4];
-            let d5 = z2[5] + (y0 + jy[5]) * (y0 + jy[5]) + x2[5];
-            let d6 = z2[6] + (y1 + jy[6]) * (y1 + jy[6]) + x2[6];
-            let d7 = z2[7] + (y1 + jy[7]) * (y1 + jy[7]) + x2[7];
-            let (mut low_i, mut low) = (0usize, d0);
-            if low > d1 {
-                low_i = 1;
-                low = d1;
-            }
-            if low > d2 {
-                low_i = 2;
-                low = d2;
-            }
-            if low > d3 {
-                low_i = 3;
-                low = d3;
-            }
-            let (mut high_i, mut high) = (4usize, d4);
-            if high > d5 {
-                high_i = 5;
-                high = d5;
-            }
-            if high > d6 {
-                high_i = 6;
-                high = d6;
-            }
-            if high > d7 {
-                high_i = 7;
-                high = d7;
-            }
-            let min_i = if low <= high { low_i } else { high_i };
+            let min_i = jitter_min_index(x2, z2, jy, y0, y1);
             self.env.noise_biome(
                 if min_i & 4 == 0 { px } else { px + 1 },
                 if min_i & 2 == 0 { py } else { py + 1 },
@@ -1169,8 +1360,7 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
                 true_at,
                 false_at,
             } => {
-                let t = true_at.resolve(self.min_gen_y, self.gen_depth);
-                let f = false_at.resolve(self.min_gen_y, self.gen_depth);
+                let (t, f) = (*true_at, *false_at);
                 if self.y <= t {
                     return true;
                 }
@@ -1271,6 +1461,7 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
         }
     }
 
+    #[inline(always)]
     fn apply(&mut self, program: &Program) -> Option<u16> {
         let code = &program.code;
         let mut pc = 0usize;
@@ -1293,6 +1484,10 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
                 OREVEIN_KIND => {
                     let idx = (token & !(ACTION_BIT | KIND_MASK)) as usize;
                     let vein = unsafe { program.veins.get_unchecked(idx) };
+                    if (!self.vein_active & vein.bit) != 0 {
+                        pc += 1;
+                        continue;
+                    }
                     if let Some(state) = self.apply_vein(vein) {
                         return Some(state);
                     }
@@ -1302,6 +1497,94 @@ impl<E: SurfaceEnv + ?Sized> Ctx<'_, E> {
             }
         }
         None
+    }
+}
+
+/// Selects the nearest of the eight jittered corner samples. The arithmetic and tie-breaking
+/// match the original scalar `d0..=d7` form bit-for-bit: `(z2 + (y + jy)^2) + x2`, strict
+/// `>` comparisons within each half and `low <= high` across the halves.
+#[inline]
+fn jitter_min_index(x2: &[f64; 8], z2: &[f64; 8], jy: &[f64; 8], y0: f64, y1: f64) -> usize {
+    let mut d = [0.0f64; 8];
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support is checked above and all arrays hold at least eight elements.
+        unsafe { jitter_distances_avx2(x2, z2, jy, y0, y1, &mut d) };
+    } else {
+        jitter_distances_scalar(x2, z2, jy, y0, y1, &mut d);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    jitter_distances_scalar(x2, z2, jy, y0, y1, &mut d);
+    let (mut low_i, mut low) = (0usize, d[0]);
+    if low > d[1] {
+        low_i = 1;
+        low = d[1];
+    }
+    if low > d[2] {
+        low_i = 2;
+        low = d[2];
+    }
+    if low > d[3] {
+        low_i = 3;
+        low = d[3];
+    }
+    let (mut high_i, mut high) = (4usize, d[4]);
+    if high > d[5] {
+        high_i = 5;
+        high = d[5];
+    }
+    if high > d[6] {
+        high_i = 6;
+        high = d[6];
+    }
+    if high > d[7] {
+        high_i = 7;
+        high = d[7];
+    }
+    if low <= high { low_i } else { high_i }
+}
+
+#[inline]
+fn jitter_distances_scalar(
+    x2: &[f64; 8],
+    z2: &[f64; 8],
+    jy: &[f64; 8],
+    y0: f64,
+    y1: f64,
+    out: &mut [f64; 8],
+) {
+    out[0] = z2[0] + (y0 + jy[0]) * (y0 + jy[0]) + x2[0];
+    out[1] = z2[1] + (y0 + jy[1]) * (y0 + jy[1]) + x2[1];
+    out[2] = z2[2] + (y1 + jy[2]) * (y1 + jy[2]) + x2[2];
+    out[3] = z2[3] + (y1 + jy[3]) * (y1 + jy[3]) + x2[3];
+    out[4] = z2[4] + (y0 + jy[4]) * (y0 + jy[4]) + x2[4];
+    out[5] = z2[5] + (y0 + jy[5]) * (y0 + jy[5]) + x2[5];
+    out[6] = z2[6] + (y1 + jy[6]) * (y1 + jy[6]) + x2[6];
+    out[7] = z2[7] + (y1 + jy[7]) * (y1 + jy[7]) + x2[7];
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn jitter_distances_avx2(
+    x2: &[f64; 8],
+    z2: &[f64; 8],
+    jy: &[f64; 8],
+    y0: f64,
+    y1: f64,
+    out: &mut [f64; 8],
+) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let yv = _mm256_set_pd(y1, y1, y0, y0);
+        for (k, off) in [0usize, 4].into_iter().enumerate() {
+            let j = _mm256_loadu_pd(jy.as_ptr().add(off));
+            let dy = _mm256_add_pd(yv, j);
+            let sq = _mm256_mul_pd(dy, dy);
+            let z = _mm256_loadu_pd(z2.as_ptr().add(off));
+            let x = _mm256_loadu_pd(x2.as_ptr().add(off));
+            let d = _mm256_add_pd(_mm256_add_pd(z, sq), x);
+            _mm256_storeu_pd(out.as_mut_ptr().add(k * 4), d);
+        }
     }
 }
 
@@ -1401,9 +1684,36 @@ impl MaterialSystem {
             _ => None,
         };
         let rule_below = prune_above_surface(&compiled).unwrap_or(Rule::Sequence(Vec::new()));
+        let rule_above = substitute_above_true(&compiled);
+        let above_no_floor_below = above_branches_on_floor_only(&compiled);
         let rule = Program::compile(&compiled);
+        let rule_above_program = Program::compile(&rule_above);
         let rule_below_program = Program::compile(&rule_below);
+        let rule_y_base = r.min_gen_y;
+        let rule_y_len = r.gen_depth.max(0) as usize;
+        let mut rule_below_by_y = Vec::with_capacity(rule_y_len);
+        let mut below_fast_by_y = Vec::with_capacity(rule_y_len);
+        let mut rule_above_by_y = Vec::with_capacity(rule_y_len);
+        for y in rule_y_base..rule_y_base + rule_y_len as i32 {
+            let below = specialize_rule(&rule_below, y).unwrap_or(Rule::Sequence(Vec::new()));
+            below_fast_by_y.push(classify_below_fast(&below));
+            rule_below_by_y.push(Program::compile(&below));
+            let above = specialize_rule(&rule_above, y).unwrap_or(Rule::Sequence(Vec::new()));
+            rule_above_by_y.push(Program::compile(&above));
+        }
+        let rule_below_context_free = !rule_needs_floor_context(&rule_below);
+        let eroded_biome_set = (r.biome_id)("minecraft:eroded_badlands");
+        let frozen_biome_set = frozen_ocean
+            .as_ref()
+            .map(|f| BiomeSet::from_ids(vec![f.frozen_ocean, f.deep_frozen_ocean]));
         Some(Self {
+            rule_above_program,
+            rule_below_by_y: rule_below_by_y.into_boxed_slice(),
+            below_fast_by_y: below_fast_by_y.into_boxed_slice(),
+            rule_above_by_y: rule_above_by_y.into_boxed_slice(),
+            above_no_floor_below,
+            rule_y_base,
+            rule_below_context_free,
             rule_below,
             rule_below_program,
             rule,
@@ -1419,7 +1729,9 @@ impl MaterialSystem {
             badlands,
             biome_zoom_seed: obfuscate_seed(r.seed),
             states: r.states,
-            eroded_badlands: Some((r.biome_id)("minecraft:eroded_badlands")),
+            eroded_badlands: Some(eroded_biome_set),
+            eroded_biome_set: Some(BiomeSet::from_ids(vec![eroded_biome_set])),
+            frozen_biome_set,
             frozen_ocean,
             temperature: TemperatureModel::load(r),
             sea_level: r.sea_level,
@@ -1512,6 +1824,7 @@ impl MaterialSystem {
             }
         }
         let (base_x, base_z) = (chunk.chunk_x * 16, chunk.chunk_z * 16);
+        env.prewarm_quart_columns((base_x - 2) >> 2, (base_z - 2) >> 2);
         let mut ctx = self.new_ctx(env, chunk.min_gen_y, chunk.gen_depth);
         let min_quart_y = (min_y - 2) >> 2;
         let top_quart_y = ((max_y - 2) >> 2) + 1;
@@ -1536,9 +1849,73 @@ impl MaterialSystem {
         } else {
             &mut below_heap[..height_len]
         };
-        for (slot, y) in below_may_apply.iter_mut().zip(min_y..=max_y) {
-            *slot = rule_may_apply(&self.rule_below, y, anchors, &mut *ctx.env);
+        let mut vein_mask_stack = [0u64; 512];
+        let mut vein_mask_heap = if height_len > vein_mask_stack.len() {
+            vec![0u64; height_len]
+        } else {
+            Vec::new()
+        };
+        let vein_masks: &mut [u64] = if height_len <= vein_mask_stack.len() {
+            &mut vein_mask_stack[..height_len]
+        } else {
+            &mut vein_mask_heap[..height_len]
+        };
+        let max_vein = self.rule.veins.iter().map(|v| v.vein).max();
+        let mut vein_flags_storage = max_vein
+            .map(|max| vec![true; (max + 1) * height_len])
+            .unwrap_or_default();
+        if let Some(max) = max_vein {
+            for vein in &self.rule.veins {
+                let start = vein.vein * height_len;
+                ctx.env.fill_vein_may_apply(
+                    vein.vein,
+                    min_y,
+                    &mut vein_flags_storage[start..start + height_len],
+                );
+                let _ = max;
+            }
         }
+        for i in 0..height_len {
+            let y = min_y + i as i32;
+            below_may_apply[i] = rule_may_apply(
+                &self.rule_below,
+                y,
+                anchors,
+                min_y,
+                height_len,
+                &vein_flags_storage,
+            );
+            let mut mask = 0u64;
+            for vein in &self.rule.veins {
+                if vein.vein < 64 && vein_flags_storage[vein.vein * height_len + i] {
+                    mask |= 1u64 << vein.vein;
+                }
+            }
+            vein_masks[i] = mask;
+        }
+        // Only heights where some below-surface rule can apply need a visit. In the
+        // context-free path the skipped heights have no side effect on the column state, so the
+        // per-column loop walks this compact descending list instead of all 384 layers.
+        let mut below_y_stack = [0i32; 512];
+        let mut below_y_heap: Vec<i32> = Vec::new();
+        let below_y: &[i32] = if self.rule_below_context_free {
+            let dest: &mut [i32] = if height_len <= below_y_stack.len() {
+                &mut below_y_stack[..height_len]
+            } else {
+                below_y_heap.resize(height_len, 0);
+                &mut below_y_heap[..height_len]
+            };
+            let mut n = 0usize;
+            for i in (0..height_len).rev() {
+                if below_may_apply[i] {
+                    dest[n] = min_y + i as i32;
+                    n += 1;
+                }
+            }
+            &dest[..n]
+        } else {
+            &[]
+        };
         let z_coords: [f64; 16] = std::array::from_fn(|lz| f64::from(base_z + lz as i32));
         for lx in 0..16usize {
             let wx = base_x + lx as i32;
@@ -1554,8 +1931,21 @@ impl MaterialSystem {
                 ctx.y = starting_height;
                 ctx.z = wz;
                 ctx.biome = None;
-                let surface_biome = ctx.biome();
-                let height_now = if Some(surface_biome) == self.eroded_badlands {
+                let (sx, sy, sz) = ((wx - 2) >> 2, (starting_height - 2) >> 2, (wz - 2) >> 2);
+                let need_eroded = self
+                    .eroded_biome_set
+                    .as_ref()
+                    .is_some_and(|set| ctx.env.biome_cell_may_match(sx, sy, sz, set));
+                let need_frozen = self
+                    .frozen_biome_set
+                    .as_ref()
+                    .is_some_and(|set| ctx.env.biome_cell_may_match(sx, sy, sz, set));
+                let surface_biome = if need_eroded || need_frozen {
+                    Some(ctx.biome())
+                } else {
+                    None
+                };
+                let height_now = if need_eroded && surface_biome == self.eroded_badlands {
                     self.eroded_badlands_extension(chunk, col, wx, wz, starting_height);
                     let mut h = heights[col];
                     for y in (min_y..=max_y).rev() {
@@ -1583,75 +1973,314 @@ impl MaterialSystem {
                     (sd_n * 2.75 + 3.0 + self.noise_random.next_f64_at(wx, 0, wz) * 0.25) as i32;
                 ctx.secondary = None;
                 ctx.min_surface_level = None;
+                let level = ctx.min_surface_level();
+                let split_y = level.max(min_y);
                 let mut stone_above = 0;
                 let mut water_height = i32::MIN;
                 let mut next_ceiling_stone_y = i32::MAX;
                 let mut biome_cell_py = i32::MIN;
                 let mut cell_uniform_biome: Option<u32> = None;
-                for y in (min_y..=top).rev() {
-                    let old = if y > max_y {
-                        air
-                    } else {
-                        // SAFETY: the loop bound proves `y >= min_y`, and `y <= max_y` was checked.
-                        unsafe { *chunk.blocks.get_unchecked(index(y, col)) }
-                    };
-                    if old == air {
-                        stone_above = 0;
-                        water_height = i32::MIN;
-                    } else if is_fluid(old) {
-                        if water_height == i32::MIN {
-                            water_height = y + 1;
-                        }
-                    } else {
-                        if next_ceiling_stone_y >= y {
-                            next_ceiling_stone_y = i32::MIN;
-                            let mut look = y - 1;
-                            if look > max_y {
-                                next_ceiling_stone_y = look + 1;
-                            } else {
-                                while look >= min_y {
-                                    // SAFETY: `look` is inside `min_y..=max_y`.
-                                    let next =
-                                        unsafe { *chunk.blocks.get_unchecked(index(look, col)) };
-                                    if next == air || is_fluid(next) {
-                                        next_ceiling_stone_y = look + 1;
-                                        break;
+                if top >= split_y {
+                    for y in (split_y..=top).rev() {
+                        let idx = index(y, col);
+                        let old = if y > max_y {
+                            air
+                        } else {
+                            // SAFETY: `y` is in `split_y..=top` and `y <= max_y` was checked.
+                            unsafe { *chunk.blocks.get_unchecked(idx) }
+                        };
+                        if old == air {
+                            stone_above = 0;
+                            water_height = i32::MIN;
+                        } else if is_fluid(old) {
+                            if water_height == i32::MIN {
+                                water_height = y + 1;
+                            }
+                        } else {
+                            if next_ceiling_stone_y >= y {
+                                next_ceiling_stone_y = i32::MIN;
+                                let mut look = y - 1;
+                                if look > max_y {
+                                    next_ceiling_stone_y = look + 1;
+                                } else {
+                                    while look >= min_y {
+                                        // SAFETY: `look` is inside `min_y..=max_y`.
+                                        let next = unsafe {
+                                            *chunk.blocks.get_unchecked(index(look, col))
+                                        };
+                                        if next == air || is_fluid(next) {
+                                            next_ceiling_stone_y = look + 1;
+                                            break;
+                                        }
+                                        look -= 1;
                                     }
-                                    look -= 1;
-                                }
-                                if look < min_y {
-                                    next_ceiling_stone_y = min_y;
+                                    if look < min_y {
+                                        next_ceiling_stone_y = min_y;
+                                    }
                                 }
                             }
-                        }
-                        stone_above += 1;
-                        if y < min_y || y > max_y {
-                            continue;
-                        }
-                        ctx.y = y;
-                        ctx.stone_above = stone_above;
-                        ctx.stone_below = y.wrapping_sub(next_ceiling_stone_y).wrapping_add(1);
-                        ctx.water_height = water_height;
-                        let py = (y - 2) >> 2;
-                        if py != biome_cell_py {
-                            biome_cell_py = py;
-                            cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
-                        }
-                        ctx.biome = cell_uniform_biome;
-                        let program = if y < ctx.min_surface_level() {
-                            if !below_may_apply[(y - min_y) as usize] {
+                            stone_above += 1;
+                            if y > max_y {
                                 continue;
                             }
-                            &self.rule_below_program
-                        } else {
-                            &self.rule
-                        };
-                        if let Some(state) = ctx.apply(program) {
-                            chunk.blocks[index(y, col)] = state;
+                            ctx.y = y;
+                            ctx.vein_active = vein_masks[(y - min_y) as usize];
+                            ctx.stone_above = stone_above;
+                            ctx.stone_below = y.wrapping_sub(next_ceiling_stone_y).wrapping_add(1);
+                            ctx.water_height = water_height;
+                            let py = (y - 2) >> 2;
+                            if py != biome_cell_py {
+                                biome_cell_py = py;
+                                cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
+                            }
+                            ctx.biome = cell_uniform_biome;
+                            let mut resolved = false;
+                            if self.above_no_floor_below && stone_above > 1 {
+                                let off = y.wrapping_sub(self.rule_y_base) as u32 as usize;
+                                if let Some(fast) = self.below_fast_by_y.get(off) {
+                                    match fast {
+                                        BelowFast::Block(state) => {
+                                            if *state != old {
+                                                chunk.blocks[idx] = *state;
+                                            }
+                                            resolved = true;
+                                        }
+                                        BelowFast::VeinsTail {
+                                            veins,
+                                            biome,
+                                            default,
+                                            has_wide_vein,
+                                        } => {
+                                            let biome_rules_out = match (biome, cell_uniform_biome)
+                                            {
+                                                (Some(set), Some(b)) => !set.contains(b),
+                                                (Some(set), None) => {
+                                                    let px = (wx - 2) >> 2;
+                                                    let py = (y - 2) >> 2;
+                                                    let pz = (wz - 2) >> 2;
+                                                    !ctx.env.biome_cell_may_match(px, py, pz, set)
+                                                }
+                                                (None, _) => true,
+                                            };
+                                            if biome_rules_out {
+                                                let mut state = default.unwrap_or(old);
+                                                let mut changed = default.is_some();
+                                                let mask = vein_masks[(y - min_y) as usize];
+                                                if mask != 0 || *has_wide_vein {
+                                                    ctx.x = wx;
+                                                    ctx.z = wz;
+                                                    ctx.y = y;
+                                                    for vein in veins.iter() {
+                                                        if (!mask & vein.bit) != 0 {
+                                                            continue;
+                                                        }
+                                                        if let Some(found) = ctx.apply_vein(vein) {
+                                                            state = found;
+                                                            changed = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if changed && state != old {
+                                                    chunk.blocks[idx] = state;
+                                                }
+                                                resolved = true;
+                                            }
+                                        }
+                                        BelowFast::Bytecode => {}
+                                    }
+                                }
+                            }
+                            if !resolved {
+                                let state = if self.above_no_floor_below && stone_above > 1 {
+                                    ctx.apply(program_at(
+                                        self.rule_y_base,
+                                        &self.rule_below_by_y,
+                                        &self.rule_below_program,
+                                        y,
+                                    ))
+                                } else {
+                                    ctx.apply(program_at(
+                                        self.rule_y_base,
+                                        &self.rule_above_by_y,
+                                        &self.rule_above_program,
+                                        y,
+                                    ))
+                                };
+                                if let Some(state) = state
+                                    && state != old
+                                {
+                                    chunk.blocks[idx] = state;
+                                }
+                            }
+                        }
+                    }
+                }
+                let below_high = top.min(split_y - 1);
+                if below_high >= min_y {
+                    if self.rule_below_context_free {
+                        for &y in below_y {
+                            if y > below_high {
+                                continue;
+                            }
+                            // SAFETY: `y` is inside `min_y..=max_y`.
+                            let idx = index(y, col);
+                            let old = unsafe { *chunk.blocks.get_unchecked(idx) };
+                            if old == air || is_fluid(old) {
+                                continue;
+                            }
+                            let off = y.wrapping_sub(self.rule_y_base) as u32 as usize;
+                            if off < self.below_fast_by_y.len()
+                                && let Some(fast) = self.below_fast_by_y.get(off)
+                            {
+                                match fast {
+                                    BelowFast::Block(state) => {
+                                        chunk.blocks[idx] = *state;
+                                        continue;
+                                    }
+                                    BelowFast::VeinsTail {
+                                        veins,
+                                        biome,
+                                        default,
+                                        has_wide_vein,
+                                    } => {
+                                        if biome.is_some() {
+                                            let py = (y - 2) >> 2;
+                                            if py != biome_cell_py {
+                                                biome_cell_py = py;
+                                                cell_uniform_biome =
+                                                    ctx.cached_uniform_biome(wx, y, wz);
+                                            }
+                                        }
+                                        let biome_rules_out = match (biome, cell_uniform_biome) {
+                                            (Some(set), Some(b)) => !set.contains(b),
+                                            (Some(set), None) => {
+                                                // No corner of the cell is in `set`, so the fuzzy biome
+                                                // cannot match and the biome-gated branch is dead for
+                                                // all blocks below the preliminary surface.
+                                                let px = (wx - 2) >> 2;
+                                                let py = (y - 2) >> 2;
+                                                let pz = (wz - 2) >> 2;
+                                                !ctx.env.biome_cell_may_match(px, py, pz, set)
+                                            }
+                                            (None, _) => true,
+                                        };
+                                        if biome_rules_out {
+                                            let mask = vein_masks[(y - min_y) as usize];
+                                            let mut state = default.unwrap_or(old);
+                                            let mut changed = default.is_some();
+                                            if mask != 0 || *has_wide_vein {
+                                                ctx.x = wx;
+                                                ctx.z = wz;
+                                                ctx.y = y;
+                                                for vein in veins.iter() {
+                                                    if (!mask & vein.bit) != 0 {
+                                                        continue;
+                                                    }
+                                                    if let Some(found) = ctx.apply_vein(vein) {
+                                                        state = found;
+                                                        changed = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if changed && state != old {
+                                                chunk.blocks[idx] = state;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    BelowFast::Bytecode => {}
+                                }
+                            }
+                            ctx.y = y;
+                            ctx.vein_active = vein_masks[(y - min_y) as usize];
+                            let py = (y - 2) >> 2;
+                            if py != biome_cell_py {
+                                biome_cell_py = py;
+                                cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
+                            }
+                            ctx.biome = cell_uniform_biome;
+                            if let Some(state) = ctx.apply(program_at(
+                                self.rule_y_base,
+                                &self.rule_below_by_y,
+                                &self.rule_below_program,
+                                y,
+                            )) && state != old
+                            {
+                                chunk.blocks[idx] = state;
+                            }
+                        }
+                    } else {
+                        for y in (min_y..=below_high).rev() {
+                            let idx = index(y, col);
+                            let old = if y > max_y {
+                                air
+                            } else {
+                                // SAFETY: `y` is inside `min_y..=max_y`.
+                                unsafe { *chunk.blocks.get_unchecked(idx) }
+                            };
+                            if old == air {
+                                stone_above = 0;
+                                water_height = i32::MIN;
+                            } else if is_fluid(old) {
+                                if water_height == i32::MIN {
+                                    water_height = y + 1;
+                                }
+                            } else {
+                                if next_ceiling_stone_y >= y {
+                                    next_ceiling_stone_y = i32::MIN;
+                                    let mut look = y - 1;
+                                    if look > max_y {
+                                        next_ceiling_stone_y = look + 1;
+                                    } else {
+                                        while look >= min_y {
+                                            // SAFETY: `look` is inside `min_y..=max_y`.
+                                            let next = unsafe {
+                                                *chunk.blocks.get_unchecked(index(look, col))
+                                            };
+                                            if next == air || is_fluid(next) {
+                                                next_ceiling_stone_y = look + 1;
+                                                break;
+                                            }
+                                            look -= 1;
+                                        }
+                                        if look < min_y {
+                                            next_ceiling_stone_y = min_y;
+                                        }
+                                    }
+                                }
+                                stone_above += 1;
+                                if y > max_y || !below_may_apply[(y - min_y) as usize] {
+                                    continue;
+                                }
+                                ctx.y = y;
+                                ctx.vein_active = vein_masks[(y - min_y) as usize];
+                                ctx.stone_above = stone_above;
+                                ctx.stone_below =
+                                    y.wrapping_sub(next_ceiling_stone_y).wrapping_add(1);
+                                ctx.water_height = water_height;
+                                let py = (y - 2) >> 2;
+                                if py != biome_cell_py {
+                                    biome_cell_py = py;
+                                    cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
+                                }
+                                ctx.biome = cell_uniform_biome;
+                                if let Some(state) = ctx.apply(program_at(
+                                    self.rule_y_base,
+                                    &self.rule_below_by_y,
+                                    &self.rule_below_program,
+                                    y,
+                                )) && state != old
+                                {
+                                    chunk.blocks[idx] = state;
+                                }
+                            }
                         }
                     }
                 }
                 if let Some(frozen) = &self.frozen_ocean
+                    && let Some(surface_biome) = surface_biome
                     && (surface_biome == frozen.frozen_ocean
                         || surface_biome == frozen.deep_frozen_ocean)
                 {
@@ -1721,6 +2350,7 @@ impl MaterialSystem {
             jitter_memo: None,
             uniform_cell: None,
             uniform_miss: None,
+            vein_active: u64::MAX,
             noise_2d,
             noise_3d,
         }
@@ -1958,6 +2588,8 @@ pub fn load_for_generator(
         legacy_random: settings["legacy_random_source"].as_bool().unwrap_or(false),
         sea_level,
         states,
+        min_gen_y: settings["min_y"].as_i64().unwrap_or(-64) as i32,
+        gen_depth: settings["height"].as_i64().unwrap_or(384) as i32,
     };
     MaterialSystem::load(&settings["material_rule"], &resolver)
 }
@@ -2001,6 +2633,7 @@ mod tests {
     fn vein_rule() -> Rule {
         Rule::OreVein(OreVein {
             vein: 0,
+            bit: 1,
             ore: 1,
             raw_ore: 2,
             filler: 3,
@@ -2012,8 +2645,8 @@ mod tests {
         Rule::Condition(
             Cond::Gradient {
                 random: 0,
-                true_at: Anchor::AboveBottom(0),
-                false_at: Anchor::AboveBottom(5),
+                true_at: -64,
+                false_at: -59,
             },
             Box::new(then),
         )
@@ -2067,29 +2700,33 @@ mod tests {
             open_vein_heights: -20..-10,
         };
         let anchors = (-64, 384);
+        let may = |env: &mut StubEnv, rule: &Rule, y: i32| {
+            let flags = [SurfaceEnv::vein_may_apply(env, 0, y)];
+            rule_may_apply(rule, y, anchors, y, 1, &flags)
+        };
         // Bedrock band -64..-59 (the gradient is false from -59 up).
-        assert!(rule_may_apply(&rule, -64, anchors, &mut env));
-        assert!(rule_may_apply(&rule, -60, anchors, &mut env));
-        assert!(!rule_may_apply(&rule, -59, anchors, &mut env));
-        assert!(!rule_may_apply(&rule, -30, anchors, &mut env));
+        assert!(may(&mut env, &rule, -64));
+        assert!(may(&mut env, &rule, -60));
+        assert!(!may(&mut env, &rule, -59));
+        assert!(!may(&mut env, &rule, -30));
         // The vein is open here.
-        assert!(rule_may_apply(&rule, -15, anchors, &mut env));
-        assert!(!rule_may_apply(&rule, -9, anchors, &mut env));
+        assert!(may(&mut env, &rule, -15));
+        assert!(!may(&mut env, &rule, -9));
         // Unconditional blocks and unknown conditions stay possible.
         let block = Rule::Condition(Cond::Steep, Box::new(Rule::Block(1)));
-        assert!(rule_may_apply(&block, 200, anchors, &mut env));
+        assert!(may(&mut env, &block, 200));
         // A biome condition in front of a closed gradient still has to be evaluated: its biome
         // lookup moves the biome tree's `lastResult` hint.
         let biome_first = Rule::Condition(
             Cond::Biome(BiomeSet::from_ids(vec![1])),
             Box::new(floor_gradient(Rule::Block(1))),
         );
-        assert!(rule_may_apply(&biome_first, 100, anchors, &mut env));
+        assert!(may(&mut env, &biome_first, 100));
         let hidden = Rule::Condition(
             Cond::Not(Box::new(Cond::Temperature)),
             Box::new(floor_gradient(Rule::Block(1))),
         );
-        assert!(rule_may_apply(&hidden, 100, anchors, &mut env));
+        assert!(may(&mut env, &hidden, 100));
     }
 
     #[test]
@@ -2190,6 +2827,8 @@ mod tests {
                 lava: 101,
                 default_block: 1,
             },
+            min_gen_y: 0,
+            gen_depth: 16,
         };
         MaterialSystem::load(&rule, &resolver).expect("rule compiles")
     }

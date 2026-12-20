@@ -72,7 +72,7 @@ fn solid_render(state: u16) -> bool {
     let Some((name, _)) = ferrite_data::blocks::state(state) else {
         return false;
     };
-    let name = name.trim_start_matches("minecraft:");
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
     name.ends_with("stone_bricks")
         || name.ends_with("planks")
         || matches!(

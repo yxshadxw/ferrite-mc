@@ -49,7 +49,15 @@ impl Rng {
 
     /// Uniform in `0..bound` (`bound` must be positive).
     pub fn next_int(&mut self, bound: i32) -> i32 {
-        (self.next_u64() % bound.max(1) as u64) as i32
+        let bound = bound.max(1) as u64;
+        let value = self.next_u64();
+        // Powers of two are the hottest bounds (random-tick section indices, spawn offsets);
+        // masking gives the same result as modulo without the 64-bit division.
+        if bound.is_power_of_two() {
+            (value & (bound - 1)) as i32
+        } else {
+            (value % bound) as i32
+        }
     }
 
     /// Standard normal, by the Box-Muller transform (vanilla `Random.nextGaussian`).

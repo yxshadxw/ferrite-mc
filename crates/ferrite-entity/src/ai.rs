@@ -1027,26 +1027,91 @@ struct TargetGrid {
     active: bool,
     by_uuid: ferrite_math::fx::FxMap<Uuid, usize>,
     cells: ferrite_math::fx::FxMap<(i32, i32), Vec<usize>>,
+    /// Dense cell table for clustered players (the common case): O(1) indexing without
+    /// hashing on every rebuild and every mob query.
+    dense: Vec<Vec<usize>>,
+    min_cx: i32,
+    min_cz: i32,
+    width: i32,
+    height: i32,
+    dense_mode: bool,
 }
 
 impl TargetGrid {
     const THRESHOLD: usize = 24;
+    const DENSE_MAX_CELLS: usize = 4096;
 
-    fn rebuild(&mut self, players: &[Target]) {
+    fn rebuild(&mut self, players: &[Target], total_players: usize) {
         self.by_uuid.clear();
         for list in self.cells.values_mut() {
             list.clear();
         }
-        if players.len() <= Self::THRESHOLD {
+        for list in self.dense.iter_mut() {
+            list.clear();
+        }
+        self.dense_mode = false;
+        if total_players <= Self::THRESHOLD {
             self.active = false;
             return;
         }
         self.active = true;
-        for (idx, t) in players.iter().enumerate() {
-            self.by_uuid.insert(t.uuid, idx);
+        if players.is_empty() {
+            return;
+        }
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cz = i32::MAX;
+        let mut max_cz = i32::MIN;
+        for t in players {
             let cx = (t.pos.x.floor() as i32) >> 4;
             let cz = (t.pos.z.floor() as i32) >> 4;
-            self.cells.entry((cx, cz)).or_default().push(idx);
+            min_cx = min_cx.min(cx);
+            max_cx = max_cx.max(cx);
+            min_cz = min_cz.min(cz);
+            max_cz = max_cz.max(cz);
+        }
+        let width = i64::from(max_cx) - i64::from(min_cx) + 1;
+        let height = i64::from(max_cz) - i64::from(min_cz) + 1;
+        if width > 0 && height > 0 && width * height <= Self::DENSE_MAX_CELLS as i64 {
+            self.dense_mode = true;
+            self.min_cx = min_cx;
+            self.min_cz = min_cz;
+            self.width = width as i32;
+            self.height = height as i32;
+            let count = (width * height) as usize;
+            if self.dense.len() < count {
+                self.dense.resize_with(count, Vec::new);
+            }
+            let width = self.width as usize;
+            for (idx, t) in players.iter().enumerate() {
+                self.by_uuid.insert(t.uuid, idx);
+                let cx = (t.pos.x.floor() as i32) >> 4;
+                let cz = (t.pos.z.floor() as i32) >> 4;
+                let ci = (cz - min_cz) as usize * width + (cx - min_cx) as usize;
+                self.dense[ci].push(idx);
+            }
+        } else {
+            for (idx, t) in players.iter().enumerate() {
+                self.by_uuid.insert(t.uuid, idx);
+                let cx = (t.pos.x.floor() as i32) >> 4;
+                let cz = (t.pos.z.floor() as i32) >> 4;
+                self.cells.entry((cx, cz)).or_default().push(idx);
+            }
+        }
+    }
+
+    #[inline]
+    fn cell_indices(&self, cx: i32, cz: i32) -> Option<&[usize]> {
+        if self.dense_mode {
+            let dx = cx.checked_sub(self.min_cx)?;
+            let dz = cz.checked_sub(self.min_cz)?;
+            if dx < 0 || dz < 0 || dx >= self.width || dz >= self.height {
+                return None;
+            }
+            let list = &self.dense[(dz as usize) * (self.width as usize) + dx as usize];
+            (!list.is_empty()).then_some(list.as_slice())
+        } else {
+            self.cells.get(&(cx, cz)).map(Vec::as_slice)
         }
     }
 
@@ -1057,8 +1122,8 @@ impl TargetGrid {
         pos: Vec3,
         range: f64,
     ) -> Option<&'a Target> {
-        if !self.active {
-            return select_target(players, current, pos, range);
+        if !self.active || self.by_uuid.is_empty() {
+            return None;
         }
         if let Some(uuid) = current
             && let Some(&idx) = self.by_uuid.get(&uuid)
@@ -1074,7 +1139,7 @@ impl TargetGrid {
         let mut best: Option<(f64, &'a Target)> = None;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
-                let Some(indices) = self.cells.get(&(cx, cz)) else {
+                let Some(indices) = self.cell_indices(cx, cz) else {
                     continue;
                 };
                 for &idx in indices {
@@ -1099,6 +1164,9 @@ impl TargetGrid {
         eye_height: f64,
         max_distance: f64,
     ) -> Option<(f32, f32)> {
+        if self.by_uuid.is_empty() {
+            return None;
+        }
         let eye = pos.y + eye_height;
         let max_sq = max_distance * max_distance;
         let min_cx = ((pos.x - max_distance).floor() as i32) >> 4;
@@ -1108,7 +1176,7 @@ impl TargetGrid {
         let mut best: Option<(f64, Vec3)> = None;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
-                let Some(indices) = self.cells.get(&(cx, cz)) else {
+                let Some(indices) = self.cell_indices(cx, cz) else {
                     continue;
                 };
                 for &idx in indices {
@@ -1133,6 +1201,9 @@ impl TargetGrid {
     /// Fast-paths when any player is within the 32-block safe radius so dense worlds skip
     /// scanning distant chunks.
     fn nearest_despawn_dist_sqr(&self, players: &[Target], pos: Vec3) -> f64 {
+        if self.by_uuid.is_empty() {
+            return f64::INFINITY;
+        }
         const SAFE_R: f64 = 32.0;
         const SAFE_R_SQ: f64 = SAFE_R * SAFE_R;
         const MAX_R: f64 = 128.0;
@@ -1143,7 +1214,7 @@ impl TargetGrid {
         let max_cz = ((pos.z + SAFE_R).floor() as i32) >> 4;
         for cx in min_cx..=max_cx {
             for cz in min_cz..=max_cz {
-                let Some(indices) = self.cells.get(&(cx, cz)) else {
+                let Some(indices) = self.cell_indices(cx, cz) else {
                     continue;
                 };
                 for &idx in indices {
@@ -1161,6 +1232,21 @@ impl TargetGrid {
                 }
             }
         }
+        // No player within the safe radius. A linear scan is cheaper than probing the ~260
+        // remaining grid cells for typical player counts; keep the grid for very large servers.
+        if players.len() <= 1024 {
+            for target in players {
+                let p = target.pos;
+                let dx = p.x - pos.x;
+                let dy = p.y - pos.y;
+                let dz = p.z - pos.z;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best {
+                    best = d2;
+                }
+            }
+            return best;
+        }
         let min_cx2 = ((pos.x - MAX_R).floor() as i32) >> 4;
         let max_cx2 = ((pos.x + MAX_R).floor() as i32) >> 4;
         let min_cz2 = ((pos.z - MAX_R).floor() as i32) >> 4;
@@ -1170,7 +1256,7 @@ impl TargetGrid {
                 if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
                     continue;
                 }
-                let Some(indices) = self.cells.get(&(cx, cz)) else {
+                let Some(indices) = self.cell_indices(cx, cz) else {
                     continue;
                 };
                 for &idx in indices {
@@ -1367,6 +1453,7 @@ pub struct AiScratch {
     stare_candidates: Vec<crate::enderman::Candidate>,
     piglin_candidates: Vec<Target>,
     target_grid: TargetGrid,
+    all_target_grid: TargetGrid,
 }
 
 /// [`tick_with_owner_attacks_and_holders`] where `hard` is the Hard difficulty (skeletons shoot
@@ -1439,6 +1526,7 @@ pub fn tick_full_with_scratch(
         stare_candidates,
         piglin_candidates,
         target_grid,
+        all_target_grid,
     } = scratch;
     keys.clear();
     keys.extend_from_slice(store.keys());
@@ -1462,7 +1550,8 @@ pub fn tick_full_with_scratch(
         );
         hostile_scratch.as_slice()
     };
-    target_grid.rebuild(hostile_targets);
+    target_grid.rebuild(hostile_targets, players.len());
+    all_target_grid.rebuild(players, players.len());
     // One walk over the dense columns collects every animal and threat position the goals below
     // read; nothing has moved yet, so dense order is the order of `keys`.
     let mut has_sulfur_cube = false;
@@ -1503,8 +1592,8 @@ pub fn tick_full_with_scratch(
     stare_candidates.clear();
     piglin_candidates.clear();
     let look_at_player = |pos: Vec3, eye_height: f64| -> Option<(f32, f32)> {
-        if target_grid.active && untargetable.is_empty() {
-            target_grid.look_at_within(players, pos, eye_height, LOOK_DISTANCE)
+        if all_target_grid.active {
+            all_target_grid.look_at_within(players, pos, eye_height, LOOK_DISTANCE)
         } else {
             look_at(pos, eye_height, player_positions.as_slice())
         }
@@ -1541,9 +1630,9 @@ pub fn tick_full_with_scratch(
         }
         let events_start = events.len();
         let bbox = Some(store.bbox_at(dense));
-        let fluid_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, false));
+        let (fluid_depth, lava_depth) =
+            bbox.map_or((0.0, 0.0), |area| physics::fluid_heights(blocks, area));
         let in_water = fluid_depth > 0.0;
-        let lava_depth = bbox.map_or(0.0, |area| physics::fluid_height(blocks, area, true));
         let in_lava = lava_depth > 0.0;
         // Vanilla `Entity.baseTick`: water or rain extinguishes fire.
         if mob::state(store, key).is_some_and(|s| s.fire > 0)
@@ -2001,10 +2090,12 @@ pub fn tick_full_with_scratch(
                         kind.follow_range(),
                     )
                     .copied()
-                } else {
+                } else if target_grid.active {
                     target_grid
                         .select(hostile_targets, current, start, kind.follow_range())
                         .copied()
+                } else {
+                    select_target(hostile_targets, current, start, kind.follow_range()).copied()
                 };
                 // `Vex$VexCopyOwnerTargetGoal` (priority 2): attack whatever the summoning evoker
                 // targets, ahead of the nearest-player goal.
@@ -4999,8 +5090,8 @@ pub fn tick_full_with_scratch(
                 } else {
                     LOOK_DISTANCE
                 };
-                look = if target_grid.active && untargetable.is_empty() {
-                    target_grid.look_at_within(
+                look = if all_target_grid.active {
+                    all_target_grid.look_at_within(
                         players,
                         start,
                         f64::from(kind.props().eye_height),
@@ -5481,9 +5572,9 @@ pub fn tick_full_with_scratch(
         if can_despawn {
             if *peaceful {
                 mob::check_despawn_with_nearest_sqr(store, key, 0.0, true, rng);
-            } else if target_grid.active && untargetable.is_empty() {
+            } else if all_target_grid.active {
                 let at = store.pos(key).unwrap_or_default();
-                let nearest = target_grid.nearest_despawn_dist_sqr(players, at);
+                let nearest = all_target_grid.nearest_despawn_dist_sqr(players, at);
                 mob::check_despawn_with_nearest_sqr(store, key, nearest, false, rng);
             } else {
                 mob::check_despawn(store, key, player_positions.as_slice(), false, rng);

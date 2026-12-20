@@ -86,6 +86,8 @@ pub struct FluidTicks {
     /// Due ticks held back because their chunk was not block ticking, by chunk. Each entry
     /// keeps its `pending` slot (so it is not scheduled twice) but sits in no wheel or queue.
     parked: HashMap<(i32, i32), Vec<Position>, BuildHasherDefault<FluidFxHasher>>,
+    /// Ticking-set generation at the last parked-chunk scan.
+    unpark_generation: u64,
 }
 impl Default for FluidTicks {
     fn default() -> Self {
@@ -99,6 +101,7 @@ impl Default for FluidTicks {
             scratch: Vec::new(),
             rolls: 0,
             parked: HashMap::default(),
+            unpark_generation: u64::MAX,
         }
     }
 }
@@ -160,11 +163,13 @@ impl FluidTicks {
         self.parked.values().map(Vec::len).sum()
     }
     /// Re-queues the parked ticks of every chunk for which `ticking` now holds. Cost is one
-    /// call per parked chunk, not per tick.
-    pub fn unpark(&mut self, ticking: impl Fn(i32, i32) -> bool) {
-        if self.parked.is_empty() {
+    /// call per parked chunk, not per tick. `generation` identifies the ticking set: while it is
+    /// unchanged, a parked chunk cannot have become ticking, so the scan is skipped.
+    pub fn unpark(&mut self, generation: u64, ticking: impl Fn(i32, i32) -> bool) {
+        if self.parked.is_empty() || self.unpark_generation == generation {
             return;
         }
+        self.unpark_generation = generation;
         let ready: Vec<(i32, i32)> = self
             .parked
             .keys()
@@ -185,10 +190,12 @@ impl FluidTicks {
     pub fn advance(&mut self, world: &mut impl FluidWorld) {
         self.run_until(world, self.now.saturating_add(1));
     }
-    /// Advances `now` by one tick without touching `world` if no ticks are parked or due
-    /// in `now..=now+1`. Returns `true` when skipped.
-    pub fn advance_if_idle(&mut self) -> bool {
-        if !self.parked.is_empty() {
+    /// Advances `now` by one tick without touching `world` if no ticks are due in
+    /// `now..=now+1`. `parked_handled` is true when the caller has already re-queued any
+    /// parked ticks that became tickable, so remaining parked entries add no work this tick.
+    /// Returns `true` when skipped.
+    pub fn advance_if_idle(&mut self, parked_handled: bool) -> bool {
+        if !self.parked.is_empty() && !parked_handled {
             return false;
         }
         let t0 = self.now;

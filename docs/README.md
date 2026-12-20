@@ -3,6 +3,10 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
+  <a href="release-notes-v1.2.16.md"><b>v1.2.16 release notes</b></a> ·
+  <a href="perf/v1.2.16/README.md"><b>v1.2.16 perf note</b></a> ·
+  <a href="release-notes-v1.2.15.md"><b>v1.2.15 release notes</b></a> ·
+  <a href="perf/v1.2.15/README.md"><b>v1.2.15 perf note</b></a> ·
   <a href="perf/v1.2.14/README.md"><b>v1.2.14 benchmark report</b></a> ·
   <a href="BACKLOG.md">Open work queue</a> ·
   <a href="../README.md">README (EN)</a> ·
@@ -14,10 +18,13 @@
 
 # Documentation map
 
-Current as of **2026-12-19 (`v1.2.15`; latest full benchmark matrix is `v1.2.14`)**.
+Current as of **2026-12-20 (`v1.2.16`; latest full benchmark matrix is `v1.2.14`)**.
 
-Start with the [v1.2.14 benchmark report](perf/v1.2.14/README.md) for measured numbers,
-then use the tables below to find the document for a task. The only open work queue is
+Start with the [v1.2.16 release notes](release-notes-v1.2.16.md) and
+[v1.2.16 perf note](perf/v1.2.16/README.md) for the latest worldgen optimization release,
+then use the [v1.2.14 benchmark report](perf/v1.2.14/README.md) for the latest full measured
+matrix (the [v1.2.15 perf note](perf/v1.2.15/README.md) covers the previous focused release);
+use the tables below to find the document for a task. The only open work queue is
 [`BACKLOG.md`](BACKLOG.md).
 
 ## Architecture at a glance
@@ -36,6 +43,8 @@ then use the tables below to find the document for a task. The only open work qu
 
 | Document | What it covers |
 |---|---|
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **v1.2.16 perf note (2026-12-20).** Release-LTO worldgen rerun: terrain 1.46–1.48 ms/ch, `worldgen_1t` steady-state 89–91 cps at 1 thread / 506–512 cps at 12 threads, unchanged hashes, climate A/B note. No new full 13-scenario bot matrix. |
+| [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 perf note (2026-12-19): CI fix and tick/worldgen micro-optimizations; single-host `release-dev` profile runs, no full release-binary matrix. |
 | [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | **Latest full matrix (2026-12-18).** 800 bots view 10: 8.17 ms avg / 16.77 ms p99, 934 MiB peak RSS. 1,000 bots view 2: 4.37 ms / 1,048 MiB. Worldgen 351.3 cps at 12 threads (1 thread 55.6); terrain 2.27 ms/chunk. Detailed 1–12 thread and per-dimension worldgen, 13-scenario bot matrix, charts, tick stages, comparison with Paper/Folia/Purpur/Leaf, raw logs and `metrics.json`. |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | v1.2.13 baseline that v1.2.14 compares against. |
 | [`../README.md`](../README.md) · [`../README.ko.md`](../README.ko.md) | Project overview: key results, quick start, highlights, architecture, vanilla parity, crate map. |
@@ -46,12 +55,13 @@ then use the tables below to find the document for a task. The only open work qu
 ## Release notes
 
 Only some releases have standalone notes. For `v1.2.6`–`v1.2.13` there are no separate
-notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.15` and `v1.2.14` have standalone
-notes in [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
+notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.16`, `v1.2.15` and `v1.2.14` have standalone
+notes in [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
 
 | Release | Notes |
 |---|---|
-| [v1.2.15](release-notes-v1.2.15.md) | **Latest standalone release notes.** CI zombie XP test fix, tick-path and worldgen micro-optimizations, release-dev measurements and verification. |
+| [v1.2.16](release-notes-v1.2.16.md) | **Latest standalone release notes.** Dense feature tiles, fused ore-vein tables, memoized density bounds/structure starts, batched climate/noise lookups, tick/entity/fluid tightening, release-LTO worldgen benchmarks and verification. |
+| [v1.2.15](release-notes-v1.2.15.md) | CI zombie XP test fix, tick-path and worldgen micro-optimizations, release-dev measurements and verification. |
 | [v1.2.14](release-notes-v1.2.14.md) | Waves 47–59: 800-bot tick/RSS cuts, worldgen ~2×, detailed benchmarks and comparison with Bukkit-family servers. |
 | [v1.2.5](release-notes-v1.2.5.md) | Earlier standalone release notes. |
 | [v1.2.4](release-notes-v1.2.4.md) | Batched fluid/gravity writes, viewer-major entity tracker, new outbound queue, waypoint pre-encoding, streaming chunk save, faster light engine and worldgen ore shortcuts; parity and RCON/console fixes. |
@@ -70,7 +80,9 @@ notes in [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-no
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | 13-scenario matrix, join/RSS/CPU charts, tick stages, 1–12 thread and per-dimension worldgen, terrain hash, Bukkit-family comparison, raw logs and `metrics.json`. |
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **Latest release-LTO worldgen rerun (2026-12-20).** Terrain 1.46–1.48 ms/ch, `worldgen_1t` 89–91 cps at 1 thread / 506–512 cps at 12 threads, unchanged hashes, climate A/B note; no full bot matrix rerun. |
+| [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused-release perf note: CI fix, tick/worldgen micro-optimizations, `release-dev` profile measurements, unchanged terrain hash; no full release-binary matrix rerun. |
+| [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | **Latest full matrix.** 13-scenario matrix, join/RSS/CPU charts, tick stages, 1–12 thread and per-dimension worldgen, terrain hash, Bukkit-family comparison, raw logs and `metrics.json`. |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | Previous v1.2.13 matrix and post-release Wave 47 notes. |
 | [`perf/v1.2.12/README.md`](perf/v1.2.12/README.md) · [`perf/v1.2.10/README.md`](perf/v1.2.10/README.md) · [`perf/v1.2.9/README.md`](perf/v1.2.9/README.md) · [`perf/v1.2.5/README.md`](perf/v1.2.5/README.md) | 1.2.5–1.2.12 reports. |
 | [`perf/v1.2.4/README.md`](perf/v1.2.4/README.md) | 1.2.4 rerun with worldgen scaling and terrain hash; storage, SLP and pregen carried over. |

@@ -1114,17 +1114,103 @@ fn random_pos(
     (y > min_y).then_some([x, y, z])
 }
 
+/// Per-chunk player lists for large groups of players, so distance queries only visit players
+/// in nearby chunks instead of scanning the whole region roster per candidate.
+struct PlayerCells {
+    min_cx: i32,
+    min_cz: i32,
+    w: i32,
+    h: i32,
+    head: Vec<u32>,
+    next: Vec<u32>,
+}
+
+impl PlayerCells {
+    fn new(players: &[Vec3]) -> Option<Self> {
+        if players.len() <= 24 {
+            return None;
+        }
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cz = i32::MAX;
+        let mut max_cz = i32::MIN;
+        for p in players {
+            let cx = (p.x.floor() as i32) >> 4;
+            let cz = (p.z.floor() as i32) >> 4;
+            min_cx = min_cx.min(cx);
+            max_cx = max_cx.max(cx);
+            min_cz = min_cz.min(cz);
+            max_cz = max_cz.max(cz);
+        }
+        let w = i64::from(max_cx - min_cx) + 1;
+        let h = i64::from(max_cz - min_cz) + 1;
+        if w * h > 65_536 {
+            return None;
+        }
+        let mut head = vec![u32::MAX; (w * h) as usize];
+        let mut next = vec![u32::MAX; players.len()];
+        for (i, p) in players.iter().enumerate() {
+            let cx = (p.x.floor() as i32) >> 4;
+            let cz = (p.z.floor() as i32) >> 4;
+            let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
+            next[i] = head[cell];
+            head[cell] = i as u32;
+        }
+        Some(Self {
+            min_cx,
+            min_cz,
+            w: w as i32,
+            h: h as i32,
+            head,
+            next,
+        })
+    }
+
+    /// Whether any player is within `radius_chunks` chunks of `(x, y, z)` and at most `limit`
+    /// blocks away (squared distance, inclusive).
+    fn any_within(
+        &self,
+        players: &[Vec3],
+        x: f64,
+        y: f64,
+        z: f64,
+        limit: f64,
+        radius_chunks: i32,
+    ) -> bool {
+        let cx = (x.floor() as i32) >> 4;
+        let cz = (z.floor() as i32) >> 4;
+        let min_gx = (cx - radius_chunks - self.min_cx).max(0);
+        let max_gx = (cx + radius_chunks - self.min_cx).min(self.w - 1);
+        let min_gz = (cz - radius_chunks - self.min_cz).max(0);
+        let max_gz = (cz + radius_chunks - self.min_cz).min(self.h - 1);
+        if min_gx > max_gx || min_gz > max_gz {
+            return false;
+        }
+        let w = self.w as usize;
+        for gz in min_gz..=max_gz {
+            let row = gz as usize * w;
+            for gx in min_gx..=max_gx {
+                let mut idx = self.head[row + gx as usize];
+                while idx != u32::MAX {
+                    let p = players[idx as usize];
+                    let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+                    if dx * dx + dy * dy + dz * dz <= limit {
+                        return true;
+                    }
+                    idx = self.next[idx as usize];
+                }
+            }
+        }
+        false
+    }
+}
+
 struct Cycle<'a, E: SpawnEnv> {
     store: &'a EntityStore,
     env: &'a E,
     params: &'a PassParams<'a>,
     state: SpawnState,
-    player_min_cx: i32,
-    player_min_cz: i32,
-    player_cells_w: i32,
-    player_cells_h: i32,
-    player_head: Vec<u32>,
-    player_next: Vec<u32>,
+    player_cells: Option<PlayerCells>,
     out: Vec<EntityRecord>,
 }
 
@@ -1159,53 +1245,12 @@ pub fn spawn_pass(
         return Vec::new();
     }
     state.build_local(params.players, &by_chunk);
-    let mut player_min_cx = 0i32;
-    let mut player_min_cz = 0i32;
-    let mut player_cells_w = 0i32;
-    let mut player_cells_h = 0i32;
-    let mut player_head: Vec<u32> = Vec::new();
-    let mut player_next = vec![u32::MAX; params.players.len()];
-    if params.players.len() > 24 {
-        let mut min_cx = i32::MAX;
-        let mut max_cx = i32::MIN;
-        let mut min_cz = i32::MAX;
-        let mut max_cz = i32::MIN;
-        for p in params.players {
-            let cx = (p.x.floor() as i32) >> 4;
-            let cz = (p.z.floor() as i32) >> 4;
-            min_cx = min_cx.min(cx);
-            max_cx = max_cx.max(cx);
-            min_cz = min_cz.min(cz);
-            max_cz = max_cz.max(cz);
-        }
-        let w = i64::from(max_cx - min_cx) + 1;
-        let h = i64::from(max_cz - min_cz) + 1;
-        if w * h <= 65_536 {
-            player_min_cx = min_cx;
-            player_min_cz = min_cz;
-            player_cells_w = w as i32;
-            player_cells_h = h as i32;
-            player_head = vec![u32::MAX; (w * h) as usize];
-            for (i, p) in params.players.iter().enumerate() {
-                let cx = (p.x.floor() as i32) >> 4;
-                let cz = (p.z.floor() as i32) >> 4;
-                let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
-                player_next[i] = player_head[cell];
-                player_head[cell] = i as u32;
-            }
-        }
-    }
     let mut cycle = Cycle {
         store,
         env,
         params,
         state,
-        player_min_cx,
-        player_min_cz,
-        player_cells_w,
-        player_cells_h,
-        player_head,
-        player_next,
+        player_cells: PlayerCells::new(params.players),
         out: Vec::new(),
     };
     for &(cx, cz) in params.chunks {
@@ -1233,43 +1278,13 @@ impl<E: SpawnEnv> Cycle<'_, E> {
         if players.is_empty() {
             return false;
         }
-        if self.player_head.is_empty() {
-            return players.iter().any(|p| {
-                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
-                dx * dx + dy * dy + dz * dz <= MIN_DISTANCE_SQ
-            });
+        if let Some(cells) = &self.player_cells {
+            return cells.any_within(players, x, y, z, MIN_DISTANCE_SQ, 2);
         }
-        let cx = (x.floor() as i32) >> 4;
-        let cz = (z.floor() as i32) >> 4;
-        let w = self.player_cells_w as usize;
-        let h = self.player_cells_h;
-        for r in 0i32..=2 {
-            for dx in -r..=r {
-                let gx = cx + dx - self.player_min_cx;
-                if gx < 0 || gx >= self.player_cells_w {
-                    continue;
-                }
-                for dz in -r..=r {
-                    if dx.abs() != r && dz.abs() != r {
-                        continue;
-                    }
-                    let gz = cz + dz - self.player_min_cz;
-                    if gz < 0 || gz >= h {
-                        continue;
-                    }
-                    let mut idx = self.player_head[gz as usize * w + gx as usize];
-                    while idx != u32::MAX {
-                        let p = players[idx as usize];
-                        let (ddx, ddy, ddz) = (p.x - x, p.y - y, p.z - z);
-                        if ddx * ddx + ddy * ddy + ddz * ddz <= MIN_DISTANCE_SQ {
-                            return true;
-                        }
-                        idx = self.player_next[idx as usize];
-                    }
-                }
-            }
-        }
-        false
+        players.iter().any(|p| {
+            let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+            dx * dx + dy * dy + dz * dz <= MIN_DISTANCE_SQ
+        })
     }
 
     /// Whether any player is within the category's despawn distance (inclusive) of a position.
@@ -1278,7 +1293,12 @@ impl<E: SpawnEnv> Cycle<'_, E> {
     /// inside the radius (at hundreds of players that full scan dominated the spawn pass).
     fn player_within_despawn(&self, x: f64, y: f64, z: f64, despawn: f64) -> bool {
         let limit = despawn * despawn;
-        self.params.players.iter().any(|p| {
+        let players = self.params.players;
+        if let Some(cells) = &self.player_cells {
+            let radius_chunks = (despawn / 16.0).ceil() as i32;
+            return cells.any_within(players, x, y, z, limit, radius_chunks);
+        }
+        players.iter().any(|p| {
             let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
             dx * dx + dy * dy + dz * dz <= limit
         })
@@ -1675,6 +1695,35 @@ mod tests {
             .into_iter()
             .filter(|k| category_of(*k) == Some(category))
             .count()
+    }
+
+    #[test]
+    fn player_cells_match_the_linear_distance_scan() {
+        let players: Vec<Vec3> = (0..40)
+            .map(|i| {
+                Vec3::new(
+                    f64::from((i * 37 % 211) - 100) + 0.5,
+                    64.0 + f64::from(i % 5),
+                    f64::from((i * 53 % 211) - 100) + 0.5,
+                )
+            })
+            .collect();
+        assert!(PlayerCells::new(&players[..24]).is_none());
+        let cells = PlayerCells::new(&players).expect("40 players build a chunk grid");
+        for (x, y, z) in [
+            (0.5, 64.0, 0.5),
+            (-87.5, 63.0, 64.5),
+            (120.5, 70.0, -80.5),
+            (-200.5, 64.0, -200.5),
+            (28.5, 65.0, 17.5),
+        ] {
+            let grid = cells.any_within(&players, x, y, z, MIN_DISTANCE_SQ, 2);
+            let linear = players.iter().any(|p| {
+                let (dx, dy, dz) = (p.x - x, p.y - y, p.z - z);
+                dx * dx + dy * dy + dz * dz <= MIN_DISTANCE_SQ
+            });
+            assert_eq!(grid, linear, "at {x},{y},{z}");
+        }
     }
 
     #[test]

@@ -19,17 +19,41 @@ fn cache() -> &'static Cache {
     CACHE.get_or_init(Cache::default)
 }
 
-fn tag_file(kind: &str, name: &str) -> Option<serde_json::Value> {
+fn tags_root(kind: &str) -> std::path::PathBuf {
+    static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+            .join("data/minecraft/tags")
+    })
+    .join(kind)
+}
+
+fn tag_file(kind: &str, name: &str) -> Option<std::sync::Arc<serde_json::Value>> {
     if name.contains("..") {
         return None;
     }
-    let path = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft/tags")
-        .join(kind)
-        .join(format!("{name}.json"));
-    std::fs::read_to_string(path)
+    type JsonCache = RwLock<HashMap<(String, String), Option<std::sync::Arc<serde_json::Value>>>>;
+    static CACHE: OnceLock<JsonCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(JsonCache::default);
+    let key = (kind.to_owned(), name.to_owned());
+    if let Some(hit) = cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let path = tags_root(kind).join(format!("{name}.json"));
+    let parsed = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
+        .map(std::sync::Arc::new);
+    cache
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key, parsed.clone());
+    parsed
 }
 
 fn expand(kind: &str, name: &str, depth: u8, out: &mut HashSet<String>) -> bool {

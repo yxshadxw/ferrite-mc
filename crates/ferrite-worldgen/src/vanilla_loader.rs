@@ -323,6 +323,7 @@ pub fn load_dimension_generator(
         seed,
         noises,
         cache_count: next_cache_id,
+        column_cache_id: crate::chunk_gen::next_column_cache_id(),
         settings: NoiseGeneratorSettings {
             dimension,
             min_y,

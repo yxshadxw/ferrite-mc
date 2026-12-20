@@ -181,28 +181,52 @@ impl ClimateSampler {
         cache: &mut EvalCache,
         include_depth: bool,
     ) -> [[f32; 6]; 16] {
-        let mut t = [0.0f64; 16];
-        let mut h = [0.0f64; 16];
-        let mut c = [0.0f64; 16];
-        let mut e = [0.0f64; 16];
-        let mut d = [0.0f64; 16];
-        let mut w = [0.0f64; 16];
+        let mut out = [[0.0f32; 6]; 16];
+        self.sample_batch_2d_cached_n(xs, y, zs, noises, cache, include_depth, &mut out);
+        out
+    }
+
+    /// Evaluates up to 32 `(x, z)` columns at fixed `y` in batched SIMD passes (one per
+    /// channel). Bit-identical to calling [`Self::sample_2d_channels_cached`] per column.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_batch_2d_cached_n(
+        &self,
+        xs: &[i32],
+        y: i32,
+        zs: &[i32],
+        noises: &NoiseMap,
+        cache: &mut EvalCache,
+        include_depth: bool,
+        out: &mut [[f32; 6]],
+    ) {
+        let len = xs.len();
+        debug_assert_eq!(len, zs.len());
+        debug_assert_eq!(len, out.len());
+        debug_assert!(len <= 32);
+        if len == 0 {
+            return;
+        }
+        let mut t = [0.0f64; 32];
+        let mut h = [0.0f64; 32];
+        let mut c = [0.0f64; 32];
+        let mut e = [0.0f64; 32];
+        let mut d = [0.0f64; 32];
+        let mut w = [0.0f64; 32];
         self.temperature
-            .compute_batch_xz(xs, y, zs, noises, cache, &mut t);
+            .compute_batch_xz(xs, y, zs, noises, cache, &mut t[..len]);
         self.humidity
-            .compute_batch_xz(xs, y, zs, noises, cache, &mut h);
+            .compute_batch_xz(xs, y, zs, noises, cache, &mut h[..len]);
         self.continentalness
-            .compute_batch_xz(xs, y, zs, noises, cache, &mut c);
+            .compute_batch_xz(xs, y, zs, noises, cache, &mut c[..len]);
         self.erosion
-            .compute_batch_xz(xs, y, zs, noises, cache, &mut e);
+            .compute_batch_xz(xs, y, zs, noises, cache, &mut e[..len]);
         if include_depth {
             self.depth
-                .compute_batch_xz(xs, y, zs, noises, cache, &mut d);
+                .compute_batch_xz(xs, y, zs, noises, cache, &mut d[..len]);
         }
         self.weirdness
-            .compute_batch_xz(xs, y, zs, noises, cache, &mut w);
-        let mut out = [[0.0f32; 6]; 16];
-        for i in 0..16 {
+            .compute_batch_xz(xs, y, zs, noises, cache, &mut w[..len]);
+        for i in 0..len {
             out[i] = [
                 t[i] as f32,
                 h[i] as f32,
@@ -212,7 +236,6 @@ impl ClimateSampler {
                 w[i] as f32,
             ];
         }
-        out
     }
 
     /// Evaluates `depth` at `ctx` and combines it with precomputed 2D channels.

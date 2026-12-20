@@ -8888,6 +8888,47 @@ impl Region {
                         }
                         continue;
                     }
+                    // With no open cell in this section's palette, only bottom-layer cells
+                    // above an open cell below can be woken; skip the 4096-cell scan.
+                    let water_open_inside = water_active
+                        && palette
+                            .iter()
+                            .any(|&n| open_for(n, ferrite_fluid::FluidKind::Water));
+                    let lava_open_inside = lava_active
+                        && palette
+                            .iter()
+                            .any(|&n| open_for(n, ferrite_fluid::FluidKind::Lava));
+                    if !water_open_inside && !lava_open_inside {
+                        if index > 0 {
+                            let base = min + index as i32 * 16;
+                            let blocks = section.blocks();
+                            let below = sections[index - 1].blocks();
+                            for idx in 0..256usize {
+                                let Some(state) = blocks.get(idx) else {
+                                    continue;
+                                };
+                                let kind = if water_active && Some(state) == water_source {
+                                    Some(ferrite_fluid::FluidKind::Water)
+                                } else if lava_active && Some(state) == lava_source {
+                                    Some(ferrite_fluid::FluidKind::Lava)
+                                } else {
+                                    None
+                                };
+                                if let Some(kind) = kind
+                                    && below
+                                        .get((15 << 8) | idx)
+                                        .is_some_and(|s| open_for(s, kind))
+                                {
+                                    out.push((
+                                        chunk.0 * 16 + (idx & 15) as i32,
+                                        base,
+                                        chunk.1 * 16 + (idx >> 4) as i32,
+                                    ));
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     let base = min + index as i32 * 16;
                     let blocks = section.blocks();
                     let below_blocks = if index > 0 {
@@ -9657,14 +9698,16 @@ impl Region {
         water_conversion: bool,
         lava_conversion: bool,
     ) {
-        if self.updates.is_empty() && self.fluid_ticks.advance_if_idle() {
-            return;
-        }
         // Ticks parked in a chunk that was frozen run again once a player is close enough.
+        // The unpark scan is skipped while the ticking sets are unchanged.
         {
             let ticking = &self.ticking;
-            self.fluid_ticks
-                .unpark(|cx, cz| ticking.block_ticking(ChunkPos(cx, cz)));
+            self.fluid_ticks.unpark(ticking.generation(), |cx, cz| {
+                ticking.block_ticking(ChunkPos(cx, cz))
+            });
+        }
+        if self.updates.is_empty() && self.fluid_ticks.advance_if_idle(true) {
+            return;
         }
         let mut world = super::fluid::RegionFluidWorld::with_source_rules(
             source,
