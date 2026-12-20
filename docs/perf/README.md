@@ -1,14 +1,15 @@
 # Performance benchmark reports
 
-> **Latest full report: [`v1.2.16/README.md`](v1.2.16/README.md) (2026-12-20).** All v1.2.16
+> **Latest full report: [`v1.2.17/README.md`](v1.2.17/README.md) (2026-12-20).** All v1.2.17
 > bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix
-> (800/view 10: 7.68 ms avg / 13.60 ms p99, 903 MiB peak RSS; 1,000/view 2: 4.20 ms / 903 MiB; join p99 18.7 / 19.9 ms),
-> Overworld worldgen 100.7 cps at 1T and 617.6 cps at 12T (Nether 861.7, End 3,906.9 cps),
-> terrain median 1.478 ms/ch (5 runs, hash `7f1092f91dd440a0`), plus same-host external
+> (800/view 10: 7.83 ms avg / 14.50 ms p99, 870.5 MiB peak RSS; 1,000/view 2: 4.46 ms / 9.54 ms / 861 MiB; join p99 18.2 / 19.0 ms),
+> Overworld worldgen 101.3 cps at 1T and 614.0 cps at 12T (Nether 890.3, End 4,030.0 cps),
+> terrain median 1.456 ms/ch (5 runs, hash `7f1092f91dd440a0`), plus same-host external
 > comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3 at 100 and 400 bots.
 > Charts, raw logs and `metrics.json` are in this folder.
 >
-> **Archives (reference links only):** [`v1.2.15`](v1.2.15/README.md),
+> **Archives (reference links only):** [`v1.2.16`](v1.2.16/README.md),
+> [`v1.2.15`](v1.2.15/README.md),
 > [`v1.2.14`](v1.2.14/README.md), [`v1.2.13`](v1.2.13/README.md), [`v1.2.12`](v1.2.12/README.md),
 > [`v1.2.9`](v1.2.9/README.md), [`v1.2.2`](v1.2.2/README.md), [`v1.2.1`](v1.2.1/README.md),
 > [`v1.2.0`](v1.2.0/README.md), [`v1.1.4`](v1.1.4/README.md), [`v1.1.3`](v1.1.3/README.md),
@@ -16,7 +17,7 @@
 > [locator-bar A/B](2026-12-07/README.md), [`2026-12-06`](2026-12-06/README.md),
 > [`2026-12-06-extreme`](2026-12-06-extreme/README.md) and the
 > [2026-12-01 five-way snapshot](2026-12-01/README.md). The old command examples and tables below
-> are kept as historical archive material and are not current v1.2.16 results.
+> are kept as historical archive material and are not current v1.2.17 results.
 
 Machine: Linux 7.0 x86_64, Intel Xeon Platinum 8358 (12 logical CPUs), 62 GiB RAM.
 Server and bots share one process (`examples/bots.rs`), so CPU and RSS include the 800 bot
