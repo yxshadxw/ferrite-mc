@@ -9,17 +9,17 @@
     || localStorage.getItem("ferrite-bench-hub")
     || "https://ferrite.yxshadxw.dev";
 
-  // Official Ferrite Xeon 8358 (12 vCPU) v1.2.16 reference baselines.
+  // Official Ferrite Xeon 8358 (12 vCPU) v1.2.17 reference baselines.
   const PRESETS = {
     quick10:    { label: "50 Superflat · 빠른 점검", bots: 50, worldMode: "superflat", serverView: 2, clientView: 6, walkSecs: 8, staggerMs: 1, sendQueueMb: 16, still: false, forceload: false, ref: null },
-    quick100:   { label: "100 Superflat",        bots: 100,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 0.339, p99: 1.078, rss: 139.2, joinP50: 1.792, joinP99: 3.3, max: 8.338, throughput: 2.19, cpu: 31.8 } },
-    std400:     { label: "400 Superflat",        bots: 400,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 1.062, p99: 6.513, rss: 268.4, joinP50: 1.931, joinP99: 6.789, max: 11.251, throughput: 33.19, cpu: 380.0 } },
-    fix400v6:   { label: "400 Fixture · View 6", bots: 400,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.02, p99: 12.689, rss: 512.0, joinP50: 2.022, joinP99: 11.88, max: 28.999, throughput: 50.49, cpu: 466.6 } },
-    fix800v6:   { label: "800 Fixture · View 6", bots: 800,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 5.277, p99: 10.998, rss: 929.5, joinP50: 2.131, joinP99: 16.27, max: 28.819, throughput: 65.37, cpu: 713.5 } },
-    fix800v10:  { label: "800 Fixture · View 10",bots: 800,  worldMode: "fixture",   serverView: 10, clientView: 10, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 7.678, p99: 13.601, rss: 902.1, joinP50: 2.245, joinP99: 18.725, max: 31.838, throughput: 72.51, cpu: 730.5 } },
-    fix1000v2:  { label: "1,000 Fixture · View 2",bots: 1000,worldMode: "fixture",   serverView: 2,  clientView: 2,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.204, p99: 9.396, rss: 786.5, joinP50: 2.437, joinP99: 19.902, max: 20.681, throughput: 41.97, cpu: 670.7 } },
+    quick100:   { label: "100 Superflat",        bots: 100,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 0.353, p99: 1.196, rss: 140.2, joinP50: 1.901, joinP99: 3.269, max: 8.546, throughput: 2.19, cpu: 31.1 } },
+    std400:     { label: "400 Superflat",        bots: 400,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 1.183, p99: 7.13, rss: 272.5, joinP50: 1.944, joinP99: 6.591, max: 25.527, throughput: 33.17, cpu: 392.8 } },
+    fix400v6:   { label: "400 Fixture · View 6", bots: 400,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.051, p99: 12.52, rss: 503.8, joinP50: 2.083, joinP99: 9.239, max: 23.816, throughput: 50.66, cpu: 494.9 } },
+    fix800v6:   { label: "800 Fixture · View 6", bots: 800,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 5.476, p99: 10.765, rss: 956.7, joinP50: 2.154, joinP99: 16.048, max: 26.177, throughput: 63.24, cpu: 714.9 } },
+    fix800v10:  { label: "800 Fixture · View 10",bots: 800,  worldMode: "fixture",   serverView: 10, clientView: 10, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 7.831, p99: 14.499, rss: 862.3, joinP50: 2.186, joinP99: 18.236, max: 34.152, throughput: 71.35, cpu: 734.6 } },
+    fix1000v2:  { label: "1,000 Fixture · View 2",bots: 1000,worldMode: "fixture",   serverView: 2,  clientView: 2,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.46, p99: 9.535, rss: 821.8, joinP50: 2.379, joinP99: 19.002, max: 35.68, throughput: 40.69, cpu: 670.7 } },
     storm800:   { label: "800 Join Storm (1ms)", bots: 800,  worldMode: "fixture",   serverView: 2,  clientView: 2,  walkSecs: 30, staggerMs: 1, sendQueueMb: 16, still: false, forceload: false, ref: null },
-    fix200v16:  { label: "200 Fixture · View 16",bots: 200,  worldMode: "fixture",   serverView: 16, clientView: 16, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.912, p99: 8.715, rss: 456.7, joinP50: 2.969, joinP99: 21.392, max: 19.197, throughput: 39.1, cpu: 320.8 } },
+    fix200v16:  { label: "200 Fixture · View 16",bots: 200,  worldMode: "fixture",   serverView: 16, clientView: 16, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 5.029, p99: 9.028, rss: 467.9, joinP50: 2.816, joinP99: 15.561, max: 19.056, throughput: 39.15, cpu: 320.1 } },
   };
 
   // Granular scenarios. Any number can be queued; each runs in its own child
@@ -66,27 +66,27 @@
       presetQuick10Title: "50 Superflat · 빠른 점검",
       presetQuick10Desc: "약 10초 · 실제 월드 없이 동작 확인",
       presetQuick100Title: "100 Superflat",
-      presetQuick100Desc: "기본 · view 2 · 공식 0.34 ms",
+      presetQuick100Desc: "기본 · view 2 · 공식 0.35 ms",
       presetStd400Title: "400 Superflat",
-      presetStd400Desc: "기본 · view 2 · 공식 1.06 ms",
+      presetStd400Desc: "기본 · view 2 · 공식 1.18 ms",
       presetFix400v6Title: "400 Fixture · View 6",
-      presetFix400v6Desc: "기본 · 실제 월드 · 공식 4.02 ms",
+      presetFix400v6Desc: "기본 · 실제 월드 · 공식 4.05 ms",
       presetFix800v6Title: "800 Fixture · View 6",
-      presetFix800v6Desc: "기본 · 고부하 · 공식 5.28 ms",
+      presetFix800v6Desc: "기본 · 고부하 · 공식 5.48 ms",
       presetFix800v10Title: "800 Fixture · View 10",
-      presetFix800v10Desc: "극한 · 공식 7.68 ms",
+      presetFix800v10Desc: "극한 · 공식 7.83 ms",
       presetFix1000v2Title: "1,000 Fixture · View 2",
-      presetFix1000v2Desc: "대규모 · 공식 4.20 ms",
+      presetFix1000v2Desc: "대규모 · 공식 4.46 ms",
       presetStorm800Title: "800 Join Storm",
       presetStorm800Desc: "1 ms 폭주 · 800봇보다 가혹한 접속",
       presetFix200v16Title: "200 Fixture · View 16",
-      presetFix200v16Desc: "장거리 · 공식 4.91 ms",
+      presetFix200v16Desc: "장거리 · 공식 5.03 ms",
       worldPresetsTitle: "월드 프리셋", worldPresetsHint: "자주 쓰는 구성을 저장하고 한 번에 적용",
       saveWorldPreset: "현재 설정 저장", worldPresetNamePlaceholder: "프리셋 이름",
       itemsTitle: "세부 벤치 항목", itemsHint: "여러 항목을 선택해 연속 실행합니다",
       selectAllItems: "전체 선택", runSelectedItems: "선택 항목 실행",
       uploadHistory: "기록 업로드", refreshRanking: "랭킹 새로고침",
-      rankingTitle: "글로벌 랭킹", rankingMetaInitial: "공식 v1.2.16 기준",
+      rankingTitle: "글로벌 랭킹", rankingMetaInitial: "공식 v1.2.17 기준",
       copyJson: "JSON 복사", exportJson: "JSON 저장",
       paramsTitle: "상세 파라미터 설정", profilerTitle: "프로파일러 상세 (상위 틱 구간)",
       profilerEmpty: "상세 벤치 실행 완료 후 리전/글로벌 틱 구간별 소요 시간이 표시됩니다.",
@@ -121,27 +121,27 @@
       presetQuick10Title: "50 Superflat · Quick check",
       presetQuick10Desc: "~10 s · smoke test without a world",
       presetQuick100Title: "100 Superflat",
-      presetQuick100Desc: "Basic · view 2 · official 0.34 ms",
+      presetQuick100Desc: "Basic · view 2 · official 0.35 ms",
       presetStd400Title: "400 Superflat",
-      presetStd400Desc: "Basic · view 2 · official 1.06 ms",
+      presetStd400Desc: "Basic · view 2 · official 1.18 ms",
       presetFix400v6Title: "400 Fixture · View 6",
-      presetFix400v6Desc: "Basic · real world · official 4.02 ms",
+      presetFix400v6Desc: "Basic · real world · official 4.05 ms",
       presetFix800v6Title: "800 Fixture · View 6",
-      presetFix800v6Desc: "Basic · heavy load · official 5.28 ms",
+      presetFix800v6Desc: "Basic · heavy load · official 5.48 ms",
       presetFix800v10Title: "800 Fixture · View 10",
-      presetFix800v10Desc: "Extreme · official 7.68 ms",
+      presetFix800v10Desc: "Extreme · official 7.83 ms",
       presetFix1000v2Title: "1,000 Fixture · View 2",
-      presetFix1000v2Desc: "Large scale · official 4.20 ms",
+      presetFix1000v2Desc: "Large scale · official 4.46 ms",
       presetStorm800Title: "800 Join Storm",
       presetStorm800Desc: "1 ms burst · harsher than 800 bots",
       presetFix200v16Title: "200 Fixture · View 16",
-      presetFix200v16Desc: "Long range · official 4.91 ms",
+      presetFix200v16Desc: "Long range · official 5.03 ms",
       worldPresetsTitle: "World Presets", worldPresetsHint: "Save a configuration and apply it in one click",
       saveWorldPreset: "Save current config", worldPresetNamePlaceholder: "Preset name",
       itemsTitle: "Detailed Items", itemsHint: "Select items to run in sequence",
       selectAllItems: "Select all", runSelectedItems: "Run selected items",
       uploadHistory: "Upload Runs", refreshRanking: "Refresh Ranking",
-      rankingTitle: "Global Ranking", rankingMetaInitial: "Official v1.2.16 baseline",
+      rankingTitle: "Global Ranking", rankingMetaInitial: "Official v1.2.17 baseline",
       copyJson: "Copy JSON", exportJson: "Export JSON",
       paramsTitle: "Detailed Parameters", profilerTitle: "Profiler Breakdown (Top Tick Stages)",
       profilerEmpty: "Tick stage timings appear after a detailed run completes.",
@@ -175,7 +175,7 @@
   let logLines = [];
   let currentRun = null;
   let profilerStages = [];
-  let benchMeta = { version: "1.2.16", cpus: 0, hasFixtureWorld: true };
+  let benchMeta = { version: "1.2.17", cpus: 0, hasFixtureWorld: true };
   let selectedItems = new Set();
   let queue = [];
   let queueTotal = 0;
@@ -354,8 +354,8 @@
     const label = run?.presetLabel
       || (preset ? tr(preset.label, preset.label.replace(" · 빠른 점검", " · Quick check")) : "Custom");
     $("officialRefLabel").textContent = tr(
-      `기준: ${label} · Ferrite 공식 v1.2.16 (Xeon 8358 12vCPU)`,
-      `Baseline: ${label} · Ferrite official v1.2.16 (Xeon 8358 12vCPU)`
+      `기준: ${label} · Ferrite 공식 v1.2.17 (Xeon 8358 12vCPU)`,
+      `Baseline: ${label} · Ferrite official v1.2.17 (Xeon 8358 12vCPU)`
     );
     const avgCmp = setCompareMetric("barMineAvg", "barRefAvg", "valMineAvg", "valRefAvg", "cmpAvgDelta", run?.avgMspt, ref?.avg, "ms");
     setCompareMetric("barMineP99", "barRefP99", "valMineP99", "valRefP99", "cmpP99Delta", run?.p99Mspt, ref?.p99, "ms");

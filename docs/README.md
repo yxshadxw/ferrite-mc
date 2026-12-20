@@ -3,6 +3,8 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
+  <a href="release-notes-v1.2.17.md"><b>v1.2.17 release notes</b></a> ·
+  <a href="perf/v1.2.17/README.md"><b>v1.2.17 perf note</b></a> ·
   <a href="release-notes-v1.2.16.md"><b>v1.2.16 release notes</b></a> ·
   <a href="perf/v1.2.16/README.md"><b>v1.2.16 perf note</b></a> ·
   <a href="release-notes-v1.2.15.md"><b>v1.2.15 release notes</b></a> ·
@@ -18,10 +20,10 @@
 
 # Documentation map
 
-Current as of **2026-12-20 (`v1.2.16`; full benchmark matrix, worldgen and Bukkit-family comparison rerun for `v1.2.16`)**.
+Current as of **2026-12-20 (`v1.2.17`; full benchmark matrix, worldgen and Bukkit-family comparison rerun for `v1.2.17`)**.
 
-Start with the [v1.2.16 release notes](release-notes-v1.2.16.md) and
-[v1.2.16 performance report](perf/v1.2.16/README.md) for the latest full measured matrix
+Start with the [v1.2.17 release notes](release-notes-v1.2.17.md) and
+[v1.2.17 performance report](perf/v1.2.17/README.md) for the latest full measured matrix
 (13 bot scenarios, 1–12-thread worldgen and all dimensions, terrain hash, and same-host
 100/400-bot comparison against Paper, Folia, Purpur and Leaf). Earlier reports are archives;
 use the tables below to find the document for a task. The only open work queue is
@@ -43,7 +45,8 @@ use the tables below to find the document for a task. The only open work queue i
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **v1.2.16 full report (2026-12-20).** 13-scenario bot matrix (800/view 10: 7.68 ms avg / 13.60 ms p99, 903 MiB peak RSS; 1,000/view 2: 4.20 ms / 903 MiB; join p99 18.7 ms and 19.9 ms), worldgen 1–12T & dimensions (100.7 → 617.6 cps; Nether 861.7, End 3,906.9), terrain 1.48 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.17/README.md`](perf/v1.2.17/README.md) | **v1.2.17 full report (2026-12-20).** 13-scenario bot matrix (800/view 10: 7.83 ms avg / 14.50 ms p99, 870.5 MiB peak RSS; 1,000/view 2: 4.46 ms / 9.54 ms / 861 MiB; join p99 18.2 ms and 19.0 ms), worldgen 1–12T & dimensions (101.3 → 614.0 cps; Nether 890.3, End 4,030.0), terrain 1.46 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | v1.2.16 full report (archive, 2026-12-20): 13-scenario bot matrix (800/view 10: 7.68 ms / 13.60 ms, 903 MiB; 1,000/view 2: 4.20 ms / 903 MiB), worldgen 100.7 → 617.6 cps, terrain 1.48 ms/ch, external comparison. |
 | [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused perf note (archive, 2026-12-19). |
 | [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | Previous full matrix (2026-12-18), archived baseline with its own 13-scenario table, worldgen scaling and comparison sections. |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | v1.2.13 baseline that v1.2.14 compares against. |
@@ -55,12 +58,13 @@ use the tables below to find the document for a task. The only open work queue i
 ## Release notes
 
 Only some releases have standalone notes. For `v1.2.6`–`v1.2.13` there are no separate
-notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.16`, `v1.2.15` and `v1.2.14` have standalone
-notes in [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
+notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.17`, `v1.2.16`, `v1.2.15` and `v1.2.14` have standalone
+notes in [`release-notes-v1.2.17.md`](release-notes-v1.2.17.md), [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
 
 | Release | Notes |
 |---|---|
-| [v1.2.16](release-notes-v1.2.16.md) | **Latest standalone release notes.** Dense feature tiles, fused ore-vein tables, memoized density bounds/structure starts, batched climate/noise lookups, tick/entity/fluid tightening, release-LTO worldgen benchmarks and verification. |
+| [v1.2.17](release-notes-v1.2.17.md) | **Latest standalone release notes.** Crafting result and inventory sync fixes, fish air-tick fix, separate frozen `WORLD_SURFACE_WG` heightmaps, feature-terrain cache fix, locator source-frame cache, fresh release-LTO benchmarks and verification. |
+| [v1.2.16](release-notes-v1.2.16.md) | Dense feature tiles, fused ore-vein tables, memoized density bounds/structure starts, batched climate/noise lookups, tick/entity/fluid tightening, release-LTO worldgen benchmarks and verification. |
 | [v1.2.15](release-notes-v1.2.15.md) | CI zombie XP test fix, tick-path and worldgen micro-optimizations, release-dev measurements and verification. |
 | [v1.2.14](release-notes-v1.2.14.md) | Waves 47–59: 800-bot tick/RSS cuts, worldgen ~2×, detailed benchmarks and comparison with Bukkit-family servers. |
 | [v1.2.5](release-notes-v1.2.5.md) | Earlier standalone release notes. |
@@ -80,7 +84,8 @@ notes in [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | **Latest full report (2026-12-20).** 13-scenario bot matrix, 1–12-thread worldgen & dimensions, terrain 5-run median, Paper/Folia/Purpur/Leaf same-host 100/400-bot comparison, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.17/README.md`](perf/v1.2.17/README.md) | **Latest full report (2026-12-20).** 13-scenario bot matrix, 1–12-thread worldgen & dimensions, terrain 5-run median, Paper/Folia/Purpur/Leaf same-host 100/400-bot comparison, charts, raw logs and `metrics.json`. |
+| [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | v1.2.16 full report (archive, 2026-12-20). |
 | [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused-release perf note (archive). |
 | [`perf/v1.2.14/README.md`](perf/v1.2.14/README.md) | Previous full matrix (archive, 2026-12-18). |
 | [`perf/v1.2.13/README.md`](perf/v1.2.13/README.md) | Previous v1.2.13 matrix and post-release Wave 47 notes. |

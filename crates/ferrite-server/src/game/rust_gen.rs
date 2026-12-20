@@ -3746,11 +3746,6 @@ impl RustGenerator {
             .map_or("minecraft:plains", String::as_str)
     }
 
-    fn remember_terrain(&self, x: i32, z: i32, terrain: Arc<Terrain>) {
-        let slot = self.floors.slot((x, z));
-        let _ = slot.set(terrain);
-    }
-
     pub fn generator_for(&self, dimension: Dimension) -> &NoiseChunkGenerator {
         match dimension {
             Dimension::Overworld => &self.overworld,
@@ -4738,7 +4733,9 @@ impl ChunkGenerator for RustGenerator {
                     .as_ref()
                     .map_or(floors, |heights| heights.world_surface),
             );
-            self.remember_terrain(x, z, own_terrain.clone());
+            // The origin's frozen heightmaps live in `own_terrain`; the generator cache keeps
+            // the structured snapshot neighbours read (`terrain_of`), so generating this chunk
+            // must not replace it with the bare terrain-only copy.
             let host = shared_ore_host.as_ref().unwrap();
             host.seen.borrow_mut().insert((x, z), own_terrain);
             let ore_timer = stage::enter(Stage::Ores);
@@ -7196,6 +7193,14 @@ mod tests {
         );
         let own = g.generate(Dimension::Overworld, 38, 22).unwrap();
         let _ = own;
+        // The neighbour snapshot a later chunk's features read must keep the village's
+        // structure pieces: generation must not shrink the cached terrain to the bare copy.
+        let cached = g.terrain_of(38, 22);
+        assert_eq!(
+            cached.blocks, village.blocks,
+            "generation must keep the structured neighbour snapshot"
+        );
+        assert_eq!(cached.world_surface, village.world_surface);
         // Generating the village must not change its terrain-only worldgen heightmap.
         assert_eq!(
             g.terrain_of(38, 22).world_surface_wg,
