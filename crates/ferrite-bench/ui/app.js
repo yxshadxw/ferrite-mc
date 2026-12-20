@@ -9,17 +9,17 @@
     || localStorage.getItem("ferrite-bench-hub")
     || "https://ferrite.yxshadxw.dev";
 
-  // Official Ferrite Xeon 8358 (12 vCPU) v1.2.0 reference baselines.
+  // Official Ferrite Xeon 8358 (12 vCPU) v1.2.16 reference baselines.
   const PRESETS = {
     quick10:    { label: "50 Superflat · 빠른 점검", bots: 50, worldMode: "superflat", serverView: 2, clientView: 6, walkSecs: 8, staggerMs: 1, sendQueueMb: 16, still: false, forceload: false, ref: null },
-    quick100:   { label: "100 Superflat",        bots: 100,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 0.618, p99: 0.928, rss: 137.8, joinP50: 3.70, joinP99: 13.25, max: 10.576, throughput: 2.18, cpu: 37.5 } },
-    std400:     { label: "400 Superflat",        bots: 400,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 2.181, p99: 10.730, rss: 344.0, joinP50: 4.29, joinP99: 32.90, max: 50.824, throughput: 32.83, cpu: 344.2 } },
-    fix400v6:   { label: "400 Fixture · View 6", bots: 400,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 11.859, p99: 33.944, rss: 659.4, joinP50: 5.22, joinP99: 40.79, max: 64.891, throughput: 50.86, cpu: 431.2 } },
-    fix800v6:   { label: "800 Fixture · View 6", bots: 800,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 17.060, p99: 39.231, rss: 1249.7, joinP50: 19.28, joinP99: 596.41, max: 76.702, throughput: 76.69, cpu: 672.6 } },
-    fix800v10:  { label: "800 Fixture · View 10",bots: 800,  worldMode: "fixture",   serverView: 10, clientView: 10, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 30.250, p99: 54.008, rss: 1326.6, joinP50: 42.24, joinP99: 1054.01, max: 68.465, throughput: 74.79, cpu: 673.3 } },
-    fix1000v2:  { label: "1,000 Fixture · View 2",bots: 1000,worldMode: "fixture",   serverView: 2,  clientView: 2,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 8.896, p99: 26.728, rss: 1327.8, joinP50: 16.60, joinP99: 951.48, max: 60.616, throughput: 58.55, cpu: 637.3 } },
+    quick100:   { label: "100 Superflat",        bots: 100,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 0.339, p99: 1.078, rss: 139.2, joinP50: 1.792, joinP99: 3.3, max: 8.338, throughput: 2.19, cpu: 31.8 } },
+    std400:     { label: "400 Superflat",        bots: 400,  worldMode: "superflat", serverView: 2,  clientView: 10, walkSecs: 30, staggerMs: 2, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 1.062, p99: 6.513, rss: 268.4, joinP50: 1.931, joinP99: 6.789, max: 11.251, throughput: 33.19, cpu: 380.0 } },
+    fix400v6:   { label: "400 Fixture · View 6", bots: 400,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.02, p99: 12.689, rss: 512.0, joinP50: 2.022, joinP99: 11.88, max: 28.999, throughput: 50.49, cpu: 466.6 } },
+    fix800v6:   { label: "800 Fixture · View 6", bots: 800,  worldMode: "fixture",   serverView: 6,  clientView: 6,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 5.277, p99: 10.998, rss: 929.5, joinP50: 2.131, joinP99: 16.27, max: 28.819, throughput: 65.37, cpu: 713.5 } },
+    fix800v10:  { label: "800 Fixture · View 10",bots: 800,  worldMode: "fixture",   serverView: 10, clientView: 10, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 7.678, p99: 13.601, rss: 902.1, joinP50: 2.245, joinP99: 18.725, max: 31.838, throughput: 72.51, cpu: 730.5 } },
+    fix1000v2:  { label: "1,000 Fixture · View 2",bots: 1000,worldMode: "fixture",   serverView: 2,  clientView: 2,  walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.204, p99: 9.396, rss: 786.5, joinP50: 2.437, joinP99: 19.902, max: 20.681, throughput: 41.97, cpu: 670.7 } },
     storm800:   { label: "800 Join Storm (1ms)", bots: 800,  worldMode: "fixture",   serverView: 2,  clientView: 2,  walkSecs: 30, staggerMs: 1, sendQueueMb: 16, still: false, forceload: false, ref: null },
-    fix200v16:  { label: "200 Fixture · View 16",bots: 200,  worldMode: "fixture",   serverView: 16, clientView: 16, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 17.220, p99: 37.779, rss: 506.7, joinP50: 11.92, joinP99: 94.97, max: 53.731, throughput: 38.86, cpu: 335.1 } },
+    fix200v16:  { label: "200 Fixture · View 16",bots: 200,  worldMode: "fixture",   serverView: 16, clientView: 16, walkSecs: 30, staggerMs: 5, sendQueueMb: 16, still: false, forceload: false, ref: { avg: 4.912, p99: 8.715, rss: 456.7, joinP50: 2.969, joinP99: 21.392, max: 19.197, throughput: 39.1, cpu: 320.8 } },
   };
 
   // Granular scenarios. Any number can be queued; each runs in its own child
@@ -58,18 +58,53 @@
       btnRun: "실행", btnStop: "중지",
       tickBudget: "틱 예산 (50 ms / 20 TPS)",
       kpiAvgMspt: "평균 MSPT", kpiP99Mspt: "p99 MSPT", kpiRss: "피크 메모리 (RSS)", kpiJoin: "접속 지연 (p50 / p99)",
+      kpiTpsHint: "20.0 TPS 기준 50 ms",
       officialTitle: "공식 기록 대비 성능 비교", cmpAvg: "평균 MSPT", cmpP99: "p99 MSPT", cmpRss: "피크 RSS",
       cmpJoinP50: "접속 p50", cmpJoinP99: "접속 p99", cmpMax: "max MSPT", cmpThroughput: "수신 처리량", cmpCpu: "CPU 사용률",
-      presetsTitle: "벤치마크 프리셋", presetsHint: "프리셋 선택 후 상단 실행 버튼을 누르세요",
+      minePC: "내 PC", official: "공식",
+      presetsTitle: "벤치마크 프리셋", presetsHint: "프리셋 선택 후 상단 실행 버튼을 누르세요 · Ctrl+Enter 실행",
+      presetQuick10Title: "50 Superflat · 빠른 점검",
+      presetQuick10Desc: "약 10초 · 실제 월드 없이 동작 확인",
+      presetQuick100Title: "100 Superflat",
+      presetQuick100Desc: "기본 · view 2 · 공식 0.34 ms",
+      presetStd400Title: "400 Superflat",
+      presetStd400Desc: "기본 · view 2 · 공식 1.06 ms",
+      presetFix400v6Title: "400 Fixture · View 6",
+      presetFix400v6Desc: "기본 · 실제 월드 · 공식 4.02 ms",
+      presetFix800v6Title: "800 Fixture · View 6",
+      presetFix800v6Desc: "기본 · 고부하 · 공식 5.28 ms",
+      presetFix800v10Title: "800 Fixture · View 10",
+      presetFix800v10Desc: "극한 · 공식 7.68 ms",
+      presetFix1000v2Title: "1,000 Fixture · View 2",
+      presetFix1000v2Desc: "대규모 · 공식 4.20 ms",
+      presetStorm800Title: "800 Join Storm",
+      presetStorm800Desc: "1 ms 폭주 · 800봇보다 가혹한 접속",
+      presetFix200v16Title: "200 Fixture · View 16",
+      presetFix200v16Desc: "장거리 · 공식 4.91 ms",
       worldPresetsTitle: "월드 프리셋", worldPresetsHint: "자주 쓰는 구성을 저장하고 한 번에 적용",
-      itemsTitle: "세부 벤치 항목", uploadHistory: "기록 업로드", refreshRanking: "랭킹 새로고침",
-      rankingTitle: "글로벌 랭킹", copyJson: "JSON 복사", exportJson: "JSON 저장",
+      saveWorldPreset: "현재 설정 저장", worldPresetNamePlaceholder: "프리셋 이름",
+      itemsTitle: "세부 벤치 항목", itemsHint: "여러 항목을 선택해 연속 실행합니다",
+      selectAllItems: "전체 선택", runSelectedItems: "선택 항목 실행",
+      uploadHistory: "기록 업로드", refreshRanking: "랭킹 새로고침",
+      rankingTitle: "글로벌 랭킹", rankingMetaInitial: "공식 v1.2.16 기준",
+      copyJson: "JSON 복사", exportJson: "JSON 저장",
       paramsTitle: "상세 파라미터 설정", profilerTitle: "프로파일러 상세 (상위 틱 구간)",
-      historyTitle: "실행 기록",
+      profilerEmpty: "상세 벤치 실행 완료 후 리전/글로벌 틱 구간별 소요 시간이 표시됩니다.",
+      historyTitle: "실행 기록", historyEmpty: "아직 완료된 벤치마크 기록이 없습니다.",
       lblBots: "봇 수 (Bots)", lblWorld: "월드 모드", lblServerView: "서버 시야 (chunks)",
       lblClientView: "클라 시야 (chunks)", lblWalkSecs: "주행 시간 (초)", lblStagger: "접속 간격 (ms)",
       lblQueueMb: "송신 큐 (MiB)", lblExternal: "외부 서버 주소 (선택)",
+      inpExternalPlaceholder: "비우면 내장 서버 실행",
       lblStill: "정지 모드 (BOTS_STILL=1)", lblForceload: "포스로드 10회 사이클",
+      worldFixture: "Fixture", worldBoth: "둘 다",
+      logSearchPlaceholder: "로그 검색 (Ctrl+F)", autoScroll: "자동 스크롤", copy: "복사", clear: "지우기",
+      thTime: "시각", thRun: "구성", thAvg: "평균 MSPT", thP99: "p99 MSPT", thOfficial: "공식 대비",
+      thRss: "피크 RSS", thWalked: "완주", thUpload: "업로드",
+      thRank: "순위", thScenario: "시나리오", thAvgShort: "평균", thP99Short: "p99", thMachine: "머신", thVersion: "버전",
+      allScenarios: "전체 시나리오", rankingLoading: "랭킹을 불러오는 중…",
+      navDockAria: "화면 전환", langSelectAria: "언어 선택", themeButtonAria: "테마 전환",
+      themeButtonTitle: "다크/라이트 전환", minimizeAria: "최소화", maximizeAria: "최대화", closeAria: "닫기",
+      modeSwitchAria: "벤치마크 모드",
     },
     en: {
       idle: "Idle", running: "Running", stopping: "Stopping", done: "Done", error: "Error",
@@ -78,18 +113,53 @@
       btnRun: "Run", btnStop: "Stop",
       tickBudget: "Tick Budget (50 ms / 20 TPS)",
       kpiAvgMspt: "Avg MSPT", kpiP99Mspt: "p99 MSPT", kpiRss: "Peak RSS", kpiJoin: "Join Latency (p50 / p99)",
+      kpiTpsHint: "50 ms at 20.0 TPS",
       officialTitle: "vs Official Ferrite Baseline", cmpAvg: "Avg MSPT", cmpP99: "p99 MSPT", cmpRss: "Peak RSS",
       cmpJoinP50: "Join p50", cmpJoinP99: "Join p99", cmpMax: "Max MSPT", cmpThroughput: "Received Throughput", cmpCpu: "CPU Usage",
-      presetsTitle: "Benchmark Presets", presetsHint: "Select a preset and click Run",
+      minePC: "My PC", official: "Official",
+      presetsTitle: "Benchmark Presets", presetsHint: "Select a preset and click Run · Ctrl+Enter to run",
+      presetQuick10Title: "50 Superflat · Quick check",
+      presetQuick10Desc: "~10 s · smoke test without a world",
+      presetQuick100Title: "100 Superflat",
+      presetQuick100Desc: "Basic · view 2 · official 0.34 ms",
+      presetStd400Title: "400 Superflat",
+      presetStd400Desc: "Basic · view 2 · official 1.06 ms",
+      presetFix400v6Title: "400 Fixture · View 6",
+      presetFix400v6Desc: "Basic · real world · official 4.02 ms",
+      presetFix800v6Title: "800 Fixture · View 6",
+      presetFix800v6Desc: "Basic · heavy load · official 5.28 ms",
+      presetFix800v10Title: "800 Fixture · View 10",
+      presetFix800v10Desc: "Extreme · official 7.68 ms",
+      presetFix1000v2Title: "1,000 Fixture · View 2",
+      presetFix1000v2Desc: "Large scale · official 4.20 ms",
+      presetStorm800Title: "800 Join Storm",
+      presetStorm800Desc: "1 ms burst · harsher than 800 bots",
+      presetFix200v16Title: "200 Fixture · View 16",
+      presetFix200v16Desc: "Long range · official 4.91 ms",
       worldPresetsTitle: "World Presets", worldPresetsHint: "Save a configuration and apply it in one click",
-      itemsTitle: "Detailed Items", uploadHistory: "Upload Runs", refreshRanking: "Refresh Ranking",
-      rankingTitle: "Global Ranking", copyJson: "Copy JSON", exportJson: "Export JSON",
+      saveWorldPreset: "Save current config", worldPresetNamePlaceholder: "Preset name",
+      itemsTitle: "Detailed Items", itemsHint: "Select items to run in sequence",
+      selectAllItems: "Select all", runSelectedItems: "Run selected items",
+      uploadHistory: "Upload Runs", refreshRanking: "Refresh Ranking",
+      rankingTitle: "Global Ranking", rankingMetaInitial: "Official v1.2.16 baseline",
+      copyJson: "Copy JSON", exportJson: "Export JSON",
       paramsTitle: "Detailed Parameters", profilerTitle: "Profiler Breakdown (Top Tick Stages)",
-      historyTitle: "Run History",
+      profilerEmpty: "Tick stage timings appear after a detailed run completes.",
+      historyTitle: "Run History", historyEmpty: "No completed benchmark runs yet.",
       lblBots: "Bots", lblWorld: "World mode", lblServerView: "Server view (chunks)",
       lblClientView: "Client view (chunks)", lblWalkSecs: "Walk time (s)", lblStagger: "Join stagger (ms)",
       lblQueueMb: "Send queue (MiB)", lblExternal: "External server address (optional)",
+      inpExternalPlaceholder: "Empty runs the built-in server",
       lblStill: "Still mode (BOTS_STILL=1)", lblForceload: "Forceload 10 cycles",
+      worldFixture: "Fixture", worldBoth: "Both",
+      logSearchPlaceholder: "Search logs (Ctrl+F)", autoScroll: "Auto-scroll", copy: "Copy", clear: "Clear",
+      thTime: "Time", thRun: "Run", thAvg: "Avg MSPT", thP99: "p99 MSPT", thOfficial: "vs Official",
+      thRss: "Peak RSS", thWalked: "Walked", thUpload: "Upload",
+      thRank: "Rank", thScenario: "Scenario", thAvgShort: "Avg", thP99Short: "p99", thMachine: "Machine", thVersion: "Version",
+      allScenarios: "All scenarios", rankingLoading: "Loading ranking…",
+      navDockAria: "Switch view", langSelectAria: "Select language", themeButtonAria: "Toggle theme",
+      themeButtonTitle: "Toggle dark/light theme", minimizeAria: "Minimize", maximizeAria: "Maximize", closeAria: "Close",
+      modeSwitchAria: "Benchmark mode",
     },
   };
 
@@ -105,7 +175,7 @@
   let logLines = [];
   let currentRun = null;
   let profilerStages = [];
-  let benchMeta = { version: "1.1.1", cpus: 0, hasFixtureWorld: true };
+  let benchMeta = { version: "1.2.16", cpus: 0, hasFixtureWorld: true };
   let selectedItems = new Set();
   let queue = [];
   let queueTotal = 0;
@@ -274,15 +344,19 @@
     const walked = currentRun?.walked || "—";
     const rate = currentRun?.joinsPerSecond;
     $("kpiWalked").textContent = rate != null
-      ? `완주 ${walked} · ${rate.toFixed(1)} joins/s`
-      : `완주 ${walked}`;
+      ? tr(`완주 ${walked} · ${rate.toFixed(1)} joins/s`, `walked ${walked} · ${rate.toFixed(1)} joins/s`)
+      : tr(`완주 ${walked}`, `walked ${walked}`);
   }
 
   function refreshComparison(run) {
     const preset = PRESETS[activePresetKey];
     const ref = run?.ref || preset?.ref || null;
-    const label = run?.presetLabel || preset?.label || "Custom";
-    $("officialRefLabel").textContent = `기준: ${label} · Ferrite 공식 (Xeon 8358 12vCPU)`;
+    const label = run?.presetLabel
+      || (preset ? tr(preset.label, preset.label.replace(" · 빠른 점검", " · Quick check")) : "Custom");
+    $("officialRefLabel").textContent = tr(
+      `기준: ${label} · Ferrite 공식 v1.2.16 (Xeon 8358 12vCPU)`,
+      `Baseline: ${label} · Ferrite official v1.2.16 (Xeon 8358 12vCPU)`
+    );
     const avgCmp = setCompareMetric("barMineAvg", "barRefAvg", "valMineAvg", "valRefAvg", "cmpAvgDelta", run?.avgMspt, ref?.avg, "ms");
     setCompareMetric("barMineP99", "barRefP99", "valMineP99", "valRefP99", "cmpP99Delta", run?.p99Mspt, ref?.p99, "ms");
     setCompareMetric("barMineRss", "barRefRss", "valMineRss", "valRefRss", "cmpRssDelta", run?.rssMb, ref?.rss, "MiB");
@@ -294,18 +368,20 @@
 
     const badge = $("officialBadge");
     if (!avgCmp) {
-      badge.textContent = lang === "ko" ? "벤치 실행 후 자동 비교" : "Run to compare";
+      badge.textContent = tr("벤치 실행 후 자동 비교", "Run to compare");
       badge.className = "compare-badge neutral";
     } else if (avgCmp.faster) {
-      badge.textContent = lang === "ko"
-        ? `공식 기록 대비 ${avgCmp.ratio.toFixed(2)}× 빠름 (${avgCmp.pct.toFixed(1)}%)`
-        : `${avgCmp.ratio.toFixed(2)}× faster than official (${avgCmp.pct.toFixed(1)}%)`;
+      badge.textContent = tr(
+        `공식 기록 대비 ${avgCmp.ratio.toFixed(2)}× 빠름 (${avgCmp.pct.toFixed(1)}%)`,
+        `${avgCmp.ratio.toFixed(2)}× faster than official (${avgCmp.pct.toFixed(1)}%)`
+      );
       badge.className = "compare-badge faster";
       if (run) run.officialDelta = `${avgCmp.ratio.toFixed(2)}× (${avgCmp.pct.toFixed(1)}%)`;
     } else {
-      badge.textContent = lang === "ko"
-        ? `공식 기록 대비 ${avgCmp.ratio.toFixed(2)}× (+${avgCmp.pct.toFixed(1)}%)`
-        : `${avgCmp.ratio.toFixed(2)}× vs official (+${avgCmp.pct.toFixed(1)}%)`;
+      badge.textContent = tr(
+        `공식 기록 대비 ${avgCmp.ratio.toFixed(2)}× (+${avgCmp.pct.toFixed(1)}%)`,
+        `${avgCmp.ratio.toFixed(2)}× vs official (+${avgCmp.pct.toFixed(1)}%)`
+      );
       badge.className = "compare-badge slower";
       if (run) run.officialDelta = `${avgCmp.ratio.toFixed(2)}× (+${avgCmp.pct.toFixed(1)}%)`;
     }
@@ -368,6 +444,16 @@
     };
   }
 
+  function builtinPresetName(preset) {
+    const names = {
+      "builtin-sf": ["Superflat · 표준", "Superflat · Standard"],
+      "builtin-fix": ["Fixture · 표준", "Fixture · Standard"],
+      "builtin-extreme": ["Fixture · 극한", "Fixture · Extreme"],
+    };
+    const pair = names[preset.id];
+    return pair ? tr(pair[0], pair[1]) : preset.name;
+  }
+
   function renderWorldPresets() {
     const strip = $("worldPresetStrip");
     strip.textContent = "";
@@ -382,14 +468,15 @@
       apply.type = "button";
       apply.className = "world-chip-apply";
       apply.dataset.worldPreset = preset.id;
-      apply.textContent = preset.name;
+      const presetName = preset.builtin ? builtinPresetName(preset) : preset.name;
+      apply.textContent = presetName;
       chip.appendChild(apply);
       if (!preset.builtin) {
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "world-chip-remove";
         remove.dataset.deletePreset = preset.id;
-        remove.setAttribute("aria-label", `${preset.name} 삭제`);
+        remove.setAttribute("aria-label", tr(`${presetName} 삭제`, `Delete ${presetName}`));
         remove.textContent = "×";
         chip.appendChild(remove);
       }
@@ -398,7 +485,7 @@
   }
 
   function saveWorldPreset() {
-    const name = ($("worldPresetName").value.trim() || `내 프리셋 ${customPresets.length + 1}`).slice(0, 40);
+    const name = ($("worldPresetName").value.trim() || tr(`내 프리셋 ${customPresets.length + 1}`, `My preset ${customPresets.length + 1}`)).slice(0, 40);
     const config = configFromForm();
     customPresets = customPresets.filter((p) => p.name !== name);
     customPresets.unshift({ id: `custom-${Date.now()}`, name, config });
@@ -407,7 +494,7 @@
       localStorage.setItem(PRESETS_KEY, JSON.stringify(customPresets));
     } catch (_) {}
     $("worldPresetName").value = "";
-    $("worldPresetStatus").textContent = `저장됨 · ${name}`;
+    $("worldPresetStatus").textContent = tr(`저장됨 · ${name}`, `Saved · ${name}`);
     renderWorldPresets();
   }
 
@@ -454,8 +541,14 @@
     const button = $("runSelectedItems");
     if (!button) return;
     button.disabled = running || count === 0;
-    button.textContent = count ? `선택 항목 실행 (${count})` : "선택 항목 실행";
-    $("itemsSelected").textContent = `${count}개 선택 · 예상 ${Math.floor(itemSeconds() / 60)}분 ${itemSeconds() % 60}초`;
+    button.textContent = count
+      ? tr(`선택 항목 실행 (${count})`, `Run selected items (${count})`)
+      : I18N[lang].runSelectedItems;
+    const secs = itemSeconds();
+    $("itemsSelected").textContent = tr(
+      `${count}개 선택 · 예상 ${Math.floor(secs / 60)}분 ${secs % 60}초`,
+      `${count} selected · est. ${Math.floor(secs / 60)}m ${secs % 60}s`
+    );
   }
 
   function persistItems() {
@@ -545,7 +638,7 @@
     if ((m = line.match(/^(superflat|fixture) throughput:.*=\s*([\d.]+)\s*MiB\/s total/))) {
       worldMetrics(m[1]).throughput = Number(m[2]);
       currentRun.throughput = Number(m[2]);
-      $("throughputChip").textContent = `처리량: ${Number(m[2]).toFixed(2)} MiB/s`;
+      $("throughputChip").textContent = tr(`처리량: ${Number(m[2]).toFixed(2)} MiB/s`, `Throughput: ${Number(m[2]).toFixed(2)} MiB/s`);
     }
     if ((m = line.match(/join phase duration: ([\d.]+) s, ([\d.]+) joins\/s/))) {
       currentRun.joinSeconds = Number(m[1]);
@@ -586,7 +679,7 @@
       refreshComparison(currentRun);
     }
     if ((m = line.match(/Timings for all regions.*,\s*([\d.]+)\s*ms scoped/))) {
-      $("profilerTotal").textContent = `총 ${Number(m[1]).toFixed(1)} ms scoped`;
+      $("profilerTotal").textContent = tr(`총 ${Number(m[1]).toFixed(1)} ms scoped`, `Total ${Number(m[1]).toFixed(1)} ms scoped`);
       profilerStages = [];
     }
     if ((m = line.match(/^\s{2}((?:region-tick|global-tick|region-fluids)\/[\w-]+)\s+([\d.]+)\s*ms/))) {
@@ -604,7 +697,7 @@
   function uploadCell(entry, index) {
     const uploaded = Array.isArray(entry.uploaded) ? entry.uploaded.filter((r) => r && r.rank != null) : [];
     if (!uploaded.length) {
-      return `<button class="mini-upload" type="button" data-upload="${index}">업로드</button>`;
+      return `<button class="mini-upload" type="button" data-upload="${index}">${tr("업로드", "Upload")}</button>`;
     }
     return uploaded.map((r) =>
       `<span class="rank-chip" title="${r.integrity === "sha256" ? "SHA-256 receipt verified" : "unverified"}">${r.integrity === "sha256" ? "✓ " : ""}#${escapeHtml(r.rank)}</span>`
@@ -615,7 +708,7 @@
     const body = $("historyBody");
     history = history.filter((entry) => entry && typeof entry === "object");
     if (!history.length) {
-      body.innerHTML = `<tr class="empty-row"><td colspan="8">${lang === "en" ? "No completed benchmark runs yet." : "아직 완료된 벤치마크 기록이 없습니다."}</td></tr>`;
+      body.innerHTML = `<tr class="empty-row"><td colspan="8">${tr("아직 완료된 벤치마크 기록이 없습니다.", "No completed benchmark runs yet.")}</td></tr>`;
       return;
     }
     body.innerHTML = history.map((h, index) => {
@@ -687,7 +780,7 @@
   async function uploadEntry(entry) {
     const worlds = historyWorlds(entry);
     const names = Object.keys(worlds);
-    if (!names.length) throw new Error("업로드할 월드 지표가 없습니다 (Both 실행은 각 월드 완료 후 다시 시도).");
+    if (!names.length) throw new Error(tr("업로드할 월드 지표가 없습니다 (Both 실행은 각 월드 완료 후 다시 시도).", "No world metrics to upload (retry after each world of a Both run finishes)."));
     const results = Array.isArray(entry.uploaded) ? entry.uploaded.slice() : [];
     const alreadyUploaded = new Set(results.map((result) => result?.world));
     const baseRunId = entry.runId || makeRunId();
@@ -738,7 +831,7 @@
   async function uploadOne(index) {
     const entry = history[index];
     if (!entry) return;
-    $("uploadStatus").textContent = "업로드 중…";
+    $("uploadStatus").textContent = tr("업로드 중…", "Uploading…");
     try {
       const results = await uploadEntry(entry);
       $("uploadStatus").textContent = results
@@ -747,7 +840,7 @@
       renderHistory();
       refreshRanking(true);
     } catch (error) {
-      $("uploadStatus").textContent = `업로드 실패: ${error.message}`;
+      $("uploadStatus").textContent = tr(`업로드 실패: ${error.message}`, `Upload failed: ${error.message}`);
       persistHistory();
       renderHistory();
     }
@@ -759,16 +852,16 @@
       return Object.keys(historyWorlds(entry)).some((world) => !uploaded.has(world));
     });
     if (!pending.length) {
-      $("uploadStatus").textContent = "업로드할 새 기록이 없습니다.";
+      $("uploadStatus").textContent = tr("업로드할 새 기록이 없습니다.", "No new runs to upload.");
       return;
     }
     let done = 0;
     for (const entry of pending) {
-      $("uploadStatus").textContent = `업로드 중 ${done + 1}/${pending.length}…`;
+      $("uploadStatus").textContent = tr(`업로드 중 ${done + 1}/${pending.length}…`, `Uploading ${done + 1}/${pending.length}…`);
       try {
         await uploadEntry(entry);
       } catch (error) {
-        $("uploadStatus").textContent = `업로드 실패 (${done}/${pending.length}): ${error.message}`;
+        $("uploadStatus").textContent = tr(`업로드 실패 (${done}/${pending.length}): ${error.message}`, `Upload failed (${done}/${pending.length}): ${error.message}`);
         persistHistory();
         renderHistory();
         refreshRanking(true);
@@ -778,15 +871,15 @@
     }
     persistHistory();
     renderHistory();
-    $("uploadStatus").textContent = `${done}개 기록 업로드 완료`;
+    $("uploadStatus").textContent = tr(`${done}개 기록 업로드 완료`, `${done} run(s) uploaded`);
     refreshRanking(true);
   }
 
   function fillRankingScenarios() {
     const select = $("rankingScenario");
     const current = select.value;
-    select.innerHTML = `<option value="">전체 시나리오</option>${ranking.scenarios.map((s) =>
-      `<option value="${escapeHtml(s.key)}">${escapeHtml(s.label)} · ${s.count}개</option>`
+    select.innerHTML = `<option value="">${I18N[lang].allScenarios}</option>${ranking.scenarios.map((s) =>
+      `<option value="${escapeHtml(s.key)}">${escapeHtml(s.label)} · ${tr(`${s.count}개`, `${s.count} runs`)}</option>`
     ).join("")}`;
     if (ranking.scenarios.some((s) => s.key === current)) select.value = current;
   }
@@ -794,7 +887,7 @@
   function renderRanking() {
     const body = $("rankingBody");
     if (!ranking.records.length) {
-      body.innerHTML = `<tr class="empty-row"><td colspan="6">아직 기록이 없습니다. 첫 기록을 업로드해보세요.</td></tr>`;
+      body.innerHTML = `<tr class="empty-row"><td colspan="6">${tr("아직 기록이 없습니다. 첫 기록을 업로드해보세요.", "No records yet. Upload your first run.")}</td></tr>`;
       return;
     }
     const scenario = $("rankingScenario").value;
@@ -812,7 +905,7 @@
   }
 
   async function refreshRanking(quiet) {
-    if (!quiet) $("uploadStatus").textContent = "랭킹 불러오는 중…";
+    if (!quiet) $("uploadStatus").textContent = tr("랭킹 불러오는 중…", "Loading ranking…");
     try {
       const response = await fetch(`${HUB_URL}/api/benchmarks?limit=500`, { cache: "no-store" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -820,10 +913,13 @@
       fillRankingScenarios();
       renderRanking();
       const official = ranking.records.filter((r) => r.official).length;
-      $("rankingMeta").textContent = `${ranking.records.length}개 기록 · 공식 ${official}`;
-      if (!quiet) $("uploadStatus").textContent = "랭킹 갱신 완료";
+      $("rankingMeta").textContent = tr(
+        `${ranking.records.length}개 기록 · 공식 ${official}`,
+        `${ranking.records.length} runs · ${official} official`
+      );
+      if (!quiet) $("uploadStatus").textContent = tr("랭킹 갱신 완료", "Ranking refreshed");
     } catch (error) {
-      if (!quiet) $("uploadStatus").textContent = `랭킹 연결 실패: ${error.message}`;
+      if (!quiet) $("uploadStatus").textContent = tr(`랭킹 연결 실패: ${error.message}`, `Ranking unavailable: ${error.message}`);
     }
   }
 
@@ -841,7 +937,9 @@
         try { return crypto.randomUUID(); } catch (_) { return `${Date.now()}-${Math.random().toString(16).slice(2)}`; }
       })(),
       label: `${config.bots}b · ${worldName(config.worldMode)} · v${config.serverView}${queueLabel ? ` · ${queueLabel}` : ""}`,
-      presetLabel: matchesPreset ? preset.label : "Custom",
+      presetLabel: matchesPreset
+        ? tr(preset.label, preset.label.replace(" · 빠른 점검", " · Quick check"))
+        : "Custom",
       ref: matchesPreset ? preset.ref : null,
       bots: config.bots,
       worldMode: config.worldMode,
@@ -980,6 +1078,19 @@
       const k = el.dataset.i18n;
       if (I18N[lang][k]) el.textContent = I18N[lang][k];
     });
+    for (const [attr, dataKey] of [["aria-label", "i18nAria"], ["title", "i18nTitle"], ["placeholder", "i18nPlaceholder"]]) {
+      document.querySelectorAll(`[data-${dataKey.replace("i18n", "i18n-").toLowerCase()}]`).forEach((el) => {
+        const k = el.dataset[dataKey];
+        if (I18N[lang][k]) el.setAttribute(attr, I18N[lang][k]);
+      });
+    }
+    if (currentRun) refreshComparison(currentRun);
+    updateItemButtons();
+    if (ranking.records.length) fillRankingScenarios();
+    if (!currentRun) {
+      $("kpiWalked").textContent = tr("완주 —", "walked —");
+      $("throughputChip").textContent = tr("처리량: —", "Throughput: —");
+    }
     $("langSelect").value = lang;
     document.documentElement.lang = lang;
     setPhase(document.body.dataset.phase || "idle");
@@ -1053,7 +1164,7 @@
     if (deleteId) {
       customPresets = customPresets.filter((p) => p.id !== deleteId);
       try { localStorage.setItem(PRESETS_KEY, JSON.stringify(customPresets)); } catch (_) {}
-      $("worldPresetStatus").textContent = "프리셋 삭제됨";
+      $("worldPresetStatus").textContent = tr("프리셋 삭제됨", "Preset deleted");
       renderWorldPresets();
     }
   });
@@ -1089,9 +1200,9 @@
       $("verValue").textContent = info.version;
       $("protoValue").textContent = `#${info.protocol}`;
       $("cpuCountValue").textContent = `${info.cpus} Threads`;
-      $("dataStatusValue").textContent = info.hasVanillaData ? (info.hasFixtureWorld ? "26.3 + Fixture" : "26.3 Ready") : "자동 추출 대기";
+      $("dataStatusValue").textContent = info.hasVanillaData ? (info.hasFixtureWorld ? "26.3 + Fixture" : "26.3 Ready") : tr("자동 추출 대기", "Awaiting auto-extract");
       if (!info.hasFixtureWorld) {
-        $("presetHint").textContent = "Fixture 월드 없음 · Superflat 프리셋을 사용하세요 (BOTS_FIXTURE_WORLD로 지정 가능)";
+        $("presetHint").textContent = tr("Fixture 월드 없음 · Superflat 프리셋을 사용하세요 (BOTS_FIXTURE_WORLD로 지정 가능)", "No fixture world · use a Superflat preset (or set BOTS_FIXTURE_WORLD)");
         document.querySelectorAll(".preset-card").forEach((card) => {
           if (PRESETS[card.dataset.preset]?.worldMode !== "superflat") card.disabled = true;
         });

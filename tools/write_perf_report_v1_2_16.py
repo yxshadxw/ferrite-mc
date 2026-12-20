@@ -34,6 +34,17 @@ SCEN_LABELS = {
 }
 
 
+def matrix_window() -> str:
+    starts = []
+    for log in (OUT / "raw" / "full" / "reps").glob("*.log"):
+        m = re.search(r"start (\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):\d{2}Z", log.read_text(errors="replace")[:300])
+        if m:
+            starts.append((m.group(1), m.group(2)))
+    if not starts:
+        return "2026-12-20"
+    return f"{min(starts)[1]}–{max(starts)[1]} UTC"
+
+
 def server_version(name: str) -> str:
     for bots in (400, 100):
         log = OUT / "raw" / "compare" / f"server-{name}-{bots}.log"
@@ -97,8 +108,8 @@ Fresh release-LTO measurements on 2026-12-20. All bot, worldgen, terrain and com
 
 - Host: 12 logical vCPU Xeon 8358, 62 GiB RAM, shared host. Matrix 1-minute load at run start ranged **{load['loadMin']:.2f}–{load['loadMax']:.2f}**; external comparison started at load 3.18.
 - Build: release LTO binaries (`target/release/ferrite-server`, `target/release/ferrite-bench`, `target/release/examples/worldgen_bench`, `terrain_bench`).
-- Date: 2026-12-20 (matrix 11:16–11:33 UTC; external comparison 11:47–12:03 UTC, Leaf 100-bot load rerun at 12:02 UTC after the first boot-detection attempt failed).
-- Bot matrix: per-metric median of 2 runs per scenario, 3 runs for 800 bots/view 10 (27 runs total); server and bot clients share one process for the in-process matrix, so RSS/CPU include bot clients.
+- Date: 2026-12-20 (matrix rerun {matrix_window()}; external comparison 11:47–12:03 UTC, Leaf 100-bot load rerun at 12:02 UTC after the first boot-detection attempt failed).
+- Bot matrix: per-metric median of 2 runs per scenario, 3 runs for 800 bots/view 10 (27 runs total); server and bot clients share one process for the in-process matrix, so RSS/CPU include bot clients. Every bot drains the join storm and waits for all bots to finish joining before starting its 30 s walk, so join p99 measures connect-to-play-ready and is not inflated by earlier bots already walking.
 - `worldgen_bench`: Overworld scaling 256 chunks × 5 reps for 1–12 threads; dimensions 128 chunks × 3 reps. Seed 12345.
 - `terrain_bench`: 5 release runs, best of 5 over 64 chunks.
 - External comparison: Ferrite v1.2.16 release LTO vs {versions['paper']}, {versions['folia']}, {versions['purpur']}, {versions['leaf']}. Fresh clean world per server, `online-mode=false`, `white-list=false`, `enforce-whitelist=false`, `view-distance=8`, `simulation-distance=8`, `level-seed=0`, `max-players=500`, `spawn-protection=0`, `127.0.0.1:25650`. JVMs `-Xms1G -Xmx4G` (OpenJDK 25).
@@ -111,7 +122,7 @@ Fresh release-LTO measurements on 2026-12-20. All bot, worldgen, terrain and com
 
 Key rows: 800 bots/view 10 averaged **{H['avgMspt']:.3f} ms** with p99 **{H['p99Mspt']:.3f} ms**, max {H['maxMspt']:.3f} ms, {H['tickOver50Ms']} ticks over 50 ms and {H['tickOver100Ms']} over 100 ms, {H['rssPeakMb']:.1f} MiB peak RSS (server + bots). 1,000 bots/view 2 averaged {K['avgMspt']:.3f} ms with p99 {K['p99Mspt']:.3f} ms and {K['rssPeakMb']:.1f} MiB. 200 bots/view 16 averaged {S['fix200v16']['avgMspt']:.3f} ms with p99 {S['fix200v16']['p99Mspt']:.3f} ms.
 
-Raw logs: `docs/perf/v1.2.16/raw/full/reps/<scenario>-r<rep>.log`. Matrix script: [`tools/bench_matrix_v1_2_16.sh`](../../../tools/bench_matrix_v1_2_16.sh).
+Join p50/p99 is measured per bot from its staggered connect start to play-ready. Bots wait for the full join storm before walking, so the join tail is not mixed with walk load. Raw logs: `docs/perf/v1.2.16/raw/full/reps/<scenario>-r<rep>.log`. Matrix script: [`tools/bench_matrix_v1_2_16.sh`](../../../tools/bench_matrix_v1_2_16.sh).
 
 ### Top tick stages at 800 bots/view 10
 
@@ -155,9 +166,9 @@ Raw CSV: [`worldgen-1216.csv`](worldgen-1216.csv), log: [`worldgen-1216.log`](wo
 
 The same release `ferrite-bench --cli N` external client connected `N=100` and `N=400` bots with `BOTS_ADDR=127.0.0.1:25650`, `BOTS_VIEW=8`, `BOTS_STAGGER_MS=5`, `BOTS_WALK_SECS=30`, `BOTS_SETTLE_SECS=10`. Each bot waits 10 s after joining, then walks for 30 s sending one small random position move per second. The external client also sends `client_tick_end` after each move: vanilla-family servers accept one position packet per client tick and reset that gate only on `client_tick_end`; without it Paper/Folia/Purpur/Leaf kick the bot with `Invalid move player packet received`. Ferrite ignores the packet. This change is in `crates/ferrite-bench/src/harness.rs` (`run_external` only).
 
-**Definitions.** Join time is measured per bot by the client from TCP connect until the first play-ready state; boot time is time from server process launch until readiness (`Done (` or Ferrite listener line) and is recorded separately. Wall time is from bot client start to exit. RSS is read from `/proc/<pid>/status` (`VmRSS` ready, `VmHWM` peak). CPU is `/proc/<pid>/stat` utime+stime delta divided by wall time (boot excluded); process CPU can exceed 100% across threads. Throughput is bytes received by all bots divided by walk duration. Bot clients run in a separate process, so their CPU/RSS are not included in the server figures.
+**Definitions.** Join time is measured per bot by the client from TCP connect until the first play-ready state; boot time is time from server process launch until readiness (`Done (` or Ferrite listener line) and is recorded separately. Wall time is from bot client start to exit. RSS is read from `/proc/<pid>/status` (`VmRSS` ready, `VmHWM` peak). CPU is `/proc/<pid>/stat` utime+stime delta divided by wall time (boot excluded); process CPU can exceed 100% across threads. Throughput is bytes received by all bots divided by total elapsed bot-run time (join/settle plus walk). With 100 bots, p99 is the 99th of 100 samples (the second slowest bot), so it naturally sits close to max; with 400 bots it is the 396th of 400. Bot clients run in a separate process, so their CPU/RSS are not included in the server figures.
 
-**Result notes.** Folia 400-bot run failed in the join phase: bots timed out / server closed connections and the harness aborted after the 300 s join barrier; its row records the failed run's boot, wall and peak RSS, with join/walk/throughput values zero. Paper 400-bot run completed with much slower joins (p50 {COMP[('paper', 400)]['joinP50']:,.2f} ms, p99 {COMP[('paper', 400)]['joinP99']:,.2f} ms) and a longer 64.54 s wall because all bots must finish joining before the 30 s walk begins. Ferrite 400-bot p50 was {COMP[('ferrite', 400)]['joinP50']:.2f} ms and p99 {COMP[('ferrite', 400)]['joinP99']:.2f} ms. External comparison is one fresh run per server per bot load on a shared host and is not a tuned A/B; no server-side TPS/MSPT probe is used for the JVM servers, and join time is not a real client loading-screen measurement.
+**Result notes.** Folia 400-bot run failed in the join phase: bots timed out / server closed connections and the harness aborted after the 300 s join barrier; its row records the failed run's boot, wall and peak RSS, with join/walk/throughput values zero. Paper 400-bot run completed with much slower joins (p50 {COMP[('paper', 400)]['joinP50']:,.2f} ms, p99 {COMP[('paper', 400)]['joinP99']:,.2f} ms) and a longer 64.54 s wall because all bots must finish joining before the 30 s walk begins. Ferrite 400-bot p50 was {COMP[('ferrite', 400)]['joinP50']:.2f} ms and p99 {COMP[('ferrite', 400)]['joinP99']:.2f} ms. External comparison is one fresh run per server per bot load on a shared host and is not a tuned A/B; no server-side TPS/MSPT probe is used for the JVM servers, and join time is not a real client loading-screen measurement. The external table keeps p90 and max next to p99 because a 100-bot p99 is the second-slowest bot and sits near max.
 
 Raw outputs: `docs/perf/v1.2.16/raw/compare/<server>-<bots>.{{meta,out}}` and `server-<server>-<bots>.log`; script: [`tools/bench_compare_v1_2_16.sh`](../../../tools/bench_compare_v1_2_16.sh); metrics: [`metrics.json`](metrics.json); charts: [`latency-tail.png`](latency-tail.png), [`bench-join.png`](bench-join.png), [`bench-resources.png`](bench-resources.png), [`bench-stages.png`](bench-stages.png), [`bench-worldgen.png`](bench-worldgen.png), [`compare-bukkit.png`](compare-bukkit.png).
 

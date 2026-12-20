@@ -16,7 +16,7 @@ carried into these results. Full tables, raw logs and charts are in the
 
 | Workload | **v1.2.16 measurement** | Notes |
 |---|---:|---|
-| 13-scenario bot matrix (27 runs) | **7.34 ms avg / 13.41 ms p99** at 800 bots/view 10 | max 40.3 ms, 0 ticks > 50 ms, 960.8 MiB peak RSS; 1,000 bots/view 2: 4.06 ms / 10.43 ms, 1,058 MiB; medians of 2 runs (3 for 800/view 10) |
+| 13-scenario bot matrix (27 runs, bots wait for the full join storm before walking) | **7.68 ms avg / 13.60 ms p99** at 800 bots/view 10 | max 31.8 ms, 0 ticks > 50 ms, 903.2 MiB peak RSS; 1,000 bots/view 2: 4.20 ms / 9.40 ms, 903 MiB; join p99 18.7 ms (800/view 10) and 19.9 ms (1,000/view 2); medians of 2 runs (3 for 800/view 10) |
 | `worldgen_bench` Overworld, 1 / 12 threads | **100.7 / 617.6 cps** | 6.13× at 12T, 51.1% efficiency; 1–12 thread scaling in the report |
 | `worldgen_bench` Nether / End at 12 threads | **861.7 / 3,906.9 cps** | 1T/4T/12T: Nether 142.9 / 559.9 / 861.7; End 624.7 / 2,466.3 / 3,906.9 |
 | `terrain_bench` (64 chunks, best of 5) | **median 1.478 ms/ch** | 5 runs 1.453–1.500 ms/ch; hash `7f1092f91dd440a0` |

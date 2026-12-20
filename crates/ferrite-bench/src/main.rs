@@ -54,16 +54,24 @@ mod ui_tests {
     fn every_translated_label_has_korean_and_english_text() {
         let html = include_str!("../ui/index.html");
         let ui = include_str!("../ui/app.js");
-        for part in html.split("data-i18n=\"").skip(1) {
-            let key = part.split('"').next().unwrap_or("");
-            if key.is_empty() {
-                continue;
+        for attr in [
+            "data-i18n",
+            "data-i18n-aria",
+            "data-i18n-title",
+            "data-i18n-placeholder",
+        ] {
+            let needle = format!("{attr}=\"");
+            for part in html.split(&needle).skip(1) {
+                let key = part.split('"').next().unwrap_or("");
+                if key.is_empty() {
+                    continue;
+                }
+                let marker = format!("{key}:");
+                assert!(
+                    ui.matches(&marker).count() >= 2,
+                    "missing Korean or English text for {key}"
+                );
             }
-            let marker = format!("{key}:");
-            assert!(
-                ui.matches(&marker).count() >= 2,
-                "missing Korean or English text for {key}"
-            );
         }
     }
 }

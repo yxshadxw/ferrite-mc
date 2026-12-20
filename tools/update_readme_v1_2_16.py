@@ -149,7 +149,7 @@ Every row below is a fresh **v1.2.16** measurement taken on 2026-12-20 on the sh
 | External 100-bot join p50 / peak RSS | **{cv('ferrite', 100, 'joinP50', '{:.2f}')} ms / {rss('ferrite', 100)} MiB** | same host, normal world, view 8 (others: join p50/p99): {others100} |
 | External 400-bot join p50 | **{cv('ferrite', 400, 'joinP50', '{:.2f}')} ms** | {others400} (400-bot results below) |
 
-v1.2.16 (release LTO) reran the whole suite instead of carrying earlier numbers forward: the 13-scenario bot matrix (27 runs), 1–12-thread worldgen scaling with all three dimensions, five terrain+surface runs, and a same-host 100/400-bot external comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3. The 800-bot/view-10 scenario averaged {H['avgMspt']:.2f} ms (p99 {H['p99Mspt']:.2f} ms, max {H['maxMspt']:.1f} ms, zero ticks over 50 ms) at {H['rssPeakMb']:,.1f} MiB peak RSS; 1,000 bots at view 2 averaged {K['avgMspt']:.2f} ms (p99 {K['p99Mspt']:.2f} ms, {K['rssPeakMb']:,.0f} MiB); 200 bots at view 16 averaged {S['fix200v16']['avgMspt']:.2f} ms (p99 {S['fix200v16']['p99Mspt']:.2f} ms, {S['fix200v16']['rssPeakMb']:.0f} MiB). Pure-Rust worldgen reaches {SCALING[12]['cps']:.1f} cps at 12 threads ({SCALING[12]['speedup']:.2f}× over one thread); terrain+surface is {TERRAIN['medianUs'] / 1000:.2f} ms/chunk and `worldgen_hash` md5 is `cfa1b6d3c337f6f4e3f4da6f0afdd3de`. The matrix ran on a shared host whose 1-minute load ranged from {M['session']['loadMin']:.1f} to {M['session']['loadMax']:.1f}; values are medians of repeated runs and should be read with that caveat.
+v1.2.16 (release LTO) reran the whole suite instead of carrying earlier numbers forward: the 13-scenario bot matrix (27 runs), 1–12-thread worldgen scaling with all three dimensions, five terrain+surface runs, and a same-host 100/400-bot external comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3. The 800-bot/view-10 scenario averaged {H['avgMspt']:.2f} ms (p99 {H['p99Mspt']:.2f} ms, max {H['maxMspt']:.1f} ms, {H['tickOver50Ms']} ticks over 50 ms) at {H['rssPeakMb']:,.1f} MiB peak RSS; 1,000 bots at view 2 averaged {K['avgMspt']:.2f} ms (p99 {K['p99Mspt']:.2f} ms, {K['rssPeakMb']:,.0f} MiB); 200 bots at view 16 averaged {S['fix200v16']['avgMspt']:.2f} ms (p99 {S['fix200v16']['p99Mspt']:.2f} ms, {S['fix200v16']['rssPeakMb']:.0f} MiB). Pure-Rust worldgen reaches {SCALING[12]['cps']:.1f} cps at 12 threads ({SCALING[12]['speedup']:.2f}× over one thread); terrain+surface is {TERRAIN['medianUs'] / 1000:.2f} ms/chunk and `worldgen_hash` md5 is `cfa1b6d3c337f6f4e3f4da6f0afdd3de`. The matrix ran on a shared host whose 1-minute load ranged from {M['session']['loadMin']:.1f} to {M['session']['loadMax']:.1f}; values are medians of repeated runs and should be read with that caveat.
 
 Latest release notes: [v1.2.16 release notes](docs/release-notes-v1.2.16.md) · Full report: [v1.2.16 performance report](docs/perf/v1.2.16/README.md) · Raw data: [metrics.json](docs/perf/v1.2.16/metrics.json). Earlier reports are linked under Previous benchmarks; their numbers are not mixed into this page.
 
@@ -162,7 +162,7 @@ Latest release notes: [v1.2.16 release notes](docs/release-notes-v1.2.16.md) · 
 | 400 bots · join p50 (ms) | **{cv('ferrite', 400, 'joinP50', '{:.2f}')}** | {cv('paper', 400, 'joinP50', '{:,.2f}')} | {'DNF' if not ok('folia', 400) else cv('folia', 400, 'joinP50', '{:,.2f}')} | {cv('purpur', 400, 'joinP50', '{:,.2f}')} | {cv('leaf', 400, 'joinP50', '{:,.2f}')} |
 | 400 bots · peak RSS (MiB) | **{rss('ferrite', 400)}** | {rss('paper', 400)} | {'DNF' if not ok('folia', 400) else rss('folia', 400)} | {rss('purpur', 400)} | {rss('leaf', 400)} |
 
-JVM servers ran `-Xms1G -Xmx4G`; Ferrite is the release LTO binary. CPU/RSS are per server process from `/proc` (bot clients run in a separate process). One run per load point on a shared host, not a tuned A/B; join time is defined by the harness (connect to play-ready), and Folia 400 did not finish the join phase.
+JVM servers ran `-Xms1G -Xmx4G`; Ferrite is the release LTO binary. CPU/RSS are per server process from `/proc` (bot clients run in a separate process). One run per load point on a shared host, not a tuned A/B; join time is defined by the harness (connect to play-ready), and Folia 400 did not finish the join phase. With 100 bots, p99 is the 99th of 100 samples (the second slowest bot), so it naturally sits near max; with 400 bots it is the 396th of 400. The full report lists p50/p90/p99/max.
 
 ---
 
@@ -191,7 +191,7 @@ def key_ko() -> str:
 | 외부 100봇 접속 p50 / 피크 RSS | **{cv('ferrite', 100, 'joinP50', '{:.2f}')} ms / {rss('ferrite', 100)} MiB** | 같은 호스트, 일반 월드, view 8: {others100} (RSS는 아래 표) |
 | 외부 400봇 접속 p50 | **{cv('ferrite', 400, 'joinP50', '{:.2f}')} ms** | {others400} (400봇 결과는 아래 표) |
 
-v1.2.16(릴리스 LTO)은 이전 값을 이월하지 않고 전체 스위트를 다시 측정했습니다: 13개 시나리오 봇 매트릭스(27회), 전 차원 포함 1~12스레드 월드젠 스케일링, 지형+표면 5회, Paper 26.3·Folia 26.3·Purpur 26.3·Leaf 26.3과의 동일 호스트 100/400봇 외부 비교. 800봇/view 10 시나리오는 평균 {H['avgMspt']:.2f} ms(p99 {H['p99Mspt']:.2f} ms, 최대 {H['maxMspt']:.1f} ms, 50 ms 초과 0회), 피크 RSS {H['rssPeakMb']:,.1f} MiB였고, 1,000봇 view 2는 평균 {K['avgMspt']:.2f} ms(p99 {K['p99Mspt']:.2f} ms, {K['rssPeakMb']:,.0f} MiB), 200봇 view 16은 평균 {S['fix200v16']['avgMspt']:.2f} ms(p99 {S['fix200v16']['p99Mspt']:.2f} ms, {S['fix200v16']['rssPeakMb']:.0f} MiB)였습니다. 순수 Rust 월드젠은 12스레드에서 {SCALING[12]['cps']:.1f} cps(1스레드 대비 {SCALING[12]['speedup']:.2f}×), 지형+표면은 {TERRAIN['medianUs'] / 1000:.2f} ms/청크이며 `worldgen_hash` md5는 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`입니다. 매트릭스는 1분 부하가 {M['session']['loadMin']:.1f}~{M['session']['loadMax']:.1f}로 변한 공유 호스트에서 실행했으므로, 값은 여러 회차의 중앙값으로 읽어야 합니다.
+v1.2.16(릴리스 LTO)은 이전 값을 이월하지 않고 전체 스위트를 다시 측정했습니다: 13개 시나리오 봇 매트릭스(27회), 전 차원 포함 1~12스레드 월드젠 스케일링, 지형+표면 5회, Paper 26.3·Folia 26.3·Purpur 26.3·Leaf 26.3과의 동일 호스트 100/400봇 외부 비교. 800봇/view 10 시나리오는 평균 {H['avgMspt']:.2f} ms(p99 {H['p99Mspt']:.2f} ms, 최대 {H['maxMspt']:.1f} ms, 50 ms 초과 {H['tickOver50Ms']}회), 피크 RSS {H['rssPeakMb']:,.1f} MiB였고, 1,000봇 view 2는 평균 {K['avgMspt']:.2f} ms(p99 {K['p99Mspt']:.2f} ms, {K['rssPeakMb']:,.0f} MiB), 200봇 view 16은 평균 {S['fix200v16']['avgMspt']:.2f} ms(p99 {S['fix200v16']['p99Mspt']:.2f} ms, {S['fix200v16']['rssPeakMb']:.0f} MiB)였습니다. 순수 Rust 월드젠은 12스레드에서 {SCALING[12]['cps']:.1f} cps(1스레드 대비 {SCALING[12]['speedup']:.2f}×), 지형+표면은 {TERRAIN['medianUs'] / 1000:.2f} ms/청크이며 `worldgen_hash` md5는 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`입니다. 매트릭스는 1분 부하가 {M['session']['loadMin']:.1f}~{M['session']['loadMax']:.1f}로 변한 공유 호스트에서 실행했으므로, 값은 여러 회차의 중앙값으로 읽어야 합니다.
 
 최신 릴리즈 노트: [v1.2.16 릴리즈 노트](docs/release-notes-v1.2.16.md) · 전체 리포트: [v1.2.16 성능 리포트](docs/perf/v1.2.16/README.md) · 원본 데이터: [metrics.json](docs/perf/v1.2.16/metrics.json). 이전 리포트는 Previous benchmarks에 링크만 남기며, 그 수치는 이 문서에 섞지 않았습니다.
 
@@ -204,7 +204,7 @@ v1.2.16(릴리스 LTO)은 이전 값을 이월하지 않고 전체 스위트를 
 | 400봇 · 접속 p50 (ms) | **{cv('ferrite', 400, 'joinP50', '{:.2f}')}** | {cv('paper', 400, 'joinP50', '{:,.2f}')} | {'DNF' if not ok('folia', 400) else cv('folia', 400, 'joinP50', '{:,.2f}')} | {cv('purpur', 400, 'joinP50', '{:,.2f}')} | {cv('leaf', 400, 'joinP50', '{:,.2f}')} |
 | 400봇 · 피크 RSS (MiB) | **{rss('ferrite', 400)}** | {rss('paper', 400)} | {'DNF' if not ok('folia', 400) else rss('folia', 400)} | {rss('purpur', 400)} | {rss('leaf', 400)} |
 
-JVM 서버는 `-Xms1G -Xmx4G`로 실행했고 Ferrite는 릴리스 LTO 바이너리입니다. CPU·RSS는 `/proc`에서 읽은 서버 프로세스 값이며 봇 클라이언트는 별도 프로세스입니다. 부하별 1회 실행이며 튜닝한 A/B가 아닙니다. 접속 시간은 하니스 정의(연결~플레이 준비 완료)이고, Folia 400봇은 접속 단계를 완료하지 못했습니다.
+JVM 서버는 `-Xms1G -Xmx4G`로 실행했고 Ferrite는 릴리스 LTO 바이너리입니다. CPU·RSS는 `/proc`에서 읽은 서버 프로세스 값이며 봇 클라이언트는 별도 프로세스입니다. 부하별 1회 실행이며 튜닝한 A/B가 아닙니다. 접속 시간은 하니스 정의(연결~플레이 준비 완료)이고, Folia 400봇은 접속 단계를 완료하지 못했습니다. 100봇에서 p99는 100개 표본 중 99번째(두 번째로 느린 봇) 값이라 max에 가깝고, 400봇에서는 400개 중 396번째입니다. 전체 리포트에 p50/p90/p99/max가 있습니다.
 
 ---
 
@@ -233,7 +233,7 @@ All charts and tables in this section are **v1.2.16 only**, measured 2026-12-20 
   <img src="docs/perf/v1.2.16/bench-join.png" alt="v1.2.16 join latency p50 and p99 across all 13 scenarios" width="100%">
 </p>
 
-*Join latency from connect to play-ready per bot across the 13 scenarios (in-process harness; superflat 100-bot p50 {S100['joinP50']:.2f} ms). At high bot counts p99 rises (800/view 10: {H['joinP50']:.1f} ms p50, {H['joinP99']:,.0f} ms p99) because all bots connect within the staggered join window.*
+*Join latency from connect to play-ready per bot across the 13 scenarios (in-process harness; superflat 100-bot p50 {S100['joinP50']:.2f} ms, p99 {S100['joinP99']:.2f} ms). Every bot drains the join storm and waits for all bots to join before walking, so join p99 is not mixed with walk load; at high bot counts it reflects admission load during the staggered connect window (800/view 10: {H['joinP50']:.1f} ms p50, {H['joinP99']:,.1f} ms p99).*
 
 ### Peak RSS and CPU
 
@@ -271,8 +271,8 @@ All charts and tables in this section are **v1.2.16 only**, measured 2026-12-20 
 
 - **Same host and fresh worlds.** Each server ran in its own cleaned directory under `.depot/compare-v1.2.16/` with `online-mode=false`, `white-list=false`, `enforce-whitelist=false`, `view-distance=8`, `simulation-distance=8`, `level-seed=0`, `max-players=500`, `spawn-protection=0`, on `127.0.0.1:25650`. JVMs: `-Xms1G -Xmx4G` (OpenJDK 25); Ferrite: release LTO `ferrite-server --headless`.
 - **Same client, two loads.** The release `ferrite-bench --cli N` external client ran `N=100` and `N=400` bots with 5 ms stagger, 10 s settle and a 30 s walk (one small random movement and `client_tick_end` per second). The `client_tick_end` packet was added to the external client path so vanilla-family servers accept repeated movement; Ferrite ignores it.
-- **What is measured.** Join time is per bot from TCP connect to play-ready as seen by the client harness. Peak RSS is `VmHWM` and CPU is `/proc/<pid>/stat` utime+stime divided by wall time (boot excluded from CPU; boot time recorded separately). Throughput is bytes received by all bots divided by walk duration. Bot processes run outside the measured server process.
-- **Not measured / limits.** One run per server per load point on a shared host; JVM startup/JIT warmup is not included in join time (boot happens first), but JIT warmup during the 100/400-bot run is. No server-side TPS/MSPT probe is used for non-Ferrite servers. Join latency is not identical to a real client's loading screen: JVM servers generate/send more chunks before the play-ready packet. Folia 400-bot run did not finish joining: connections timed out and the harness aborted. These are fresh 2026-12-20 numbers, not tuned best-case configs.
+- **What is measured.** Join time is per bot from TCP connect to play-ready as seen by the client harness. Peak RSS is `VmHWM` and CPU is `/proc/<pid>/stat` utime+stime divided by wall time (boot excluded from CPU; boot time recorded separately). Throughput is bytes received by all bots divided by total elapsed bot-run time (join/settle plus walk). Bot processes run outside the measured server process.
+- **Not measured / limits.** One run per server per load point on a shared host; JVM startup/JIT warmup is not included in join time (boot happens first), but JIT warmup during the 100/400-bot run is. No server-side TPS/MSPT probe is used for non-Ferrite servers. Join latency is not identical to a real client's loading screen: JVM servers generate/send more chunks before the play-ready packet. Folia 400-bot run did not finish joining: connections timed out and the harness aborted. These are fresh 2026-12-20 numbers, not tuned best-case configs. With 100 bots, p99 is the 99th of 100 samples (the second slowest bot), so it sits close to max; with 400 bots it is the 396th of 400. The full report lists p50/p90/p99/max.
 
 {feature_block("en")}<details>
 <summary><b>Full release matrix</b> — all 13 bot scenarios, v1.2.16</summary>
@@ -332,7 +332,7 @@ def performance_ko() -> str:
   <img src="docs/perf/v1.2.16/bench-join.png" alt="v1.2.16 13개 시나리오 접속 지연 p50·p99" width="100%">
 </p>
 
-*13개 시나리오의 봇별 연결~플레이 준비 완료 지연(인프로세스 하니스; 슈퍼플랫 100봇 p50 {S100['joinP50']:.2f} ms). 봇 수가 많으면 p99가 오릅니다(800/view 10: p50 {H['joinP50']:.1f} ms, p99 {H['joinP99']:,.0f} ms).*
+*13개 시나리오의 봇별 연결~플레이 준비 완료 지연(인프로세스 하니스; 슈퍼플랫 100봇 p50 {S100['joinP50']:.2f} ms, p99 {S100['joinP99']:.2f} ms). 모든 봇은 접속 폭주를 읽어내며 다른 봇의 접속이 끝날 때까지 기다린 뒤 함께 걷기 때문에 접속 p99에 주행 부하가 섞이지 않습니다. 봇 수가 많으면 접속 창의 유입 부하가 반영됩니다(800/view 10: p50 {H['joinP50']:.1f} ms, p99 {H['joinP99']:,.1f} ms).*
 
 ### 피크 RSS와 CPU
 
@@ -370,8 +370,8 @@ def performance_ko() -> str:
 
 - **동일 호스트·새 월드.** 각 서버는 `.depot/compare-v1.2.16/` 아래 정리된 디렉터리에서 `online-mode=false`, `white-list=false`, `enforce-whitelist=false`, `view-distance=8`, `simulation-distance=8`, `level-seed=0`, `max-players=500`, `spawn-protection=0`, `127.0.0.1:25650`으로 실행했습니다. JVM은 `-Xms1G -Xmx4G`(OpenJDK 25), Ferrite는 릴리스 LTO `ferrite-server --headless`입니다.
 - **같은 클라이언트, 두 부하.** 릴리스 `ferrite-bench --cli N` 외부 클라이언트로 100·400봇을 5 ms 간격으로 접속시키고 10초 안정화 후 30초 동안 초당 1회 미세 이동과 `client_tick_end`를 보냈습니다. 바닐라 계열 서버가 반복 이동을 허용하도록 외부 클라이언트 경로에 `client_tick_end`를 추가했습니다(Ferrite는 무시).
-- **측정 항목.** 접속 시간은 봇별 TCP 연결부터 클라이언트 하니스가 본 플레이 준비 완료까지입니다. 피크 RSS는 `VmHWM`, CPU는 `/proc/<pid>/stat` utime+stime을 벽시계로 나눈 값(부팅 제외, 부팅 시간은 별도 기록)입니다. 처리량은 30초 동안 모든 봇이 받은 바이트/시간입니다. 봇 프로세스는 측정 대상 서버 프로세스 밖에서 돕니다.
-- **측정하지 않은 것·한계.** 공유 호스트에서 서버·부하별 1회 실행이며, JVM JIT 워밍업은 접속 시간에 포함되지 않지만 100/400봇 실행 중 워밍업은 포함됩니다. Ferrite 외 서버의 TPS/MSPT는 별도 프로브를 쓰지 않았습니다. 접속 시간은 실제 클라이언트 로딩 화면과 같지 않으며 JVM 서버는 플레이 준비 패킷 전에 더 많은 청크를 생성·전송합니다. Folia 400봇은 접속 단계를 끝내지 못했습니다(연결 타임아웃 후 하니스 중단). 2026-12-20 새 측정이며 튜닝한 최적 설정이 아닙니다.
+- **측정 항목.** 접속 시간은 봇별 TCP 연결부터 클라이언트 하니스가 본 플레이 준비 완료까지입니다. 피크 RSS는 `VmHWM`, CPU는 `/proc/<pid>/stat` utime+stime을 벽시계로 나눈 값(부팅 제외, 부팅 시간은 별도 기록)입니다. 처리량은 모든 봇이 받은 바이트를 전체 경과 시간(접속·안정화·주행)으로 나눈 값입니다. 봇 프로세스는 측정 대상 서버 프로세스 밖에서 돕니다.
+- **측정하지 않은 것·한계.** 공유 호스트에서 서버·부하별 1회 실행이며, JVM JIT 워밍업은 접속 시간에 포함되지 않지만 100/400봇 실행 중 워밍업은 포함됩니다. Ferrite 외 서버의 TPS/MSPT는 별도 프로브를 쓰지 않았습니다. 접속 시간은 실제 클라이언트 로딩 화면과 같지 않으며 JVM 서버는 플레이 준비 패킷 전에 더 많은 청크를 생성·전송합니다. Folia 400봇은 접속 단계를 끝내지 못했습니다(연결 타임아웃 후 하니스 중단). 2026-12-20 새 측정이며 튜닝한 최적 설정이 아닙니다. 100봇에서 p99는 100개 표본 중 99번째(두 번째로 느린 봇) 값이라 max에 가깝고, 400봇에서는 400개 중 396번째입니다. 전체 리포트에 p50/p90/p99/max가 있습니다.
 
 {feature_block("ko")}<details>
 <summary><b>전체 릴리스 매트릭스</b> — v1.2.16 13개 봇 시나리오</summary>
@@ -461,7 +461,7 @@ def why_ko() -> str:
 |---|---|---|---|
 | 1 | 부하가 늘어도 접속이 빠름 | 100봇 접속 p50 **{cv('ferrite', 100, 'joinP50', '{:.1f}')} ms** 대 {r100_others}. 400봇: **{cv('ferrite', 400, 'joinP50', '{:.1f}')} ms** 대 {r400_others} | Rust 서버는 JIT 워밍업이 없고 접속 수락이 저렴해 클라이언트 하니스가 플레이 준비를 빨리 봅니다. 접속 정의는 실제 클라이언트 로딩 화면과 다르며 JVM 서버는 그 패킷 전에 더 많은 청크 작업을 합니다. |
 | 2 | 작은 메모리 | 외부 100봇 피크 RSS: **{rss('ferrite', 100)} MiB** 대 Paper {rss('paper', 100)}, Folia {rss('folia', 100)}, Purpur {rss('purpur', 100)}, Leaf {rss('leaf', 100)} MiB. 400봇: **{rss('ferrite', 400)} MiB** 대 Paper {rss('paper', 400)}, Purpur {rss('purpur', 400)}, Leaf {rss('leaf', 400)} MiB | `mimalloc` 네이티브 바이너리, 지연 로딩 레지스트리, JVM 힙 없음. JVM은 `-Xms1G -Xmx4G`로 실행했으므로 RSS 일부는 설정된 힙입니다. |
-| 3 | 틱이 예산 안에 머무름 | 800봇/view 10: **평균 {H['avgMspt']:.2f} ms, p99 {H['p99Mspt']:.2f} ms, 최대 {H['maxMspt']:.1f} ms, 50 ms 초과 0회**; 1,000봇/view 2: 평균 {K['avgMspt']:.2f} ms, p99 {K['p99Mspt']:.2f} ms; 200봇/view 16: 평균 {S['fix200v16']['avgMspt']:.2f} ms, p99 {S['fix200v16']['p99Mspt']:.2f} ms | 리전 병렬 틱이라 붐비는 구역이 전역 틱 락을 잡지 않습니다(`ferrite-region` 스케줄러, 리전 소유 엔티티·유체·레드스톤). 인프로세스 수치는 봇 CPU를 포함하며 서버 간 MSPT 우위를 주장하지 않습니다. |
+| 3 | 틱이 예산 안에 머무름 | 800봇/view 10: **평균 {H['avgMspt']:.2f} ms, p99 {H['p99Mspt']:.2f} ms, 최대 {H['maxMspt']:.1f} ms, 50 ms 초과 {H['tickOver50Ms']}회**; 1,000봇/view 2: 평균 {K['avgMspt']:.2f} ms, p99 {K['p99Mspt']:.2f} ms; 200봇/view 16: 평균 {S['fix200v16']['avgMspt']:.2f} ms, p99 {S['fix200v16']['p99Mspt']:.2f} ms | 리전 병렬 틱이라 붐비는 구역이 전역 틱 락을 잡지 않습니다(`ferrite-region` 스케줄러, 리전 소유 엔티티·유체·레드스톤). 인프로세스 수치는 봇 CPU를 포함하며 서버 간 MSPT 우위를 주장하지 않습니다. |
 | 4 | 외부 테스트에서 서버 CPU가 낮음 | 400봇 서버 프로세스 평균 CPU: **{cv('ferrite', 400, 'cpuPct', '{:.0f}')}%** 대 {comp_servers_cpu(400)}; 100봇: **{cv('ferrite', 100, 'cpuPct', '{:.0f}')}%** 대 {comp_servers_cpu(100)}. 인프로세스 매트릭스 800/view 10은 봇 포함 {H['cpuPct']:.0f}% | 네이티브 스레드, GC/JIT 스레드 없음, 공유 패킷 배치 인코딩. CPU는 외부 실행에서 프로세스 utime+stime/벽시계로 측정했고 접속 구간에 몰리며 코어별 포화 프로필은 아닙니다. |
 | 5 | 월드젠이 순수 Rust 병렬 | 12스레드 **{SCALING[12]['cps']:.1f} chunks/s**(1스레드 {SCALING[1]['cps']:.1f}; {SCALING[12]['speedup']:.2f}×, 효율 {SCALING[12]['efficiency']:.1f}%), 네더 {DIMS['Nether']['12']['cps']:,.1f} cps, 엔드 {DIMS['End']['12']['cps']:,.1f} cps, 지형 {TERRAIN['medianUs'] / 1000:.3f} ms/청크, 비트 동일 해시 `{TERRAIN['hash']}` | 청크 생성이 JVM 없는 순수 Rust이며 조밀 피처 타일, 합쳐진 밀도 테이블, 메모화 경계·구조 시작점, SIMD 배치 노이즈를 씁니다. 저장소에 다른 서버 월드젠 수치가 없어 비교하지 않습니다. |
 

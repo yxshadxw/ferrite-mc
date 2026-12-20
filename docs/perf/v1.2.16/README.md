@@ -4,10 +4,10 @@ Fresh release-LTO measurements on 2026-12-20. All bot, worldgen, terrain and com
 
 ## Environment
 
-- Host: 12 logical vCPU Xeon 8358, 62 GiB RAM, shared host. Matrix 1-minute load at run start ranged **1.00–9.13**; external comparison started at load 3.18.
+- Host: 12 logical vCPU Xeon 8358, 62 GiB RAM, shared host. Matrix 1-minute load at run start ranged **1.89–9.66**; external comparison started at load 3.18.
 - Build: release LTO binaries (`target/release/ferrite-server`, `target/release/ferrite-bench`, `target/release/examples/worldgen_bench`, `terrain_bench`).
-- Date: 2026-12-20 (matrix 11:16–11:33 UTC; external comparison 11:47–12:03 UTC, Leaf 100-bot load rerun at 12:02 UTC after the first boot-detection attempt failed).
-- Bot matrix: per-metric median of 2 runs per scenario, 3 runs for 800 bots/view 10 (27 runs total); server and bot clients share one process for the in-process matrix, so RSS/CPU include bot clients.
+- Date: 2026-12-20 (matrix rerun 12:32–12:49 UTC; external comparison 11:47–12:03 UTC, Leaf 100-bot load rerun at 12:02 UTC after the first boot-detection attempt failed).
+- Bot matrix: per-metric median of 2 runs per scenario, 3 runs for 800 bots/view 10 (27 runs total); server and bot clients share one process for the in-process matrix, so RSS/CPU include bot clients. Every bot drains the join storm and waits for all bots to finish joining before starting its 30 s walk, so join p99 measures connect-to-play-ready and is not inflated by earlier bots already walking.
 - `worldgen_bench`: Overworld scaling 256 chunks × 5 reps for 1–12 threads; dimensions 128 chunks × 3 reps. Seed 12345.
 - `terrain_bench`: 5 release runs, best of 5 over 64 chunks.
 - External comparison: Ferrite v1.2.16 release LTO vs Paper 26.3-251-main@da964e3 (2026-11-14T13:23:20Z), Folia 26.3-26-ver/26.3.x@eca40f9 (2026-11-19T04:43:55Z), Purpur 26.3-2660-HEAD@a040e50 (2026-11-18T23:30:22Z), Leaf 26.3-22-ver/26.3@3ab8807 (2026-11-07T22:01:24Z). Fresh clean world per server, `online-mode=false`, `white-list=false`, `enforce-whitelist=false`, `view-distance=8`, `simulation-distance=8`, `level-seed=0`, `max-players=500`, `spawn-protection=0`, `127.0.0.1:25650`. JVMs `-Xms1G -Xmx4G` (OpenJDK 25).
@@ -16,40 +16,40 @@ Fresh release-LTO measurements on 2026-12-20. All bot, worldgen, terrain and com
 
 | Scenario | Avg ms | p50 | p90 | p99 | p99.9 | Max | Peak RSS MiB | Threads | Join p50 ms | Join p99 ms | CPU % | Recv MiB/s | >50 / >100 ms ticks |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 800 bots · Fixture view 10 | 7.336 | 7.117 | 9.020 | 13.408 | 24.041 | 40.283 | 960.8 | 85 | 41.052 | 1268.251 | 719.9 | 71.30 | 0 / 0 |
-| 400 bots · Fixture view 10 | 6.396 | 5.995 | 7.764 | 15.235 | 23.918 | 30.184 | 568.1 | 82 | 3.188 | 61.084 | 706.0 | 70.20 | 0 / 0 |
-| 800 bots · Fixture view 6 | 5.416 | 4.787 | 7.752 | 15.367 | 26.207 | 34.687 | 1025.2 | 84 | 35.431 | 927.764 | 720.6 | 69.06 | 0 / 0 |
-| 200 bots · Fixture view 16 | 5.334 | 5.030 | 6.839 | 8.969 | 20.599 | 26.157 | 447.1 | 78 | 3.977 | 17.215 | 324.4 | 38.67 | 0 / 0 |
-| 400 bots · Fixture view 6 | 4.165 | 3.731 | 5.331 | 13.427 | 15.136 | 19.764 | 522.2 | 84 | 2.738 | 67.132 | 486.8 | 50.13 | 0 / 0 |
-| 400 bots · forceload ×10 | 4.117 | 3.648 | 5.348 | 12.607 | 21.677 | 31.843 | 537.4 | 82 | 2.892 | 62.133 | 498.3 | 50.22 | 0 / 0 |
-| 1,000 bots · Fixture view 2 | 4.058 | 3.710 | 5.575 | 10.427 | 42.213 | 46.392 | 1058.2 | 76 | 41.451 | 1353.909 | 678.7 | 48.76 | 0 / 0 |
-| 800 bots · standing still | 3.978 | 3.004 | 5.653 | 16.337 | 21.221 | 33.693 | 695.5 | 83 | 3.201 | 50.446 | 219.0 | 25.92 | 0 / 0 |
-| 400 bots · Fixture view 2 | 2.359 | 2.120 | 2.849 | 10.986 | 13.407 | 26.135 | 353.1 | 74 | 2.717 | 31.574 | 388.3 | 35.35 | 0 / 0 |
-| 400 bots · 1 ms join storm | 2.235 | 2.045 | 2.774 | 6.004 | 12.896 | 28.031 | 355.3 | 84 | 3.976 | 79.770 | 443.5 | 37.72 | 0 / 0 |
-| 400 bots · Superflat | 1.069 | 0.927 | 1.044 | 5.998 | 11.015 | 16.808 | 261.5 | 82 | 2.832 | 51.722 | 404.0 | 33.17 | 0 / 0 |
-| 100 bots · Fixture view 2 | 0.896 | 0.736 | 1.337 | 2.567 | 3.960 | 9.338 | 175.2 | 68 | 1.894 | 6.290 | 43.1 | 3.46 | 0 / 0 |
-| 100 bots · Superflat | 0.371 | 0.316 | 0.403 | 1.192 | 2.772 | 8.973 | 138.8 | 65 | 1.822 | 6.785 | 36.9 | 2.19 | 0 / 0 |
+| 800 bots · Fixture view 10 | 7.678 | 7.375 | 9.207 | 13.601 | 28.125 | 31.838 | 903.2 | 81 | 2.245 | 18.725 | 730.5 | 72.51 | 0 / 0 |
+| 400 bots · Fixture view 10 | 6.224 | 5.771 | 7.899 | 16.665 | 18.498 | 27.108 | 562.6 | 81 | 2.104 | 9.552 | 711.9 | 70.11 | 0 / 0 |
+| 800 bots · Fixture view 6 | 5.277 | 4.769 | 7.153 | 10.998 | 24.685 | 28.819 | 960.9 | 80 | 2.131 | 16.270 | 713.5 | 65.37 | 0 / 0 |
+| 200 bots · Fixture view 16 | 4.912 | 4.704 | 6.579 | 8.715 | 11.750 | 19.197 | 456.7 | 79 | 2.969 | 21.392 | 320.8 | 39.10 | 0 / 0 |
+| 1,000 bots · Fixture view 2 | 4.204 | 3.784 | 5.858 | 9.396 | 12.393 | 20.681 | 903.4 | 74 | 2.437 | 19.902 | 670.7 | 41.97 | 0 / 0 |
+| 400 bots · Fixture view 6 | 4.020 | 3.399 | 5.655 | 12.689 | 19.488 | 28.999 | 516.2 | 80 | 2.022 | 11.880 | 466.6 | 50.49 | 0 / 0 |
+| 400 bots · forceload ×10 | 3.912 | 3.309 | 5.495 | 11.559 | 15.621 | 24.332 | 522.8 | 79 | 2.029 | 9.834 | 481.5 | 50.60 | 0 / 0 |
+| 800 bots · standing still | 3.787 | 3.003 | 4.230 | 15.938 | 22.053 | 27.119 | 688.1 | 81 | 2.117 | 16.385 | 195.9 | 24.54 | 0 / 0 |
+| 400 bots · Fixture view 2 | 2.160 | 1.690 | 3.306 | 8.082 | 11.641 | 12.386 | 360.5 | 73 | 1.971 | 8.727 | 393.2 | 35.79 | 0 / 0 |
+| 400 bots · 1 ms join storm | 2.066 | 1.651 | 3.024 | 8.271 | 12.396 | 28.007 | 355.4 | 90 | 2.241 | 11.189 | 415.6 | 37.52 | 0 / 0 |
+| 400 bots · Superflat | 1.062 | 0.770 | 1.497 | 6.513 | 9.827 | 11.251 | 269.5 | 80 | 1.931 | 6.789 | 380.0 | 33.19 | 0 / 0 |
+| 100 bots · Fixture view 2 | 0.799 | 0.651 | 1.276 | 2.232 | 3.554 | 9.384 | 177.2 | 66 | 1.969 | 3.748 | 38.6 | 3.44 | 0 / 0 |
+| 100 bots · Superflat | 0.339 | 0.252 | 0.497 | 1.078 | 2.793 | 8.338 | 139.2 | 65 | 1.792 | 3.300 | 31.8 | 2.19 | 0 / 0 |
 
-Key rows: 800 bots/view 10 averaged **7.336 ms** with p99 **13.408 ms**, max 40.283 ms, 0 ticks over 50 ms and 0 over 100 ms, 960.8 MiB peak RSS (server + bots). 1,000 bots/view 2 averaged 4.058 ms with p99 10.427 ms and 1058.2 MiB. 200 bots/view 16 averaged 5.334 ms with p99 8.969 ms.
+Key rows: 800 bots/view 10 averaged **7.678 ms** with p99 **13.601 ms**, max 31.838 ms, 0 ticks over 50 ms and 0 over 100 ms, 903.2 MiB peak RSS (server + bots). 1,000 bots/view 2 averaged 4.204 ms with p99 9.396 ms and 903.4 MiB. 200 bots/view 16 averaged 4.912 ms with p99 8.715 ms.
 
-Raw logs: `docs/perf/v1.2.16/raw/full/reps/<scenario>-r<rep>.log`. Matrix script: [`tools/bench_matrix_v1_2_16.sh`](../../../tools/bench_matrix_v1_2_16.sh).
+Join p50/p99 is measured per bot from its staggered connect start to play-ready. Bots wait for the full join storm before walking, so the join tail is not mixed with walk load. Raw logs: `docs/perf/v1.2.16/raw/full/reps/<scenario>-r<rep>.log`. Matrix script: [`tools/bench_matrix_v1_2_16.sh`](../../../tools/bench_matrix_v1_2_16.sh).
 
 ### Top tick stages at 800 bots/view 10
 
 | Stage | Self ms | Total ms | Calls | % of tick |
 |---|---:|---:|---:|---:|
-| `region-tick/players` | 515.4 | 733.7 | 786 | 1467.4% |
-| `region-fluids/advance` | 349.5 | 349.5 | 744 | 699.0% |
-| `global-tick/entity-tracking` | 264.4 | 264.4 | 786 | 528.8% |
-| `region-tick/region/refresh` | 127.9 | 127.9 | 786 | 255.8% |
-| `region-tick/fire` | 27.2 | 27.2 | 786 | 54.5% |
-| `region-tick/finish` | 11.9 | 195.3 | 786 | 390.6% |
-| `region-tick/entities` | 11.4 | 1488.4 | 786 | 2976.9% |
-| `region-tick/hoppers` | 7.9 | 7.9 | 786 | 15.8% |
-| `region-fluids/updates` | 6.6 | 6.6 | 744 | 13.3% |
-| `region-tick/track-entities` | 4.1 | 1081.4 | 786 | 2162.7% |
-| `region-tick/gravity-redstone` | 2.2 | 229.5 | 786 | 458.9% |
-| `region-tick/buttons-and-block-updates` | 1.5 | 269.0 | 786 | 538.0% |
+| `region-tick/players` | 525.6 | 728.6 | 741 | 1457.2% |
+| `region-fluids/advance` | 304.0 | 304.0 | 695 | 608.0% |
+| `global-tick/entity-tracking` | 211.5 | 211.5 | 741 | 422.9% |
+| `region-tick/region/refresh` | 175.5 | 175.5 | 741 | 351.1% |
+| `region-tick/fire` | 13.3 | 13.3 | 741 | 26.6% |
+| `region-tick/entities` | 11.8 | 1656.2 | 741 | 3312.3% |
+| `region-tick/finish` | 11.3 | 178.1 | 741 | 356.2% |
+| `region-fluids/updates` | 5.9 | 5.9 | 695 | 11.8% |
+| `region-tick/track-entities` | 4.0 | 845.7 | 741 | 1691.3% |
+| `region-tick/gravity-redstone` | 2.0 | 239.1 | 741 | 478.2% |
+| `region-tick/buttons-and-block-updates` | 1.4 | 234.5 | 741 | 469.1% |
+| `region-tick/containers` | 1.0 | 71.9 | 741 | 143.9% |
 
 Stage values are total over the median-average run; `% of tick` is per-call or per-run scaling as printed by Ferrite's profiler. Full report is in `raw/full/reps/fix800v10-r*.log`.
 
@@ -115,9 +115,9 @@ Raw CSV: [`worldgen-1216.csv`](worldgen-1216.csv), log: [`worldgen-1216.log`](wo
 
 The same release `ferrite-bench --cli N` external client connected `N=100` and `N=400` bots with `BOTS_ADDR=127.0.0.1:25650`, `BOTS_VIEW=8`, `BOTS_STAGGER_MS=5`, `BOTS_WALK_SECS=30`, `BOTS_SETTLE_SECS=10`. Each bot waits 10 s after joining, then walks for 30 s sending one small random position move per second. The external client also sends `client_tick_end` after each move: vanilla-family servers accept one position packet per client tick and reset that gate only on `client_tick_end`; without it Paper/Folia/Purpur/Leaf kick the bot with `Invalid move player packet received`. Ferrite ignores the packet. This change is in `crates/ferrite-bench/src/harness.rs` (`run_external` only).
 
-**Definitions.** Join time is measured per bot by the client from TCP connect until the first play-ready state; boot time is time from server process launch until readiness (`Done (` or Ferrite listener line) and is recorded separately. Wall time is from bot client start to exit. RSS is read from `/proc/<pid>/status` (`VmRSS` ready, `VmHWM` peak). CPU is `/proc/<pid>/stat` utime+stime delta divided by wall time (boot excluded); process CPU can exceed 100% across threads. Throughput is bytes received by all bots divided by walk duration. Bot clients run in a separate process, so their CPU/RSS are not included in the server figures.
+**Definitions.** Join time is measured per bot by the client from TCP connect until the first play-ready state; boot time is time from server process launch until readiness (`Done (` or Ferrite listener line) and is recorded separately. Wall time is from bot client start to exit. RSS is read from `/proc/<pid>/status` (`VmRSS` ready, `VmHWM` peak). CPU is `/proc/<pid>/stat` utime+stime delta divided by wall time (boot excluded); process CPU can exceed 100% across threads. Throughput is bytes received by all bots divided by total elapsed bot-run time (join/settle plus walk). With 100 bots, p99 is the 99th of 100 samples (the second slowest bot), so it naturally sits close to max; with 400 bots it is the 396th of 400. Bot clients run in a separate process, so their CPU/RSS are not included in the server figures.
 
-**Result notes.** Folia 400-bot run failed in the join phase: bots timed out / server closed connections and the harness aborted after the 300 s join barrier; its row records the failed run's boot, wall and peak RSS, with join/walk/throughput values zero. Paper 400-bot run completed with much slower joins (p50 10,830.25 ms, p99 20,453.34 ms) and a longer 64.54 s wall because all bots must finish joining before the 30 s walk begins. Ferrite 400-bot p50 was 10.48 ms and p99 146.68 ms. External comparison is one fresh run per server per bot load on a shared host and is not a tuned A/B; no server-side TPS/MSPT probe is used for the JVM servers, and join time is not a real client loading-screen measurement.
+**Result notes.** Folia 400-bot run failed in the join phase: bots timed out / server closed connections and the harness aborted after the 300 s join barrier; its row records the failed run's boot, wall and peak RSS, with join/walk/throughput values zero. Paper 400-bot run completed with much slower joins (p50 10,830.25 ms, p99 20,453.34 ms) and a longer 64.54 s wall because all bots must finish joining before the 30 s walk begins. Ferrite 400-bot p50 was 10.48 ms and p99 146.68 ms. External comparison is one fresh run per server per bot load on a shared host and is not a tuned A/B; no server-side TPS/MSPT probe is used for the JVM servers, and join time is not a real client loading-screen measurement. The external table keeps p90 and max next to p99 because a 100-bot p99 is the second-slowest bot and sits near max.
 
 Raw outputs: `docs/perf/v1.2.16/raw/compare/<server>-<bots>.{meta,out}` and `server-<server>-<bots>.log`; script: [`tools/bench_compare_v1_2_16.sh`](../../../tools/bench_compare_v1_2_16.sh); metrics: [`metrics.json`](metrics.json); charts: [`latency-tail.png`](latency-tail.png), [`bench-join.png`](bench-join.png), [`bench-resources.png`](bench-resources.png), [`bench-stages.png`](bench-stages.png), [`bench-worldgen.png`](bench-worldgen.png), [`compare-bukkit.png`](compare-bukkit.png).
 
