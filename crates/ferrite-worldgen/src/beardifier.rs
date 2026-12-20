@@ -96,16 +96,85 @@ fn bury(dx: f32, dy: f32, dz: f32) -> f32 {
 fn beard(k: &[f32], dx: i32, dy: i32, dz: i32, y_to_ground: i32) -> f32 {
     let (xi, yi, zi) = (dx + RADIUS, dy + RADIUS, dz + RADIUS);
     if ((xi as u32) < SIZE as u32) & ((yi as u32) < SIZE as u32) & ((zi as u32) < SIZE as u32) {
-        let dy_offset = y_to_ground as f32 + 0.5;
-        let (fx, fz) = (dx as f32, dz as f32);
-        let distance_sq = fx * fx + dy_offset * dy_offset + fz * fz;
-        let value = -dy_offset * fast_inv_sqrt(f64::from(distance_sq / 2.0)) as f32 / 2.0;
-        let idx = zi as usize * SIZE * SIZE + xi as usize * SIZE + yi as usize;
-        // SAFETY: the three bounds checks above prove xi, yi, zi are in 0..24.
-        value * unsafe { *k.get_unchecked(idx) }
+        beard_unchecked(
+            k,
+            dx,
+            dz,
+            y_to_ground,
+            xi as usize,
+            yi as usize,
+            zi as usize,
+        )
     } else {
         0.0
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn beard_unchecked(
+    k: &[f32],
+    dx: i32,
+    dz: i32,
+    y_to_ground: i32,
+    xi: usize,
+    yi: usize,
+    zi: usize,
+) -> f32 {
+    let dy_offset = y_to_ground as f32 + 0.5;
+    let (fx, fz) = (dx as f32, dz as f32);
+    let distance_sq = fx * fx + dy_offset * dy_offset + fz * fz;
+    let value = -dy_offset * fast_inv_sqrt(f64::from(distance_sq / 2.0)) as f32 / 2.0;
+    let idx = zi * SIZE * SIZE + xi * SIZE + yi;
+    // SAFETY: `add_rigid` only calls this with dx/dz/dy in 0..12, so every index is in 0..24.
+    value * unsafe { *k.get_unchecked(idx) }
+}
+
+/// Exact integer block box where `add_rigid` can return a non-zero term for this piece.
+fn rigid_influence(adjustment: TerrainAdjustment, b: [i32; 6], delta: i32) -> Option<[i32; 6]> {
+    let ground = b[1] + delta;
+    match adjustment {
+        TerrainAdjustment::None => None,
+        TerrainAdjustment::Bury => Some([
+            b[0] - 5,
+            ground - 11,
+            b[2] - 5,
+            b[3] + 5,
+            ground + 11,
+            b[5] + 5,
+        ]),
+        TerrainAdjustment::BeardThin => Some([
+            b[0] - 11,
+            ground - 12,
+            b[2] - 11,
+            b[3] + 11,
+            ground + 11,
+            b[5] + 11,
+        ]),
+        TerrainAdjustment::BeardBox => Some([
+            b[0] - 11,
+            ground - 11,
+            b[2] - 11,
+            b[3] + 11,
+            b[4] + 11,
+            b[5] + 11,
+        ]),
+        TerrainAdjustment::Encapsulate => Some([
+            b[0] - 11,
+            b[1] - 11,
+            b[2] - 11,
+            b[3] + 11,
+            b[4] + 11,
+            b[5] + 11,
+        ]),
+    }
+}
+
+/// Pieces and junctions whose 12-block X/Z influence reaches one chunk column.
+#[derive(Clone, Debug, Default)]
+struct ColumnBeard {
+    rigids: Vec<u16>,
+    junctions: Vec<u16>,
 }
 
 /// The density contribution of every structure piece near one chunk.
@@ -113,8 +182,16 @@ fn beard(k: &[f32], dx: i32, dy: i32, dz: i32, y_to_ground: i32) -> f32 {
 pub struct Beardifier {
     rigids: Vec<Rigid>,
     junctions: Vec<[i32; 3]>,
+    /// Wide legacy box used by `affects_box`/`is_empty` so `near_beard` keeps the same cells.
     affected: Option<[i32; 6]>,
+    /// Tight box around the exact influence boxes, safe for `sample` to return 0 early.
+    cover: Option<[i32; 6]>,
     kernel: &'static [f32],
+    /// Per-column index into `rigids`/`junctions` for the chunk `(chunk_x, chunk_z)` this
+    /// beardifier was built for. Empty when there are too few items for bucketing to pay off.
+    columns: Vec<ColumnBeard>,
+    chunk_x: i32,
+    chunk_z: i32,
 }
 
 impl Default for Beardifier {
@@ -123,7 +200,11 @@ impl Default for Beardifier {
             rigids: Vec::new(),
             junctions: Vec::new(),
             affected: None,
+            cover: None,
             kernel: kernel(),
+            columns: Vec::new(),
+            chunk_x: 0,
+            chunk_z: 0,
         }
     }
 }
@@ -138,8 +219,10 @@ impl Beardifier {
     ) -> Self {
         let (min_x, min_z) = (chunk_x * 16, chunk_z * 16);
         let mut rigids = Vec::new();
+        let mut rigid_boxes: Vec<[i32; 6]> = Vec::new();
         let mut junctions = Vec::new();
         let mut any: Option<[i32; 6]> = None;
+        let mut cover: Option<[i32; 6]> = None;
         let include = |any: &mut Option<[i32; 6]>, b: [i32; 6]| {
             *any = Some(match *any {
                 None => b,
@@ -163,13 +246,31 @@ impl Beardifier {
                 if !close {
                     continue;
                 }
+                let push_rigid = |rigids: &mut Vec<Rigid>,
+                                  boxes: &mut Vec<[i32; 6]>,
+                                  cover: &mut Option<[i32; 6]>,
+                                  delta: i32| {
+                    let Some(infl) = rigid_influence(*adjustment, b, delta) else {
+                        return;
+                    };
+                    rigids.push(Rigid {
+                        bounds: b,
+                        adjustment: *adjustment,
+                        ground_level_delta: delta,
+                    });
+                    boxes.push(infl);
+                    include(cover, infl);
+                };
                 if piece.pool_element {
                     if piece.rigid {
-                        rigids.push(Rigid {
-                            bounds: b,
-                            adjustment: *adjustment,
-                            ground_level_delta: piece.ground_level_delta,
-                        });
+                        push_rigid(
+                            &mut rigids,
+                            &mut rigid_boxes,
+                            &mut cover,
+                            piece.ground_level_delta,
+                        );
+                        // Keep the wide legacy `affected` box: `near_beard` must stay true for
+                        // the same cells so the cell shortcuts produce identical blocks.
                         include(&mut any, b);
                     }
                     for j in &piece.junctions {
@@ -180,14 +281,21 @@ impl Beardifier {
                         {
                             junctions.push(*j);
                             include(&mut any, [j[0], j[1], j[2], j[0], j[1], j[2]]);
+                            include(
+                                &mut cover,
+                                [
+                                    j[0] - RADIUS,
+                                    j[1] - RADIUS,
+                                    j[2] - RADIUS,
+                                    j[0] + RADIUS - 1,
+                                    j[1] + RADIUS - 1,
+                                    j[2] + RADIUS - 1,
+                                ],
+                            );
                         }
                     }
                 } else {
-                    rigids.push(Rigid {
-                        bounds: b,
-                        adjustment: *adjustment,
-                        ground_level_delta: 0,
-                    });
+                    push_rigid(&mut rigids, &mut rigid_boxes, &mut cover, 0);
                     include(&mut any, b);
                 }
             }
@@ -202,11 +310,40 @@ impl Beardifier {
                 a[5] + 24,
             ]
         });
+        let mut columns = Vec::new();
+        if rigids.len() > 2 || junctions.len() > 4 {
+            columns = vec![ColumnBeard::default(); 256];
+            for lz in 0..16i32 {
+                for lx in 0..16i32 {
+                    let x = min_x + lx;
+                    let z = min_z + lz;
+                    let col = &mut columns[(lz * 16 + lx) as usize];
+                    for (i, b) in rigid_boxes.iter().enumerate() {
+                        if x >= b[0] && x <= b[3] && z >= b[2] && z <= b[5] {
+                            col.rigids.push(i as u16);
+                        }
+                    }
+                    for (i, j) in junctions.iter().enumerate() {
+                        if x >= j[0] - RADIUS
+                            && x < j[0] + RADIUS
+                            && z >= j[2] - RADIUS
+                            && z < j[2] + RADIUS
+                        {
+                            col.junctions.push(i as u16);
+                        }
+                    }
+                }
+            }
+        }
         Self {
             rigids,
             junctions,
             affected,
+            cover,
             kernel: kernel(),
+            columns,
+            chunk_x,
+            chunk_z,
         }
     }
 
@@ -226,9 +363,22 @@ impl Beardifier {
         })
     }
 
+    /// Whether `sample` can be non-zero for some block inside the box. Uses the tight `cover`
+    /// box, unlike the legacy `affected` box kept for `affects_box`.
+    pub fn covers_box(&self, min: [i32; 3], max: [i32; 3]) -> bool {
+        self.cover.is_some_and(|a| {
+            min[0] <= a[3]
+                && max[0] >= a[0]
+                && min[1] <= a[4]
+                && max[1] >= a[1]
+                && min[2] <= a[5]
+                && max[2] >= a[2]
+        })
+    }
+
     /// `sampleValue`: the term to add to the final density at a block.
     pub fn sample(&self, x: i32, y: i32, z: i32) -> f32 {
-        let Some(a) = self.affected else {
+        let Some(a) = self.cover else {
             return 0.0;
         };
         if x < a[0] || x > a[3] || y < a[1] || y > a[4] || z < a[2] || z > a[5] {
@@ -236,43 +386,176 @@ impl Beardifier {
         }
         let mut noise = 0.0f32;
         let k = self.kernel;
-        for rigid in &self.rigids {
-            let b = rigid.bounds;
-            let dx = 0.max((b[0] - x).max(x - b[3]));
-            let dz = 0.max((b[2] - z).max(z - b[5]));
-            let ground_y = b[1] + rigid.ground_level_delta;
-            let dy_to_ground = y - ground_y;
-            match rigid.adjustment {
-                TerrainAdjustment::None => {}
-                TerrainAdjustment::Bury => {
-                    if dx < 6 && dz < 6 && dy_to_ground > -12 && dy_to_ground < 12 {
-                        noise += bury(dx as f32, dy_to_ground as f32 / 2.0, dz as f32);
-                    }
-                }
-                TerrainAdjustment::BeardThin => {
-                    if dx < 12 && dz < 12 && (-12..=11).contains(&dy_to_ground) {
-                        noise += beard(k, dx, dy_to_ground, dz, dy_to_ground) * 0.8;
-                    }
-                }
-                TerrainAdjustment::BeardBox => {
-                    let dy = 0.max((ground_y - y).max(y - b[4]));
-                    if dx < 12 && dy < 12 && dz < 12 {
-                        noise += beard(k, dx, dy, dz, dy_to_ground) * 0.8;
-                    }
-                }
-                TerrainAdjustment::Encapsulate => {
-                    let dy = 0.max((b[1] - y).max(y - b[4]));
-                    if dx < 12 && dy < 12 && dz < 12 {
-                        noise += bury(dx as f32 / 2.0, dy as f32 / 2.0, dz as f32 / 2.0) * 0.8;
-                    }
-                }
+        let lx = x - self.chunk_x * 16;
+        let lz = z - self.chunk_z * 16;
+        let column = if (lx as u32) < 16 && (lz as u32) < 16 {
+            self.columns.get((lz as usize) * 16 + lx as usize)
+        } else {
+            None
+        };
+        if let Some(col) = column {
+            for &i in &col.rigids {
+                // SAFETY: indices were produced from `self.rigids` when the columns were built.
+                let rigid = unsafe { self.rigids.get_unchecked(i as usize) };
+                add_rigid_col(&mut noise, rigid, k, x, y, z);
+            }
+            for &i in &col.junctions {
+                // SAFETY: indices were produced from `self.junctions` when columns were built.
+                let j = unsafe { self.junctions.get_unchecked(i as usize) };
+                add_junction_col(&mut noise, j, k, x, y, z);
+            }
+        } else {
+            for rigid in &self.rigids {
+                add_rigid(&mut noise, rigid, k, x, y, z);
+            }
+            for j in &self.junctions {
+                add_junction(&mut noise, j, k, x, y, z);
             }
         }
-        for j in &self.junctions {
-            let (dx, dy, dz) = (x - j[0], y - j[1], z - j[2]);
-            noise += beard(k, dx, dy, dz, dy) * 0.4;
-        }
         noise
+    }
+}
+
+#[inline(always)]
+fn add_rigid(noise: &mut f32, rigid: &Rigid, k: &[f32], x: i32, y: i32, z: i32) {
+    let b = rigid.bounds;
+    let dx = 0.max((b[0] - x).max(x - b[3]));
+    let dz = 0.max((b[2] - z).max(z - b[5]));
+    let ground_y = b[1] + rigid.ground_level_delta;
+    let dy_to_ground = y - ground_y;
+    match rigid.adjustment {
+        TerrainAdjustment::None => {}
+        TerrainAdjustment::Bury => {
+            if dx < 6 && dz < 6 && dy_to_ground > -12 && dy_to_ground < 12 {
+                *noise += bury(dx as f32, dy_to_ground as f32 / 2.0, dz as f32);
+            }
+        }
+        TerrainAdjustment::BeardThin => {
+            if dx < 12 && dz < 12 && (-12..=11).contains(&dy_to_ground) {
+                // SAFETY: dx, dz and dy_to_ground are in 0..12 / -12..=11.
+                *noise += beard_unchecked(
+                    k,
+                    dx,
+                    dz,
+                    dy_to_ground,
+                    (dx + RADIUS) as usize,
+                    (dy_to_ground + RADIUS) as usize,
+                    (dz + RADIUS) as usize,
+                ) * 0.8;
+            }
+        }
+        TerrainAdjustment::BeardBox => {
+            let dy = 0.max((ground_y - y).max(y - b[4]));
+            if dx < 12 && dy < 12 && dz < 12 {
+                // SAFETY: dx, dy and dz are in 0..12.
+                *noise += beard_unchecked(
+                    k,
+                    dx,
+                    dz,
+                    dy_to_ground,
+                    (dx + RADIUS) as usize,
+                    (dy + RADIUS) as usize,
+                    (dz + RADIUS) as usize,
+                ) * 0.8;
+            }
+        }
+        TerrainAdjustment::Encapsulate => {
+            let dy = 0.max((b[1] - y).max(y - b[4]));
+            if dx < 12 && dy < 12 && dz < 12 {
+                *noise += bury(dx as f32 / 2.0, dy as f32 / 2.0, dz as f32 / 2.0) * 0.8;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn add_junction(noise: &mut f32, j: &[i32; 3], k: &[f32], x: i32, y: i32, z: i32) {
+    let (dx, dy, dz) = (x - j[0], y - j[1], z - j[2]);
+    *noise += beard(k, dx, dy, dz, dy) * 0.4;
+}
+
+/// Column-bucketed rigid evaluation: the column was built from the adjustment's influence box,
+/// so the horizontal offsets are already inside the adjustment's range and only `y` needs a
+/// check. Vertical checks run before the horizontal offsets are computed.
+#[inline(always)]
+fn add_rigid_col(noise: &mut f32, rigid: &Rigid, k: &[f32], x: i32, y: i32, z: i32) {
+    let b = rigid.bounds;
+    let ground_y = b[1] + rigid.ground_level_delta;
+    match rigid.adjustment {
+        TerrainAdjustment::None => {}
+        TerrainAdjustment::Bury => {
+            let dy = y - ground_y;
+            if dy > -12 && dy < 12 {
+                let dx = 0.max((b[0] - x).max(x - b[3]));
+                let dz = 0.max((b[2] - z).max(z - b[5]));
+                *noise += bury(dx as f32, dy as f32 / 2.0, dz as f32);
+            }
+        }
+        TerrainAdjustment::BeardThin => {
+            let dy = y - ground_y;
+            if (-12..=11).contains(&dy) {
+                let dx = 0.max((b[0] - x).max(x - b[3]));
+                let dz = 0.max((b[2] - z).max(z - b[5]));
+                // SAFETY: the column's x/z range keeps dx and dz in 0..12.
+                *noise += beard_unchecked(
+                    k,
+                    dx,
+                    dz,
+                    dy,
+                    (dx + RADIUS) as usize,
+                    (dy + RADIUS) as usize,
+                    (dz + RADIUS) as usize,
+                ) * 0.8;
+            }
+        }
+        TerrainAdjustment::BeardBox => {
+            let dy = 0.max((ground_y - y).max(y - b[4]));
+            if dy < 12 {
+                let dx = 0.max((b[0] - x).max(x - b[3]));
+                let dz = 0.max((b[2] - z).max(z - b[5]));
+                let dy_to_ground = y - ground_y;
+                // SAFETY: the column's x/z range keeps dx and dz in 0..12; `dy < 12` is checked.
+                *noise += beard_unchecked(
+                    k,
+                    dx,
+                    dz,
+                    dy_to_ground,
+                    (dx + RADIUS) as usize,
+                    (dy + RADIUS) as usize,
+                    (dz + RADIUS) as usize,
+                ) * 0.8;
+            }
+        }
+        TerrainAdjustment::Encapsulate => {
+            let dy = 0.max((b[1] - y).max(y - b[4]));
+            if dy < 12 {
+                let dx = 0.max((b[0] - x).max(x - b[3]));
+                let dz = 0.max((b[2] - z).max(z - b[5]));
+                *noise += bury(dx as f32 / 2.0, dy as f32 / 2.0, dz as f32 / 2.0) * 0.8;
+            }
+        }
+    }
+}
+
+/// Column-bucketed junction evaluation: the column only holds junctions whose x/z influence
+/// covers this block, so only the y offset needs a bounds check.
+#[inline(always)]
+fn add_junction_col(noise: &mut f32, j: &[i32; 3], k: &[f32], x: i32, y: i32, z: i32) {
+    let dy = y - j[1];
+    let yi = dy + RADIUS;
+    if (yi as u32) < SIZE as u32 {
+        let dx = x - j[0];
+        let dz = z - j[2];
+        // SAFETY: the column's x/z range and the `yi` check keep all three offsets in 0..24.
+        *noise += beard_unchecked(
+            k,
+            dx,
+            dz,
+            dy,
+            (dx + RADIUS) as usize,
+            yi as usize,
+            (dz + RADIUS) as usize,
+        ) * 0.4;
     }
 }
 
@@ -321,6 +604,47 @@ mod tests {
                 Beardifier::for_chunk(0, 0, &[(adjustment, vec![piece([0, 0, 0, 4, 4, 4])])]);
             assert!(beardifier.sample(2, 2, 2) > 0.0);
             assert_eq!(beardifier.sample(30, 2, 2), 0.0);
+        }
+    }
+
+    #[test]
+    fn influence_boxes_cover_every_nonzero_sample() {
+        for adjustment in [
+            TerrainAdjustment::Bury,
+            TerrainAdjustment::BeardThin,
+            TerrainAdjustment::BeardBox,
+            TerrainAdjustment::Encapsulate,
+        ] {
+            for delta in [-6, 0, 5] {
+                let mut p = piece([2, 64, 2, 8, 68, 8]);
+                p.ground_level_delta = delta;
+                p.junctions = vec![[5, 65, 5], [16, 66, 16], [10, 63, 10]];
+                let mut p2 = piece([-10, 60, 12, 3, 70, 18]);
+                p2.ground_level_delta = -delta;
+                p2.junctions = vec![[-4, 62, 15], [-20, 61, 8], [8, 64, 20]];
+                let mut p3 = piece([9, 55, -12, 14, 62, -4]);
+                p3.ground_level_delta = 2;
+                let b = Beardifier::for_chunk(0, 0, &[(adjustment, vec![p, p2, p3])]);
+                let k = b.kernel;
+                for x in -24..=32 {
+                    for y in 20..=110 {
+                        for z in -24..=32 {
+                            let mut reference = 0.0f32;
+                            for rigid in &b.rigids {
+                                add_rigid(&mut reference, rigid, k, x, y, z);
+                            }
+                            for j in &b.junctions {
+                                add_junction(&mut reference, j, k, x, y, z);
+                            }
+                            assert_eq!(
+                                b.sample(x, y, z).to_bits(),
+                                reference.to_bits(),
+                                "{adjustment:?} delta={delta} at {x},{y},{z}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

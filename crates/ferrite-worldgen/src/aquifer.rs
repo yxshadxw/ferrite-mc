@@ -507,10 +507,13 @@ impl<'a> Aquifer<'a> {
         (distance, closest)
     }
 
-    /// Three smallest `(distance, late-first)` keys of the 12 candidates, AVX2.
+    /// `K` smallest `(distance, late-first)` keys of the 12 candidates, AVX2.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn top3_avx2(dists: &[i32; 12], cand_idx: &[usize; 12]) -> ([i32; 3], [usize; 3]) {
+    unsafe fn top_k_avx2<const K: usize>(
+        dists: &[i32; 12],
+        cand_idx: &[usize; 12],
+    ) -> ([i32; K], [usize; K]) {
         use core::arch::x86_64::*;
         unsafe {
             let tie0 = _mm256_setr_epi32(11, 10, 9, 8, 7, 6, 5, 4);
@@ -522,9 +525,9 @@ impl<'a> Aquifer<'a> {
             let d1 = _mm256_slli_epi32(_mm256_castsi128_si256(low4), 4);
             let mut k1 = _mm256_or_si256(d1, tie1);
             k1 = _mm256_blend_epi32::<0xF0>(k1, maxv);
-            let mut distance = [0i32; 3];
-            let mut closest = [0usize; 3];
-            for slot in 0..3 {
+            let mut distance = [0i32; K];
+            let mut closest = [0usize; K];
+            for slot in 0..K {
                 let m01 = _mm256_min_epi32(k0, k1);
                 let m01 = _mm256_min_epi32(m01, _mm256_permute2x128_si256::<0x01>(m01, m01));
                 let m01 = _mm256_min_epi32(m01, _mm256_shuffle_epi32::<0x4E>(m01));
@@ -594,11 +597,44 @@ impl<'a> Aquifer<'a> {
                 d
             }
         };
+        let (d2, c2) = {
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: AVX2 support was verified in `Aquifer::new`.
+                let (d, c) = unsafe { Self::top_k_avx2::<2>(&dists, &self.last_cand_idx) };
+                (d, c)
+            } else {
+                let (d, c) = Self::top3_scalar(&dists, &self.last_cand_idx);
+                ([d[0], d[1]], [c[0], c[1]])
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let (d, c) = Self::top3_scalar(&dists, &self.last_cand_idx);
+                ([d[0], d[1]], [c[0], c[1]])
+            }
+        };
+
+        let status1 = self.status(c2[0]);
+        let fluid = status1.at(y);
+        // `similarity(d1, d2) <= 0.0` is exactly `d2 - d1 >= 25` for sorted integer distances.
+        if d2[1] - d2[0] >= 25 {
+            return Some(fluid);
+        }
+        if fluid == Fluid::Water && self.global_fluid(y - 1).at(y - 1) == Fluid::Lava {
+            return Some(fluid);
+        }
+        let similarity12 = similarity(d2[0], d2[1]);
+        let mut barrier_noise = f64::NAN;
+        let status2 = self.status(c2[1]);
+        let barrier12 = similarity12 * self.pressure(x, y, z, &mut barrier_noise, status1, status2);
+        if density + barrier12 > 0.0 {
+            return None;
+        }
         let (distance, closest) = {
             #[cfg(target_arch = "x86_64")]
             if self.use_avx2 {
                 // SAFETY: AVX2 support was verified in `Aquifer::new`.
-                unsafe { Self::top3_avx2(&dists, &self.last_cand_idx) }
+                unsafe { Self::top_k_avx2::<3>(&dists, &self.last_cand_idx) }
             } else {
                 Self::top3_scalar(&dists, &self.last_cand_idx)
             }
@@ -607,23 +643,6 @@ impl<'a> Aquifer<'a> {
                 Self::top3_scalar(&dists, &self.last_cand_idx)
             }
         };
-
-        let status1 = self.status(closest[0]);
-        let fluid = status1.at(y);
-        // `similarity(d1, d2) <= 0.0` is exactly `d2 - d1 >= 25` for sorted integer distances.
-        if distance[1] - distance[0] >= 25 {
-            return Some(fluid);
-        }
-        if fluid == Fluid::Water && self.global_fluid(y - 1).at(y - 1) == Fluid::Lava {
-            return Some(fluid);
-        }
-        let similarity12 = similarity(distance[0], distance[1]);
-        let mut barrier_noise = f64::NAN;
-        let status2 = self.status(closest[1]);
-        let barrier12 = similarity12 * self.pressure(x, y, z, &mut barrier_noise, status1, status2);
-        if density + barrier12 > 0.0 {
-            return None;
-        }
         if distance[2] - distance[0] < 25 {
             let similarity13 = similarity(distance[0], distance[2]);
             let status3 = self.status(closest[2]);
@@ -699,7 +718,9 @@ impl<'a> Aquifer<'a> {
 
     #[inline(always)]
     fn status(&mut self, index: usize) -> Status {
-        if let Some(status) = self.status_cache[index] {
+        // SAFETY: `index` comes from `last_cand_idx`, whose entries index the caches.
+        let cached = unsafe { *self.status_cache.get_unchecked(index) };
+        if let Some(status) = cached {
             return status;
         }
         self.status_slow(index)
@@ -707,9 +728,12 @@ impl<'a> Aquifer<'a> {
 
     #[inline(never)]
     fn status_slow(&mut self, index: usize) -> Status {
-        let location = self.location_cache[index].expect("aquifer location is cached");
+        // SAFETY: `index` comes from `last_cand_idx`, whose entries index the caches.
+        let location = unsafe { *self.location_cache.get_unchecked(index) }
+            .expect("aquifer location is cached");
         let status = self.compute_fluid(location[0], location[1], location[2]);
-        self.status_cache[index] = Some(status);
+        // SAFETY: same index invariant as above.
+        unsafe { *self.status_cache.get_unchecked_mut(index) = Some(status) };
         status
     }
 

@@ -1,6 +1,7 @@
 //! Noise-based chunk generator using 4x8x4 trilinear density interpolation.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ferrite_world::{BlockInfo, Chunk};
 
@@ -200,6 +201,232 @@ pub struct NoiseGeneratorSettings {
 /// The 2D climate channels of a quart column and its best `depth == 0` biome with distance.
 type QuartColumn = ([f32; 6], Option<(u32, i64)>);
 
+/// A surface-grid climate column: `Base` has only the batched noise math precomputed and resolves
+/// the biome R-tree lookup on first use; `Ready` has the full column entry.
+#[derive(Clone, Copy)]
+enum SurfaceColumn {
+    Base([f32; 6]),
+    Ready(QuartColumn),
+}
+
+const CLIMATE_COLUMN_CACHE_LEN: usize = 2048;
+
+#[derive(Clone, Copy)]
+struct ClimateColumnSlot {
+    generator_id: u64,
+    quart_x: i32,
+    quart_z: i32,
+    column: QuartColumn,
+}
+
+const EMPTY_CLIMATE_COLUMN_SLOT: ClimateColumnSlot = ClimateColumnSlot {
+    generator_id: 0,
+    quart_x: 0,
+    quart_z: 0,
+    column: ([0.0; 6], None),
+};
+
+thread_local! {
+    static CLIMATE_COLUMN_CACHE: std::cell::RefCell<Vec<ClimateColumnSlot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn climate_column_index(generator_id: u64, quart_x: i32, quart_z: i32) -> usize {
+    let mut h = generator_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (quart_x as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (quart_z as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) & (CLIMATE_COLUMN_CACHE_LEN - 1)
+}
+
+#[inline]
+fn climate_column_lookup(generator_id: u64, quart_x: i32, quart_z: i32) -> Option<QuartColumn> {
+    if generator_id == 0 {
+        return None;
+    }
+    CLIMATE_COLUMN_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        if cache.is_empty() {
+            return None;
+        }
+        let slot = &cache[climate_column_index(generator_id, quart_x, quart_z)];
+        (slot.generator_id == generator_id && slot.quart_x == quart_x && slot.quart_z == quart_z)
+            .then_some(slot.column)
+    })
+}
+
+fn climate_column_store(generator_id: u64, quart_x: i32, quart_z: i32, column: QuartColumn) {
+    if generator_id == 0 {
+        return;
+    }
+    CLIMATE_COLUMN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(CLIMATE_COLUMN_CACHE_LEN, EMPTY_CLIMATE_COLUMN_SLOT);
+        }
+        cache[climate_column_index(generator_id, quart_x, quart_z)] = ClimateColumnSlot {
+            generator_id,
+            quart_x,
+            quart_z,
+            column,
+        };
+    });
+}
+
+/// Pure 2D climate channel values (`temperature`, `humidity`, `continentalness`, `erosion`,
+/// weirdness) keyed by generator and quart column. Only the noise math is cached here; the
+/// biome R-tree search is still done lazily at first use so its tie-breaking order is unchanged.
+const BASE_COLUMN_CACHE_LEN: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct BaseColumnSlot {
+    generator_id: u64,
+    quart_x: i32,
+    quart_z: i32,
+    base: [f32; 6],
+}
+
+const EMPTY_BASE_COLUMN_SLOT: BaseColumnSlot = BaseColumnSlot {
+    generator_id: 0,
+    quart_x: 0,
+    quart_z: 0,
+    base: [0.0; 6],
+};
+
+thread_local! {
+    static BASE_COLUMN_CACHE: std::cell::RefCell<Vec<BaseColumnSlot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn base_column_index(generator_id: u64, quart_x: i32, quart_z: i32) -> usize {
+    let mut h = generator_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (quart_x as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (quart_z as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) & (BASE_COLUMN_CACHE_LEN - 1)
+}
+
+#[inline]
+fn base_column_lookup(generator_id: u64, quart_x: i32, quart_z: i32) -> Option<[f32; 6]> {
+    if generator_id == 0 {
+        return None;
+    }
+    BASE_COLUMN_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        if cache.is_empty() {
+            return None;
+        }
+        let slot = &cache[base_column_index(generator_id, quart_x, quart_z)];
+        (slot.generator_id == generator_id && slot.quart_x == quart_x && slot.quart_z == quart_z)
+            .then_some(slot.base)
+    })
+}
+
+fn base_column_store(generator_id: u64, quart_x: i32, quart_z: i32, base: [f32; 6]) {
+    if generator_id == 0 {
+        return;
+    }
+    BASE_COLUMN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(BASE_COLUMN_CACHE_LEN, EMPTY_BASE_COLUMN_SLOT);
+        }
+        cache[base_column_index(generator_id, quart_x, quart_z)] = BaseColumnSlot {
+            generator_id,
+            quart_x,
+            quart_z,
+            base,
+        };
+    });
+}
+
+const CORNER_COLUMN_CACHE_LEN: usize = 1024;
+const CORNER_COLUMN_MAX_Y: usize = 64;
+
+#[derive(Clone, Copy)]
+struct CornerColumnSlot {
+    generator_id: u64,
+    wx: i32,
+    wz: i32,
+    len: u16,
+    values: [f32; CORNER_COLUMN_MAX_Y],
+}
+
+const EMPTY_CORNER_COLUMN_SLOT: CornerColumnSlot = CornerColumnSlot {
+    generator_id: 0,
+    wx: 0,
+    wz: 0,
+    len: 0,
+    values: [0.0; CORNER_COLUMN_MAX_Y],
+};
+
+thread_local! {
+    static CORNER_COLUMN_CACHE: std::cell::RefCell<Vec<CornerColumnSlot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn corner_column_index(generator_id: u64, wx: i32, wz: i32) -> usize {
+    let mut h = generator_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (wx as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (wz as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) & (CORNER_COLUMN_CACHE_LEN - 1)
+}
+
+fn corner_column_lookup(
+    generator_id: u64,
+    wx: i32,
+    wz: i32,
+    len: u16,
+) -> Option<[f32; CORNER_COLUMN_MAX_Y]> {
+    if generator_id == 0 {
+        return None;
+    }
+    CORNER_COLUMN_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        if cache.is_empty() {
+            return None;
+        }
+        let slot = &cache[corner_column_index(generator_id, wx, wz)];
+        (slot.generator_id == generator_id && slot.wx == wx && slot.wz == wz && slot.len == len)
+            .then_some(slot.values)
+    })
+}
+
+fn corner_column_store(generator_id: u64, wx: i32, wz: i32, len: u16, values: &[f32]) {
+    if generator_id == 0 || values.len() > CORNER_COLUMN_MAX_Y {
+        return;
+    }
+    CORNER_COLUMN_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(CORNER_COLUMN_CACHE_LEN, EMPTY_CORNER_COLUMN_SLOT);
+        }
+        let slot = &mut cache[corner_column_index(generator_id, wx, wz)];
+        slot.generator_id = generator_id;
+        slot.wx = wx;
+        slot.wz = wz;
+        slot.len = len;
+        slot.values[..values.len()].copy_from_slice(values);
+    });
+}
+
+static NEXT_COLUMN_CACHE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn next_column_cache_id() -> u64 {
+    NEXT_COLUMN_CACHE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Global bits of the biome palette of generated chunks. 26.3 has 67 biomes, so ids reach 66 and
 /// need 7 bits (the runtime registry's `biome_bits`); with 6 bits every id >= 64 was refused by
 /// `set_biomes_u32` and silently left at biome 0 (`badlands`).
@@ -213,7 +440,7 @@ struct GenSurfaceEnv<'a> {
     /// Flat `6 x 6 x quart_height` biome cache (`u32::MAX` = uncomputed) for the chunk's quart range.
     biomes_grid: Vec<u32>,
     /// Flat `6 x 6` per-quart-column 2D climate cache.
-    columns_grid: [Option<QuartColumn>; 36],
+    columns_grid: [Option<SurfaceColumn>; 36],
     /// Fallback maps for any out-of-range quart coordinates.
     biomes_extra: std::collections::HashMap<(i32, i32, i32), u32>,
     columns_extra: std::collections::HashMap<(i32, i32), QuartColumn>,
@@ -229,6 +456,8 @@ struct GenSurfaceEnv<'a> {
     /// Per vein: the `y` gate of its density function (`None` = not built yet,
     /// `Some(None)` = the tree has no `y`-only top level range).
     vein_gates: Vec<Option<Option<crate::ore_vein::VeinFast<'a>>>>,
+    /// Per vein: dense fused density table of the chunk volume (empty = tree not fused).
+    vein_density_tables: Vec<Option<Vec<f32>>>,
 }
 
 impl<'a> GenSurfaceEnv<'a> {
@@ -288,6 +517,8 @@ impl<'a> GenSurfaceEnv<'a> {
 }
 
 impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
+    fn prewarm_quart_columns(&mut self, _min_quart_x: i32, _min_quart_z: i32) {}
+
     #[inline(always)]
     fn uniform_quart_biome(&self, px: i32, py: i32, pz: i32) -> Option<u32> {
         let dx = px - self.min_quart_x;
@@ -328,6 +559,92 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
     }
 
     #[inline]
+    fn biome_cell_may_match(
+        &mut self,
+        px: i32,
+        py: i32,
+        pz: i32,
+        ids: &crate::material::BiomeSet,
+    ) -> bool {
+        let dx = px - self.min_quart_x;
+        let dz = pz - self.min_quart_z;
+        if !(0..5).contains(&dx) || !(0..5).contains(&dz) {
+            return true;
+        }
+        let py0 = py.clamp(self.min_quart_y, self.max_quart_y);
+        let py1 = (py + 1).clamp(self.min_quart_y, self.max_quart_y);
+        let mut any_unknown = false;
+        {
+            let grid = self.biomes_grid.as_slice();
+            for qy in [py0, py1] {
+                let dy = (qy - self.min_quart_y) as usize;
+                let base = (dy * 6 + dz as usize) * 6 + dx as usize;
+                // SAFETY: `dx, dz < 5` and `dy <= max - min`, so `base + 7` is in the grid.
+                let corners = unsafe {
+                    [
+                        *grid.get_unchecked(base),
+                        *grid.get_unchecked(base + 1),
+                        *grid.get_unchecked(base + 6),
+                        *grid.get_unchecked(base + 7),
+                    ]
+                };
+                for b in corners {
+                    if b == u32::MAX {
+                        any_unknown = true;
+                    } else if ids.contains(b) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !any_unknown {
+            return false;
+        }
+        // Resolve the cell's uncached quart corners once. The fuzzy biome is always one of these
+        // eight corner biomes, so when none belongs to `ids` the test can fail without running
+        // the per-block jitter selection.
+        for qx in [px, px + 1] {
+            let cdx = qx - self.min_quart_x;
+            if !(0..6).contains(&cdx) {
+                continue;
+            }
+            for qz in [pz, pz + 1] {
+                let cdz = qz - self.min_quart_z;
+                if !(0..6).contains(&cdz) {
+                    continue;
+                }
+                for qy in [py0, py1] {
+                    let dy = (qy - self.min_quart_y) as usize;
+                    let idx = (dy * 6 + cdz as usize) * 6 + cdx as usize;
+                    // SAFETY: bounds checked above and `dy <= max_quart_y - min_quart_y`.
+                    if unsafe { *self.biomes_grid.get_unchecked(idx) } == u32::MAX {
+                        self.noise_biome(qx, qy, qz);
+                    }
+                }
+            }
+        }
+        let grid = self.biomes_grid.as_slice();
+        for qy in [py0, py1] {
+            let dy = (qy - self.min_quart_y) as usize;
+            let base = (dy * 6 + dz as usize) * 6 + dx as usize;
+            // SAFETY: `dx, dz < 5` and `dy <= max - min`, so `base + 7` is in the grid.
+            for b in unsafe {
+                [
+                    *grid.get_unchecked(base),
+                    *grid.get_unchecked(base + 1),
+                    *grid.get_unchecked(base + 6),
+                    *grid.get_unchecked(base + 7),
+                ]
+            } {
+                if b != u32::MAX && ids.contains(b) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn noise_biome(&mut self, quart_x: i32, quart_y: i32, quart_z: i32) -> u32 {
         let quart_y = quart_y.clamp(self.min_quart_y, self.max_quart_y);
         let dx = quart_x - self.min_quart_x;
@@ -361,23 +678,38 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
             let (base_2d, col_zero) = if in_grid {
                 let col_idx = dz as usize * 6 + dx as usize;
                 // SAFETY: `in_grid` proves `col_idx < 36`.
-                if let Some(entry) = *unsafe { self.columns_grid.get_unchecked(col_idx) } {
-                    entry
-                } else {
-                    let base_2d = settings.climate.sample_2d_channels_cached(
-                        ctx_2d,
-                        &generator.noises,
-                        self.cache,
-                    );
-                    let entry = (
-                        base_2d,
-                        settings.biome_source.find_zero_depth_column_biome(base_2d),
-                    );
-                    // SAFETY: `in_grid` proves `col_idx < 36`.
-                    unsafe {
-                        *self.columns_grid.get_unchecked_mut(col_idx) = Some(entry);
+                match unsafe { *self.columns_grid.get_unchecked(col_idx) } {
+                    Some(SurfaceColumn::Ready(entry)) => entry,
+                    Some(SurfaceColumn::Base(base_2d)) => {
+                        let entry = (
+                            base_2d,
+                            settings.biome_source.find_zero_depth_column_biome(base_2d),
+                        );
+                        // SAFETY: `in_grid` proves `col_idx < 36`.
+                        unsafe {
+                            *self.columns_grid.get_unchecked_mut(col_idx) =
+                                Some(SurfaceColumn::Ready(entry));
+                        }
+                        entry
                     }
-                    entry
+                    None => {
+                        let base_2d = settings.climate.sample_2d_channels_cached(
+                            ctx_2d,
+                            &generator.noises,
+                            self.cache,
+                        );
+                        base_column_store(generator.column_cache_id, quart_x, quart_z, base_2d);
+                        let entry = (
+                            base_2d,
+                            settings.biome_source.find_zero_depth_column_biome(base_2d),
+                        );
+                        // SAFETY: `in_grid` proves `col_idx < 36`.
+                        unsafe {
+                            *self.columns_grid.get_unchecked_mut(col_idx) =
+                                Some(SurfaceColumn::Ready(entry));
+                        }
+                        entry
+                    }
                 }
             } else {
                 *self
@@ -428,11 +760,49 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
 
     #[inline]
     fn vein_density(&mut self, vein: usize, x: i32, y: i32, z: i32) -> f32 {
-        if self.vein_gates.len() <= vein || self.vein_gates[vein].is_none() {
+        if self.vein_gates[vein].is_none() {
             let _ = self.vein_gate(vein);
         }
         let generator = self.generator;
         let min_y = generator.settings.min_y;
+        if let Some(Some(gate)) = self.vein_gates[vein].as_ref() {
+            // `OreVeinRule` only calls this for a height whose mask was set by
+            // `fill_vein_may_apply`. When the outer fallback is non-positive, that means the
+            // height passed the y gate, so `constant_at` would return `None`; skip the lookup.
+            if (vein >= 64 || !gate.y_fallback_nonpos())
+                && let Some(value) = gate.y.constant_at(y)
+            {
+                return value;
+            }
+            let rel = y - min_y;
+            let height = (crate::ore_vein::VOLUME_TOP - min_y) as usize;
+            if vein >= 64 || (rel >= 0 && (rel as usize) < height) {
+                if self.vein_density_tables[vein].is_none() {
+                    let mut veinctx = crate::ore_vein::VeinContext {
+                        noises: &generator.noises,
+                        cache: &mut *self.cache,
+                        base_x: self.base_x,
+                        base_z: self.base_z,
+                        min_y,
+                    };
+                    let table = gate.fused_density_table(&mut self.veins, &mut veinctx);
+                    self.vein_density_tables[vein] = Some(table.unwrap_or_default());
+                }
+                if let Some(table) = self.vein_density_tables[vein].as_ref()
+                    && !table.is_empty()
+                {
+                    let lx = (x - self.base_x) as u32;
+                    let lz = (z - self.base_z) as u32;
+                    debug_assert!(lx < 16 && lz < 16 && rel >= 0 && (rel as usize) < height);
+                    if lx < 16 && lz < 16 && rel >= 0 && (rel as usize) < height {
+                        let idx = (lz as usize * 16 + lx as usize) * height + rel as usize;
+                        // SAFETY: `idx < 256 * height`; the table is either empty (checked above)
+                        // or built for this chunk volume.
+                        return unsafe { *table.get_unchecked(idx) };
+                    }
+                }
+            }
+        }
         let mut ctx = crate::ore_vein::VeinContext {
             noises: &generator.noises,
             cache: &mut *self.cache,
@@ -457,6 +827,16 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
             .vein_gate(vein)
             .and_then(|gate| gate.y.constant_at(y))
             .is_some_and(|value| value <= 0.0)
+    }
+
+    fn fill_vein_may_apply(&mut self, vein: usize, min_y: i32, out: &mut [bool]) {
+        if let Some(gate) = self.vein_gate(vein) {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = gate.y.may_apply_at(min_y + i as i32);
+            }
+        } else {
+            out.fill(true);
+        }
     }
 
     fn vein_richness(&mut self, vein: usize, x: i32, y: i32, z: i32) -> f32 {
@@ -494,6 +874,51 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
         let v0 = lerp(az, corners[0][0], corners[0][1]);
         let v1 = lerp(az, corners[1][0], corners[1][1]);
         lerp(ax, v0, v1)
+    }
+}
+
+/// Interpolates five cell grids in one loop nest (same per-grid arithmetic and order as the
+/// single-grid `fill` in `fill_base_terrain`, with shared loop/index work).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_many_5(dsts: [*mut f32; 5], corners: [[f32; 8]; 5], cell_w: usize, cell_h: usize) {
+    let inv_xz = 1.0f32 / cell_w as f32;
+    let inv_y = 1.0f32 / cell_h as f32;
+    let y_stride = cell_w * cell_w;
+    let lerp = |a: f32, p0: f32, p1: f32| p0 + a * (p1 - p0);
+    for dz in 0..cell_w {
+        let az = dz as f32 * inv_xz;
+        let mut v00 = [0.0f32; 5];
+        let mut v01 = [0.0f32; 5];
+        let mut v10 = [0.0f32; 5];
+        let mut v11 = [0.0f32; 5];
+        for n in 0..5 {
+            let c = corners[n];
+            v00[n] = lerp(az, c[0], c[4]);
+            v01[n] = lerp(az, c[2], c[6]);
+            v10[n] = lerp(az, c[1], c[5]);
+            v11[n] = lerp(az, c[3], c[7]);
+        }
+        for dx in 0..cell_w {
+            let ax = dx as f32 * inv_xz;
+            let mut values = [0.0f32; 5];
+            let mut steps = [0.0f32; 5];
+            for n in 0..5 {
+                let v_0 = lerp(ax, v00[n], v10[n]);
+                let v_1 = lerp(ax, v01[n], v11[n]);
+                values[n] = v_0;
+                steps[n] = (v_1 - v_0) * inv_y;
+            }
+            let mut at = dz * cell_w + dx;
+            for _ in 0..cell_h {
+                for n in 0..5 {
+                    // SAFETY: caller passes 512-float destinations and cell_volume <= 512.
+                    unsafe { *dsts[n].add(at) = values[n] };
+                    values[n] += steps[n];
+                }
+                at += y_stride;
+            }
+        }
     }
 }
 
@@ -569,6 +994,7 @@ pub struct NoiseChunkGenerator {
     pub seed: u64,
     pub noises: NoiseMap,
     pub cache_count: usize,
+    pub(crate) column_cache_id: u64,
     pub settings: NoiseGeneratorSettings,
 }
 
@@ -684,6 +1110,7 @@ impl NoiseChunkGenerator {
             seed,
             noises,
             cache_count: 0,
+            column_cache_id: next_column_cache_id(),
             settings: NoiseGeneratorSettings {
                 dimension: DimensionKind::Overworld,
                 min_y: -64,
@@ -780,6 +1207,7 @@ impl NoiseChunkGenerator {
             seed,
             noises,
             cache_count: 0,
+            column_cache_id: next_column_cache_id(),
             settings: NoiseGeneratorSettings {
                 dimension: DimensionKind::Nether,
                 min_y: 0,
@@ -832,6 +1260,7 @@ impl NoiseChunkGenerator {
             seed,
             noises: NoiseMap::new(),
             cache_count: 0,
+            column_cache_id: next_column_cache_id(),
             settings: NoiseGeneratorSettings {
                 dimension: DimensionKind::End,
                 min_y: 0,
@@ -887,13 +1316,119 @@ impl NoiseChunkGenerator {
 
     /// Returns the biome registry ID at block coordinates `(wx, wy, wz)`.
     pub fn biome_id_at(&self, wx: i32, wy: i32, wz: i32) -> u32 {
+        let settings = &self.settings;
+        if settings.end_biomes.is_none() && !settings.climate.horizontal_channels_depend_on_y() {
+            let (quart_x, quart_z) = (wx >> 2, wz >> 2);
+            let cache_id = self.column_cache_id;
+            return with_eval_cache(self.cache_count, |cache| {
+                let (base_2d, col_zero) =
+                    if let Some(cached) = climate_column_lookup(cache_id, quart_x, quart_z) {
+                        cached
+                    } else {
+                        let ctx_2d = FunctionContext::new(wx, settings.sea_level + 4, wz);
+                        let base_2d =
+                            settings
+                                .climate
+                                .sample_2d_channels_cached(ctx_2d, &self.noises, cache);
+                        let entry = (
+                            base_2d,
+                            settings.biome_source.find_zero_depth_column_biome(base_2d),
+                        );
+                        climate_column_store(cache_id, quart_x, quart_z, entry);
+                        entry
+                    };
+                let target = settings.climate.sample_depth_with_2d(
+                    FunctionContext::new(wx, wy, wz),
+                    &self.noises,
+                    cache,
+                    base_2d,
+                );
+                match col_zero {
+                    Some((zero_biome, zero_dist)) => settings
+                        .biome_source
+                        .find_biome_with_column_zero_depth(target, zero_biome, zero_dist),
+                    None => self.biome_from_sample(wx, wz, target),
+                }
+            });
+        }
         with_eval_cache(self.cache_count, |cache| {
-            let target = self.settings.climate.sample_cached(
+            let target = settings.climate.sample_cached(
                 FunctionContext::new(wx, wy, wz),
                 &self.noises,
                 cache,
             );
             self.biome_from_sample(wx, wz, target)
+        })
+    }
+
+    /// Returns the biome registry IDs at 16 block positions sharing the same `wy`.
+    pub fn biome_ids_at_y_batch(&self, xs: &[i32; 16], wy: i32, zs: &[i32; 16]) -> [u32; 16] {
+        let settings = &self.settings;
+        if settings.end_biomes.is_none() && !settings.climate.horizontal_channels_depend_on_y() {
+            let cache_id = self.column_cache_id;
+            let mut columns: [Option<QuartColumn>; 16] = [None; 16];
+            let mut miss_x = [0i32; 16];
+            let mut miss_z = [0i32; 16];
+            let mut miss_at = [0usize; 16];
+            let mut misses = 0usize;
+            for i in 0..16 {
+                let (quart_x, quart_z) = (xs[i] >> 2, zs[i] >> 2);
+                if let Some(cached) = climate_column_lookup(cache_id, quart_x, quart_z) {
+                    columns[i] = Some(cached);
+                } else {
+                    miss_x[misses] = xs[i];
+                    miss_z[misses] = zs[i];
+                    miss_at[misses] = i;
+                    misses += 1;
+                }
+            }
+            return with_eval_cache(self.cache_count, |cache| {
+                if misses > 0 {
+                    for j in misses..16 {
+                        miss_x[j] = miss_x[0];
+                        miss_z[j] = miss_z[0];
+                    }
+                    let base = settings.climate.sample_batch_2d_cached_16(
+                        &miss_x,
+                        settings.sea_level + 4,
+                        &miss_z,
+                        &self.noises,
+                        cache,
+                        false,
+                    );
+                    for j in 0..misses {
+                        let base_2d = base[j];
+                        let entry = (
+                            base_2d,
+                            settings.biome_source.find_zero_depth_column_biome(base_2d),
+                        );
+                        climate_column_store(cache_id, miss_x[j] >> 2, miss_z[j] >> 2, entry);
+                        columns[miss_at[j]] = Some(entry);
+                    }
+                }
+                std::array::from_fn(|i| {
+                    let (base_2d, col_zero) = columns[i].expect("column sampled");
+                    let target = settings.climate.sample_depth_with_2d(
+                        FunctionContext::new(xs[i], wy, zs[i]),
+                        &self.noises,
+                        cache,
+                        base_2d,
+                    );
+                    match col_zero {
+                        Some((zero_biome, zero_dist)) => settings
+                            .biome_source
+                            .find_biome_with_column_zero_depth(target, zero_biome, zero_dist),
+                        None => self.biome_from_sample(xs[i], zs[i], target),
+                    }
+                })
+            });
+        }
+        with_eval_cache(self.cache_count, |cache| {
+            let targets =
+                settings
+                    .climate
+                    .sample_batch_2d_cached_16(xs, wy, zs, &self.noises, cache, true);
+            std::array::from_fn(|i| self.biome_from_sample(xs[i], zs[i], targets[i]))
         })
     }
 
@@ -1199,6 +1734,9 @@ impl NoiseChunkGenerator {
             && !secondary.has_cached_nodes()
             && exact_inner.is_none()
         {
+            let inner_opt = primary.sole_interpolated().filter(|_| min_exact.is_some());
+            let use_corner_cache = inner_opt.is_some() && cells_y <= CORNER_COLUMN_MAX_Y;
+            let corner_cache_id = self.column_cache_id;
             let mut y_has_pos = [false; 128];
             let mut y_has_pos_heap = if cells_y > 128 {
                 vec![false; cells_y]
@@ -1214,11 +1752,25 @@ impl NoiseChunkGenerator {
                 let wz = base_z + (cz * cell_w) as i32;
                 for cx in 0..cells_x {
                     let wx = base_x + (cx * cell_w) as i32;
+                    if use_corner_cache
+                        && let Some(cached) =
+                            corner_column_lookup(corner_cache_id, wx, wz, cells_y as u16)
+                    {
+                        for cy in 0..cells_y {
+                            let v = cached[cy];
+                            inner_c[idx(cx, cy, cz)] = v;
+                            let val = f64::from(primary.eval_outer_f32(v));
+                            corners[idx(cx, cy, cz)] = val;
+                            if val > 0.0 {
+                                y_flags[cy] = true;
+                            }
+                        }
+                        continue;
+                    }
+                    let mut col_vals = [0.0f32; CORNER_COLUMN_MAX_Y];
                     for cy in 0..cells_y {
                         let wy = min_y + (cy * cell_h) as i32;
-                        let val = if let Some(inner) = primary.sole_interpolated()
-                            && min_exact.is_some()
-                        {
+                        let val = if let Some(inner) = inner_opt {
                             let v = inner.compute_cached_clamped(
                                 FunctionContext::new(wx, wy, wz),
                                 &self.noises,
@@ -1227,6 +1779,9 @@ impl NoiseChunkGenerator {
                                 f64::INFINITY,
                             ) as f32;
                             inner_c[idx(cx, cy, cz)] = v;
+                            if use_corner_cache {
+                                col_vals[cy] = v;
+                            }
                             f64::from(primary.eval_outer_f32(v))
                         } else {
                             primary.compute_cached_clamped(
@@ -1241,6 +1796,15 @@ impl NoiseChunkGenerator {
                         if val > 0.0 {
                             y_flags[cy] = true;
                         }
+                    }
+                    if use_corner_cache {
+                        corner_column_store(
+                            corner_cache_id,
+                            wx,
+                            wz,
+                            cells_y as u16,
+                            &col_vals[..cells_y],
+                        );
                     }
                 }
             }
@@ -1279,8 +1843,6 @@ impl NoiseChunkGenerator {
                             let wy = min_y + (cy * cell_h) as i32;
                             let ctx = FunctionContext::new(wx, wy, wz);
                             let s = if sec_pure {
-                                // Evaluate each `interpolated` cave/noodle node once and derive
-                                // `s` via `eval_outer_multi_f32` instead of computing them twice.
                                 let mut vals = [0.0f32; 8];
                                 let n = sec_nodes.len();
                                 if n <= vals.len() {
@@ -1425,8 +1987,23 @@ impl NoiseChunkGenerator {
                             ],
                         )
                     });
+                    let near_beard_cover = near_beard
+                        && beardifier.is_some_and(|b| {
+                            b.covers_box(
+                                [
+                                    base_x + (cx * cell_w) as i32,
+                                    cell_wy_base,
+                                    base_z + (cz * cell_w) as i32,
+                                ],
+                                [
+                                    base_x + ((cx + 1) * cell_w) as i32,
+                                    cell_wy_end,
+                                    base_z + ((cz + 1) * cell_w) as i32,
+                                ],
+                            )
+                        });
                     // Fast skip: if all 8 corners are <= 0 above sea level (and in End or Overworld), the cell is air.
-                    let all_non_pos = !near_beard
+                    let all_non_pos = !near_beard_cover
                         && c000 <= 0.0
                         && c100 <= 0.0
                         && c010 <= 0.0
@@ -1547,7 +2124,54 @@ impl NoiseChunkGenerator {
                             }
                         }
                     };
-                    if min_exact.is_some() {
+                    if fast_outer {
+                        // Overworld fast path: one shared interpolation loop fills the primary
+                        // density cell and the four noodle-cave node cells together.
+                        let g = |dx: usize, dy: usize, dz: usize, a: &[f32]| {
+                            a[idx(cx + dx, cy + dy, cz + dz)]
+                        };
+                        let pick = |a: &[f32]| {
+                            [
+                                g(0, 0, 0, a),
+                                g(1, 0, 0, a),
+                                g(0, 1, 0, a),
+                                g(1, 1, 0, a),
+                                g(0, 0, 1, a),
+                                g(1, 0, 1, a),
+                                g(0, 1, 1, a),
+                                g(1, 1, 1, a),
+                            ]
+                        };
+                        // SAFETY: `fast_outer` requires `sec_pure` with exactly four inputs.
+                        let sec = |i: usize| unsafe { sec_inputs.get_unchecked(i) };
+                        let corners_many = [
+                            pick(&inner_c),
+                            pick(sec(0)),
+                            pick(sec(1)),
+                            pick(sec(2)),
+                            pick(sec(3)),
+                        ];
+                        let dsts = [
+                            cell_dens.as_mut_ptr(),
+                            cell_nodes[0].as_mut_ptr(),
+                            cell_nodes[1].as_mut_ptr(),
+                            cell_nodes[2].as_mut_ptr(),
+                            cell_nodes[3].as_mut_ptr(),
+                        ];
+                        // SAFETY: each destination has 512 floats and cell_volume <= 512.
+                        unsafe {
+                            fill_many_5(dsts, corners_many, cell_w, cell_h);
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        // SAFETY: AVX2 was detected above and `primary_fast` is set.
+                        unsafe {
+                            transform_cell_outer_avx2(
+                                primary_fast.unwrap(),
+                                &mut cell_dens[..cell_volume],
+                                &cell_nodes,
+                            );
+                        }
+                    } else if min_exact.is_some() {
                         let g = |dx: usize, dy: usize, dz: usize, a: &[f32]| {
                             a[idx(cx + dx, cy + dy, cz + dz)]
                         };
@@ -1570,17 +2194,6 @@ impl NoiseChunkGenerator {
                             }
                         } else {
                             fill(&mut cell_sec, pick(&sec_c));
-                        }
-                        if fast_outer {
-                            #[cfg(target_arch = "x86_64")]
-                            // SAFETY: AVX2 was detected above and `primary_fast` is set.
-                            unsafe {
-                                transform_cell_outer_avx2(
-                                    primary_fast.unwrap(),
-                                    &mut cell_dens[..cell_volume],
-                                    &cell_nodes,
-                                );
-                            }
                         }
                     } else {
                         fill(
@@ -1643,8 +2256,10 @@ impl NoiseChunkGenerator {
                                 };
 
                                 let density = match beardifier {
-                                    Some(b) => f64::from(density as f32 + b.sample(wx, wy, wz)),
-                                    None => density,
+                                    Some(b) if near_beard_cover => {
+                                        f64::from(density as f32 + b.sample(wx, wy, wz))
+                                    }
+                                    _ => density,
                                 };
                                 let state = match dim {
                                     DimensionKind::Overworld => {
@@ -1795,11 +2410,8 @@ impl NoiseChunkGenerator {
         let sections = (chunk_height as usize) / 16;
         let climate_varies_y = self.settings.climate.depends_on_y();
         let mut surface_biomes_4x4 = [0u32; 16];
-        thread_local! {
-            static GEN_BIOMES: std::cell::RefCell<Vec<[u32; 64]>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let mut section_biomes = GEN_BIOMES.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        let mut chunk_columns: Option<[Option<[f32; 6]>; 16]> = None;
+        let mut section_biomes: Vec<[u32; 64]> = Vec::new();
         section_biomes.clear();
         section_biomes.resize(sections, [0u32; 64]);
 
@@ -1850,6 +2462,7 @@ impl NoiseChunkGenerator {
                 &mut surface_cache,
                 false,
             );
+            let mut sampled_columns: [Option<[f32; 6]>; 16] = [None; 16];
             for bx in 0..4 {
                 let wx = base_x + (bx * 4) as i32;
                 for bz in 0..4 {
@@ -1862,6 +2475,10 @@ impl NoiseChunkGenerator {
                     } else {
                         None
                     };
+                    if self.settings.end_biomes.is_none() {
+                        sampled_columns[bz * 4 + bx] = Some(base_2d);
+                        base_column_store(self.column_cache_id, wx >> 2, wz >> 2, base_2d);
+                    }
                     let surf_target = self.settings.climate.sample_depth_with_2d(
                         FunctionContext::new(wx, sea_level + 4, wz),
                         &self.noises,
@@ -1912,6 +2529,9 @@ impl NoiseChunkGenerator {
                         }
                     }
                 }
+            }
+            if self.settings.end_biomes.is_none() {
+                chunk_columns = Some(sampled_columns);
             }
         } else {
             for bz in 0..4 {
@@ -2080,26 +2700,95 @@ impl NoiseChunkGenerator {
         let mut biomes_grid = BIOMES_GRID_POOL.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         biomes_grid.clear();
         biomes_grid.resize(quart_height * 36, u32::MAX);
+        let min_quart_x = (base_x - 2) >> 2;
+        let min_quart_z = (base_z - 2) >> 2;
+        let mut columns_grid: [Option<SurfaceColumn>; 36] = [None; 36];
+        if let Some(sampled) = chunk_columns {
+            for bz in 0..4usize {
+                for bx in 0..4usize {
+                    if let Some(base_2d) = sampled[bz * 4 + bx] {
+                        columns_grid[(bz + 1) * 6 + (bx + 1)] = Some(SurfaceColumn::Base(base_2d));
+                    }
+                }
+            }
+            // The chunk's own 4x4 climate columns are reused above. Every other column of the
+            // 6x6 surface grid either hits the base-column cache (pure 2D noise values shared
+            // by neighbouring chunks) or is pre-warmed in a batched SIMD pass. The biome R-tree
+            // lookup stays lazy in `GenSurfaceEnv::noise_biome`, so its search order is the
+            // same as the unbatched path.
+            let cache_id = self.column_cache_id;
+            let mut miss_qx = [0i32; 20];
+            let mut miss_qz = [0i32; 20];
+            let mut miss_at = [0usize; 20];
+            let mut misses = 0usize;
+            for dz in 0..6usize {
+                for dx in 0..6usize {
+                    if (1..=4).contains(&dx) && (1..=4).contains(&dz) {
+                        continue;
+                    }
+                    let idx = dz * 6 + dx;
+                    if columns_grid[idx].is_some() {
+                        continue;
+                    }
+                    let qx = min_quart_x + dx as i32;
+                    let qz = min_quart_z + dz as i32;
+                    if let Some(base_2d) = base_column_lookup(cache_id, qx, qz) {
+                        columns_grid[idx] = Some(SurfaceColumn::Base(base_2d));
+                    } else {
+                        miss_qx[misses] = qx;
+                        miss_qz[misses] = qz;
+                        miss_at[misses] = idx;
+                        misses += 1;
+                    }
+                }
+            }
+            let y2d = self.settings.sea_level + 4;
+            let mut pos = 0usize;
+            while misses - pos >= 8 {
+                let take = ((misses - pos).min(16) / 8) * 8;
+                let mut xs = [0i32; 16];
+                let mut zs = [0i32; 16];
+                for j in 0..take {
+                    xs[j] = miss_qx[pos + j] << 2;
+                    zs[j] = miss_qz[pos + j] << 2;
+                }
+                let mut bases = [[0.0f32; 6]; 16];
+                self.settings.climate.sample_batch_2d_cached_n(
+                    &xs[..take],
+                    y2d,
+                    &zs[..take],
+                    &self.noises,
+                    &mut surface_cache,
+                    false,
+                    &mut bases[..take],
+                );
+                for j in 0..take {
+                    let base_2d = bases[j];
+                    columns_grid[miss_at[pos + j]] = Some(SurfaceColumn::Base(base_2d));
+                    base_column_store(cache_id, miss_qx[pos + j], miss_qz[pos + j], base_2d);
+                }
+                pos += take;
+            }
+        }
+        let vein_count = self.settings.ore_veins.len();
         let mut surface_env = GenSurfaceEnv {
             generator: self,
             cache: &mut surface_cache,
             biomes_grid,
-            columns_grid: [None; 36],
+            columns_grid,
             biomes_extra: std::collections::HashMap::new(),
             columns_extra: std::collections::HashMap::new(),
             base_x,
             base_z,
-            min_quart_x: (base_x - 2) >> 2,
-            min_quart_z: (base_z - 2) >> 2,
+            min_quart_x,
+            min_quart_z,
             corners: None,
             min_quart_y,
             max_quart_y,
             veins: Default::default(),
-            vein_gates: Vec::new(),
+            vein_gates: (0..vein_count).map(|_| None).collect(),
+            vein_density_tables: vec![None; vein_count],
         };
-        GEN_BIOMES.with(|cell| {
-            *cell.borrow_mut() = section_biomes;
-        });
         let material = self.settings.material.as_deref();
         let surface_timer = crate::stage::enter(crate::stage::Stage::SurfaceRules);
         let surface_heights = material.map(|material| {

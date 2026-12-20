@@ -147,6 +147,9 @@ pub(super) struct Gravity {
     /// Checks waiting in chunks outside the simulation distance, grouped by chunk so a steady
     /// tick does not re-test every frozen check.
     frozen: FrozenChecks,
+    /// Ticking-set generation at the last parked-check scan. Unchanged sets cannot wake a
+    /// parked check, so the scan is skipped entirely.
+    frozen_generation: u64,
     pub(super) scheduled: HashSet<[i32; 3]>,
 }
 
@@ -165,6 +168,7 @@ impl Gravity {
             clock: self.clock,
             due: VecDeque::new(),
             frozen: HashMap::new(),
+            frozen_generation: self.frozen_generation,
             scheduled: HashSet::new(),
         };
         let mut moved = Vec::new();
@@ -224,7 +228,10 @@ impl Gravity {
         ticking: &super::chunk_level::TickingChunks,
     ) -> Vec<[i32; 3]> {
         self.clock = self.clock.wrapping_add(1);
-        if !self.frozen.is_empty() {
+        let generation = ticking.generation();
+        let ticking_changed = self.frozen_generation != generation;
+        self.frozen_generation = generation;
+        if !self.frozen.is_empty() && ticking_changed {
             let ready: Vec<(i32, i32)> = self
                 .frozen
                 .keys()

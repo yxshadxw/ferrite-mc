@@ -268,8 +268,13 @@ struct Terrain {
     floors: [i32; 256],
     /// The heights once the chunk's own structures stand on it (the chunk's own decoration).
     built_floors: [i32; 256],
+    /// `WORLD_SURFACE_WG` of `blocks`: one past the highest non-air block, precomputed so
+    /// neighbour heightmap modifiers do not rescan from the top section for every query.
+    world_surface: [i32; 256],
     /// The chunk's biome ids by quart: section, then `(y * 4 + z) * 4 + x`.
     biomes: Vec<u32>,
+    /// Bitset of the biome ids present in `biomes`; `None` when any id is 128 or above.
+    biome_mask: Option<(u64, u64)>,
 }
 
 /// The biome ids of every quart of `chunk`, section by section.
@@ -303,6 +308,51 @@ type LastTerrain = ((i32, i32), *const Terrain);
 
 /// The biome names present in one chunk, shared between decoration steps.
 type BiomeNames = Arc<FxSet<String>>;
+
+const BIOME_ID_CACHE_LEN: usize = 65536;
+
+#[derive(Clone, Copy)]
+struct BiomeIdCacheEntry {
+    key: u64,
+    id: u32,
+}
+
+impl Default for BiomeIdCacheEntry {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            key: 0,
+            id: u32::MAX,
+        }
+    }
+}
+
+struct BiomeIdCache {
+    seed: i64,
+    entries: Vec<BiomeIdCacheEntry>,
+}
+
+thread_local! {
+    /// Direct-mapped cache of [`OreHost::biome_id`] results. The nine origins around a chunk
+    /// query the same biome-modifier positions, so the zoom search and terrain lookup are
+    /// repeated many times without it. Positions are packed into one exact `u64` key (the
+    /// world bounds fit) so a hit is one comparison and the entry is one 16-byte slot.
+    static BIOME_ID_CACHE: std::cell::RefCell<BiomeIdCache> =
+        const {
+            std::cell::RefCell::new(BiomeIdCache {
+                seed: 0,
+                entries: Vec::new(),
+            })
+        };
+}
+
+#[inline(always)]
+fn biome_cache_key(x: i32, y: i32, z: i32) -> u64 {
+    let x = (x as u32) & 0x03ff_ffff;
+    let z = (z as u32) & 0x03ff_ffff;
+    let y = (y.wrapping_add(2048) as u32) & 0xfff;
+    u64::from(x) | (u64::from(z) << 26) | (u64::from(y) << 52)
+}
 
 /// The world around an overworld chunk as the ore features see it.
 struct OreHost<'a> {
@@ -445,26 +495,61 @@ impl ore_features::Host for OreHost<'_> {
     }
 
     fn biome_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
-        let quart = zoomed_quart(self.generator.zoom_seed, x, y, z);
-        let chunk = (quart.0 >> 2, quart.2 >> 2);
-        self.with_terrain(chunk, |terrain| {
-            let block_y = quart.1 * 4 - terrain.min_y;
-            if block_y < 0 {
+        let zoom_seed = self.generator.zoom_seed;
+        let key = biome_cache_key(x, y, z);
+        let slot = ((key ^ (key >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) >> 48) as usize;
+        let cached = BIOME_ID_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            if cache.seed != zoom_seed {
                 return None;
             }
-            let section = (block_y >> 4) as usize;
-            let index = section * 64
-                + (((block_y >> 2) & 3) * 4 + (quart.2 & 3)) as usize * 4
-                + (quart.0 & 3) as usize;
-            terrain.biomes.get(index).copied()
-        })
-        .or_else(|| {
-            let name = self
-                .generator
-                .biome_at(Dimension::Overworld, quart.0 * 4, quart.1 * 4, quart.2 * 4)
-                .unwrap_or_default();
-            self.generator.registry.biome_id(&name)
-        })
+            let e = cache.entries.get(slot)?;
+            (e.id != u32::MAX && e.key == key).then_some(e.id)
+        });
+        if let Some(id) = cached {
+            return Some(id);
+        }
+        let quart = zoomed_quart(zoom_seed, x, y, z);
+        let chunk = (quart.0 >> 2, quart.2 >> 2);
+        let result = self
+            .with_terrain(chunk, |terrain| {
+                let block_y = quart.1 * 4 - terrain.min_y;
+                if block_y < 0 {
+                    return None;
+                }
+                let section = (block_y >> 4) as usize;
+                let index = section * 64
+                    + (((block_y >> 2) & 3) * 4 + (quart.2 & 3)) as usize * 4
+                    + (quart.0 & 3) as usize;
+                terrain.biomes.get(index).copied()
+            })
+            .or_else(|| {
+                let name = self
+                    .generator
+                    .biome_at(Dimension::Overworld, quart.0 * 4, quart.1 * 4, quart.2 * 4)
+                    .unwrap_or_default();
+                self.generator.registry.biome_id(&name)
+            });
+        if let Some(id) = result {
+            BIOME_ID_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.seed != zoom_seed {
+                    cache.seed = zoom_seed;
+                    if cache.entries.len() == BIOME_ID_CACHE_LEN {
+                        cache.entries.fill(BiomeIdCacheEntry::default());
+                    } else {
+                        cache.entries.clear();
+                    }
+                }
+                if cache.entries.len() < BIOME_ID_CACHE_LEN {
+                    cache
+                        .entries
+                        .resize(BIOME_ID_CACHE_LEN, BiomeIdCacheEntry::default());
+                }
+                cache.entries[slot] = BiomeIdCacheEntry { key, id };
+            });
+        }
+        result
     }
 
     fn chunk_biomes(&self, cx: i32, cz: i32) -> Option<BiomeNames> {
@@ -487,12 +572,25 @@ impl ore_features::Host for OreHost<'_> {
         Some(names)
     }
 
+    fn chunk_biome_mask(&self, cx: i32, cz: i32) -> Option<(u64, u64)> {
+        self.with_terrain((cx, cz), |terrain| terrain.biome_mask)
+    }
+
+    fn chunk_biome_mask_cached(&self, cx: i32, cz: i32) -> Option<(u64, u64)> {
+        let _ = self.generator.floors.slot((cx, cz)).get()?;
+        self.with_terrain((cx, cz), |terrain| terrain.biome_mask)
+    }
+
     fn block_top_y(&self, x: i32, z: i32) -> Option<i32> {
         let chunk = (x >> 4, z >> 4);
-        self.with_terrain(chunk, |terrain| {
-            let layers = (terrain.blocks.len() / 256) as i32;
-            Some(terrain.min_y + layers - 1)
-        })
+        let column = (((z & 15) << 4) | (x & 15)) as usize;
+        self.with_terrain(chunk, |terrain| Some(terrain.world_surface[column] - 1))
+    }
+
+    fn world_surface_wg(&self, x: i32, z: i32) -> Option<i32> {
+        let chunk = (x >> 4, z >> 4);
+        let column = (((z & 15) << 4) | (x & 15)) as usize;
+        self.with_terrain(chunk, |terrain| Some(terrain.world_surface[column]))
     }
 
     fn raw_chunk(&self, cx: i32, cz: i32) -> Option<(&[u16], i32, u16)> {
@@ -539,6 +637,29 @@ impl ore_features::Host for OreHost<'_> {
         self.generator
             .feature_origins
             .insert((step, origin.0, origin.1), output);
+    }
+
+    fn ore_candidate_cache_get(
+        &self,
+        step: usize,
+        entry: u32,
+        origin: (i32, i32),
+    ) -> Option<Arc<ore_features::OreBuckets>> {
+        self.generator
+            .ore_candidates
+            .get_cloned(&(step, entry, origin.0, origin.1))
+    }
+
+    fn ore_candidate_cache_put(
+        &self,
+        step: usize,
+        entry: u32,
+        origin: (i32, i32),
+        candidates: Arc<ore_features::OreBuckets>,
+    ) {
+        self.generator
+            .ore_candidates
+            .insert((step, entry, origin.0, origin.1), candidates);
     }
 }
 
@@ -1390,6 +1511,8 @@ pub struct RustGenerator {
     /// Writes of each decoration origin's features, shared across the neighbouring target chunks
     /// that replay it (keyed by decoration step and origin chunk).
     feature_origins: ShardedMap<(usize, i32, i32), Arc<ore_features::OriginOutput>>,
+    /// Context-free ore candidate positions per `(step, entry, origin chunk)`.
+    ore_candidates: ShardedMap<(usize, u32, i32, i32), Arc<ore_features::OreBuckets>>,
     /// The 128 stronghold start chunks of this seed, filled on first use. Per generator, so
     /// concurrent chunk workers share one `OnceLock` instead of hashing a global map under a
     /// single mutex on every structure probe.
@@ -1681,7 +1804,25 @@ impl RustGenerator {
     /// frequency roll and exclusion zone, then the weighted choice between the set's structures
     /// with each one's own start check (vanilla `createStructures`). Strongholds are placed in
     /// rings and keep the generator's own spread.
+    /// Memoised [`Self::spec_start_chunk`]: every chunk generation pass asks about the same
+    /// placement cells for each structure spec (beardifier, structure starts and block placement
+    /// all scan the 3x3 neighbourhood), so placement RNG and the exclusion/frequency recursion
+    /// are evaluated once per `(seed, spec, cell)`.
     fn spec_start_chunk(&self, spec: &StructureSpec, rx: i32, rz: i32) -> Option<(i32, i32)> {
+        type Cache = ShardedOnceCache<(u64, u8, usize, i32, i32), Option<(i32, i32)>>;
+        static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+        let key = (
+            self.seed,
+            spec.dimension as u8,
+            spec.id.as_ptr() as usize,
+            rx,
+            rz,
+        );
+        let slot = CACHE.get_or_init(|| ShardedOnceCache::new(16384)).slot(key);
+        *slot.get_or_init(|| self.spec_start_chunk_raw(spec, rx, rz))
+    }
+
+    fn spec_start_chunk_raw(&self, spec: &StructureSpec, rx: i32, rz: i32) -> Option<(i32, i32)> {
         let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
         if short == "stronghold" {
             // Ring 0 strongholds start at >= 88 - 7 = 81 chunks from origin (>= 10 eight-chunk
@@ -1730,6 +1871,65 @@ impl RustGenerator {
         (picked == short).then_some((cx, cz))
     }
 
+    /// The raw start chunk of `spec` in cell `(rx, rz)` before terrain or pick validation,
+    /// memoised per `(seed, spec, cell)` like [`Self::spec_start_chunk`].
+    fn spec_potential_chunk(&self, spec: &StructureSpec, rx: i32, rz: i32) -> Option<(i32, i32)> {
+        type Cache = ShardedOnceCache<(u64, u8, usize, i32, i32), Option<(i32, i32)>>;
+        static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+        let key = (
+            self.seed,
+            spec.dimension as u8,
+            spec.id.as_ptr() as usize,
+            rx,
+            rz,
+        );
+        let slot = CACHE.get_or_init(|| ShardedOnceCache::new(16384)).slot(key);
+        *slot.get_or_init(|| self.spec_potential_chunk_raw(spec, rx, rz))
+    }
+
+    fn spec_potential_chunk_raw(
+        &self,
+        spec: &StructureSpec,
+        rx: i32,
+        rz: i32,
+    ) -> Option<(i32, i32)> {
+        let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
+        if short == "stronghold" {
+            return None;
+        }
+        if let Some(set) = placement::set_of(short) {
+            let (cx, cz) =
+                placement::potential_chunk(set, self.seed, rx * set.spacing, rz * set.spacing);
+            return placement::is_structure_chunk(set, self.seed, cx, cz).then_some((cx, cz));
+        }
+        Some(structure_chunk_in_region(
+            self.seed,
+            spec.salt,
+            spec.spacing,
+            spec.separation,
+            rx,
+            rz,
+        ))
+    }
+
+    /// [`Self::spec_start_chunk`], skipped when the raw start chunk lies farther than
+    /// `max_dist` chunks from `center` (its structure pieces cannot reach `center`).
+    fn spec_start_chunk_within(
+        &self,
+        spec: &StructureSpec,
+        rx: i32,
+        rz: i32,
+        center: (i32, i32),
+        max_dist: i32,
+    ) -> Option<(i32, i32)> {
+        if let Some((cx, cz)) = self.spec_potential_chunk(spec, rx, rz)
+            && ((cx - center.0).abs() > max_dist || (cz - center.1).abs() > max_dist)
+        {
+            return None;
+        }
+        self.spec_start_chunk(spec, rx, rz)
+    }
+
     /// The 128 stronghold start chunks (`concentric_rings`: distance 32, spread 3), keyed by the
     /// 8-chunk cell they fall in, computed once per world seed (deduplicated across concurrent
     /// chunk-gen workers via a per-seed `OnceLock` to prevent a 12x96-thread thundering herd).
@@ -1741,8 +1941,13 @@ impl RustGenerator {
                 .collect();
             let overworld = &self.overworld;
             let positions =
-                placement::ring_positions(self.seed, 32, 3, 128, &|quart_x, quart_z| {
-                    preferred.contains(&overworld.biome_id_at(quart_x << 2, 0, quart_z << 2))
+                placement::ring_positions_batched(self.seed, 32, 3, 128, &|qxs, qzs, out| {
+                    let xs = qxs.map(|q| q << 2);
+                    let zs = qzs.map(|q| q << 2);
+                    let ids = overworld.biome_ids_at_y_batch(&xs, 0, &zs);
+                    for i in 0..16 {
+                        out[i] = preferred.contains(&ids[i]);
+                    }
                 });
             let cells: HashMap<(i32, i32), (i32, i32)> = positions
                 .into_iter()
@@ -1760,9 +1965,9 @@ impl RustGenerator {
         cx: i32,
         cz: i32,
     ) -> Option<&'static str> {
-        type Picks = ShardedOnceCache<(u64, u8, &'static str, i32, i32), Option<&'static str>>;
+        type Picks = ShardedOnceCache<(u64, u8, usize, i32, i32), Option<&'static str>>;
         static CACHE: std::sync::OnceLock<Picks> = std::sync::OnceLock::new();
-        let key = (self.seed, dimension as u8, set.id, cx, cz);
+        let key = (self.seed, dimension as u8, set.id.as_ptr() as usize, cx, cz);
         let slot = CACHE.get_or_init(|| ShardedOnceCache::new(4096)).slot(key);
         *slot.get_or_init(|| {
             placement::pick(set, self.seed, cx, cz, &mut |member| {
@@ -2043,13 +2248,12 @@ impl RustGenerator {
             let reach = 160 / (spec.spacing * 16) + 1;
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                    let Some((scx, scz)) =
+                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
+                    else {
                         continue;
                     };
-                    if (scx - x).abs() > 8
-                        || (scz - z).abs() > 8
-                        || seen.contains(&(spec.id, scx, scz))
-                    {
+                    if seen.contains(&(spec.id, scx, scz)) {
                         continue;
                     }
                     seen.push((spec.id, scx, scz));
@@ -2161,10 +2365,8 @@ impl RustGenerator {
         collect_entities: bool,
     ) -> Vec<((u8, i32, u8), BlockEntity)> {
         use super::structure_template::{Mirror, Rotation, Template, transform_state};
-        type PiecesCache = ShardedOnceCache<
-            (u64, u8, &'static str, i32, i32),
-            Option<Arc<Vec<pieces::TemplatePiece>>>,
-        >;
+        type PiecesCache =
+            ShardedOnceCache<(u64, u8, usize, i32, i32), Option<Arc<Vec<pieces::TemplatePiece>>>>;
         type TemplateCache = ShardedOnceCache<String, Option<Arc<Template>>>;
         static PIECES_CACHE: std::sync::OnceLock<PiecesCache> = std::sync::OnceLock::new();
         static TEMPLATE_CACHE: std::sync::OnceLock<TemplateCache> = std::sync::OnceLock::new();
@@ -2196,13 +2398,12 @@ impl RustGenerator {
             let reach = 160 / (spec.spacing * 16) + 1;
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                    let Some((scx, scz)) =
+                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
+                    else {
                         continue;
                     };
-                    if (scx - x).abs() > 8
-                        || (scz - z).abs() > 8
-                        || seen.contains(&(spec.id, scx, scz))
-                    {
+                    if seen.contains(&(spec.id, scx, scz)) {
                         continue;
                     }
                     seen.push((spec.id, scx, scz));
@@ -2212,7 +2413,13 @@ impl RustGenerator {
                     if !starts.iter().any(|(id, _)| id == spec.id) {
                         continue;
                     }
-                    let key = (self.seed, dimension as u8, spec.id, scx, scz);
+                    let key = (
+                        self.seed,
+                        dimension as u8,
+                        spec.id.as_ptr() as usize,
+                        scx,
+                        scz,
+                    );
                     let tpl_pieces = PIECES_CACHE
                         .get_or_init(|| ShardedOnceCache::new(2048))
                         .slot(key)
@@ -2453,12 +2660,11 @@ impl RustGenerator {
             let reach = 160 / (spec.spacing * 16) + 1;
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                    let Some((scx, scz)) =
+                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 3)
+                    else {
                         continue;
                     };
-                    if (scx - x).abs() > 3 || (scz - z).abs() > 3 {
-                        continue;
-                    }
                     let Ok(starts) = self.structure_starts(dimension, scx, scz) else {
                         continue;
                     };
@@ -2623,13 +2829,16 @@ impl RustGenerator {
             let reach = (max_chunk_dist * 16) / (spec.spacing * 16).max(1) + 1;
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                    let Some((scx, scz)) = self.spec_start_chunk_within(
+                        spec,
+                        rx + dx,
+                        rz + dz,
+                        (x, z),
+                        max_chunk_dist,
+                    ) else {
                         continue;
                     };
-                    if (scx - x).abs() > max_chunk_dist
-                        || (scz - z).abs() > max_chunk_dist
-                        || seen.contains(&(spec.id, scx, scz))
-                    {
+                    if seen.contains(&(spec.id, scx, scz)) {
                         continue;
                     }
                     seen.push((spec.id, scx, scz));
@@ -2879,13 +3088,12 @@ impl RustGenerator {
             let reach = 160 / (spec.spacing * 16) + 1;
             for dz in -reach..=reach {
                 for dx in -reach..=reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                    let Some((scx, scz)) =
+                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
+                    else {
                         continue;
                     };
-                    if (scx - x).abs() > 8
-                        || (scz - z).abs() > 8
-                        || seen.contains(&(spec.id, scx, scz))
-                    {
+                    if seen.contains(&(spec.id, scx, scz)) {
                         continue;
                     }
                     seen.push((spec.id, scx, scz));
@@ -3276,6 +3484,7 @@ impl RustGenerator {
             portal_terrain: ShardedMap::new(1024),
             prebuilt: ShardedMap::new(2048),
             feature_origins: ShardedMap::new(4096),
+            ore_candidates: ShardedMap::new(4096),
             stronghold: std::sync::OnceLock::new(),
             nether_terrain: ShardedMap::new(2048),
             zoom_seed: zoom_seed_of(seed),
@@ -3284,15 +3493,14 @@ impl RustGenerator {
 
     /// `Heightmap.OCEAN_FLOOR_WG` of every column of a chunk's raw terrain: the first free y above
     /// the highest block of the `blocks_motion_in_heightmap` tag.
-    fn ocean_floor_blocking_table() -> &'static [bool] {
+    pub(super) fn ocean_floor_blocking_table() -> &'static [bool] {
         static BLOCKING: std::sync::OnceLock<Vec<bool>> = std::sync::OnceLock::new();
         BLOCKING.get_or_init(|| {
-            let members = super::block_tags::members("minecraft:blocks_motion_in_heightmap");
             (0..ferrite_data::blocks::STATE_COUNT)
                 .map(|id| {
-                    members.as_ref().is_some_and(|set| {
-                        ferrite_data::blocks::state(id as u16).is_some_and(|(n, _)| set.contains(n))
-                    })
+                    ferrite_data::block_props::get(id as u16).heightmaps
+                        & ferrite_data::block_props::OCEAN_FLOOR
+                        != 0
                 })
                 .collect()
         })
@@ -3482,12 +3690,28 @@ impl RustGenerator {
         min_y: i32,
         biomes: Vec<u32>,
     ) -> Arc<Terrain> {
+        let blocks: Arc<[u16]> = blocks.into();
+        let world_surface = self.world_surface_of(&blocks, min_y);
+        let biome_mask = biomes
+            .iter()
+            .try_fold((0u64, 0u64), |(mut lo, mut hi), &id| {
+                if id < 64 {
+                    lo |= 1u64 << id;
+                } else if id < 128 {
+                    hi |= 1u64 << (id - 64);
+                } else {
+                    return None;
+                }
+                Some((lo, hi))
+            });
         Arc::new(Terrain {
             min_y,
             floors,
             built_floors,
+            world_surface,
             biomes,
-            blocks: blocks.into(),
+            biome_mask,
+            blocks,
         })
     }
 
@@ -4904,7 +5128,9 @@ impl ChunkGenerator for RustGenerator {
         for spec in STRUCTURE_SPECS.iter().filter(|s| s.dimension == dimension) {
             let rx = chunk_x.div_euclid(spec.spacing);
             let rz = chunk_z.div_euclid(spec.spacing);
-            let Some((scx, scz)) = self.spec_start_chunk(spec, rx, rz) else {
+            let Some((scx, scz)) =
+                self.spec_start_chunk_within(spec, rx, rz, (chunk_x, chunk_z), 0)
+            else {
                 continue;
             };
             if (scx, scz) == (chunk_x, chunk_z) {
@@ -4966,7 +5192,8 @@ impl ChunkGenerator for RustGenerator {
                 chunk_x.div_euclid(spec.spacing),
                 chunk_z.div_euclid(spec.spacing),
             );
-            if self.spec_start_chunk(spec, rx, rz) == Some((chunk_x, chunk_z))
+            if self.spec_start_chunk_within(spec, rx, rz, (chunk_x, chunk_z), 0)
+                == Some((chunk_x, chunk_z))
                 && let Some(boxes) = self.jigsaw_piece_boxes(dimension, spec.id, chunk_x, chunk_z)
             {
                 return Ok(boxes);

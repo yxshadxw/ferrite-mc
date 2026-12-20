@@ -25,6 +25,32 @@ struct Sent {
     data: WaypointData,
     style: Cow<'static, str>,
     color: Option<u32>,
+    /// Receiver-minus-source direction at the sync that sent `data` when it is an azimuth.
+    /// It lets the next sync test the half-degree threshold with a dot product instead of
+    /// recomputing `atan2` for every far pair.
+    az_dir: [f32; 2],
+}
+
+/// Snapshot of a source/receiver from the previous sync. When both snapshots match and belong
+/// to the immediately preceding sync, every pair between them is unchanged and the pair loop
+/// can skip it without any distance or angle math.
+struct PrevSource {
+    epoch: u64,
+    pos: [f64; 3],
+    dimension: super::Dimension,
+    transmit: Option<f64>,
+    style: Cow<'static, str>,
+    color: Option<u32>,
+}
+
+struct PrevReceiver {
+    epoch: u64,
+    pos: [f64; 3],
+    dimension: super::Dimension,
+    view: i32,
+    spectator: bool,
+    receive_range: f64,
+    home: [i32; 2],
 }
 
 struct ReceiverInfo {
@@ -35,6 +61,7 @@ struct ReceiverInfo {
     home: [i32; 2],
     spectator: bool,
     receive_range: f64,
+    unchanged: bool,
 }
 
 impl PartialEq for Sent {
@@ -58,6 +85,8 @@ struct Source {
     header: Vec<u8>,
     /// Dense index of this source in every receiver's `sent` vector; assigned per sync.
     slot: usize,
+    /// The source's position, range, dimension and style did not change since the last sync.
+    unchanged: bool,
 }
 
 /// Encodes what `TrackedWaypoint` writes between its operation and its position data.
@@ -106,6 +135,7 @@ impl Source {
             color,
             header,
             slot: 0,
+            unchanged: false,
         }
     }
 }
@@ -127,6 +157,9 @@ pub struct Locator {
     receivers_buf: [Vec<ReceiverInfo>; LOCATOR_SHARDS],
     active_sources: FxSet<Uuid>,
     dead_sources_buf: Vec<(Uuid, usize)>,
+    prev_sources: FxMap<Uuid, PrevSource>,
+    prev_receivers: FxMap<Uuid, PrevReceiver>,
+    sync_epoch: u64,
 }
 
 /// Players the locator bar hides: wearing a carved pumpkin or a mob head, sneaking (vanilla's
@@ -419,6 +452,9 @@ impl Default for Locator {
             receivers_buf: std::array::from_fn(|_| Vec::new()),
             active_sources: FxSet::default(),
             dead_sources_buf: Vec::new(),
+            prev_sources: FxMap::default(),
+            prev_receivers: FxMap::default(),
+            sync_epoch: 0,
         }
     }
 }
@@ -478,8 +514,15 @@ impl Locator {
             }
         }
 
+        self.sync_epoch = self.sync_epoch.wrapping_add(1);
+        let epoch = self.sync_epoch;
+        if epoch.is_multiple_of(600) {
+            self.prev_sources.retain(|_, prev| prev.epoch == epoch);
+            self.prev_receivers.retain(|_, prev| prev.epoch == epoch);
+        }
         // Give every source a dense slot. Slots of sources that just went away are freed only
         // after the shards ran, so a slot is never reused within the sync that clears it.
+        let prev_sources = &mut self.prev_sources;
         for source in &mut self.sources_buf {
             source.slot = match self.slots.get(&source.uuid) {
                 Some(&slot) => slot,
@@ -492,27 +535,72 @@ impl Locator {
                     slot
                 }
             };
+            source.unchanged = prev_sources.get(&source.uuid).is_some_and(|prev| {
+                prev.epoch.wrapping_add(1) == epoch
+                    && prev.pos == source.pos
+                    && prev.dimension == source.dimension
+                    && prev.transmit == source.transmit
+                    && prev.style == source.style
+                    && prev.color == source.color
+            });
+            prev_sources.insert(
+                source.uuid,
+                PrevSource {
+                    epoch,
+                    pos: source.pos,
+                    dimension: source.dimension,
+                    transmit: source.transmit,
+                    style: source.style.clone(),
+                    color: source.color,
+                },
+            );
         }
 
         for buf in &mut self.receivers_buf {
             buf.clear();
         }
+        let prev_receivers = &mut self.prev_receivers;
         for (rid, receiver) in online {
             let shard = shard_of(*rid);
+            let pos = receiver.pos;
+            let dimension = receiver.dimension;
+            let view = receiver.view;
+            let spectator = spectators.contains(rid);
+            let receive_range = self
+                .ranges
+                .get(rid)
+                .map_or(f64::INFINITY, |(_, receive)| *receive);
+            let home = [(pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4];
+            let unchanged = prev_receivers.get(rid).is_some_and(|prev| {
+                prev.epoch.wrapping_add(1) == epoch
+                    && prev.pos == pos
+                    && prev.dimension == dimension
+                    && prev.view == view
+                    && prev.spectator == spectator
+                    && prev.receive_range == receive_range
+                    && prev.home == home
+            });
+            prev_receivers.insert(
+                *rid,
+                PrevReceiver {
+                    epoch,
+                    pos,
+                    dimension,
+                    view,
+                    spectator,
+                    receive_range,
+                    home,
+                },
+            );
             self.receivers_buf[shard].push(ReceiverInfo {
                 uuid: *rid,
-                pos: receiver.pos,
-                dimension: receiver.dimension,
-                view: receiver.view,
-                home: [
-                    (receiver.pos[0].floor() as i32) >> 4,
-                    (receiver.pos[2].floor() as i32) >> 4,
-                ],
-                spectator: spectators.contains(rid),
-                receive_range: self
-                    .ranges
-                    .get(rid)
-                    .map_or(f64::INFINITY, |(_, receive)| *receive),
+                pos,
+                dimension,
+                view,
+                home,
+                spectator,
+                receive_range,
+                unchanged,
             });
         }
 
@@ -544,7 +632,12 @@ impl Locator {
 }
 
 #[inline]
-fn desired_info(receiver: &ReceiverInfo, source: &Source, range: f64) -> Option<WaypointData> {
+fn desired_info(
+    receiver: &ReceiverInfo,
+    source: &Source,
+    range: f64,
+    old: Option<&Sent>,
+) -> Option<WaypointData> {
     if receiver.dimension != source.dimension {
         return None;
     }
@@ -557,6 +650,25 @@ fn desired_info(receiver: &ReceiverInfo, source: &Source, range: f64) -> Option<
         return None;
     }
     if dist_sq > FAR * FAR {
+        if let Some(old) = old
+            && old.style == source.style
+            && old.color == source.color
+            && let WaypointData::Azimuth(old_angle) = old.data
+        {
+            // Skip `atan2` when the direction moved by clearly less than the azimuth step:
+            // a 2% margin covers the f32 rounding of the stored angle. `dot > 0` keeps the
+            // angle difference below a quarter turn, away from the `atan2` branch cut.
+            let [ox, oz] = old.az_dir;
+            let (ox, oz) = (f64::from(ox), f64::from(oz));
+            let dot = dx * ox + dz * oz;
+            let len_sq = dx * dx + dz * dz;
+            let old_sq = ox * ox + oz * oz;
+            let limit = 0.98 * AZIMUTH_STEP;
+            let cos = f64::from(limit).cos();
+            if dot > 0.0 && dot * dot >= len_sq * old_sq * cos * cos {
+                return Some(WaypointData::Azimuth(old_angle));
+            }
+        }
         return Some(WaypointData::Azimuth(azimuth(receiver.pos, source.pos)));
     }
     let d_cx = (source.chunk[0] - receiver.home[0]).abs();
@@ -609,6 +721,12 @@ fn sync_shard(
             if rid == source.uuid {
                 continue;
             }
+            // Both ends, their ranges and the source style are unchanged since the previous
+            // sync: this pair's desired data and packet state are identical, so skip it
+            // without distance, angle or encoding work.
+            if receiver.unchanged && source.unchanged {
+                continue;
+            }
             let cached = frames.get(source.slot).and_then(Option::as_ref);
             let removal = || {
                 cached.map_or_else(
@@ -632,7 +750,8 @@ fn sync_shard(
                     .unwrap_or(f64::INFINITY)
                     .min(receiver.receive_range)
             };
-            let Some(data) = desired_info(receiver, source, range) else {
+            let Some(data) = desired_info(receiver, source, range, rec_map[source.slot].as_ref())
+            else {
                 if rec_map[source.slot].take().is_some() {
                     out.push((rid, removal()));
                 }
@@ -668,10 +787,18 @@ fn sync_shard(
                 .and_then(|f| f.frame(op, &data))
                 .unwrap_or_else(|| frame_tracked(op, &source.header, &data));
             out.push((rid, frame));
+            let az_dir = match &data {
+                WaypointData::Azimuth(_) => [
+                    (receiver.pos[0] - source.pos[0]) as f32,
+                    (receiver.pos[2] - source.pos[2]) as f32,
+                ],
+                _ => [0.0, 0.0],
+            };
             rec_map[source.slot] = Some(Sent {
                 data,
                 style: source.style.clone(),
                 color: source.color,
+                az_dir,
             });
         }
     }

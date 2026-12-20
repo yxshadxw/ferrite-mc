@@ -6,7 +6,8 @@
 > 8.86 ms in the previous profile run, p99 was 14.47 ms vs 16.41 ms, and terrain+surface was
 > 2.32 ms/chunk vs 2.33 ms with the same bit-exact hash `7f1092f91dd440a0`. The full
 > 13-scenario benchmark matrix remains the [v1.2.14 report](perf/v1.2.14/README.md);
-> 1.2.15 has no new full release-binary benchmark run.
+> 1.2.15 has no new full release-binary benchmark run. See the
+> [v1.2.15 perf note](perf/v1.2.15/README.md) for the release benchmark status and links.
 
 ## CI fix
 

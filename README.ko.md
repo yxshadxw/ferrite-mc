@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.15-e11d48?style=flat-square" alt="v1.2.15"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.16-e11d48?style=flat-square" alt="v1.2.16"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -34,22 +34,24 @@
 
 ## 핵심 결과
 
-2026-12-18, 공유 12-vCPU Xeon 8358 측정. 월드젠을 제외하면 낮을수록 좋습니다.
+틱/RSS 행은 2026-12-18 v1.2.14 전체 매트릭스(1.2.16에서 재측정하지 않음)입니다. 월드젠·지형 행은 같은 공유 12-vCPU Xeon 8358에서 2026-12-20 릴리스 LTO 빌드로 측정했습니다. 월드젠을 제외하면 낮을수록 좋습니다.
 
-| 지표 | **v1.2.14** | v1.2.13 대비 |
-|---|---:|---:|
-| 800봇 · view 10, 평균 틱 | **8.17 ms** | 1.2.13 대비 `−21.3%` (`10.38 ms`) · 스레드 `87개` (`105`) |
-| 800봇 · view 10, p99 틱 | **16.77 ms** | `−16.6%` · 피크 RSS **`934 MiB`** (`−33.2%`) |
-| 1,000봇 · view 2, 평균 / 피크 RSS | **4.37 ms / 1,048 MiB** | p99 `11.27 ms` (혼재/노이즈) · 평균 `−1.7%` |
-| 월드젠, 1 / 12스레드 | **55.6 / 351.3 cps** | 1.2.13 대비 `+95.8% / +98.6%` · 네더 `724.1`, 엔드 `4,485.6` cps |
-| 지형+표면 (`terrain_bench`) | **2.27 ms/청크** | 3.26–3.33 ms/청크 대비 `−30.5%` · 해시 `7f1092f91dd440a0` |
-| 100봇 접속 p50 (저장소 하니스) | **1.80 ms** | 피크 RSS `138.3 MiB` |
+| 지표 | **최신** | 참고 |
+|---|---:|---|
+| 800봇 · view 10, 평균 틱 | **8.17 ms** | v1.2.14 전체 매트릭스 · 1.2.13 대비 `−21.3%` (`10.38 ms`) · 스레드 `87개` (`105`) |
+| 800봇 · view 10, p99 틱 | **16.77 ms** | v1.2.14 · `−16.6%` · 피크 RSS **`934 MiB`** (`−33.2%`) |
+| 1,000봇 · view 2, 평균 / 피크 RSS | **4.37 ms / 1,048 MiB** | v1.2.14 · p99 `11.27 ms` (혼재/노이즈) · 평균 `−1.7%` |
+| 월드젠, 1 / 12스레드 (`worldgen_1t`) | **89–91 / 506–512 cps** (정상 상태) | v1.2.16 릴리스 LTO · 256×5 / 2048×2 청크 · 첫 rep 80–82 / 420–425 cps · v1.2.14 리포트: 55.6 / 351.3 cps (네더 724.1, 엔드 4,485.6, 재측정 안 함) |
+| 지형+표면 (`terrain_bench`) | **1.46–1.48 ms/청크** (중앙값 1.48) | v1.2.16 · 3회 실행 best-of-5, v1.2.14 2.27 ms/청크 대비 중앙값 `−34.9%` · 해시 `7f1092f91dd440a0` |
+| 100봇 접속 p50 (저장소 하니스) | **1.80 ms** | v1.2.14 · 피크 RSS `138.3 MiB` |
 | 청크 팬아웃, 200명 | **195.2×** 빠름 (`69.34 → 0.36 ms`) | SharedFrame 대 소켓별 zlib (1.2.2) |
+
+v1.2.16은 대규모 월드젠 최적화 묶음(조밀 피처 타일, 합쳐진 광맥 밀도 테이블, 메모화된 밀도 경계·구조 시작점, 배치 기후/노이즈 조회)과 틱·엔티티·유체 핫패스 정리를 포함합니다. 릴리스 LTO `terrain_bench`는 1.4595 / 1.4786 / 1.4793 ms/청크(해시 동일), `worldgen_1t`는 정상 상태 1스레드 89–91 cps·12스레드 506–512 cps를 기록했고 `worldgen_hash`는 md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`와 일치했습니다. 전체 체크섬 테스트도 통과합니다. 전체 13개 시나리오 봇 매트릭스는 재실행하지 않아 틱 행은 v1.2.14 값입니다. 표면 기후 재사용·프리웜 A/B는 뚜렷한 이득이 없었고(호스트 노이즈 범위) 비트 동일성을 유지해 포함했습니다. [v1.2.16 릴리즈 노트](docs/release-notes-v1.2.16.md)와 [성능 노트](docs/perf/v1.2.16/README.md)를 참고하세요.
 
 v1.2.15는 하드 모드 좀비 경험치 테스트의 플레이크를 고치고 틱 경로와 월드젠 미세 최적화를 추가했습니다(청크 로컬 피처 읽기/쓰기 인라인, 바이옴 코너 선택 언롤, 틱당 엔티티 조회·스냅샷 복사 감소, 시뮬레이션 거리 밖 중력 검사 파킹, 랜덤 틱 샘플링 단순화). 같은 호스트의 `release-dev` 프로파일 실행에서 800봇 view 10 평균 틱은 이전 프로파일 실행 8.86 ms 대비 8.47 ms, p99는 16.41 ms 대비 14.47 ms, 지형+표면은 2.33 ms/청크 대비 2.32 ms/청크였고 해시는 같습니다. 단일 공유 호스트 실행이며 통제된 A/B는 아닙니다. [v1.2.15 릴리즈 노트](docs/release-notes-v1.2.15.md)를 참고하세요.
 
 v1.2.14(Waves 47–59)는 800봇 view 10 평균 틱 시간을 21.3%, 피크 RSS를 33.2% 줄이고, 순수 Rust 월드젠 처리량을 거의 두 배(12스레드 351.3 cps)로 올렸으며, 지형+표면 생성 시간을 30.5% 줄였습니다(26.3 출력 비트 동일). 봇 13개 시나리오 중 평균 틱 시간은 9개, p99는 6개, 피크 RSS는 3개에서 줄었고 가벼운 시나리오의 작은 변화는 공유 호스트 편차 범위입니다. [v1.2.14 리포트](docs/perf/v1.2.14/README.md)에 13개 시나리오 전체 매트릭스, 1~12스레드·전 차원 월드젠 스케일링, 다른 Bukkit 계열 서버와의 비교를 자세히 기록했습니다.
-최신 리포트이자 전체 13개 시나리오 매트릭스: [v1.2.14 리포트](docs/perf/v1.2.14/README.md) · 이전 기준선: [v1.2.13 리포트](docs/perf/v1.2.13/README.md).
+최신 릴리즈 노트: [v1.2.16 릴리즈 노트](docs/release-notes-v1.2.16.md) · 최신 성능 노트: [v1.2.16 성능 노트](docs/perf/v1.2.16/README.md) · 최신 전체 13개 시나리오 매트릭스: [v1.2.14 리포트](docs/perf/v1.2.14/README.md) · 이전 기준선: [v1.2.13 리포트](docs/perf/v1.2.13/README.md).
 
 **다른 서버와 비교** (상세와 한계: [Ferrite가 더 빠른 이유](#ferrite가-더-빠른-이유)):
 
@@ -151,7 +153,7 @@ cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-
 
 ## 성능
 
-모든 차트: v1.2.13은 회색, v1.2.14는 파랑, 같은 공유 호스트. 원본 데이터는 [`docs/perf/v1.2.14/metrics.json`](docs/perf/v1.2.14/metrics.json)에 있습니다. 상세 표와 비교 주의사항: [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md).
+모든 차트: v1.2.13은 회색, v1.2.14는 파랑, 같은 공유 호스트. 원본 데이터는 [`docs/perf/v1.2.14/metrics.json`](docs/perf/v1.2.14/metrics.json)에 있습니다. 상세 표와 비교 주의사항: [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md). v1.2.16은 릴리스 LTO 빌드로 월드젠 벤치마크를 다시 실행했습니다. [v1.2.16 성능 노트](docs/perf/v1.2.16/README.md)를 참고하세요.
 
 ### 시나리오별 틱 시간
 
@@ -183,7 +185,7 @@ cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-
   <img src="docs/perf/v1.2.14/bench-worldgen.png" alt="오버월드 월드젠 스레드 스케일링과 차원별 초당 청크, v1.2.13 대 v1.2.14" width="100%">
 </p>
 
-*오버월드 처리량은 12스레드에서 **351.3 chunks/s**(1스레드 대비 6.32×, 12스레드 최고), 1스레드 55.6 chunks/s(v1.2.13 대비 +95.8%), 네더 **724.1 cps**(+141.2%), 엔드 **4,485.6 cps**(+45.4%)이고 지형+표면은 2.27 ms/청크(릴리스 5회 중앙값, 해시 `7f1092f91dd440a0`)입니다.*
+*v1.2.14: 오버월드 처리량은 12스레드에서 **351.3 chunks/s**(1스레드 대비 6.32×, 12스레드 최고), 1스레드 55.6 chunks/s(v1.2.13 대비 +95.8%), 네더 **724.1 cps**(+141.2%), 엔드 **4,485.6 cps**(+45.4%)이고 지형+표면은 2.27 ms/청크(릴리스 5회 중앙값, 해시 `7f1092f91dd440a0`)입니다. v1.2.16 릴리스 LTO 재실행: 지형+표면 중앙값 1.48 ms/청크(1.46–1.48, 해시 동일), `worldgen_1t` 정상 상태 1스레드 89–91 cps·12스레드 506–512 cps이며 네더/엔드는 재측정하지 않았습니다.*
 
 ### Paper · Folia · Pumpkin · Vanilla와 비교
 
@@ -261,12 +263,13 @@ Paper/Folia/Purpur/Leaf의 같은 실행·외부 수치와 주의사항을 포�
 | `.fworld` 전체 저장, 64청크 | 45.7 ms (zstd) | **45.7 ms (zstd)** (1.2.2) |
 | SLP 순차 / 파이프라인 | 8,881.5 / 12,218.7 req/s | **동일** (1.2.2) |
 
-월드젠은 12스레드에서 6.32×로 확장하고(최고 351.3 cps, 효율 52.6%), 네더 724.1 cps, 엔드 4,485.6
-cps입니다. 목표였던 1,000 cps는 **달성하지 못했습니다**: 출력은 바닐라와 비트 단위로 동일하게
-유지되고, 호스트는 12스레드에서 약 6.3×로 확장하며, 1스레드는 청크당 CPU 약 18.0 ms가 필요합니다.
-프리젠·zstd 저장·SLP는 1.2.14에서 재측정하지 않아 1.2.2 측정값을 유지합니다(프리젠은 캐시 경로보다
-1.86× / 1.49× / 1.41×, zstd 증분 flush 1.78 ms·콜드 로드 0.15 ms). 월드젠 기준값은 1.2.13,
-프리젠은 1.2.2 캐시 경로, SLP는 1.2.2 값입니다.
+v1.2.14 월드젠 실행은 12스레드에서 6.32×로 확장하고(최고 351.3 cps, 효율 52.6%), 네더 724.1 cps,
+엔드 4,485.6 cps입니다. v1.2.16 릴리스 LTO 재실행은 `worldgen_1t` 정상 상태에서 1스레드 89–91 cps,
+12스레드 506–512 cps(첫 rep 80–82 / 420–425 cps)이고 지형+표면은 1.46–1.48 ms/청크로 해시가 같습니다.
+목표였던 1,000 cps는 여전히 **달성하지 못했습니다**: 출력은 바닐라와 비트 단위로 동일하게 유지되고,
+그 실행에서 12스레드는 1스레드 대비 약 5.6×로 확장하며, 1스레드는 청크당 CPU 약 11 ms가 필요합니다.
+프리젠·zstd 저장·SLP는 1.2.14·1.2.16에서 재측정하지 않아 1.2.2 측정값을 유지합니다(프리젠은 캐시
+경로보다 1.86× / 1.49× / 1.41×, zstd 증분 flush 1.78 ms·콜드 로드 0.15 ms).
 
 </details>
 
@@ -284,7 +287,7 @@ cps입니다. 목표였던 1,000 cps는 **달성하지 못했습니다**: 출력
 
 ### 이전 벤치마크
 
-[v1.2.14 리포트](docs/perf/v1.2.14/README.md)가 최신 전체 매트릭스이고, [v1.2.13 리포트](docs/perf/v1.2.13/README.md)가 이전 기준선입니다. [1.2.2](docs/perf/v1.2.2/README.md), [1.2.1](docs/perf/v1.2.1/README.md)과
+[v1.2.14 리포트](docs/perf/v1.2.14/README.md)가 최신 전체 매트릭스이고, [v1.2.16 성능 노트](docs/perf/v1.2.16/README.md)가 최신 릴리스 LTO 월드젠 재실행, [v1.2.15 성능 노트](docs/perf/v1.2.15/README.md)가 1.2.15 후속 릴리스, [v1.2.13 리포트](docs/perf/v1.2.13/README.md)가 이전 기준선입니다. [1.2.2](docs/perf/v1.2.2/README.md), [1.2.1](docs/perf/v1.2.1/README.md)과
 [1.2.0](docs/perf/v1.2.0/README.md)이 이전 마이크로벤치마크의 기준입니다. 1.1.3·1.1.4는
 [`docs/perf/`](docs/perf/README.md)에 보관되어 있습니다.
 
@@ -538,6 +541,7 @@ flowchart LR
 | [`docs/CONFIG.md`](docs/CONFIG.md) · [`docs/CONFIG-PAPER.md`](docs/CONFIG-PAPER.md) | `ferrite.toml` 및 Paper/Bukkit 설정 레퍼런스 |
 | [`docs/COMMANDS-STATUS.md`](docs/COMMANDS-STATUS.md) | 94개 명령어 루트 구현 현황 |
 | [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) | 성능 최적화 및 핫패스 개선 이력 |
+| [`docs/perf/v1.2.16/README.md`](docs/perf/v1.2.16/README.md) | `v1.2.16` 릴리스 LTO 월드젠 재실행: 지형 1.46–1.48 ms/청크, `worldgen_1t` 89–91 / 506–512 cps, 해시 동일, 기후 A/B 참고 |
 | [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md) | `v1.2.14` 전체 매트릭스: 13개 봇 시나리오, 접속/RSS/CPU 차트, 틱 단계, 1~12스레드 월드젠 스케일링, 전 차원, 지형 해시 및 Bukkit 계열 서버 비교 |
 | [`docs/perf/v1.2.13/README.md`](docs/perf/v1.2.13/README.md) | `v1.2.13` 전체 매트릭스 (이전 기준선) |
 | [`docs/perf/v1.2.12/README.md`](docs/perf/v1.2.12/README.md) | `v1.2.12` 전체 매트릭스: 13개 봇 시나리오, 스레드/RSS/접속 차트, 월드젠 스케일링, 지형 해시 및 1.2.9 대비 델타 |

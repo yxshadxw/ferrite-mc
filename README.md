@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.15-e11d48?style=flat-square" alt="v1.2.15"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.16-e11d48?style=flat-square" alt="v1.2.16"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -34,22 +34,24 @@
 
 ## Key results
 
-Measured on 2026-12-18 on a shared 12-vCPU Xeon 8358. Lower is better except for worldgen.
+Tick/RSS rows are the 2026-12-18 v1.2.14 full matrix (not rerun for v1.2.16). Worldgen and terrain rows are release-LTO runs on 2026-12-20 on the same shared 12-vCPU Xeon 8358. Lower is better except for worldgen.
 
-| Metric | **v1.2.14** | vs v1.2.13 |
-|---|---:|---:|
-| 800 bots · view 10, average tick | **8.17 ms** | `−21.3%` vs 1.2.13 (`10.38 ms`) · `87` threads (`105`) |
-| 800 bots · view 10, p99 tick | **16.77 ms** | `−16.6%` · peak RSS **`934 MiB`** (`−33.2%`) |
-| 1,000 bots · view 2, average / peak RSS | **4.37 ms / 1,048 MiB** | p99 `11.27 ms` (mixed/noise) · avg `−1.7%` |
-| Worldgen, 1 / 12 threads | **55.6 / 351.3 cps** | `+95.8% / +98.6%` vs 1.2.13 · Nether `724.1`, End `4,485.6` cps |
-| Terrain+surface (`terrain_bench`) | **2.27 ms/ch** | `−30.5%` vs 3.26–3.33 ms/ch · hash `7f1092f91dd440a0` |
-| 100-bot join p50 (repo harness) | **1.80 ms** | `138.3 MiB` peak RSS |
+| Metric | **Latest** | Notes |
+|---|---:|---|
+| 800 bots · view 10, average tick | **8.17 ms** | v1.2.14 full matrix · `−21.3%` vs 1.2.13 (`10.38 ms`) · `87` threads (`105`) |
+| 800 bots · view 10, p99 tick | **16.77 ms** | v1.2.14 · `−16.6%` · peak RSS **`934 MiB`** (`−33.2%`) |
+| 1,000 bots · view 2, average / peak RSS | **4.37 ms / 1,048 MiB** | v1.2.14 · p99 `11.27 ms` (mixed/noise) · avg `−1.7%` |
+| Worldgen, 1 / 12 threads (`worldgen_1t`) | **89–91 / 506–512 cps** (steady-state) | v1.2.16 release LTO · 256×5 / 2048×2 chunks; first reps 80–82 / 420–425 cps · v1.2.14 report: 55.6 / 351.3 cps (Nether 724.1, End 4,485.6, not rerun) |
+| Terrain+surface (`terrain_bench`) | **1.46–1.48 ms/ch** (median 1.48) | v1.2.16 · 3 runs best-of-5, median `−34.9%` vs v1.2.14 2.27 ms/ch · hash `7f1092f91dd440a0` |
+| 100-bot join p50 (repo harness) | **1.80 ms** | v1.2.14 · `138.3 MiB` peak RSS |
 | Chunk fan-out, 200 players | **195.2×** faster (`69.34 → 0.36 ms`) | SharedFrame vs per-socket zlib (1.2.2) |
+
+v1.2.16 lands the large worldgen optimization batch (dense feature tiles, fused ore-vein density tables, memoized density bounds and structure starts, batched climate/noise lookups) plus tick/entity/fluid hot-path tightening. Release-LTO `terrain_bench` measured 1.4595 / 1.4786 / 1.4793 ms/ch (hash unchanged), `worldgen_1t` steady-state 89–91 cps at 1 thread and 506–512 cps at 12 threads, and `worldgen_hash` matched md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`; the full checksum tests pass. The full 13-scenario bot matrix was not rerun, so tick rows remain v1.2.14. The surface climate reuse/prewarm A/B showed no clear gain (within host noise) and is kept as bit-identical. See the [v1.2.16 release notes](docs/release-notes-v1.2.16.md) and [perf note](docs/perf/v1.2.16/README.md).
 
 v1.2.15 fixes the flaky hard-mode zombie XP test and adds tick-path and worldgen micro-optimizations (inline chunk-local feature reads/writes, unrolled biome-corner selection, fewer per-tick entity lookups and snapshot copies, parked out-of-range gravity checks, faster random-tick sampling). In same-host `release-dev` profile runs, 800-bot view-10 average tick was 8.47 ms vs 8.86 ms in the previous profile run, p99 14.47 vs 16.41 ms, and terrain+surface 2.32 vs 2.33 ms/chunk with the same hash; these are single shared-host runs, not a matched A/B. See the [v1.2.15 release notes](docs/release-notes-v1.2.15.md).
 
 v1.2.14 (Waves 47–59) cut 800-bot view-10 average tick time by 21.3% and peak RSS by 33.2%, nearly doubled pure-Rust worldgen throughput (12 threads 351.3 cps) and cut terrain+surface time by 30.5% with bit-identical 26.3 output. Average tick time fell in 9 of 13 bot scenarios, p99 in 6 of 13 and peak RSS in 3 of 13; small moves in lighter scenarios are within shared-host drift. The [v1.2.14 report](docs/perf/v1.2.14/README.md) records the full 13-scenario matrix, detailed worldgen scaling (1–12 threads, all dimensions), and the comparison with other Bukkit-family servers.
-Latest report & full 13-scenario matrix: [v1.2.14 report](docs/perf/v1.2.14/README.md) · Previous baseline: [v1.2.13 report](docs/perf/v1.2.13/README.md).
+Latest release notes: [v1.2.16 release notes](docs/release-notes-v1.2.16.md) · Latest perf note: [v1.2.16 perf note](docs/perf/v1.2.16/README.md) · Latest full 13-scenario matrix: [v1.2.14 report](docs/perf/v1.2.14/README.md) · Previous baseline: [v1.2.13 report](docs/perf/v1.2.13/README.md).
 
 **Against other servers** (details and limits in [Why Ferrite is faster](#why-ferrite-is-faster)):
 
@@ -151,7 +153,7 @@ Copy [`ferrite.toml.example`](ferrite.toml.example) to `ferrite.toml` in your wo
 
 ## Performance
 
-All charts: v1.2.13 in gray, v1.2.14 in blue, same shared host. Source data is in [`docs/perf/v1.2.14/metrics.json`](docs/perf/v1.2.14/metrics.json). Detailed tables and comparison notes: [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md).
+All charts: v1.2.13 in gray, v1.2.14 in blue, same shared host. Source data is in [`docs/perf/v1.2.14/metrics.json`](docs/perf/v1.2.14/metrics.json). Detailed tables and comparison notes: [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md). v1.2.16 re-ran the worldgen benchmarks with the release LTO build; see the [v1.2.16 perf note](docs/perf/v1.2.16/README.md).
 
 ### Tick time per scenario
 
@@ -183,7 +185,7 @@ All charts: v1.2.13 in gray, v1.2.14 in blue, same shared host. Source data is i
   <img src="docs/perf/v1.2.14/bench-worldgen.png" alt="Overworld worldgen thread scaling and per-dimension chunks per second, v1.2.13 vs v1.2.14" width="100%">
 </p>
 
-*Overworld throughput is 351.3 chunks/s at 12 threads (6.32× over one thread, peak at 12), 55.6 chunks/s at 1 thread (+95.8% vs v1.2.13), Nether 724.1 cps (+141.2%), End 4,485.6 cps (+45.4%), and terrain+surface 2.27 ms/chunk (median of five release runs; hash `7f1092f91dd440a0`).*
+*v1.2.14: Overworld throughput is 351.3 chunks/s at 12 threads (6.32× over one thread, peak at 12), 55.6 chunks/s at 1 thread (+95.8% vs v1.2.13), Nether 724.1 cps (+141.2%), End 4,485.6 cps (+45.4%), and terrain+surface 2.27 ms/chunk (median of five release runs; hash `7f1092f91dd440a0`). v1.2.16 release-LTO rerun: terrain+surface median 1.48 ms/chunk (1.46–1.48, same hash), `worldgen_1t` steady-state 89–91 cps at 1 thread and 506–512 cps at 12 threads; Nether/End were not rerun.*
 
 ### Compared with Paper, Folia, Pumpkin and Vanilla
 
@@ -262,13 +264,15 @@ Purpur/Leaf same-run and external numbers with caveats, is in
 | `.fworld` full save, 64 chunks | 45.7 ms (zstd) | **45.7 ms (zstd)** (1.2.2) |
 | SLP sequential / pipelined | 8,881.5 / 12,218.7 req/s | **unchanged** (1.2.2) |
 
-Worldgen scales 6.32× at 12 threads (peak 351.3 cps at 12, 52.6% efficiency); the Nether reaches
-724.1 cps and the End 4,485.6 cps at 12 threads on this run. The 1,000 cps stretch goal was **not**
-reached: output stays bit-identical to vanilla, the host scales ~6.3× on 12 threads and one thread
-needs ~18.0 ms of CPU per chunk. Pre-generation, zstd storage and SLP were not re-measured in 1.2.14
-and keep the 1.2.2 measurements (pre-generation 1.86× / 1.49× / 1.41× over the cached path; zstd
-incremental flush 1.78 ms with a 0.15 ms cold load). Worldgen baselines are 1.2.13; the pregen cached
-path and SLP rerun remain 1.2.2.
+The v1.2.14 worldgen run scales 6.32× at 12 threads (peak 351.3 cps at 12, 52.6% efficiency); the
+Nether reaches 724.1 cps and the End 4,485.6 cps at 12 threads on that run. The v1.2.16 release-LTO
+rerun reaches 89–91 cps at 1 thread and 506–512 cps at 12 threads in `worldgen_1t` (steady-state
+reps; first reps 80–82 / 420–425 cps) with terrain+surface at 1.46–1.48 ms/chunk and the same
+terrain hash. The 1,000 cps stretch goal is still **not** reached: output stays bit-identical to
+vanilla, 12 threads scale about 5.6× over 1 thread in that run, and one thread now needs about
+11 ms of CPU per chunk. Pre-generation, zstd storage and SLP were not re-measured in 1.2.14 or
+1.2.16 and keep the 1.2.2 measurements (pre-generation 1.86× / 1.49× / 1.41× over the cached path;
+zstd incremental flush 1.78 ms with a 0.15 ms cold load).
 
 </details>
 
@@ -286,7 +290,7 @@ path and SLP rerun remain 1.2.2.
 
 ### Previous benchmarks
 
-The [v1.2.14 report](docs/perf/v1.2.14/README.md) is the latest full matrix; the [v1.2.13 report](docs/perf/v1.2.13/README.md) is the previous baseline, and [1.2.2](docs/perf/v1.2.2/README.md), [1.2.1](docs/perf/v1.2.1/README.md)
+The [v1.2.14 report](docs/perf/v1.2.14/README.md) is the latest full matrix; the [v1.2.16 perf note](docs/perf/v1.2.16/README.md) records the latest release-LTO worldgen rerun, the [v1.2.15 perf note](docs/perf/v1.2.15/README.md) covers the focused 1.2.15 follow-up, and the [v1.2.13 report](docs/perf/v1.2.13/README.md) is the previous baseline; [1.2.2](docs/perf/v1.2.2/README.md), [1.2.1](docs/perf/v1.2.1/README.md)
 and [1.2.0](docs/perf/v1.2.0/README.md) remain the reference for the earlier microbenchmarks.
 1.1.3 and 1.1.4 are archived under [`docs/perf/`](docs/perf/README.md).
 
@@ -541,6 +545,7 @@ Worldgen is verified block-by-block and biome-by-biome against an official 26.3 
 | [`docs/CONFIG.md`](docs/CONFIG.md) · [`docs/CONFIG-PAPER.md`](docs/CONFIG-PAPER.md) | `ferrite.toml` & Paper/Bukkit configuration reference |
 | [`docs/COMMANDS-STATUS.md`](docs/COMMANDS-STATUS.md) | Full 94-root command coverage tracker |
 | [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) | Performance engineering & hot-path optimization log |
+| [`docs/perf/v1.2.16/README.md`](docs/perf/v1.2.16/README.md) | `v1.2.16` release-LTO worldgen rerun: terrain 1.46–1.48 ms/ch, `worldgen_1t` 89–91 / 506–512 cps, unchanged hashes, climate A/B note |
 | [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md) | `v1.2.14` full matrix: 13 bot scenarios, join/RSS/CPU charts, tick stages, 1–12 thread worldgen scaling, all dimensions, terrain hash and Bukkit-family comparison |
 | [`docs/perf/v1.2.13/README.md`](docs/perf/v1.2.13/README.md) | `v1.2.13` full matrix (previous baseline) |
 | [`docs/perf/v1.2.12/README.md`](docs/perf/v1.2.12/README.md) | `v1.2.12` full matrix: 13 bot scenarios, threads/RSS/join charts, worldgen scaling, terrain hash and v1.2.9 deltas |

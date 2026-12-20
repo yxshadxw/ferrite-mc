@@ -6,20 +6,20 @@
   <meta name="color-scheme" content="dark">
   <title data-i18n="meta.title">Ferrite — Rust로 다시 쓴 Minecraft 26.3 서버</title>
   <meta name="description" content="Ferrite는 Minecraft Java 26.3(protocol 777)을 위한 Folia-style 리전 멀티스레딩 Rust 서버입니다. 800봇 view 10에서 8.17 ms, 월드젠 351.3 ch/s, 순수 Rust 월드젠.">
-  <meta property="og:title" content="Ferrite v1.2.14 — Rust Minecraft 26.3 서버">
-  <meta property="og:description" content="Folia-style 리전 멀티스레딩, 순수 Rust 월드젠과 .fworld v4 zstd 스토리지. v1.2.14 실측 벤치마크.">
-  <meta property="og:image" content="assets/bench-latency-tail.png?v=1214">
+  <meta property="og:title" content="Ferrite v1.2.16 — Rust Minecraft 26.3 서버">
+  <meta property="og:description" content="Folia-style 리전 멀티스레딩, 순수 Rust 월드젠과 .fworld v4 zstd 스토리지. v1.2.14 전체 실측 벤치마크와 v1.2.16 월드젠 릴리스 노트.">
+  <meta property="og:image" content="assets/bench-latency-tail.png?v=1215">
   <meta name="twitter:card" content="summary_large_image">
   <meta property="og:type" content="website">
-  <link rel="icon" href="assets/logo.svg?v=1214b" type="image/svg+xml">
-  <link rel="stylesheet" href="assets/styles.css?v=1214">
+  <link rel="icon" href="assets/logo.svg?v=1215b" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/styles.css?v=1215">
 </head>
 <body>
   <a class="skip" href="#main" data-i18n="skip">본문으로 건너뛰기</a>
 
   <header class="nav">
     <a class="brand" href="#top" aria-label="Ferrite 홈" data-i18n-aria="brand.home">
-      <img class="brand-mark" src="assets/logo.svg?v=1214b" alt="" width="27" height="27">
+      <img class="brand-mark" src="assets/logo.svg?v=1215b" alt="" width="27" height="27">
       <span>Ferrite</span>
       <span class="brand-tag">26.3</span>
     </a>
@@ -51,7 +51,7 @@
         </p>
         <div class="hero-actions">
           <a class="btn primary" href="https://github.com/yxshadxw/ferrite-mc/releases" target="_blank" rel="noreferrer">
-            <span data-i18n="hero.download">v1.2.14 받기</span>
+            <span data-i18n="hero.download">v1.2.16 받기</span>
             <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8m0 0 3.2-3.2M8 10 4.8 6.8M3 12.5h10"/></svg>
           </a>
           <a class="btn ghost" href="#benchmarks" data-i18n="hero.bench">벤치마크 기록</a>
@@ -190,9 +190,16 @@
         <p data-i18n-html="perf.lede">공유 12-vCPU Xeon 8358, <code>--release</code>, <code>lto = "fat"</code>. 절대값은 세션마다 흔들리며, 원시 로그와 재측정을 모두 공개합니다.</p>
       </div>
 
+      <p class="fineprint" data-i18n-html="perf.v1216">
+        v1.2.16은 대규모 월드젠 최적화(조밀 피처 타일, 합쳐진 광맥 밀도 테이블, 밀도 경계·구조 시작점 메모화, 배치 기후/노이즈 조회)와 틱·엔티티·유체 핫패스 정리 릴리즈입니다.
+        릴리스 LTO 재실행에서 지형+표면 1.46–1.48 ms/청크(해시 동일), <code>worldgen_1t</code> 정상 상태 1스레드 89–91 cps·12스레드 506–512 cps를 기록했습니다.
+        전체 13개 시나리오 봇 매트릭스는 재실행하지 않았으며, 표면 기후 A/B는 호스트 노이즈 범위로 뚜렷한 이득이 없었습니다.
+        <a href="https://github.com/yxshadxw/ferrite-mc/blob/main/docs/release-notes-v1.2.16.md" target="_blank" rel="noreferrer">v1.2.16 릴리즈 노트 →</a>
+      </p>
+
       <div class="perf-charts">
         <figure class="perf-chart glass">
-          <img src="assets/bench-latency-tail.png?v=1214" alt="Ferrite v1.2.14 13개 시나리오의 평균·p99 틱 시간, 1.2.13과 1.2.14 비교" width="2200" height="1986" loading="lazy">
+          <img src="assets/bench-latency-tail.png?v=1215" alt="Ferrite v1.2.14 13개 시나리오의 평균·p99 틱 시간, 1.2.13과 1.2.14 비교" width="2200" height="1986" loading="lazy">
           <figcaption data-i18n="perf.chart.latency">13개 전체 시나리오의 평균·p99 틱 시간을 v1.2.13(회색)과 v1.2.14(파랑)로 비교하고 변화율을 표시했습니다.</figcaption>
         </figure>
       </div>
@@ -216,11 +223,11 @@
 
       <div class="perf-charts two">
         <figure class="perf-chart glass">
-          <img src="assets/bench-version-trend.png?v=1214" alt="v0.5.0부터 v1.2.14까지 800봇 view 10, 1,000봇 view 2, 100봇 슈퍼플랫의 틱 시간 추이" width="2200" height="1900" loading="lazy">
+          <img src="assets/bench-version-trend.png?v=1215" alt="v0.5.0부터 v1.2.14까지 800봇 view 10, 1,000봇 view 2, 100봇 슈퍼플랫의 틱 시간 추이" width="2200" height="1900" loading="lazy">
           <figcaption data-i18n="perf.chart.trend">같은 공유 호스트에서 측정한 릴리스별 틱 시간 추이(시나리오별 패널). 마지막 점이 v1.2.14입니다.</figcaption>
         </figure>
         <figure class="perf-chart glass">
-          <img src="assets/bench-worldgen.png?v=1214" alt="월드젠 스레드 스케일링과 차원별 처리량, 시드 12345" width="2200" height="1870" loading="lazy">
+          <img src="assets/bench-worldgen.png?v=1215" alt="월드젠 스레드 스케일링과 차원별 처리량, 시드 12345" width="2200" height="1870" loading="lazy">
           <figcaption data-i18n="perf.chart.worldgen">월드젠 스레드 스케일링(1–12스레드)과 12스레드 차원별 처리량. 시드 12345, 지형·구조물·데코레이션 포함.</figcaption>
         </figure>
       </div>
@@ -296,11 +303,11 @@
 
       <div class="perf-charts">
         <figure class="perf-chart glass">
-          <img src="assets/bench-stages.png?v=1214" alt="800봇 view 10의 리전 틱 단계별 시간, 1.2.13과 1.2.14 비교" width="2200" height="1646" loading="lazy">
+          <img src="assets/bench-stages.png?v=1215" alt="800봇 view 10의 리전 틱 단계별 시간, 1.2.13과 1.2.14 비교" width="2200" height="1646" loading="lazy">
           <figcaption data-i18n="perf.chart.stages">800봇 view 10의 틱 시간을 리전 틱당 단계별로 분해했습니다. 회색이 1.2.13, 파랑이 1.2.14입니다.</figcaption>
         </figure>
         <figure class="perf-chart glass">
-          <img src="assets/bench-micro.png?v=1214" alt="스토리지, 상태 리스너, 프리젠, 청크 팬아웃 마이크로벤치마크" width="2715" height="1599" loading="lazy">
+          <img src="assets/bench-micro.png?v=1215" alt="스토리지, 상태 리스너, 프리젠, 청크 팬아웃 마이크로벤치마크" width="2715" height="1599" loading="lazy">
           <figcaption data-i18n="perf.chart.micro">64청크 저장 모드, SLP, 프리젠, 200인 청크 팬아웃 마이크로벤치마크(1.2.2 측정 이월, 1.2.14에서 재측정하지 않음).</figcaption>
         </figure>
       </div>
@@ -343,7 +350,7 @@
           </table>
         </div>
         <div class="board-foot">
-          <span id="boardStatus" data-i18n="bench.status">공식 v1.2.14 기록이 기준선으로 포함됩니다.</span>
+          <span id="boardStatus" data-i18n="bench.status">공식 v1.2.14 전체 매트릭스 기록이 기준선으로 포함됩니다(최신 릴리즈 v1.2.16).</span>
           <a href="https://github.com/yxshadxw/ferrite-mc/releases" target="_blank" rel="noreferrer" data-i18n="bench.upload">앱에서 기록 올리기 →</a>
         </div>
       </div>
@@ -387,7 +394,7 @@
             <button class="copy" type="button" data-copy="quickstart" data-i18n="start.copy">복사</button>
           </div>
           <pre id="quickstart"><span class="dim"># Linux / macOS</span>
-tar -xzf Ferrite-v1.2.14-ubuntu-x86_64.tar.gz
+tar -xzf Ferrite-v1.2.16-ubuntu-x86_64.tar.gz
 cd package
 echo "eula=true" > eula.txt
 ./ferrite-server --headless
@@ -418,7 +425,7 @@ BOTS_SEND_QUEUE_BYTES=33554432 BOTS_STAGGER_MS=5 \
 
   <footer>
     <div class="footer-brand">
-      <img class="brand-mark" src="assets/logo.svg?v=1214b" alt="" width="27" height="27">
+      <img class="brand-mark" src="assets/logo.svg?v=1215b" alt="" width="27" height="27">
       <span>Ferrite</span>
     </div>
     <p>Minecraft Java 26.3 · protocol 777 · GPL-3.0-or-later</p>
@@ -431,7 +438,7 @@ BOTS_SEND_QUEUE_BYTES=33554432 BOTS_STAGGER_MS=5 \
     </div>
   </footer>
 
-  <script src="assets/i18n.js?v=1214" defer></script>
-  <script src="assets/app.js?v=1214" defer></script>
+  <script src="assets/i18n.js?v=1215" defer></script>
+  <script src="assets/app.js?v=1215" defer></script>
 </body>
 </html>

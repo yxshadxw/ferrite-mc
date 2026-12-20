@@ -157,20 +157,26 @@ pub struct EvalCache {
     count: usize,
     slots_2d: Vec<(u32, i32, i32, f64)>,
     slots_3d: Vec<(u32, i32, i32, i32, f64)>,
+    /// Per-evaluation memo of `node_bounds` results, stamped with `generation` so a new chunk
+    /// resets it without clearing memory.
+    bounds: Vec<BoundCacheSlot>,
 }
 
 impl EvalCache {
     pub fn new(count: usize) -> Self {
+        invalidate_density_bounds();
         Self {
             generation: 1,
             count,
             slots_2d: vec![(0, i32::MIN, i32::MIN, 0.0); count * EVAL_CACHE_2D_COLS],
             slots_3d: vec![(0, i32::MIN, i32::MIN, i32::MIN, 0.0); count],
+            bounds: vec![EMPTY_BOUND_SLOT; BOUND_CACHE_LEN],
         }
     }
 
     /// Reuses the underlying backing vectors for a new chunk evaluation in O(1).
     pub fn reset(&mut self, count: usize) {
+        invalidate_density_bounds();
         if self.count != count {
             self.count = count;
             self.slots_2d
@@ -319,6 +325,280 @@ impl SplineValue {
             SplineValue::Constant(v) => *v,
             SplineValue::Spline(s) => s.evaluate_cached(ctx, noises, cache),
         }
+    }
+}
+
+const BOUND_CACHE_LEN: usize = 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct BoundCacheSlot {
+    epoch: u64,
+    ptr: usize,
+    valid: bool,
+    bounds: Option<(f64, f64)>,
+}
+
+const EMPTY_BOUND_SLOT: BoundCacheSlot = BoundCacheSlot {
+    epoch: 0,
+    ptr: 0,
+    valid: false,
+    bounds: None,
+};
+
+thread_local! {
+    static BOUND_CACHE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static BOUND_CACHE: std::cell::RefCell<Vec<BoundCacheSlot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn invalidate_density_bounds() {
+    BOUND_CACHE_EPOCH.with(|epoch| {
+        let next = epoch.get().wrapping_add(1);
+        epoch.set(if next == 0 { 1 } else { next });
+    });
+}
+
+#[inline]
+fn bound_cache_index(ptr: usize) -> usize {
+    let mut h = (ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) & (BOUND_CACHE_LEN - 1)
+}
+
+/// Conservative finite interval of all values the node can return at any position.
+fn node_bounds(df: &DensityFunction, noises: &NoiseMap) -> Option<(f64, f64)> {
+    let ptr = df as *const DensityFunction as usize;
+    let idx = bound_cache_index(ptr);
+    let epoch = BOUND_CACHE_EPOCH.with(|cell| cell.get());
+    let hit = BOUND_CACHE.with(|cell| {
+        let cache = cell.borrow();
+        cache.get(idx).and_then(|slot| {
+            (slot.valid && slot.epoch == epoch && slot.ptr == ptr).then_some(slot.bounds)
+        })
+    });
+    if let Some(bounds) = hit {
+        return bounds;
+    }
+    let bounds = compute_node_bounds(df, noises);
+    BOUND_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.is_empty() {
+            cache.resize(BOUND_CACHE_LEN, EMPTY_BOUND_SLOT);
+        }
+        cache[idx] = BoundCacheSlot {
+            epoch,
+            ptr,
+            valid: true,
+            bounds,
+        };
+    });
+    bounds
+}
+
+/// Memoized [`node_bounds`] through the per-evaluation cache, avoiding the thread-local
+/// bucket lookup on every Min/Max node evaluation.
+#[inline]
+fn node_bounds_cached(
+    df: &DensityFunction,
+    noises: &NoiseMap,
+    cache: &mut EvalCache,
+) -> Option<(f64, f64)> {
+    let ptr = df as *const DensityFunction as usize;
+    let idx = bound_cache_index(ptr);
+    let cur_gen = cache.generation;
+    let slot = cache.bounds[idx];
+    if slot.valid && slot.epoch == u64::from(cur_gen) && slot.ptr == ptr {
+        return slot.bounds;
+    }
+    let bounds = node_bounds(df, noises);
+    cache.bounds[idx] = BoundCacheSlot {
+        epoch: u64::from(cur_gen),
+        ptr,
+        valid: true,
+        bounds,
+    };
+    bounds
+}
+
+fn noise_pair_bounds(
+    noise: &Option<Arc<NormalNoise>>,
+    noise_id: &str,
+    noises: &NoiseMap,
+    scale: f64,
+) -> Option<(f64, f64)> {
+    let Some(resolved) = noise
+        .as_deref()
+        .or_else(|| noises.get(noise_id).map(|n| &**n))
+    else {
+        return Some((0.0, 0.0));
+    };
+    let bound = resolved.max_abs_bound() * scale.abs();
+    (bound.is_finite() && scale.is_finite()).then_some((-bound, bound))
+}
+
+fn compute_node_bounds(df: &DensityFunction, noises: &NoiseMap) -> Option<(f64, f64)> {
+    match df {
+        DensityFunction::Constant(v) => v.is_finite().then_some((*v, *v)),
+        DensityFunction::Gradient {
+            from_value,
+            to_value,
+            ..
+        } => Some((from_value.min(*to_value), from_value.max(*to_value))),
+        DensityFunction::Noise {
+            noise_id,
+            noise,
+            shift_x,
+            shift_z,
+            ..
+        } => {
+            let _ = (shift_x, shift_z);
+            noise_pair_bounds(noise, noise_id, noises, 1.0)
+        }
+        DensityFunction::ShiftedNoise {
+            noise_id, noise, ..
+        } => noise_pair_bounds(noise, noise_id, noises, 1.0),
+        DensityFunction::ShiftA { noise_id, noise }
+        | DensityFunction::ShiftB { noise_id, noise } => {
+            noise_pair_bounds(noise, noise_id, noises, 4.0)
+        }
+        DensityFunction::Wrapper(inner) | DensityFunction::Interpolated(inner) => {
+            node_bounds(inner, noises)
+        }
+        DensityFunction::Cached { input, .. } | DensityFunction::Slice { input, .. } => {
+            node_bounds(input, noises)
+        }
+        DensityFunction::Clamp { input, min, max } => {
+            if !min.is_finite() || !max.is_finite() || min > max {
+                return None;
+            }
+            Some(match node_bounds(input, noises) {
+                Some((lo, hi)) => (lo.clamp(*min, *max), hi.clamp(*min, *max)),
+                None => (*min, *max),
+            })
+        }
+        DensityFunction::Mapped { op, input } => {
+            let (lo, hi) = node_bounds(input, noises)?;
+            let out = match op {
+                MappedOp::Abs => (
+                    if lo <= 0.0 && hi >= 0.0 {
+                        0.0
+                    } else {
+                        lo.abs().min(hi.abs())
+                    },
+                    lo.abs().max(hi.abs()),
+                ),
+                MappedOp::Square => {
+                    let a = lo * lo;
+                    let b = hi * hi;
+                    let min = if lo <= 0.0 && hi >= 0.0 {
+                        0.0
+                    } else {
+                        a.min(b)
+                    };
+                    (min, a.max(b))
+                }
+                MappedOp::Cube => (lo * lo * lo, hi * hi * hi),
+                MappedOp::HalfNegative => {
+                    let lower = if lo > 0.0 { lo } else { lo * 0.5 };
+                    let upper = if hi > 0.0 { hi } else { hi * 0.5 };
+                    (lower, upper)
+                }
+                MappedOp::QuarterNegative => {
+                    let lower = if lo > 0.0 { lo } else { lo * 0.25 };
+                    let upper = if hi > 0.0 { hi } else { hi * 0.25 };
+                    (lower, upper)
+                }
+                MappedOp::Squeeze => {
+                    let f = |v: f64| {
+                        let c = v.clamp(-1.0, 1.0);
+                        c / 2.0 - c * c * c / 24.0
+                    };
+                    (f(lo), f(hi))
+                }
+                MappedOp::Negate => (-hi, -lo),
+            };
+            (out.0.is_finite() && out.1.is_finite()).then_some(out)
+        }
+        DensityFunction::Binary { op, arg1, arg2 } => {
+            let (lo1, hi1) = node_bounds(arg1, noises)?;
+            let (lo2, hi2) = node_bounds(arg2, noises)?;
+            let out = match op {
+                BinaryOp::Add => (lo1 + lo2, hi1 + hi2),
+                BinaryOp::Sub => (lo1 - hi2, hi1 - lo2),
+                BinaryOp::Mul => {
+                    let values = [lo1 * lo2, lo1 * hi2, hi1 * lo2, hi1 * hi2];
+                    let mut lo = values[0];
+                    let mut hi = values[0];
+                    for &v in &values[1..] {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    (lo, hi)
+                }
+                BinaryOp::Div => {
+                    if lo2 <= 0.0 && hi2 >= 0.0 {
+                        return None;
+                    }
+                    let values = [lo1 / lo2, lo1 / hi2, hi1 / lo2, hi1 / hi2];
+                    let mut lo = values[0];
+                    let mut hi = values[0];
+                    for &v in &values[1..] {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                    (lo, hi)
+                }
+                BinaryOp::Min => (lo1.min(lo2), hi1.min(hi2)),
+                BinaryOp::Max => (lo1.max(lo2), hi1.max(hi2)),
+            };
+            (out.0.is_finite() && out.1.is_finite()).then_some(out)
+        }
+        DensityFunction::Lerp {
+            alpha,
+            first,
+            second,
+        } => {
+            let (tl, th) = node_bounds(alpha, noises)?;
+            let (al, ah) = node_bounds(first, noises)?;
+            let (bl, bh) = node_bounds(second, noises)?;
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for t in [tl, th] {
+                for a in [al, ah] {
+                    for b in [bl, bh] {
+                        let v = a + t * (b - a);
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+        }
+        DensityFunction::RangeChoice {
+            when_in_range,
+            when_out_of_range,
+            ..
+        } => {
+            let (l1, h1) = node_bounds(when_in_range, noises)?;
+            let (l2, h2) = node_bounds(when_out_of_range, noises)?;
+            Some((l1.min(l2), h1.max(h2)))
+        }
+        DensityFunction::IntervalSelect { functions, .. } => {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            if functions.is_empty() {
+                return Some((0.0, 0.0));
+            }
+            for f in functions {
+                let (l, h) = node_bounds(f, noises)?;
+                lo = lo.min(l);
+                hi = hi.max(h);
+            }
+            (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+        }
+        _ => None,
     }
 }
 
@@ -1270,30 +1550,64 @@ impl DensityFunction {
             }
             DensityFunction::Binary { op, arg1, arg2 } => match op {
                 BinaryOp::Min => {
+                    let b1 = node_bounds_cached(arg1, noises, cache);
+                    let b2 = node_bounds_cached(arg2, noises, cache);
+                    let right_first = matches!((b1, b2), (Some((l1, _)), Some((l2, _))) if l2 < l1);
+                    if right_first {
+                        let b = arg2.compute_cached_clamped(ctx, noises, cache, lo, f64::INFINITY);
+                        if b <= lo {
+                            return b;
+                        }
+                        if let Some((l1, _)) = b1
+                            && b < l1
+                        {
+                            return b;
+                        }
+                        let a = arg1.compute_cached_clamped(ctx, noises, cache, lo, b.min(hi));
+                        return a.min(b);
+                    }
                     let a = arg1.compute_cached_clamped(ctx, noises, cache, lo, f64::INFINITY);
                     if a <= lo {
+                        return a;
+                    }
+                    if let Some((l2, _)) = b2
+                        && a < l2
+                    {
                         return a;
                     }
                     let b = arg2.compute_cached_clamped(ctx, noises, cache, lo, a.min(hi));
                     a.min(b)
                 }
                 BinaryOp::Max => {
-                    if matches!(
-                        arg2.as_ref(),
-                        DensityFunction::Mapped {
-                            op: MappedOp::Cube,
-                            ..
+                    let b1 = node_bounds_cached(arg1, noises, cache);
+                    let b2 = node_bounds_cached(arg2, noises, cache);
+                    let right_first = match (b1, b2) {
+                        (Some((_, u1)), Some((_, u2))) => u2 > u1,
+                        _ => {
+                            matches!(
+                                arg2.as_ref(),
+                                DensityFunction::Mapped {
+                                    op: MappedOp::Cube,
+                                    ..
+                                }
+                            ) && !matches!(
+                                arg1.as_ref(),
+                                DensityFunction::Mapped {
+                                    op: MappedOp::Cube,
+                                    ..
+                                }
+                            )
                         }
-                    ) && !matches!(
-                        arg1.as_ref(),
-                        DensityFunction::Mapped {
-                            op: MappedOp::Cube,
-                            ..
-                        }
-                    ) {
+                    };
+                    if right_first {
                         let b =
                             arg2.compute_cached_clamped(ctx, noises, cache, f64::NEG_INFINITY, hi);
                         if b >= hi {
+                            return b;
+                        }
+                        if let Some((_, u1)) = b1
+                            && b > u1
+                        {
                             return b;
                         }
                         let a = arg1.compute_cached_clamped(ctx, noises, cache, b.max(lo), hi);
@@ -1301,6 +1615,11 @@ impl DensityFunction {
                     }
                     let a = arg1.compute_cached_clamped(ctx, noises, cache, f64::NEG_INFINITY, hi);
                     if a >= hi {
+                        return a;
+                    }
+                    if let Some((_, u2)) = b2
+                        && a > u2
+                    {
                         return a;
                     }
                     let b = arg2.compute_cached_clamped(ctx, noises, cache, a.max(lo), hi);
@@ -1478,24 +1797,73 @@ impl DensityFunction {
                     MappedOp::Negate => -v,
                 }
             }
-            DensityFunction::Binary { op, arg1, arg2 } => {
-                let a = cached_child(arg1, ctx, noises, cache);
-                let b = cached_child(arg2, ctx, noises, cache);
-                match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Div => {
-                        if b == 0.0 {
-                            0.0
-                        } else {
-                            a / b
+            DensityFunction::Binary { op, arg1, arg2 } => match op {
+                BinaryOp::Min => {
+                    let b1 = node_bounds_cached(arg1, noises, cache);
+                    let b2 = node_bounds_cached(arg2, noises, cache);
+                    let right_first = matches!((b1, b2), (Some((l1, _)), Some((l2, _))) if l2 < l1);
+                    if right_first {
+                        let b = cached_child(arg2, ctx, noises, cache);
+                        if let Some((l1, _)) = b1
+                            && b < l1
+                        {
+                            return b;
                         }
+                        let a = cached_child(arg1, ctx, noises, cache);
+                        a.min(b)
+                    } else {
+                        let a = cached_child(arg1, ctx, noises, cache);
+                        if let Some((l2, _)) = b2
+                            && a < l2
+                        {
+                            return a;
+                        }
+                        let b = cached_child(arg2, ctx, noises, cache);
+                        a.min(b)
                     }
-                    BinaryOp::Min => a.min(b),
-                    BinaryOp::Max => a.max(b),
                 }
-            }
+                BinaryOp::Max => {
+                    let b1 = node_bounds_cached(arg1, noises, cache);
+                    let b2 = node_bounds_cached(arg2, noises, cache);
+                    let right_first = matches!((b1, b2), (Some((_, u1)), Some((_, u2))) if u2 > u1);
+                    if right_first {
+                        let b = cached_child(arg2, ctx, noises, cache);
+                        if let Some((_, u1)) = b1
+                            && b > u1
+                        {
+                            return b;
+                        }
+                        let a = cached_child(arg1, ctx, noises, cache);
+                        a.max(b)
+                    } else {
+                        let a = cached_child(arg1, ctx, noises, cache);
+                        if let Some((_, u2)) = b2
+                            && a > u2
+                        {
+                            return a;
+                        }
+                        let b = cached_child(arg2, ctx, noises, cache);
+                        a.max(b)
+                    }
+                }
+                _ => {
+                    let a = cached_child(arg1, ctx, noises, cache);
+                    let b = cached_child(arg2, ctx, noises, cache);
+                    match op {
+                        BinaryOp::Add => a + b,
+                        BinaryOp::Sub => a - b,
+                        BinaryOp::Mul => a * b,
+                        BinaryOp::Div => {
+                            if b == 0.0 {
+                                0.0
+                            } else {
+                                a / b
+                            }
+                        }
+                        BinaryOp::Min | BinaryOp::Max => unreachable!(),
+                    }
+                }
+            },
             DensityFunction::Lerp {
                 alpha,
                 first,

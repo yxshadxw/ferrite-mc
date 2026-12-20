@@ -1764,6 +1764,53 @@ thread_local! {
         std::cell::RefCell::new(VisibilityCache::default());
 }
 
+/// Bit `j` is set when viewer `j` of a full 64-viewer word is within squared radius `r2`
+/// horizontally. A full word is contiguous in `vx`/`vz`, so AVX2 tests four viewers per step.
+#[inline]
+fn viewer_word_mask(xs: &[f64], zs: &[f64], px: f64, pz: f64, r2: f64) -> u64 {
+    debug_assert!(xs.len() >= 64 && zs.len() >= 64);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the caller passes full 64-element slices and AVX2 was detected.
+            return unsafe { viewer_word_mask_avx2(xs.as_ptr(), zs.as_ptr(), px, pz, r2) };
+        }
+    }
+    let mut mask = 0u64;
+    for j in 0..64 {
+        let dx = xs[j] - px;
+        let dz = zs[j] - pz;
+        if dx * dx + dz * dz <= r2 {
+            mask |= 1u64 << j;
+        }
+    }
+    mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn viewer_word_mask_avx2(xs: *const f64, zs: *const f64, px: f64, pz: f64, r2: f64) -> u64 {
+    use std::arch::x86_64::*;
+    unsafe {
+        let pxv = _mm256_set1_pd(px);
+        let pzv = _mm256_set1_pd(pz);
+        let r2v = _mm256_set1_pd(r2);
+        let mut mask = 0u64;
+        let mut j = 0usize;
+        while j < 64 {
+            let x = _mm256_loadu_pd(xs.add(j));
+            let z = _mm256_loadu_pd(zs.add(j));
+            let dx = _mm256_sub_pd(x, pxv);
+            let dz = _mm256_sub_pd(z, pzv);
+            let d2 = _mm256_add_pd(_mm256_mul_pd(dx, dx), _mm256_mul_pd(dz, dz));
+            let cmp = _mm256_cmp_pd::<_CMP_LE_OQ>(d2, r2v);
+            mask |= (_mm256_movemask_pd(cmp) as u64) << j;
+            j += 4;
+        }
+        mask
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn track_slice_with<S: std::hash::BuildHasher>(
     positions: &[Vec3],
@@ -1787,6 +1834,10 @@ fn track_slice_with<S: std::hash::BuildHasher>(
     let vrange = view.vrange;
     let v_changed_bits = view.v_changed_bits;
     let any_viewer_changed = view.any_viewer_changed;
+    // Dense order often keeps entities of one chunk adjacent; reuse the immutable visibility
+    // row instead of hashing the same chunk coordinates again for every entity in it.
+    let mut last_chunk = (i32::MIN, i32::MIN);
+    let mut last_vis_row: Option<(&[u64], u64)> = None;
 
     for i in 0..data_slice.len() {
         let pos = positions[i];
@@ -1903,7 +1954,14 @@ fn track_slice_with<S: std::hash::BuildHasher>(
         }
         // Pairing (vanilla `TrackedEntity.updatePlayer`) via dense bitsets and SoA viewer coords.
         let chunk = chunk_of(pos);
-        let vis_row = view.vis.get(&chunk);
+        let vis_row = if chunk == last_chunk {
+            last_vis_row
+        } else {
+            let row = view.vis.get(&chunk);
+            last_chunk = chunk;
+            last_vis_row = row;
+            row
+        };
         let row_rev = vis_row.map_or(0, |(_, rev)| rev);
         let px = pos.x;
         let pz = pos.z;
@@ -1966,23 +2024,12 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                     } else {
                         vis_w
                     };
-                    if entity_moved
-                        && uniform_range
-                        && !full_margin
-                        && vis_w == !0u64
-                        && base_vi + 64 <= vx.len()
-                    {
-                        // A full word of viewers all see the chunk: compare the 64 viewers
-                        // directly instead of walking the set bits.
+                    if uniform_range && !full_margin && vis_w == !0u64 && base_vi + 64 <= vx.len() {
+                        // A full word of viewers all see the chunk: compare all 64 directly
+                        // (AVX2 four at a time where available) instead of walking set bits.
                         let xs = &vx[base_vi..base_vi + 64];
                         let zs = &vz[base_vi..base_vi + 64];
-                        for (j, (&x, &z)) in xs.iter().zip(zs.iter()).enumerate() {
-                            let dx = x - px;
-                            let dz = z - pz;
-                            if dx * dx + dz * dz <= ur2 {
-                                new_w |= 1u64 << j;
-                            }
-                        }
+                        new_w = viewer_word_mask(xs, zs, px, pz, ur2);
                     } else if uniform_range {
                         while m != 0 {
                             let tz = m.trailing_zeros() as usize;
@@ -3570,5 +3617,23 @@ mod tests {
         assert!(meta_for(piglin_id).iter().any(|e| {
             e.index == crate::metadata::piglin::BABY && e.value == MetaValue::Boolean(true)
         }));
+    }
+
+    #[test]
+    fn viewer_word_mask_matches_scalar_distance_test() {
+        let xs: Vec<f64> = (0..64).map(|i| (i as f64) * 1.7 - 20.0).collect();
+        let zs: Vec<f64> = (0..64).map(|i| ((i * 37) % 23) as f64 - 5.0).collect();
+        for (px, pz, r) in [(0.0, 0.0, 16.0), (3.5, -2.0, 48.0), (-10.0, 5.0, 0.0)] {
+            let r2 = r * r;
+            let mut expected = 0u64;
+            for j in 0..64 {
+                let dx = xs[j] - px;
+                let dz = zs[j] - pz;
+                if dx * dx + dz * dz <= r2 {
+                    expected |= 1u64 << j;
+                }
+            }
+            assert_eq!(viewer_word_mask(&xs, &zs, px, pz, r2), expected);
+        }
     }
 }

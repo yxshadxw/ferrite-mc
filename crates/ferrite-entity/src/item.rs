@@ -364,18 +364,19 @@ pub fn tick_items(store: &mut EntityStore, blocks: &impl BlockGetter, rng: &mut 
         return;
     }
     let kind = item_type();
-    let keys = store.keys().to_vec();
-    for key in keys {
-        let Some(data) = store.data_mut(key) else {
-            continue;
+    // Walk the dense columns directly: `tick_item` only edits entities in place (no insert or
+    // remove), so the old key snapshot allocation and the per-entity hash lookups are not needed.
+    let mut dense = 0;
+    while dense < store.len() {
+        let key = store.keys()[dense];
+        let is_item = {
+            let data = store.data_at(dense);
+            data.kind == kind && data.item.is_some() && !store.flags_at(dense).has(Flags::REMOVED)
         };
-        if data.kind != kind || data.item.is_none() {
-            continue;
+        if is_item {
+            tick_item(store, key, blocks, rng);
         }
-        if store.flags(key).unwrap().has(Flags::REMOVED) {
-            continue;
-        }
-        tick_item(store, key, blocks, rng);
+        dense += 1;
     }
 }
 
@@ -398,7 +399,8 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     let bbox = store.bbox(key).unwrap();
     let no_gravity = store.flags(key).unwrap().has(Flags::NO_GRAVITY);
     let mut vel = old_vel;
-    let in_lava = physics::fluid_height(blocks, bbox, true) > 0.1;
+    let (water_depth, lava_depth) = physics::fluid_heights(blocks, bbox);
+    let in_lava = lava_depth > 0.1;
     let at_block = blocks
         .block_state(
             old_pos.x.floor() as i32,
@@ -415,7 +417,7 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
         return;
     }
-    let in_water = physics::fluid_height(blocks, bbox, false) > 0.1;
+    let in_water = water_depth > 0.1;
     if in_water {
         let push = physics::fluid_push(blocks, bbox, false);
         vel = Vec3::new(

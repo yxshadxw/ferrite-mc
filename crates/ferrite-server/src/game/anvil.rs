@@ -183,7 +183,7 @@ enum Entry {
     Pending { version: u64, biome: i32 },
     Ready(Result<Box<Column>, String>, AtomicU64),
 }
-fn ticking_mask_of(chunk: &Chunk) -> u32 {
+pub(super) fn ticking_mask_of(chunk: &Chunk) -> u32 {
     let mut mask = 0u32;
     for (i, section) in chunk.sections().iter().enumerate() {
         if i < 32 && section.is_randomly_ticking() {
@@ -1000,17 +1000,17 @@ impl AnvilChunkSource {
         }
         shard.ready_column(x, z).map(|col| Arc::clone(&col.chunk))
     }
-    /// Returns `(Arc<Chunk>, ticking_section_mask)` only when the loaded chunk has at least one
-    /// randomly-ticking section, avoiding `Arc` refcount churn on empty/non-ticking chunks.
-    pub(super) fn ticking_chunk_arc(&self, x: i32, z: i32) -> Option<(Arc<Chunk>, u32)> {
+    /// Returns `(Arc<Chunk>, ticking_section_mask, immutable)` for a chunk with at least one
+    /// ticking section. Ready columns are immutable and reuse their cached mask; dirty chunks
+    /// report `immutable = false` so their mask is rescanned when needed.
+    pub(super) fn ticking_chunk_arc_info(&self, x: i32, z: i32) -> Option<(Arc<Chunk>, u32, bool)> {
         let shard = self.shard(x, z).read();
-        let (chunk, mask) = if let Some(dirty) = shard.dirty.get(&(x, z)) {
-            (&dirty.chunk, ticking_mask_of(&dirty.chunk))
-        } else {
-            let column = shard.ready_column(x, z)?;
-            (&column.chunk, column.ticking_mask)
-        };
-        (mask != 0).then(|| (Arc::clone(chunk), mask))
+        if let Some(dirty) = shard.dirty.get(&(x, z)) {
+            let mask = ticking_mask_of(&dirty.chunk);
+            return (mask != 0).then(|| (Arc::clone(&dirty.chunk), mask, false));
+        }
+        let column = shard.ready_column(x, z)?;
+        (column.ticking_mask != 0).then(|| (Arc::clone(&column.chunk), column.ticking_mask, true))
     }
     /// Whether the chunk is resident in this source right now (loaded and readable).
     pub fn chunk_resident(&self, x: i32, z: i32) -> bool {

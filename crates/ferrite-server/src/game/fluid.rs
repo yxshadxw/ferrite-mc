@@ -6,6 +6,7 @@ use super::{
 };
 use ferrite_fluid::FluidWorld;
 use ferrite_net::game::Outbound;
+use ferrite_protocol::{VarInt, encode_packet, packets::play::BlockUpdate, types::BlockPos};
 use ferrite_region::ChunkPos;
 use std::{
     cell::{Cell, RefCell},
@@ -17,11 +18,21 @@ use tokio::sync::mpsc::UnboundedSender;
 type CachedChunkSlot = Option<((i32, i32), Arc<ferrite_world::Chunk>)>;
 
 /// The block updates one chunk collected this tick. Fan-out happens once at flush time under a
-/// single `tracking` lock, pre-framing each chunk's updates into one `SharedFramedBytes` buffer
-/// when the server's shared compression encoder is active.
+/// single `tracking` lock, encoding each update only when the chunk has viewers and
+/// pre-framing each chunk's updates into one `SharedFramedBytes` buffer when the server's
+/// shared compression encoder is active.
 #[derive(Default)]
 struct ChunkBatch {
-    packets: Vec<Arc<[u8]>>,
+    updates: Vec<([i32; 3], u32)>,
+}
+
+#[inline]
+fn encode_block_update(buf: &mut Vec<u8>, at: [i32; 3], state: u32) {
+    let packet = BlockUpdate {
+        location: BlockPos::new(at[0], at[1], at[2]).pack(),
+        block_state: VarInt(state as i32),
+    };
+    encode_packet(&packet, buf);
 }
 
 /// Per-tick chunk read cache backed by shared [`Arc<ferrite_world::Chunk>`] handles and an
@@ -282,13 +293,16 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             let mut encoded = FRAMED_SCRATCH.with(|cell| {
                 let mut framed_buf = cell.borrow_mut();
                 let mut encoded = Vec::with_capacity(batches.len());
+                let mut raw_buf = Vec::new();
                 for (chunk, batch) in batches {
-                    if batch.packets.is_empty() {
+                    if batch.updates.is_empty() {
                         continue;
                     }
                     framed_buf.clear();
-                    for pkt in &batch.packets {
-                        encoder.encode(pkt, &mut framed_buf);
+                    for &(at, state) in &batch.updates {
+                        raw_buf.clear();
+                        encode_block_update(&mut raw_buf, at, state);
+                        encoder.encode(&raw_buf, &mut framed_buf);
                     }
                     encoded.push((chunk, Arc::from(framed_buf.as_slice())));
                 }
@@ -309,50 +323,77 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             }
             // Group multi-chunk updates per viewer so each viewer pays 1 `observers.get` lookup
             // and 1 outbound mutex lock/wakeup instead of `O(chunks)` per tick.
+            // Keep the per-viewer lists alive across ticks so their map entries and Vec
+            // capacities are reused; at 800 viewers draining the map allocated 800 Vecs a tick.
+            type ViewerChunks = (FxMap<uuid::Uuid, Vec<Arc<[u8]>>>, Vec<uuid::Uuid>);
             thread_local! {
-                static VIEWER_CHUNKS: RefCell<FxMap<uuid::Uuid, Vec<Arc<[u8]>>>> =
-                    RefCell::new(FxMap::default());
+                static VIEWER_CHUNKS: RefCell<ViewerChunks> =
+                    RefCell::new((FxMap::default(), Vec::new()));
             }
             VIEWER_CHUNKS.with(|cell| {
-                let mut per_viewer = cell.borrow_mut();
-                per_viewer.clear();
+                let mut state = cell.borrow_mut();
+                let (per_viewer, active) = &mut *state;
+                active.clear();
                 let observers = self.tracking.lock().unwrap();
                 for (chunk, shared) in encoded {
                     for &uuid in observers.viewers_of(world_id, chunk) {
-                        per_viewer
-                            .entry(uuid)
-                            .or_default()
-                            .push(Arc::clone(&shared));
+                        let chunks = per_viewer.entry(uuid).or_default();
+                        if chunks.is_empty() {
+                            active.push(uuid);
+                        }
+                        chunks.push(Arc::clone(&shared));
                     }
                 }
-                for (uuid, mut chunks) in per_viewer.drain() {
-                    if let Some((_, _, outbound)) = observers.get(&uuid) {
-                        if chunks.len() == 1 {
-                            let _ =
-                                outbound.send(Outbound::SharedFramedBytes(chunks.pop().unwrap()));
-                        } else {
-                            let _ = outbound.send(Outbound::SharedFramedBatch(chunks));
+                for &uuid in active.iter() {
+                    if let Some(chunks) = per_viewer.get_mut(&uuid) {
+                        if let Some((_, _, outbound)) = observers.get(&uuid) {
+                            if chunks.len() == 1 {
+                                let _ = outbound
+                                    .send(Outbound::SharedFramedBytes(chunks.pop().unwrap()));
+                            } else {
+                                let batch = std::mem::take(chunks);
+                                let _ = outbound.send(Outbound::SharedFramedBatch(batch));
+                            }
                         }
+                        chunks.clear();
                     }
+                }
+                if per_viewer.len() > active.len().saturating_add(256) {
+                    per_viewer.retain(|key, _| active.contains(key));
                 }
             });
             return;
         }
         let observers = self.tracking.lock().unwrap();
         let mut per_viewer: FxMap<uuid::Uuid, Vec<Arc<[u8]>>> = FxMap::default();
+        thread_local! {
+            static RAW_PACKET: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
         for (chunk, batch) in batches {
-            if batch.packets.is_empty() {
+            if batch.updates.is_empty() {
                 continue;
             }
             let viewers = observers.viewers_of(world_id, chunk);
             if viewers.is_empty() {
                 continue;
             }
+            let packets: Vec<Arc<[u8]>> = RAW_PACKET.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                batch
+                    .updates
+                    .iter()
+                    .map(|&(at, state)| {
+                        buf.clear();
+                        encode_block_update(&mut buf, at, state);
+                        Arc::from(buf.as_slice())
+                    })
+                    .collect()
+            });
             for &uuid in viewers {
                 per_viewer
                     .entry(uuid)
                     .or_default()
-                    .extend(batch.packets.iter().cloned());
+                    .extend(packets.iter().cloned());
             }
         }
         for (uuid, packets) in per_viewer {
@@ -448,19 +489,27 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
         let Some(below) = y.checked_sub(1) else {
             return false;
         };
-        let chunk = {
-            let mut cache = self.chunks.borrow_mut();
-            cache.chunk_arc(self.source, x >> 4, z >> 4).cloned()
-        };
-        let Some(chunk) = chunk else {
+        // Keep the cache borrow instead of cloning the `Arc<Chunk>` on every source-water tick.
+        let mut cache = self.chunks.borrow_mut();
+        let Some(chunk) = cache.chunk_arc(self.source, x >> 4, z >> 4) else {
             return false;
         };
-        let is_source = |state: u32| {
-            let fluid = ferrite_fluid::fluid_state(state);
-            fluid.kind == ferrite_fluid::FluidKind::Water
-                && fluid.source
-                && ferrite_fluid::is_liquid_block(state)
-        };
+        // One byte table answers the whole source-water predicate per neighbour instead of
+        // resolving the state's props and the liquid table separately for each of the five.
+        static SOURCE_WATER: std::sync::OnceLock<Box<[bool]>> = std::sync::OnceLock::new();
+        let source_water = SOURCE_WATER.get_or_init(|| {
+            (0..ferrite_data::block_props::STATE_COUNT)
+                .map(|index| {
+                    let state = index as u32;
+                    let fluid = ferrite_fluid::fluid_state(state);
+                    fluid.kind == ferrite_fluid::FluidKind::Water
+                        && fluid.source
+                        && ferrite_fluid::is_liquid_block(state)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        let is_source = |state: u32| source_water.get(state as usize).copied().unwrap_or(false);
         let at =
             |xx: i32, yy: i32, zz: i32| chunk.block(xx as u8, yy, zz as u8).is_some_and(is_source);
         at(lx, below, lz)
@@ -523,22 +572,18 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
         {
             self.washed.push(([x, y, z], old_id));
         }
-        let packet = ferrite_protocol::packets::play::BlockUpdate {
-            location: ferrite_protocol::types::BlockPos::new(x, y, z).pack(),
-            block_state: ferrite_protocol::VarInt(state as i32),
-        };
         let chunk = (x.div_euclid(16), z.div_euclid(16));
         if self.batch_updates {
-            let message = ferrite_net::game::packet(&packet);
-            let Outbound::Packet(bytes) = message else {
-                return;
-            };
             self.chunk_batches
                 .entry(chunk)
                 .or_default()
-                .packets
-                .push(bytes);
+                .updates
+                .push(([x, y, z], state));
         } else {
+            let packet = BlockUpdate {
+                location: BlockPos::new(x, y, z).pack(),
+                block_state: VarInt(state as i32),
+            };
             let message = ferrite_net::game::packet(&packet);
             let Outbound::Packet(bytes) = message else {
                 return;

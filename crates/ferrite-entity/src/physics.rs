@@ -140,47 +140,88 @@ fn speed_factor(blocks: &impl BlockGetter, at: (i32, i32, i32)) -> f64 {
     state_props(state).map_or(1.0, |p| f64::from(p.speed_factor))
 }
 
-/// How deep `area` reaches into water (or lava), vanilla's `getFluidHeight` without flow.
-pub fn fluid_height(blocks: &impl BlockGetter, area: AABB, lava: bool) -> f64 {
-    let is = |state: Option<u16>| {
+/// How deep `area` reaches into water and lava, vanilla's `getFluidHeight` without flow.
+///
+/// Both heights come from one pass over the area: each block state is read and classified once
+/// instead of repeating the scan for water and lava separately.
+pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
+    enum Fluid {
+        Water(u8),
+        Lava(u8),
+    }
+    let classify = |state: Option<u16>| -> Option<Fluid> {
         if state == Some(0) {
             return None;
         }
         state_props(state)
             .and_then(|p| p.fluid)
-            .and_then(|(kind, amount, _)| {
-                let matches = match kind {
-                    FluidKind::Water | FluidKind::FlowingWater => !lava,
-                    FluidKind::Lava | FluidKind::FlowingLava => lava,
-                    FluidKind::Other(_) => false,
-                };
-                matches.then_some(amount)
+            .and_then(|(kind, amount, _)| match kind {
+                FluidKind::Water | FluidKind::FlowingWater => Some(Fluid::Water(amount)),
+                FluidKind::Lava | FluidKind::FlowingLava => Some(Fluid::Lava(amount)),
+                FluidKind::Other(_) => None,
             })
     };
-    let mut height: f64 = 0.0;
+    let mut water_height: f64 = 0.0;
+    let mut lava_height: f64 = 0.0;
     let (x0, y0, z0) = block_pos(area.min);
     let (x1, y1, z1) = block_pos(area.max);
     for x in x0..=x1 {
         for z in z0..=z1 {
-            // Walk downward so we break immediately after the highest fluid cell in the column.
-            let mut above_is_empty = false;
+            let mut water_top: Option<(i32, u8, bool)> = None;
+            let mut lava_top: Option<(i32, u8, bool)> = None;
+            // The highest cell of each fluid decides its column height. Only a fluid in the
+            // top scanned cell can be "full": any lower fluid has a non-matching cell above it.
             for y in (y0..=y1).rev() {
-                let Some(amount) = is(blocks.block_state(x, y, z)) else {
-                    above_is_empty = true;
+                let Some(fluid) = classify(blocks.block_state(x, y, z)) else {
                     continue;
                 };
-                let full = !above_is_empty && is(blocks.block_state(x, y + 1, z)).is_some();
+                match fluid {
+                    Fluid::Water(amount) => {
+                        if water_top.is_none() {
+                            let full = y == y1
+                                && matches!(
+                                    classify(blocks.block_state(x, y1 + 1, z)),
+                                    Some(Fluid::Water(_))
+                                );
+                            water_top = Some((y, amount, full));
+                        }
+                    }
+                    Fluid::Lava(amount) => {
+                        if lava_top.is_none() {
+                            let full = y == y1
+                                && matches!(
+                                    classify(blocks.block_state(x, y1 + 1, z)),
+                                    Some(Fluid::Lava(_))
+                                );
+                            lava_top = Some((y, amount, full));
+                        }
+                    }
+                }
+                if water_top.is_some() && lava_top.is_some() {
+                    break;
+                }
+            }
+            if let Some((y, amount, full)) = water_top {
                 let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
                 if top >= area.min.y {
-                    height = height.max(top - area.min.y);
+                    water_height = water_height.max(top - area.min.y);
                 }
-                // Lower fluid cells in this column have `top' <= y <= top`, so they can never
-                // exceed `height`.
-                break;
+            }
+            if let Some((y, amount, full)) = lava_top {
+                let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
+                if top >= area.min.y {
+                    lava_height = lava_height.max(top - area.min.y);
+                }
             }
         }
     }
-    height
+    (water_height, lava_height)
+}
+
+/// How deep `area` reaches into water (or lava), vanilla's `getFluidHeight` without flow.
+pub fn fluid_height(blocks: &impl BlockGetter, area: AABB, lava: bool) -> f64 {
+    let (water, lava_height) = fluid_heights(blocks, area);
+    if lava { lava_height } else { water }
 }
 
 /// Horizontal flow direction pushed onto an entity intersecting flowing water (or lava),
@@ -504,6 +545,23 @@ pub(crate) mod tests {
         let depth = fluid_height(&wet, above, false);
         assert!(depth > 0.1, "{depth}");
         assert_eq!(fluid_height(&wet, above, true), 0.0);
+        assert_eq!(fluid_heights(&wet, above), (depth, 0.0));
+
+        // One pass reports water and lava heights from one area.
+        let mut both = TestWorld::flat(64);
+        let lava = ferrite_data::blocks::default_state("lava").unwrap();
+        both.blocks.insert((0, 64, 0), water);
+        both.blocks.insert((0, 63, 0), lava);
+        let mixed = AABB::new(0.2, 63.0, 0.2, 0.4, 64.2, 0.4);
+        let (water_depth, lava_depth) = fluid_heights(&both, mixed);
+        assert!(
+            water_depth > lava_depth && lava_depth > 0.5,
+            "{water_depth} {lava_depth}"
+        );
+        both.blocks.insert((0, 65, 0), water);
+        let (water_depth, lava_depth) = fluid_heights(&both, mixed);
+        assert!((water_depth - 2.0).abs() < 1e-12, "{water_depth}");
+        assert!((lava_depth - 8.0 / 9.0).abs() < 1e-12, "{lava_depth}");
         assert!((friction(&world, (0, 63, 0)) - 0.6).abs() < 1e-6);
     }
 

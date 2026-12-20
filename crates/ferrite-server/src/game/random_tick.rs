@@ -8,12 +8,11 @@ use super::{
 use ferrite_entity::Rng;
 use ferrite_fluid::FluidWorld;
 use ferrite_region::ChunkPos;
-#[cfg(test)]
 use ferrite_world::Chunk;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        OnceLock,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -1884,12 +1883,24 @@ pub(super) enum TurtleEggEvent {
     Hatch { at: [i32; 3], state: u16, eggs: u8 },
 }
 
+const CHUNK_CACHE_SLOTS: usize = 2048;
+
+#[inline]
+fn chunk_cache_index(chunk: ChunkPos) -> usize {
+    let h = (chunk.0 as u32).wrapping_mul(0x9e37_79b1) ^ (chunk.1 as u32).wrapping_mul(0x85eb_ca77);
+    (h as usize) & (CHUNK_CACHE_SLOTS - 1)
+}
+
 pub(super) struct RandomTicks {
     rng: Rng,
     /// Stage-1 sapling origins waiting on an in-flight worldgen feature host request.
     pub(super) pending_trees: HashSet<[i32; 3]>,
     /// Stage-1 saplings a player fed bone meal: `SaplingBlock.advanceTree` grows the tree.
     pub(super) bone_meal: Vec<[i32; 3]>,
+    /// Direct-mapped Weak cache of loaded chunks plus their section mask and immutability.
+    /// A hit avoids the source shard lock and hash lookups on every random-tick pass; a
+    /// replaced chunk fails to upgrade and is fetched again.
+    chunk_cache: Vec<(ChunkPos, Weak<Chunk>, u32, bool)>,
 }
 impl Default for RandomTicks {
     fn default() -> Self {
@@ -1898,6 +1909,9 @@ impl Default for RandomTicks {
             rng: Rng::new(SEED.fetch_add(0x9e3779b97f4a7c15, Ordering::Relaxed)),
             pending_trees: HashSet::new(),
             bone_meal: Vec::new(),
+            chunk_cache: (0..CHUNK_CACHE_SLOTS)
+                .map(|_| (ChunkPos(i32::MIN, i32::MIN), Weak::new(), 0, false))
+                .collect(),
         }
     }
 }
@@ -1920,6 +1934,9 @@ impl RandomTicks {
             rng: Rng::default(),
             pending_trees: moving,
             bone_meal: moving_meal,
+            chunk_cache: (0..CHUNK_CACHE_SLOTS)
+                .map(|_| (ChunkPos(i32::MIN, i32::MIN), Weak::new(), 0, false))
+                .collect(),
         }
     }
 
@@ -1977,10 +1994,35 @@ impl RandomTicks {
                         );
                     }
                 }
-                let Some((mut chunk_arc, mut mask)) = source.ticking_chunk_arc(chunk.0, chunk.1)
-                else {
+                let slot_idx = chunk_cache_index(*chunk);
+                let cached = {
+                    let slot = &self.chunk_cache[slot_idx];
+                    if slot.0 == *chunk {
+                        slot.1.upgrade().map(|arc| (arc, slot.2, slot.3))
+                    } else {
+                        None
+                    }
+                };
+                let (mut chunk_arc, mut mask) = if let Some((arc, cached_mask, immutable)) = cached
+                {
+                    let mask = if immutable {
+                        cached_mask
+                    } else {
+                        super::anvil::ticking_mask_of(&arc)
+                    };
+                    (arc, mask)
+                } else if let Some((arc, mask, immutable)) =
+                    source.ticking_chunk_arc_info(chunk.0, chunk.1)
+                {
+                    self.chunk_cache[slot_idx] = (*chunk, Arc::downgrade(&arc), mask, immutable);
+                    (arc, mask)
+                } else {
+                    self.chunk_cache[slot_idx] = (*chunk, Weak::new(), 0, false);
                     continue;
                 };
+                if mask == 0 {
+                    continue;
+                }
                 let mut seen_gen = world.fluid.write_gen();
                 let min_y = chunk_arc.min_y();
                 let base_x = chunk.0 * 16;

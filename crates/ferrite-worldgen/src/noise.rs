@@ -740,6 +740,23 @@ impl NormalNoise {
         n
     }
 
+    /// Conservative upper bound on `|get_value(..)|` for any input position.
+    ///
+    /// Each interleaved `FloatPerlin` output is a trilinear blend of gradients with two `±1`
+    /// components; weighting the worst gradient dot per corner by the smooth quintic weights
+    /// bounds the absolute value by 1.05. Returns `INFINITY` for the small non-legacy test
+    /// fallback where that stack layout does not apply.
+    pub fn max_abs_bound(&self) -> f64 {
+        let Some(legacy) = &self.legacy else {
+            return f64::INFINITY;
+        };
+        let mut sum = 0.0_f64;
+        for (_, _, amplitude) in &legacy.layers {
+            sum += f64::from(*amplitude).abs();
+        }
+        sum * 1.05 + 1e-5
+    }
+
     pub fn get_value(&self, x: f64, y: f64, z: f64) -> f64 {
         if let Some(legacy) = &self.legacy {
             return f64::from(legacy.get(x, y, z));
@@ -1770,6 +1787,15 @@ impl FloatPerlin {
         unsafe { *self.perms.get_unchecked(idx) }
     }
 
+    /// Two adjacent permutation lookups in one unaligned `u16` load.
+    #[inline(always)]
+    fn perm_pair(&self, idx: usize) -> (u8, u8) {
+        // SAFETY: callers only pass `idx <= 510`; `idx` and `idx + 1` are inside the 512-byte
+        // duplicated table. x86-64 is little-endian, so the low byte is `perms[idx]`.
+        let v = unsafe { self.perms.as_ptr().add(idx).cast::<u16>().read_unaligned() };
+        (v as u8, (v >> 8) as u8)
+    }
+
     #[inline(always)]
     fn wrap(x: f64) -> f64 {
         let half = f64::from_bits(16_777_216.0f64.to_bits() - 1);
@@ -1821,21 +1847,25 @@ impl FloatPerlin {
                     (*fz.get_unchecked(lane) & 255) as usize,
                 )
             };
-            let x0 = usize::from(p.perm_ext(lfx));
-            let x1 = usize::from(p.perm_ext(lfx + 1));
-            let xy00 = usize::from(p.perm_ext(x0 + lfy));
-            let xy01 = usize::from(p.perm_ext(x0 + lfy + 1));
-            let xy10 = usize::from(p.perm_ext(x1 + lfy));
-            let xy11 = usize::from(p.perm_ext(x1 + lfy + 1));
+            let xpair = p.perm_pair(lfx);
+            let (x0, x1) = (usize::from(xpair.0), usize::from(xpair.1));
+            let p0 = p.perm_pair(x0 + lfy);
+            let p1 = p.perm_pair(x1 + lfy);
+            let (xy00, xy01) = (usize::from(p0.0), usize::from(p0.1));
+            let (xy10, xy11) = (usize::from(p1.0), usize::from(p1.1));
+            let z00 = p.perm_pair(xy00 + lfz);
+            let z10 = p.perm_pair(xy10 + lfz);
+            let z01 = p.perm_pair(xy01 + lfz);
+            let z11 = p.perm_pair(xy11 + lfz);
             unsafe {
-                *h000.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy00 + lfz));
-                *h100.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy10 + lfz));
-                *h010.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy01 + lfz));
-                *h110.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy11 + lfz));
-                *h001.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy00 + lfz + 1));
-                *h101.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy10 + lfz + 1));
-                *h011.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy01 + lfz + 1));
-                *h111.get_unchecked_mut(lane) = i32::from(p.perm_ext(xy11 + lfz + 1));
+                *h000.get_unchecked_mut(lane) = i32::from(z00.0);
+                *h001.get_unchecked_mut(lane) = i32::from(z00.1);
+                *h100.get_unchecked_mut(lane) = i32::from(z10.0);
+                *h101.get_unchecked_mut(lane) = i32::from(z10.1);
+                *h010.get_unchecked_mut(lane) = i32::from(z01.0);
+                *h011.get_unchecked_mut(lane) = i32::from(z01.1);
+                *h110.get_unchecked_mut(lane) = i32::from(z11.0);
+                *h111.get_unchecked_mut(lane) = i32::from(z11.1);
             }
         }
 
@@ -1986,13 +2016,16 @@ impl FloatPerlin {
         rz: f32,
         orig_ry: f32,
     ) -> f32 {
-        let x0 = self.permute(fx);
-        let x1 = self.permute(fx + 1);
-        let xy00 = self.permute(x0 + fy);
-        let xy01 = self.permute(x0 + fy + 1);
-        let xy10 = self.permute(x1 + fy);
-        let xy11 = self.permute(x1 + fy + 1);
-        let b = |x: i32| u64::from(self.perm_ext((x & 0xFF) as usize));
+        let fx = (fx & 255) as usize;
+        let fy = (fy & 255) as usize;
+        let fz = (fz & 255) as usize;
+        let x0 = usize::from(self.perm_ext(fx));
+        let x1 = usize::from(self.perm_ext(fx + 1));
+        let xy00 = usize::from(self.perm_ext(x0 + fy));
+        let xy01 = usize::from(self.perm_ext(x0 + fy + 1));
+        let xy10 = usize::from(self.perm_ext(x1 + fy));
+        let xy11 = usize::from(self.perm_ext(x1 + fy + 1));
+        let b = |x: usize| u64::from(self.perm_ext(x));
         let packed = b(xy00 + fz)
             | (b(xy10 + fz) << 8)
             | (b(xy01 + fz) << 16)
@@ -2058,6 +2091,89 @@ impl FloatPerlin {
         }
     }
 
+    /// Gradient dots and trilinear lerps for two layers at once: both layers' corner hashes,
+    /// coordinate fractions, smooth curves and lerp stages share the AVX2 registers/constants,
+    /// with each lane keeping the exact operation order of the single-layer version.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn corners_from_packed_2x_avx2(
+        packed0: u64,
+        packed1: u64,
+        rx0: f32,
+        ry0: f32,
+        rz0: f32,
+        rx1: f32,
+        ry1: f32,
+        rz1: f32,
+    ) -> (f32, f32) {
+        use core::arch::x86_64::*;
+        unsafe {
+            let h0 = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(packed0 as i64));
+            let h1 = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(packed1 as i64));
+            let dx = _mm256_setr_ps(0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0);
+            let dy = _mm256_setr_ps(0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+            let dz = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0);
+            let x0 = _mm256_sub_ps(_mm256_set1_ps(rx0), dx);
+            let y0 = _mm256_sub_ps(_mm256_set1_ps(ry0), dy);
+            let z0 = _mm256_sub_ps(_mm256_set1_ps(rz0), dz);
+            let x1 = _mm256_sub_ps(_mm256_set1_ps(rx1), dx);
+            let y1 = _mm256_sub_ps(_mm256_set1_ps(ry1), dy);
+            let z1 = _mm256_sub_ps(_mm256_set1_ps(rz1), dz);
+            let tx = _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i);
+            let ty = _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i);
+            let tz = _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i);
+            let dots0 = grad_dot8_avx2(h0, x0, y0, z0, tx, ty, tz);
+            let dots1 = grad_dot8_avx2(h1, x1, y1, z1, tx, ty, tz);
+
+            // Smooth all six coordinate fractions in one eight-lane pass.
+            let t = _mm256_setr_ps(rx0, ry0, rz0, 0.0, rx1, ry1, rz1, 0.0);
+            let t3 = _mm256_mul_ps(_mm256_mul_ps(t, t), t);
+            let inner = _mm256_add_ps(
+                _mm256_mul_ps(
+                    _mm256_sub_ps(_mm256_mul_ps(t, _mm256_set1_ps(6.0)), _mm256_set1_ps(15.0)),
+                    t,
+                ),
+                _mm256_set1_ps(10.0),
+            );
+            let smooth = _mm256_mul_ps(t3, inner);
+            let mut s = [0.0f32; 8];
+            _mm256_storeu_ps(s.as_mut_ptr(), smooth);
+            let (ax0, ay0, az0) = (s[0], s[1], s[2]);
+            let (ax1, ay1, az1) = (s[4], s[5], s[6]);
+
+            // Each layer's four X-lerp edges are compacted into one __m128 (exactly like the
+            // single-layer path), then both layers' Y and Z lerps run together in one __m256.
+            let x_edges = |dots: __m256, ax: f32| -> __m128 {
+                let even = _mm256_shuffle_ps::<0x88>(dots, dots);
+                let odd = _mm256_shuffle_ps::<0xdd>(dots, dots);
+                let axv = _mm256_set1_ps(ax);
+                let xl = _mm256_add_ps(even, _mm256_mul_ps(axv, _mm256_sub_ps(odd, even)));
+                _mm_movelh_ps(_mm256_castps256_ps128(xl), _mm256_extractf128_ps::<1>(xl))
+            };
+            let x0 = x_edges(dots0, ax0);
+            let x1 = x_edges(dots1, ax1);
+            let x = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(x0), x1);
+            let ay8 = _mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(_mm_set1_ps(ay0)),
+                _mm_set1_ps(ay1),
+            );
+            let az8 = _mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(_mm_set1_ps(az0)),
+                _mm_set1_ps(az1),
+            );
+            let e2 = _mm256_shuffle_ps::<0x88>(x, x);
+            let o2 = _mm256_shuffle_ps::<0xdd>(x, x);
+            let yl = _mm256_add_ps(e2, _mm256_mul_ps(ay8, _mm256_sub_ps(o2, e2)));
+            let y1v = _mm256_shuffle_ps::<0x55>(yl, yl);
+            let res = _mm256_add_ps(yl, _mm256_mul_ps(az8, _mm256_sub_ps(y1v, yl)));
+            (
+                _mm_cvtss_f32(_mm256_castps256_ps128(res)),
+                _mm_cvtss_f32(_mm256_extractf128_ps::<1>(res)),
+            )
+        }
+    }
+
     /// Two independent corner samples with their permutation lookups interleaved level by
     /// level, so the dependency chains of the two layers overlap in the out-of-order core.
     #[cfg(target_arch = "x86_64")]
@@ -2081,56 +2197,59 @@ impl FloatPerlin {
         rz1: f32,
         ory1: f32,
     ) -> (f32, f32) {
-        let x00 = a.permute(fx0);
-        let y00 = b.permute(fx1);
-        let x10 = a.permute(fx0 + 1);
-        let y10 = b.permute(fx1 + 1);
-        let axy00 = a.permute(x00 + fy0);
-        let bxy00 = b.permute(y00 + fy1);
-        let axy01 = a.permute(x00 + fy0 + 1);
-        let bxy01 = b.permute(y00 + fy1 + 1);
-        let axy10 = a.permute(x10 + fy0);
-        let bxy10 = b.permute(y10 + fy1);
-        let axy11 = a.permute(x10 + fy0 + 1);
-        let bxy11 = b.permute(y10 + fy1 + 1);
-        let ah000 = a.permute(axy00 + fz0);
-        let bh000 = b.permute(bxy00 + fz1);
-        let ah100 = a.permute(axy10 + fz0);
-        let bh100 = b.permute(bxy10 + fz1);
-        let ah010 = a.permute(axy01 + fz0);
-        let bh010 = b.permute(bxy01 + fz1);
-        let ah110 = a.permute(axy11 + fz0);
-        let bh110 = b.permute(bxy11 + fz1);
-        let ah001 = a.permute(axy00 + fz0 + 1);
-        let bh001 = b.permute(bxy00 + fz1 + 1);
-        let ah101 = a.permute(axy10 + fz0 + 1);
-        let bh101 = b.permute(bxy10 + fz1 + 1);
-        let ah011 = a.permute(axy01 + fz0 + 1);
-        let bh011 = b.permute(bxy01 + fz1 + 1);
-        let ah111 = a.permute(axy11 + fz0 + 1);
-        let bh111 = b.permute(bxy11 + fz1 + 1);
-        let pa = (ah000 as u64)
-            | ((ah100 as u64) << 8)
-            | ((ah010 as u64) << 16)
-            | ((ah110 as u64) << 24)
-            | ((ah001 as u64) << 32)
-            | ((ah101 as u64) << 40)
-            | ((ah011 as u64) << 48)
-            | ((ah111 as u64) << 56);
-        let pb = (bh000 as u64)
-            | ((bh100 as u64) << 8)
-            | ((bh010 as u64) << 16)
-            | ((bh110 as u64) << 24)
-            | ((bh001 as u64) << 32)
-            | ((bh101 as u64) << 40)
-            | ((bh011 as u64) << 48)
-            | ((bh111 as u64) << 56);
-        unsafe {
-            (
-                Self::corners_from_packed(pa, rx0, ry0, rz0, ory0),
-                Self::corners_from_packed(pb, rx1, ry1, rz1, ory1),
-            )
-        }
+        let fx0 = (fx0 & 255) as usize;
+        let fy0 = (fy0 & 255) as usize;
+        let fz0 = (fz0 & 255) as usize;
+        let fx1 = (fx1 & 255) as usize;
+        let fy1 = (fy1 & 255) as usize;
+        let fz1 = (fz1 & 255) as usize;
+        let ax = a.perm_pair(fx0);
+        let bx = b.perm_pair(fx1);
+        let (x00, x10) = (usize::from(ax.0), usize::from(ax.1));
+        let (y00, y10) = (usize::from(bx.0), usize::from(bx.1));
+        let ap0 = a.perm_pair(x00 + fy0);
+        let bp0 = b.perm_pair(y00 + fy1);
+        let ap1 = a.perm_pair(x10 + fy0);
+        let bp1 = b.perm_pair(y10 + fy1);
+        let (axy00, axy01) = (usize::from(ap0.0), usize::from(ap0.1));
+        let (bxy00, bxy01) = (usize::from(bp0.0), usize::from(bp0.1));
+        let (axy10, axy11) = (usize::from(ap1.0), usize::from(ap1.1));
+        let (bxy10, bxy11) = (usize::from(bp1.0), usize::from(bp1.1));
+        let az0 = a.perm_pair(axy00 + fz0);
+        let bz0 = b.perm_pair(bxy00 + fz1);
+        let az1 = a.perm_pair(axy10 + fz0);
+        let bz1 = b.perm_pair(bxy10 + fz1);
+        let az2 = a.perm_pair(axy01 + fz0);
+        let bz2 = b.perm_pair(bxy01 + fz1);
+        let az3 = a.perm_pair(axy11 + fz0);
+        let bz3 = b.perm_pair(bxy11 + fz1);
+        let (ah000, ah001) = az0;
+        let (ah100, ah101) = az1;
+        let (ah010, ah011) = az2;
+        let (ah110, ah111) = az3;
+        let (bh000, bh001) = bz0;
+        let (bh100, bh101) = bz1;
+        let (bh010, bh011) = bz2;
+        let (bh110, bh111) = bz3;
+        let pa = u64::from(ah000)
+            | (u64::from(ah100) << 8)
+            | (u64::from(ah010) << 16)
+            | (u64::from(ah110) << 24)
+            | (u64::from(ah001) << 32)
+            | (u64::from(ah101) << 40)
+            | (u64::from(ah011) << 48)
+            | (u64::from(ah111) << 56);
+        let pb = u64::from(bh000)
+            | (u64::from(bh100) << 8)
+            | (u64::from(bh010) << 16)
+            | (u64::from(bh110) << 24)
+            | (u64::from(bh001) << 32)
+            | (u64::from(bh101) << 40)
+            | (u64::from(bh011) << 48)
+            | (u64::from(bh111) << 56);
+        debug_assert_eq!(ory0.to_bits(), ry0.to_bits());
+        debug_assert_eq!(ory1.to_bits(), ry1.to_bits());
+        unsafe { Self::corners_from_packed_2x_avx2(pa, pb, rx0, ry0, rz0, rx1, ry1, rz1) }
     }
 
     fn get(&self, xi: f64, yi: f64, zi: f64) -> f32 {
@@ -2219,7 +2338,14 @@ impl FloatPerlin {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn get_8x_xz_avx2(&self, xs: &[f64; 8], yi: f64, zs: &[f64; 8]) -> [f32; 8] {
+    unsafe fn get_8x_xz_avx2(
+        &self,
+        xs: &[f64],
+        zs: &[f64],
+        offset: usize,
+        freq: f64,
+        yi: f64,
+    ) -> [f32; 8] {
         use core::arch::x86_64::*;
 
         let y = Self::wrap(yi) + self.offset[1];
@@ -2232,15 +2358,85 @@ impl FloatPerlin {
         let mut fz_arr = [0i32; 8];
         let mut rx_arr = [0.0f32; 8];
         let mut rz_arr = [0.0f32; 8];
-        for lane in 0..8 {
-            let x = Self::wrap(xs[lane]) + self.offset[0];
-            let z = Self::wrap(zs[lane]) + self.offset[2];
-            let (fx, rx64) = floor_split(x);
-            let (fz, rz64) = floor_split(z);
-            fx_arr[lane] = fx;
-            fz_arr[lane] = fz;
-            rx_arr[lane] = rx64 as f32;
-            rz_arr[lane] = rz64 as f32;
+        let half = f64::from_bits(16_777_216.0f64.to_bits() - 1);
+        let half_v = _mm256_set1_pd(half);
+        let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64));
+        let freq_v = _mm256_set1_pd(freq);
+        // SAFETY: callers only call this with at least `offset + 8` elements in `xs`/`zs`.
+        let (x0, x1, z0, z1) = unsafe {
+            (
+                _mm256_mul_pd(_mm256_loadu_pd(xs.as_ptr().add(offset)), freq_v),
+                _mm256_mul_pd(_mm256_loadu_pd(xs.as_ptr().add(offset + 4)), freq_v),
+                _mm256_mul_pd(_mm256_loadu_pd(zs.as_ptr().add(offset)), freq_v),
+                _mm256_mul_pd(_mm256_loadu_pd(zs.as_ptr().add(offset + 4)), freq_v),
+            )
+        };
+        let in_range = _mm256_and_pd(
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(x0, abs_mask), half_v),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(x1, abs_mask), half_v),
+            ),
+            _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(z0, abs_mask), half_v),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(z1, abs_mask), half_v),
+            ),
+        );
+        if _mm256_movemask_pd(in_range) == 0xf {
+            let offx = _mm256_set1_pd(self.offset[0]);
+            let offz = _mm256_set1_pd(self.offset[2]);
+            let wx0 = _mm256_add_pd(x0, offx);
+            let wx1 = _mm256_add_pd(x1, offx);
+            let wz0 = _mm256_add_pd(z0, offz);
+            let wz1 = _mm256_add_pd(z1, offz);
+            let zero = _mm256_setzero_pd();
+            let any_zero = _mm256_movemask_pd(_mm256_or_pd(
+                _mm256_or_pd(
+                    _mm256_cmp_pd::<_CMP_EQ_OQ>(wx0, zero),
+                    _mm256_cmp_pd::<_CMP_EQ_OQ>(wx1, zero),
+                ),
+                _mm256_or_pd(
+                    _mm256_cmp_pd::<_CMP_EQ_OQ>(wz0, zero),
+                    _mm256_cmp_pd::<_CMP_EQ_OQ>(wz1, zero),
+                ),
+            ));
+            if any_zero == 0 {
+                let a = |w: __m256d, fx: &mut [i32], rx: &mut [f32]| {
+                    let fl = _mm256_floor_pd(w);
+                    let fi = _mm256_cvttpd_epi32(fl);
+                    let fr = _mm256_cvtpd_ps(_mm256_sub_pd(w, fl));
+                    // SAFETY: callers pass 4-element output slices.
+                    unsafe {
+                        _mm_storeu_si128(fx.as_mut_ptr() as *mut __m128i, fi);
+                        _mm_storeu_ps(rx.as_mut_ptr(), fr);
+                    }
+                };
+                a(wx0, &mut fx_arr[0..4], &mut rx_arr[0..4]);
+                a(wx1, &mut fx_arr[4..8], &mut rx_arr[4..8]);
+                a(wz0, &mut fz_arr[0..4], &mut rz_arr[0..4]);
+                a(wz1, &mut fz_arr[4..8], &mut rz_arr[4..8]);
+            } else {
+                for lane in 0..8 {
+                    let x = xs[offset + lane] * freq + self.offset[0];
+                    let z = zs[offset + lane] * freq + self.offset[2];
+                    let (fx, rx64) = floor_split(x);
+                    let (fz, rz64) = floor_split(z);
+                    fx_arr[lane] = fx;
+                    fz_arr[lane] = fz;
+                    rx_arr[lane] = rx64 as f32;
+                    rz_arr[lane] = rz64 as f32;
+                }
+            }
+        } else {
+            for lane in 0..8 {
+                let x = Self::wrap(xs[offset + lane] * freq) + self.offset[0];
+                let z = Self::wrap(zs[offset + lane] * freq) + self.offset[2];
+                let (fx, rx64) = floor_split(x);
+                let (fz, rz64) = floor_split(z);
+                fx_arr[lane] = fx;
+                fz_arr[lane] = fz;
+                rx_arr[lane] = rx64 as f32;
+                rz_arr[lane] = rz64 as f32;
+            }
         }
 
         let mut h000 = [0i32; 8];
@@ -2251,23 +2447,28 @@ impl FloatPerlin {
         let mut h101 = [0i32; 8];
         let mut h011 = [0i32; 8];
         let mut h111 = [0i32; 8];
+        let fy = (fy & 255) as usize;
         for lane in 0..8 {
-            let fx = fx_arr[lane];
-            let fz = fz_arr[lane];
-            let x0 = self.permute(fx);
-            let x1 = self.permute(fx + 1);
-            let xy00 = self.permute(x0 + fy);
-            let xy01 = self.permute(x0 + fy + 1);
-            let xy10 = self.permute(x1 + fy);
-            let xy11 = self.permute(x1 + fy + 1);
-            h000[lane] = self.permute(xy00 + fz);
-            h100[lane] = self.permute(xy10 + fz);
-            h010[lane] = self.permute(xy01 + fz);
-            h110[lane] = self.permute(xy11 + fz);
-            h001[lane] = self.permute(xy00 + fz + 1);
-            h101[lane] = self.permute(xy10 + fz + 1);
-            h011[lane] = self.permute(xy01 + fz + 1);
-            h111[lane] = self.permute(xy11 + fz + 1);
+            let fx = (fx_arr[lane] & 255) as usize;
+            let fz = (fz_arr[lane] & 255) as usize;
+            let xp = self.perm_pair(fx);
+            let (x0, x1) = (usize::from(xp.0), usize::from(xp.1));
+            let p0 = self.perm_pair(x0 + fy);
+            let p1 = self.perm_pair(x1 + fy);
+            let (xy00, xy01) = (usize::from(p0.0), usize::from(p0.1));
+            let (xy10, xy11) = (usize::from(p1.0), usize::from(p1.1));
+            let z00 = self.perm_pair(xy00 + fz);
+            let z10 = self.perm_pair(xy10 + fz);
+            let z01 = self.perm_pair(xy01 + fz);
+            let z11 = self.perm_pair(xy11 + fz);
+            h000[lane] = i32::from(z00.0);
+            h001[lane] = i32::from(z00.1);
+            h100[lane] = i32::from(z10.0);
+            h101[lane] = i32::from(z10.1);
+            h010[lane] = i32::from(z01.0);
+            h011[lane] = i32::from(z01.1);
+            h110[lane] = i32::from(z11.0);
+            h111[lane] = i32::from(z11.1);
         }
 
         // SAFETY: AVX2 is verified by the caller; only basic add/sub/mul (no FMA) is used so
@@ -2396,6 +2597,267 @@ impl FloatPerlin {
         out
     }
 
+    /// Like [`Self::get_8x_xz_avx2`] but all eight lanes share the same `x` coordinate, so
+    /// the x/y permutation levels are computed once and the x coordinate vector is not built.
+    /// Returns `None` when any coordinate is outside the vector fast path, so the caller can
+    /// fall back to the generic kernel for bit-identical `wrap` handling.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn get_8x_xz_fixed_x_avx2(
+        &self,
+        x: f64,
+        zs: &[f64],
+        offset: usize,
+        freq: f64,
+        yi: f64,
+    ) -> Option<[f32; 8]> {
+        use core::arch::x86_64::*;
+
+        let half = f64::from_bits(16_777_216.0f64.to_bits() - 1);
+        let xraw = x * freq;
+        if xraw.is_nan() || xraw.abs() >= half {
+            return None;
+        }
+        let xw = xraw + self.offset[0];
+        let xfl = floor_f(xw);
+        let rx = (xw - xfl) as f32;
+        let fx = xfl as i32;
+        let y = Self::wrap(yi) + self.offset[1];
+        let (fy, ry64) = floor_split(y);
+        let ry = ry64 as f32;
+
+        let mut fz_arr = [0i32; 8];
+        let mut rz_arr = [0.0f32; 8];
+        let half_v = _mm256_set1_pd(half);
+        let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffffu64 as i64));
+        let freq_v = _mm256_set1_pd(freq);
+        // SAFETY: callers only call this with at least `offset + 8` elements in `zs`.
+        let (z0, z1) = unsafe {
+            (
+                _mm256_mul_pd(_mm256_loadu_pd(zs.as_ptr().add(offset)), freq_v),
+                _mm256_mul_pd(_mm256_loadu_pd(zs.as_ptr().add(offset + 4)), freq_v),
+            )
+        };
+        let in_range = _mm256_and_pd(
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(z0, abs_mask), half_v),
+            _mm256_cmp_pd::<_CMP_LT_OQ>(_mm256_and_pd(z1, abs_mask), half_v),
+        );
+        if _mm256_movemask_pd(in_range) != 0xf {
+            return None;
+        }
+        let offz = _mm256_set1_pd(self.offset[2]);
+        let wz0 = _mm256_add_pd(z0, offz);
+        let wz1 = _mm256_add_pd(z1, offz);
+        let put = |w: __m256d, fz: &mut [i32], rz: &mut [f32]| {
+            let fl = _mm256_floor_pd(w);
+            let fi = _mm256_cvttpd_epi32(fl);
+            let fr = _mm256_cvtpd_ps(_mm256_sub_pd(w, fl));
+            // SAFETY: 4-element output slices.
+            unsafe {
+                _mm_storeu_si128(fz.as_mut_ptr() as *mut __m128i, fi);
+                _mm_storeu_ps(rz.as_mut_ptr(), fr);
+            }
+        };
+        put(wz0, &mut fz_arr[0..4], &mut rz_arr[0..4]);
+        put(wz1, &mut fz_arr[4..8], &mut rz_arr[4..8]);
+
+        let fyu = (fy & 255) as usize;
+        let xp = self.perm_pair((fx & 255) as usize);
+        let (x0, x1) = (usize::from(xp.0), usize::from(xp.1));
+        let p0 = self.perm_pair(x0 + fyu);
+        let p1 = self.perm_pair(x1 + fyu);
+        let (xy00, xy01) = (usize::from(p0.0), usize::from(p0.1));
+        let (xy10, xy11) = (usize::from(p1.0), usize::from(p1.1));
+        let mut h000 = [0i32; 8];
+        let mut h100 = [0i32; 8];
+        let mut h010 = [0i32; 8];
+        let mut h110 = [0i32; 8];
+        let mut h001 = [0i32; 8];
+        let mut h101 = [0i32; 8];
+        let mut h011 = [0i32; 8];
+        let mut h111 = [0i32; 8];
+        for lane in 0..8usize {
+            let fz = (fz_arr[lane] & 255) as usize;
+            let z00 = self.perm_pair(xy00 + fz);
+            let z10 = self.perm_pair(xy10 + fz);
+            let z01 = self.perm_pair(xy01 + fz);
+            let z11 = self.perm_pair(xy11 + fz);
+            h000[lane] = i32::from(z00.0);
+            h001[lane] = i32::from(z00.1);
+            h100[lane] = i32::from(z10.0);
+            h101[lane] = i32::from(z10.1);
+            h010[lane] = i32::from(z01.0);
+            h011[lane] = i32::from(z01.1);
+            h110[lane] = i32::from(z11.0);
+            h111[lane] = i32::from(z11.1);
+        }
+
+        // SAFETY: AVX2 is verified by the caller; only basic add/sub/mul (no FMA) is used so
+        // rounding is bit-identical to scalar `f32`.
+        let rx_v = _mm256_set1_ps(rx);
+        let rz_v = unsafe { _mm256_loadu_ps(rz_arr.as_ptr()) };
+        let ry_v = _mm256_set1_ps(ry);
+        let c6 = _mm256_set1_ps(6.0);
+        let c15 = _mm256_set1_ps(15.0);
+        let c10 = _mm256_set1_ps(10.0);
+        let smooth8 = |t: __m256| {
+            _mm256_mul_ps(
+                _mm256_mul_ps(_mm256_mul_ps(t, t), t),
+                _mm256_add_ps(
+                    _mm256_mul_ps(t, _mm256_sub_ps(_mm256_mul_ps(t, c6), c15)),
+                    c10,
+                ),
+            )
+        };
+        let lerp8 = |a: __m256, p0: __m256, p1: __m256| {
+            _mm256_add_ps(p0, _mm256_mul_ps(a, _mm256_sub_ps(p1, p0)))
+        };
+        let ax_v = smooth8(rx_v);
+        let ay_v = smooth8(ry_v);
+        let az_v = smooth8(rz_v);
+        let tx = unsafe { _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i) };
+        let ty = unsafe { _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i) };
+        let tz = unsafe { _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i) };
+        let onef = _mm256_set1_ps(1.0);
+        let rx1 = _mm256_sub_ps(rx_v, onef);
+        let ry1 = _mm256_sub_ps(ry_v, onef);
+        let rz1 = _mm256_sub_ps(rz_v, onef);
+        let v000 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h000.as_ptr() as *const __m256i),
+                rx_v,
+                ry_v,
+                rz_v,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v100 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h100.as_ptr() as *const __m256i),
+                rx1,
+                ry_v,
+                rz_v,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v010 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h010.as_ptr() as *const __m256i),
+                rx_v,
+                ry1,
+                rz_v,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v110 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h110.as_ptr() as *const __m256i),
+                rx1,
+                ry1,
+                rz_v,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v001 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h001.as_ptr() as *const __m256i),
+                rx_v,
+                ry_v,
+                rz1,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v101 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h101.as_ptr() as *const __m256i),
+                rx1,
+                ry_v,
+                rz1,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v011 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h011.as_ptr() as *const __m256i),
+                rx_v,
+                ry1,
+                rz1,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let v111 = unsafe {
+            grad_dot8_avx2(
+                _mm256_loadu_si256(h111.as_ptr() as *const __m256i),
+                rx1,
+                ry1,
+                rz1,
+                tx,
+                ty,
+                tz,
+            )
+        };
+        let x0 = lerp8(ay_v, lerp8(ax_v, v000, v100), lerp8(ax_v, v010, v110));
+        let x1 = lerp8(ay_v, lerp8(ax_v, v001, v101), lerp8(ax_v, v011, v111));
+        let res = lerp8(az_v, x0, x1);
+        let mut out = [0.0f32; 8];
+        unsafe { _mm256_storeu_ps(out.as_mut_ptr(), res) };
+        Some(out)
+    }
+
+    /// Uniform-`x` variant of [`Self::accumulate_scaled_xz`] for surface-noise columns.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_scaled_xz_fixed_x(
+        &self,
+        x: f64,
+        y_scaled: f64,
+        zs: &[f64],
+        freq: f64,
+        amplitude: f32,
+        acc: &mut [f32],
+        use_avx2: bool,
+    ) {
+        let len = zs.len();
+        let mut offset = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while offset + 8 <= len {
+                let vals = unsafe { self.get_8x_xz_fixed_x_avx2(x, zs, offset, freq, y_scaled) };
+                let vals = match vals {
+                    Some(v) => v,
+                    None => {
+                        let xs8 = [x; 8];
+                        unsafe {
+                            self.get_8x_xz_avx2(&xs8, &zs[offset..offset + 8], 0, freq, y_scaled)
+                        }
+                    }
+                };
+                for lane in 0..8 {
+                    acc[offset + lane] += amplitude * vals[lane];
+                }
+                offset += 8;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_avx2;
+        for i in offset..len {
+            acc[i] += amplitude * self.get(x * freq, y_scaled, zs[i] * freq);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn accumulate_scaled_xz(
         &self,
@@ -2412,28 +2874,8 @@ impl FloatPerlin {
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
             while offset + 8 <= len {
-                let bx = [
-                    xs[offset] * freq,
-                    xs[offset + 1] * freq,
-                    xs[offset + 2] * freq,
-                    xs[offset + 3] * freq,
-                    xs[offset + 4] * freq,
-                    xs[offset + 5] * freq,
-                    xs[offset + 6] * freq,
-                    xs[offset + 7] * freq,
-                ];
-                let bz = [
-                    zs[offset] * freq,
-                    zs[offset + 1] * freq,
-                    zs[offset + 2] * freq,
-                    zs[offset + 3] * freq,
-                    zs[offset + 4] * freq,
-                    zs[offset + 5] * freq,
-                    zs[offset + 6] * freq,
-                    zs[offset + 7] * freq,
-                ];
-                // SAFETY: `use_avx2` confirmed runtime AVX2 support.
-                let vals = unsafe { self.get_8x_xz_avx2(&bx, y_scaled, &bz) };
+                // SAFETY: `use_avx2` confirmed runtime AVX2 support and `offset + 8 <= len`.
+                let vals = unsafe { self.get_8x_xz_avx2(xs, zs, offset, freq, y_scaled) };
                 for lane in 0..8 {
                     acc[offset + lane] += amplitude * vals[lane];
                 }
@@ -2987,6 +3429,23 @@ impl LegacyNetherNoise {
         let use_avx2 = xs.len() >= 8 && std::arch::is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
         let use_avx2 = false;
+        if use_avx2 {
+            let x0 = xs[0];
+            if xs[1..].iter().all(|&x| x.to_bits() == x0.to_bits()) {
+                for (noise, frequency, amplitude) in &self.layers {
+                    noise.0.accumulate_scaled_xz_fixed_x(
+                        x0,
+                        y * frequency,
+                        zs,
+                        *frequency,
+                        *amplitude,
+                        out,
+                        use_avx2,
+                    );
+                }
+                return;
+            }
+        }
         for (noise, frequency, amplitude) in &self.layers {
             noise.0.accumulate_scaled_xz(
                 xs,

@@ -37,6 +37,7 @@
 
 use ferrite_region::ChunkPos;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A simulation distance at or below this means "no limit": every held chunk ticks. It is what a
 /// state that was never configured (unit tests) holds; the server clamps the real value to
@@ -104,6 +105,10 @@ pub fn block_ticking_radius(simulation_distance: i32) -> i32 {
 
 use super::fx::FxSet;
 
+/// Rebuild generations are unique across instances, not per-instance counters: a replacement
+/// `TickingChunks` must never compare equal to the previous set a consumer scanned against.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 /// Which of a region's held chunks tick this tick. Built once per region tick by
 /// [`TickingChunks::update`]; the sets and the key it compares against are reused.
 #[derive(Debug)]
@@ -114,6 +119,7 @@ pub struct TickingChunks {
     all_entity: bool,
     all_block: bool,
     key: Option<Key>,
+    generation: u64,
 }
 
 /// Before the first update every chunk ticks, so a region that was never refreshed behaves as it
@@ -126,6 +132,7 @@ impl Default for TickingChunks {
             all_entity: true,
             all_block: true,
             key: None,
+            generation: 0,
         }
     }
 }
@@ -176,6 +183,7 @@ impl TickingChunks {
                 });
             }
         }
+        self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         self.entity.clear();
         self.block.clear();
         if simulation <= UNLIMITED {
@@ -233,6 +241,12 @@ impl TickingChunks {
     /// The block-ticking set, or `None` when every held chunk ticks.
     pub fn block_set(&self) -> Option<&FxSet<ChunkPos>> {
         (!self.all_block).then_some(&self.block)
+    }
+
+    /// Bumped whenever the ticking sets are rebuilt. Callers that keep work parked outside a
+    /// non-ticking chunk use it to skip re-testing that work while the sets are unchanged.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -536,7 +550,19 @@ mod tests {
         let mut ticking = TickingChunks::default();
         ticking.update(2, 1, &held, &[(0, 0)], &[]);
         assert!(ticking.entity_ticking(ChunkPos(2, 0)));
+        let generation = ticking.generation();
+        ticking.update(2, 1, &held, &[(0, 0)], &[]);
+        assert_eq!(
+            ticking.generation(),
+            generation,
+            "an unchanged set is not rebuilt"
+        );
         ticking.update(2, 1, &held, &[(6, 0)], &[]);
+        assert_ne!(
+            ticking.generation(),
+            generation,
+            "a moved player bumps the generation"
+        );
         assert!(!ticking.entity_ticking(ChunkPos(2, 0)));
         assert!(ticking.entity_ticking(ChunkPos(8, 0)));
     }
