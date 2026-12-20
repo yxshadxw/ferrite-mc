@@ -41,6 +41,7 @@ struct PrevSource {
     transmit: Option<f64>,
     style: Cow<'static, str>,
     color: Option<u32>,
+    frames: Arc<SourceFrames>,
 }
 
 struct PrevReceiver {
@@ -79,10 +80,9 @@ struct Source {
     chunk: [i32; 2],
     style: Cow<'static, str>,
     color: Option<u32>,
-    /// The part of a track/update packet that depends only on this source, already encoded:
-    /// the `has_uuid` flag, the uuid, the icon style and the icon color. Every receiver's packet
-    /// for this source reuses it, so a pair only encodes its position data.
-    header: Vec<u8>,
+    /// Pre-encoded track/update/removal frames, reused across syncs while the source's
+    /// position, style and color stay unchanged.
+    frames: Option<Arc<SourceFrames>>,
     /// Dense index of this source in every receiver's `sent` vector; assigned per sync.
     slot: usize,
     /// The source's position, range, dimension and style did not change since the last sync.
@@ -123,7 +123,6 @@ impl Source {
             pos[1].floor() as i32,
             pos[2].floor() as i32,
         ];
-        let header = source_header(uuid, &style, color);
         Self {
             uuid,
             pos,
@@ -133,7 +132,7 @@ impl Source {
             chunk: [block[0] >> 4, block[2] >> 4],
             style,
             color,
-            header,
+            frames: None,
             slot: 0,
             unchanged: false,
         }
@@ -376,16 +375,17 @@ struct SourceFrames {
 
 impl SourceFrames {
     fn new(source: &Source) -> Self {
+        let header = source_header(source.uuid, &source.style, source.color);
         let position = WaypointData::Position(source.block);
         let chunk = WaypointData::Chunk(source.chunk);
         Self {
             position: [
-                frame_tracked(0, &source.header, &position),
-                frame_tracked(2, &source.header, &position),
+                frame_tracked(0, &header, &position),
+                frame_tracked(2, &header, &position),
             ],
             chunk: [
-                frame_tracked(0, &source.header, &chunk),
-                frame_tracked(2, &source.header, &chunk),
+                frame_tracked(0, &header, &chunk),
+                frame_tracked(2, &header, &chunk),
             ],
             removal: frame_with(&TrackedWaypoint {
                 operation: VarInt(1),
@@ -535,14 +535,23 @@ impl Locator {
                     slot
                 }
             };
-            source.unchanged = prev_sources.get(&source.uuid).is_some_and(|prev| {
-                prev.epoch.wrapping_add(1) == epoch
-                    && prev.pos == source.pos
-                    && prev.dimension == source.dimension
-                    && prev.transmit == source.transmit
-                    && prev.style == source.style
-                    && prev.color == source.color
-            });
+            let frames = match prev_sources.get(&source.uuid) {
+                Some(prev)
+                    if prev.epoch.wrapping_add(1) == epoch
+                        && prev.pos == source.pos
+                        && prev.dimension == source.dimension
+                        && prev.transmit == source.transmit
+                        && prev.style == source.style
+                        && prev.color == source.color =>
+                {
+                    source.unchanged = true;
+                    Arc::clone(&prev.frames)
+                }
+                _ => {
+                    source.unchanged = false;
+                    Arc::new(SourceFrames::new(source))
+                }
+            };
             prev_sources.insert(
                 source.uuid,
                 PrevSource {
@@ -552,8 +561,10 @@ impl Locator {
                     transmit: source.transmit,
                     style: source.style.clone(),
                     color: source.color,
+                    frames: Arc::clone(&frames),
                 },
             );
+            source.frames = Some(frames);
         }
 
         for buf in &mut self.receivers_buf {
@@ -607,10 +618,22 @@ impl Locator {
         let sources: &[Source] = &self.sources_buf;
         let dead_sources: &[(Uuid, usize)] = &self.dead_sources_buf;
         let slot_count = self.next_slot;
-        let mut frames: Vec<Option<SourceFrames>> = (0..slot_count).map(|_| None).collect();
-        for source in sources {
-            frames[source.slot] = Some(SourceFrames::new(source));
-        }
+        // One removal frame per dead source, shared by every receiver that tracked it.
+        let dead: Vec<(usize, Arc<[u8]>)> = dead_sources
+            .iter()
+            .map(|&(uuid, slot)| {
+                (
+                    slot,
+                    frame_with(&TrackedWaypoint {
+                        operation: VarInt(1),
+                        uuid,
+                        style: DEFAULT_STYLE.to_owned(),
+                        color: None,
+                        data: WaypointData::Empty,
+                    }),
+                )
+            })
+            .collect();
         let mut out = Vec::new();
         for (shard_index, shard) in self.sent.iter_mut().enumerate() {
             sync_shard(
@@ -618,8 +641,8 @@ impl Locator {
                 &self.receivers_buf[shard_index],
                 online,
                 sources,
-                dead_sources,
-                &frames,
+                &dead,
+                slot_count,
                 &mut out,
             );
         }
@@ -685,11 +708,10 @@ fn sync_shard(
     receivers: &[ReceiverInfo],
     online: &HashMap<Uuid, OnlinePlayer>,
     sources: &[Source],
-    dead_sources: &[(Uuid, usize)],
-    frames: &[Option<SourceFrames>],
+    dead: &[(usize, Arc<[u8]>)],
+    slot_count: usize,
     out: &mut Vec<(Uuid, Arc<[u8]>)>,
 ) {
-    let slot_count = frames.len();
     // Drop offline receivers in O(receivers), not O(players^2). Always: a receiver that left
     // and a new one that joined in the same shard leave the sizes equal, and a stale vector
     // would be read against slots that now belong to other sources.
@@ -702,18 +724,9 @@ fn sync_shard(
             rec_map.resize_with(slot_count, || None);
         }
 
-        for &(dead_sid, dead_slot) in dead_sources {
-            if rec_map[dead_slot].take().is_some() {
-                out.push((
-                    rid,
-                    frame_with(&TrackedWaypoint {
-                        operation: VarInt(1),
-                        uuid: dead_sid,
-                        style: DEFAULT_STYLE.to_owned(),
-                        color: None,
-                        data: WaypointData::Empty,
-                    }),
-                ));
+        for (dead_slot, frame) in dead {
+            if rec_map[*dead_slot].take().is_some() {
+                out.push((rid, Arc::clone(frame)));
             }
         }
 
@@ -727,7 +740,7 @@ fn sync_shard(
             if receiver.unchanged && source.unchanged {
                 continue;
             }
-            let cached = frames.get(source.slot).and_then(Option::as_ref);
+            let cached = source.frames.as_deref();
             let removal = || {
                 cached.map_or_else(
                     || {
@@ -783,9 +796,10 @@ fn sync_shard(
                     }
                 },
             };
-            let frame = cached
-                .and_then(|f| f.frame(op, &data))
-                .unwrap_or_else(|| frame_tracked(op, &source.header, &data));
+            let frame = cached.and_then(|f| f.frame(op, &data)).unwrap_or_else(|| {
+                let header = source_header(source.uuid, &source.style, source.color);
+                frame_tracked(op, &header, &data)
+            });
             out.push((rid, frame));
             let az_dir = match &data {
                 WaypointData::Azimuth(_) => [

@@ -699,15 +699,18 @@ impl Remote {
                 if stack.is_empty() || hashed.item != stack.item || hashed.count != stack.count {
                     return false;
                 }
-                let mut added: Vec<u16> = hashed.added.iter().map(|(id, _)| *id).collect();
-                let mut removed = hashed.removed.clone();
-                added.sort_unstable();
-                removed.sort_unstable();
-                added
-                    .iter()
-                    .copied()
-                    .eq(stack.components.added().map(|(id, _)| id))
-                    && removed.iter().copied().eq(stack.components.removed())
+                let components = &stack.components;
+                if components.added().count() != hashed.added.len()
+                    || components.removed().count() != hashed.removed.len()
+                {
+                    return false;
+                }
+                // Compare ids without allocating: the counts match and the stack's ids are
+                // unique, so membership of every stack id proves the same set.
+                components
+                    .added()
+                    .all(|(id, _)| hashed.added.iter().any(|&(hashed_id, _)| hashed_id == id))
+                    && components.removed().all(|id| hashed.removed.contains(&id))
             }
         }
     }
@@ -821,6 +824,9 @@ pub struct Menu {
     /// Inventory revision the remote slot vector was last synchronized with. Only the plain
     /// inventory menu can use it, because every other menu has container/grid state too.
     inventory_revision: u64,
+    /// Set when a client prediction or an external remote write may disagree with the inventory
+    /// slots, forcing the next check to compare every slot instead of trusting the revision.
+    inventory_remote_dirty: bool,
 }
 
 /// Vanilla `addStandardInventorySlots`: the main inventory rows, then the hotbar.
@@ -923,6 +929,7 @@ impl Menu {
             remote,
             remote_carried: Remote::empty(),
             inventory_revision: u64::MAX,
+            inventory_remote_dirty: false,
         }
     }
 
@@ -3264,6 +3271,7 @@ impl Menu {
             }
         }
         self.remote_carried = Remote::Hashed(carried);
+        self.inventory_remote_dirty = true;
         if stale {
             vec![self.broadcast_full_state(p.inventory)]
         } else {
@@ -3277,19 +3285,29 @@ impl Menu {
     /// crafting grid and result included), its cursor and its data slots, so a tick has nothing
     /// to send. This is the idle player's common state.
     pub fn inventory_in_sync(&self, inventory: &PlayerInventory) -> bool {
-        self.kind == MenuKind::Inventory
-            && self.inventory_revision == inventory.revision()
-            && self.remote_carried.matches(&self.carried)
-            && (0..self.slots.len()).all(|slot| {
-                self.remote
-                    .get(slot)
-                    .is_some_and(|remote| remote.matches(self.slot(inventory, slot)))
-            })
-            && self
+        if self.kind != MenuKind::Inventory
+            || self.inventory_remote_dirty
+            || self.inventory_revision != inventory.revision()
+            || self.remote.len() != self.slots.len()
+            || !self.remote_carried.matches(&self.carried)
+            || !self
                 .data
                 .iter()
                 .enumerate()
                 .all(|(id, value)| self.remote_data.get(id).copied() == Some(*value))
+        {
+            return false;
+        }
+        // Inventory-backed slots cannot drift while the revision is unchanged: every mutation
+        // bumps it, and the revision is recorded only after a diff matched every slot. The
+        // menu's own result and crafting grid are the leading slots and can change without it,
+        // so only those need comparing on an idle tick.
+        let own_slots = 1 + self.grid.len();
+        own_slots <= self.slots.len()
+            && self.remote[..own_slots]
+                .iter()
+                .enumerate()
+                .all(|(slot, remote)| remote.matches(self.slot(inventory, slot)))
     }
 
     pub fn broadcast_changes(&mut self, inventory: &PlayerInventory) -> Vec<Sync> {
@@ -3337,6 +3355,7 @@ impl Menu {
             });
         }
         self.inventory_revision = inventory.revision();
+        self.inventory_remote_dirty = false;
         out
     }
 
@@ -3346,6 +3365,7 @@ impl Menu {
         self.remote = items.iter().cloned().map(Remote::Known).collect();
         self.remote_carried = Remote::Known(self.carried.clone());
         self.inventory_revision = inventory.revision();
+        self.inventory_remote_dirty = false;
         Sync::Content {
             container_id: self.container_id,
             state_id: self.increment_state_id(),
@@ -3360,6 +3380,7 @@ impl Menu {
         if let Some(remote) = self.remote.get_mut(slot) {
             *remote = Remote::Known(stack.clone());
         }
+        self.inventory_remote_dirty = true;
     }
 
     /// Vanilla `AnvilMenu.setItemName`: records the typed name and recomputes the result.
@@ -3425,6 +3446,7 @@ impl Menu {
                 self.remote[slot] = other.remote[from].clone();
             }
         }
+        self.inventory_remote_dirty = true;
     }
 }
 
@@ -3960,5 +3982,112 @@ mod remainder_parity_tests {
         );
         assert_eq!(brewing.container[3].name(), Some("minecraft:glass_bottle"));
         assert_eq!(brewing.container[3].count, 1);
+    }
+
+    #[test]
+    fn synced_inventory_skips_inventory_slots_but_still_detects_grid_and_remote_drift() {
+        let crafter = OneLogPlanksCrafter;
+        let mut inv = PlayerInventory::new();
+        let mut log = ItemStack::from_name("minecraft:oak_log").unwrap();
+        log.count = 2;
+        inv.set(0, log);
+        let mut menu = Menu::inventory();
+        let first = menu.broadcast_changes(&inv);
+        assert!(
+            first
+                .iter()
+                .any(|sync| matches!(sync, Sync::Slot { slot: 36, .. })),
+            "the first broadcast sends the hotbar stack"
+        );
+        assert!(menu.inventory_in_sync(&inv));
+        assert!(
+            menu.broadcast_changes(&inv).is_empty(),
+            "idle tick is silent"
+        );
+
+        // A grid-only change does not touch the inventory revision; the idle fast path must
+        // still notice it and send the recomputed result.
+        menu.set_slot(
+            &mut inv,
+            &crafter,
+            3,
+            ItemStack::from_name("minecraft:oak_log").unwrap(),
+        );
+        assert!(!menu.inventory_in_sync(&inv));
+        let out = menu.broadcast_changes(&inv);
+        assert!(
+            out.iter().any(|sync| matches!(
+                sync,
+                Sync::Slot { slot: 0, item, .. }
+                    if item.name() == Some("minecraft:oak_planks") && item.count == 4
+            )),
+            "the grid change must broadcast the result: {out:?}"
+        );
+        assert!(menu.inventory_in_sync(&inv));
+
+        // A remote slot written from a prediction is not trusted on the revision alone: the
+        // next check compares every slot and corrects a wrong prediction.
+        let wrong = ItemStack::from_name("minecraft:dirt").unwrap();
+        menu.set_remote_slot(9, &wrong);
+        assert!(!menu.inventory_in_sync(&inv));
+        let out = menu.broadcast_changes(&inv);
+        assert!(
+            out.iter()
+                .any(|sync| matches!(sync, Sync::Slot { slot: 9, item, .. } if item.is_empty())),
+            "the wrong prediction must be corrected: {out:?}"
+        );
+        assert!(menu.inventory_in_sync(&inv));
+    }
+
+    #[test]
+    fn hashed_remote_matches_ignores_order_and_rejects_extra_ids() {
+        let mut stack = ItemStack::from_name("minecraft:oak_log").unwrap();
+        stack
+            .components
+            .insert(ids::MAX_STACK_SIZE, Component::MaxStackSize(16));
+        stack
+            .components
+            .insert(ids::MAX_DAMAGE, Component::MaxDamage(100));
+        stack.components.remove(ids::CUSTOM_NAME);
+        let added_ids: Vec<u16> = stack.components.added().map(|(id, _)| id).collect();
+        assert_eq!(added_ids.len(), 2);
+        let mut added: Vec<(u16, i32)> = added_ids.iter().rev().map(|&id| (id, 7)).collect();
+        let removed = vec![ids::CUSTOM_NAME];
+        let hashed = HashedSlot {
+            item: stack.item,
+            count: stack.count,
+            added: added.clone(),
+            removed: removed.clone(),
+        };
+        assert!(Remote::Hashed(Some(hashed)).matches(&stack));
+        // Re-ordered lists still name the same components.
+        added.sort_unstable_by_key(|&(id, _)| id);
+        let reordered = HashedSlot {
+            item: stack.item,
+            count: stack.count,
+            added,
+            removed: removed.clone(),
+        };
+        assert!(Remote::Hashed(Some(reordered)).matches(&stack));
+        // A duplicated id cannot match with the same list length.
+        let mut duplicated_stack = ItemStack::from_name("minecraft:oak_log").unwrap();
+        duplicated_stack
+            .components
+            .insert(ids::MAX_STACK_SIZE, Component::MaxStackSize(16));
+        let duplicate = HashedSlot {
+            item: duplicated_stack.item,
+            count: duplicated_stack.count,
+            added: vec![(ids::MAX_STACK_SIZE, 1), (ids::MAX_STACK_SIZE, 1)],
+            removed: Vec::new(),
+        };
+        assert!(!Remote::Hashed(Some(duplicate)).matches(&duplicated_stack));
+        // Missing or extra remove ids are rejected too.
+        let extra_removed = HashedSlot {
+            item: stack.item,
+            count: stack.count,
+            added: added_ids.iter().map(|&id| (id, 0)).collect(),
+            removed: vec![ids::CUSTOM_NAME, ids::MAX_STACK_SIZE],
+        };
+        assert!(!Remote::Hashed(Some(extra_removed)).matches(&stack));
     }
 }
