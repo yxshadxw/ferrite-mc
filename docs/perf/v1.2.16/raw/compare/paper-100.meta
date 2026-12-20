@@ -1,0 +1,11 @@
+server=paper
+bots=100
+status=ok
+boot_s=11.07
+wall_s=42.84
+ticks_before=4324
+ticks_after=15675
+clk_tck=100
+rss_ready_kb=1482708
+rss_peak_kb=1702380
+exit_code=0
