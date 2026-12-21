@@ -2,11 +2,14 @@
 
 Release date: 2026-12-21.
 
-This is a focused tick-path follow-up to 1.2.18. It shrinks and speeds up the random-tick
+This is a tick-path follow-up to 1.2.18. It shrinks and speeds up the random-tick
 action lookup, removes unnecessary per-entity viewer bitset scans in the tracker, makes
 partial-visibility entity broadcasts copy whole 64-viewer words, and adds idle fast paths
-around player effects. No gameplay or worldgen parity behavior is changed and the full
-workspace test suite passes.
+around player effects. It also includes the v1.2.18 tick-path work: single-pass player
+roster scans, cached or skipped per-player work, reduced spawn/census work, sparse
+falling-block iteration, faster entity-tracking range checks and recipe-unlock biome
+tables. No gameplay or worldgen parity behavior is changed and the full workspace test
+suite passes.
 
 ## Performance changes
 
@@ -24,61 +27,52 @@ workspace test suite passes.
 - **Player effects:** `tick_effects` skips the effects tick entirely when no effects are
   active, `ActiveEffects::tick` returns early for an empty store, and the survival tick
   reads the four effect flags through one emptiness check.
+- **Included from 1.2.18:** single-pass region player roster scans, cached or skipped
+  per-player work, reduced spawn/census work, sparse falling-block iteration, faster
+  entity-tracking range checks and recipe-unlock biome tables. See the
+  [v1.2.18 release notes](release-notes-v1.2.18.md).
 
-## Benchmarks (release LTO, short A/B)
+## Benchmarks (release LTO, full rerun on 2026-12-21)
 
-No new full 13-scenario matrix, worldgen scaling, terrain run or external server comparison
-was performed for 1.2.19. The latest full report remains the
-[v1.2.17 performance report](perf/v1.2.17/README.md).
+The full v1.2.19 suite was rerun on the shipped `--release` profile (`lto = "fat"`,
+`codegen-units = 1`) on the same shared 12-vCPU Xeon 8358 host; no earlier release values
+are carried into these results. Full tables, raw logs and charts are in the
+[v1.2.19 performance report](perf/v1.2.19/README.md).
 
-The table below is a short release-LTO alternating A/B on 800 bots (fixture world, server
-and client view 10, 6 s workload, 2 runs each, shared 12-vCPU host, no load isolation):
-v1.2.18 (`/tmp/ferrite-bench-v1218`) against v1.2.19, base then new in each repeat.
+| Workload | **v1.2.19 measurement** | Notes |
+|---|---:|---|
+| 13-scenario bot matrix (27 runs, bots wait for the full join storm before walking) | **7.32 ms avg / 11.73 ms p99** at 800 bots/view 10 | max 29.6 ms, 0 ticks > 50 ms, 867.7 MiB peak RSS; 1,000 bots/view 2: 4.34 ms / 8.92 ms, 885 MiB; join p99 9.6 ms (800/view 10) and 7.2 ms (1,000/view 2); medians of 2 runs (3 for 800/view 10); 1-minute load at run start 0.74–10.02 |
+| `worldgen_bench` Overworld, 1 / 12 threads | **99.9 / 611.7 cps** | 6.12× at 12T, 51.0% efficiency; 1–12 thread scaling in the report |
+| `worldgen_bench` Nether / End at 12 threads | **872.5 / 3,920.2 cps** | 1T/4T/12T: Nether 142.0 / 551.5 / 872.5; End 623.4 / 2,464.7 / 3,920.2 |
+| `terrain_bench` (64 chunks, best of 5) | **median 1.470 ms/ch** | 5 runs 1.466–1.481 ms/ch; hash `7f1092f91dd440a0` |
+| `worldgen_hash` (8 seed/origin configs) | **md5 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`** | matches the pinned multi-seed checksum table |
+| Same-host external comparison, 100 bots | **4.77 ms join p50, 459 MiB peak RSS** | Paper 2,044 ms / 1,626 MiB, Folia 5,327 ms / 1,576 MiB, Purpur 2,213 ms / 1,702 MiB, Leaf 2,098 ms / 1,641 MiB |
+| Same-host external comparison, 400 bots | **9.43 ms join p50, 703 MiB peak RSS** | Paper 9,871 ms / 2,681 MiB, Purpur 11,449 ms / 2,905 MiB, Leaf 8,421 ms / 3,209 MiB; Folia failed the join phase (300 s barrier, 0 joined) |
 
-| Workload | v1.2.18 | **v1.2.19** |
-|---|---:|---:|
-| Standing still · avg tick | 7.106 ms (7.139 / 7.072) | **6.869 ms** (6.906 / 6.832) |
-| Standing still · p50 / p90 | 6.924 / 8.688 ms | **6.743 / 8.378 ms** |
-| Standing still · p99 / p99.9 | 9.941 / 10.180 ms | **9.578 / 9.712 ms** |
-| Standing still · join p99 | 23.08 ms (18.80 / 27.37) | 16.58 ms (16.70 / 16.46) |
-| Standing still · peak RSS | 757.6 MiB | 763.2 MiB |
-| Walking · avg tick | 8.131 ms (8.283 / 7.979) | **7.905 ms** (7.797 / 8.012) |
-| Walking · p50 / p90 | 7.417 / 10.014 ms | **7.155 / 9.602 ms** |
-| Walking · p99 / p99.9 | 13.773 / 25.575 ms | 14.404 / 19.946 ms |
-| Walking · join p99 | 14.21 ms | 17.87 ms |
-| Walking · ticks > 50 ms per run | 0 / 0 | 0 / 0 |
-| Walking · peak RSS | 825.3 MiB | 863.5 MiB |
-
-The standing-still improvement repeats in both runs (average, p50, p90, p99 and p99.9 all
-lower). The walking average and p50 improve, but the second new run (8.012 ms) overlaps the
-second base run (7.979 ms), walking p99 was higher in both v1.2.19 runs, and walking join
-p99 was higher as well; those tails are not claimed as improved. Peak RSS moved by +0.7%
-(still) and +4.6% (walk) in these short shared-host samples and is not claimed as either a
-regression or an improvement. The walking p99.9 reduction is driven by one high base run
-(36.725 ms vs 14.425 ms).
-
-Per-call stage timings from the same runs (mean of the two runs, built-in region profiler)
-show where the targeted paths moved:
-
-| Stage (per tick) | Still v1.2.18 → v1.2.19 | Walk v1.2.18 → v1.2.19 |
-|---|---:|---:|
-| Whole region tick | 6.756 → 6.313 ms (-6.6%) | 7.012 → 6.858 ms (-2.2%) |
-| Tracker core | 2.021 → 1.946 ms (-3.7%) | 1.866 → 1.893 ms (+1.4%) |
-| Players | 0.633 → 0.585 ms (-7.6%) | 1.033 → 1.010 ms (-2.2%) |
-| Random ticks | 0.949 → 0.922 ms (-2.8%) | 0.941 → 0.929 ms (-1.3%) |
-| Global entity tracking | 0.860 → 0.789 ms (-8.2%) | 0.801 → 0.852 ms (+6.4%) |
-
-The global-tracking, gravity, falling and mob-AI stages were not changed in this release;
-their per-run swings on the shared host are shown in the perf note as context, not claimed
-as effects of this change.
+Compared with the v1.2.17 full rerun, the 800/view 10 median average fell from 7.83 to
+7.32 ms (-6.6%) and p99 from 14.50 to 11.73 ms (-19.1%); 1,000/view 2 was 4.46 → 4.34 ms
+(-2.8%) with p99 9.54 → 8.92 ms (-6.4%); 200/view 16 was 5.03 → 4.75 ms (-5.6%) with p99
+9.03 → 9.09 ms (+0.7%). Not every scenario moved down: 800/view 6 was 5.48 → 5.56 ms
+(+1.5%) and p99 10.77 → 12.05 ms (+12.0%). Worldgen and terrain are slightly lower than
+v1.2.17 (99.9 vs 101.3 cps at 1T, 611.7 vs 614.0 at 12T, terrain 1.470 vs 1.456 ms/ch) on
+the shared host; worldgen files were not modified and the terrain hash is unchanged. The
+external comparison is one fresh run per load point: Ferrite 100-bot join p50 is
+essentially unchanged (4.81 → 4.77 ms) while 400-bot join p50 and peak RSS are higher than
+v1.2.17 (8.68 → 9.43 ms, 658 → 703 MiB); no external-comparison improvement is claimed.
+The tick matrix and worldgen scaling are medians of repeated runs on a shared host whose
+1-minute load at run start ranged 0.74–10.02; read them with that caveat.
 
 ## Verification
 
 - `cargo fmt --all -- --check` — pass
 - `cargo clippy --workspace --all-targets -- -D warnings` — pass
 - `cargo test --workspace` — **3,297 passed, 0 failed, 16 ignored** (118 test suites)
-- `cargo build --release -p ferrite-server -p ferrite-bench` — pass (5 min 16 s)
-- Pinned checksum and parity tests in the workspace suite passed; worldgen files are untouched.
+- `cargo build --release -p ferrite-server -p ferrite-bench` and release example
+  binaries (`worldgen_bench`, `worldgen_hash`, `terrain_bench`) — pass
+- Pinned checksum and parity tests in the workspace suite passed; worldgen files are
+  untouched. The full release-LTO matrix, worldgen scaling, terrain runs and same-host
+  external comparison were rerun on 2026-12-21 and are recorded in the
+  [v1.2.19 performance report](perf/v1.2.19/README.md).
 
-See the [v1.2.19 performance note](perf/v1.2.19/README.md) and the latest full report,
-[v1.2.17](perf/v1.2.17/README.md), for measurements.
+See the [v1.2.19 performance report](perf/v1.2.19/README.md) for benchmark details, raw
+logs and charts.

@@ -1,0 +1,306 @@
+[11:29:48 INFO] loaded server configuration config=/home/ubuntu/orca/workspaces/ferrite-mc/main/.depot/compare-v1.2.19/ferrite/ferrite.toml
+[11:29:48 WARN] server icon not found; continuing without a favicon path=server-icon.png
+[11:29:48 INFO] Ferrite listener started address=127.0.0.1:25650 online_mode=false view_distance=8 storage=Fworld compression=Auto threads=None
+[11:29:48 INFO] using pure-Rust parallel world generator seed=0 simd=x86_64 AVX2 (runtime-dispatched SIMD active)
+[11:29:49 INFO] connection closed peer=127.0.0.1:55894 error=connection closed
+[11:29:51 INFO] entering play name=Bot0 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=ee2337bd-ef1b-3585-94ad-53fcd1977dd2
+[11:29:51 INFO] entering play name=Bot1 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot2 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=51a4b33d-8b80-3bde-806f-de4086b03058
+[11:29:51 INFO] entering play name=Bot3 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=73f370b4-497b-347a-a6bb-50d07eb88947
+[11:29:51 INFO] entering play name=Bot4 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=16beaa94-ff1b-37a7-8afb-c22dcb8c16d1
+[11:29:51 INFO] player joined uuid=c760baae-cdc1-3595-98d0-c7a6e074d851
+[11:29:51 INFO] entering play name=Bot5 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=957bd75a-2799-3660-aa34-d1833e9c00b3
+[11:29:51 INFO] entering play name=Bot6 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=88f0f096-1002-3386-8cc0-5371a30bd66f
+[11:29:51 INFO] entering play name=Bot7 address=Some(127.0.0.1)
+[11:29:51 INFO] loaded crafting recipes recipes=1763
+[11:29:51 INFO] player joined uuid=9aa06467-c242-3704-9d28-2b9ef52e9d26
+[11:29:51 INFO] entering play name=Bot8 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=a2aded80-15d4-38c5-8a6f-e532eedf9bde
+[11:29:51 INFO] entering play name=Bot9 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=84789adf-47f8-367c-b639-0544ccf93ad2
+[11:29:51 INFO] entering play name=Bot10 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=dd0e24e4-744e-3f4c-97dc-32ceefa9fdd7
+[11:29:51 INFO] entering play name=Bot11 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=1197a1e1-1f22-395d-ae93-9836bfcec466
+[11:29:51 INFO] entering play name=Bot12 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=d1b6b006-dda2-300d-82c6-b45b3c57f0d4
+[11:29:51 INFO] entering play name=Bot13 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=0685a1bc-d22d-3055-b860-88b198c1a2c2
+[11:29:51 INFO] entering play name=Bot14 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=611d3f14-4877-3dbb-8d40-ab6a074c914d
+[11:29:51 INFO] entering play name=Bot15 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot16 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=8760a068-783d-3a3f-9b76-d3d4e0d6745e
+[11:29:51 INFO] player joined uuid=ef73d3ac-37cd-3dd5-8cfc-4dbbd1edd821
+[11:29:51 INFO] entering play name=Bot17 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=3ef33022-674b-3084-a65c-2c10160c0032
+[11:29:51 INFO] entering play name=Bot18 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=c8c9bfd6-8b01-3923-952e-74536f6e7be2
+[11:29:51 INFO] entering play name=Bot19 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot20 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=d2bb8e6b-93cc-3625-a4fd-9447af52a436
+[11:29:51 INFO] player joined uuid=95d3d273-86a4-3189-a5ea-5db62fc595c7
+[11:29:51 INFO] entering play name=Bot21 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=b7ccb05e-738a-32e8-9eb0-8b3b7f3b8024
+[11:29:51 INFO] entering play name=Bot22 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=c191f968-26fc-3ffb-92b3-1ba1749a805d
+[11:29:51 INFO] entering play name=Bot23 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot24 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=4bed3014-3d38-3d24-b552-e7e0414f54a5
+[11:29:51 INFO] player joined uuid=213529b1-842e-387b-844b-0ceb4da44fa6
+[11:29:51 INFO] entering play name=Bot25 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=e531232d-50da-3758-b66a-f8d7ccea92c2
+[11:29:51 INFO] entering play name=Bot26 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=49569e3b-2b5f-30a7-9e0a-7f0d26686e86
+[11:29:51 INFO] entering play name=Bot27 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=8c8969e2-2f04-313c-9e5d-073809d5ec24
+[11:29:51 INFO] entering play name=Bot28 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=6d1e9b08-0897-3d82-ba6a-c9e699b3da8d
+[11:29:51 INFO] entering play name=Bot29 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=2ad22741-6ec0-3ba2-aa1d-14b62fc4daa1
+[11:29:51 INFO] entering play name=Bot30 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot31 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=a3e2f10f-84f1-3a52-b890-4b6fb146dc3b
+[11:29:51 INFO] player joined uuid=8eb19bfd-e68e-35a8-801c-c27a82f0b745
+[11:29:51 INFO] entering play name=Bot32 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=82621a37-d95f-316b-9d7c-1856fbdfdb69
+[11:29:51 INFO] entering play name=Bot33 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=9af54f45-75e8-3832-9159-c58dda2a086f
+[11:29:51 INFO] entering play name=Bot34 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=a919da3c-7eae-3f1e-8cdf-fd6735579788
+[11:29:51 INFO] entering play name=Bot35 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot37 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot36 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=48d28f71-031b-3df7-8c44-8e3d99e68f35
+[11:29:51 INFO] player joined uuid=46257f64-e88c-3c3f-98f5-ce5bb158fc41
+[11:29:51 INFO] player joined uuid=3f91aea2-4986-3101-96ed-1fec5b798cbb
+[11:29:51 INFO] entering play name=Bot38 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=06d39180-b01b-3935-92db-6e077d3f23f7
+[11:29:51 INFO] entering play name=Bot39 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot40 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot41 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot42 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=466315ed-f2e1-30e2-9e4c-797d844d733c
+[11:29:51 INFO] player joined uuid=e6433613-18be-3660-add1-1006fe71dd15
+[11:29:51 INFO] player joined uuid=157b7deb-d01a-3c71-bf23-6aac9f599ee4
+[11:29:51 INFO] player joined uuid=65144518-66c8-3344-aff9-4c6ab4f183c2
+[11:29:51 INFO] entering play name=Bot43 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=e5ce7fa8-0627-3864-8c4f-aaa03af25094
+[11:29:51 INFO] entering play name=Bot44 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot45 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=a06cb4f4-2263-3936-b61f-600ee5a8ffaf
+[11:29:51 INFO] player joined uuid=3a874029-86d9-358f-8860-712e1bbc1a0f
+[11:29:51 INFO] entering play name=Bot46 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=07248cf9-b0f5-31a5-b4e2-2b6bce1cfe33
+[11:29:51 INFO] entering play name=Bot47 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=1ec7eee3-883c-310d-af2a-ed22731121b5
+[11:29:51 INFO] entering play name=Bot48 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=88461141-a850-3588-8b4e-61681c124f5f
+[11:29:51 INFO] entering play name=Bot49 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=cc99f2bb-8c71-3323-8d3d-290e2a2fc8a8
+[11:29:51 INFO] entering play name=Bot50 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=f3c57ce0-d710-3b16-ae15-de6580b9477f
+[11:29:51 INFO] entering play name=Bot51 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=95dcc0c1-cd91-3d1a-a510-1fbd285c7f32
+[11:29:51 INFO] entering play name=Bot52 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=b9fd63f9-b648-30c7-9048-00e66f5c8b8c
+[11:29:51 INFO] entering play name=Bot53 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=d33bcc6b-0217-39e5-929e-33a5b67be642
+[11:29:51 INFO] entering play name=Bot54 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=6426de2f-03e4-3d37-b801-2ff0cbb07240
+[11:29:51 INFO] entering play name=Bot55 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot56 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot57 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=791fa2a4-6d1b-326c-9e19-b81c030915ac
+[11:29:51 INFO] player joined uuid=fc28034d-3802-3dc7-b0d4-87d02b46c9a9
+[11:29:51 INFO] player joined uuid=8a9142b1-b9a0-321d-b519-48b8306ac759
+[11:29:51 INFO] entering play name=Bot58 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=276481dc-6fc0-3b11-a636-c898ab4fa1e2
+[11:29:51 INFO] entering play name=Bot59 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=c3266127-5720-347b-b955-e92b734fc805
+[11:29:51 INFO] entering play name=Bot60 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=89485a5f-c947-3cb6-ab6f-3fa6b18acf65
+[11:29:51 INFO] entering play name=Bot61 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=0c3758fd-498d-341d-a10f-26d543b642f8
+[11:29:51 INFO] entering play name=Bot62 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=965f694b-dd01-3238-b32d-db380e1a2540
+[11:29:51 INFO] entering play name=Bot63 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=4a2ec1ed-ba52-3ff3-8b0a-0ac430811ee9
+[11:29:51 INFO] entering play name=Bot64 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=b3e20521-9235-396c-8988-463a63c8a637
+[11:29:51 INFO] entering play name=Bot65 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=a20d7dda-5128-30de-8c70-834af698d790
+[11:29:51 INFO] entering play name=Bot66 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=f7b2a7ca-0177-3337-bc8b-c1da4dd7b24d
+[11:29:51 INFO] entering play name=Bot67 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=c1704215-d86b-3598-a165-37db547771d3
+[11:29:51 INFO] entering play name=Bot68 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot70 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot69 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot71 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot72 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=427aedbc-3c47-36d0-9424-9f03c1fb5324
+[11:29:51 INFO] player joined uuid=1fb3078a-de4d-3ee6-b900-354c8365c17a
+[11:29:51 INFO] player joined uuid=f42725c8-db5b-38f2-8ac7-9c99f51a709a
+[11:29:51 INFO] player joined uuid=62adbc57-eda5-3e5e-b6d2-6f733f087592
+[11:29:51 INFO] player joined uuid=6922d170-22a7-39f7-a8f6-d97250474c02
+[11:29:51 INFO] entering play name=Bot73 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=dca9bee8-7973-30d6-a91c-099c25680577
+[11:29:51 INFO] entering play name=Bot74 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=c7adf7d1-6c4b-354a-b128-dee7e8c3ae02
+[11:29:51 INFO] entering play name=Bot75 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot77 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=f4a749dc-1aec-32c0-a84b-88f36d5f5ae2
+[11:29:51 INFO] entering play name=Bot76 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=1f99c37f-59c5-33b6-93bf-a3eda5cae819
+[11:29:51 INFO] player joined uuid=eafeea39-5257-3d21-a142-1383ae9aac8e
+[11:29:51 INFO] entering play name=Bot78 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=2b2efe30-ea3c-3cc6-b140-283c179e2937
+[11:29:51 INFO] entering play name=Bot79 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=573a6a59-e87c-3215-85a5-9d3d9f33e686
+[11:29:51 INFO] entering play name=Bot80 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=1bc4dbb0-ea23-30e4-87f7-8813f279fdf3
+[11:29:51 INFO] entering play name=Bot81 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=0144ac32-0b17-372e-8d31-9f6343f30b69
+[11:29:51 INFO] entering play name=Bot82 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=017cd439-7c52-3267-b10f-1857cc851207
+[11:29:51 INFO] entering play name=Bot83 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=53a55e58-0072-3e34-8e97-5ed77dc08ee1
+[11:29:51 INFO] entering play name=Bot84 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=7cefe449-0918-3b44-af80-062ca770f226
+[11:29:51 INFO] entering play name=Bot85 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=4ffacc43-f83d-3d4e-9188-b09b8f575e80
+[11:29:51 INFO] entering play name=Bot86 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=4e377799-9db3-351e-868a-7ba9e6c36b83
+[11:29:51 INFO] entering play name=Bot87 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot88 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=d741d244-713e-3067-8e10-ce9e139abecf
+[11:29:51 INFO] player joined uuid=4112f704-5c9f-3918-be78-12ff271d4953
+[11:29:51 INFO] entering play name=Bot89 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot90 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=7b5b5b5b-e130-3814-930e-686864293ddd
+[11:29:51 INFO] player joined uuid=e357d29c-8ffb-356d-a606-8edd58ef4146
+[11:29:51 INFO] entering play name=Bot91 address=Some(127.0.0.1)
+[11:29:51 INFO] entering play name=Bot92 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=60ca0979-f61c-3d03-beef-4447fd96adf8
+[11:29:51 INFO] player joined uuid=c1792362-fbcc-30af-8d27-ed6ad5809dbc
+[11:29:51 INFO] entering play name=Bot93 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=f0531ed4-8ec5-3dd9-b794-2f6d887b3907
+[11:29:51 INFO] entering play name=Bot94 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=cc068fff-4415-34b9-b129-51d26b82270b
+[11:29:51 INFO] entering play name=Bot95 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=f43be5d3-d050-3438-b399-a16a3e5bd4de
+[11:29:51 INFO] entering play name=Bot96 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=768d6d90-7c6d-3544-80ce-88e2ccf6c8cd
+[11:29:51 INFO] entering play name=Bot97 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=620b3ac8-3e21-3c7a-a28b-64db928023f9
+[11:29:51 INFO] entering play name=Bot98 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=9ea716ac-5eae-3381-a2ff-bb08d8efecfe
+[11:29:51 INFO] entering play name=Bot99 address=Some(127.0.0.1)
+[11:29:51 INFO] player joined uuid=53ec36c0-4db9-37fc-a326-e9bc9e3ef20c
+[11:30:31 INFO] connection closed peer=127.0.0.1:56778 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56796 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56736 error=Connection reset by peer (os error 104)
+[11:30:31 INFO] connection closed peer=127.0.0.1:56792 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56326 error=Connection reset by peer (os error 104)
+[11:30:31 INFO] connection closed peer=127.0.0.1:56454 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56122 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56276 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56370 error=Connection reset by peer (os error 104)
+[11:30:31 INFO] connection closed peer=127.0.0.1:55900 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56574 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56478 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56118 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56358 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56492 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56258 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56612 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55998 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56404 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56282 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55914 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56086 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55956 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56354 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55938 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56536 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56024 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56598 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56704 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56506 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56600 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56470 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56374 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56408 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56678 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56056 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56310 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56614 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56384 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56702 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56518 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56730 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56346 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56150 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56748 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56762 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56014 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56196 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55902 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55944 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56720 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56418 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56304 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55962 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55928 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56434 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56546 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56430 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56604 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56166 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56084 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56524 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56572 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56044 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56206 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56544 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56638 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56334 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56138 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55978 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56590 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56080 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:55988 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56624 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56668 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56652 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56682 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56692 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56184 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56216 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56130 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56170 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56396 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56110 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56728 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56262 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56066 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56266 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56028 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56232 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56188 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56292 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56248 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56280 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56102 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56496 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56556 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56314 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56300 error=connection closed
+[11:30:31 INFO] connection closed peer=127.0.0.1:56450 error=connection closed
