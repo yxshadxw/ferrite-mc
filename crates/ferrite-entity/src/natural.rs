@@ -255,6 +255,7 @@ impl SpawnState {
         players: &[Vec3],
         by_chunk: &ferrite_math::fx::FxMap<(i32, i32), [usize; 7]>,
     ) {
+        self.local.clear();
         self.local.resize(players.len(), [0; 7]);
         let (mut min_x, mut max_x, mut min_z, mut max_z) = (
             f64::INFINITY,
@@ -262,16 +263,41 @@ impl SpawnState {
             f64::INFINITY,
             f64::NEG_INFINITY,
         );
+        let first = players.first().copied();
+        let mut same_xz = first.is_some();
         for p in players {
             min_x = min_x.min(p.x);
             max_x = max_x.max(p.x);
             min_z = min_z.min(p.z);
             max_z = max_z.max(p.z);
+            if let Some(first) = first {
+                same_xz &= p.x.to_bits() == first.x.to_bits() && p.z.to_bits() == first.z.to_bits();
+            }
         }
         self.p_min_x = min_x;
         self.p_max_x = max_x;
         self.p_min_z = min_z;
         self.p_max_z = max_z;
+        // Players standing on the same XZ (common at a spawn point) have identical local mob
+        // counts. Count each distinct position once, then copy the totals to every player. A
+        // roster where everyone shares one XZ skips the position map entirely.
+        let (unique_players, player_slot): (Vec<Vec3>, Option<Vec<usize>>) = if same_xz {
+            (first.into_iter().collect(), None)
+        } else {
+            let mut unique_players: Vec<Vec3> = Vec::with_capacity(players.len());
+            let mut player_slot = Vec::with_capacity(players.len());
+            let mut slots_by_pos: ferrite_math::fx::FxMap<(u64, u64), usize> = Default::default();
+            for &player in players {
+                let key = (player.x.to_bits(), player.z.to_bits());
+                let slot = *slots_by_pos.entry(key).or_insert_with(|| {
+                    unique_players.push(player);
+                    unique_players.len() - 1
+                });
+                player_slot.push(slot);
+            }
+            (unique_players, Some(player_slot))
+        };
+        let mut unique_local = vec![[0usize; 7]; unique_players.len()];
         let mut all_counts = [0usize; 7];
         for (&(cx, cz), counts) in by_chunk {
             let chunk_x = f64::from(cx * 16 + 8);
@@ -301,7 +327,7 @@ impl SpawnState {
                 }
                 continue;
             }
-            for (player, local_counts) in players.iter().zip(self.local.iter_mut()) {
+            for (player, local_counts) in unique_players.iter().zip(unique_local.iter_mut()) {
                 let dx = player.x - chunk_x;
                 let dz = player.z - chunk_z;
                 if dx * dx + dz * dz < CLOSE_ENOUGH_SQ {
@@ -312,20 +338,36 @@ impl SpawnState {
             }
         }
         let has_all = all_counts.iter().any(|&c| c > 0);
-        for (pi, local_counts) in self.local.iter_mut().enumerate() {
-            if has_all {
+        if has_all {
+            for counts in &mut unique_local {
                 for ci in 0..7 {
-                    local_counts[ci] += all_counts[ci];
-                }
-            }
-            for cat in Category::ALL {
-                let ci = cat.index();
-                if local_counts[ci] >= cat.cap() {
-                    self.capped[ci].push(pi);
+                    counts[ci] += all_counts[ci];
                 }
             }
         }
         let n = players.len();
+        if let Some(player_slot) = player_slot {
+            for (pi, slot) in player_slot.iter().enumerate() {
+                let local_counts = unique_local[*slot];
+                self.local[pi] = local_counts;
+                for cat in Category::ALL {
+                    let ci = cat.index();
+                    if local_counts[ci] >= cat.cap() {
+                        self.capped[ci].push(pi);
+                    }
+                }
+            }
+        } else if let Some(&local_counts) = unique_local.first() {
+            self.local.fill(local_counts);
+            for cat in Category::ALL {
+                let ci = cat.index();
+                if local_counts[ci] >= cat.cap() {
+                    let capped = &mut self.capped[ci];
+                    capped.reserve(n);
+                    capped.extend(0..n);
+                }
+            }
+        }
         for ci in 0..7 {
             self.all_capped[ci] = n > 0 && self.capped[ci].len() == n;
         }
@@ -1123,6 +1165,12 @@ struct PlayerCells {
     h: i32,
     head: Vec<u32>,
     next: Vec<u32>,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_z: f64,
+    max_z: f64,
 }
 
 impl PlayerCells {
@@ -1134,6 +1182,11 @@ impl PlayerCells {
         let mut max_cx = i32::MIN;
         let mut min_cz = i32::MAX;
         let mut max_cz = i32::MIN;
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+        let first = players[0];
+        let mut all_same = true;
         for p in players {
             let cx = (p.x.floor() as i32) >> 4;
             let cz = (p.z.floor() as i32) >> 4;
@@ -1141,6 +1194,15 @@ impl PlayerCells {
             max_cx = max_cx.max(cx);
             min_cz = min_cz.min(cz);
             max_cz = max_cz.max(cz);
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+            min_z = min_z.min(p.z);
+            max_z = max_z.max(p.z);
+            all_same &= p.x.to_bits() == first.x.to_bits()
+                && p.y.to_bits() == first.y.to_bits()
+                && p.z.to_bits() == first.z.to_bits();
         }
         let w = i64::from(max_cx - min_cx) + 1;
         let h = i64::from(max_cz - min_cz) + 1;
@@ -1149,12 +1211,27 @@ impl PlayerCells {
         }
         let mut head = vec![u32::MAX; (w * h) as usize];
         let mut next = vec![u32::MAX; players.len()];
-        for (i, p) in players.iter().enumerate() {
-            let cx = (p.x.floor() as i32) >> 4;
-            let cz = (p.z.floor() as i32) >> 4;
+        // Exact duplicate positions add nothing to a boolean distance test; link only one
+        // representative per distinct position so stacked players do not multiply every scan.
+        // When every player shares one position, link the first and skip the position map.
+        if all_same {
+            let cx = (first.x.floor() as i32) >> 4;
+            let cz = (first.z.floor() as i32) >> 4;
             let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
-            next[i] = head[cell];
-            head[cell] = i as u32;
+            head[cell] = 0;
+        } else {
+            let mut unique: ferrite_math::fx::FxMap<(u64, u64, u64), usize> = Default::default();
+            for (i, p) in players.iter().enumerate() {
+                let key = (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());
+                if *unique.entry(key).or_insert(i) != i {
+                    continue;
+                }
+                let cx = (p.x.floor() as i32) >> 4;
+                let cz = (p.z.floor() as i32) >> 4;
+                let cell = ((cz - min_cz) as usize) * (w as usize) + (cx - min_cx) as usize;
+                next[i] = head[cell];
+                head[cell] = i as u32;
+            }
         }
         Some(Self {
             min_cx,
@@ -1163,6 +1240,12 @@ impl PlayerCells {
             h: h as i32,
             head,
             next,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            min_z,
+            max_z,
         })
     }
 
@@ -1177,6 +1260,14 @@ impl PlayerCells {
         limit: f64,
         radius_chunks: i32,
     ) -> bool {
+        // Exact distance from the query point to the players' bounding box is a lower bound on
+        // the distance to any player, so distant queries skip the chunk-cell walk entirely.
+        let dx = (self.min_x - x).max(x - self.max_x).max(0.0);
+        let dy = (self.min_y - y).max(y - self.max_y).max(0.0);
+        let dz = (self.min_z - z).max(z - self.max_z).max(0.0);
+        if dx * dx + dy * dy + dz * dz > limit {
+            return false;
+        }
         let cx = (x.floor() as i32) >> 4;
         let cz = (z.floor() as i32) >> 4;
         let min_gx = (cx - radius_chunks - self.min_cx).max(0);

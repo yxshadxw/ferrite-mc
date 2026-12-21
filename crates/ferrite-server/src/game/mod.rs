@@ -4757,31 +4757,75 @@ async fn run(
                      scan_tick = scan_tick.wrapping_add(1);
                      if scan_tick.is_multiple_of(20) && recipe_unlock::ready() {
                          for (_, mailbox, _) in mailboxes.values() { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::ScanInventory); }
+                         // Compare the scan snapshots outside the game-state lock and carry only
+                         // changed players into it. A player with nothing in either hand is
+                         // omitted from these maps by the region, so the idle case keeps the
+                         // lock for a handful of advancement lookups instead of running every
+                         // recipe rule for hundreds of empty inventories.
                          let held = recipe_unlock::HELD.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                         let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                         let tick_criteria = recipe_unlock::criteria_for_tick();
                          let effects = recipe_unlock::EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                         let tick_criteria = recipe_unlock::criteria_for_tick();
+                         let mut pending: Vec<(Uuid, Option<std::collections::BTreeSet<String>>, Vec<recipe_unlock::EffectFact>)> = Vec::new();
+                         for uuid in online.keys() {
+                             let scanned = held.get(uuid);
+                             let items = match scanned {
+                                 Some(current) if !current.is_empty() => {
+                                     (last_held.get(uuid) != Some(current)).then(|| current.clone())
+                                 }
+                                 // The last held item is gone: run the recipe-unlocked chain once
+                                 // against the now empty set if this player ever had items.
+                                 Some(_) => last_held.get(uuid).map(|_| std::collections::BTreeSet::new()),
+                                 None => None,
+                             };
+                             if let Some(items) = &items {
+                                 if items.is_empty() {
+                                     last_held.remove(uuid);
+                                 } else {
+                                     last_held.insert(*uuid, items.clone());
+                                 }
+                             }
+                             let active = effects.get(uuid).filter(|active| !active.is_empty()).cloned();
+                             if items.is_some() || active.is_some() {
+                                 pending.push((*uuid, items, active.unwrap_or_default()));
+                             }
+                         }
+                         let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
                          let mut adv_changed = false;
                          let mut rec_changed = false;
-                         for uuid in online.keys() {
-                             if let Some(items) = held.get(uuid).filter(|items| last_held.get(uuid) != Some(*items)) {
-                                 last_held.insert(*uuid, items.clone());
-                                 let recipes_entry = game.more.recipes.entry(*uuid).or_default();
-                                 let rec_before = recipes_entry.len();
-                                 recipe_unlock::apply(items, recipes_entry);
-                                 rec_changed |= recipes_entry.len() != rec_before;
-                                 let adv_entry = game.more.advancements.entry(*uuid).or_default();
+                         for (uuid, items, active) in pending {
+                             if let Some(items) = items {
+                                 if items.is_empty() {
+                                     if let Some(recipes_entry) = game.more.recipes.get_mut(&uuid) {
+                                         let rec_before = recipes_entry.len();
+                                         recipe_unlock::apply(&items, recipes_entry);
+                                         rec_changed |= recipes_entry.len() != rec_before;
+                                     }
+                                 } else {
+                                     let recipes_entry = game.more.recipes.entry(uuid).or_default();
+                                     let rec_before = recipes_entry.len();
+                                     recipe_unlock::apply(&items, recipes_entry);
+                                     rec_changed |= recipes_entry.len() != rec_before;
+                                     let adv_entry = game.more.advancements.entry(uuid).or_default();
+                                     let adv_before = adv_entry.len();
+                                     adv_entry.extend(recipe_unlock::criteria_for(&items));
+                                     adv_changed |= adv_entry.len() != adv_before;
+                                 }
+                             }
+                             if !active.is_empty() {
+                                 let adv_entry = game.more.advancements.entry(uuid).or_default();
                                  let adv_before = adv_entry.len();
-                                 adv_entry.extend(recipe_unlock::criteria_for(items));
+                                 adv_entry.extend(recipe_unlock::criteria_for_effects(&active));
                                  adv_changed |= adv_entry.len() != adv_before;
                              }
-                             if let Some(active) = effects.get(uuid).filter(|active| !active.is_empty()) {
-                                 let adv_entry = game.more.advancements.entry(*uuid).or_default();
-                                 let adv_before = adv_entry.len();
-                                 adv_entry.extend(recipe_unlock::criteria_for_effects(active));
-                                 adv_changed |= adv_entry.len() != adv_before;
-                             }
-                             if !tick_criteria.is_empty() {
+                         }
+                         if !tick_criteria.is_empty() {
+                             for uuid in online.keys() {
+                                 let complete = game.more.advancements.get(uuid).is_some_and(|set| {
+                                     tick_criteria.iter().all(|criterion| set.contains(criterion))
+                                 });
+                                 if complete {
+                                     continue;
+                                 }
                                  let adv_entry = game.more.advancements.entry(*uuid).or_default();
                                  let adv_before = adv_entry.len();
                                  adv_entry.extend(tick_criteria.iter().cloned());

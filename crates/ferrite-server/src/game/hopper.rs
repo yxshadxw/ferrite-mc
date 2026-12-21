@@ -587,6 +587,15 @@ impl Hoppers {
             if !ticking.block_ticking(ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16))) {
                 continue;
             }
+            // Idle fast-path: when the combined chunk write epochs are still the ones a scan
+            // found nothing to move under, the hopper block, its enabled state, the block
+            // entity and the neighbouring containers are unchanged. Skip the name lookup,
+            // cooldown read and block-state reads; only nearby item entities can still wake it.
+            if self.idle.get(&pos) == Some(&scan_epoch(source, pos))
+                && !entities_near(entities, pos)
+            {
+                continue;
+            }
             if name_at(source, pos) != Some("minecraft:hopper") {
                 self.known.remove(&pos);
                 self.idle.remove(&pos);

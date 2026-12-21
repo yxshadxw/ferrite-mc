@@ -255,7 +255,9 @@ impl Gravity {
         // Every converted block used to re-encode and compress its whole chunk column and fan
         // one packet out through the tracking map; batching does both once per chunk after the
         // loop. The blocks themselves are written immediately, so later checks read them.
-        let mut world = RegionFluidWorld::new(source, held, tracking).with_batched_updates();
+        // The world view is created only when a check actually converts a block: supported
+        // gravity blocks that merely re-check every tick do not need a fluid world.
+        let mut world: Option<RegionFluidWorld<'_, H>> = None;
         let air = ferrite_data::blocks::default_state("air").expect("vanilla air");
         // Checks due in a chunk outside the simulation distance are parked by chunk until a
         // player comes close.
@@ -272,7 +274,7 @@ impl Gravity {
                 continue;
             }
             self.scheduled.remove(&pos);
-            if !world.owns(pos[0], pos[2]) {
+            if !held.contains_key(&ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16))) {
                 continue;
             }
             let Some(state) = source
@@ -291,6 +293,9 @@ impl Gravity {
                 continue;
             }
             // Vanilla `FallingBlock.tick`: remove the block, then `FallingBlockEntity.fall`.
+            let world = world.get_or_insert_with(|| {
+                RegionFluidWorld::new(source, held, tracking).with_batched_updates()
+            });
             world.set_block(pos[0], pos[1], pos[2], u32::from(air));
             entities.insert(falling::new_falling(
                 Vec3::new(
@@ -302,7 +307,9 @@ impl Gravity {
             ));
             removed.push(pos);
         }
-        world.flush_updates();
+        if let Some(mut world) = world {
+            world.flush_updates();
+        }
         removed
     }
 }

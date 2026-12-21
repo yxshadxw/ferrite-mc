@@ -1324,6 +1324,10 @@ struct RosterView<'a> {
     min_vrange: i32,
     max_viewer_step: f64,
     any_vrange_changed: bool,
+    min_x: f64,
+    max_x: f64,
+    min_z: f64,
+    max_z: f64,
 }
 
 /// Per-entity-chunk viewer bitsets, built once per region tick and shared by the tracker
@@ -1389,6 +1393,10 @@ pub struct VisibilityCache {
     min_vrange: i32,
     max_viewer_step: f64,
     any_vrange_changed: bool,
+    min_x: f64,
+    max_x: f64,
+    min_z: f64,
+    max_z: f64,
 }
 
 impl Default for VisibilityCache {
@@ -1415,6 +1423,10 @@ impl Default for VisibilityCache {
             min_vrange: 0,
             max_viewer_step: f64::INFINITY,
             any_vrange_changed: true,
+            min_x: f64::INFINITY,
+            max_x: f64::NEG_INFINITY,
+            min_z: f64::INFINITY,
+            max_z: f64::NEG_INFINITY,
         }
     }
 }
@@ -1440,6 +1452,10 @@ impl VisibilityCache {
             min_vrange: self.min_vrange,
             max_viewer_step: self.max_viewer_step,
             any_vrange_changed: self.any_vrange_changed,
+            min_x: self.min_x,
+            max_x: self.max_x,
+            min_z: self.min_z,
+            max_z: self.max_z,
         }
     }
 
@@ -1488,6 +1504,8 @@ impl VisibilityCache {
             let mut min_vr = i32::MAX;
             let mut max_step = 0.0f64;
             let mut any_vr = false;
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
             // The previous viewer coordinates live in `vx/vz/vrange` until this loop replaces
             // them in place, so a steady roster needs no second copy of the arrays.
             for (vi, viewer) in viewers.iter().enumerate() {
@@ -1497,6 +1515,10 @@ impl VisibilityCache {
                 if r < min_vr {
                     min_vr = r;
                 }
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_z = min_z.min(z);
+                max_z = max_z.max(z);
                 let prev_r = self.vrange[vi];
                 let dx = (x - self.vx[vi]).abs();
                 let dz = (z - self.vz[vi]).abs();
@@ -1523,6 +1545,10 @@ impl VisibilityCache {
             self.min_vrange = if n == 0 { 0 } else { min_vr };
             self.max_viewer_step = max_step;
             self.any_vrange_changed = any_vr;
+            self.min_x = min_x;
+            self.max_x = max_x;
+            self.min_z = min_z;
+            self.max_z = max_z;
         } else {
             self.refresh_full(pos, viewers, vis_words);
             self.roster_id = NEXT_ROSTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1533,16 +1559,26 @@ impl VisibilityCache {
             self.vz.clear();
             self.vrange.clear();
             let mut min_vr = i32::MAX;
+            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_z, mut max_z) = (f64::INFINITY, f64::NEG_INFINITY);
             for (vi, viewer) in viewers.iter().enumerate() {
                 let r = viewer.view_distance * 16;
                 if r < min_vr {
                     min_vr = r;
                 }
+                min_x = min_x.min(viewer.pos.x);
+                max_x = max_x.max(viewer.pos.x);
+                min_z = min_z.min(viewer.pos.z);
+                max_z = max_z.max(viewer.pos.z);
                 self.roster_index.insert(viewer.key, vi);
                 self.vx.push(viewer.pos.x);
                 self.vz.push(viewer.pos.z);
                 self.vrange.push(r);
             }
+            self.min_x = min_x;
+            self.max_x = max_x;
+            self.min_z = min_z;
+            self.max_z = max_z;
             self.v_changed_bits.clear();
             self.v_changed_bits.resize(vis_words, !0u64);
             self.any_viewer_changed = true;
@@ -1992,115 +2028,179 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                 let vis_bits = vis_row.map(|(bits, _)| bits);
                 let mut pairing_packets: Option<Vec<Arc<[u8]>>> = None;
                 let erange = info.range;
-                // Compute a full-row `safe_margin` whenever we evaluate all viewers in `vis_bits`
-                // (either the entity moved or every viewer in the roster changed this tick) and
-                // the roster is small enough for the smallest margin to be useful.
-                let full_margin =
-                    (entity_moved || view.all_viewers_changed) && vx.len() <= MARGIN_MAX_VIEWERS;
                 let uniform_range = view.min_vrange >= erange;
                 let ur = f64::from(erange);
                 let ur2 = ur * ur;
                 let ur2_4 = 4.0 * ur2;
                 let u_inv_2r = 0.5 / ur;
                 let u_inv_3r = 1.0 / (3.0 * ur);
-                let mut min_margin = f64::INFINITY;
-                for w in 0..vis_words {
-                    let old_w = data.tracker.seen_bits[w];
-                    let vis_w = vis_bits.map_or(0, |bits| bits[w]);
-                    if old_w == 0 && vis_w == 0 {
-                        continue;
-                    }
-                    if !entity_moved && ((old_w | vis_w) & v_changed_bits[w]) == 0 {
-                        continue;
-                    }
-                    let base_vi = w << 6;
-                    let mut new_w = if !entity_moved {
-                        old_w & !v_changed_bits[w]
+                // Conservative range bounds from the roster's viewer bounding box: if every
+                // viewer is within range (or none is), the per-viewer scan can be skipped and
+                // clusters of many viewers still get a safe margin to skip whole ticks later.
+                let max_dx = (px - view.min_x).abs().max((px - view.max_x).abs());
+                let max_dz = (pz - view.min_z).abs().max((pz - view.max_z).abs());
+                let max_d2 = max_dx * max_dx + max_dz * max_dz;
+                let min_dx = (view.min_x - px).max(px - view.max_x).max(0.0);
+                let min_dz = (view.min_z - pz).max(pz - view.max_z).max(0.0);
+                let min_d2 = min_dx * min_dx + min_dz * min_dz;
+                let all_in_range = uniform_range && !vx.is_empty() && max_d2 <= ur2;
+                let all_out_of_range = uniform_range && !vx.is_empty() && min_d2 > ur2;
+                let bbox_margin = if all_in_range {
+                    Some(ur - max_d2.sqrt())
+                } else if all_out_of_range {
+                    Some(min_d2.sqrt() - ur)
+                } else {
+                    None
+                };
+                // Compute a full-row `safe_margin` whenever we evaluate all viewers in `vis_bits`
+                // (either the entity moved or every viewer in the roster changed this tick). The
+                // bbox gives a margin for any roster size; the exact per-viewer scan is kept for
+                // small rosters where the bbox cannot decide.
+                let full_margin = (entity_moved || view.all_viewers_changed)
+                    && (bbox_margin.is_some() || vx.len() <= MARGIN_MAX_VIEWERS);
+                let mut min_margin = bbox_margin.unwrap_or(f64::INFINITY);
+                // When the entity moved and the bounding box decides every viewer's range,
+                // each word's target mask is already known. If the stored pairing bits equal
+                // it, no viewer starts or stops tracking, so the per-word pass is skipped.
+                let steady_bits = entity_moved
+                    && if all_in_range {
+                        match vis_bits {
+                            Some(bits) => {
+                                bits.len() >= vis_words
+                                    && state.seen_bits[..vis_words] == bits[..vis_words]
+                            }
+                            None => state.seen_bits[..vis_words].iter().all(|&w| w == 0),
+                        }
+                    } else if all_out_of_range {
+                        state.seen_bits[..vis_words].iter().all(|&w| w == 0)
                     } else {
-                        0u64
+                        false
                     };
-                    let mut m = if !entity_moved {
-                        vis_w & v_changed_bits[w]
-                    } else {
-                        vis_w
-                    };
-                    if uniform_range && !full_margin && vis_w == !0u64 && base_vi + 64 <= vx.len() {
-                        // A full word of viewers all see the chunk: compare all 64 directly
-                        // (AVX2 four at a time where available) instead of walking set bits.
-                        let xs = &vx[base_vi..base_vi + 64];
-                        let zs = &vz[base_vi..base_vi + 64];
-                        new_w = viewer_word_mask(xs, zs, px, pz, ur2);
-                    } else if uniform_range {
-                        while m != 0 {
-                            let tz = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let vi = base_vi | tz;
-                            let dx = vx[vi] - px;
-                            let dz = vz[vi] - pz;
-                            let d2 = dx * dx + dz * dz;
-                            if d2 <= ur2 {
-                                new_w |= 1u64 << tz;
-                                if full_margin {
-                                    let margin = (ur2 - d2) * u_inv_2r;
+                if !steady_bits {
+                    for w in 0..vis_words {
+                        let old_w = data.tracker.seen_bits[w];
+                        let vis_w = vis_bits.map_or(0, |bits| bits[w]);
+                        if old_w == 0 && vis_w == 0 {
+                            continue;
+                        }
+                        if !entity_moved && ((old_w | vis_w) & v_changed_bits[w]) == 0 {
+                            continue;
+                        }
+                        let base_vi = w << 6;
+                        let mut new_w = if !entity_moved {
+                            old_w & !v_changed_bits[w]
+                        } else {
+                            0u64
+                        };
+                        let mut m = if !entity_moved {
+                            vis_w & v_changed_bits[w]
+                        } else {
+                            vis_w
+                        };
+                        if all_in_range {
+                            new_w = if entity_moved { vis_w } else { new_w | vis_w };
+                        } else if all_out_of_range {
+                            new_w = if entity_moved { 0 } else { new_w };
+                        } else if uniform_range
+                            && !full_margin
+                            && vis_w != 0
+                            && base_vi + 64 <= vx.len()
+                        {
+                            // Compare all 64 viewers of a full word directly (AVX2 four at a time
+                            // where available) and keep only those whose chunk is visible.
+                            let xs = &vx[base_vi..base_vi + 64];
+                            let zs = &vz[base_vi..base_vi + 64];
+                            new_w = viewer_word_mask(xs, zs, px, pz, ur2) & vis_w;
+                        } else if uniform_range {
+                            while m != 0 {
+                                let tz = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let vi = base_vi | tz;
+                                let dx = vx[vi] - px;
+                                let dz = vz[vi] - pz;
+                                let d2 = dx * dx + dz * dz;
+                                if d2 <= ur2 {
+                                    new_w |= 1u64 << tz;
+                                    if full_margin {
+                                        let margin = (ur2 - d2) * u_inv_2r;
+                                        if margin < min_margin {
+                                            min_margin = margin;
+                                        }
+                                    }
+                                } else if full_margin {
+                                    let margin = if d2 >= ur2_4 {
+                                        ur
+                                    } else {
+                                        (d2 - ur2) * u_inv_3r
+                                    };
                                     if margin < min_margin {
                                         min_margin = margin;
                                     }
                                 }
-                            } else if full_margin {
-                                let margin = if d2 >= ur2_4 {
-                                    ur
-                                } else {
-                                    (d2 - ur2) * u_inv_3r
-                                };
-                                if margin < min_margin {
-                                    min_margin = margin;
-                                }
                             }
-                        }
-                    } else {
-                        while m != 0 {
-                            let tz = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            let vi = base_vi | tz;
-                            let dx = vx[vi] - px;
-                            let dz = vz[vi] - pz;
-                            let d2 = dx * dx + dz * dz;
-                            let r = f64::from(erange.min(vrange[vi]));
-                            let r2 = r * r;
-                            if d2 <= r2 {
-                                new_w |= 1u64 << tz;
-                                if full_margin {
-                                    // Exact lower bound: r - sqrt(d2) = (r2 - d2)/(r + sqrt(d2)) >= (r2 - d2)/(2r).
-                                    let margin = (r2 - d2) / (2.0 * r);
+                        } else {
+                            while m != 0 {
+                                let tz = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                let vi = base_vi | tz;
+                                let dx = vx[vi] - px;
+                                let dz = vz[vi] - pz;
+                                let d2 = dx * dx + dz * dz;
+                                let r = f64::from(erange.min(vrange[vi]));
+                                let r2 = r * r;
+                                if d2 <= r2 {
+                                    new_w |= 1u64 << tz;
+                                    if full_margin {
+                                        // Exact lower bound: r - sqrt(d2) = (r2 - d2)/(r + sqrt(d2)) >= (r2 - d2)/(2r).
+                                        let margin = (r2 - d2) / (2.0 * r);
+                                        if margin < min_margin {
+                                            min_margin = margin;
+                                        }
+                                    }
+                                } else if full_margin {
+                                    // Exact lower bound: sqrt(d2) - r >= min(r, (d2 - r2)/(3r)).
+                                    let margin = if d2 >= 4.0 * r2 {
+                                        r
+                                    } else {
+                                        (d2 - r2) / (3.0 * r)
+                                    };
                                     if margin < min_margin {
                                         min_margin = margin;
                                     }
                                 }
-                            } else if full_margin {
-                                // Exact lower bound: sqrt(d2) - r >= min(r, (d2 - r2)/(3r)).
-                                let margin = if d2 >= 4.0 * r2 {
-                                    r
-                                } else {
-                                    (d2 - r2) / (3.0 * r)
-                                };
-                                if margin < min_margin {
-                                    min_margin = margin;
-                                }
                             }
                         }
-                    }
-                    let started_w = new_w & !old_w;
-                    let stopped_w = old_w & !new_w;
-                    if started_w != 0 {
-                        let pkts = pairing_packets.get_or_insert_with(|| {
-                            if !synced_meta {
-                                crate::mob::sync_state_metadata(data);
-                                synced_meta = true;
+                        let started_w = new_w & !old_w;
+                        let stopped_w = old_w & !new_w;
+                        if started_w != 0 {
+                            let pkts = pairing_packets.get_or_insert_with(|| {
+                                if !synced_meta {
+                                    crate::mob::sync_state_metadata(data);
+                                    synced_meta = true;
+                                }
+                                build_pairing_packets(data, pos, pkt_buf, paired_equipment)
+                            });
+                            let bit_words = [started_w];
+                            for pkt in pkts.iter() {
+                                emit(
+                                    EmitTarget::Bits {
+                                        words: &bit_words,
+                                        base: base_vi,
+                                    },
+                                    pkt,
+                                );
                             }
-                            build_pairing_packets(data, pos, pkt_buf, paired_equipment)
-                        });
-                        let bit_words = [started_w];
-                        for pkt in pkts.iter() {
+                        }
+                        if stopped_w != 0 {
+                            let pkt = remove_packet.get_or_insert_with(|| {
+                                encode_arc(
+                                    &RemoveEntities {
+                                        ids: vec![VarInt(data.id)],
+                                    },
+                                    pkt_buf,
+                                )
+                            });
+                            let bit_words = [stopped_w];
                             emit(
                                 EmitTarget::Bits {
                                     words: &bit_words,
@@ -2109,26 +2209,8 @@ fn track_slice_with<S: std::hash::BuildHasher>(
                                 pkt,
                             );
                         }
+                        data.tracker.seen_bits[w] = new_w;
                     }
-                    if stopped_w != 0 {
-                        let pkt = remove_packet.get_or_insert_with(|| {
-                            encode_arc(
-                                &RemoveEntities {
-                                    ids: vec![VarInt(data.id)],
-                                },
-                                pkt_buf,
-                            )
-                        });
-                        let bit_words = [stopped_w];
-                        emit(
-                            EmitTarget::Bits {
-                                words: &bit_words,
-                                base: base_vi,
-                            },
-                            pkt,
-                        );
-                    }
-                    data.tracker.seen_bits[w] = new_w;
                 }
                 data.tracker.has_paired = true;
                 data.tracker.last_pair_x = px;

@@ -344,6 +344,9 @@ pub struct EntityStore {
     bbox: Vec<AABB>,
     flags: Vec<Flags>,
     data: Vec<EntityData>,
+    /// Keys of entities carrying a falling block state, so the falling pass does not scan
+    /// every mob and item in the region each tick.
+    falling_keys: Vec<EntityKey>,
     by_id: HashMap<i32, EntityKey>,
     index: SectionIndex,
     /// Hurt and death sounds queued by `mob::hurt_with` for the owning region to play.
@@ -382,6 +385,7 @@ impl EntityStore {
             bbox: Vec::new(),
             flags: Vec::new(),
             data: Vec::new(),
+            falling_keys: Vec::new(),
             by_id: HashMap::new(),
             index: SectionIndex::default(),
             mob_sounds: Vec::new(),
@@ -502,6 +506,9 @@ impl EntityStore {
         self.vel.push(vel);
         self.flags.push(flags);
         self.categories.adjust(&data, 1);
+        if data.block_state.is_some() {
+            self.falling_keys.push(key);
+        }
         self.data.push(data);
         key
     }
@@ -536,6 +543,11 @@ impl EntityStore {
         self.bbox.swap_remove(dense);
         let data = self.data.swap_remove(dense);
         self.categories.adjust(&data, -1);
+        if data.block_state.is_some()
+            && let Some(i) = self.falling_keys.iter().position(|&k| k == key)
+        {
+            self.falling_keys.swap_remove(i);
+        }
         self.index.remove(data.cell, key);
         self.by_id.remove(&data.id);
         Some(EntityRecord {
@@ -570,6 +582,12 @@ impl EntityStore {
     /// The data column in dense order, parallel to [`EntityStore::keys`].
     pub fn data_slice(&self) -> &[EntityData] {
         &self.data
+    }
+
+    /// Keys of entities that carry a falling block state.
+    #[inline]
+    pub fn falling_keys(&self) -> &[EntityKey] {
+        &self.falling_keys
     }
 
     /// Dense slices needed by the entity tracker, allowing parallel disjoint iteration.

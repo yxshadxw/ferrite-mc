@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.17-e11d48?style=flat-square" alt="v1.2.17"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.18-e11d48?style=flat-square" alt="v1.2.18"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -47,9 +47,11 @@ Every row below is a fresh **v1.2.17** measurement taken on 2026-12-20 on the sh
 | External 100-bot join p50 / peak RSS | **4.81 ms / 442 MiB** | same host, normal world, view 8 (others: join p50/p99): Paper 2,222 / 2,459 ms · Folia 5,375 / 9,377 ms · Purpur 2,011 / 2,543 ms · Leaf 2,117 / 2,247 ms |
 | External 400-bot join p50 | **8.68 ms** | Paper 10,525 / 20,257 ms · Folia DNF · Purpur 11,077 / 21,032 ms · Leaf 8,668 / 18,657 ms (400-bot results below) |
 
+v1.2.18 is a focused follow-up to v1.2.17 with tick-path optimizations: one-pass player roster scans, cached or skipped per-player work, reduced spawn/census work, sparse falling-block iteration, faster entity-tracking range checks and recipe-unlock biome tables. In a short release-LTO alternating A/B on 800 bots (fixture, view 10, 2 runs each, 6 s walk, shared host), standing still averaged 7.01 ms vs 8.43 ms (p99 10.61 vs 26.85 ms) and walking averaged 8.13 vs 8.37 ms with join p99 11.8 vs 18.2 ms; these are short shared-host runs, not a full matrix. The latest full 13-scenario report remains v1.2.17. See the [v1.2.18 release notes](docs/release-notes-v1.2.18.md).
+
 v1.2.17 (release LTO) is a follow-up to v1.2.16 with crafting result and inventory sync fixes, a fish air-tick fix, worldgen frozen-heightmap and feature-terrain cache fixes, and a locator source-frame cache. It reran the whole suite instead of carrying earlier numbers forward: the 13-scenario bot matrix (27 runs), 1–12-thread worldgen scaling with all three dimensions, five terrain+surface runs, and a same-host 100/400-bot external comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3. The 800-bot/view-10 scenario averaged 7.83 ms (p99 14.50 ms, max 34.2 ms, 0 ticks over 50 ms) at 870.5 MiB peak RSS; 1,000 bots at view 2 averaged 4.46 ms (p99 9.54 ms, 861 MiB); 200 bots at view 16 averaged 5.03 ms (p99 9.03 ms, 468 MiB). Pure-Rust worldgen reaches 614.0 cps at 12 threads (6.06× over one thread); terrain+surface is 1.46 ms/chunk and `worldgen_hash` md5 is `cfa1b6d3c337f6f4e3f4da6f0afdd3de`. The matrix ran on a shared host whose 1-minute load ranged from 1.4 to 9.8; values are medians of repeated runs and should be read with that caveat.
 
-Latest release notes: [v1.2.17 release notes](docs/release-notes-v1.2.17.md) · Full report: [v1.2.17 performance report](docs/perf/v1.2.17/README.md) · Raw data: [metrics.json](docs/perf/v1.2.17/metrics.json). Earlier reports are linked under Previous benchmarks; their numbers are not mixed into this page.
+Latest release notes: [v1.2.18 release notes](docs/release-notes-v1.2.18.md) · Latest full report: [v1.2.17 performance report](docs/perf/v1.2.17/README.md) · Raw data: [metrics.json](docs/perf/v1.2.17/metrics.json). Earlier reports are linked under Previous benchmarks; their numbers are not mixed into this page.
 
 **Same-host comparison with Paper, Folia, Purpur and Leaf** (fresh 2026-12-20; clean worlds, view-distance 8, seed 0, same external bot client; details below):
 

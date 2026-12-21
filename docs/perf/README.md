@@ -1,5 +1,9 @@
 # Performance benchmark reports
 
+> **Latest focused note: [`v1.2.18/README.md`](v1.2.18/README.md) (2026-12-21).** A short
+> release-LTO 800-bot still/walk A/B against v1.2.17; no new full matrix. The latest full
+> report remains [`v1.2.17/README.md`](v1.2.17/README.md) (2026-12-20), below.
+>
 > **Latest full report: [`v1.2.17/README.md`](v1.2.17/README.md) (2026-12-20).** All v1.2.17
 > bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix
 > (800/view 10: 7.83 ms avg / 14.50 ms p99, 870.5 MiB peak RSS; 1,000/view 2: 4.46 ms / 9.54 ms / 861 MiB; join p99 18.2 / 19.0 ms),
@@ -8,7 +12,8 @@
 > comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3 at 100 and 400 bots.
 > Charts, raw logs and `metrics.json` are in this folder.
 >
-> **Archives (reference links only):** [`v1.2.16`](v1.2.16/README.md),
+> **Archives (reference links only):** [`v1.2.18`](v1.2.18/README.md),
+> [`v1.2.16`](v1.2.16/README.md),
 > [`v1.2.15`](v1.2.15/README.md),
 > [`v1.2.14`](v1.2.14/README.md), [`v1.2.13`](v1.2.13/README.md), [`v1.2.12`](v1.2.12/README.md),
 > [`v1.2.9`](v1.2.9/README.md), [`v1.2.2`](v1.2.2/README.md), [`v1.2.1`](v1.2.1/README.md),

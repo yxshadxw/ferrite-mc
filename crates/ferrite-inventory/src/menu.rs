@@ -691,8 +691,15 @@ impl Remote {
     fn matches(&self, stack: &ItemStack) -> bool {
         match self {
             Self::Known(known) => {
-                (known.is_empty() && stack.is_empty())
-                    || (known.count == stack.count && known.is_same_item_same_components(stack))
+                let known_empty = known.is_empty();
+                let stack_empty = stack.is_empty();
+                if known_empty || stack_empty {
+                    known_empty && stack_empty
+                } else {
+                    known.count == stack.count
+                        && known.item == stack.item
+                        && known.components == stack.components
+                }
             }
             Self::Hashed(None) => stack.is_empty(),
             Self::Hashed(Some(hashed)) => {

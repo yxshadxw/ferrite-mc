@@ -511,15 +511,26 @@ pub static BIOMES: Mutex<Vec<(Uuid, String)>> = Mutex::new(Vec::new());
 
 /// Advancement criteria completed by standing in a biome.
 pub fn criteria_for_biome(biome: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for rule in rules() {
-        for (name, criterion) in &rule.criteria {
-            if matches!(criterion, Criterion::InBiome(wanted) if wanted == biome) {
-                out.push(format!("{}#{name}", rule.id));
+    static BY_BIOME: OnceLock<std::collections::HashMap<String, Vec<String>>> = OnceLock::new();
+    BY_BIOME
+        .get_or_init(|| {
+            let mut by_biome: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for rule in rules() {
+                for (name, criterion) in &rule.criteria {
+                    if let Criterion::InBiome(wanted) = criterion {
+                        by_biome
+                            .entry(wanted.clone())
+                            .or_default()
+                            .push(format!("{}#{name}", rule.id));
+                    }
+                }
             }
-        }
-    }
-    out
+            by_biome
+        })
+        .get(biome)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Advancement criteria completed by entering a block.

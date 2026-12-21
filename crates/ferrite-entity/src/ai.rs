@@ -1551,7 +1551,16 @@ pub fn tick_full_with_scratch(
         hostile_scratch.as_slice()
     };
     target_grid.rebuild(hostile_targets, players.len());
-    all_target_grid.rebuild(players, players.len());
+    if !untargetable.is_empty() {
+        all_target_grid.rebuild(players, players.len());
+    }
+    // Without untargetable players the two grids hold the same roster and cell indices, so the
+    // all-player lookups reuse the hostile grid instead of building the same table twice.
+    let all_grid: &TargetGrid = if untargetable.is_empty() {
+        &*target_grid
+    } else {
+        &*all_target_grid
+    };
     // One walk over the dense columns collects every animal and threat position the goals below
     // read; nothing has moved yet, so dense order is the order of `keys`.
     let mut has_sulfur_cube = false;
@@ -1592,8 +1601,8 @@ pub fn tick_full_with_scratch(
     stare_candidates.clear();
     piglin_candidates.clear();
     let look_at_player = |pos: Vec3, eye_height: f64| -> Option<(f32, f32)> {
-        if all_target_grid.active {
-            all_target_grid.look_at_within(players, pos, eye_height, LOOK_DISTANCE)
+        if all_grid.active {
+            all_grid.look_at_within(players, pos, eye_height, LOOK_DISTANCE)
         } else {
             look_at(pos, eye_height, player_positions.as_slice())
         }
@@ -5087,8 +5096,8 @@ pub fn tick_full_with_scratch(
                 } else {
                     LOOK_DISTANCE
                 };
-                look = if all_target_grid.active {
-                    all_target_grid.look_at_within(
+                look = if all_grid.active {
+                    all_grid.look_at_within(
                         players,
                         start,
                         f64::from(kind.props().eye_height),
@@ -5569,9 +5578,9 @@ pub fn tick_full_with_scratch(
         if can_despawn {
             if *peaceful {
                 mob::check_despawn_with_nearest_sqr(store, key, 0.0, true, rng);
-            } else if all_target_grid.active {
+            } else if all_grid.active {
                 let at = store.pos(key).unwrap_or_default();
-                let nearest = all_target_grid.nearest_despawn_dist_sqr(players, at);
+                let nearest = all_grid.nearest_despawn_dist_sqr(players, at);
                 mob::check_despawn_with_nearest_sqr(store, key, nearest, false, rng);
             } else {
                 mob::check_despawn(store, key, player_positions.as_slice(), false, rng);
