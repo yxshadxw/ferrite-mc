@@ -5114,6 +5114,9 @@ impl Player {
 
     /// `LivingEntity.tickEffects`: ticks the store and sends removals for expired effects.
     fn tick_effects(&mut self) {
+        if self.effects.is_empty() {
+            return;
+        }
         let ticks = self.effects.tick();
         for expired in &ticks.expired {
             send(
@@ -5341,13 +5344,21 @@ impl Player {
         };
         let fire = (feet_state != 0 && super::survival::is_fire_block(feet_state))
             || (eye_state != 0 && super::survival::is_fire_block(eye_state));
-        let fire_resistance = self.effects.fire_resistance();
-        let water_breathing = self.effects.water_breathing();
-        let slow_falling = self.effects.slow_falling();
+        let (fire_resistance, water_breathing, slow_falling, refills_air) =
+            if self.effects.is_empty() {
+                (false, false, false, true)
+            } else {
+                (
+                    self.effects.fire_resistance(),
+                    self.effects.water_breathing(),
+                    self.effects.slow_falling(),
+                    self.effects.refills_air(),
+                )
+            };
         if fire_resistance {
             self.survival.fire_ticks = 0;
         }
-        self.survival.underwater_air = match (water_breathing, self.effects.refills_air()) {
+        self.survival.underwater_air = match (water_breathing, refills_air) {
             (false, _) => super::survival::UnderwaterAir::Drain,
             (true, false) => super::survival::UnderwaterAir::Hold,
             (true, true) => super::survival::UnderwaterAir::Refill,

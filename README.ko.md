@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.18-e11d48?style=flat-square" alt="v1.2.18"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.19-e11d48?style=flat-square" alt="v1.2.19"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -47,11 +47,13 @@
 | 외부 100봇 접속 p50 / 피크 RSS | **4.81 ms / 442 MiB** | 같은 호스트, 일반 월드, view 8: Paper 2,222 / 2,459 ms · Folia 5,375 / 9,377 ms · Purpur 2,011 / 2,543 ms · Leaf 2,117 / 2,247 ms (RSS는 아래 표) |
 | 외부 400봇 접속 p50 | **8.68 ms** | Paper 10,525 / 20,257 ms · Folia DNF · Purpur 11,077 / 21,032 ms · Leaf 8,668 / 18,657 ms (400봇 결과는 아래 표) |
 
-v1.2.18은 v1.2.17 이후의 집중 후속 릴리스로 틱 경로 최적화(플레이어 순회 단일화, 플레이어별 작업 캐시·생략, 자연 생성/census 축소, 낙하 블록 희소 순회, 엔티티 추적 범위 판정 단순화, 레시피 해금 바이옴 테이블)를 포함합니다. 800봇(픽스처, view 10) 릴리스 LTO 교차 비교(각 2회, 6초 주행, 공유 호스트)에서 정지 평균은 8.43 → 7.01 ms(p99 26.85 → 10.61 ms), 주행 평균은 8.37 → 8.13 ms이며 접속 p99는 18.2 → 11.8 ms였습니다. 짧은 공유 호스트 측정이며 전체 매트릭스가 아닙니다. 최신 전체 13개 시나리오 리포트는 v1.2.17입니다. [v1.2.18 릴리즈 노트](docs/release-notes-v1.2.18.md)를 참고하세요.
+v1.2.19는 v1.2.18 이후의 집중 틱 경로 후속 릴리스로, 압축한 랜덤 틱 액션 테이블, 엔티티 추적의 지연 뷰어 비트셋 스캔·전체 워드 프레임 전송, 플레이어 효과 유휴 빠른 경로를 포함합니다. v1.2.18 대비 800봇(픽스처, view 10) 릴리스 LTO 교차 비교(각 2회, 6초, 공유 호스트)에서 정지 평균은 7.11 → 6.87 ms(p99 9.94 → 9.58 ms), 주행 평균은 8.13 → 7.91 ms(p50 7.42 → 7.16 ms)였습니다. 주행 p99는 13.77 → 14.40 ms, 접속 p99는 14.2 → 17.9 ms로 개선을 주장하지 않습니다. 짧은 공유 호스트 측정이며 전체 매트릭스가 아닙니다. 최신 전체 13개 시나리오 리포트는 v1.2.17입니다. [v1.2.19 릴리즈 노트](docs/release-notes-v1.2.19.md)를 참고하세요.
+
+v1.2.18은 v1.2.17 이후의 집중 후속 릴리스로 플레이어 순회 단일화, 플레이어별 작업 캐시·생략, 자연 생성/census 축소, 낙하 블록 희소 순회, 엔티티 추적 범위 판정 단순화, 레시피 해금 바이옴 테이블을 포함했습니다. 800봇 교차 비교에서 정지 평균은 8.43 → 7.01 ms, 주행 평균은 8.37 → 8.13 ms였습니다. [v1.2.18 릴리즈 노트](docs/release-notes-v1.2.18.md)를 참고하세요.
 
 v1.2.17(릴리스 LTO)은 v1.2.16 이후의 후속 릴리스로 제작 결과·인벤토리 동기화 수정, 물고기 수중 호흡 틱 수정, 월드젠 고정 높이맵·피처 지형 캐시 수정, 로케이터 소스 프레임 캐시를 포함합니다. 이전 값을 이월하지 않고 전체 스위트를 다시 측정했습니다: 13개 시나리오 봇 매트릭스(27회), 전 차원 포함 1~12스레드 월드젠 스케일링, 지형+표면 5회, Paper 26.3·Folia 26.3·Purpur 26.3·Leaf 26.3과의 동일 호스트 100/400봇 외부 비교. 800봇/view 10 시나리오는 평균 7.83 ms(p99 14.50 ms, 최대 34.2 ms, 50 ms 초과 0회), 피크 RSS 870.5 MiB였고, 1,000봇 view 2는 평균 4.46 ms(p99 9.54 ms, 861 MiB), 200봇 view 16은 평균 5.03 ms(p99 9.03 ms, 468 MiB)였습니다. 순수 Rust 월드젠은 12스레드에서 614.0 cps(1스레드 대비 6.06×), 지형+표면은 1.46 ms/청크이며 `worldgen_hash` md5는 `cfa1b6d3c337f6f4e3f4da6f0afdd3de`입니다. 매트릭스는 1분 부하가 1.4~9.8로 변한 공유 호스트에서 실행했으므로, 값은 여러 회차의 중앙값으로 읽어야 합니다.
 
-최신 릴리즈 노트: [v1.2.18 릴리즈 노트](docs/release-notes-v1.2.18.md) · 최신 전체 리포트: [v1.2.17 성능 리포트](docs/perf/v1.2.17/README.md) · 원본 데이터: [metrics.json](docs/perf/v1.2.17/metrics.json). 이전 리포트는 Previous benchmarks에 링크만 남기며, 그 수치는 이 문서에 섞지 않았습니다.
+최신 릴리즈 노트: [v1.2.19 릴리즈 노트](docs/release-notes-v1.2.19.md) · 최신 전체 리포트: [v1.2.17 성능 리포트](docs/perf/v1.2.17/README.md) · 원본 데이터: [metrics.json](docs/perf/v1.2.17/metrics.json). 이전 리포트는 Previous benchmarks에 링크만 남기며, 그 수치는 이 문서에 섞지 않았습니다.
 
 **Paper·Folia·Purpur·Leaf와 동일 호스트 비교** (2026-12-20 새 측정; 깨끗한 월드, view-distance 8, seed 0, 같은 외부 봇 클라이언트; 상세는 아래):
 

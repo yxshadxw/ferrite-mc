@@ -1726,39 +1726,32 @@ fn copper_oxidation_tick(world: &mut dyn RandomWorld, pos: Pos, state: u32, rng:
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct SampleAction {
-    handler: Option<Handler>,
-    egg: bool,
-    lava: bool,
-}
+/// Bit 12 marks a turtle egg, bit 13 a lava block; bits 0..=11 hold the handler index + 1
+/// (zero means no handler). Packing the table into 2 bytes per state keeps it cache-resident.
+const ACTION_EGG: u16 = 1 << 12;
+const ACTION_LAVA: u16 = 1 << 13;
+const ACTION_HANDLER_MASK: u16 = ACTION_EGG - 1;
 
-impl SampleAction {
-    #[inline]
-    fn skip(self) -> bool {
-        self.handler.is_none() && !self.egg && !self.lava
-    }
+struct SampleTables {
+    actions: Box<[u16]>,
+    handlers: Box<[Handler]>,
 }
 
 /// Precomputed per-state random-tick action: avoids the `BlockProps` lookup and turtle-egg
 /// lookup on every random sample.
-fn sample_actions() -> &'static [SampleAction] {
-    static TABLE: OnceLock<Box<[SampleAction]>> = OnceLock::new();
+fn sample_tables() -> &'static SampleTables {
+    static TABLE: OnceLock<SampleTables> = OnceLock::new();
     TABLE.get_or_init(|| {
         let handlers_lut = handlers();
-        (0..ferrite_data::block_props::STATE_COUNT)
+        let mut handlers_out: Vec<Handler> = Vec::new();
+        let actions = (0..ferrite_data::block_props::STATE_COUNT)
             .map(|index| {
                 let Ok(id) = u16::try_from(index) else {
-                    return SampleAction::default();
+                    return 0;
                 };
                 let props = ferrite_data::block_props::get(id);
                 let randomly = props.randomly_ticking;
                 let egg = randomly && ferrite_entity::turtle::egg_props(id).is_some();
-                let handler = if randomly && !egg {
-                    handlers_lut.get(index).copied().flatten()
-                } else {
-                    None
-                };
                 let lava = matches!(
                     props.fluid,
                     Some((
@@ -1768,10 +1761,38 @@ fn sample_actions() -> &'static [SampleAction] {
                         _
                     ))
                 );
-                SampleAction { handler, egg, lava }
+                let mut packed = 0u16;
+                if lava {
+                    packed |= ACTION_LAVA;
+                }
+                if randomly
+                    && !egg
+                    && let Some(handler) = handlers_lut.get(index).copied().flatten()
+                {
+                    let slot = match handlers_out
+                        .iter()
+                        .position(|&h| std::ptr::fn_addr_eq(h, handler))
+                    {
+                        Some(slot) => slot,
+                        None => {
+                            handlers_out.push(handler);
+                            handlers_out.len() - 1
+                        }
+                    };
+                    debug_assert!(slot < usize::from(ACTION_HANDLER_MASK));
+                    packed |= (slot + 1) as u16;
+                }
+                if egg {
+                    packed |= ACTION_EGG;
+                }
+                packed
             })
             .collect::<Vec<_>>()
-            .into_boxed_slice()
+            .into_boxed_slice();
+        SampleTables {
+            actions,
+            handlers: handlers_out.into_boxed_slice(),
+        }
     })
 }
 
@@ -1976,7 +1997,7 @@ impl RandomTicks {
         );
         let mut turtle_eggs = Vec::new();
         if speed > 0 {
-            let actions_lut = sample_actions();
+            let SampleTables { actions, handlers } = sample_tables();
             for chunk in held.keys() {
                 // Chunks outside the simulation distance are loaded but frozen.
                 if ticking.is_some_and(|ticking| !ticking.contains(chunk)) {
@@ -2034,7 +2055,8 @@ impl RandomTicks {
                     let base_y = min_y + sec_idx as i32 * 16;
                     let mut section = chunk_arc.sections().get(sec_idx).map(|s| s.blocks());
                     for _ in 0..speed {
-                        let index = self.rng.next_int(4096) as usize;
+                        // `next_int(4096)` is `(next_u64() & 4095) as i32`.
+                        let index = (self.rng.next_u64() as usize) & 4095;
                         if world.fluid.write_gen() != seen_gen {
                             if let Some(fresh) = world.fluid.cached_chunk_arc(chunk.0, chunk.1) {
                                 chunk_arc = fresh;
@@ -2051,10 +2073,10 @@ impl RandomTicks {
                             continue;
                         }
                         let id = state as u16;
-                        let Some(action) = actions_lut.get(usize::from(id)).copied() else {
+                        let Some(&action) = actions.get(usize::from(id)) else {
                             continue;
                         };
-                        if action.skip() {
+                        if action == 0 {
                             continue;
                         }
                         let pos = (
@@ -2062,7 +2084,7 @@ impl RandomTicks {
                             base_y + ((index >> 8) & 15) as i32,
                             base_z + ((index >> 4) & 15) as i32,
                         );
-                        if action.egg {
+                        if action & ACTION_EGG != 0 {
                             // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
                             use ferrite_entity::turtle::HatchStep;
                             match ferrite_entity::turtle::hatch_tick(
@@ -2084,11 +2106,16 @@ impl RandomTicks {
                                     });
                                 }
                             }
-                        } else if let Some(handler) = action.handler {
-                            handler(&mut world, pos, state, &mut self.rng);
+                        } else {
+                            let handler_slot = usize::from(action & ACTION_HANDLER_MASK);
+                            if handler_slot != 0
+                                && let Some(handler) = handlers.get(handler_slot - 1)
+                            {
+                                handler(&mut world, pos, state, &mut self.rng);
+                            }
                         }
                         // Vanilla `LavaFluid.randomTick`: lava ignites nearby flammable blocks.
-                        if action.lava {
+                        if action & ACTION_LAVA != 0 {
                             lava_tick(&mut world, pos, &mut self.rng, fire);
                         }
                     }

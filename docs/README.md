@@ -3,6 +3,8 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
+  <a href="release-notes-v1.2.19.md"><b>v1.2.19 release notes</b></a> ·
+  <a href="perf/v1.2.19/README.md"><b>v1.2.19 perf note</b></a> ·
   <a href="release-notes-v1.2.18.md"><b>v1.2.18 release notes</b></a> ·
   <a href="perf/v1.2.18/README.md"><b>v1.2.18 perf note</b></a> ·
   <a href="release-notes-v1.2.17.md"><b>v1.2.17 release notes</b></a> ·
@@ -22,9 +24,9 @@
 
 # Documentation map
 
-Current as of **2026-12-21 (`v1.2.18`; latest full benchmark matrix is `v1.2.17`)**.
+Current as of **2026-12-21 (`v1.2.19`; latest full benchmark matrix is `v1.2.17`)**.
 
-Start with the [v1.2.18 release notes](release-notes-v1.2.18.md) for the latest focused
+Start with the [v1.2.19 release notes](release-notes-v1.2.19.md) for the latest focused
 tick-path release and the [v1.2.17 performance report](perf/v1.2.17/README.md) for the latest full measured matrix
 (13 bot scenarios, 1–12-thread worldgen and all dimensions, terrain hash, and same-host
 100/400-bot comparison against Paper, Folia, Purpur and Leaf). Earlier reports are archives;
@@ -60,12 +62,13 @@ use the tables below to find the document for a task. The only open work queue i
 ## Release notes
 
 Only some releases have standalone notes. For `v1.2.6`–`v1.2.13` there are no separate
-notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.18`, `v1.2.17`, `v1.2.16`, `v1.2.15` and `v1.2.14` have standalone
-notes in [`release-notes-v1.2.18.md`](release-notes-v1.2.18.md), [`release-notes-v1.2.17.md`](release-notes-v1.2.17.md), [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
+notes; use [`perf/`](perf/README.md), the release page, and `git log`. `v1.2.19`, `v1.2.18`, `v1.2.17`, `v1.2.16`, `v1.2.15` and `v1.2.14` have standalone
+notes in [`release-notes-v1.2.19.md`](release-notes-v1.2.19.md), [`release-notes-v1.2.18.md`](release-notes-v1.2.18.md), [`release-notes-v1.2.17.md`](release-notes-v1.2.17.md), [`release-notes-v1.2.16.md`](release-notes-v1.2.16.md), [`release-notes-v1.2.15.md`](release-notes-v1.2.15.md) and [`release-notes-v1.2.14.md`](release-notes-v1.2.14.md).
 
 | Release | Notes |
 |---|---|
-| [v1.2.18](release-notes-v1.2.18.md) | **Latest standalone release notes.** Focused tick-path optimizations: player roster scans, spawn/census, traversal, tracking range and recipe tables; short release-LTO A/B measurements and full workspace verification. |
+| [v1.2.19](release-notes-v1.2.19.md) | **Latest standalone release notes.** Focused tick-path optimizations: packed random-tick action tables, lazy viewer-bitset scans and whole-word tracker fan-out, player-effect idle fast paths; short release-LTO A/B measurements and full workspace verification. |
+| [v1.2.18](release-notes-v1.2.18.md) | Focused tick-path optimizations: player roster scans, spawn/census, traversal, tracking range and recipe tables; short release-LTO A/B measurements and full workspace verification. |
 | [v1.2.17](release-notes-v1.2.17.md) | Crafting result and inventory sync fixes, fish air-tick fix, separate frozen `WORLD_SURFACE_WG` heightmaps, feature-terrain cache fix, locator source-frame cache, fresh release-LTO benchmarks and verification. |
 | [v1.2.16](release-notes-v1.2.16.md) | Dense feature tiles, fused ore-vein tables, memoized density bounds/structure starts, batched climate/noise lookups, tick/entity/fluid tightening, release-LTO worldgen benchmarks and verification. |
 | [v1.2.15](release-notes-v1.2.15.md) | CI zombie XP test fix, tick-path and worldgen micro-optimizations, release-dev measurements and verification. |
@@ -87,7 +90,8 @@ notes in [`release-notes-v1.2.18.md`](release-notes-v1.2.18.md), [`release-notes
 
 | Document | What it covers |
 |---|---|
-| [`perf/v1.2.18/README.md`](perf/v1.2.18/README.md) | **v1.2.18 focused perf note (2026-12-21).** Release-LTO 800-bot still/walk A/B vs v1.2.17; no new full matrix. |
+| [`perf/v1.2.19/README.md`](perf/v1.2.19/README.md) | **v1.2.19 focused perf note (2026-12-21).** Release-LTO 800-bot still/walk A/B vs v1.2.18 and per-stage timings; no new full matrix. |
+| [`perf/v1.2.18/README.md`](perf/v1.2.18/README.md) | v1.2.18 focused perf note (archive, 2026-12-21). Release-LTO 800-bot still/walk A/B vs v1.2.17. |
 | [`perf/v1.2.17/README.md`](perf/v1.2.17/README.md) | **Latest full report (2026-12-20).** 13-scenario bot matrix, 1–12-thread worldgen & dimensions, terrain 5-run median, Paper/Folia/Purpur/Leaf same-host 100/400-bot comparison, charts, raw logs and `metrics.json`. |
 | [`perf/v1.2.16/README.md`](perf/v1.2.16/README.md) | v1.2.16 full report (archive, 2026-12-20). |
 | [`perf/v1.2.15/README.md`](perf/v1.2.15/README.md) | v1.2.15 focused-release perf note (archive). |

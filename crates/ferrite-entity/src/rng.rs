@@ -24,6 +24,7 @@ impl Rng {
         Self(seed)
     }
 
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
@@ -48,6 +49,7 @@ impl Rng {
     }
 
     /// Uniform in `0..bound` (`bound` must be positive).
+    #[inline]
     pub fn next_int(&mut self, bound: i32) -> i32 {
         let bound = bound.max(1) as u64;
         let value = self.next_u64();

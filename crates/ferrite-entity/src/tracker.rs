@@ -1291,14 +1291,31 @@ impl FramedEmit<'_> {
                     return;
                 }
                 self.frame(pkt);
+                let FramedEmit {
+                    per_viewer_framed,
+                    framed_pkt,
+                    ..
+                } = self;
+                let framed = framed_pkt.as_slice();
                 for (w, &word) in words.iter().enumerate() {
-                    let mut m = word;
                     let b = base + (w << 6);
+                    if word == 0 || b >= per_viewer_framed.len() {
+                        continue;
+                    }
+                    // Most tracked entities are visible to whole words of viewers; copying
+                    // the frame into 64 buffers directly avoids 64 bit-extraction steps.
+                    if word == u64::MAX && b + 64 <= per_viewer_framed.len() {
+                        for buf in &mut per_viewer_framed[b..b + 64] {
+                            buf.extend_from_slice(framed);
+                        }
+                        continue;
+                    }
+                    let mut m = word;
                     while m != 0 {
                         let tz = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        if let Some(buf) = self.per_viewer_framed.get_mut(b + tz) {
-                            buf.extend_from_slice(&self.framed_pkt);
+                        if let Some(buf) = per_viewer_framed.get_mut(b + tz) {
+                            buf.extend_from_slice(framed);
                         }
                     }
                 }
@@ -1884,10 +1901,11 @@ fn track_slice_with<S: std::hash::BuildHasher>(
         if info.range == 0 {
             continue;
         }
-        if viewers.is_empty() && !data.tracker.has_any_seen() {
+        let any_seen = data.tracker.has_any_seen();
+        if viewers.is_empty() && !any_seen {
             continue;
         }
-        let mut synced_meta = data.tracker.has_any_seen();
+        let mut synced_meta = any_seen;
         if synced_meta {
             crate::mob::sync_state_metadata(data);
         }
@@ -1940,7 +1958,7 @@ fn track_slice_with<S: std::hash::BuildHasher>(
             state.has_paired = false;
         }
         if flags.has(Flags::REMOVED) {
-            if state.has_any_seen() {
+            if any_seen {
                 let packet = encode_arc(
                     &RemoveEntities {
                         ids: vec![VarInt(data.id)],
@@ -2281,7 +2299,7 @@ fn send_changes_arc(
     let id = VarInt(data.id);
     let on_ground = flags.has(Flags::ON_GROUND);
     let seen_bits = &data.tracker.seen_bits;
-    let has_present = seen_bits.iter().any(|&w| w != 0);
+    let bits_any = |bits: &[u64]| bits.iter().any(|&w| w != 0);
     let mut broadcast_pkt = |packet: &Arc<[u8]>| {
         emit_bits(seen_bits, packet);
     };
@@ -2296,7 +2314,7 @@ fn send_changes_arc(
     let was_on_ground = &mut data.tracker.was_on_ground;
     if flags.has(Flags::TELEPORTED) {
         flags.set(Flags::TELEPORTED, false);
-        if has_present {
+        if bits_any(seen_bits) {
             let pkt = encode_arc(
                 &TeleportEntity {
                     id,
@@ -2329,6 +2347,7 @@ fn send_changes_arc(
         || data.metadata.is_dirty()
         || data.equipment.is_dirty()
     {
+        let has_present = bits_any(seen_bits);
         let yaw = pack_degrees(data.yaw);
         let pitch = pack_degrees(data.pitch);
         let send_rotation = yaw != *last_yaw || pitch != *last_pitch;
@@ -2483,7 +2502,7 @@ fn send_changes_arc(
         }
         let head = pack_degrees(data.head_yaw);
         if head != *last_head_yaw {
-            if has_present {
+            if bits_any(seen_bits) {
                 let pkt = encode_arc(&EntityHeadRotation { id, yaw: head }, pkt_buf);
                 broadcast_pkt(&pkt);
             }
