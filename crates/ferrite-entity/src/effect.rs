@@ -531,6 +531,12 @@ impl ActiveEffects {
     /// Vanilla checks `duration % interval == 0` before decrementing, so a 50-tick
     /// regeneration heals on ticks 50, 100, ... in game time.
     pub fn tick(&mut self) -> EffectTicks {
+        if self.instances.is_empty() {
+            return EffectTicks {
+                events: Vec::new(),
+                expired: Vec::new(),
+            };
+        }
         let mut events = Vec::new();
         for instance in &self.instances {
             let kind = instance.kind();

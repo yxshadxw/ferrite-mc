@@ -97,26 +97,23 @@ pub fn tick_falling_blocks_into(
         return;
     }
     let kind = falling_type();
-    // Walk the dense columns directly: the old `keys().to_vec()` scan allocated and then did
-    // three hash lookups per non-falling entity every tick. `tick_falling` only sets flags and
-    // updates positions, so dense indices stay valid for the whole pass.
-    let mut dense = 0;
-    while dense < store.len() {
-        let key = store.keys()[dense];
-        let (is_falling, removed) = {
-            let data = store.data_at(dense);
-            (
-                data.kind == kind && data.block_state.is_some(),
-                store.flags_at(dense).has(Flags::REMOVED),
-            )
+    // Visit only the entities carrying a falling block state. The old dense scan paid for
+    // every mob, item and projectile in the region on every tick even with one falling block.
+    // `tick_falling` only sets flags and updates positions, so the list stays valid for the
+    // whole pass (nothing is removed until the later sweep).
+    let count = store.falling_keys().len();
+    for index in 0..count {
+        let key = store.falling_keys()[index];
+        let Some(dense) = store.dense(key) else {
+            continue;
         };
-        if is_falling
-            && !removed
-            && let Some(hit) = tick_falling(store, key, world, min_y, max_y)
-        {
+        let data = store.data_at(dense);
+        if data.kind != kind || store.flags_at(dense).has(Flags::REMOVED) {
+            continue;
+        }
+        if let Some(hit) = tick_falling(store, key, world, min_y, max_y) {
             landed.push(hit);
         }
-        dense += 1;
     }
 }
 

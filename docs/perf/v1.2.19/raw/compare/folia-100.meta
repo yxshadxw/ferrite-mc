@@ -1,0 +1,11 @@
+server=folia
+bots=100
+status=ok
+boot_s=10.06
+wall_s=50.05
+ticks_before=4200
+ticks_after=15606
+clk_tck=100
+rss_ready_kb=1437380
+rss_peak_kb=1614108
+exit_code=0

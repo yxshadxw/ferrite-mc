@@ -56,7 +56,9 @@ pub struct PlayerVitals {
     pub fire: i32,
     pub selected_slot: i32,
     /// Vanilla `Inventory` entries (`{Slot, id, count, components}`), non-empty slots only.
-    pub inventory: Vec<Tag>,
+    /// `Some` only when the region saw the inventory revision change; `None` keeps the
+    /// command state's stored copy so a scalar-only change does not rebuild the NBT.
+    pub inventory: Option<Vec<Tag>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,6 +207,8 @@ pub struct GameState {
     /// Next synthetic session for `join`; the game loop passes the real login session instead.
     next_session: u64,
     pub players: Vec<PlayerEntry>,
+    /// Position of each player in `players`, so movement updates do not scan the list.
+    player_index: HashMap<Uuid, usize>,
     /// World spawn (`/setworldspawn`), its yaw and pitch.
     pub world_spawn: [i32; 3],
     pub world_spawn_yaw: f32,
@@ -257,6 +261,7 @@ impl GameState {
             max_players,
             next_session: 0,
             players: Vec::new(),
+            player_index: HashMap::new(),
             world_spawn: [0, 64, 0],
             world_spawn_yaw: 0.0,
             world_spawn_pitch: 0.0,
@@ -322,27 +327,61 @@ impl GameState {
             selected_slot: 0,
             inventory: Vec::new(),
         });
+        self.player_index.insert(uuid, self.players.len() - 1);
         self.max_players = max_players;
         self.touch(uuid);
+    }
+
+    fn reindex_players(&mut self) {
+        self.player_index.clear();
+        self.player_index.extend(
+            self.players
+                .iter()
+                .enumerate()
+                .map(|(i, player)| (player.uuid, i)),
+        );
+    }
+
+    /// Mutable access through the UUID index; falls back to a scan and repairs the index
+    /// if the player list was changed outside the helpers (tests mutate it directly).
+    fn player_mut(&mut self, uuid: Uuid) -> Option<&mut PlayerEntry> {
+        if let Some(&i) = self.player_index.get(&uuid)
+            && self
+                .players
+                .get(i)
+                .is_some_and(|player| player.uuid == uuid)
+        {
+            return self.players.get_mut(i);
+        }
+        let i = self.players.iter().position(|player| player.uuid == uuid)?;
+        self.player_index.insert(uuid, i);
+        self.players.get_mut(i)
     }
 
     /// Records a player's last known position for commands that resolve entity state.
     pub fn set_position(&mut self, uuid: Uuid, pos: [f64; 3], yaw: f32, pitch: f32) {
         let now = self.game_time;
-        if let Some(player) = self.players.iter_mut().find(|player| player.uuid == uuid) {
-            // Standing still while the client resends its position is not activity.
-            if player.pos != pos || player.yaw != yaw || player.pitch != pitch {
-                self.more.last_active.insert(uuid, now);
+        let changed = match self.player_mut(uuid) {
+            Some(player) => {
+                // Standing still while the client resends its position is not activity.
+                let changed = player.pos != pos || player.yaw != yaw || player.pitch != pitch;
+                player.pos = pos;
+                player.yaw = yaw;
+                player.pitch = pitch;
+                changed
             }
-            player.pos = pos;
-            player.yaw = yaw;
-            player.pitch = pitch;
+            None => return,
+        };
+        if changed {
+            self.more.last_active.insert(uuid, now);
         }
     }
 
-    /// Records the player view a region reported after it changed.
-    pub fn set_vitals(&mut self, uuid: Uuid, vitals: &PlayerVitals) {
-        if let Some(player) = self.players.iter_mut().find(|player| player.uuid == uuid) {
+    /// Applies the player views a region reported after they changed. Each update is resolved
+    /// through the UUID index instead of scanning the player list (at 800 players, draining
+    /// breath changed every player every tick).
+    pub fn apply_vitals(&mut self, updates: &mut Vec<(Uuid, PlayerVitals)>) {
+        fn apply(player: &mut PlayerEntry, vitals: &PlayerVitals) {
             player.health = vitals.health;
             player.food = vitals.food;
             player.xp_level = vitals.xp_level;
@@ -353,22 +392,40 @@ impl GameState {
             player.air = vitals.air;
             player.fire = vitals.fire;
             player.selected_slot = vitals.selected_slot;
-            player.inventory.clone_from(&vitals.inventory);
+            if let Some(inventory) = &vitals.inventory {
+                player.inventory.clone_from(inventory);
+            }
+        }
+        for (uuid, vitals) in updates.drain(..) {
+            if let Some(player) = self.player_mut(uuid) {
+                apply(player, &vitals);
+            }
         }
     }
 
     /// Records the dimension a player is in after a transfer or respawn.
     pub fn set_dimension(&mut self, uuid: Uuid, dimension: super::Dimension) {
-        if let Some(player) = self.players.iter_mut().find(|player| player.uuid == uuid) {
+        if let Some(player) = self.player_mut(uuid) {
             player.dimension = dimension;
         }
     }
 
     pub fn leave(&mut self, uuid: Uuid) {
-        if let Some(player) = self.players.iter().find(|player| player.uuid == uuid) {
-            self.more.player_tags.insert(uuid, player.tags.clone());
+        let index = self
+            .player_index
+            .get(&uuid)
+            .copied()
+            .filter(|&i| {
+                self.players
+                    .get(i)
+                    .is_some_and(|player| player.uuid == uuid)
+            })
+            .or_else(|| self.players.iter().position(|player| player.uuid == uuid));
+        if let Some(i) = index {
+            let player = self.players.remove(i);
+            self.more.player_tags.insert(uuid, player.tags);
+            self.reindex_players();
         }
-        self.players.retain(|player| player.uuid != uuid);
         self.more.last_active.remove(&uuid);
     }
 
