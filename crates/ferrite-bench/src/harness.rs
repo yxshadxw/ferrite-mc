@@ -60,6 +60,11 @@ enum PlayReply {
     ChunkBatch,
 }
 
+/// How long a bot waits for data before giving up, at least.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How much later than that the watchdog is armed, so that most reads leave it alone.
+const READ_TIMEOUT_SLACK: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct Bot {
     stream: TcpStream,
     encoder: FrameEncoder,
@@ -68,6 +73,9 @@ struct Bot {
     recent: std::collections::VecDeque<i32>,
     /// Where the server last placed this bot.
     placed: [f64; 3],
+    /// Fails a read the server never answers. Re-armed only now and then: a timer per read made
+    /// the bots contend on the runtime's timer lock and dominate the measured CPU.
+    watchdog: std::pin::Pin<Box<tokio::time::Sleep>>,
 }
 impl Bot {
     async fn send<P: Packet>(&mut self, p: &P) {
@@ -78,19 +86,24 @@ impl Bot {
         self.stream.write_all(&wire).await.unwrap();
     }
     async fn read_more(&mut self) {
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            let mut bytes = [0u8; 8192];
-            let n = self.stream.read(&mut bytes).await.unwrap();
-            assert_ne!(
-                n, 0,
-                "server closed the connection; last packet ids {:?}",
-                self.recent
-            );
-            BYTES_RX.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-            self.decoder.feed(&bytes[..n]);
-        })
-        .await
-        .unwrap();
+        let now = tokio::time::Instant::now();
+        if self.watchdog.deadline() < now + READ_TIMEOUT {
+            self.watchdog
+                .as_mut()
+                .reset(now + READ_TIMEOUT + READ_TIMEOUT_SLACK);
+        }
+        let mut bytes = [0u8; 8192];
+        let n = tokio::select! {
+            n = self.stream.read(&mut bytes) => n.unwrap(),
+            _ = &mut self.watchdog => panic!("no data from the server for {READ_TIMEOUT:?}"),
+        };
+        assert_ne!(
+            n, 0,
+            "server closed the connection; last packet ids {:?}",
+            self.recent
+        );
+        BYTES_RX.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        self.decoder.feed(&bytes[..n]);
     }
     async fn read(&mut self) -> Vec<u8> {
         loop {
@@ -174,6 +187,7 @@ impl Bot {
             decoder: FrameDecoder::default(),
             recent: Default::default(),
             placed: [0.0; 3],
+            watchdog: Box::pin(tokio::time::sleep(READ_TIMEOUT + READ_TIMEOUT_SLACK)),
         };
         b.send(&Intention {
             protocol_version: 777,
@@ -562,9 +576,11 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
                 tokio::time::Instant::now() + std::time::Duration::from_secs(walk_secs);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
             let mut x = initial[0]; let mut z = initial[2]; let mut rng = i as u64 + 1;
+            let deadline_timer = tokio::time::sleep_until(deadline);
+            tokio::pin!(deadline_timer);
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = &mut deadline_timer => break,
                     _ = interval.tick() => if !still { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1); x += ((rng >> 32) % 3) as f64 - 1.0; z += ((rng >> 40) % 3) as f64 - 1.0; bot.send(&MovePosition {x,y:initial[1],z,flags:1}).await; },
                     _ = bot.next_play() => {},
                 }
@@ -837,9 +853,11 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
                 .unwrap()
                 .push(j0.elapsed().as_secs_f64() * 1000.0);
             let settle = tokio::time::Instant::now() + std::time::Duration::from_secs(settle_secs);
+            let settle_timer = tokio::time::sleep_until(settle);
+            tokio::pin!(settle_timer);
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(settle) => break,
+                    _ = &mut settle_timer => break,
                     _ = bot.next_play() => {},
                 }
             }
@@ -850,9 +868,11 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
             let [orig_x, y, orig_z] = bot.placed;
             let mut rng = i as u64 + 1;
             let still = std::env::var("BOTS_STILL").as_deref() == Ok("1");
+            let deadline_timer = tokio::time::sleep_until(deadline);
+            tokio::pin!(deadline_timer);
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = &mut deadline_timer => break,
                     _ = interval.tick() => if !still {
                         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
                         let x = orig_x + (((rng >> 32) % 3) as f64 - 1.0) * 0.01;
