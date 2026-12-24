@@ -637,6 +637,7 @@ impl Placer<'_> {
         self.create_roof(above(origin, 27), rotation, third, None);
 
         let collections = [Floor::First, Floor::Upper, Floor::Upper];
+        #[allow(clippy::needless_range_loop)]
         for floor_num in 0..3usize {
             let floor_origin = above(
                 origin,

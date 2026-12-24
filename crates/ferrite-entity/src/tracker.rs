@@ -1730,6 +1730,7 @@ impl VisibilityCache {
                         }
                     }
                 } else {
+                    #[allow(clippy::needless_range_loop)]
                     for slot in 0..old_rows {
                         if !self.used[slot] {
                             continue;

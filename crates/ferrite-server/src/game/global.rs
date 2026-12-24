@@ -827,6 +827,7 @@ fn run_tracking_chunk(
                     if cdx * cdx + cdy * cdy + cdz * cdz > 48.0 * 48.0 {
                         continue;
                     }
+                    #[allow(clippy::needless_range_loop)]
                     for ti in cell.ti_start..cell.ti_end {
                         if observer_index == ti || !input.observer_dirty[ti] {
                             continue;

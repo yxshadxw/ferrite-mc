@@ -3426,7 +3426,9 @@ pub fn tick_full_with_scratch(
                                             eye.z - player_eye.z,
                                         );
                                         let dist_sq = to_mob.length_sqr();
-                                        if dist_sq < 1e-6 || dist_sq > 32.0 * 32.0 {
+                                        #[allow(clippy::manual_range_contains)] // NaN passes
+                                        let out_of_range = dist_sq < 1e-6 || dist_sq > 32.0 * 32.0;
+                                        if out_of_range {
                                             return false;
                                         }
                                         let dot = gaze.look.normalize().dot(to_mob.normalize());

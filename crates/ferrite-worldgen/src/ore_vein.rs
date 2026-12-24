@@ -860,6 +860,7 @@ impl<'a> FusedVein<'a> {
             || slots[3] == usize::MAX
         {
             let y_cells = self.y_cells(ctx.min_y);
+            #[allow(clippy::needless_range_loop)]
             for i in 0..4 {
                 slots[i] = ensure_grid(grids, ctx, self.grid_inputs[i], self.grid_keys[i], y_cells);
             }

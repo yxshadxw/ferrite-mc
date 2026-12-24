@@ -3372,6 +3372,7 @@ impl LegacyNetherNoise {
                     (&fy, &ry)
                 };
                 let mut ptrs = [&self.layers[idx].0.0; 8];
+                #[allow(clippy::needless_range_loop)]
                 for lane in 0..chunk {
                     ptrs[lane] = &self.layers[idx + lane].0.0;
                 }

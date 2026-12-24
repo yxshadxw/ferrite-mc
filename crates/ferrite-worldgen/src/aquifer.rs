@@ -577,6 +577,7 @@ impl<'a> Aquifer<'a> {
                 }
             } else {
                 let mut d = [0i32; 12];
+                #[allow(clippy::needless_range_loop)]
                 for i in 0..12 {
                     let dx = self.last_cand_x[i] - x;
                     let dy = self.last_cand_y[i] - y;
@@ -588,6 +589,7 @@ impl<'a> Aquifer<'a> {
             #[cfg(not(target_arch = "x86_64"))]
             {
                 let mut d = [0i32; 12];
+                #[allow(clippy::needless_range_loop)]
                 for i in 0..12 {
                     let dx = self.last_cand_x[i] - x;
                     let dy = self.last_cand_y[i] - y;

@@ -293,7 +293,9 @@ pub fn scan_turn(yaw: f32, rate: f32, pos: Vec3, player: Vec3) -> (f32, f32) {
     let (hx, hz) = heading(yaw);
     let dot = (to_player.x * hx + to_player.z * hz) as f32;
     let angle = f64::from(dot).acos() as f32 * 57.295_776 + 0.5;
-    if !(angle < 0.0 || angle > SCAN_TURN_THRESHOLD) {
+    #[allow(clippy::manual_range_contains)] // keeps NaN behaviour
+    let off_heading = angle < 0.0 || angle > SCAN_TURN_THRESHOLD;
+    if !off_heading {
         return (yaw, rate);
     }
     let d0 = player.x - head.x;
@@ -982,6 +984,9 @@ pub fn fly(
             }
             Some(target) => {
                 let distance_sqr = target.distance_to_sqr(pos);
+                #[allow(clippy::manual_range_contains)] // keeps NaN behaviour
+                let out_of_band = distance_sqr < CHARGE_REACH * CHARGE_REACH
+                    || distance_sqr > CHARGE_FAR * CHARGE_FAR;
                 if charge_recovery > 0 {
                     let before = charge_recovery;
                     charge_recovery += 1;
@@ -991,10 +996,7 @@ pub fn fly(
                         charge_target_pos = None;
                         charge_recovery = 0;
                     }
-                } else if distance_sqr < CHARGE_REACH * CHARGE_REACH
-                    || distance_sqr > CHARGE_FAR * CHARGE_FAR
-                    || collided
-                {
+                } else if out_of_band || collided {
                     charge_recovery = 1;
                 }
             }

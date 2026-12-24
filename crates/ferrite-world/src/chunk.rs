@@ -480,6 +480,7 @@ impl Chunk {
                         let mut wi = start_idx / per;
                         let mut lane = start_idx % per;
                         let mut w = packed[wi] >> (lane * bpe);
+                        #[allow(clippy::needless_range_loop)]
                         for col in 0..256 {
                             let m = pal_mask[(w & entry_mask) as usize];
                             lane += 1;
