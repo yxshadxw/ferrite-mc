@@ -40,6 +40,10 @@ stages! {
     Springs => "features: springs",
     Vegetation => "features: vegetation/trees",
     TopLayer => "features: top layer",
+    Fortress => "nether fortress",
+    DimFeatures => "features: nether/end steps",
+    HostTerrain => "features: neighbour terrain (glue)",
+    HostBiome => "features: host biome lookup",
     Pack => "section palette pack",
     Heightmaps => "heightmaps",
     Light => "light",
@@ -49,6 +53,7 @@ const COUNT: usize = NAMES.len();
 #[cfg_attr(not(feature = "stage-timers"), allow(dead_code))]
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static TOTALS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
+static CALLS: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 
 thread_local! {
     static CHILD_NS: Cell<u64> = const { Cell::new(0) };
@@ -65,6 +70,15 @@ pub fn take() -> Vec<(&'static str, u64)> {
         .iter()
         .zip(&TOTALS)
         .map(|(name, total)| (*name, total.swap(0, Ordering::Relaxed)))
+        .collect()
+}
+
+/// Returns how often every stage ran, indexed like [`NAMES`], and resets the counters. The calls
+/// of "surface rules" per chunk show how often terrain is generated again for a neighbour.
+pub fn take_calls() -> Vec<u64> {
+    CALLS
+        .iter()
+        .map(|calls| calls.swap(0, Ordering::Relaxed))
         .collect()
 }
 
@@ -106,6 +120,7 @@ impl Drop for Guard {
             let elapsed = start.elapsed().as_nanos() as u64;
             let children = CHILD_NS.with(|c| c.replace(outer_children + elapsed));
             TOTALS[stage as usize].fetch_add(elapsed.saturating_sub(children), Ordering::Relaxed);
+            CALLS[stage as usize].fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -117,7 +132,7 @@ mod tests {
     #[test]
     fn nested_stages_report_exclusive_time() {
         set_enabled(true);
-        let _ = take();
+        let _ = (take(), take_calls());
         {
             let _outer = enter(Stage::Generate);
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -128,6 +143,9 @@ mod tests {
         }
         set_enabled(false);
         let table = take();
+        let calls = take_calls();
+        assert_eq!(calls[Stage::Ores as usize], 1);
+        assert_eq!(calls[Stage::Generate as usize], 1);
         let get = |s: Stage| table[s as usize].1;
         assert!(get(Stage::Ores) >= 20_000_000);
         assert!(get(Stage::Generate) >= 5_000_000);
