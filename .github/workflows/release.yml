@@ -15,7 +15,7 @@ on:
         description: Build ferrite-server with Profile-Guided Optimization (PGO, slower)
         type: boolean
         required: false
-        default: false
+        default: true
   push:
     tags:
       - "v*"
@@ -106,9 +106,9 @@ jobs:
         run: cargo build --release -p ferrite-bench --bin ferrite-bench
 
       - name: Build ferrite-server (PGO, Unix)
-        # PGO builds the server twice and runs a bot training pass, which dominated release
-        # time. It is now opt-in for manual dispatches.
-        if: matrix.kind == 'unix' && github.event_name == 'workflow_dispatch' && github.event.inputs.enable_pgo == 'true'
+        # PGO builds the server twice and runs a training pass, so it dominates release time.
+        # On by default like Windows; a manual dispatch can turn it off with `enable_pgo`.
+        if: matrix.kind == 'unix' && (github.event_name != 'workflow_dispatch' || github.event.inputs.enable_pgo != 'false')
         shell: bash
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
@@ -131,9 +131,8 @@ jobs:
           Copy-Item -Force target/pgo-release/ferrite-server-pgo.exe target/release/ferrite-server.exe
 
       - name: Build ferrite-server (non-PGO fallback)
-        # Unix PGO is opt-in, so every Unix run that did not request it (tag pushes included)
-        # builds the plain release binary here. Windows keeps its PGO step above.
-        if: matrix.kind == 'unix' && !(github.event_name == 'workflow_dispatch' && github.event.inputs.enable_pgo == 'true')
+        # Only for a manual dispatch that turned PGO off: builds the plain Unix binary.
+        if: matrix.kind == 'unix' && github.event_name == 'workflow_dispatch' && github.event.inputs.enable_pgo == 'false'
         env:
           RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
         run: cargo build --release -p ferrite-server --bin ferrite-server
