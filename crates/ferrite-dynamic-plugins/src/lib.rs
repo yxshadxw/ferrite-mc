@@ -890,7 +890,7 @@ impl DynamicPluginInstance {
         if !self.disabled {
             self.disabled = true;
             if let Some(on_disable) = self.vtable.on_disable {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_disable()));
+                call_hook(on_disable);
             }
         }
     }
@@ -1039,7 +1039,7 @@ impl DynamicPluginManager {
             }));
         }
         if let Some(on_enable) = vtable.on_enable {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_enable()));
+            call_hook(on_enable);
         }
         let meta = LoadedDynamicPlugin {
             name,
@@ -1247,7 +1247,7 @@ impl DynamicPluginManager {
             }));
         }
         if let Some(on_enable) = vtable.on_enable {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| on_enable()));
+            call_hook(on_enable);
         }
         let meta = LoadedDynamicPlugin {
             name,
@@ -1555,7 +1555,7 @@ impl DynamicPluginManager {
             if let Some(v2) = &plugin.vtable_v2
                 && let Some(f) = v2.on_tick
             {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f()));
+                call_hook(f);
             }
         }
     }
@@ -1793,6 +1793,13 @@ fn read_utf8(ptr: *const u8, len: usize) -> Option<String> {
     // SAFETY: Caller guarantees `(ptr, len)` points to valid static bytes from the vtable.
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+/// Calls a plugin's `extern "C"` hook, keeping a panic in it away from the server.
+fn call_hook(hook: extern "C" fn()) {
+    // Before Rust 1.101 an `extern "C" fn` is no `FnOnce` here, so the closure has to stay.
+    #[allow(clippy::redundant_closure)]
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook()));
 }
 
 #[cfg(test)]

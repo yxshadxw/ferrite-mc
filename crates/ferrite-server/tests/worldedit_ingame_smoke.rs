@@ -245,8 +245,11 @@ fn spawn_log_collector<R: std::io::Read + Send + 'static>(
     sink: Arc<Mutex<Vec<String>>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        for line in BufReader::new(reader).lines().map_while(Result::ok) {
-            sink.lock().unwrap().push(line);
+        // Java logs dates in the system's own encoding (CP949 on Korean Windows), so a line need
+        // not be UTF-8.
+        for line in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            sink.lock().unwrap().push(line.trim_end().to_owned());
         }
     })
 }

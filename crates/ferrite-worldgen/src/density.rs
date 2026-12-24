@@ -2215,151 +2215,6 @@ impl DensityFunction {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::random::XoroshiroRandom;
-
-    #[test]
-    fn gradient_interpolates_and_clamps() {
-        let df = DensityFunction::Gradient {
-            axis: Axis::Y,
-            from_coordinate: 0,
-            to_coordinate: 100,
-            from_value: 1.0,
-            to_value: -1.0,
-        };
-        let noises = NoiseMap::new();
-        assert_eq!(df.compute(FunctionContext::new(0, -10, 0), &noises), 1.0);
-        assert_eq!(df.compute(FunctionContext::new(0, 50, 0), &noises), 0.0);
-        assert_eq!(df.compute(FunctionContext::new(0, 150, 0), &noises), -1.0);
-    }
-
-    #[test]
-    fn noise_and_spline_evaluate_cleanly() {
-        let mut noises = NoiseMap::new();
-        let mut rng = XoroshiroRandom::from_seed(99);
-        noises.insert(
-            "minecraft:continents".to_string(),
-            Arc::new(NormalNoise::new(&mut rng, -9, &[1.0, 1.0])),
-        );
-        let spline = DensityFunction::Spline(Box::new(CubicSpline {
-            coordinate: Box::new(DensityFunction::Noise {
-                noise_id: "minecraft:continents".to_string(),
-                noise: None,
-                xz_scale: 0.25,
-                y_scale: 0.0,
-                shift_x: None,
-                shift_z: None,
-            }),
-            points: vec![
-                SplinePoint {
-                    location: -1.0,
-                    value: SplineValue::Constant(-0.5),
-                    derivative: 0.0,
-                },
-                SplinePoint {
-                    location: 1.0,
-                    value: SplineValue::Constant(0.5),
-                    derivative: 0.0,
-                },
-            ],
-        }));
-        let val = spline.compute(FunctionContext::new(16, 64, -32), &noises);
-        assert!(val.is_finite());
-    }
-
-    /// Regression: the noodle expression has four `interpolated` nodes; each must be replaced by
-    /// its own interpolated value in pre-order (an untaken `range_choice` branch still counts).
-    #[test]
-    fn pure_outer_expression_substitutes_interpolated_nodes_in_pre_order() {
-        let node = |n: f64| DensityFunction::Interpolated(Box::new(DensityFunction::Constant(n)));
-        let tree = DensityFunction::RangeChoice {
-            input: Box::new(node(0.0)),
-            min_inclusive: -1.0e6,
-            max_exclusive: 0.0,
-            when_in_range: Box::new(DensityFunction::Constant(64.0)),
-            when_out_of_range: Box::new(DensityFunction::Binary {
-                op: BinaryOp::Add,
-                arg1: Box::new(node(0.0)),
-                arg2: Box::new(DensityFunction::Binary {
-                    op: BinaryOp::Mul,
-                    arg1: Box::new(DensityFunction::Binary {
-                        op: BinaryOp::Max,
-                        arg1: Box::new(DensityFunction::Mapped {
-                            op: MappedOp::Abs,
-                            input: Box::new(node(0.0)),
-                        }),
-                        arg2: Box::new(DensityFunction::Mapped {
-                            op: MappedOp::Abs,
-                            input: Box::new(node(0.0)),
-                        }),
-                    }),
-                    arg2: Box::new(DensityFunction::Constant(1.5)),
-                }),
-            }),
-        };
-        let mut nodes = Vec::new();
-        assert!(tree.pure_outer_interpolated(&mut nodes));
-        assert_eq!(nodes.len(), 4);
-        // toggle < 0 selects the constant branch.
-        assert_eq!(tree.eval_outer_multi_f32(&[-0.5, 1.0, 2.0, 3.0], 0), 64.0);
-        // toggle >= 0: thickness + max(|ridge a|, |ridge b|) * 1.5.
-        assert_eq!(tree.eval_outer_multi_f32(&[0.5, -0.25, -2.0, 1.0], 0), 2.75);
-
-        let prog = OuterProgram::compile(&tree).expect("outer tree must compile to RPN bytecode");
-        assert_eq!(prog.eval(&[-0.5, 1.0, 2.0, 3.0]), 64.0);
-        assert_eq!(prog.eval(&[0.5, -0.25, -2.0, 1.0]), 2.75);
-    }
-
-    #[test]
-    fn compute_batch_xz_matches_scalar_compute_cached() {
-        let mut rng = crate::random::XoroshiroRandom::from_seed(0xA55A_5AA5_1234_5678);
-        let noise = std::sync::Arc::new(crate::noise::NormalNoise::with_base_amplitude(
-            &mut rng,
-            -7,
-            &[1.0, 1.0, 1.0],
-            1.0,
-        ));
-        let mut noises = NoiseMap::new();
-        noises.insert("minecraft:test".to_owned(), noise.clone());
-        let df = DensityFunction::Cached {
-            id: 0,
-            is_2d: true,
-            input: Box::new(DensityFunction::Mapped {
-                op: MappedOp::Squeeze,
-                input: Box::new(DensityFunction::ShiftedNoise {
-                    noise_id: "minecraft:test".to_owned(),
-                    noise: Some(noise),
-                    xz_scale: 0.25,
-                    y_scale: 0.0,
-                    shift_x: Box::new(DensityFunction::Constant(1.5)),
-                    shift_y: Box::new(DensityFunction::Constant(0.0)),
-                    shift_z: Box::new(DensityFunction::Constant(-2.25)),
-                }),
-            }),
-        };
-        let mut xs = [0i32; 16];
-        let mut zs = [0i32; 16];
-        for i in 0..16 {
-            xs[i] = ((i % 4) as i32) * 4 + 32;
-            zs[i] = ((i / 4) as i32) * 4 - 48;
-        }
-        let mut cache_batch = EvalCache::new(1);
-        let mut batch_out = [0.0f64; 16];
-        df.compute_batch_xz(&xs, 64, &zs, &noises, &mut cache_batch, &mut batch_out);
-        let mut cache_scalar = EvalCache::new(1);
-        for i in 0..16 {
-            let scalar = df.compute_cached(
-                FunctionContext::new(xs[i], 64, zs[i]),
-                &noises,
-                &mut cache_scalar,
-            );
-            assert_eq!(batch_out[i].to_bits(), scalar.to_bits(), "lane {i}");
-        }
-    }
-}
-
 /// A single-input pure outer expression (e.g. `squeeze(interpolated)`) recognised at setup so
 /// the per-block loop can evaluate it without walking the AST.
 #[derive(Debug, Clone, Copy)]
@@ -2724,5 +2579,150 @@ impl OuterProgram {
             }
         }
         if sp > 0 { stack[0] } else { 0.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::random::XoroshiroRandom;
+
+    #[test]
+    fn gradient_interpolates_and_clamps() {
+        let df = DensityFunction::Gradient {
+            axis: Axis::Y,
+            from_coordinate: 0,
+            to_coordinate: 100,
+            from_value: 1.0,
+            to_value: -1.0,
+        };
+        let noises = NoiseMap::new();
+        assert_eq!(df.compute(FunctionContext::new(0, -10, 0), &noises), 1.0);
+        assert_eq!(df.compute(FunctionContext::new(0, 50, 0), &noises), 0.0);
+        assert_eq!(df.compute(FunctionContext::new(0, 150, 0), &noises), -1.0);
+    }
+
+    #[test]
+    fn noise_and_spline_evaluate_cleanly() {
+        let mut noises = NoiseMap::new();
+        let mut rng = XoroshiroRandom::from_seed(99);
+        noises.insert(
+            "minecraft:continents".to_string(),
+            Arc::new(NormalNoise::new(&mut rng, -9, &[1.0, 1.0])),
+        );
+        let spline = DensityFunction::Spline(Box::new(CubicSpline {
+            coordinate: Box::new(DensityFunction::Noise {
+                noise_id: "minecraft:continents".to_string(),
+                noise: None,
+                xz_scale: 0.25,
+                y_scale: 0.0,
+                shift_x: None,
+                shift_z: None,
+            }),
+            points: vec![
+                SplinePoint {
+                    location: -1.0,
+                    value: SplineValue::Constant(-0.5),
+                    derivative: 0.0,
+                },
+                SplinePoint {
+                    location: 1.0,
+                    value: SplineValue::Constant(0.5),
+                    derivative: 0.0,
+                },
+            ],
+        }));
+        let val = spline.compute(FunctionContext::new(16, 64, -32), &noises);
+        assert!(val.is_finite());
+    }
+
+    /// Regression: the noodle expression has four `interpolated` nodes; each must be replaced by
+    /// its own interpolated value in pre-order (an untaken `range_choice` branch still counts).
+    #[test]
+    fn pure_outer_expression_substitutes_interpolated_nodes_in_pre_order() {
+        let node = |n: f64| DensityFunction::Interpolated(Box::new(DensityFunction::Constant(n)));
+        let tree = DensityFunction::RangeChoice {
+            input: Box::new(node(0.0)),
+            min_inclusive: -1.0e6,
+            max_exclusive: 0.0,
+            when_in_range: Box::new(DensityFunction::Constant(64.0)),
+            when_out_of_range: Box::new(DensityFunction::Binary {
+                op: BinaryOp::Add,
+                arg1: Box::new(node(0.0)),
+                arg2: Box::new(DensityFunction::Binary {
+                    op: BinaryOp::Mul,
+                    arg1: Box::new(DensityFunction::Binary {
+                        op: BinaryOp::Max,
+                        arg1: Box::new(DensityFunction::Mapped {
+                            op: MappedOp::Abs,
+                            input: Box::new(node(0.0)),
+                        }),
+                        arg2: Box::new(DensityFunction::Mapped {
+                            op: MappedOp::Abs,
+                            input: Box::new(node(0.0)),
+                        }),
+                    }),
+                    arg2: Box::new(DensityFunction::Constant(1.5)),
+                }),
+            }),
+        };
+        let mut nodes = Vec::new();
+        assert!(tree.pure_outer_interpolated(&mut nodes));
+        assert_eq!(nodes.len(), 4);
+        // toggle < 0 selects the constant branch.
+        assert_eq!(tree.eval_outer_multi_f32(&[-0.5, 1.0, 2.0, 3.0], 0), 64.0);
+        // toggle >= 0: thickness + max(|ridge a|, |ridge b|) * 1.5.
+        assert_eq!(tree.eval_outer_multi_f32(&[0.5, -0.25, -2.0, 1.0], 0), 2.75);
+
+        let prog = OuterProgram::compile(&tree).expect("outer tree must compile to RPN bytecode");
+        assert_eq!(prog.eval(&[-0.5, 1.0, 2.0, 3.0]), 64.0);
+        assert_eq!(prog.eval(&[0.5, -0.25, -2.0, 1.0]), 2.75);
+    }
+
+    #[test]
+    fn compute_batch_xz_matches_scalar_compute_cached() {
+        let mut rng = crate::random::XoroshiroRandom::from_seed(0xA55A_5AA5_1234_5678);
+        let noise = std::sync::Arc::new(crate::noise::NormalNoise::with_base_amplitude(
+            &mut rng,
+            -7,
+            &[1.0, 1.0, 1.0],
+            1.0,
+        ));
+        let mut noises = NoiseMap::new();
+        noises.insert("minecraft:test".to_owned(), noise.clone());
+        let df = DensityFunction::Cached {
+            id: 0,
+            is_2d: true,
+            input: Box::new(DensityFunction::Mapped {
+                op: MappedOp::Squeeze,
+                input: Box::new(DensityFunction::ShiftedNoise {
+                    noise_id: "minecraft:test".to_owned(),
+                    noise: Some(noise),
+                    xz_scale: 0.25,
+                    y_scale: 0.0,
+                    shift_x: Box::new(DensityFunction::Constant(1.5)),
+                    shift_y: Box::new(DensityFunction::Constant(0.0)),
+                    shift_z: Box::new(DensityFunction::Constant(-2.25)),
+                }),
+            }),
+        };
+        let mut xs = [0i32; 16];
+        let mut zs = [0i32; 16];
+        for i in 0..16 {
+            xs[i] = ((i % 4) as i32) * 4 + 32;
+            zs[i] = ((i / 4) as i32) * 4 - 48;
+        }
+        let mut cache_batch = EvalCache::new(1);
+        let mut batch_out = [0.0f64; 16];
+        df.compute_batch_xz(&xs, 64, &zs, &noises, &mut cache_batch, &mut batch_out);
+        let mut cache_scalar = EvalCache::new(1);
+        for i in 0..16 {
+            let scalar = df.compute_cached(
+                FunctionContext::new(xs[i], 64, zs[i]),
+                &noises,
+                &mut cache_scalar,
+            );
+            assert_eq!(batch_out[i].to_bits(), scalar.to_bits(), "lane {i}");
+        }
     }
 }

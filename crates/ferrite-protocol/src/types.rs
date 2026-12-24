@@ -193,88 +193,6 @@ impl Decode for ParticleOptions {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn translatable_nests_component_arguments() {
-        let mob = PlainText::translatable("entity.minecraft.zombie", &[], None, Some("Zombie"));
-        let text = PlainText::translatable(
-            "death.attack.mob",
-            &["haru".to_owned(), mob.0],
-            None,
-            Some("haru was slain by Zombie"),
-        );
-        let mut out = Vec::new();
-        text.encode(&mut out);
-        assert_eq!(out[0], 10, "a translatable is a compound component");
-        let with = out
-            .windows(7)
-            .position(|w| w == b"\x09\x00\x04with")
-            .expect("with list");
-        assert_eq!(out[with + 7], 10, "with elements are compounds");
-        // The nested argument keeps its own translate key instead of pre-rendered text.
-        assert!(out.windows(23).any(|w| w == b"entity.minecraft.zombie"));
-        let back = PlainText::decode(&mut out.as_slice()).unwrap();
-        assert_eq!(back.0, "haru was slain by Zombie");
-    }
-
-    #[test]
-    fn lp_vec3_matches_vanilla_quantization() {
-        let mut out = Vec::new();
-        LpVec3([1e-6, 0.0, -1e-6]).encode(&mut out);
-        assert_eq!(out, [0]);
-        for v in [
-            [0.0, 0.2, 0.0],
-            [0.05, -0.04, -0.1],
-            [3.0, -2.5, 1.0],
-            [7.9, 0.0, -12.3],
-            [1000.0, 1.0, -0.5],
-        ] {
-            let mut out = Vec::new();
-            LpVec3(v).encode(&mut out);
-            let back = LpVec3::decode(&mut out.as_slice()).unwrap().0;
-            let scale = v.iter().fold(0.0f64, |m, c| m.max(c.abs())).ceil();
-            for (a, b) in v.iter().zip(back) {
-                assert!(
-                    (a - b).abs() <= scale / 32766.0 + 1e-12,
-                    "{v:?} -> {back:?}"
-                );
-            }
-        }
-        // Scale 1: lowest byte carries markers 01 and no continuation.
-        let mut out = Vec::new();
-        LpVec3([0.0, 0.2, 0.0]).encode(&mut out);
-        assert_eq!(out.len(), 6);
-        assert_eq!(out[0] & 7, 1);
-        // Scale 13 needs the VarInt continuation.
-        let mut out = Vec::new();
-        LpVec3([0.0, 0.0, -12.3]).encode(&mut out);
-        assert_eq!(out.len(), 7);
-        assert_eq!(out[0] & 7, 4 | (13 & 3));
-        assert_eq!(out[6], 13 >> 2);
-    }
-
-    #[test]
-    #[allow(clippy::unusual_byte_groupings)] // grouped as x / z / y fields
-    fn block_pos_packs() {
-        for p in [
-            BlockPos::new(0, 0, 0),
-            BlockPos::new(-1, -64, 1),
-            BlockPos::new(30_000_000, 319, -30_000_000),
-        ] {
-            assert_eq!(BlockPos::unpack(p.pack()), p);
-        }
-        // Known value from the protocol docs: (18357644, 831, -20882616).
-        let p = BlockPos::new(18357644, 831, -20882616);
-        assert_eq!(
-            p.pack() as u64,
-            0b01000110000001110110001100_10110000010101101101001000_001100111111
-        );
-    }
-}
-
 /// A translatable text component, `{translate: key}` as network NBT (the title of vanilla
 /// containers such as `container.crafting`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -629,5 +547,87 @@ impl Decode for PlainText {
             return Ok(Self(rendered));
         }
         Err(DecodeError::Invalid("expected NBT string or compound"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translatable_nests_component_arguments() {
+        let mob = PlainText::translatable("entity.minecraft.zombie", &[], None, Some("Zombie"));
+        let text = PlainText::translatable(
+            "death.attack.mob",
+            &["haru".to_owned(), mob.0],
+            None,
+            Some("haru was slain by Zombie"),
+        );
+        let mut out = Vec::new();
+        text.encode(&mut out);
+        assert_eq!(out[0], 10, "a translatable is a compound component");
+        let with = out
+            .windows(7)
+            .position(|w| w == b"\x09\x00\x04with")
+            .expect("with list");
+        assert_eq!(out[with + 7], 10, "with elements are compounds");
+        // The nested argument keeps its own translate key instead of pre-rendered text.
+        assert!(out.windows(23).any(|w| w == b"entity.minecraft.zombie"));
+        let back = PlainText::decode(&mut out.as_slice()).unwrap();
+        assert_eq!(back.0, "haru was slain by Zombie");
+    }
+
+    #[test]
+    fn lp_vec3_matches_vanilla_quantization() {
+        let mut out = Vec::new();
+        LpVec3([1e-6, 0.0, -1e-6]).encode(&mut out);
+        assert_eq!(out, [0]);
+        for v in [
+            [0.0, 0.2, 0.0],
+            [0.05, -0.04, -0.1],
+            [3.0, -2.5, 1.0],
+            [7.9, 0.0, -12.3],
+            [1000.0, 1.0, -0.5],
+        ] {
+            let mut out = Vec::new();
+            LpVec3(v).encode(&mut out);
+            let back = LpVec3::decode(&mut out.as_slice()).unwrap().0;
+            let scale = v.iter().fold(0.0f64, |m, c| m.max(c.abs())).ceil();
+            for (a, b) in v.iter().zip(back) {
+                assert!(
+                    (a - b).abs() <= scale / 32766.0 + 1e-12,
+                    "{v:?} -> {back:?}"
+                );
+            }
+        }
+        // Scale 1: lowest byte carries markers 01 and no continuation.
+        let mut out = Vec::new();
+        LpVec3([0.0, 0.2, 0.0]).encode(&mut out);
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[0] & 7, 1);
+        // Scale 13 needs the VarInt continuation.
+        let mut out = Vec::new();
+        LpVec3([0.0, 0.0, -12.3]).encode(&mut out);
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[0] & 7, 4 | (13 & 3));
+        assert_eq!(out[6], 13 >> 2);
+    }
+
+    #[test]
+    #[allow(clippy::unusual_byte_groupings)] // grouped as x / z / y fields
+    fn block_pos_packs() {
+        for p in [
+            BlockPos::new(0, 0, 0),
+            BlockPos::new(-1, -64, 1),
+            BlockPos::new(30_000_000, 319, -30_000_000),
+        ] {
+            assert_eq!(BlockPos::unpack(p.pack()), p);
+        }
+        // Known value from the protocol docs: (18357644, 831, -20882616).
+        let p = BlockPos::new(18357644, 831, -20882616);
+        assert_eq!(
+            p.pack() as u64,
+            0b01000110000001110110001100_10110000010101101101001000_001100111111
+        );
     }
 }
