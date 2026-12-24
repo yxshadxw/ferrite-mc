@@ -682,34 +682,9 @@ impl DimHost<'_> {
         if let Some(cached) = self.seen.borrow().get(&chunk) {
             return cached.clone();
         }
-        if self.dimension == Dimension::Nether
-            && let Some(shared) = self.generator.nether_terrain.get_cloned(&chunk)
-        {
-            self.seen.borrow_mut().insert(chunk, shared.clone());
-            return shared;
-        }
-        let beardifier = self
+        let arc = self
             .generator
-            .beardifier_for_chunk(self.dimension, chunk.0, chunk.1);
-        let mut buf = Vec::new();
-        let (c, active) = self
-            .generator
-            .generator_for(self.dimension)
-            .generate_chunk_into_u16_with(chunk.0, chunk.1, &mut buf, beardifier.as_ref(), true);
-        self.generator.prebuilt.insert(
-            (self.dimension, chunk.0, chunk.1),
-            Prebuilt {
-                chunk: c,
-                active,
-                blocks: buf.clone(),
-                entities: Vec::new(),
-                mineshafts_placed: false,
-            },
-        );
-        let arc = Arc::new(buf);
-        if self.dimension == Dimension::Nether {
-            self.generator.nether_terrain.insert(chunk, arc.clone());
-        }
+            .dim_terrain_of(self.dimension, chunk.0, chunk.1);
         self.seen.borrow_mut().insert(chunk, arc.clone());
         arc
     }
@@ -752,6 +727,7 @@ impl ore_features::Host for DimHost<'_> {
     }
 
     fn biome_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        let _timer = stage::enter(Stage::HostBiome);
         let quart = zoomed_quart(self.generator.zoom_seed, x, y, z);
         Some(self.generator.generator_for(self.dimension).biome_id_at(
             quart.0 * 4,
@@ -1519,7 +1495,7 @@ pub struct RustGenerator {
     /// computation per `(x, z)` without global mutex contention or whole-cache clear cliffs.
     floors: ShardedOnceCache<(i32, i32), Arc<Terrain>>,
     /// Chunks whose raw terrain some worker has taken on (see `build_unclaimed_terrain`).
-    claimed_terrain: ShardedMap<(i32, i32), bool>,
+    claimed_terrain: ShardedMap<(Dimension, i32, i32), bool>,
     /// The netherrack/magma a ruined portal's spread wrote beyond its own chunk, by the chunk that
     /// placed the portal (vanilla's `WorldGenRegion` writes them into the neighbour).
     portal_spills: ShardedMap<(i32, i32), Arc<PortalSpill>>,
@@ -1536,8 +1512,9 @@ pub struct RustGenerator {
     /// concurrent chunk workers share one `OnceLock` instead of hashing a global map under a
     /// single mutex on every structure probe.
     stronghold: std::sync::OnceLock<StrongholdCells>,
-    /// Raw Nether terrain cache for 3×3 neighbour feature lookups (bounded to 2048 chunks).
-    nether_terrain: ShardedMap<(i32, i32), Arc<Vec<u16>>>,
+    /// Raw Nether and End terrain up to the highest filled section, which the features of the
+    /// 3×3 neighbours read (bounded to 2048 chunks). Concurrent workers share one computation.
+    dim_terrain: ShardedOnceCache<(Dimension, i32, i32), Arc<Vec<u16>>>,
     /// Structure boxes reaching into a chunk, by `(dimension, chunk)` (see `structure_at`).
     structure_boxes: ShardedMap<(u8, i32, i32), StructureBoxes>,
 }
@@ -3577,7 +3554,7 @@ impl RustGenerator {
             feature_origins: ShardedMap::new(4096),
             ore_candidates: ShardedMap::new(4096),
             stronghold: std::sync::OnceLock::new(),
-            nether_terrain: ShardedMap::new(2048),
+            dim_terrain: ShardedOnceCache::new(2048),
             zoom_seed: zoom_seed_of(seed),
         }
     }
@@ -3669,51 +3646,104 @@ impl RustGenerator {
         out
     }
 
-    /// The terrain of an overworld chunk, generating it when unseen.
     /// Takes the job of building the raw terrain of a chunk; `false` when another worker (or an
     /// earlier chunk) already has it.
-    fn claim_terrain(&self, x: i32, z: i32) -> bool {
+    fn claim_terrain(&self, dimension: Dimension, x: i32, z: i32) -> bool {
         let mut first = false;
-        self.claimed_terrain.update((x, z), |claimed: &mut bool| {
-            first = !std::mem::replace(claimed, true);
-        });
+        self.claimed_terrain
+            .update((dimension, x, z), |claimed: &mut bool| {
+                first = !std::mem::replace(claimed, true);
+            });
         first
+    }
+
+    fn build_terrain(&self, dimension: Dimension, x: i32, z: i32) {
+        if dimension == Dimension::Overworld {
+            self.terrain_of(x, z);
+        } else {
+            self.dim_terrain_of(dimension, x, z);
+        }
+    }
+
+    fn terrain_is_built(&self, dimension: Dimension, x: i32, z: i32) -> bool {
+        if dimension == Dimension::Overworld {
+            self.floors.slot((x, z)).get().is_some()
+        } else {
+            self.dim_terrain.slot((dimension, x, z)).get().is_some()
+        }
+    }
+
+    /// The raw terrain of a Nether or End chunk, generating it when unseen. The first call also
+    /// leaves it in `prebuilt` for the chunk's own `generate`.
+    fn dim_terrain_of(&self, dimension: Dimension, x: i32, z: i32) -> Arc<Vec<u16>> {
+        let slot = self.dim_terrain.slot((dimension, x, z));
+        if let Some(done) = slot.get() {
+            return Arc::clone(done);
+        }
+        self.claim_terrain(dimension, x, z);
+        Arc::clone(slot.get_or_init(|| {
+            let _timer = stage::enter(Stage::HostTerrain);
+            let beardifier = stage::time(Stage::Beardifier, || {
+                self.beardifier_for_chunk(dimension, x, z)
+            });
+            let mut blocks = Vec::new();
+            let (chunk, active) = self.generator_for(dimension).generate_chunk_into_u16_with(
+                x,
+                z,
+                &mut blocks,
+                beardifier.as_ref(),
+                true,
+            );
+            let terrain = Arc::new(blocks[..active * 4096].to_vec());
+            self.prebuilt.insert(
+                (dimension, x, z),
+                Prebuilt {
+                    chunk,
+                    active,
+                    blocks,
+                    entities: Vec::new(),
+                    mineshafts_placed: false,
+                },
+            );
+            terrain
+        }))
     }
 
     /// Builds the raw terrain that decorating chunk `(x, z)` reads and nobody is building yet.
     /// Workers on neighbouring chunks share most of it, so without this they queue up behind
     /// one another while other parts of their own neighbourhoods are still missing.
-    fn build_unclaimed_terrain(&self, x: i32, z: i32) {
+    fn build_unclaimed_terrain(&self, dimension: Dimension, x: i32, z: i32) {
         for dz in -1..=1 {
             for dx in -1..=1 {
-                if self.claim_terrain(x + dx, z + dz) {
-                    self.terrain_of(x + dx, z + dz);
+                if self.claim_terrain(dimension, x + dx, z + dz) {
+                    self.build_terrain(dimension, x + dx, z + dz);
                 }
             }
         }
         // Whatever is still missing is in another worker's hands, and this one would only wait
         // for it: meanwhile it takes the ring outside, which the chunks around read next.
         let ready = || {
-            (-1..=1).all(|dz| (-1..=1).all(|dx| self.floors.slot((x + dx, z + dz)).get().is_some()))
+            (-1..=1).all(|dz| (-1..=1).all(|dx| self.terrain_is_built(dimension, x + dx, z + dz)))
         };
         for d in -2..=2 {
             for (dx, dz) in [(d, -2), (2, d), (-d, 2), (-2, -d)] {
                 if ready() {
                     return;
                 }
-                if self.claim_terrain(x + dx, z + dz) {
-                    self.terrain_of(x + dx, z + dz);
+                if self.claim_terrain(dimension, x + dx, z + dz) {
+                    self.build_terrain(dimension, x + dx, z + dz);
                 }
             }
         }
     }
 
+    /// The terrain of an overworld chunk, generating it when unseen.
     fn terrain_of(&self, x: i32, z: i32) -> Arc<Terrain> {
         let slot = self.floors.slot((x, z));
         if let Some(done) = slot.get() {
             return Arc::clone(done);
         }
-        self.claim_terrain(x, z);
+        self.claim_terrain(Dimension::Overworld, x, z);
         Arc::clone(slot.get_or_init(|| {
             let beardifier = stage::time(Stage::Beardifier, || {
                 self.beardifier_for_chunk(Dimension::Overworld, x, z)
@@ -4445,13 +4475,11 @@ impl ChunkGenerator for RustGenerator {
             static RAW_BLOCKS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let _generate_timer = stage::enter(Stage::Generate);
-        if dimension == Dimension::Overworld {
-            self.build_unclaimed_terrain(x, z);
-        }
+        self.build_unclaimed_terrain(dimension, x, z);
         let mut raw_blocks = RAW_BLOCKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
         let mut prebuilt = self.prebuilt.remove(&(dimension, x, z));
-        if prebuilt.is_none() && dimension == Dimension::Overworld {
-            let _ = self.terrain_of(x, z);
+        if prebuilt.is_none() {
+            self.build_terrain(dimension, x, z);
             prebuilt = self.prebuilt.remove(&(dimension, x, z));
         }
         let mut mineshaft_entities = Vec::new();
@@ -4695,6 +4723,7 @@ impl ChunkGenerator for RustGenerator {
         let mut fortress_entities = Vec::new();
         let mut fortress_top = min_y - 1;
         if dimension == Dimension::Nether {
+            let _timer = stage::enter(Stage::Fortress);
             let (top, entities, fences) =
                 self.build_fortress(x, z, &mut raw_blocks, min_y, height_blocks);
             fortress_top = top;
@@ -4907,6 +4936,7 @@ impl ChunkGenerator for RustGenerator {
         } else if let Some(nf) = nether_feats
             && !nf.is_empty()
         {
+            let _timer = stage::enter(Stage::DimFeatures);
             let host = DimHost {
                 generator: self,
                 dimension,
@@ -4936,6 +4966,7 @@ impl ChunkGenerator for RustGenerator {
         } else if let Some(ef) = end_feats
             && !ef.is_empty()
         {
+            let _timer = stage::enter(Stage::DimFeatures);
             let host = DimHost {
                 generator: self,
                 dimension,
@@ -7402,13 +7433,59 @@ mod tests {
             return;
         };
         let g = RustGenerator::with_vanilla_data(12345, Arc::new(registry), &base);
-        assert!(g.claim_terrain(7, 7));
-        assert!(!g.claim_terrain(7, 7));
+        assert!(g.claim_terrain(Dimension::Overworld, 7, 7));
+        assert!(!g.claim_terrain(Dimension::Overworld, 7, 7));
         g.terrain_of(9, 9);
-        assert!(!g.claim_terrain(9, 9));
-        g.build_unclaimed_terrain(20, 20);
-        assert!(!g.claim_terrain(21, 19));
+        assert!(!g.claim_terrain(Dimension::Overworld, 9, 9));
+        g.build_unclaimed_terrain(Dimension::Overworld, 20, 20);
+        assert!(!g.claim_terrain(Dimension::Overworld, 21, 19));
         assert!(g.floors.slot((21, 19)).get().is_some());
+    }
+
+    /// The Nether and the End build a chunk's raw terrain once, however many workers decorate the
+    /// chunks around it, and sharing it does not change what a chunk looks like.
+    #[test]
+    fn nether_and_end_terrain_is_shared_between_neighbours() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let registry = Arc::new(registry);
+        let encode = |generated: Generated| -> Vec<Vec<u8>> {
+            let sections = generated.chunk.sections().iter();
+            sections.map(|s| s.encode_network()).collect()
+        };
+        for (dimension, ox, oz) in [(Dimension::Nether, 0, 0), (Dimension::End, 128, 128)] {
+            let shared = RustGenerator::with_vanilla_data(12345, Arc::clone(&registry), &base);
+            let first = shared.dim_terrain_of(dimension, ox, oz);
+            let together: Vec<_> = std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..4)
+                    .map(|i| {
+                        let shared = &shared;
+                        scope.spawn(move || {
+                            shared.generate(dimension, ox + i % 2, oz + i / 2).unwrap()
+                        })
+                    })
+                    .collect();
+                workers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            assert!(Arc::ptr_eq(
+                &first,
+                &shared.dim_terrain_of(dimension, ox, oz)
+            ));
+            // The same chunks one by one in the opposite order.
+            let apart = RustGenerator::with_vanilla_data(12345, Arc::clone(&registry), &base);
+            for (i, generated) in (0..4).zip(together).rev() {
+                let (x, z) = (ox + i % 2, oz + i / 2);
+                // The chunk took the terrain its neighbours had built instead of its own copy.
+                assert!(shared.prebuilt.remove(&(dimension, x, z)).is_none());
+                assert!(!shared.claim_terrain(dimension, x, z));
+                assert!(
+                    encode(generated) == encode(apart.generate(dimension, x, z).unwrap()),
+                    "{dimension:?} chunk {x} {z} depends on what was generated before"
+                );
+            }
+        }
     }
 
     #[test]
