@@ -1423,6 +1423,11 @@ fn fortress_spec(dimension: Dimension, target: &str) -> Option<&'static Structur
         .filter(|spec| spec.dimension == dimension && structure_matches(spec, target))
 }
 
+/// Whether an inclusive `[min_x, min_y, min_z, max_x, max_y, max_z]` box holds the position.
+fn box_contains(b: &[i32; 6], x: i32, y: i32, z: i32) -> bool {
+    (b[0]..=b[3]).contains(&x) && (b[1]..=b[4]).contains(&y) && (b[2]..=b[5]).contains(&z)
+}
+
 fn structure_bounds(spec: &StructureSpec, chunk_x: i32, chunk_z: i32) -> [i32; 6] {
     let cx = chunk_x * 16 + 8;
     let cz = chunk_z * 16 + 8;
@@ -1533,7 +1538,12 @@ pub struct RustGenerator {
     stronghold: std::sync::OnceLock<StrongholdCells>,
     /// Raw Nether terrain cache for 3×3 neighbour feature lookups (bounded to 2048 chunks).
     nether_terrain: ShardedMap<(i32, i32), Arc<Vec<u16>>>,
+    /// Structure boxes reaching into a chunk, by `(dimension, chunk)` (see `structure_at`).
+    structure_boxes: ShardedMap<(u8, i32, i32), StructureBoxes>,
 }
+
+/// The boxes found in one chunk for each structure id or `#tag` asked about so far.
+type StructureBoxes = Vec<(Box<str>, Box<[[i32; 6]]>)>;
 
 /// The blocks a ruined portal's spread wrote beyond its own chunk.
 type PortalSpill = Vec<([i32; 3], u16)>;
@@ -2076,6 +2086,72 @@ impl RustGenerator {
             }
         }
         true
+    }
+
+    /// The boxes of every structure selected by `id` (an id or `#tag`) that reach into chunk
+    /// `(cx, cz)`: a position of the chunk is in the structure when one of them contains it.
+    fn structure_boxes_in_chunk(
+        &self,
+        dimension: Dimension,
+        id: &str,
+        cx: i32,
+        cz: i32,
+    ) -> Box<[[i32; 6]]> {
+        let reaches = |b: &[i32; 6]| {
+            b[0] <= cx * 16 + 15 && b[3] >= cx * 16 && b[2] <= cz * 16 + 15 && b[5] >= cz * 16
+        };
+        let mut found = Vec::new();
+        if let Some(spec) = fortress_spec(dimension, id) {
+            // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
+            let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) {
+                        found.extend(self.fortress_layout(scx, scz).into_iter().filter(reaches));
+                    }
+                }
+            }
+            return found.into();
+        }
+        for spec in STRUCTURE_SPECS
+            .iter()
+            .filter(|s| s.dimension == dimension && structure_matches(s, id))
+        {
+            let rx = cx.div_euclid(spec.spacing);
+            let rz = cz.div_euclid(spec.spacing);
+            let cell_reach = if spec.id == "minecraft:monument" {
+                1
+            } else {
+                0
+            };
+            for dz in -cell_reach..=cell_reach {
+                for dx in -cell_reach..=cell_reach {
+                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                        continue;
+                    };
+                    if let Some(boxes) = self.jigsaw_piece_boxes(dimension, spec.id, scx, scz) {
+                        // A jigsaw structure is its pieces, not their encapsulating box.
+                        found.extend(boxes.into_iter().filter(reaches));
+                        continue;
+                    }
+                    let mut bounds = structure_bounds(spec, scx, scz);
+                    if spec.id == "minecraft:swamp_hut" {
+                        let gy = self.base_height(
+                            Dimension::Overworld,
+                            scx * 16 + 3,
+                            scz * 16 + 4,
+                            false,
+                        );
+                        bounds[4] = bounds[4] - bounds[1] + gy;
+                        bounds[1] = gy;
+                    }
+                    if reaches(&bounds) {
+                        found.push(bounds);
+                    }
+                }
+            }
+        }
+        found.into()
     }
 
     /// The piece boxes of a jigsaw structure starting in a chunk, when `id` is one.
@@ -3494,6 +3570,8 @@ impl RustGenerator {
             floors: ShardedOnceCache::new(4096),
             claimed_terrain: ShardedMap::new(4096),
             portal_spills: ShardedMap::new(1024),
+            // Entries are tiny; room for the loaded area of a few hundred spread-out players.
+            structure_boxes: ShardedMap::new(65536),
             portal_terrain: ShardedMap::new(1024),
             prebuilt: ShardedMap::new(2048),
             feature_origins: ShardedMap::new(4096),
@@ -5248,77 +5326,26 @@ impl ChunkGenerator for RustGenerator {
         y: i32,
         z: i32,
     ) -> anyhow::Result<bool> {
-        let cx = x.div_euclid(16);
-        let cz = z.div_euclid(16);
-        if let Some(spec) = fortress_spec(dimension, id) {
-            // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
-            let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
-                        continue;
-                    };
-                    let hit = self.fortress_layout(scx, scz).iter().any(|b| {
-                        (b[0]..=b[3]).contains(&x)
-                            && (b[1]..=b[4]).contains(&y)
-                            && (b[2]..=b[5]).contains(&z)
-                    });
-                    if hit {
-                        return Ok(true);
-                    }
-                }
-            }
-            return Ok(false);
-        }
-        for spec in STRUCTURE_SPECS
-            .iter()
-            .filter(|s| s.dimension == dimension && structure_matches(s, id))
+        // Natural spawning asks this for every candidate position and structure override, and
+        // almost every chunk has no such structure: answer from the chunk's memoised boxes.
+        let key = (dimension as u8, x.div_euclid(16), z.div_euclid(16));
+        let inside = |boxes: &[[i32; 6]]| boxes.iter().any(|b| box_contains(b, x, y, z));
+        let shard = &self.structure_boxes.shards[self.structure_boxes.shard_index(&key)].0;
+        if let Some(lists) = shard.read().get(&key)
+            && let Some((_, boxes)) = lists.iter().find(|(known, _)| **known == *id)
         {
-            let rx = cx.div_euclid(spec.spacing);
-            let rz = cz.div_euclid(spec.spacing);
-            let cell_reach = if spec.id == "minecraft:monument" {
-                1
-            } else {
-                0
-            };
-            for dz in -cell_reach..=cell_reach {
-                for dx in -cell_reach..=cell_reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
-                        continue;
-                    };
-                    if let Some(boxes) = self.jigsaw_piece_boxes(dimension, spec.id, scx, scz) {
-                        // A jigsaw structure is its pieces, not their encapsulating box.
-                        if boxes.iter().any(|b| {
-                            (b[0]..=b[3]).contains(&x)
-                                && (b[1]..=b[4]).contains(&y)
-                                && (b[2]..=b[5]).contains(&z)
-                        }) {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-                    let mut bounds = structure_bounds(spec, scx, scz);
-                    if spec.id == "minecraft:swamp_hut" {
-                        let gy = self.base_height(
-                            Dimension::Overworld,
-                            scx * 16 + 3,
-                            scz * 16 + 4,
-                            false,
-                        );
-                        bounds[4] = bounds[4] - bounds[1] + gy;
-                        bounds[1] = gy;
-                    }
-                    let [min_x, min_y, min_z, max_x, max_y, max_z] = bounds;
-                    if (min_x..=max_x).contains(&x)
-                        && (min_y..=max_y).contains(&y)
-                        && (min_z..=max_z).contains(&z)
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
+            return Ok(inside(boxes));
         }
-        Ok(false)
+        // Built outside the lock: assembling a structure reads terrain. Two threads may build
+        // the same list; it only depends on the seed, so either result is right.
+        let boxes = self.structure_boxes_in_chunk(dimension, id, key.1, key.2);
+        let hit = inside(&boxes);
+        self.structure_boxes.update(key, |lists| {
+            if !lists.iter().any(|(known, _)| **known == *id) {
+                lists.push((id.into(), boxes));
+            }
+        });
+        Ok(hit)
     }
 
     fn place(&self, dimension: Dimension, argument: &str) -> anyhow::Result<Placed> {
@@ -6913,6 +6940,149 @@ mod tests {
             count(&again),
             "generation is deterministic"
         );
+    }
+
+    /// The direct per-position lookup that `structure_at` memoises per chunk.
+    fn structure_at_reference(
+        generator: &RustGenerator,
+        dimension: Dimension,
+        id: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> bool {
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        if let Some(spec) = fortress_spec(dimension, id) {
+            // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
+            let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let Some((scx, scz)) = generator.spec_start_chunk(spec, rx + dx, rz + dz)
+                    else {
+                        continue;
+                    };
+                    let hit = generator.fortress_layout(scx, scz).iter().any(|b| {
+                        (b[0]..=b[3]).contains(&x)
+                            && (b[1]..=b[4]).contains(&y)
+                            && (b[2]..=b[5]).contains(&z)
+                    });
+                    if hit {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        for spec in STRUCTURE_SPECS
+            .iter()
+            .filter(|s| s.dimension == dimension && structure_matches(s, id))
+        {
+            let rx = cx.div_euclid(spec.spacing);
+            let rz = cz.div_euclid(spec.spacing);
+            let cell_reach = if spec.id == "minecraft:monument" {
+                1
+            } else {
+                0
+            };
+            for dz in -cell_reach..=cell_reach {
+                for dx in -cell_reach..=cell_reach {
+                    let Some((scx, scz)) = generator.spec_start_chunk(spec, rx + dx, rz + dz)
+                    else {
+                        continue;
+                    };
+                    if let Some(boxes) = generator.jigsaw_piece_boxes(dimension, spec.id, scx, scz)
+                    {
+                        // A jigsaw structure is its pieces, not their encapsulating box.
+                        if boxes.iter().any(|b| {
+                            (b[0]..=b[3]).contains(&x)
+                                && (b[1]..=b[4]).contains(&y)
+                                && (b[2]..=b[5]).contains(&z)
+                        }) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let mut bounds = structure_bounds(spec, scx, scz);
+                    if spec.id == "minecraft:swamp_hut" {
+                        let gy = generator.base_height(
+                            Dimension::Overworld,
+                            scx * 16 + 3,
+                            scz * 16 + 4,
+                            false,
+                        );
+                        bounds[4] = bounds[4] - bounds[1] + gy;
+                        bounds[1] = gy;
+                    }
+                    let [min_x, min_y, min_z, max_x, max_y, max_z] = bounds;
+                    if (min_x..=max_x).contains(&x)
+                        && (min_y..=max_y).contains(&y)
+                        && (min_z..=max_z).contains(&z)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn structure_at_answers_like_the_direct_lookup() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        if !base.exists() {
+            return;
+        }
+        let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
+        let generator = RustGenerator::with_vanilla_data(77, Arc::clone(&registry), &base);
+        let cases = [
+            (Dimension::Nether, "minecraft:fortress", 64),
+            (Dimension::Overworld, "#minecraft:village", 40),
+            (Dimension::Overworld, "minecraft:pillager_outpost", 64),
+            (Dimension::Overworld, "swamp_hut", 64),
+            (Dimension::Overworld, "minecraft:monument", 64),
+        ];
+        for (dimension, id, radius) in cases {
+            // Around every start nearby (the box edges and just outside), and off any structure.
+            let mut centres = vec![(0, 0)];
+            for spec in STRUCTURE_SPECS
+                .iter()
+                .filter(|s| s.dimension == dimension && structure_matches(s, id))
+            {
+                let cells = radius / spec.spacing + 1;
+                centres.extend(
+                    (-cells..=cells)
+                        .flat_map(|rx| (-cells..=cells).map(move |rz| (rx, rz)))
+                        .filter_map(|(rx, rz)| generator.spec_start_chunk(spec, rx, rz))
+                        .take(3),
+                );
+            }
+            let mut hits = 0;
+            for (cx, cz) in centres {
+                for dx in (-72..=72).step_by(12) {
+                    for dz in (-72..=72).step_by(12) {
+                        for y in (-60..=130).step_by(16) {
+                            let (x, z) = (cx * 16 + dx, cz * 16 + dz);
+                            let expected =
+                                structure_at_reference(&generator, dimension, id, x, y, z);
+                            // Twice: the first call may fill the cache, the second reads it.
+                            for _ in 0..2 {
+                                let got = generator.structure_at(dimension, id, x, y, z).unwrap();
+                                assert_eq!(got, expected, "{id} at {x} {y} {z}");
+                            }
+                            hits += usize::from(expected);
+                        }
+                    }
+                }
+            }
+            eprintln!("{id}: {hits} positions inside");
+            if matches!(id, "minecraft:fortress" | "#minecraft:village") {
+                assert!(
+                    hits > 0,
+                    "{id}: no position inside a structure was compared"
+                );
+            }
+        }
     }
 
     #[test]
