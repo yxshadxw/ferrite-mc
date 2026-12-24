@@ -11,8 +11,9 @@ use ferrite_protocol::{
         handshake::{Intent, Intention},
         login::{LoginAcknowledged, LoginStart},
         play::{
-            ChunkBatchReceived, ClientKeepAlive, ConfirmTeleport, MovePosition, PlayKeepAlive,
-            PositionSync, ServerboundChatCommand, ServerboundClientTickEnd, SystemChat,
+            ChunkBatchReceived, ChunkData, ClientKeepAlive, ConfirmTeleport, MovePosition,
+            PlayKeepAlive, PositionSync, ServerboundChatCommand, ServerboundClientTickEnd,
+            SystemChat,
         },
     },
 };
@@ -126,6 +127,9 @@ impl Bot {
             let id = VarInt::decode(&mut body).unwrap().0;
             let rest = if id == 73 || id == 124 {
                 body.to_vec()
+            } else if id == ChunkData::ID {
+                // Only the chunk coordinates: the first two big-endian integers.
+                body[..8].to_vec()
             } else {
                 Vec::new()
             };
@@ -824,6 +828,88 @@ async fn run_world(path: Option<std::path::PathBuf>, n: usize) {
 /// Walks `n` bots on an already running server (`BOTS_ADDR=host:port`)
 /// for 40 s so another server can be compared under the same load. The server's own tick figures
 /// are read from that server; this prints `WALKING` once everyone has joined.
+/// What one exploring bot saw (`BOTS_EXPLORE`).
+#[derive(Default)]
+struct Explored {
+    /// Chunks received while moving.
+    chunks: u64,
+    /// Movement steps taken, and those with the bot's own chunk / the chunk 48 blocks ahead
+    /// (what a player looks at) not received yet.
+    steps: u64,
+    missing_here: u64,
+    missing_ahead: u64,
+    /// Times the server put the bot back.
+    corrections: u64,
+}
+
+fn chunk_pos(body: &[u8]) -> (i32, i32) {
+    (
+        i32::from_be_bytes(body[..4].try_into().unwrap()),
+        i32::from_be_bytes(body[4..8].try_into().unwrap()),
+    )
+}
+
+/// Climbs to y 250, then flies along `angle` at `speed` blocks per second, one position packet
+/// per client tick. `seen` holds the chunks received so far.
+async fn explore_until(
+    bot: &mut Bot,
+    angle: f64,
+    speed: f64,
+    deadline: tokio::time::Instant,
+    mut seen: std::collections::HashSet<(i32, i32)>,
+) -> Explored {
+    let mut run = Explored::default();
+    let (dx, dz) = (angle.cos(), angle.sin());
+    let chunk_at = |x: f64, z: f64| ((x / 16.0).floor() as i32, (z / 16.0).floor() as i32);
+    let mut pos = bot.placed;
+    let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let deadline_timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_timer);
+    loop {
+        tokio::select! {
+            _ = &mut deadline_timer => return run,
+            _ = interval.tick() => {
+                if pos[1] < 250.0 {
+                    pos[1] += 5.0;
+                } else {
+                    pos[0] += dx * speed / 20.0;
+                    pos[2] += dz * speed / 20.0;
+                }
+                bot.send(&MovePosition { x: pos[0], y: pos[1], z: pos[2], flags: 0 }).await;
+                bot.send(&ServerboundClientTickEnd).await;
+                run.steps += 1;
+                run.missing_here += u64::from(!seen.contains(&chunk_at(pos[0], pos[2])));
+                let ahead = chunk_at(pos[0] + dx * 48.0, pos[2] + dz * 48.0);
+                run.missing_ahead += u64::from(!seen.contains(&ahead));
+            },
+            (id, body) = bot.next_play() => match id {
+                ChunkData::ID => {
+                    run.chunks += 1;
+                    seen.insert(chunk_pos(&body));
+                }
+                PositionSync::ID => {
+                    run.corrections += 1;
+                    pos = bot.placed;
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn print_explored(runs: &[Explored], walk_secs: u64) {
+    let sum = |f: fn(&Explored) -> u64| runs.iter().map(f).sum::<u64>();
+    let (chunks, steps) = (sum(|r| r.chunks), sum(|r| r.steps).max(1));
+    println!(
+        "EXPLORE: chunks={chunks} ({:.1}/s), missing_here={:.1}%, missing_ahead={:.1}%, corrections={}",
+        chunks as f64 / walk_secs.max(1) as f64,
+        sum(|r| r.missing_here) as f64 * 100.0 / steps as f64,
+        sum(|r| r.missing_ahead) as f64 * 100.0 / steps as f64,
+        sum(|r| r.corrections),
+    );
+}
+
 async fn run_external(addr: std::net::SocketAddr, n: usize) {
     let stagger_ms: u64 = std::env::var("BOTS_STAGGER_MS")
         .ok()
@@ -839,11 +925,18 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
         .unwrap_or(10);
     BYTES_RX.store(0, std::sync::atomic::Ordering::Relaxed);
     let join_ms = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n)));
+    // `BOTS_EXPLORE=<blocks per second>`: every bot flies straight away from the spawn in its own
+    // direction, so the server has to generate, light, send and unload terrain all the time.
+    let explore: Option<f64> = std::env::var("BOTS_EXPLORE")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let explored = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n)));
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(n + 1));
     let mut tasks = Vec::new();
     for i in 0..n {
         let barrier = barrier.clone();
         let join_ms = join_ms.clone();
+        let explored = explored.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(i as u64 * stagger_ms)).await;
             let j0 = std::time::Instant::now();
@@ -855,14 +948,23 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
             let settle = tokio::time::Instant::now() + std::time::Duration::from_secs(settle_secs);
             let settle_timer = tokio::time::sleep_until(settle);
             tokio::pin!(settle_timer);
+            let mut seen = std::collections::HashSet::new();
             loop {
                 tokio::select! {
                     _ = &mut settle_timer => break,
-                    _ = bot.next_play() => {},
+                    (id, body) = bot.next_play() => if id == ChunkData::ID {
+                        seen.insert(chunk_pos(&body));
+                    },
                 }
             }
             barrier.wait().await;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(walk_secs);
+            if let Some(speed) = explore {
+                let angle = i as f64 * std::f64::consts::TAU / n as f64;
+                let run = explore_until(&mut bot, angle, speed, deadline, seen).await;
+                explored.lock().unwrap().push(run);
+                return;
+            }
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(1000));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let [orig_x, y, orig_z] = bot.placed;
@@ -898,6 +1000,9 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
     let elapsed = start.elapsed().as_secs_f64();
     let received = BYTES_RX.load(std::sync::atomic::Ordering::Relaxed);
     print_dist("external bot join time", join_ms.lock().unwrap().clone());
+    if explore.is_some() {
+        print_explored(&explored.lock().unwrap(), walk_secs);
+    }
     println!(
         "DONE: bots={n}, elapsed_s={elapsed:.1}, throughput={:.2} MiB/s ({:.1} KiB/s per bot)",
         received as f64 / 1048576.0 / elapsed.max(0.001),
