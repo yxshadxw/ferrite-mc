@@ -5,7 +5,9 @@
 //!
 //! `FERRITE_DIM=nether|end` picks another dimension and `FERRITE_ORIGIN=<chunk>` moves the
 //! measured area to `(chunk, chunk)`: the outer End islands start about 64 chunks out. Every rep
-//! takes new chunks (as an exploring player does) unless `FERRITE_SAME` is set.
+//! takes new chunks (as an exploring player does) unless `FERRITE_SAME` is set. The area is
+//! `FERRITE_WIDTH` chunks wide (default 8); with many threads take about a view's width, since on a
+//! narrow strip the workers mostly wait for each other's terrain.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -40,6 +42,10 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let width: i32 = std::env::var("FERRITE_WIDTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
     let same = std::env::var_os("FERRITE_SAME").is_some();
     let stages = std::env::var_os("FERRITE_STAGES").is_some();
     ferrite_worldgen::stage::set_enabled(stages);
@@ -62,8 +68,8 @@ fn main() {
                         if i >= chunks {
                             break;
                         }
-                        let cx = origin + i % 8 + if same { 0 } else { rep * 8 };
-                        let cz = origin + i / 8;
+                        let cx = origin + i % width + if same { 0 } else { rep * width };
+                        let cz = origin + i / width;
                         let chunk_started = Instant::now();
                         std::hint::black_box(generator.generate(dimension, cx, cz).unwrap());
                         local.push(chunk_started.elapsed().as_secs_f64() * 1e3);

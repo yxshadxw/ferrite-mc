@@ -149,21 +149,42 @@ impl RustGenerator {
     }
 
     /// `NetherFossilStructure.findGenerationPoint` and the piece it adds: the start position
-    /// and the piece box, for the structure whose start chunk is `(cx, cz)`.
+    /// and the piece box, for the structure whose start chunk is `(cx, cz)`. `None` where the
+    /// column has no biome a fossil can start in.
     pub(super) fn nether_fossil(&self, cx: i32, cz: i32) -> Option<([i32; 3], [i32; 6])> {
         let piece = self.nether_fossil_piece(cx, cz)?;
         Some((piece.origin, piece.bounds))
     }
 
-    fn nether_fossil_piece(&self, cx: i32, cz: i32) -> Option<TemplatePiece> {
-        let dimension = Dimension::Nether;
+    /// Where the fossil of a start chunk begins its fall, and the random that placed it.
+    pub(super) fn nether_fossil_drop(&self, cx: i32, cz: i32) -> ([i32; 3], Legacy) {
         let mut random = Legacy::large_feature_seed(self.seed as i64, cx, cz);
         let x = cx * 16 + random.next_int(16);
         let z = cz * 16 + random.next_int(16);
-        let settings = &self.generator_for(dimension).settings;
-        let sea = settings.sea_level;
+        let settings = &self.generator_for(Dimension::Nether).settings;
         let top = settings.min_y + settings.gen_height - 1 - 2;
-        let mut y = 32 + random.next_int(top - 32 + 1);
+        let y = 32 + random.next_int(top - 32 + 1);
+        ([x, y, z], random)
+    }
+
+    /// Whether a fossil falling from a position passes any biome it can start in.
+    pub(super) fn nether_fossil_biome_below(&self, [x, y, z]: [i32; 3]) -> bool {
+        let sea = self.generator_for(Dimension::Nether).settings.sea_level;
+        ((sea + 1) >> 2..=y >> 2).any(|quart_y| {
+            self.biome_in_tag(
+                Dimension::Nether,
+                "minecraft:has_structure/nether_fossil",
+                x,
+                quart_y << 2,
+                z,
+            )
+        })
+    }
+
+    /// The y of the ground a fossil falling from a position lands on, above the lava sea.
+    pub(super) fn nether_fossil_landing(&self, [x, mut y, z]: [i32; 3]) -> Option<i32> {
+        let dimension = Dimension::Nether;
+        let sea = self.generator_for(dimension).settings.sea_level;
         let (air, water, lava) = (
             self.deco.air as u16,
             self.deco.water as u16,
@@ -177,9 +198,18 @@ impl RustGenerator {
                 break;
             }
         }
-        if y <= sea {
+        (y > sea).then_some(y)
+    }
+
+    fn nether_fossil_piece(&self, cx: i32, cz: i32) -> Option<TemplatePiece> {
+        let (drop, mut random) = self.nether_fossil_drop(cx, cz);
+        // Candidates are two chunks apart and finding the ground costs a whole chunk of terrain, so
+        // rule out the columns without the fossil's biome first.
+        if !self.nether_fossil_biome_below(drop) {
             return None;
         }
+        let [x, _, z] = drop;
+        let y = self.nether_fossil_landing(drop)?;
         // `NetherFossilPieces.addPieces`: a random rotation, then one of the 14 fossils.
         let rotation = random.next_int(4) as u8;
         let fossil = random.next_int(14) + 1;

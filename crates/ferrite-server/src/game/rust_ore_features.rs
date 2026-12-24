@@ -959,6 +959,10 @@ struct SteppedColumnCluster {
     block: StateProvider,
     continue_through: Predicate,
     can_replace: Predicate,
+    /// States `can_replace` accepts wherever they are.
+    replaces_anywhere: Vec<u64>,
+    /// States `can_replace` may accept somewhere; it rejects every other state.
+    replaces_somewhere: Vec<u64>,
     cannot_place_on: Arc<Vec<u64>>,
     cluster_reach: IntProvider,
     column_count: IntProvider,
@@ -997,11 +1001,12 @@ struct RandomNeighborSpread {
     y_offset: IntProvider,
 }
 
-/// The `(x, z)` offsets of `BlockPos.withinManhattan(origin, reach_x, 0, reach_z)`, in the order
-/// vanilla's iterator yields them (by depth, then x, each cell followed by its mirror in z).
-fn manhattan_offsets(reach_x: i32, reach_z: i32) -> Vec<[i32; 2]> {
-    let mut out = Vec::new();
-    let max_depth = reach_x + reach_z;
+/// The `(x, z)` offsets of `BlockPos.withinManhattan(origin, reach_x, 0, reach_z)` up to a
+/// distance of `limit`, in the order vanilla's iterator yields them (by depth, then x, each cell
+/// followed by its mirror in z).
+fn manhattan_offsets(reach_x: i32, reach_z: i32, limit: i32) -> Vec<[i32; 2]> {
+    let max_depth = limit.min(reach_x + reach_z);
+    let mut out = Vec::with_capacity((2 * max_depth * (max_depth + 1) + 1).max(0) as usize);
     for depth in 0..=max_depth {
         let max_x = reach_x.min(depth);
         for x in -max_x..=max_x {
@@ -1629,8 +1634,14 @@ fn predicate(value: &Value) -> Option<Predicate> {
             anchor(&value["max_inclusive"])?,
         )),
         "not" => Some(Predicate::Not(Box::new(predicate(&value["predicate"])?))),
-        "any_of" => Some(Predicate::AnyOf(list("predicates")?)),
-        "all_of" => Some(Predicate::AllOf(list("predicates")?)),
+        "any_of" => {
+            let list = list("predicates")?;
+            Some(merged_block_sets(&list, |a, b| a | b).unwrap_or(Predicate::AnyOf(list)))
+        }
+        "all_of" => {
+            let list = list("predicates")?;
+            Some(merged_block_sets(&list, |a, b| a & b).unwrap_or(Predicate::AllOf(list)))
+        }
         "volume_match" => Some(Predicate::VolumeMatch(
             Box::new(predicate(&value["match"])?),
             offset_array(&value["min"])?,
@@ -1638,6 +1649,69 @@ fn predicate(value: &Value) -> Option<Predicate> {
         )),
         _ => None,
     }
+}
+
+/// States `predicate` accepts at every position. A state left out may still be accepted.
+fn states_always_accepted(predicate: &Predicate) -> Vec<u64> {
+    match predicate {
+        Predicate::True => vec![u64::MAX; STATE_WORDS],
+        Predicate::Blocks(set, [0, 0, 0])
+        | Predicate::BlockTag(set, [0, 0, 0])
+        | Predicate::Fluids(set, [0, 0, 0]) => set.to_vec(),
+        Predicate::AnyOf(list) => {
+            list.iter()
+                .map(states_always_accepted)
+                .fold(vec![0; STATE_WORDS], |mut all, set| {
+                    all.iter_mut().zip(set).for_each(|(a, b)| *a |= b);
+                    all
+                })
+        }
+        _ => vec![0; STATE_WORDS],
+    }
+}
+
+/// States `predicate` can accept at some position: it rejects every other state everywhere.
+fn states_possibly_accepted(predicate: &Predicate) -> Vec<u64> {
+    let merge = |list: &[Predicate], start: u64, merge: fn(u64, u64) -> u64| {
+        list.iter()
+            .map(states_possibly_accepted)
+            .fold(vec![start; STATE_WORDS], |mut all, set| {
+                all.iter_mut().zip(set).for_each(|(a, b)| *a = merge(*a, b));
+                all
+            })
+    };
+    match predicate {
+        Predicate::Blocks(set, [0, 0, 0])
+        | Predicate::BlockTag(set, [0, 0, 0])
+        | Predicate::Fluids(set, [0, 0, 0]) => set.to_vec(),
+        Predicate::AnyOf(list) => merge(list, 0, |a, b| a | b),
+        Predicate::AllOf(list) => merge(list, u64::MAX, |a, b| a & b),
+        _ => vec![u64::MAX; STATE_WORDS],
+    }
+}
+
+/// One block set for a list of block tests that all look at the same cell, so that testing it
+/// reads the cell once; `None` when the list holds any other test.
+fn merged_block_sets(list: &[Predicate], merge: fn(u64, u64) -> u64) -> Option<Predicate> {
+    let set_of = |predicate: &Predicate| match predicate {
+        Predicate::Blocks(set, by) | Predicate::BlockTag(set, by) | Predicate::Fluids(set, by) => {
+            Some((Arc::clone(set), *by))
+        }
+        _ => None,
+    };
+    let (first, rest) = list.split_first()?;
+    let (first, by) = set_of(first)?;
+    let mut merged = first.to_vec();
+    for predicate in rest {
+        let (set, at) = set_of(predicate)?;
+        if at != by || set.len() != merged.len() {
+            return None;
+        }
+        for (word, &other) in merged.iter_mut().zip(set.iter()) {
+            *word = merge(*word, other);
+        }
+    }
+    Some(Predicate::Blocks(Arc::new(merged), by))
 }
 
 fn build_normal_noise(
@@ -2856,10 +2930,13 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
                 .unwrap_or(0.5) as f32,
         })),
         "stepped_column_cluster" => {
+            let can_replace = predicate(&value["can_replace"])?;
             Some(Kind::SteppedColumnCluster(Box::new(SteppedColumnCluster {
                 block: state_provider(Some(data_root), &value["block"])?,
                 continue_through: predicate(&value["continue_through"])?,
-                can_replace: predicate(&value["can_replace"])?,
+                replaces_anywhere: states_always_accepted(&can_replace),
+                replaces_somewhere: states_possibly_accepted(&can_replace),
+                can_replace,
                 cannot_place_on: tag_rule_bitmap(value["cannot_place_on"].as_str()?)?,
                 cluster_reach: int_provider(&value["cluster_reach"])?,
                 column_count: int_provider(&value["column_count"])?,
@@ -4521,6 +4598,9 @@ struct StateFlags {
     full_collision: [u64; STATE_WORDS],
     replaceable: [u64; STATE_WORDS],
     fluid: [u64; STATE_WORDS],
+    water: [u64; STATE_WORDS],
+    /// Blocks a delta never replaces (`DeltaFeature.CANNOT_REPLACE`).
+    delta_keeps: [u64; STATE_WORDS],
     motion_blocking: [u64; STATE_WORDS],
     motion_blocking_no_leaves: [u64; STATE_WORDS],
 }
@@ -4546,6 +4626,8 @@ fn state_flags() -> &'static StateFlags {
             full_collision: [0; STATE_WORDS],
             replaceable: [0; STATE_WORDS],
             fluid: [0; STATE_WORDS],
+            water: [0; STATE_WORDS],
+            delta_keeps: [0; STATE_WORDS],
             motion_blocking: [0; STATE_WORDS],
             motion_blocking_no_leaves: [0; STATE_WORDS],
         };
@@ -4566,10 +4648,24 @@ fn state_flags() -> &'static StateFlags {
             if props.heightmaps & ferrite_data::block_props::MOTION_BLOCKING_NO_LEAVES != 0 {
                 set_flag_bit(&mut flags.motion_blocking_no_leaves, id);
             }
-            if ferrite_data::blocks::state(id as u16)
-                .is_some_and(|(name, _)| matches!(name, "minecraft:water" | "minecraft:lava"))
-            {
+            let name = ferrite_data::blocks::state(id as u16).map_or("", |(name, _)| name);
+            if matches!(name, "minecraft:water" | "minecraft:lava") {
                 set_flag_bit(&mut flags.fluid, id);
+            }
+            if name == "minecraft:water" {
+                set_flag_bit(&mut flags.water, id);
+            }
+            if matches!(
+                name,
+                "minecraft:bedrock"
+                    | "minecraft:nether_bricks"
+                    | "minecraft:nether_brick_fence"
+                    | "minecraft:nether_brick_stairs"
+                    | "minecraft:nether_wart"
+                    | "minecraft:chest"
+                    | "minecraft:spawner"
+            ) {
+                set_flag_bit(&mut flags.delta_keeps, id);
             }
         }
         flags
@@ -5448,21 +5544,42 @@ impl World<'_> {
         }
     }
 
+    /// The blocks of one column, located once for a vertical scan.
+    #[inline]
+    fn vert_column(&self, x: i32, z: i32) -> VertColumn<'_> {
+        let (lx, lz) = (x - self.chunk.0 * 16, z - self.chunk.1 * 16);
+        VertColumn {
+            central_col: (((lx | lz) as u32) < 16).then_some((lz * 16 + lx) as usize),
+            min_y: self.min_y,
+            height_layers: (self.blocks.len() >> 8) as i32,
+            tile: self.tile,
+            tile_col: self.tile.and_then(|t| t.column_base(x, z)),
+            tile_has_empty: self.tile.is_some_and(|t| t.has_empty),
+            tile_min_y: self.tile.map_or(0, |t| t.min_y),
+            tile_depth: self.tile.map_or(0, |t| t.depth),
+            col_x: x,
+            col_z: z,
+        }
+    }
+
     /// `CountOnEveryLayerPlacement.findOnGroundYPosition`.
     fn find_on_ground_y(&self, x: i32, start_y: i32, z: i32, target_layer: i32) -> Option<i32> {
         let bedrock = cached_state("minecraft:bedrock");
-        let is_empty = |s: u16| ferrite_data::block_props::get(s).is_air || is_fluid_state(s);
+        let flags = state_flags();
+        let is_empty = |s: u16| flag_bit(&flags.air, s) || flag_bit(&flags.fluid, s);
+        let column = self.vert_column(x, z);
         let mut layer = 0;
-        let mut above = self.block_at(x, start_y, z).unwrap_or(0);
+        let mut above_empty = is_empty(column.state(self, start_y).unwrap_or(0));
         for y in (self.min_y + 1..=start_y).rev() {
-            let below = self.block_at(x, y - 1, z).unwrap_or(0);
-            if !is_empty(below) && is_empty(above) && below != bedrock {
+            let below = column.state(self, y - 1).unwrap_or(0);
+            let below_empty = is_empty(below);
+            if above_empty && !below_empty && below != bedrock {
                 if layer == target_layer {
                     return Some(y);
                 }
                 layer += 1;
             }
-            above = below;
+            above_empty = below_empty;
         }
         None
     }
@@ -7578,9 +7695,19 @@ impl World<'_> {
         ferrite_data::blocks::state(state).is_some_and(|(n, _)| n == "minecraft:water")
     }
 
+    /// `can_replace` of a column cluster: the block alone settles nearly every cell.
+    #[inline]
+    fn stepped_can_replace(&self, cfg: &SteppedColumnCluster, pos: [i32; 3]) -> bool {
+        match self.block_at(pos[0], pos[1], pos[2]) {
+            Some(state) if state_in_bitset(&cfg.replaces_anywhere, state) => true,
+            Some(state) if !state_in_bitset(&cfg.replaces_somewhere, state) => false,
+            _ => self.test(&cfg.can_replace, pos),
+        }
+    }
+
     /// `SteppedColumnClusterFeature.canPlaceAt`.
     fn stepped_can_place_at(&self, cfg: &SteppedColumnCluster, pos: [i32; 3]) -> bool {
-        if !self.test(&cfg.can_replace, pos) {
+        if !self.stepped_can_replace(cfg, pos) {
             return false;
         }
         self.block_at(pos[0], pos[1] - 1, pos[2]).is_some_and(|s| {
@@ -7636,7 +7763,7 @@ impl World<'_> {
                 let pos = [origin[0] + dx, origin[1], origin[2] + dz];
                 let step_limit = dx.abs() + dz.abs();
                 let mut cursor = pos;
-                let found = if self.test(&cfg.can_replace, pos) {
+                let found = if self.stepped_can_replace(cfg, pos) {
                     // `findSurface`
                     let mut limit = step_limit;
                     let mut found = false;
@@ -7671,7 +7798,7 @@ impl World<'_> {
                     continue;
                 }
                 for _ in 0..=(column_height - step_limit / 2) {
-                    if self.test(&cfg.can_replace, cursor) {
+                    if self.stepped_can_replace(cfg, cursor) {
                         let state = self.sample_provider(&cfg.block, random, cursor);
                         self.set_world_block(cursor[0], cursor[1], cursor[2], state);
                         cursor[1] += 1;
@@ -8201,14 +8328,13 @@ impl World<'_> {
     }
 
     fn speleo_is_base(&self, state: u16, b: &SpeleothemBlocks) -> bool {
-        ferrite_data::blocks::state(state).is_some_and(|(name, _)| name == b.base_name)
-            || state_in_bitset(&b.replaceable, state)
+        ferrite_data::blocks::same_block(state, b.base) || state_in_bitset(&b.replaceable, state)
     }
 
     fn speleo_empty_or_water(&self, pos: [i32; 3]) -> bool {
         self.block_at(pos[0], pos[1], pos[2]).is_some_and(|s| {
-            ferrite_data::block_props::get(s).is_air
-                || ferrite_data::blocks::state(s).is_some_and(|(n, _)| n == "minecraft:water")
+            let flags = state_flags();
+            flag_bit(&flags.air, s) || flag_bit(&flags.water, s)
         })
     }
 
@@ -8689,27 +8815,23 @@ impl World<'_> {
         mut origin: [i32; 3],
     ) {
         // Find target downward
-        let mut found = false;
-        while origin[1] > self.min_y + 1 {
-            if self.block_at(origin[0], origin[1], origin[2]) == Some(cfg.target) {
-                found = true;
-                break;
-            }
-            origin[1] -= 1;
-        }
-        if !found {
+        let column = self.vert_column(origin[0], origin[2]);
+        let Some(y) = (self.min_y + 2..=origin[1])
+            .rev()
+            .find(|&y| column.state(self, y) == Some(cfg.target))
+        else {
             return;
-        }
+        };
+        origin[1] = y;
         let rx = cfg.radius.sample(random);
         let ry = cfg.radius.sample(random);
         let rz = cfg.radius.sample(random);
         let max_r = rx.max(ry).max(rz);
         for dx in -rx..=rx {
+            let ry = ry.min(max_r - dx.abs());
             for dy in -ry..=ry {
+                let rz = rz.min(max_r - dx.abs() - dy.abs());
                 for dz in -rz..=rz {
-                    if dx.abs() + dy.abs() + dz.abs() > max_r {
-                        continue;
-                    }
                     let (wx, wy, wz) = (origin[0] + dx, origin[1] + dy, origin[2] + dz);
                     if self.block_at(wx, wy, wz) == Some(cfg.target) {
                         self.set_world_block(wx, wy, wz, cfg.state);
@@ -8788,10 +8910,7 @@ impl World<'_> {
         let radius_x = cfg.size.sample(random);
         let radius_z = cfg.size.sample(random);
         let limit = radius_x.max(radius_z);
-        for [dx, dz] in manhattan_offsets(radius_x, radius_z) {
-            if dx.abs() + dz.abs() > limit {
-                break;
-            }
+        for [dx, dz] in manhattan_offsets(radius_x, radius_z, limit) {
             let (wx, wy, wz) = (origin[0] + dx, origin[1], origin[2] + dz);
             if !self.delta_clear(wx, wy, wz, cfg.contents) {
                 continue;
@@ -8809,41 +8928,21 @@ impl World<'_> {
     /// `DeltaFeature.isClear`: not the contents block, not one of the structure blocks the delta
     /// must keep, solid below and on its four sides, and air above.
     fn delta_clear(&self, x: i32, y: i32, z: i32, contents: u16) -> bool {
-        let Some(cur) = self.block_at(x, y, z) else {
-            return false;
+        let flags = state_flags();
+        let air = |x: i32, y: i32, z: i32| {
+            self.block_at(x, y, z)
+                .is_some_and(|s| flag_bit(&flags.air, s))
         };
-        let name = |s: u16| ferrite_data::blocks::state(s).map(|(n, _)| n);
-        if name(cur) == name(contents) {
-            return false;
-        }
-        if matches!(
-            name(cur),
-            Some(
-                "minecraft:bedrock"
-                    | "minecraft:nether_bricks"
-                    | "minecraft:nether_brick_fence"
-                    | "minecraft:nether_brick_stairs"
-                    | "minecraft:nether_wart"
-                    | "minecraft:chest"
-                    | "minecraft:spawner"
-            )
-        ) {
-            return false;
-        }
-        const DIRS: [[i32; 3]; 6] = [
-            [0, -1, 0],
-            [0, 1, 0],
-            [0, 0, -1],
-            [0, 0, 1],
-            [-1, 0, 0],
-            [1, 0, 0],
-        ];
-        DIRS.iter().all(|d| {
-            let air = self
-                .block_at(x + d[0], y + d[1], z + d[2])
-                .is_some_and(|s| ferrite_data::block_props::get(s).is_air);
-            air == (d[1] == 1)
-        })
+        air(x, y + 1, z)
+            && !air(x, y - 1, z)
+            && !air(x, y, z - 1)
+            && !air(x, y, z + 1)
+            && !air(x - 1, y, z)
+            && !air(x + 1, y, z)
+            && self.block_at(x, y, z).is_some_and(|cur| {
+                !ferrite_data::blocks::same_block(cur, contents)
+                    && !flag_bit(&flags.delta_keeps, cur)
+            })
     }
 
     /// `HugeFungusFeature.place` (exact 26.3: the stem loops `-r..=r`, the hat draws a random
@@ -12169,15 +12268,67 @@ mod tests {
         assert_eq!(Anchor::RelativeToSeaLevel(2).resolve(-64, 384), 65);
     }
 
+    /// The block sets a column cluster decides with must never disagree with the predicate, and a
+    /// list of plain block tests collapses to one set.
+    #[test]
+    fn predicate_block_sets_agree_with_the_predicate() {
+        let id = |name| ferrite_data::blocks::default_state(name).unwrap();
+        let (air, lava, stone) = (
+            id("minecraft:air"),
+            id("minecraft:lava"),
+            id("minecraft:stone"),
+        );
+        let blocks =
+            |name: &str| serde_json::json!({"type":"minecraft:matching_blocks","blocks":name});
+        // Air anywhere, lava only up to a height: the shape of the vanilla basalt columns.
+        let columns = predicate(&serde_json::json!({"type":"minecraft:any_of","predicates":[
+            blocks("minecraft:air"),
+            {"type":"minecraft:all_of","predicates":[blocks("minecraft:lava"),
+                {"type":"minecraft:height_range","min_inclusive":{"above_bottom":0},
+                 "max_inclusive":{"relative_to_sea_level":0}}]}]}))
+        .unwrap();
+        let (always, maybe) = (
+            states_always_accepted(&columns),
+            states_possibly_accepted(&columns),
+        );
+        let sets = |state| {
+            (
+                state_in_bitset(&always, state),
+                state_in_bitset(&maybe, state),
+            )
+        };
+        assert_eq!(sets(air), (true, true));
+        assert_eq!(sets(lava), (false, true));
+        assert_eq!(sets(stone), (false, false));
+
+        let either = predicate(&serde_json::json!({"type":"minecraft:any_of",
+            "predicates":[blocks("minecraft:air"), blocks("minecraft:lava")]}))
+        .unwrap();
+        let Predicate::Blocks(set, [0, 0, 0]) = either else {
+            panic!("two block tests of one cell make one set");
+        };
+        assert!(state_in_bitset(&set, air) && state_in_bitset(&set, lava));
+        assert!(!state_in_bitset(&set, stone));
+        // Tests of different cells stay apart.
+        let apart = predicate(&serde_json::json!({"type":"minecraft:all_of","predicates":[
+            blocks("minecraft:air"),
+            {"type":"minecraft:matching_blocks","blocks":"minecraft:air","offset":[0,1,0]}]}));
+        assert!(matches!(apart, Some(Predicate::AllOf(_))));
+    }
+
     /// `BlockPos.withinManhattan` yields each depth by x, a cell then its z mirror.
     #[test]
     fn manhattan_walk_matches_the_block_pos_iterator() {
-        let walk = manhattan_offsets(1, 1);
+        let walk = manhattan_offsets(1, 1, 2);
         assert_eq!(walk[..5], [[0, 0], [-1, 0], [0, 1], [0, -1], [1, 0]]);
         assert_eq!(walk.len(), 9);
         // Every cell of the 5x3 box is visited exactly once.
-        let walk = manhattan_offsets(2, 1);
+        let walk = manhattan_offsets(2, 1, 3);
         assert_eq!(walk.len(), 15);
+        // A limit cuts the walk short without changing its order.
+        let near = manhattan_offsets(2, 1, 2);
+        assert_eq!(near[..], walk[..near.len()]);
+        assert_eq!(near.len(), 11);
         assert!(walk.iter().all(|[x, z]| x.abs() <= 2 && z.abs() <= 1));
         assert!(
             walk.windows(2)

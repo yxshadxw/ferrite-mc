@@ -736,6 +736,13 @@ impl ore_features::Host for DimHost<'_> {
         ))
     }
 
+    fn chunk_biome_mask(&self, cx: i32, cz: i32) -> Option<(u64, u64)> {
+        // The few End features cost less than the lookups.
+        (self.dimension == Dimension::Nether)
+            .then(|| self.generator.nether_biome_mask(cx, cz))
+            .flatten()
+    }
+
     fn raw_chunk(&self, cx: i32, cz: i32) -> Option<(&[u16], i32, u16)> {
         let blocks = self.chunk_blocks((cx, cz));
         // SAFETY: `chunk_blocks` keeps an `Arc` of the buffer in `self.seen` (and the generator's
@@ -1515,6 +1522,8 @@ pub struct RustGenerator {
     /// Raw Nether and End terrain up to the highest filled section, which the features of the
     /// 3×3 neighbours read (bounded to 2048 chunks). Concurrent workers share one computation.
     dim_terrain: ShardedOnceCache<(Dimension, i32, i32), Arc<Vec<u16>>>,
+    /// Biomes of Nether chunks as bitsets of their ids (see `nether_biome_mask`).
+    nether_biome_masks: ShardedOnceCache<(i32, i32), Option<(u64, u64)>>,
     /// Structure boxes reaching into a chunk, by `(dimension, chunk)` (see `structure_at`).
     structure_boxes: ShardedMap<(u8, i32, i32), StructureBoxes>,
 }
@@ -3555,6 +3564,7 @@ impl RustGenerator {
             ore_candidates: ShardedMap::new(4096),
             stronghold: std::sync::OnceLock::new(),
             dim_terrain: ShardedOnceCache::new(2048),
+            nether_biome_masks: ShardedOnceCache::new(4096),
             zoom_seed: zoom_seed_of(seed),
         }
     }
@@ -3671,6 +3681,32 @@ impl RustGenerator {
         } else {
             self.dim_terrain.slot((dimension, x, z)).get().is_some()
         }
+    }
+
+    /// Every biome a feature placed in a Nether chunk can be tested against, as a bitset of ids;
+    /// `None` when an id does not fit. `zoomed_quart` moves a lookup by up to one quart, so this
+    /// covers a quart more than the chunk on every side.
+    fn nether_biome_mask(&self, x: i32, z: i32) -> Option<(u64, u64)> {
+        let slot = self.nether_biome_masks.slot((x, z));
+        *slot.get_or_init(|| {
+            let generator = self.generator_for(Dimension::Nether);
+            let min_y = generator.settings.min_y;
+            // Features are placed in the 128 generated blocks, not the 256 of the chunk.
+            let quarts_y = (min_y >> 2) - 1..=(min_y + 128) >> 2;
+            let mut mask = (0u64, 0u64);
+            for quart_z in z * 4 - 1..=z * 4 + 4 {
+                for quart_x in x * 4 - 1..=x * 4 + 4 {
+                    for quart_y in quarts_y.clone() {
+                        match generator.biome_id_at(quart_x * 4, quart_y * 4, quart_z * 4) {
+                            id @ 0..64 => mask.0 |= 1 << id,
+                            id @ 64..128 => mask.1 |= 1 << (id - 64),
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            Some(mask)
+        })
     }
 
     /// The raw terrain of a Nether or End chunk, generating it when unseen. The first call also
@@ -7486,6 +7522,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Skipping a feature by `nether_biome_mask` is only right when the mask holds every biome a
+    /// lookup inside the chunk can return, including those just across its border.
+    #[test]
+    fn nether_biome_masks_cover_every_lookup_in_the_chunk() {
+        use ore_features::Host;
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(12345, Arc::new(registry), &base);
+        let host = DimHost {
+            generator: &g,
+            dimension: Dimension::Nether,
+            min_y: 0,
+            seen: std::cell::RefCell::new(ChunkBlocksCache::default()),
+        };
+        let mut mixed = 0;
+        for (cx, cz) in (0..8).flat_map(|x| (0..8).map(move |z| (x * 5, z * 5))) {
+            let mask = host.chunk_biome_mask(cx, cz).unwrap();
+            mixed += usize::from(mask.0.count_ones() + mask.1.count_ones() > 1);
+            for (x, z) in (0..16).flat_map(|x| (0..16).map(move |z| (x, z))) {
+                // The border columns are the ones that can leave the chunk.
+                if (1..15).contains(&x) && (1..15).contains(&z) && (x + z) % 5 != 0 {
+                    continue;
+                }
+                for y in [0, 1, 2, 64, 126, 127, 128] {
+                    let id = host.biome_id(cx * 16 + x, y, cz * 16 + z).unwrap();
+                    let bit = match id {
+                        0..64 => mask.0 >> id,
+                        _ => mask.1 >> (id - 64),
+                    };
+                    assert!(bit & 1 == 1, "biome {id} at {x} {y} {z} of {cx} {cz}");
+                }
+            }
+        }
+        assert!(mixed > 0, "no chunk on a biome border was tested");
+    }
+
+    /// A fossil candidate dropped before its ground is known would have landed outside its biome.
+    #[test]
+    fn nether_fossils_ruled_out_by_biome_could_not_start() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(777, Arc::new(registry), &base);
+        let (mut kept, mut landed) = (0, 0);
+        for (cx, cz) in (-16..16).flat_map(|x| (-16..16).map(move |z| (x * 3, z * 3))) {
+            let (drop, _) = g.nether_fossil_drop(cx, cz);
+            if g.nether_fossil_biome_below(drop) {
+                kept += 1;
+            } else if landed < 12 {
+                assert!(g.nether_fossil(cx, cz).is_none());
+                let Some(y) = g.nether_fossil_landing(drop) else {
+                    continue;
+                };
+                landed += 1;
+                let tag = "minecraft:has_structure/nether_fossil";
+                assert!(
+                    !g.biome_in_tag(Dimension::Nether, tag, drop[0], y, drop[2]),
+                    "a fossil could start at {cx} {cz}"
+                );
+            }
+        }
+        assert!(kept > 0 && landed == 12, "kept {kept}, landed {landed}");
     }
 
     #[test]
