@@ -192,12 +192,20 @@ pub(super) fn ticking_mask_of(chunk: &Chunk) -> u32 {
     }
     mask
 }
+/// The wire frame of an immutable column, encoded at most once and only when a viewer needs it.
+#[derive(Default)]
+struct LazyFrame {
+    frame: std::sync::OnceLock<Arc<SharedFrame>>,
+    /// A background encode is on its way.
+    encoding: AtomicBool,
+}
 struct Column {
     chunk: Arc<Chunk>,
     light: LightData,
     /// Pre-compressed wire frame for this chunk (`frame.raw` is the raw packet body+id).
-    /// Shared across all recipients without copying per player.
-    frame: Arc<SharedFrame>,
+    /// Shared across all recipients without copying per player. Empty after a save of a chunk
+    /// nobody asked for since its last change; the next viewer's lookup fills it.
+    frame: Arc<LazyFrame>,
     /// Biome passed when this entry was built (relevant only in flat test worlds).
     biome: i32,
     /// This column was generated (or read from a flat source) rather than read back from an
@@ -212,11 +220,15 @@ impl Column {
     fn new(
         chunk: Arc<Chunk>,
         light: LightData,
-        frame: Arc<SharedFrame>,
+        frame: Option<Arc<SharedFrame>>,
         biome: i32,
         generated: bool,
     ) -> Self {
         let ticking_mask = ticking_mask_of(&chunk);
+        let frame = Arc::new(LazyFrame {
+            frame: frame.map(Into::into).unwrap_or_default(),
+            encoding: AtomicBool::new(false),
+        });
         Self {
             chunk,
             light,
@@ -245,6 +257,32 @@ impl CacheShard {
             mutations: 0,
         }
     }
+    /// Publishes a modified chunk. Its wire frame is encoded when a viewer asks for it: players who
+    /// already have the chunk get block updates, so most edits never need one.
+    fn put_dirty(
+        &mut self,
+        key: (i32, i32),
+        chunk: Arc<ferrite_world::Chunk>,
+        light: LightData,
+        version: u64,
+    ) {
+        // An encode under way for the previous version still reports back to this entry.
+        let (encoding, missed) = self
+            .dirty
+            .get(&key)
+            .map_or((false, false), |d| (d.encoding, d.missed));
+        self.dirty.insert(
+            key,
+            Dirty {
+                chunk,
+                light,
+                frame: None,
+                version,
+                encoding,
+                missed,
+            },
+        );
+    }
     /// The loaded column of chunk `(x, z)` in O(1) time.
     fn ready_column(&self, x: i32, z: i32) -> Option<&Column> {
         match self.entries.get(&(x, z)) {
@@ -258,7 +296,11 @@ struct Dirty {
     light: LightData,
     frame: Option<Arc<SharedFrame>>,
     version: u64,
+    /// A background encode is on its way.
     encoding: bool,
+    /// The last background encode finished after the chunk had changed again. A chunk edited
+    /// every tick would never get a frame that way, so the next lookup encodes it in place.
+    missed: bool,
 }
 
 /// What a cache lookup found.
@@ -1523,9 +1565,24 @@ impl AnvilChunkSource {
         let key = (x.div_euclid(16), z.div_euclid(16));
         let local = (x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8);
         let mut shard = self.shard(key.0, key.1).write();
-        let (orig_chunk, light) = if let Some(d) = shard.dirty.get(&key) {
-            (Arc::clone(&d.chunk), d.light.clone())
-        } else {
+        // An already modified chunk is changed in place, without copying its sections.
+        if let Some(d) = shard.dirty.get_mut(&key) {
+            let mut entity = d.chunk.block_entities.get(&local).cloned();
+            let (changed, result) = f(&mut entity);
+            if changed {
+                let entities = &mut Arc::make_mut(&mut d.chunk).block_entities;
+                match entity {
+                    Some(entity) => drop(entities.insert(local, entity)),
+                    None => drop(entities.remove(&local)),
+                }
+                d.frame = None;
+                d.version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+                self.block_entity_rev.fetch_add(1, Ordering::Release);
+                invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
+            }
+            return Ok(result);
+        }
+        let (orig_chunk, light) = {
             let column = shard
                 .ready_column(key.0, key.1)
                 .ok_or_else(|| anyhow::anyhow!("chunk not loaded"))?;
@@ -1537,9 +1594,7 @@ impl AnvilChunkSource {
             return Ok(result);
         }
         anyhow::ensure!(
-            self.path.is_none()
-                || shard.dirty.contains_key(&key)
-                || shard.dirty.len() < SHARD_CACHE_LIMIT,
+            self.path.is_none() || shard.dirty.len() < SHARD_CACHE_LIMIT,
             "dirty chunk cache is full"
         );
         let mut chunk = orig_chunk;
@@ -1550,21 +1605,9 @@ impl AnvilChunkSource {
             chunk_mut.block_entities.remove(&local);
         }
         self.block_entity_rev.fetch_add(1, Ordering::Release);
-        self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-        let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-        let frame = encode_column_packet(key.0, key.1, &chunk, &light, &encoder)?;
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
-        shard.dirty.insert(
-            key,
-            Dirty {
-                chunk,
-                light,
-                frame: Some(frame),
-                version,
-                encoding: false,
-            },
-        );
+        shard.put_dirty(key, chunk, light, version);
         Ok(result)
     }
     pub fn set_block(&self, x: i32, y: i32, z: i32, state: u32) -> anyhow::Result<()> {
@@ -1590,11 +1633,8 @@ impl AnvilChunkSource {
                 anyhow::ensure!(d.chunk.block(lx, y, lz) == Some(expected), "block changed");
             }
             Arc::make_mut(&mut d.chunk).set_block(lx, y, lz, state, &*self.registry)?;
-            self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-            let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-            let frame = encode_column_packet(key.0, key.1, &d.chunk, &d.light, &encoder)?;
             let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            d.frame = Some(frame);
+            d.frame = None;
             d.version = version;
             invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
             if self.lighting_pool.load(Ordering::Relaxed) {
@@ -1616,29 +1656,17 @@ impl AnvilChunkSource {
             anyhow::ensure!(chunk.block(lx, y, lz) == Some(expected), "block changed");
         }
         Arc::make_mut(&mut chunk).set_block(lx, y, lz, state, &*self.registry)?;
-        self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-        let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-        let frame = encode_column_packet(key.0, key.1, &chunk, &light, &encoder)?;
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
-        shard.dirty.insert(
-            key,
-            Dirty {
-                chunk,
-                light,
-                frame: Some(frame),
-                version,
-                encoding: false,
-            },
-        );
+        shard.put_dirty(key, chunk, light, version);
         if self.lighting_pool.load(Ordering::Relaxed) {
             shard.pending_relight.insert(key);
         }
         Ok(())
     }
 
-    /// Mutates a single block in place without immediately re-encoding the full chunk wire
-    /// packet. Call [`Self::reencode_dirty_chunks`] once the batch of block updates finishes.
+    /// [`Self::compare_set_block`] for a batch of block updates: the clean cache entry is dropped (and
+    /// counted) by [`Self::reencode_dirty_chunks`], to be called once the batch finishes.
     pub fn compare_set_block_deferred(
         &self,
         x: i32,
@@ -1684,16 +1712,7 @@ impl AnvilChunkSource {
         Arc::make_mut(&mut chunk).set_block(lx, y, lz, state, &*self.registry)?;
         shard.mutations += 1;
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        shard.dirty.insert(
-            key,
-            Dirty {
-                chunk,
-                light,
-                frame: None,
-                version,
-                encoding: false,
-            },
-        );
+        shard.put_dirty(key, chunk, light, version);
         if self.lighting_pool.load(Ordering::Relaxed) {
             shard.pending_relight.insert(key);
         }
@@ -1781,30 +1800,13 @@ impl AnvilChunkSource {
                 }
             }
         }
-        // Encoding can fail: prepare every packet before publishing any modified chunk.
-        let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-        let mut prepared = Vec::with_capacity(edited.len());
-        for ((x, z), (chunk, light)) in edited {
-            let frame = encode_column_packet(x, z, &chunk, &light, &encoder)?;
-            prepared.push(((x, z), chunk, light, frame));
-        }
         let track_relight = self.lighting_pool.load(Ordering::Relaxed);
-        for ((x, z), chunk, light, frame) in prepared {
+        for ((x, z), (chunk, light)) in edited {
             let s_idx = shard_index(x, z);
             let shard = guards[s_idx].as_deref_mut().expect("shard locked above");
-            self.stats.encodes.fetch_add(1, Ordering::Relaxed);
             let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             invalidate(shard, &self.pending, &self.stats, x, z);
-            shard.dirty.insert(
-                (x, z),
-                Dirty {
-                    chunk,
-                    light,
-                    frame: Some(frame),
-                    version,
-                    encoding: false,
-                },
-            );
+            shard.put_dirty((x, z), chunk, light, version);
             if track_relight {
                 shard.pending_relight.insert((x, z));
             }
@@ -1963,6 +1965,7 @@ impl AnvilChunkSource {
                         frame: Some(frame),
                         version,
                         encoding: false,
+                        missed: false,
                     },
                 );
             } else {
@@ -1970,7 +1973,11 @@ impl AnvilChunkSource {
                     (cx, cz),
                     Entry::Ready(
                         Ok(Box::new(Column::new(
-                            chunk, light, frame, col_biome, generated,
+                            chunk,
+                            light,
+                            Some(frame),
+                            col_biome,
+                            generated,
                         ))),
                         AtomicU64::new(version),
                     ),
@@ -2096,26 +2103,14 @@ impl AnvilChunkSource {
                 }
             }
         }
-        let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
         let mut chunks = Vec::new();
         for ((x, z), chunk, light) in edited {
-            self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-            let frame = encode_column_packet(x, z, &chunk, &light, &encoder)?;
             let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             let shard = guards[shard_index(x, z)]
                 .as_deref_mut()
                 .expect("shard locked above");
             invalidate(shard, &self.pending, &self.stats, x, z);
-            shard.dirty.insert(
-                (x, z),
-                Dirty {
-                    chunk,
-                    light,
-                    frame: Some(frame),
-                    version,
-                    encoding: false,
-                },
-            );
+            shard.put_dirty((x, z), chunk, light, version);
             chunks.push((x, z));
         }
         Ok((count, chunks))
@@ -2151,6 +2146,7 @@ impl AnvilChunkSource {
                 frame: Some(frame),
                 version,
                 encoding: false,
+                missed: false,
             },
         );
         Ok(())
@@ -2199,47 +2195,35 @@ impl AnvilChunkSource {
             Ok(())
         })
         .await??;
-        let mut shard = self.shard(x, z).write();
-        match dirty_version {
-            Some(version) => {
-                if shard
-                    .dirty
-                    .get(&(x, z))
-                    .is_some_and(|d| d.version == version)
-                    && let Some(flushed) = shard.dirty.remove(&(x, z))
-                {
-                    let frame = match flushed.frame {
-                        Some(f) => f,
-                        None => {
-                            let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-                            self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-                            encode_column_packet(x, z, &flushed.chunk, &flushed.light, &encoder)?
-                        }
-                    };
-                    let hint = self.biome_hint.load(Ordering::Relaxed);
-                    let now = self.clock.load(Ordering::Relaxed);
-                    shard.entries.insert(
-                        (x, z),
-                        Entry::Ready(
-                            Ok(Box::new(Column::new(
-                                flushed.chunk,
-                                flushed.light,
-                                frame,
-                                hint,
-                                false,
-                            ))),
-                            AtomicU64::new(now),
-                        ),
-                    );
-                }
-            }
-            None => {
-                if let Some(Entry::Ready(Ok(column), _)) = shard.entries.get_mut(&(x, z)) {
-                    column.generated = false;
-                }
-            }
-        }
+        self.publish_flushed(x, z, dirty_version);
         Ok(())
+    }
+    /// Turns a saved column back into a clean cache entry, unless it changed during the save.
+    /// `dirty_version` is `None` for a generated column that had no modification.
+    fn publish_flushed(&self, x: i32, z: i32, dirty_version: Option<u64>) {
+        let mut shard = self.shard(x, z).write();
+        let Some(version) = dirty_version else {
+            if let Some(Entry::Ready(Ok(column), _)) = shard.entries.get_mut(&(x, z)) {
+                column.generated = false;
+            }
+            return;
+        };
+        if shard
+            .dirty
+            .get(&(x, z))
+            .is_some_and(|d| d.version == version)
+            && let Some(flushed) = shard.dirty.remove(&(x, z))
+        {
+            let hint = self.biome_hint.load(Ordering::Relaxed);
+            let now = self.clock.load(Ordering::Relaxed);
+            // Without a frame the column stays without one until a viewer asks: encoding every
+            // saved chunk here cost more than the save and held up everyone using the shard.
+            let column = Column::new(flushed.chunk, flushed.light, flushed.frame, hint, false);
+            shard.entries.insert(
+                (x, z),
+                Entry::Ready(Ok(Box::new(column)), AtomicU64::new(now)),
+            );
+        }
     }
     /// Saves every pending column. Columns are serialized and compressed across CPU cores in
     /// parallel, then committed per region file (up to [`FLUSH_PARALLELISM`] concurrent region
@@ -2386,56 +2370,8 @@ impl AnvilChunkSource {
                     Ok(())
                 })
                 .await??;
-                let hint = self.biome_hint.load(Ordering::Relaxed);
                 for (x, z, dirty_version) in versions {
-                    let mut shard = self.shard(x, z).write();
-                    match dirty_version {
-                        Some(version) => {
-                            if shard
-                                .dirty
-                                .get(&(x, z))
-                                .is_some_and(|d| d.version == version)
-                                && let Some(flushed) = shard.dirty.remove(&(x, z))
-                            {
-                                let frame = match flushed.frame {
-                                    Some(f) => f,
-                                    None => {
-                                        let encoder =
-                                            Arc::clone(&self.shared_encoder.read().unwrap());
-                                        self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-                                        encode_column_packet(
-                                            x,
-                                            z,
-                                            &flushed.chunk,
-                                            &flushed.light,
-                                            &encoder,
-                                        )?
-                                    }
-                                };
-                                let now = self.clock.load(Ordering::Relaxed);
-                                shard.entries.insert(
-                                    (x, z),
-                                    Entry::Ready(
-                                        Ok(Box::new(Column::new(
-                                            flushed.chunk,
-                                            flushed.light,
-                                            frame,
-                                            hint,
-                                            false,
-                                        ))),
-                                        AtomicU64::new(now),
-                                    ),
-                                );
-                            }
-                        }
-                        None => {
-                            if let Some(Entry::Ready(Ok(column), _)) =
-                                shard.entries.get_mut(&(x, z))
-                            {
-                                column.generated = false;
-                            }
-                        }
-                    }
+                    self.publish_flushed(x, z, dirty_version);
                 }
             }
         }
@@ -2593,53 +2529,8 @@ impl AnvilChunkSource {
             })
             .await??;
 
-            let hint = self.biome_hint.load(Ordering::Relaxed);
             for (x, z, dirty_version) in versions {
-                let mut shard = self.shard(x, z).write();
-                match dirty_version {
-                    Some(version) => {
-                        if shard
-                            .dirty
-                            .get(&(x, z))
-                            .is_some_and(|d| d.version == version)
-                            && let Some(flushed) = shard.dirty.remove(&(x, z))
-                        {
-                            let frame = match flushed.frame {
-                                Some(f) => f,
-                                None => {
-                                    let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
-                                    self.stats.encodes.fetch_add(1, Ordering::Relaxed);
-                                    encode_column_packet(
-                                        x,
-                                        z,
-                                        &flushed.chunk,
-                                        &flushed.light,
-                                        &encoder,
-                                    )?
-                                }
-                            };
-                            let now = self.clock.load(Ordering::Relaxed);
-                            shard.entries.insert(
-                                (x, z),
-                                Entry::Ready(
-                                    Ok(Box::new(Column::new(
-                                        flushed.chunk,
-                                        flushed.light,
-                                        frame,
-                                        hint,
-                                        false,
-                                    ))),
-                                    AtomicU64::new(now),
-                                ),
-                            );
-                        }
-                    }
-                    None => {
-                        if let Some(Entry::Ready(Ok(column), _)) = shard.entries.get_mut(&(x, z)) {
-                            column.generated = false;
-                        }
-                    }
-                }
+                self.publish_flushed(x, z, dirty_version);
             }
         }
     }
@@ -2755,9 +2646,11 @@ impl AnvilChunkSource {
                                 Entry::Ready(data, used) => match data {
                                     Ok(column) if !flat_mode || column.biome == biome => {
                                         used.store(now, Ordering::Relaxed);
-                                        *slot = FastSlot::Ready(Arc::clone(&column.frame));
-                                        fast_lookups += 1;
-                                        fast_hits += 1;
+                                        if let Some(frame) = column.frame.frame.get() {
+                                            *slot = FastSlot::Ready(Arc::clone(frame));
+                                            fast_lookups += 1;
+                                            fast_hits += 1;
+                                        }
                                     }
                                     Ok(_) => {}
                                     Err(error) => {
@@ -2838,6 +2731,17 @@ impl AnvilChunkSource {
     /// Queue a background load if the chunk is not already ready or loading.
     /// Returns `true` when the chunk is already ready/failed, `false` when still loading.
     pub fn prefetch(self: &Arc<Self>, x: i32, z: i32, biome: i32) -> bool {
+        if self.terrain.is_some() {
+            // Being loaded is enough here; asking for the packet could encode it.
+            let shard = self.shard(x, z).read();
+            if shard.dirty.contains_key(&(x, z)) {
+                return true;
+            }
+            if let Some(Entry::Ready(Ok(_), used)) = shard.entries.get(&(x, z)) {
+                used.store(self.clock.load(Ordering::Relaxed), Ordering::Relaxed);
+                return true;
+            }
+        }
         !matches!(self.lookup(x, z, biome), Lookup::Loading)
     }
 
@@ -3215,7 +3119,46 @@ impl AnvilChunkSource {
         self.lookup_inner(x, z, biome, false)
     }
 
-    fn lookup_inner(self: &Arc<Self>, x: i32, z: i32, biome: i32, offload_dirty: bool) -> Lookup {
+    /// The frame of a clean column that has none yet: encoded on a worker (`offload`), or here.
+    fn encode_column(
+        self: &Arc<Self>,
+        (x, z): (i32, i32),
+        chunk: Arc<Chunk>,
+        light: LightData,
+        slot: Arc<LazyFrame>,
+        offload: bool,
+    ) -> Lookup {
+        // The column never changes, so a frame that finishes late still belongs to it.
+        if let Some(frame) = slot.frame.get() {
+            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            return Lookup::Ready(Arc::clone(frame));
+        }
+        if offload {
+            if !slot.encoding.swap(true, Ordering::AcqRel) {
+                let source = Arc::clone(self);
+                spawn_chunk_gen(move || {
+                    let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
+                    if let Ok(frame) = encode_column_packet(x, z, &chunk, &light, &encoder) {
+                        source.stats.encodes.fetch_add(1, Ordering::Relaxed);
+                        let _ = slot.frame.set(frame);
+                    }
+                    slot.encoding.store(false, Ordering::Release);
+                });
+            }
+            return Lookup::Loading;
+        }
+        let encoder = Arc::clone(&self.shared_encoder.read().unwrap());
+        match encode_column_packet(x, z, &chunk, &light, &encoder) {
+            Ok(frame) => {
+                self.stats.encodes.fetch_add(1, Ordering::Relaxed);
+                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                Lookup::Ready(Arc::clone(slot.frame.get_or_init(|| frame)))
+            }
+            Err(error) => Lookup::Failed(format!("{error:#}")),
+        }
+    }
+
+    fn lookup_inner(self: &Arc<Self>, x: i32, z: i32, biome: i32, offload: bool) -> Lookup {
         let key = (x, z);
         let flat_mode = self.terrain.is_none();
         let lookups = self.stats.lookups.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3251,8 +3194,14 @@ impl AnvilChunkSource {
                     Entry::Ready(data, used) => match data {
                         Ok(column) if !flat_mode || column.biome == biome => {
                             used.store(now, Ordering::Relaxed);
-                            self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                            return Lookup::Ready(Arc::clone(&column.frame));
+                            if let Some(frame) = column.frame.frame.get() {
+                                self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                                return Lookup::Ready(Arc::clone(frame));
+                            }
+                            let (chunk, light) = (Arc::clone(&column.chunk), column.light.clone());
+                            let slot = Arc::clone(&column.frame);
+                            drop(shard);
+                            return self.encode_column(key, chunk, light, slot, offload);
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -3272,7 +3221,7 @@ impl AnvilChunkSource {
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 return Lookup::Ready(Arc::clone(frame));
             }
-            if offload_dirty {
+            if offload && !dirty.missed {
                 if !dirty.encoding {
                     dirty.encoding = true;
                     let chunk = Arc::clone(&dirty.chunk);
@@ -3286,7 +3235,8 @@ impl AnvilChunkSource {
                         let mut shard = source.shard(x, z).write();
                         if let Some(dirty) = shard.dirty.get_mut(&key) {
                             dirty.encoding = false;
-                            if dirty.version == ver
+                            dirty.missed = dirty.version != ver;
+                            if !dirty.missed
                                 && let Ok(frame) = encoded
                             {
                                 source.stats.encodes.fetch_add(1, Ordering::Relaxed);
@@ -3297,6 +3247,7 @@ impl AnvilChunkSource {
                 }
                 return Lookup::Loading;
             }
+            dirty.missed = false;
             let chunk = Arc::clone(&dirty.chunk);
             let light = dirty.light.clone();
             let ver = dirty.version;
@@ -3328,9 +3279,12 @@ impl AnvilChunkSource {
                 }
                 Entry::Ready(data, used) => match data {
                     Ok(column) if !flat_mode || column.biome == biome => {
+                        // Only reached when the chunk was published since the read lock above.
                         used.store(now, Ordering::Relaxed);
-                        self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                        return Lookup::Ready(Arc::clone(&column.frame));
+                        let (chunk, light) = (Arc::clone(&column.chunk), column.light.clone());
+                        let slot = Arc::clone(&column.frame);
+                        drop(shard);
+                        return self.encode_column(key, chunk, light, slot, offload);
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -3481,7 +3435,13 @@ fn load_or_generate_column(
             };
             source.stats.encodes.fetch_add(1, Ordering::Relaxed);
             let frame = encode_column_packet(x, z, &chunk, &light, encoder)?;
-            Ok(Column::new(Arc::new(chunk), light, frame, biome, generated))
+            Ok(Column::new(
+                Arc::new(chunk),
+                light,
+                Some(frame),
+                biome,
+                generated,
+            ))
         },
     ))
     .map_err(|_| "chunk loading task panicked".to_owned())
@@ -4125,7 +4085,7 @@ mod tests {
 
         let stats = source.cache_stats();
         assert_eq!(stats.invalidations, 1, "{stats:?}");
-        assert_eq!(stats.encodes, 3, "{stats:?}");
+        assert_eq!(stats.encodes, 2, "an edit alone encodes nothing: {stats:?}");
         assert_eq!(source.block(0, 64, 0), Some(stone));
 
         let edited_after = ready(&source, 0, 0, 0).await;
@@ -4185,6 +4145,68 @@ mod tests {
         let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
         source.set_block(40, 70, 40, stone).unwrap();
         assert_eq!(source.sky_light(40, 69, 40), Some(0));
+    }
+
+    /// A save must not encode packets nobody asked for, and the next viewer still gets the
+    /// current blocks.
+    #[tokio::test]
+    async fn a_saved_chunk_is_encoded_when_a_viewer_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let source = AnvilChunkSource::new(dir.path().to_path_buf(), registry);
+        let before = ready(&source, 0, 0, 0).await;
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        source.set_block(3, 100, 3, stone).unwrap();
+        let encodes = source.cache_stats().encodes;
+        source.flush_all().await.unwrap();
+        assert_eq!(source.cache_stats().encodes, encodes);
+        assert!(source.shard(0, 0).read().dirty.is_empty());
+
+        // The streaming path hands the work to a worker and finds the frame later.
+        let mut out = Vec::new();
+        for _ in 0..500 {
+            source.get_frames_batch(&[(0, 0)], 1, 0, false, &mut out);
+            if !out.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let frame = out.pop().expect("the saved chunk streams").3.unwrap();
+        assert_ne!(&*frame.raw, &*before);
+        assert_eq!(source.cache_stats().encodes, encodes + 1);
+        assert_eq!(&*ready(&source, 0, 0, 0).await, &*frame.raw);
+        assert_eq!(source.cache_stats().encodes, encodes + 1, "encoded once");
+    }
+
+    /// Regression: a chunk that changes between every two lookups (a redstone clock, a hopper)
+    /// had each background encode thrown away as outdated and never reached a new viewer.
+    #[tokio::test]
+    async fn a_chunk_edited_every_tick_still_streams() {
+        let source = AnvilChunkSource::new_memory();
+        ready(&source, 0, 0, 0).await;
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        let mut out = Vec::new();
+        for tick in 0..200 {
+            source
+                .set_block(1, 100, 1, if tick % 2 == 0 { stone } else { 0 })
+                .unwrap();
+            source.get_frames_batch(&[(0, 0)], 1, 0, false, &mut out);
+            if !out.is_empty() {
+                break;
+            }
+            // The chunk changes again before the worker can publish what it encodes.
+            source.set_block(2, 100, 2, stone * (tick % 2)).unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let frame = out.pop().expect("the chunk streams").3.unwrap();
+        assert_eq!(
+            &*frame.raw,
+            &*ready(&source, 0, 0, 0).await,
+            "current blocks"
+        );
     }
 
     fn sign_entity(pos: [i32; 3], text: &str) -> ferrite_world::BlockEntity {

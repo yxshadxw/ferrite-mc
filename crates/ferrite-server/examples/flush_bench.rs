@@ -220,6 +220,47 @@ async fn main() {
     }
 
     // 5) Core Engine Microbenchmarks (SharedFrame fan-out, DDA raycast_shapes, recompute_heightmaps)
+    println!("\n=== 3b. Edits of loaded chunks (what a region tick pays) ===");
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let src = new_fworld_source(
+            dir.path().join("edits.fworld"),
+            RuntimeRegistry::load(vanilla).unwrap(),
+            Some(Arc::clone(&generator) as _),
+            BlobCompression::Lz4,
+            [0, 64, 0],
+        )
+        .unwrap();
+        for &(cx, cz) in &coords {
+            while src.get(cx, cz, 0).is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            src.set_block(cx * 16, 80, cz * 16, 1).unwrap();
+        }
+        let edits = 2_000;
+        let t = Instant::now();
+        for i in 0..edits {
+            let (cx, cz) = coords[i as usize % coords.len()];
+            src.set_block(cx * 16 + (i & 15), 90, cz * 16 + ((i >> 4) & 15), 1)
+                .unwrap();
+        }
+        let block_us = t.elapsed().as_secs_f64() * 1e6 / f64::from(edits);
+        let t = Instant::now();
+        for i in 0..edits {
+            let (cx, cz) = coords[i as usize % coords.len()];
+            src.update_block_entity(cx * 16, 80, cz * 16, |entity| {
+                entity.get_or_insert_with(|| ferrite_world::BlockEntity {
+                    type_id: 18,
+                    data: Default::default(),
+                });
+                (true, ())
+            })
+            .unwrap();
+        }
+        let entity_us = t.elapsed().as_secs_f64() * 1e6 / f64::from(edits);
+        println!("- set_block: {block_us:.1} us | update_block_entity: {entity_us:.1} us");
+    }
+
     println!("\n=== 4. Core Engine Hotpath Microbenchmarks ===");
     let sample_chunk = generator.generate(Dimension::Overworld, 0, 0).unwrap();
     let sample_pkt: Arc<[u8]> =
