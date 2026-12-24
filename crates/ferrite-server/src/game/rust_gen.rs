@@ -1394,22 +1394,33 @@ fn structure_chunk_in_region(
     (reg_x * spacing + ox, reg_z * spacing + oz)
 }
 
+/// Whether `target` (a structure id, or `#tag`; the `minecraft:` namespace is optional) selects
+/// `spec`. Natural spawning asks this of every spec for every attempt, so it must not allocate.
 fn structure_matches(spec: &StructureSpec, target: &str) -> bool {
-    if let Some(tag) = target.strip_prefix('#') {
-        let full = if tag.contains(':') {
-            tag.to_owned()
+    fn same(full: &str, name: &str) -> bool {
+        if name.contains(':') {
+            full == name
         } else {
-            format!("minecraft:{tag}")
-        };
-        spec.tags.contains(&full.as_str())
-    } else {
-        let full = if target.contains(':') {
-            target.to_owned()
-        } else {
-            format!("minecraft:{target}")
-        };
-        spec.id == full
+            full.strip_prefix("minecraft:") == Some(name)
+        }
     }
+    match target.strip_prefix('#') {
+        Some(tag) => spec.tags.iter().any(|full| same(full, tag)),
+        None => same(spec.id, target),
+    }
+}
+
+/// The fortress spec, when `dimension` and `target` select it.
+fn fortress_spec(dimension: Dimension, target: &str) -> Option<&'static StructureSpec> {
+    static FORTRESS: std::sync::OnceLock<Option<&'static StructureSpec>> =
+        std::sync::OnceLock::new();
+    FORTRESS
+        .get_or_init(|| {
+            STRUCTURE_SPECS
+                .iter()
+                .find(|spec| spec.id == "minecraft:fortress")
+        })
+        .filter(|spec| spec.dimension == dimension && structure_matches(spec, target))
 }
 
 fn structure_bounds(spec: &StructureSpec, chunk_x: i32, chunk_z: i32) -> [i32; 6] {
@@ -3308,9 +3319,7 @@ impl RustGenerator {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Option<Vec<[i32; 6]>> {
-        let spec = STRUCTURE_SPECS.iter().find(|s| {
-            s.dimension == dimension && s.id == "minecraft:fortress" && structure_matches(s, id)
-        })?;
+        let spec = fortress_spec(dimension, id)?;
         let (rx, rz) = (
             chunk_x.div_euclid(spec.spacing),
             chunk_z.div_euclid(spec.spacing),
@@ -5241,9 +5250,7 @@ impl ChunkGenerator for RustGenerator {
     ) -> anyhow::Result<bool> {
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
-        if let Some(spec) = STRUCTURE_SPECS.iter().find(|s| {
-            s.dimension == dimension && s.id == "minecraft:fortress" && structure_matches(s, id)
-        }) {
+        if let Some(spec) = fortress_spec(dimension, id) {
             // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
             let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
             for dz in -1..=1 {
@@ -7255,5 +7262,37 @@ mod tests {
         assert_eq!(name_at(&c_m1, -16, 71, 10), "minecraft:oak_leaves");
         assert_eq!(name_at(&c_m1, -15, 71, 10), "minecraft:oak_leaves");
         assert_eq!(name_at(&c_m1, -16, 74, 10), "minecraft:oak_leaves");
+    }
+}
+
+#[cfg(test)]
+mod structure_match_tests {
+    use super::{STRUCTURE_SPECS, structure_matches};
+
+    #[test]
+    fn ids_and_tags_match_with_and_without_the_namespace() {
+        let village = STRUCTURE_SPECS
+            .iter()
+            .find(|spec| spec.id == "minecraft:village_plains")
+            .unwrap();
+        for hit in [
+            "minecraft:village_plains",
+            "village_plains",
+            "#minecraft:village",
+            "#village",
+        ] {
+            assert!(structure_matches(village, hit), "{hit}");
+        }
+        for miss in [
+            "minecraft:village",
+            "village_plain",
+            "other:village_plains",
+            "#minecraft:village_plains",
+            "#other:village",
+            "#",
+            "",
+        ] {
+            assert!(!structure_matches(village, miss), "{miss}");
+        }
     }
 }
