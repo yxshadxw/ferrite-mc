@@ -442,7 +442,7 @@ pub fn can_survive(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
     }
     // RedStoneWireBlock.canSurvive.
     if name == "redstone_wire" {
-        return face_sturdy(world, pos, Direction::Down);
+        return neighbor(world, pos, Direction::Down).is_none_or(super::redstone::can_hold_wire);
     }
     // FrogspawnBlock.canSurvive: a water surface with no fluid in the spawn's own cell.
     if name == "frogspawn" {
@@ -759,6 +759,29 @@ mod tests {
         grid.set_state([0, 63, 0], state("air"));
         assert!(!can_survive(rail, [0, 64, 0], &grid));
         assert!(can_survive(dirt, [0, 63, 0], &grid));
+    }
+
+    #[test]
+    fn redstone_wire_stays_on_glass_and_hoppers_but_not_on_leaves_or_air() {
+        let wire = state("redstone_wire");
+        for (below, stays) in [
+            ("stone", true),
+            ("glass", true),
+            ("red_stained_glass", true),
+            ("hopper", true),
+            ("oak_leaves", false),
+            ("torch", false),
+            ("air", false),
+        ] {
+            let mut grid = Grid::new();
+            grid.set([0, 63, 0], below);
+            grid.set_state([0, 64, 0], wire);
+            grid.set([1, 64, 0], "stone");
+            let (mut updates, mut removed) = (Updates::default(), Vec::new());
+            updates.block_changed([1, 64, 0]);
+            updates.apply(&mut grid, &mut removed);
+            assert_eq!(removed.is_empty(), stays, "on {below}");
+        }
     }
 
     #[test]

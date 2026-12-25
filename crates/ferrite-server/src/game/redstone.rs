@@ -868,10 +868,22 @@ fn should_connect_to(state: u16, direction: Option<Direction>) -> bool {
     }
 }
 
+/// `BlockState.isFaceSturdy` as far as wires need it. Glass and other see-through full blocks
+/// occlude nothing but are still sturdy; leaves have no support shape.
+fn holds_wire_on(state: u16, name: &str, face: Direction) -> bool {
+    !ferrite_data::block_props::face_occlusion(state, face_index(face)).is_empty()
+        || ferrite_data::block_props::get(state).full_collision
+            && !ferrite_data::tags::contains("block", "leaves", name)
+}
+
 /// `RedStoneWireBlock.canSurviveOn`: a sturdy top, or a hopper.
 fn can_hold_wire_by_name(state: u16, name: &str) -> bool {
-    !ferrite_data::block_props::face_occlusion(state, face_index(Direction::Up)).is_empty()
-        || name == "hopper"
+    holds_wire_on(state, name, Direction::Up) || name == "hopper"
+}
+
+/// `RedStoneWireBlock.canSurvive` on top of `below`.
+pub(super) fn can_hold_wire(below: u16) -> bool {
+    name(below).is_some_and(|name| can_hold_wire_by_name(below, name))
 }
 
 /// `RedStoneWireBlock.getConnectingSide`.
@@ -892,8 +904,7 @@ fn connecting_side(
                 .is_some_and(|above| should_connect_to(above, None));
         if above_connects {
             let sturdy =
-                !ferrite_data::block_props::face_occlusion(state, face_index(direction.opposite()))
-                    .is_empty();
+                name(state).is_some_and(|name| holds_wire_on(state, name, direction.opposite()));
             return if sturdy { "up" } else { "side" };
         }
     }
@@ -953,33 +964,55 @@ fn with_wire_shape(
     Some(states.encoded[WireStates::index(power, sides)])
 }
 
-/// The wires a wire at `pos` exchanges power with (`RedStoneWireBlock.calculateTargetStrength`):
-/// horizontal neighbours, plus the wire one step up over a conductor (unless the block above
-/// this wire is one) or one step down off a non-conductor.
-/// They are appended to `links`.
-fn wire_links(world: &impl RedstoneWorld, pos: [i32; 3], links: &mut Vec<[i32; 3]>) {
+/// A wire that exchanges power with another one, seen from that other wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WireLink {
+    pos: [i32; 3],
+    /// It feeds the wire the links were collected for.
+    feeds: bool,
+    /// That wire feeds it.
+    fed: bool,
+}
+
+/// The wires a wire at `pos` exchanges power with, appended to `links`
+/// (`RedStoneWireBlock.getIncomingWireSignal`, read from both ends). A wire takes power from its
+/// horizontal neighbours, from the wire one step up over a conductor (unless the block above this
+/// wire is one) and from the wire one step down off a non-conductor. So power climbs onto a wire
+/// on glass but does not come back down from it. Both ends of a link always see each other.
+fn wire_links(world: &impl RedstoneWorld, pos: [i32; 3], links: &mut Vec<WireLink>) {
+    let conductor = |at: [i32; 3]| world.signal_block(at).is_some_and(is_conductor);
     let above_clear = world
         .signal_block(offset(pos, Direction::Up))
         .is_some_and(|above| !is_conductor(above));
-    let mut push = |link: [i32; 3], state: Option<u16>| {
-        if state.is_some_and(is_wire) {
-            links.push(link);
-        }
-    };
+    let wire_at = |at: [i32; 3]| world.signal_block(at).is_some_and(is_wire);
     for direction in HORIZONTAL {
         let neighbour = offset(pos, direction);
         let Some(state) = world.signal_block(neighbour) else {
             continue;
         };
-        push(neighbour, Some(state));
-        if is_conductor(state) {
-            if above_clear {
-                let above = offset(neighbour, Direction::Up);
-                push(above, world.signal_block(above));
-            }
-        } else {
-            let below = offset(neighbour, Direction::Down);
-            push(below, world.signal_block(below));
+        if is_wire(state) {
+            links.push(WireLink {
+                pos: neighbour,
+                feeds: true,
+                fed: true,
+            });
+        }
+        let solid = is_conductor(state);
+        let above = offset(neighbour, Direction::Up);
+        if above_clear && wire_at(above) {
+            links.push(WireLink {
+                pos: above,
+                feeds: solid,
+                fed: true,
+            });
+        }
+        let below = offset(neighbour, Direction::Down);
+        if !solid && wire_at(below) {
+            links.push(WireLink {
+                pos: below,
+                feeds: true,
+                fed: conductor(offset(pos, Direction::Down)),
+            });
         }
     }
 }
@@ -991,8 +1024,8 @@ struct WireNetwork {
     wires: Vec<[i32; 3]>,
     /// The power of each member, in the order of `wires`.
     powers: Vec<u8>,
-    /// Whether a walk from any other member finds the same network. It does not when a wire
-    /// only links one way (down off a non-conductor) or the network was cut at [`WIRE_LIMIT`].
+    /// Whether a walk from any other member finds the same network. It does unless the network
+    /// was cut at [`WIRE_LIMIT`].
     closed: bool,
 }
 
@@ -1009,7 +1042,7 @@ fn wire_network(
     let mut index: FxMap<[i32; 3], u32> = FxMap::default();
     let mut wires: Vec<[i32; 3]> = Vec::new();
     // The links of member `i` are `links[ends[i - 1]..ends[i]]`.
-    let mut links: Vec<[i32; 3]> = Vec::new();
+    let mut links: Vec<WireLink> = Vec::new();
     let mut ends: Vec<usize> = Vec::new();
     let mut closed = true;
     let mut queue = VecDeque::from([start]);
@@ -1033,11 +1066,12 @@ fn wire_network(
         queue.extend(
             links[from..]
                 .iter()
-                .filter(|link| !index.contains_key(*link)),
+                .map(|link| link.pos)
+                .filter(|pos| !index.contains_key(pos)),
         );
     }
 
-    let member = |pos: &[i32; 3]| match index.get(pos) {
+    let member = |link: &WireLink| match index.get(&link.pos) {
         Some(&i) if i != OUTSIDE => Some(i as usize),
         _ => None,
     };
@@ -1054,15 +1088,13 @@ fn wire_network(
         // `getBestNeighborSignal` with wires silenced, then the neighbours' own wires.
         let mut target = probe.neighbor_signal(pos);
         for at in range(i) {
-            match targets[at] {
-                Some(other) => closed &= targets[range(other)].contains(&Some(i)),
-                // A wire across the boundary feeds this network with vanilla attenuation.
-                // Its own region keeps its power up to date and wakes this one on changes.
-                None => {
-                    if let Some(state) = world.signal_block(links[at]) {
-                        target = target.max(wire_power(state).saturating_sub(1));
-                    }
-                }
+            // A wire across the boundary feeds this network with vanilla attenuation.
+            // Its own region keeps its power up to date and wakes this one on changes.
+            if targets[at].is_none()
+                && links[at].feeds
+                && let Some(state) = world.signal_block(links[at].pos)
+            {
+                target = target.max(wire_power(state).saturating_sub(1));
             }
         }
         if target > 0 {
@@ -1075,8 +1107,11 @@ fn wire_network(
         if strength <= 1 {
             continue;
         }
-        for other in targets[range(i)].iter().flatten().copied() {
-            if powers[other] < strength - 1 {
+        for at in range(i) {
+            if let Some(other) = targets[at]
+                && links[at].fed
+                && powers[other] < strength - 1
+            {
                 powers[other] = strength - 1;
                 queue.push_back(other);
             }
@@ -2524,87 +2559,40 @@ mod tests {
         blocks::default_state("air").expect("vanilla air")
     }
 
-    fn links_of(world: &impl RedstoneWorld, pos: [i32; 3]) -> Vec<[i32; 3]> {
-        let mut links = Vec::new();
-        wire_links(world, pos, &mut links);
-        links
-    }
-
-    // The plain two-pass computation `wire_network` replaced, kept as the reference.
-    /// Connected wire network around `start`, bounded by [`WIRE_LIMIT`]. Only wires this region
-    /// owns are members; wires across the boundary feed it through [`wire_powers`].
-    fn wire_component(world: &impl RedstoneWorld, start: [i32; 3]) -> Vec<[i32; 3]> {
-        let mut seen: FxSet<[i32; 3]> = FxSet::default();
-        let mut wires = Vec::new();
-        let mut queue = VecDeque::from([start]);
-        while let Some(pos) = queue.pop_front() {
-            if wires.len() >= WIRE_LIMIT {
-                break;
-            }
-            if !seen.insert(pos) {
-                continue;
-            }
-            if !world.block(pos).is_some_and(is_wire) {
-                continue;
-            }
-            wires.push(pos);
-            for link in links_of(world, pos) {
-                if !seen.contains(&link) {
-                    queue.push_back(link);
-                }
-            }
-        }
-        wires
-    }
-
-    /// Recompute a wire network from its non-wire sources, then relax power along the links.
-    /// This is `RedStoneWireBlock.calculateTargetStrength` applied until the network settles.
-    fn wire_powers(
-        world: &impl RedstoneWorld,
-        wires: &[[i32; 3]],
-        analog: &FxMap<[i32; 3], u8>,
-    ) -> FxMap<[i32; 3], u8> {
-        let members: FxSet<[i32; 3]> = wires.iter().copied().collect();
-        let mut power: FxMap<[i32; 3], u8> = wires.iter().map(|&pos| (pos, 0)).collect();
-        let mut links: FxMap<[i32; 3], Vec<[i32; 3]>> = FxMap::default();
-        let mut queue = VecDeque::new();
+    /// `RedStoneWireBlock.calculateTargetStrength` written out as vanilla has it and applied to
+    /// every wire until nothing changes: the reference for [`wire_network`].
+    fn vanilla_powers(grid: &Grid, wires: &[[i32; 3]]) -> FxMap<[i32; 3], u8> {
+        let analog = FxMap::default();
         let probe = Probe {
-            world,
-            analog,
+            world: grid,
+            analog: &analog,
             wires: false,
         };
-        for &pos in wires {
-            // `getBestNeighborSignal` with wires silenced, then the neighbours' own wires.
-            let mut target = probe.neighbor_signal(pos);
-            let around = links_of(world, pos);
-            for &link in &around {
-                if !members.contains(&link)
-                    && let Some(state) = world.signal_block(link)
-                {
-                    // A wire across the boundary feeds this network with vanilla attenuation.
-                    // Its own region keeps its power up to date and wakes this one on changes.
-                    target = target.max(property_u8(state, "power").unwrap_or(0).saturating_sub(1));
+        let conductor = |at| grid.signal_block(at).is_some_and(is_conductor);
+        let mut powers: FxMap<[i32; 3], u8> = wires.iter().map(|&pos| (pos, 0)).collect();
+        loop {
+            let mut settled = true;
+            for &pos in wires {
+                let wire = |at: [i32; 3]| powers.get(&at).copied().unwrap_or(0);
+                let mut incoming = 0;
+                for direction in HORIZONTAL {
+                    let neighbour = offset(pos, direction);
+                    incoming = incoming.max(wire(neighbour));
+                    if conductor(neighbour) {
+                        if !conductor(offset(pos, Direction::Up)) {
+                            incoming = incoming.max(wire(offset(neighbour, Direction::Up)));
+                        }
+                    } else {
+                        incoming = incoming.max(wire(offset(neighbour, Direction::Down)));
+                    }
                 }
+                let power = probe.neighbor_signal(pos).max(incoming.saturating_sub(1));
+                settled &= powers.insert(pos, power) == Some(power);
             }
-            links.insert(pos, around);
-            if target > 0 {
-                power.insert(pos, target);
-                queue.push_back(pos);
+            if settled {
+                return powers;
             }
         }
-        while let Some(pos) = queue.pop_front() {
-            let strength = power[&pos];
-            if strength <= 1 {
-                continue;
-            }
-            for &neighbour in &links[&pos] {
-                if members.contains(&neighbour) && power[&neighbour] < strength - 1 {
-                    power.insert(neighbour, strength - 1);
-                    queue.push_back(neighbour);
-                }
-            }
-        }
-        power
     }
 
     /// A box of random wires, steps, slabs of glass and sources.
@@ -2644,34 +2632,64 @@ mod tests {
     }
 
     #[test]
-    fn a_wire_network_matches_the_plain_computation() {
+    fn a_wire_network_matches_the_vanilla_computation() {
         let mut rng = ferrite_entity::Rng::new(263);
         let analog = FxMap::default();
-        let (mut closed, mut open) = (0, 0);
+        let (mut joined, mut one_way) = (0, 0);
         for _ in 0..150 {
             let grid = random_grid(&mut rng, 7);
-            for start in (0..7 * 7 * 3).map(|i| [i % 7, i / 49, i / 7 % 7]) {
+            let wires: Vec<_> = (0..7 * 7 * 3)
+                .map(|i| [i % 7, i / 49, i / 7 % 7])
+                .filter(|&pos| grid.block(pos).is_some_and(is_wire))
+                .collect();
+            let powers = vanilla_powers(&grid, &wires);
+            for &start in &wires {
                 let network = wire_network(&grid, start, &analog);
-                let wires = wire_component(&grid, start);
-                assert_eq!(network.wires, wires);
-                let powers = wire_powers(&grid, &wires, &analog);
-                for (wire, power) in wires.iter().zip(&network.powers) {
+                assert!(network.closed);
+                for (wire, power) in network.wires.iter().zip(&network.powers) {
                     assert_eq!(powers[wire], *power, "{wire:?} from {start:?}");
                 }
-                if !network.closed {
-                    open += 1;
-                    continue;
-                }
-                closed += usize::from(wires.len() > 1);
+                joined += usize::from(network.wires.len() > 1);
                 // The promise that lets the other members skip their own walk.
-                for &other in &wires {
-                    let again = wire_component(&grid, other);
-                    assert_eq!(again.len(), wires.len());
-                    assert_eq!(wire_powers(&grid, &again, &analog), powers);
+                let members: FxSet<_> = network.wires.iter().copied().collect();
+                for &other in &network.wires {
+                    let again = wire_network(&grid, other, &analog).wires;
+                    assert_eq!(again.into_iter().collect::<FxSet<_>>(), members);
                 }
+                let mut links = Vec::new();
+                wire_links(&grid, start, &mut links);
+                one_way += links.iter().filter(|link| link.feeds != link.fed).count();
             }
         }
-        assert!(closed > 100 && open > 100, "closed {closed}, open {open}");
+        assert!(joined > 100 && one_way > 100, "{joined} {one_way}");
+    }
+
+    #[test]
+    fn power_climbs_onto_a_wire_on_glass_but_not_back_down() {
+        // A lit lever next to `[0, 64, 0]`; the raised wire sits on glass.
+        let staircase = |lever_at: [i32; 3]| {
+            let mut grid = Grid::new();
+            grid.add([0, 63, 0], make("stone", &[]));
+            grid.add([0, 64, 0], wire());
+            grid.add([1, 64, 0], make("glass", &[]));
+            grid.add([1, 65, 0], wire());
+            let mut redstone = Redstone::default();
+            grid.add(lever_at, use_block(lever()).unwrap());
+            redstone.blocks_changed(&mut grid, &[lever_at]);
+            tick(&mut redstone, &mut grid, 2);
+            let power = |grid: &Grid, pos| property_u8(grid.state(pos), "power").unwrap();
+            let on = [power(&grid, [0, 64, 0]), power(&grid, [1, 65, 0])];
+            let shape = property(grid.state([0, 64, 0]), "east");
+            assert_eq!(shape, Some("up"), "the lower wire climbs the glass");
+            grid.add(lever_at, lever());
+            redstone.blocks_changed(&mut grid, &[lever_at]);
+            tick(&mut redstone, &mut grid, 2);
+            let off = [power(&grid, [0, 64, 0]), power(&grid, [1, 65, 0])];
+            assert_eq!(off, [0, 0], "both go dark with the lever");
+            on
+        };
+        assert_eq!(staircase([-1, 64, 0]), [15, 14], "up");
+        assert_eq!(staircase([2, 65, 0]), [0, 15], "not down");
     }
 
     #[test]
