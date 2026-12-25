@@ -484,18 +484,6 @@ fn counter_clockwise(direction: Direction) -> Direction {
     clockwise(direction).opposite()
 }
 
-/// Face index in `ferrite_data::block_props::face_occlusion`: west, east, down, up, north, south.
-const fn face_index(direction: Direction) -> usize {
-    match direction {
-        Direction::West => 0,
-        Direction::East => 1,
-        Direction::Down => 2,
-        Direction::Up => 3,
-        Direction::North => 4,
-        Direction::South => 5,
-    }
-}
-
 /// Vanilla `BlockState.isRedstoneConductor`: a full block that carries strong power. Redstone
 /// components, pistons, observers and the like are excluded by the generated block data.
 fn is_conductor(state: u16) -> bool {
@@ -868,17 +856,9 @@ fn should_connect_to(state: u16, direction: Option<Direction>) -> bool {
     }
 }
 
-/// `BlockState.isFaceSturdy` as far as wires need it. Glass and other see-through full blocks
-/// occlude nothing but are still sturdy; leaves have no support shape.
-fn holds_wire_on(state: u16, name: &str, face: Direction) -> bool {
-    !ferrite_data::block_props::face_occlusion(state, face_index(face)).is_empty()
-        || ferrite_data::block_props::get(state).full_collision
-            && !ferrite_data::tags::contains("block", "leaves", name)
-}
-
 /// `RedStoneWireBlock.canSurviveOn`: a sturdy top, or a hopper.
 fn can_hold_wire_by_name(state: u16, name: &str) -> bool {
-    holds_wire_on(state, name, Direction::Up) || name == "hopper"
+    super::neighbors::sturdy(state, Direction::Up) || name == "hopper"
 }
 
 /// `RedStoneWireBlock.canSurvive` on top of `below`.
@@ -903,8 +883,7 @@ fn connecting_side(
                 .signal_block(offset(neighbour, Direction::Up))
                 .is_some_and(|above| should_connect_to(above, None));
         if above_connects {
-            let sturdy =
-                name(state).is_some_and(|name| holds_wire_on(state, name, direction.opposite()));
+            let sturdy = super::neighbors::sturdy(state, direction.opposite());
             return if sturdy { "up" } else { "side" };
         }
     }

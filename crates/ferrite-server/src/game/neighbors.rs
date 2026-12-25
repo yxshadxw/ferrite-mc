@@ -142,10 +142,22 @@ fn neighbor(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> Opt
     world.block(pos[0] + dx, pos[1] + dy, pos[2] + dz)
 }
 
-/// Vanilla `BlockState.isFaceSturdy`: the neighbour in `direction` has a non-empty support shape
-/// on the face pointing back at `pos`. An unloaded chunk counts as sturdy so a region border
-/// never breaks another region's blocks.
+/// Vanilla `BlockState.isFaceSturdy`: `state` can carry something on `face`. Glass and other
+/// see-through full blocks occlude nothing but are still sturdy; leaves have no support shape.
+pub(super) fn sturdy(state: u16, face: Direction) -> bool {
+    !block_props::face_occlusion(state, face_index(face)).is_empty()
+        || block_props::get(state).full_collision
+            && !block_name(state).is_some_and(|name| tagged("leaves", name))
+}
+
+/// The neighbour in `direction` can carry something on the face pointing back at `pos`. An
+/// unloaded chunk counts as sturdy so a region border never breaks another region's blocks.
 fn face_sturdy(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> bool {
+    neighbor(world, pos, direction).is_none_or(|state| sturdy(state, direction.opposite()))
+}
+
+/// The neighbour in `direction` has an occluding face for a fence, pane or wall to join.
+fn face_joins(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> bool {
     let Some(state) = neighbor(world, pos, direction) else {
         return true;
     };
@@ -173,7 +185,7 @@ fn fence_connects(
         // Wooden fences connect across wood types; nether brick fences only to themselves.
         return tagged("wooden_fences", target_name) == tagged("wooden_fences", neighbor_name);
     }
-    face_sturdy(world, pos, toward)
+    face_joins(world, pos, toward)
 }
 
 /// Vanilla `IronBarsBlock.connectsTo`: another pane of the same family or a sturdy face.
@@ -195,7 +207,7 @@ fn pane_connects(
             || neighbor_name == "iron_bars"
             || target_name == neighbor_name;
     }
-    face_sturdy(world, pos, toward)
+    face_joins(world, pos, toward)
 }
 
 /// Vanilla `WallBlock.updateShape`: another wall is tall, a sturdy face is low, air is none.
@@ -211,7 +223,7 @@ fn wall_side(
     if is_wall(neighbor_name) {
         return "tall";
     }
-    if face_sturdy(world, pos, toward) {
+    if face_joins(world, pos, toward) {
         "low"
     } else {
         "none"
@@ -759,6 +771,52 @@ mod tests {
         grid.set_state([0, 63, 0], state("air"));
         assert!(!can_survive(rail, [0, 64, 0], &grid));
         assert!(can_survive(dirt, [0, 63, 0], &grid));
+    }
+
+    #[test]
+    fn attached_blocks_stay_on_glass_but_not_on_leaves() {
+        // (block, properties, where its support is)
+        const NORTH: (&str, &str) = ("facing", "north");
+        let floor = [0, 63, 0];
+        let (ceiling, wall) = ([0, 65, 0], [0, 64, 1]);
+        type Case = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            [i32; 3],
+        );
+        let cases: [Case; 13] = [
+            ("rail", &[], floor),
+            ("powered_rail", &[], floor),
+            ("torch", &[], floor),
+            ("redstone_torch", &[], floor),
+            ("wall_torch", &[NORTH], wall),
+            ("redstone_wall_torch", &[NORTH], wall),
+            ("stone_button", &[("face", "floor"), NORTH], floor),
+            ("stone_button", &[("face", "ceiling"), NORTH], ceiling),
+            ("stone_button", &[("face", "wall"), NORTH], wall),
+            ("oak_door", &[("half", "lower")], floor),
+            ("stone_pressure_plate", &[], floor),
+            ("lantern", &[("hanging", "false")], floor),
+            ("lantern", &[("hanging", "true")], ceiling),
+        ];
+        for (name, props, support) in cases {
+            for (block, stays) in [
+                ("stone", true),
+                ("glass", true),
+                ("blue_stained_glass", true),
+                ("oak_leaves", false),
+                ("air", false),
+            ] {
+                let mut grid = Grid::new();
+                grid.set(support, block);
+                grid.set_state([0, 64, 0], state_with(name, props));
+                grid.set([-1, 64, 0], "stone");
+                let (mut updates, mut removed) = (Updates::default(), Vec::new());
+                updates.block_changed([-1, 64, 0]);
+                updates.apply(&mut grid, &mut removed);
+                assert_eq!(removed.is_empty(), stays, "{name} {props:?} on {block}");
+            }
+        }
     }
 
     #[test]
