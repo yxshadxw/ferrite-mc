@@ -37775,8 +37775,15 @@ mod sapling_growth_tests {
         mob::credit(&mut region.entities, key, killer);
         mob::hurt(&mut region.entities, key, 100.0, None);
         region.tick(&ctx);
-        // Zombie base 5 XP + 3 equipped slots * (1..=3) -> 8..=14 XP.
-        let collected = experience::player_touch(&mut region.entities, 99, pos, &mut |_, _| {});
+        // Zombie base 5 XP + 3 equipped slots * (1..=3) -> 8..=14 XP. Orbs of one value merge
+        // (14 is two sevens) and one touch takes a single orb of the pile, so touch until none is left.
+        let mut collected = 0;
+        loop {
+            match experience::player_touch(&mut region.entities, 99, pos, &mut |_, _| {}) {
+                0 => break,
+                xp => collected += xp,
+            }
+        }
         assert!(
             (8..=14).contains(&collected),
             "armored zombie should drop 8..=14 XP (base 5 + 3 slots), got {collected}"
