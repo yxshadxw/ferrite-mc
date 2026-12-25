@@ -179,6 +179,16 @@ impl CacheStats {
     }
 }
 
+/// What [`AnvilChunkSource::touch`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Residency {
+    Loaded,
+    /// Still loading, or its load failed.
+    Unavailable,
+    /// Never requested, or dropped from the cache.
+    Missing,
+}
+
 enum Entry {
     Pending { version: u64, biome: i32 },
     Ready(Result<Box<Column>, String>, AtomicU64),
@@ -1248,6 +1258,37 @@ impl AnvilChunkSource {
             &data, feature, self, pos, seed,
         ))
     }
+    /// A flat source generates its biome cells from the requested variant. Loads without a
+    /// player have no client biome id, so use plains rather than registry id 0 (badlands).
+    fn viewerless_biome(&self) -> i32 {
+        self.registry
+            .biome_id("minecraft:plains")
+            .and_then(|id| i32::try_from(id).ok())
+            .unwrap_or(0)
+    }
+    /// Marks a chunk as in use, so the cache drops others first, and says whether it can be read.
+    pub(super) fn touch(&self, x: i32, z: i32) -> Residency {
+        let shard = self.shard(x, z).read();
+        if shard.dirty.contains_key(&(x, z)) {
+            return Residency::Loaded;
+        }
+        match shard.entries.get(&(x, z)) {
+            Some(Entry::Ready(data, used)) => {
+                used.store(self.clock.load(Ordering::Relaxed), Ordering::Relaxed);
+                if data.is_ok() {
+                    Residency::Loaded
+                } else {
+                    Residency::Unavailable
+                }
+            }
+            Some(Entry::Pending { .. }) => Residency::Unavailable,
+            None => Residency::Missing,
+        }
+    }
+    /// Starts loading a chunk nobody views.
+    pub(super) fn request(self: &Arc<Self>, x: i32, z: i32) {
+        self.prefetch(x, z, self.viewerless_biome());
+    }
     /// Loads the chunk through this world's own loader when it is not resident, waiting up to
     /// `timeout`. `true` once the chunk can be read. This is how command reads reach chunks no
     /// player holds; it adds no scheduler hold, so the chunk may be evicted again later.
@@ -1258,13 +1299,7 @@ impl AnvilChunkSource {
         timeout: std::time::Duration,
     ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
-        // A flat source generates its biome cells from the requested variant. Command reads
-        // have no client biome id, so use plains rather than registry id 0 (badlands).
-        let biome = self
-            .registry
-            .biome_id("minecraft:plains")
-            .and_then(|id| i32::try_from(id).ok())
-            .unwrap_or(0);
+        let biome = self.viewerless_biome();
         loop {
             if self.with_loaded_chunk(x, z, |_| ()).is_some() {
                 return true;

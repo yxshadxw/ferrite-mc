@@ -6611,6 +6611,37 @@ async fn a_fishing_rod_casts_a_bobber_and_a_second_use_reels_it_in_with_bot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forceloaded_chunk_answers_commands_with_nobody_online() {
+    let world = World::start();
+    let source = world
+        .dimensions()
+        .source(super::Dimension::Overworld)
+        .clone();
+    let stone = u32::from(ferrite_data::blocks::default_state("minecraft:stone").unwrap());
+    // `source.block` never loads a chunk, so only the server can make these appear.
+    let until = async |x: i32, state: Option<u32>| {
+        let wait = async {
+            while source.block(x, 200, 160).is_none()
+                || state.is_some_and(|state| source.block(x, 200, 160) != Some(state))
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+            .await
+            .expect("the forced chunk is there");
+    };
+    let run = async |command: &str| world.console_command(command.into()).await.unwrap();
+    run("forceload add 160 160").await;
+    until(160, None).await;
+    // Right behind the `forceload`, without waiting for the load.
+    run("forceload add 320 160").await;
+    run("setblock 320 200 160 minecraft:stone").await;
+    until(320, Some(stone)).await;
+    world.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clone_between_dimensions_reads_one_world_and_writes_another() {
     let world = World::start();
     let overworld = world

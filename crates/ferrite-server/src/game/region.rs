@@ -2002,6 +2002,8 @@ pub struct Region {
     /// when a chunk becomes readable, so fluid and support rules that stopped at the chunk edge
     /// resume instead of staying frozen.
     pending_chunk_loads: Vec<ChunkPos>,
+    /// `/forceload`ed chunks this region holds whose data is not there yet.
+    forced_loading: super::fx::FxSet<ChunkPos>,
     /// Held chunks whose chunk-generation animal spawn was already checked.
     gen_checked: super::fx::FxSet<ChunkPos>,
     /// `(held_epoch, held chunk count)` at which every held chunk was already in `gen_checked`.
@@ -2097,6 +2099,7 @@ impl RegionData for Region {
             *entry = (*entry).max(ticks);
         }
         self.pending_chunk_loads.extend(other.pending_chunk_loads);
+        self.forced_loading.extend(other.forced_loading);
         self.tracker_passengers |= other.tracker_passengers;
         self.gravity.merge(other.gravity);
         self.fire.merge(other.fire);
@@ -2240,6 +2243,7 @@ impl RegionData for Region {
             scratch_inhabited: FxMap::default(),
             summon_env: None,
             pending_chunk_loads: Vec::new(),
+            forced_loading: Default::default(),
             gen_checked: super::fx::FxSet::default(),
             gen_scan_settled: None,
             profile_slot: None,
@@ -2319,6 +2323,11 @@ impl RegionData for Region {
                 .partition(|c| sections.contains(&SectionPos(c.0 >> 4, c.1 >> 4)));
         self.pending_chunk_loads = staying_pending;
         result.pending_chunk_loads = moved_pending;
+        let (moved_loading, staying_loading) = std::mem::take(&mut self.forced_loading)
+            .into_iter()
+            .partition(|c| sections.contains(&SectionPos(c.0 >> 4, c.1 >> 4)));
+        self.forced_loading = staying_loading;
+        result.forced_loading = moved_loading;
         self.fluid_ticks
             .transfer_to(&mut result.fluid_ticks, |(x, _, z)| {
                 sections.contains(&SectionPos(
@@ -8603,6 +8612,44 @@ impl Region {
         state.apply_vitals(&mut updates);
     }
 
+    /// Keeps the `/forceload`ed chunks this region holds in memory. A player's view loads chunks
+    /// by streaming them; nothing else would load these.
+    fn load_forced_chunks(
+        &mut self,
+        source: &Arc<super::anvil::AnvilChunkSource>,
+        forced: &[(i32, i32)],
+    ) {
+        use super::anvil::Residency;
+        /// New loads one tick may start, so a large area does not crowd out the players' chunks.
+        const LOADS_PER_TICK: usize = 8;
+        let mut budget = LOADS_PER_TICK;
+        for &(x, z) in forced {
+            let chunk = ChunkPos(x, z);
+            if !self.held_chunks.contains_key(&chunk) {
+                continue;
+            }
+            let residency = source.touch(x, z);
+            if residency == Residency::Loaded {
+                // The hold is older than the data: run the wake-up pass it had to skip.
+                if self.forced_loading.remove(&chunk) && !self.pending_chunk_loads.contains(&chunk)
+                {
+                    self.held_epoch += 1;
+                    self.pending_chunk_loads.push(chunk);
+                }
+                continue;
+            }
+            self.forced_loading.insert(chunk);
+            if residency == Residency::Missing && budget > 0 {
+                budget -= 1;
+                source.request(x, z);
+            }
+        }
+        if !self.forced_loading.is_empty() {
+            self.forced_loading
+                .retain(|chunk| forced.binary_search(&(chunk.0, chunk.1)).is_ok());
+        }
+    }
+
     /// Works out which held chunks are inside the simulation distance (vanilla's entity and block
     /// ticking levels) and tells clients whose simulation distance changed. Runs once per tick;
     /// the sets are only rebuilt when a player changes chunk, a hold changes or the distance does.
@@ -8625,6 +8672,9 @@ impl Region {
         };
         forced.sort_unstable();
         forced.dedup();
+        if let Some(source) = &ctx.source {
+            self.load_forced_chunks(source, &forced);
+        }
         let mut centers = std::mem::take(&mut self.scratch_centers);
         centers.clear();
         if simulation > super::chunk_level::UNLIMITED {
@@ -27685,6 +27735,32 @@ mod tests {
             region.tick(&ctx);
         }
         assert!(simulated_ticks(&region, far_uuid).unwrap() > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forceloaded_chunk_is_loaded_without_a_player() {
+        let source = super::super::anvil::AnvilChunkSource::new_memory();
+        let mut ctx = tick_context();
+        ctx.source = Some(Arc::clone(&source));
+        let key = ctx.dimension.key().to_owned();
+        ctx.state.lock().unwrap().more.forced.insert((key, 0, 0));
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        region.hold_chunk(ChunkPos(1, 0));
+        let mut woken = false;
+        for _ in 0..500 {
+            region.refresh_ticking(&ctx, true);
+            if source.block(0, 0, 0).is_some() && region.forced_loading.is_empty() {
+                woken = region.pending_chunk_loads.contains(&ChunkPos(0, 0));
+                break;
+            }
+            // The pass a tick runs before the chunk is there finds nothing to wake.
+            region.pending_chunk_loads.clear();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(source.block(0, 0, 0).is_some(), "the forced chunk loads");
+        assert!(woken, "its borders wake once it is there");
+        assert!(source.block(16, 0, 0).is_none(), "a plain hold does not");
     }
 
     #[test]

@@ -6898,6 +6898,29 @@ impl CommandRuntime<'_> {
         }
     }
 
+    /// A `/forceload`ed chunk counts as loaded from the moment it is forced, so a command that
+    /// follows right behind waits for its data instead of failing.
+    async fn await_forced_chunk(&self, chunk: ChunkPos) {
+        let forced = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .more
+            .forced
+            .contains(&(self.dimension.key().to_owned(), chunk.0, chunk.1));
+        if !forced {
+            return;
+        }
+        if let Some(source) = world_source(self.dimensions, self.catalog, self.world_id)
+            && source.with_loaded_chunk(chunk.0, chunk.1, |_| ()).is_none()
+        {
+            let _ = tokio::task::spawn_blocking(move || {
+                source.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5))
+            })
+            .await;
+        }
+    }
+
     async fn apply(&mut self, action: commands::Action) -> bool {
         use commands::{Action, TeleportDestination};
         match action {
@@ -6968,6 +6991,7 @@ impl CommandRuntime<'_> {
                     return false;
                 }
                 let chunk = commands_world::command_chunk(&command, &origin);
+                self.await_forced_chunk(chunk).await;
                 if self.worlds.owner_world(self.world_id, chunk).is_some() {
                     if let Some(source) = world_source(self.dimensions, self.catalog, self.world_id)
                         .or_else(|| self.source.clone())
