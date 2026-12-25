@@ -129,7 +129,7 @@ fn is_fence(name: &str) -> bool {
 }
 
 fn is_pane(name: &str) -> bool {
-    name.ends_with("_pane") || name == "iron_bars"
+    name.ends_with("_pane") || name.ends_with("_bars")
 }
 
 /// `WallBlock` states end in `_wall`; `wall_torch`, `wall_sign` and `wall_banner` do not.
@@ -156,78 +156,107 @@ fn face_sturdy(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> 
     neighbor(world, pos, direction).is_none_or(|state| sturdy(state, direction.opposite()))
 }
 
-/// The neighbour in `direction` has an occluding face for a fence, pane or wall to join.
-fn face_joins(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> bool {
-    let Some(state) = neighbor(world, pos, direction) else {
-        return true;
-    };
-    !block_props::face_occlusion(state, face_index(direction.opposite())).is_empty()
+/// The solid part of vanilla's fence, pane and wall `connectsTo`: a full face towards the block,
+/// unless `Block.isExceptionForConnection` names the neighbour. Leaves are never sturdy.
+fn face_joins(neighbor_state: u16, name: &str, toward: Direction) -> bool {
+    let full = block_props::face_occlusion_id(neighbor_state, face_index(toward.opposite())) == 1
+        || block_props::get(neighbor_state).full_collision;
+    full && !matches!(
+        name,
+        "barrier" | "carved_pumpkin" | "jack_o_lantern" | "melon" | "pumpkin"
+    ) && !tagged("leaves", name)
+        && !tagged("shulker_boxes", name)
 }
 
-/// Vanilla `FenceBlock.connectsTo`: a fence, a fence gate, or a neighbour with a sturdy face.
-fn fence_connects(
-    target: u16,
-    neighbor_state: u16,
-    toward: Direction,
-    pos: [i32; 3],
-    world: &impl BlockWorld,
-) -> bool {
-    let Some(target_name) = block_name(target) else {
+/// `FenceGateBlock.connectsToDirection`: a gate joins what stands at its two ends.
+fn gate_joins(neighbor_state: u16, name: &str, toward: Direction) -> bool {
+    name.ends_with("_fence_gate")
+        && property(neighbor_state, "facing")
+            .and_then(direction_of)
+            .is_some_and(|facing| {
+                let along_z = |d| matches!(d, Direction::North | Direction::South);
+                along_z(facing) != along_z(toward)
+            })
+}
+
+/// Whether the fence, pane or wall `name` joins `neighbor_state`, which lies `toward` it:
+/// `FenceBlock.connectsTo`, `IronBarsBlock.attachsTo` and `WallBlock.connectsTo`.
+fn joins(name: &str, neighbor_state: u16, toward: Direction) -> bool {
+    let Some(other) = block_name(neighbor_state) else {
         return false;
     };
-    let Some(neighbor_name) = block_name(neighbor_state) else {
-        return false;
-    };
-    if neighbor_name.ends_with("_fence_gate") {
+    if face_joins(neighbor_state, other, toward) {
         return true;
     }
-    if neighbor_name.ends_with("_fence") {
+    if is_fence(name) {
         // Wooden fences connect across wood types; nether brick fences only to themselves.
-        return tagged("wooden_fences", target_name) == tagged("wooden_fences", neighbor_name);
+        return gate_joins(neighbor_state, other, toward)
+            || is_fence(other) && tagged("wooden_fences", name) == tagged("wooden_fences", other);
     }
-    face_joins(world, pos, toward)
+    is_pane(other) || is_wall(other) || is_wall(name) && gate_joins(neighbor_state, other, toward)
 }
 
-/// Vanilla `IronBarsBlock.connectsTo`: another pane of the same family or a sturdy face.
-fn pane_connects(
-    target: u16,
-    neighbor_state: u16,
-    toward: Direction,
-    pos: [i32; 3],
-    world: &impl BlockWorld,
-) -> bool {
-    let Some(target_name) = block_name(target) else {
-        return false;
-    };
-    let Some(neighbor_name) = block_name(neighbor_state) else {
-        return false;
-    };
-    if is_pane(neighbor_name) {
-        return target_name == "iron_bars"
-            || neighbor_name == "iron_bars"
-            || target_name == neighbor_name;
-    }
-    face_joins(world, pos, toward)
+const SIDES: [Direction; 4] = [
+    Direction::North,
+    Direction::East,
+    Direction::South,
+    Direction::West,
+];
+
+/// Whether the underside of `state` covers the rectangle `x0..x1` by `z0..z1`, in sixteenths.
+fn underside_covers(state: u16, [x0, z0, x1, z1]: [u8; 4]) -> bool {
+    let boxes = block_props::collision_shape(state);
+    (x0..x1).all(|x| {
+        (z0..z1).all(|z| {
+            let (x, z) = ((f64::from(x) + 0.5) / 16.0, (f64::from(z) + 0.5) / 16.0);
+            boxes
+                .iter()
+                .any(|b| b[1] <= 0.0 && b[0] <= x && x <= b[3] && b[2] <= z && z <= b[5])
+        })
+    })
 }
 
-/// Vanilla `WallBlock.updateShape`: another wall is tall, a sturdy face is low, air is none.
-fn wall_side(
-    neighbor_state: u16,
-    toward: Direction,
-    pos: [i32; 3],
-    world: &impl BlockWorld,
-) -> &'static str {
-    let Some(neighbor_name) = block_name(neighbor_state) else {
-        return "none";
-    };
-    if is_wall(neighbor_name) {
-        return "tall";
+/// `WallBlock.updateShape(level, state, topPos, topNeighbour, north, east, south, west)`: a
+/// joined side is tall when the block above covers it, and the post goes when the wall runs
+/// straight on with nothing resting on it. `joined` is in [`SIDES`] order.
+fn wall_shape(state: u16, joined: [bool; 4], above: u16) -> Option<u16> {
+    const SIDE_TESTS: [[u8; 4]; 4] = [[7, 0, 9, 9], [7, 7, 16, 9], [7, 7, 9, 16], [0, 7, 9, 9]];
+    const POST_TEST: [u8; 4] = [7, 7, 9, 9];
+    let mut sides = ["none"; 4];
+    for (i, side) in sides.iter_mut().enumerate() {
+        if joined[i] {
+            *side = if underside_covers(above, SIDE_TESTS[i]) {
+                "tall"
+            } else {
+                "low"
+            };
+        }
     }
-    if face_joins(world, pos, toward) {
-        "low"
-    } else {
-        "none"
+    let [north, east, south, west] = joined;
+    let above_name = block_name(above).unwrap_or("air");
+    let below_post = is_wall(above_name) && property(above, "up") == Some("true");
+    let ends_or_turns = joined == [false; 4] || north != south || east != west;
+    let tall_through =
+        sides[0] == "tall" && sides[2] == "tall" || sides[1] == "tall" && sides[3] == "tall";
+    let carries = tagged("wall_post_override", above_name) || underside_covers(above, POST_TEST);
+    let post = below_post || ends_or_turns || !tall_through && carries;
+    let mut shaped = with_property(state, "up", if post { "true" } else { "false" })?;
+    for (direction, side) in SIDES.into_iter().zip(sides) {
+        shaped = with_property(shaped, direction_key(direction), side)?;
     }
+    Some(shaped)
+}
+
+/// The sides a wall state is joined on, in [`SIDES`] order.
+fn wall_joined(state: u16) -> [bool; 4] {
+    SIDES.map(|direction| property(state, direction_key(direction)) != Some("none"))
+}
+
+/// The block above `pos`, with an unloaded one read as air.
+fn above(world: &impl BlockWorld, pos: [i32; 3]) -> u16 {
+    neighbor(world, pos, Direction::Up).unwrap_or_else(|| {
+        ferrite_data::blocks::default_state("air").expect("vanilla has an air state")
+    })
 }
 
 /// Adds the horizontal connections a fence, pane or wall has when placed at `pos`. This is the
@@ -241,34 +270,21 @@ pub fn shape_for_placement(state: u16, pos: [i32; 3], world: &impl BlockWorld) -
         return None;
     }
     let mut shaped = state;
-    for direction in [
-        Direction::North,
-        Direction::East,
-        Direction::South,
-        Direction::West,
-    ] {
+    let mut joined = wall_joined(state);
+    for (i, direction) in SIDES.into_iter().enumerate() {
         let Some(neighbor_state) = neighbor(world, pos, direction) else {
             continue;
         };
-        let key = direction_key(direction);
-        let value = if is_fence(name) {
-            if !fence_connects(shaped, neighbor_state, direction, pos, world) {
-                continue;
-            }
-            "true"
-        } else if is_pane(name) {
-            if !pane_connects(shaped, neighbor_state, direction, pos, world) {
-                continue;
-            }
-            "true"
-        } else {
-            let side = wall_side(neighbor_state, direction, pos, world);
-            if side == "none" || property(shaped, key) != Some("none") {
-                continue;
-            }
-            side
-        };
-        shaped = with_property(shaped, key, value)?;
+        if !joins(name, neighbor_state, direction) {
+            continue;
+        }
+        joined[i] = true;
+        if !is_wall(name) {
+            shaped = with_property(shaped, direction_key(direction), "true")?;
+        }
+    }
+    if is_wall(name) {
+        return wall_shape(state, joined, above(world, pos));
     }
     Some(shaped)
 }
@@ -284,16 +300,11 @@ fn update_shape(
 ) -> Option<u16> {
     let name = block_name(state)?;
     let key = direction_key(toward);
-    if is_fence(name) {
-        let value = if fence_connects(state, neighbor_state, toward, pos, world) {
-            "true"
-        } else {
-            "false"
-        };
-        return with_property(state, key, value);
-    }
-    if is_pane(name) {
-        let value = if pane_connects(state, neighbor_state, toward, pos, world) {
+    if is_fence(name) || is_pane(name) {
+        if matches!(toward, Direction::Up | Direction::Down) {
+            return None;
+        }
+        let value = if joins(name, neighbor_state, toward) {
             "true"
         } else {
             "false"
@@ -301,7 +312,14 @@ fn update_shape(
         return with_property(state, key, value);
     }
     if is_wall(name) {
-        return with_property(state, key, wall_side(neighbor_state, toward, pos, world));
+        if toward == Direction::Down {
+            return None;
+        }
+        let mut joined = wall_joined(state);
+        if let Some(side) = SIDES.iter().position(|&side| side == toward) {
+            joined[side] = joins(name, neighbor_state, toward);
+        }
+        return wall_shape(state, joined, above(world, pos));
     }
     // `NoteBlock.updateShape`: only a vertical neighbour change redoes the instrument.
     if name == "note_block" && matches!(toward, Direction::Up | Direction::Down) {
@@ -784,7 +802,7 @@ mod tests {
             &'static [(&'static str, &'static str)],
             [i32; 3],
         );
-        let cases: [Case; 13] = [
+        let cases: [Case; 15] = [
             ("rail", &[], floor),
             ("powered_rail", &[], floor),
             ("torch", &[], floor),
@@ -798,6 +816,8 @@ mod tests {
             ("stone_pressure_plate", &[], floor),
             ("lantern", &[("hanging", "false")], floor),
             ("lantern", &[("hanging", "true")], ceiling),
+            ("oak_sign", &[], floor),
+            ("oak_wall_sign", &[NORTH], wall),
         ];
         for (name, props, support) in cases {
             for (block, stays) in [
@@ -867,7 +887,7 @@ mod tests {
         updates.apply(&mut grid, &mut removed);
         assert_eq!(property(grid.get([4, 64, 0]), "west"), Some("true"));
 
-        // Walls are low beside a full block and tall beside another wall.
+        // Walls are low beside a full block and beside another wall.
         grid.set([6, 64, 0], "cobblestone_wall");
         grid.set([7, 64, 0], "stone");
         updates.block_changed([6, 64, 0]);
@@ -876,7 +896,169 @@ mod tests {
         grid.set([7, 64, 0], "cobblestone_wall");
         updates.block_changed([6, 64, 0]);
         updates.apply(&mut grid, &mut removed);
-        assert_eq!(property(grid.get([6, 64, 0]), "east"), Some("tall"));
+        assert_eq!(property(grid.get([6, 64, 0]), "east"), Some("low"));
+    }
+
+    /// The state of `block` at `[0, 64, 0]` after `east` was placed next to it.
+    fn beside(block: &str, east: u16) -> u16 {
+        let mut grid = Grid::new();
+        grid.set([0, 64, 0], block);
+        grid.set_state([1, 64, 0], east);
+        let (mut updates, mut removed) = (Updates::default(), Vec::new());
+        updates.block_changed([1, 64, 0]);
+        updates.apply(&mut grid, &mut removed);
+        let updated = grid.get([0, 64, 0]);
+        // Placing the block itself next to an existing neighbour comes to the same.
+        grid.set([0, 64, 0], block);
+        updates.block_changed([0, 64, 0]);
+        updates.apply(&mut grid, &mut removed);
+        assert_eq!(grid.get([0, 64, 0]), updated, "{block}");
+        updated
+    }
+
+    #[test]
+    fn fences_panes_and_walls_join_what_vanilla_joins() {
+        let gate = |facing| state_with("oak_fence_gate", &[("facing", facing)]);
+        // (neighbour, joined by a fence, by a pane, by a wall)
+        for (east, fence, pane, wall) in [
+            (state("stone"), true, true, true),
+            (state("glass"), true, true, true),
+            (state("lime_stained_glass"), true, true, true),
+            (
+                state_with("oak_stairs", &[("facing", "west")]),
+                true,
+                true,
+                true,
+            ),
+            (
+                state_with("oak_stairs", &[("facing", "east")]),
+                false,
+                false,
+                false,
+            ),
+            (state("stone_slab"), false, false, false),
+            (state("oak_leaves"), false, false, false),
+            (state("barrier"), false, false, false),
+            (state("pumpkin"), false, false, false),
+            (state("melon"), false, false, false),
+            (state("shulker_box"), false, false, false),
+            (state("spruce_fence"), true, false, false),
+            (state("nether_brick_fence"), false, false, false),
+            (state("red_stained_glass_pane"), false, true, true),
+            (state("iron_bars"), false, true, true),
+            (state("copper_bars"), false, true, true),
+            (state("brick_wall"), false, true, true),
+            (gate("north"), true, false, true),
+            (gate("east"), false, false, false),
+        ] {
+            let what = ferrite_data::blocks::state(east);
+            let joined = |block| property(beside(block, east), "east");
+            assert_eq!(
+                joined("oak_fence") == Some("true"),
+                fence,
+                "fence, {what:?}"
+            );
+            assert_eq!(joined("glass_pane") == Some("true"), pane, "pane, {what:?}");
+            assert_eq!(
+                joined("copper_bars") == Some("true"),
+                pane,
+                "bars, {what:?}"
+            );
+            assert_eq!(
+                joined("cobblestone_wall") == Some("low"),
+                wall,
+                "wall, {what:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn walls_grow_and_drop_their_post_under_what_stands_on_them() {
+        let shape = |above: u16| {
+            let mut grid = Grid::new();
+            for x in 0..3 {
+                grid.set([x, 64, 0], "cobblestone_wall");
+            }
+            let (mut updates, mut removed) = (Updates::default(), Vec::new());
+            updates.block_changed([1, 64, 0]);
+            updates.apply(&mut grid, &mut removed);
+            grid.set_state([1, 65, 0], above);
+            updates.block_changed([1, 65, 0]);
+            updates.apply(&mut grid, &mut removed);
+            let wall = grid.get([1, 64, 0]);
+            ["west", "east", "north", "up"].map(|key| property(wall, key).unwrap())
+        };
+        assert_eq!(shape(state("air")), ["low", "low", "none", "false"]);
+        assert_eq!(shape(state("stone")), ["tall", "tall", "none", "false"]);
+        assert_eq!(shape(state("glass")), ["tall", "tall", "none", "false"]);
+        assert_eq!(shape(state("torch")), ["low", "low", "none", "true"]);
+        assert_eq!(shape(state("oak_fence")), ["low", "low", "none", "true"]);
+        assert_eq!(
+            shape(state("cobblestone_wall")),
+            ["low", "low", "none", "true"],
+            "a post stands on a post"
+        );
+    }
+
+    /// Every fence, pane and wall vanilla placed in the fixture world keeps its state when its
+    /// neighbours update it. Skipped when `vanilla/` is absent.
+    #[test]
+    fn vanilla_fixture_connections_are_stable() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let Ok(registry) =
+            ferrite_world::RuntimeRegistry::load(root.join("vanilla/26.3/generated"))
+        else {
+            return;
+        };
+        let source = super::super::anvil::AnvilChunkSource::new(
+            root.join("vanilla/26.3/fixture-world/world"),
+            registry,
+        );
+        let connecting = |state: u16| {
+            block_name(state).is_some_and(|name| is_fence(name) || is_pane(name) || is_wall(name))
+        };
+        let load = |x, z| {
+            source.ensure_chunk_loaded(x, z, std::time::Duration::from_secs(10));
+        };
+        let mut checked = 0;
+        for (cx, cz) in (-12..12).flat_map(|x| (-12..12).map(move |z| (x, z))) {
+            load(cx, cz);
+            let sections = source.with_loaded_chunk(cx, cz, |chunk| {
+                let holds = |section: &ferrite_world::ChunkSection| {
+                    let palette = section.blocks().palette();
+                    palette.iter().any(|&raw| connecting(raw as u16))
+                };
+                let sections = chunk.sections().iter().enumerate();
+                sections
+                    .filter(|(_, section)| holds(section))
+                    .map(|(i, _)| chunk.min_y() + 16 * i as i32)
+                    .collect::<Vec<_>>()
+            });
+            for min_y in sections.unwrap_or_default() {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    load(cx + dx, cz + dz);
+                }
+                for i in 0..4096 {
+                    let pos = [cx * 16 + i % 16, min_y + i / 256, cz * 16 + i / 16 % 16];
+                    let state = BlockWorld::block(&*source, pos[0], pos[1], pos[2]).unwrap();
+                    if !connecting(state) {
+                        continue;
+                    }
+                    let mut shaped = state;
+                    for side in SIDES.into_iter().chain([Direction::Up]) {
+                        let other = neighbor(&*source, pos, side).unwrap();
+                        shaped = update_shape(shaped, side, other, pos, &*source).unwrap_or(shaped);
+                    }
+                    assert_eq!(
+                        ferrite_data::blocks::state(shaped),
+                        ferrite_data::blocks::state(state),
+                        "{pos:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} blocks to check");
     }
 
     #[test]
