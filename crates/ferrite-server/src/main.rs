@@ -12,6 +12,17 @@ mod log_i18n;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// `mi_option_purge_delay` in mimalloc's `mi_option_t`; the bindings do not name it.
+const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+/// Returns freed memory to the OS at once instead of after mimalloc's delay: chunk generation
+/// frees large buffers on many threads, which otherwise stay resident and raise peak RSS.
+/// `MIMALLOC_PURGE_DELAY` overrides it.
+fn configure_allocator() {
+    // SAFETY: called first in `main`, before any other thread reads or writes mimalloc options.
+    unsafe { libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 0) }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct Config {
@@ -848,6 +859,7 @@ fn attach_parent_console() {
 
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<std::process::ExitCode> {
+    configure_allocator();
     if let Some(code) = run_tool() {
         return Ok(code);
     }
@@ -870,6 +882,7 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
 
+    configure_allocator();
     if let Some(code) = run_tool() {
         return code;
     }
@@ -1916,6 +1929,17 @@ fn reload_interpreted_jars(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn freed_memory_is_purged_without_delay() {
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_some() {
+            return;
+        }
+        super::configure_allocator();
+        // SAFETY: reading an option; only `configure_allocator` writes this one.
+        let delay = unsafe { libmimalloc_sys::mi_option_get(super::MI_OPTION_PURGE_DELAY) };
+        assert_eq!(delay, 0);
+    }
+
     use super::*;
 
     fn parse(toml_text: &str) -> Config {

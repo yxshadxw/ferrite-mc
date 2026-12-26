@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.20-e11d48?style=flat-square" alt="v1.2.20"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.21-e11d48?style=flat-square" alt="v1.2.21"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -85,7 +85,7 @@ Both versions were run alternately on the same host with the **same bot client**
 In short: worldgen is much faster and tick time is unchanged. Server memory and CPU, 400-bot join p50 and terrain generation got worse.
 
 > [!NOTE]
-> About half of the extra memory was waste in the terrain cache and is fixed on `main` (656 → 567 MiB at 100 bots, 877 → 790 MiB at 400). The published 1.2.20 binaries do not include the fix yet.
+> Most of the extra memory is fixed in 1.2.21 (656 → 524 MiB at 100 bots, 877 → 734 MiB at 400). [1.2.21 release notes](docs/release-notes-v1.2.21.md)
 > Tick and CPU figures in the older 1.2.19 report used the previous bot client and cannot be compared with the 1.2.20 report.
 
 ## Pros and cons
@@ -106,8 +106,8 @@ In short: worldgen is much faster and tick time is unchanged. Server memory and 
 
 | Weakness | Detail |
 |---|---|
-| Memory went up in 1.2.20 | Server peak RSS 457 → 656 MiB at 100 bots; 567 MiB with the fix on `main` |
-| 400-bot join p50 got slower | 3.85 → 9.92 ms (p99 improved); cause not yet known |
+| More memory than 1.2.19 | 1.2.21 server peak RSS: 524 MiB at 100 bots (1.2.19: 457), 734 MiB at 400 (695) |
+| 400-bot join p50 got slower | 3.85 → 9.92 ms (p99 improved); chunk generation uses every core and competes with logins |
 | Worldgen scaling flattens | 5.9× on 12 threads (49% efficiency) |
 | NMS plugins do not run | Plugin coverage is partial, not the whole ecosystem |
 | GUI is Windows only | Linux runs `--headless` |

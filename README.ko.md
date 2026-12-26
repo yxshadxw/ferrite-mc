@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — Rust로 작성한 Minecraft Java 26.3 서버">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.20-e11d48?style=flat-square" alt="v1.2.20"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.21-e11d48?style=flat-square" alt="v1.2.21"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, 프로토콜 777"></a>
   <a href="#워크스페이스-28개-크레이트"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28개 워크스페이스 크레이트"></a>
@@ -85,7 +85,7 @@
 요약: 월드젠은 크게 빨라졌고, 틱 시간은 차이가 없습니다. 서버 메모리와 CPU, 400봇 접속 p50, 지형 생성은 나빠졌습니다.
 
 > [!NOTE]
-> 메모리 증가의 절반가량은 지형 캐시의 낭비였고 `main`에서 고쳤습니다(100봇 656 → 567 MiB, 400봇 877 → 790 MiB). 발행된 1.2.20 바이너리에는 아직 들어 있지 않습니다.
+> 늘어난 메모리의 대부분은 1.2.21에서 고쳤습니다(100봇 656 → 524 MiB, 400봇 877 → 734 MiB). [1.2.21 릴리스 노트](docs/release-notes-v1.2.21.md)
 > 이전 리포트의 1.2.19 틱·CPU 수치는 옛 봇 클라이언트로 잰 값이라 1.2.20 리포트와 직접 비교할 수 없습니다.
 
 ## 장점과 단점
@@ -106,8 +106,8 @@
 
 | 약점 | 내용 |
 |---|---|
-| 1.2.20에서 메모리 증가 | 100봇 서버 피크 RSS 457 → 656 MiB, `main` 수정 후 567 MiB |
-| 400봇 접속 p50 느려짐 | 3.85 → 9.92 ms (p99는 개선), 원인 미확인 |
+| 1.2.19보다 메모리 많음 | 1.2.21 서버 피크 RSS: 100봇 524 MiB(1.2.19는 457), 400봇 734 MiB(695) |
+| 400봇 접속 p50 느려짐 | 3.85 → 9.92 ms (p99는 개선). 청크 생성이 모든 코어를 써서 접속 처리와 경쟁 |
 | 월드젠 스케일링 둔화 | 12스레드에서 5.9배(효율 49%) |
 | NMS 플러그인 미지원 | 플러그인 호환은 부분적이며 전체 생태계가 아님 |
 | GUI는 Windows 전용 | Linux는 `--headless`로 실행 |

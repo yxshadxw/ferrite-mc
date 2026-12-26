@@ -19,6 +19,7 @@ ferrite-plugin-convert = { path = "../ferrite-plugin-convert" }
 ferrite-plugin-host = { path = "../ferrite-plugin-host" }
 ferrite-plugin-meta = { path = "../ferrite-plugin-meta" }
 mimalloc = "0.1"
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"
