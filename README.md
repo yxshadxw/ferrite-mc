@@ -191,12 +191,14 @@ Tick times in ms, `1.2.19 → 1.2.20`. 🟢 better · 🔴 worse · ⚪ within 3
 | Nether | 442 | 1,747 | 2,886 |
 | End | 5,095 | 18,593 | 27,636 |
 
+> Worldgen figures come from two separate `worldgen_bench` runs, each a median: the per-dimension table above (128 chunks × 3 reps) measures Overworld at 179.3 / 644.3 / 1,023.8 cps, while the Overworld scaling table below (256 chunks × 5 reps) measures 182.0 / 635.1 / 1,071.7 cps.
+
 <p align="center">
   <img src="docs/perf/v1.2.20/bench-worldgen.png" alt="Worldgen thread scaling and per-dimension throughput" width="100%">
 </p>
 
 <details>
-<summary><b>Overworld scaling, 1–12 threads</b></summary>
+<summary><b>Overworld scaling, 1–12 threads (256 chunks × 5 reps)</b></summary>
 <br>
 
 | Threads | Chunks/s | Speed-up | Efficiency | p50 ms | p99 ms |

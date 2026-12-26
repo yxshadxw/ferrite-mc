@@ -191,12 +191,14 @@
 | Nether | 442 | 1,747 | 2,886 |
 | End | 5,095 | 18,593 | 27,636 |
 
+> 월드젠 수치는 두 번의 `worldgen_bench` 실행에서 가져왔습니다. 위 차원별 표(128청크×3회)의 Overworld는 179.3 / 644.3 / 1,023.8 cps이고, 아래 오버월드 스레드 스케일링 표(256청크×5회)는 182.0 / 635.1 / 1,071.7 cps로 각각 중앙값입니다.
+
 <p align="center">
   <img src="docs/perf/v1.2.20/bench-worldgen.png" alt="월드젠 스레드 스케일링과 차원별 처리량" width="100%">
 </p>
 
 <details>
-<summary><b>오버월드 1~12스레드 스케일링</b></summary>
+<summary><b>오버월드 1~12스레드 스케일링 (256청크×5회)</b></summary>
 <br>
 
 | 스레드 | 청크/초 | 배속 | 효율 | p50 ms | p99 ms |
