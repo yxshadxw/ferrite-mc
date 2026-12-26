@@ -1358,34 +1358,29 @@ impl Player {
     /// Persists the current player snapshot while they remain online. Unlike `save_on_exit`, this
     /// does not close menus or fire container events.
     pub fn save_player_data(&self) {
-        if let Some(dir) = &self.playerdata
-            && let Err(error) = super::playerdata::save_to(
-                dir,
-                &self.uuid,
-                &super::playerdata::Saved::capture(
-                    self.pos,
-                    self.yaw,
-                    self.pitch,
-                    self.gamemode,
-                    self.dimension,
-                    self.seen_credits,
-                    &self.inventory,
-                )
-                .in_world(match self.world_id {
-                    super::WorldId::Runtime(id) => Some(id),
-                    super::WorldId::Vanilla(_) => None,
-                })
-                .riding(super::ride::vehicle_of(self.uuid))
-                .with_spawn(self.spawn)
-                .with_spawn_forced(self.spawn_forced)
-                .with_effects(self.effects.iter())
-                .with_enchant_seed(self.enchant_seed)
-                .with_last_death(self.last_death.clone())
-                .with_ender_chest(&self.menus.ender_chest)
-                .with_vitals(self.vitals()),
+        if let Some(dir) = &self.playerdata {
+            let saved = super::playerdata::Saved::capture(
+                self.pos,
+                self.yaw,
+                self.pitch,
+                self.gamemode,
+                self.dimension,
+                self.seen_credits,
+                &self.inventory,
             )
-        {
-            tracing::error!(%error, "failed to save player data");
+            .in_world(match self.world_id {
+                super::WorldId::Runtime(id) => Some(id),
+                super::WorldId::Vanilla(_) => None,
+            })
+            .riding(super::ride::vehicle_of(self.uuid))
+            .with_spawn(self.spawn)
+            .with_spawn_forced(self.spawn_forced)
+            .with_effects(self.effects.iter())
+            .with_enchant_seed(self.enchant_seed)
+            .with_last_death(self.last_death.clone())
+            .with_ender_chest(&self.menus.ender_chest)
+            .with_vitals(self.vitals());
+            super::playerdata::save_later(dir, &self.uuid, saved);
         }
     }
 

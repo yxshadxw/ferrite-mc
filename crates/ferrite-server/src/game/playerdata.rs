@@ -8,7 +8,11 @@
 //! replace this later without touching callers.
 
 use ferrite_entity::effect::MobEffectInstance;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, mpsc},
+};
 
 use ferrite_inventory::PlayerInventory;
 use ferrite_item::ItemStack;
@@ -365,7 +369,11 @@ pub fn first_played(dir: &Path, uuid: &Uuid) -> Option<std::time::SystemTime> {
     meta.created().or_else(|_| meta.modified()).ok()
 }
 
+/// The player's data as last saved, whether it reached the disk yet or not.
 pub fn load_from(dir: &Path, uuid: &Uuid) -> Option<Saved> {
+    if let Some(saved) = WRITES.waiting().get(&path_in(dir, uuid)) {
+        return Some(Saved::clone(saved));
+    }
     let bytes = std::fs::read(path_in(dir, uuid)).ok()?;
     match serde_json::from_slice(&bytes) {
         Ok(saved) => Some(saved),
@@ -376,9 +384,96 @@ pub fn load_from(dir: &Path, uuid: &Uuid) -> Option<Saved> {
     }
 }
 
-pub fn save_to(dir: &Path, uuid: &Uuid, saved: &Saved) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+/// Saves that wait for the writer thread. Writing a file takes about a millisecond, so a tick
+/// that wrote them itself stood still while a few hundred players left or were autosaved.
+struct Writes {
+    /// The newest data of every file not written yet; [`load_from`] reads it here.
+    waiting: Mutex<HashMap<PathBuf, Arc<Saved>>>,
+    /// Signalled whenever `waiting` runs empty.
+    done: Condvar,
+    /// The files to write, once for every entry of `waiting`; `None` when there is no writer.
+    queue: OnceLock<Option<mpsc::Sender<PathBuf>>>,
+}
+
+static WRITES: LazyLock<Writes> = LazyLock::new(|| Writes {
+    waiting: Mutex::default(),
+    done: Condvar::new(),
+    queue: OnceLock::new(),
+});
+
+impl Writes {
+    fn waiting(&self) -> MutexGuard<'_, HashMap<PathBuf, Arc<Saved>>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Writes the newest data of a file, again if there is newer data by then.
+    fn write(&self, target: &Path) {
+        let Some(mut saved) = self.waiting().get(target).cloned() else {
+            return;
+        };
+        loop {
+            if let Err(error) = write_file(target, &saved) {
+                tracing::error!(%error, path = %target.display(), "failed to save player data");
+            }
+            let mut waiting = self.waiting();
+            match waiting.get(target) {
+                Some(newest) if !Arc::ptr_eq(newest, &saved) => saved = Arc::clone(newest),
+                _ => {
+                    waiting.remove(target);
+                    if waiting.is_empty() {
+                        self.done.notify_all();
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Saves a player's data without waiting for the disk. [`load_from`] sees it at once; see
+/// [`finish_saves`] for the end of the server.
+pub fn save_later(dir: &Path, uuid: &Uuid, saved: Saved) {
     let target = path_in(dir, uuid);
+    let queued = WRITES
+        .waiting()
+        .insert(target.clone(), Arc::new(saved))
+        .is_some();
+    if queued {
+        return;
+    }
+    let queue = WRITES.queue.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        std::thread::Builder::new()
+            .name("ferrite-playerdata".into())
+            .spawn(move || rx.iter().for_each(|target| WRITES.write(&target)))
+            .is_ok()
+            .then_some(tx)
+    });
+    if queue
+        .as_ref()
+        .is_none_or(|queue| queue.send(target.clone()).is_err())
+    {
+        WRITES.write(&target);
+    }
+}
+
+/// Waits until everything passed to [`save_later`] is on the disk.
+pub fn finish_saves() {
+    let mut waiting = WRITES.waiting();
+    while !waiting.is_empty() {
+        waiting = WRITES.done.wait(waiting).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+#[cfg(test)]
+fn save_to(dir: &Path, uuid: &Uuid, saved: &Saved) -> std::io::Result<()> {
+    write_file(&path_in(dir, uuid), saved)
+}
+
+fn write_file(target: &Path, saved: &Saved) -> std::io::Result<()> {
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let temp = target.with_extension("json.tmp");
     std::fs::write(
         &temp,
@@ -396,6 +491,31 @@ mod tests {
             std::env::temp_dir().join(format!("ferrite-playerdata-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Data saved for later is there for the next load at once, the newest wins, and it all is on
+    /// the disk after `finish_saves`.
+    #[test]
+    fn data_saved_for_later_is_read_back_and_reaches_the_disk() {
+        let dir = temp_dir("later");
+        let at = |x: f64| {
+            let inventory = PlayerInventory::new();
+            let overworld = crate::game::Dimension::Overworld;
+            Saved::capture([x, 64.0, 0.0], 0.0, 0.0, 0, overworld, false, &inventory)
+        };
+        let players: Vec<Uuid> = (100..120).map(Uuid::from_u128).collect();
+        for x in 0..20 {
+            for uuid in &players {
+                save_later(&dir, uuid, at(f64::from(x)));
+                assert_eq!(load_from(&dir, uuid), Some(at(f64::from(x))));
+            }
+        }
+        finish_saves();
+        for uuid in &players {
+            let bytes = std::fs::read(path_in(&dir, uuid)).unwrap();
+            assert_eq!(serde_json::from_slice::<Saved>(&bytes).unwrap(), at(19.0));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

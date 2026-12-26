@@ -95,6 +95,7 @@ pub(super) fn column_from_nbt_bytes(
     Ok((chunk, light))
 }
 
+use super::chunk_pool::{self, Urgency};
 use ferrite_net::game::{SharedFrame, shared_frame_arc};
 use ferrite_protocol::{Encode, FrameEncoder, Packet, VarInt, packets::play::ChunkData};
 use std::{
@@ -119,30 +120,6 @@ const CACHE_LOG_INTERVAL: u64 = 4096;
 #[inline]
 fn shard_index(x: i32, z: i32) -> usize {
     (x.wrapping_mul(31) ^ z) as usize & (CACHE_SHARDS - 1)
-}
-
-fn spawn_chunk_gen(job: impl FnOnce() + Send + 'static) {
-    type ChunkGenJob = Box<dyn FnOnce() + Send>;
-    static CHUNK_GEN_POOL: OnceLock<crossbeam::channel::Sender<ChunkGenJob>> = OnceLock::new();
-    let tx = CHUNK_GEN_POOL.get_or_init(|| {
-        let (tx, rx) = crossbeam::channel::unbounded::<ChunkGenJob>();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 16);
-        for i in 0..workers {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("ferrite-chunk-gen-{i}"))
-                .spawn(move || {
-                    while let Ok(task) = rx.recv() {
-                        task();
-                    }
-                });
-        }
-        tx
-    });
-    let _ = tx.send(Box::new(job));
 }
 
 /// Counters backing [`CacheStats`]. They are atomic so a lookup only bumps a
@@ -815,6 +792,17 @@ impl AnvilChunkSource {
                 .structure_at(self.dimension, id, x, y, z),
         )
     }
+
+    /// Looks up the structures that change what spawns in a chunk, so the first tick that
+    /// spawns mobs there finds the answers instead of laying out structures itself.
+    fn prepare_spawning(&self, x: i32, z: i32) {
+        for category in ferrite_entity::natural::Category::ALL {
+            for (id, _) in super::biome_spawns::structures_for(category) {
+                let _ = self.structure_at(id, x * 16, 0, z * 16);
+            }
+        }
+    }
+
     /// The 26.3 world data file that stores the live game rule values.
     pub(super) fn game_rules_path(&self) -> Option<PathBuf> {
         self.data_root()
@@ -2043,7 +2031,7 @@ impl AnvilChunkSource {
         }
         let targets = super::lighting::expand_neighbourhoods(&pending);
         let source = Arc::clone(self);
-        spawn_chunk_gen(move || {
+        chunk_pool::spawn(Urgency::Ready, move || {
             if let Err(error) = source.relight_batch(&targets, workers) {
                 tracing::warn!(%error, "batched lighting pool update failed");
             }
@@ -3085,7 +3073,7 @@ impl AnvilChunkSource {
         let solo = to_spawn.len().min(9);
         for &(key, request) in &to_spawn[..solo] {
             let source = Arc::clone(self);
-            spawn_chunk_gen(move || {
+            chunk_pool::spawn(Urgency::Near, move || {
                 let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
                 let (x, z) = key;
                 let result = load_or_generate_column(&source, x, z, biome, &encoder);
@@ -3117,7 +3105,7 @@ impl AnvilChunkSource {
         for batch in to_spawn[solo..].chunks(4) {
             let source = Arc::clone(self);
             let batch_vec: Vec<((i32, i32), u64)> = batch.to_vec();
-            spawn_chunk_gen(move || {
+            chunk_pool::spawn(Urgency::Far, move || {
                 let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
                 for ((x, z), request) in batch_vec {
                     let result = load_or_generate_column(&source, x, z, biome, &encoder);
@@ -3171,7 +3159,7 @@ impl AnvilChunkSource {
         if offload {
             if !slot.encoding.swap(true, Ordering::AcqRel) {
                 let source = Arc::clone(self);
-                spawn_chunk_gen(move || {
+                chunk_pool::spawn(Urgency::Ready, move || {
                     let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
                     if let Ok(frame) = encode_column_packet(x, z, &chunk, &light, &encoder) {
                         source.stats.encodes.fetch_add(1, Ordering::Relaxed);
@@ -3264,7 +3252,7 @@ impl AnvilChunkSource {
                     let ver = dirty.version;
                     drop(shard);
                     let source = Arc::clone(self);
-                    spawn_chunk_gen(move || {
+                    chunk_pool::spawn(Urgency::Ready, move || {
                         let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
                         let encoded = encode_column_packet(x, z, &chunk, &light, &encoder);
                         let mut shard = source.shard(x, z).write();
@@ -3366,7 +3354,7 @@ impl AnvilChunkSource {
         drop(shard);
         let source = Arc::clone(self);
         let request = now;
-        spawn_chunk_gen(move || {
+        chunk_pool::spawn(Urgency::Near, move || {
             let encoder = Arc::clone(&source.shared_encoder.read().unwrap());
             let result = load_or_generate_column(&source, x, z, biome, &encoder);
             let mut shard = source.shard(x, z).write();
@@ -3468,6 +3456,7 @@ fn load_or_generate_column(
                     }
                 }
             };
+            source.prepare_spawning(x, z);
             source.stats.encodes.fetch_add(1, Ordering::Relaxed);
             let frame = encode_column_packet(x, z, &chunk, &light, encoder)?;
             Ok(Column::new(
