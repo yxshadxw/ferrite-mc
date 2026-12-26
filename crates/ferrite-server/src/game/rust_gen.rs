@@ -3430,6 +3430,8 @@ impl RustGenerator {
             let min_y = chunk.min_y();
             let biomes = chunk_biomes(&chunk);
             buffer.truncate(active * 4096);
+            // The terrain stays cached: drop the unused top of the full-height buffer.
+            buffer.shrink_to_fit();
             let (floors, world_surface_wg) = self.ocean_and_world_surface_of(&buffer, min_y);
             self.prebuilt
                 .insert((Dimension::Overworld, x, z), Prebuilt { chunk });
