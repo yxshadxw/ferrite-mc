@@ -3,6 +3,7 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
+  <a href="release-notes-v1.2.20.md"><b>v1.2.20 release notes</b></a> ·
   <a href="release-notes-v1.2.19.md"><b>v1.2.19 release notes</b></a> ·
   <a href="perf/v1.2.19/README.md"><b>v1.2.19 performance report</b></a> ·
   <a href="release-notes-v1.2.18.md"><b>v1.2.18 release notes</b></a> ·
