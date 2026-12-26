@@ -12,15 +12,14 @@
 </p>
 
 <p>
-  <a href="#핵심-결과">핵심 결과</a> ·
+  <a href="#한눈에-보기">한눈에 보기</a> ·
+  <a href="#1220에서-달라진-점">달라진 점</a> ·
+  <a href="#장점과-단점">장단점</a> ·
+  <a href="#비교">비교</a> ·
+  <a href="#벤치마크">벤치마크</a> ·
   <a href="#빠른-시작-및-배포">빠른 시작</a> ·
-  <a href="#핵심-특징">핵심 특징</a> ·
-  <a href="#성능">성능</a> ·
-  <a href="#ferrite가-더-빠른-이유">빠른 이유</a> ·
   <a href="#윈도우-앱">윈도우 앱</a> ·
   <a href="#아키텍처">아키텍처</a> ·
-  <a href="#바닐라-패리티">바닐라 패리티</a> ·
-  <a href="#워크스페이스-28개-크레이트">크레이트</a> ·
   <a href="docs/README.md">문서</a> ·
   <a href="README.md">English</a>
 </p>
@@ -28,39 +27,211 @@
 </div>
 
 > [!NOTE]
-> **Ferrite**는 순수 Rust로 처음부터 작성한 비공식 **Minecraft Java 26.3 (프로토콜 777)** 서버입니다.
-> 월드를 독립된 리전으로 나누어 Folia 방식으로 병렬 틱합니다.
-> 바닐라 동작은 공식 26.3 서버 jar에서 추출한 데이터로 그대로 재현합니다.
+> **Ferrite**는 Rust로 처음부터 작성한 비공식 **Minecraft Java 26.3 (프로토콜 777)** 서버입니다.
+> 월드를 독립된 리전으로 나눠 병렬로 틱하고(Folia 방식), 바닐라 동작은 공식 26.3 서버 jar에서 추출한
+> 데이터로 재현합니다. Mojang 코드와 에셋은 배포하지 않습니다.
 
-## 핵심 결과
+## 한눈에 보기
 
-아래 모든 행은 2026-12-26 같은 공유 12-vCPU Xeon 8358에서 새로 측정한 **v1.2.20** 값입니다. 봇 행은 릴리스 LTO 13개 시나리오 매트릭스(지표별 2회 중앙값, 800/view 10은 3회), 월드젠·지형 행은 같은 호스트의 릴리스 LTO 실행입니다. 월드젠을 제외하면 낮을수록 좋습니다.
+| ⚡ 부팅 | 👥 800봇, view 10 | 🌍 월드젠 12스레드 | 🚪 100봇 접속 p50 |
+|:---:|:---:|:---:|:---:|
+| **1초** | 틱당 **9.08 ms** | 초당 **1,072** 청크 | **2.8 ms** |
+| Paper: 11초 | 틱 예산은 50 ms | 1스레드: 182 | Paper: 2,278 ms |
 
-| 지표 | **v1.2.20** | 참고 |
-|---|---:|---|
-| 800봇 · view 10, 평균 틱 | **9.08 ms** | p99 **17.89 ms** · 최대 30.2 ms · 피크 RSS **973.8 MiB** · 스레드 81개 |
-| 800봇 · view 10, 느린 틱 | **50 ms 초과 0회** | 중앙값 실행 601샘플 중 100 ms 초과 0회 |
-| 1,000봇 · view 2, 평균 / 피크 RSS | **4.71 ms / 829 MiB** | p99 9.95 ms · 최대 16.4 ms |
-| 월드젠, 1 / 12스레드 (`worldgen_bench`, 오버월드) | **182.0 / 1,071.7 cps** | 12스레드 5.89× (효율 49.1%) · 네더 2,886.4, 엔드 27,636.1 cps (12T) |
-| 지형+표면 (`terrain_bench`) | **1.64 ms/청크** (중앙값) | 5회 1.622–1.669 ms · 해시 `33a9ff429848d85d` |
-| 100봇 · 슈퍼플랫 접속 p50 (인프로세스 하니스) | **1.76 ms** | 접속 p99 3.33 ms · 피크 RSS 135.9 MiB (서버+봇) |
-| 외부 100봇 접속 p50 / 피크 RSS | **2.76 ms / 676 MiB** | 같은 호스트, 일반 월드, view 8: Paper 2,278 / 2,456 ms · Folia 5,363 / 9,466 ms · Purpur 2,293 / 2,507 ms · Leaf 2,212 / 2,408 ms (RSS는 아래 표) |
-| 외부 400봇 접속 p50 | **10.81 ms** | Paper 11,498 / 21,389 ms · Folia DNF · Purpur 10,853 / 18,553 ms · Leaf 6,357 / 17,231 ms (400봇 결과는 아래 표) |
+**이럴 때 맞습니다:** 가볍고 빨리 켜지는 26.3 서버가 필요하고 NMS 플러그인이 없어도 될 때.
+**아직 맞지 않습니다:** NMS 플러그인에 의존하거나, Linux GUI가 필요하거나, 모든 세부 동작이 바닐라와 같다는 보증이 필요할 때.
 
-v1.2.20(릴리스 LTO)은 v1.2.19 이후 바닐라와 같은 월드젠 블록, 울타리·유리판·벽·유리 연결 수정, 틱당 한 번 계산하는 레드스톤 와이어 네트워크, 시청자가 요청할 때만 인코딩하는 청크 패킷, 청크당 한 번만 만드는 네더/엔드 지형을 포함합니다. 이전 값을 이월하지 않고 전체 스위트를 다시 측정했습니다: 13개 시나리오 봇 매트릭스(27회), 전 차원 포함 1~12스레드 월드젠 스케일링, 지형+표면 5회, Paper 26.3·Folia 26.3·Purpur 26.3·Leaf 26.3과의 동일 호스트 100/400봇 외부 비교. 800봇/view 10 시나리오는 평균 9.08 ms(p99 17.89 ms, 최대 30.2 ms, 50 ms 초과 0회), 피크 RSS 973.8 MiB였고, 1,000봇 view 2는 평균 4.71 ms(p99 9.95 ms, 829 MiB), 200봇 view 16은 평균 4.58 ms(p99 8.25 ms, 455 MiB)였습니다. 순수 Rust 월드젠은 12스레드에서 1,071.7 cps(1스레드 대비 5.89×), 지형+표면은 1.64 ms/청크(해시 `33a9ff429848d85d`)이며 `worldgen_hash` md5는 `d6066ba9b363437855e3f96cc4832be3`입니다. 이번 릴리스에서 월드젠 출력이 바닐라 블록과 일치하도록 의도적으로 바뀌어 지형·월드젠 해시가 v1.2.19와 다릅니다. 800봇/view 10 평균은 v1.2.19 리포트(7.32 ms)보다 높고 지형+표면도 청크당 더 느립니다(v1.2.19 1.47 ms). 두 세션의 호스트 부하가 달랐으므로 릴리스 간 증감은 이 점을 감안해 읽어야 합니다. 매트릭스는 1분 부하가 0.5~5.39로 변한 공유 호스트에서 실행했으며, 값은 여러 회차의 중앙값입니다.
+## 1.2.20에서 달라진 점
 
-최신 릴리즈 노트: [v1.2.20 릴리즈 노트](docs/release-notes-v1.2.20.md) · 전체 리포트: [v1.2.20 성능 리포트](docs/perf/v1.2.20/README.md) · 원본 데이터: [metrics.json](docs/perf/v1.2.20/metrics.json). 이전 리포트는 Previous benchmarks에 링크만 남기며, 그 수치는 이 문서에 섞지 않았습니다.
+| 영역 | 변경 |
+|---|---|
+| 🌍 월드젠 | 바닐라 26.3과 같은 블록을 생성. 네더/엔드 지형은 청크당 한 번만 생성 |
+| 🧱 블록 | 울타리·유리판·벽이 바닐라처럼 연결. 부착 블록을 유리 위에 설치 가능 |
+| 🔴 레드스톤 | 유리 위 와이어에 전원이 들어오고 유지됨. 와이어 네트워크는 틱당 한 번 계산 |
+| 📦 청크 | 청크 패킷은 시청자가 요청할 때만 인코딩 |
+| 📌 Forceload | 접속자가 없어도 강제 로드 청크가 로드됨 |
+| 🛠️ 릴리스 | Linux 서버 빌드에 PGO 기본 적용 |
 
-**Paper·Folia·Purpur·Leaf와 동일 호스트 비교** (2026-12-26 새 측정; 깨끗한 월드, view-distance 8, seed 0, 같은 외부 봇 클라이언트; 상세는 아래):
+자세한 내용: [릴리즈 노트](docs/release-notes-v1.2.20.md).
 
-| 지표 | Ferrite | Paper 26.3 | Folia 26.3 | Purpur 26.3 | Leaf 26.3 |
-|---|---:|---:|---:|---:|---:|
-| 100봇 · 접속 p50 (ms) | **2.76** | 2,278.31 | 5,363.13 | 2,293.43 | 2,211.59 |
-| 100봇 · 피크 RSS (MiB) | **676** | 1,654 | 1,635 | 1,693 | 1,674 |
-| 400봇 · 접속 p50 (ms) | **10.81** | 11,498.08 | DNF | 10,852.96 | 6,356.52 |
-| 400봇 · 피크 RSS (MiB) | **904** | 2,443 | DNF | 3,200 | 3,382 |
+### 성능 변화: 1.2.19 → 1.2.20
 
-JVM 서버는 `-Xms1G -Xmx4G`로 실행했고 Ferrite는 릴리스 LTO 바이너리입니다. CPU·RSS는 `/proc`에서 읽은 서버 프로세스 값이며 봇 클라이언트는 별도 프로세스입니다. 부하별 1회 실행이며 튜닝한 A/B가 아닙니다. 접속 시간은 하니스 정의(연결~플레이 준비 완료)이고, Folia 400봇은 접속 단계를 완료하지 못했습니다. 100봇에서 p99는 100개 표본 중 99번째(두 번째로 느린 봇) 값이라 max에 가깝고, 400봇에서는 400개 중 396번째입니다. 전체 리포트에 p50/p90/p99/max가 있습니다.
+<p align="center">
+  <img src="docs/perf/v1.2.20/improvement.png" alt="1.2.19 대비 1.2.20 배율 차트: 월드젠은 1.75~7배 빨라졌고 일부 틱 시간과 메모리는 나빠짐" width="100%">
+</p>
+
+| 지표 | 1.2.19 | 1.2.20 | 변화 |
+|---|---:|---:|:---:|
+| 오버월드 월드젠 12스레드 (cps) | 611.7 | **1,071.7** | 🟢 +75% |
+| 오버월드 월드젠 1스레드 (cps) | 99.9 | **182.0** | 🟢 +82% |
+| 네더 월드젠 12스레드 (cps) | 872.5 | **2,886.4** | 🟢 +231% |
+| 엔드 월드젠 12스레드 (cps) | 3,920.2 | **27,636.1** | 🟢 +605% |
+| 100봇 접속 p50 (ms) | 4.77 | **2.76** | 🟢 -42% |
+| 400봇 접속 p50 (ms) | 9.43 | **10.81** | 🔴 +15% |
+| 지형+표면 (ms/청크) | 1.47 | **1.64** | 🔴 +11% |
+| 100봇 피크 RSS, 서버만 (MiB) | 459 | **676** | 🔴 +47% |
+| 400봇 피크 RSS, 서버만 (MiB) | 703 | **904** | 🔴 +29% |
+
+13개 봇 시나리오의 평균 틱 시간은 **8개 개선, 3개 악화, 2개는 3% 이내**입니다([전체 표](#13개-봇-시나리오-전체)).
+
+> [!IMPORTANT]
+> 두 릴리스는 부하가 다른 공유 호스트에서 다른 날 측정했으므로 짝지은 A/B 비교가 아닙니다.
+> 느려진 틱 시간과 늘어난 메모리의 원인은 아직 확인하지 못했습니다.
+
+## 장점과 단점
+
+### ✅ 장점
+
+| 강점 | 근거 | 이유 |
+|---|---|---|
+| 거의 즉시 켜짐 | 부팅 1.0초, Java 서버는 10~11초 | 네이티브 바이너리, JVM·JIT 워밍업 없음 |
+| 빠른 접속 | 100봇 p50 2.8 ms, 다른 서버는 2,212 ms 이상 | 가벼운 accept 경로, 청크 패킷 공유 |
+| 작은 메모리 | 100봇에서 676 MiB, 다른 서버는 1,635 MiB 이상 | JVM 힙 없음, 지연 레지스트리 테이블 |
+| 병렬 틱 | 800봇에서 50 ms 초과 0회 | Folia 방식 리전, 전역 틱 락 없음 |
+| 빠른 월드젠 | 12스레드 오버월드 초당 1,072 청크 | 순수 Rust, SIMD 노이즈, 구조 조회 메모이제이션 |
+| 두 가지 플러그인 경로 | Paper/Spigot/Folia `.jar`를 내장 JVM에서 실행하거나 네이티브 Rust로 자동 변환 | 핵심 Bukkit/Paper API 10개 클래스의 비-NMS 메서드 100% |
+| 운영 도구 내장 | 윈도우 앱, `/profile` 플레임그래프, Prometheus, RCON, Velocity/Bungee | 바이너리 하나 |
+
+### ❌ 단점
+
+| 약점 | 내용 |
+|---|---|
+| 고부하 틱 시간 퇴보 | 800봇/view 10 평균 7.32 → 9.08 ms, p99 11.73 → 17.89 ms |
+| 메모리 증가 | 서버 단독 피크 RSS 459 → 676 MiB(100봇), 703 → 904 MiB(400봇) |
+| 월드젠 스케일링 둔화 | 12스레드에서 5.9배(효율 49%) |
+| NMS 플러그인 미지원 | 플러그인 호환은 부분적이며 전체 생태계가 아님 |
+| GUI는 Windows 전용 | Linux는 `--headless`로 실행 |
+| 클라이언트 확인은 수동 | 실제 26.3 클라이언트 화면 확인이 남아 있음([체크리스트](docs/manual-checklist.md)) |
+| 비공식·초기 프로젝트 | Mojang과 무관. 실사용 전 월드 백업 필요 |
+
+## 비교
+
+### 같은 호스트에서 측정
+
+같은 장비, 새 월드, view distance 8, seed 0, 같은 봇 클라이언트, 지점당 1회. JVM은 `-Xms1G -Xmx4G`.
+접속은 p50 / p99 ms, RSS는 MiB, CPU는 서버 프로세스 평균입니다.
+
+| 서버 | 부팅 | 접속 100 | RSS 100 | CPU 100 | 접속 400 | RSS 400 | CPU 400 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Ferrite 1.2.20** | 1.0 s | **2.8 / 18** | 676 | 40% | **10.8 / 165** | 904 | 59% |
+| Paper 26.3 | 11.1 s | 2,278 / 2,456 | 1,654 | 264% | 11,498 / 21,389 | 2,443 | 452% |
+| Folia 26.3 | 10.1 s | 5,363 / 9,466 | 1,635 | 229% | DNF | DNF | DNF |
+| Purpur 26.3 | 11.1 s | 2,293 / 2,507 | 1,693 | 268% | 10,853 / 18,553 | 3,200 | 438% |
+| Leaf 26.3 | 11.1 s | 2,212 / 2,408 | 1,674 | 258% | 6,357 / 17,231 | 3,382 | 430% |
+
+<p align="center">
+  <img src="docs/perf/v1.2.20/compare-bukkit.png" alt="100봇과 400봇에서 Ferrite 1.2.20과 Paper, Folia, Purpur, Leaf 비교" width="100%">
+</p>
+
+> [!WARNING]
+> 튜닝한 A/B가 아닙니다. Java 서버의 TPS/MSPT는 측정하지 **않았으므로** 틱 시간 우위는 주장하지 않습니다.
+> "접속"은 첫 플레이 준비 패킷에서 끝나며 Java 서버는 그 전에 더 많은 청크를 보냅니다. Folia는 400봇 접속을 끝내지 못했습니다(DNF).
+
+### 기능
+
+| | **Ferrite** | Paper | Folia | Purpur / Leaf |
+|---|---|---|---|---|
+| 언어 | Rust, GC 없음 | Java | Java | Java |
+| 틱 | 병렬 리전 | 단일 메인 스레드 | 병렬 리전 | 단일 메인 스레드 |
+| 월드 저장 | `.fworld` v4와 Anvil | Anvil | Anvil | Anvil |
+| Bukkit 플러그인 | 부분(비-NMS) | 전체 | Folia 대응만 | 전체(Paper 호환) |
+| 바닐라 성숙도 | 재구현, 검증 중 | 성숙 | 성숙 | 성숙 |
+| 관리 UI | 윈도우 앱 + 콘솔 | 콘솔 | 콘솔 | 콘솔 |
+
+## 벤치마크
+
+**환경:** 공유 12-vCPU Xeon 8358, RAM 62 GiB, 릴리스 LTO, 2026-12-26, 1분 부하 0.5~5.39.
+봇 수치는 2회 중앙값(800/view 10은 3회)입니다. 이 매트릭스는 서버와 봇이 한 프로세스라 RSS·CPU에 봇이 포함됩니다.
+전체 리포트: [v1.2.20](docs/perf/v1.2.20/README.md) · 원본: [metrics.json](docs/perf/v1.2.20/metrics.json) · 로그: `docs/perf/v1.2.20/raw/`.
+
+### 13개 봇 시나리오 전체
+
+틱 시간(ms), `1.2.19 → 1.2.20`. 🟢 개선 · 🔴 악화 · ⚪ 3% 이내.
+
+| 시나리오 | 평균 | Δ | p99 | Δ | 피크 RSS MiB | CPU |
+|---|---:|:---:|---:|:---:|---:|---:|
+| 800봇 · view 10 | 7.32 → **9.08** | 🔴 +24% | 11.73 → **17.89** | 🔴 +53% | 974 | 333% |
+| 800봇 · view 6 | 5.56 → **5.77** | 🔴 +4% | 12.05 → **13.09** | 🔴 +9% | 906 | 250% |
+| 400봇 · view 10 | 5.95 → **5.46** | 🟢 -8% | 10.36 → **10.56** | ⚪ +2% | 551 | 136% |
+| 1,000봇 · view 2 | 4.33 → **4.71** | 🔴 +9% | 8.92 → **9.95** | 🔴 +11% | 829 | 275% |
+| 200봇 · view 16 | 4.75 → **4.58** | 🟢 -3% | 9.09 → **8.25** | 🟢 -9% | 455 | 81% |
+| 400봇 · view 6 | 3.72 → **3.29** | 🟢 -12% | 8.00 → **8.44** | 🔴 +5% | 504 | 92% |
+| 800봇 · 정지 | 3.21 → **3.27** | ⚪ +2% | 5.30 → **5.93** | 🔴 +12% | 691 | 94% |
+| 400봇 · forceload ×10 | 3.52 → **3.26** | 🟢 -8% | 7.36 → **7.61** | 🔴 +3% | 534 | 93% |
+| 400봇 · view 2 | 1.99 → **1.78** | 🟢 -10% | 4.26 → **4.18** | ⚪ -2% | 365 | 62% |
+| 400봇 · 1 ms 접속 폭주 | 1.96 → **1.72** | 🟢 -12% | 4.50 → **4.13** | 🟢 -8% | 350 | 64% |
+| 400봇 · 슈퍼플랫 | 0.91 → **0.78** | 🟢 -14% | 1.98 → **1.90** | 🟢 -4% | 274 | 47% |
+| 100봇 · view 2 | 0.78 → **0.74** | 🟢 -5% | 2.14 → **1.76** | 🟢 -18% | 175 | 15% |
+| 100봇 · 슈퍼플랫 | 0.29 → **0.28** | ⚪ -1% | 0.60 → **0.62** | ⚪ +3% | 136 | 10% |
+
+<details>
+<summary><b>차트: 틱 시간, 접속 지연, 자원 사용, 틱 단계</b></summary>
+<br>
+
+<p align="center">
+  <img src="docs/perf/v1.2.20/latency-tail.png" alt="13개 시나리오 평균·p99 틱 시간" width="100%">
+</p>
+<p align="center">
+  <img src="docs/perf/v1.2.20/bench-join.png" alt="접속 지연 p50·p99" width="100%">
+</p>
+<p align="center">
+  <img src="docs/perf/v1.2.20/bench-resources.png" alt="피크 RSS와 CPU" width="100%">
+</p>
+<p align="center">
+  <img src="docs/perf/v1.2.20/bench-stages.png" alt="800봇 view 10 주요 틱 단계" width="100%">
+</p>
+
+</details>
+
+### 월드젠
+
+| 초당 청크 | 1스레드 | 4스레드 | 12스레드 |
+|---|---:|---:|---:|
+| Overworld | 179 | 644 | 1,024 |
+| Nether | 442 | 1,747 | 2,886 |
+| End | 5,095 | 18,593 | 27,636 |
+
+<p align="center">
+  <img src="docs/perf/v1.2.20/bench-worldgen.png" alt="월드젠 스레드 스케일링과 차원별 처리량" width="100%">
+</p>
+
+<details>
+<summary><b>오버월드 1~12스레드 스케일링</b></summary>
+<br>
+
+| 스레드 | 청크/초 | 배속 | 효율 | p50 ms | p99 ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 182.0 | 1.00× | 100% | 5.05 | 11.85 |
+| 2 | 344.5 | 1.89× | 95% | 5.33 | 11.75 |
+| 3 | 502.8 | 2.76× | 92% | 5.47 | 12.11 |
+| 4 | 635.1 | 3.49× | 87% | 5.70 | 14.26 |
+| 5 | 797.5 | 4.38× | 88% | 5.66 | 12.40 |
+| 6 | 922.1 | 5.07× | 84% | 5.90 | 14.02 |
+| 7 | 931.1 | 5.12× | 73% | 6.63 | 15.48 |
+| 8 | 954.6 | 5.24× | 66% | 7.77 | 17.14 |
+| 9 | 1,007.1 | 5.53× | 62% | 8.40 | 18.37 |
+| 10 | 1,040.6 | 5.72× | 57% | 8.86 | 21.04 |
+| 11 | 1,013.8 | 5.57× | 51% | 9.57 | 23.50 |
+| 12 | 1,071.7 | 5.89× | 49% | 9.85 | 21.86 |
+
+</details>
+
+지형+표면만: **1.637 ms/청크**(5회 중앙값), 해시 `33a9ff429848d85d`; `worldgen_hash` md5 `d6066ba9b363437855e3f96cc4832be3`.
+생성 블록을 바닐라에 맞춰 바꿨기 때문에 두 해시 모두 1.2.19와 다릅니다.
+
+### 재현 방법
+
+```sh
+source tools/env.sh
+export FERRITE_VANILLA_ROOT=$PWD/vanilla/26.3/generated
+cargo build --release -p ferrite-bench --bin ferrite-bench -p ferrite-server --bin ferrite-server
+tools/bench_matrix_v1_2_20.sh docs/perf/v1.2.20/raw/full/reps
+cargo run --release -p ferrite-server --example worldgen_bench -- docs/perf/v1.2.20/worldgen-1220.csv
+tools/bench_compare_v1_2_20.sh docs/perf/v1.2.20/raw/compare
+python3 tools/bench_metrics_v1_2_20.py && python3 tools/bench_charts_v1_2_20.py && python3 tools/bench_improve_v1_2_20.py
+```
+
+이전 리포트: [v1.2.19](docs/perf/v1.2.19/README.md) · [v1.2.18](docs/perf/v1.2.18/README.md) · [v1.2.17](docs/perf/v1.2.17/README.md) · [v1.2.16](docs/perf/v1.2.16/README.md) · [v1.2.15](docs/perf/v1.2.15/README.md) · [v1.2.14](docs/perf/v1.2.14/README.md) · [v1.2.13](docs/perf/v1.2.13/README.md) · [v1.2.12](docs/perf/v1.2.12/README.md) · [v1.2.9](docs/perf/v1.2.9/README.md) · [v1.2.5](docs/perf/v1.2.5/README.md).
 
 ---
 
@@ -135,171 +306,6 @@ cargo run --release -p ferrite-server -- --headless --storage fworld --lighting-
 | `plugins.enabled` / `plugins.auto-convert-native` | `false` / `false` | 임베디드 JVM 호스트 및 `.jar` → Rust C-ABI v2 자동 변환 |
 
 </details>
-
----
-
-## 핵심 특징
-
-| 영역 | Ferrite의 차별점 |
-|---|---|
-| **Folia 스타일 리전 멀티스레딩** | 활성 청크는 엔티티·유체·레드스톤·블록 업데이트를 소유하는 독립 리전에 속합니다. 각 리전은 자체 스케줄러 스레드에서 틱하며, 리전 경계를 넘는 이동·유체·레드스톤·포탈은 전역 틱 락 없이 핸드오프 프로토콜로 처리합니다. |
-| **바닐라 26.3이 곧 명세** | 지형, 바이옴, 구조물 52종, 전리품 테이블, 조합법, 아이템 컴포넌트, 블록 규칙이 공식 26.3 데이터 리포트에서 구동됩니다. 월드젠은 시드 `777` 바닐라 오라클과 블록 단위로 대조 검증합니다. |
-| **엔드-투-엔드 순수 Rust 엔진** | 프로토콜 777 코덱, AES/CFB8 암호화, SIMD 배치 밀도 연산 및 2D 캐시 프리워밍 월드젠, ScalableLux 스타일 병렬 라이팅(`--lighting-pool`), `.fworld` v4 증분 zstd 스토리지가 JVM 없이 단일 정적 바이너리에서 동작합니다. |
-| **이중 플러그인 생태계** | 임베디드 JVM 호스트로 Paper/Spigot/Folia `.jar` 플러그인을 실행(핵심 Bukkit/Paper API 10개 클래스의 비-NMS 메서드 **100%** 커버)하거나, 호환 플러그인을 의존성 없는 Rust C-ABI v2 네이티브 `cdylib`로 자동 변환해 핫로드할 수 있습니다. |
-| **운영 도구 및 데스크톱 UX 내장** | 프레임리스 **Tauri 2 Windows 앱**(실시간 대시보드, 콘솔, 안전한 설정, 5개 언어), Docker·`systemd` 배포 구성, Velocity/BungeeCord 포워딩, RCON(`25575`), Prometheus `/metrics`(`9100`), `/profile` HTML 플레임그래프를 기본 제공합니다. |
-
----
-
-## 성능
-
-이 섹션의 모든 차트와 표는 2026-12-26 공유 12-vCPU Xeon 8358에서 새로 측정한 **v1.2.20 전용** 값입니다. 원본 데이터: [metrics.json](docs/perf/v1.2.20/metrics.json), 상세 표: [v1.2.20 리포트](docs/perf/v1.2.20/README.md), 원시 로그: `docs/perf/v1.2.20/raw/`. 이전 릴리스 값은 이 표에 이월하지 않았습니다.
-
-### 시나리오별 틱 시간
-
-<p align="center">
-  <img src="docs/perf/v1.2.20/latency-tail.png" alt="v1.2.20 13개 시나리오 평균 및 p99 틱 시간: 800봇 view 10 평균 9.08 ms, p99 17.89 ms" width="100%">
-</p>
-
-*13개 시나리오 전체, 2회 중앙값(800/view 10은 3회). 800봇/view 10은 50 ms 초과 0회, 100 ms 초과 0회(최대 30.2 ms); 1,000봇/view 2 최대 16.4 ms; 200봇/view 16은 평균 4.58 ms, p99 8.25 ms. 실행 시작 시 공유 호스트 부하는 0.5~5.39였습니다.*
-
-### 봇 접속 지연
-
-<p align="center">
-  <img src="docs/perf/v1.2.20/bench-join.png" alt="v1.2.20 13개 시나리오 접속 지연 p50·p99" width="100%">
-</p>
-
-*13개 시나리오의 봇별 연결~플레이 준비 완료 지연(인프로세스 하니스; 슈퍼플랫 100봇 p50 1.76 ms, p99 3.33 ms). 모든 봇이 접속 폭주를 소화하고 전원이 접속한 뒤 걷기 시작하므로 접속 p99에 걷기 부하가 섞이지 않으며, 봇 수가 많을 때는 시차 연결 구간의 수용 부하를 반영합니다(800/view 10: p50 2.2 ms, p99 9.3 ms).*
-
-### 피크 RSS와 CPU
-
-<p align="center">
-  <img src="docs/perf/v1.2.20/bench-resources.png" alt="v1.2.20 13개 시나리오 피크 RSS와 CPU 비율" width="100%">
-</p>
-
-*서버와 인프로세스 봇이 한 프로세스를 공유하므로 RSS·CPU에 봇 클라이언트가 포함됩니다. 최고 피크는 974 MiB(800 bots / Fixture view 10), 800/view 10은 974 MiB입니다. 서버 프로세스만 분리한 값은 아래 외부 비교에 있습니다.*
-
-### 시간이 어디로 가는가
-
-<p align="center">
-  <img src="docs/perf/v1.2.20/bench-stages.png" alt="v1.2.20 800봇 view 10 주요 틱 단계 self 시간" width="100%">
-</p>
-
-*800/view 10 중앙값 실행의 주요 틱 단계 self 시간: `region-tick/players` 646.7 ms, `global-tick/entity-tracking` 327.2 ms, `region-fluids/advance` 291.2 ms, `region-tick/region/refresh` 79.1 ms. 전체 단계 표는 원시 로그에 있습니다.*
-
-### 월드젠
-
-<p align="center">
-  <img src="docs/perf/v1.2.20/bench-worldgen.png" alt="v1.2.20 오버월드 월드젠 스레드 스케일링과 차원별 초당 청크" width="100%">
-</p>
-
-*`worldgen_bench` v1.2.20(seed 12345, 지형+구조+장식 전체): 오버월드 1T 182.0, 2T 344.5, 3T 502.8, 4T 635.1, 5T 797.5, 6T 922.1, 7T 931.1, 8T 954.6, 9T 1,007.1, 10T 1,040.6, 11T 1,013.8, 12T 1,071.7 cps; 네더 442.4 / 1,746.8 / 2,886.4 cps(1T/4T/12T); 엔드 5,094.9 / 18,593.3 / 27,636.1 cps. 지형+표면은 5회 중앙값 1.637 ms/청크(1.622–1.669 ms), 해시 `33a9ff429848d85d`, `worldgen_hash` md5 `d6066ba9b363437855e3f96cc4832be3`. 1,000 cps 목표는 12스레드에서 달성했습니다(9스레드에서 처음 넘음). 1스레드 최소 42.7 cps는 공유 호스트의 느린 1회 실행이며 중앙값은 182.0입니다.*
-
-### Paper·Folia·Purpur·Leaf와 비교
-
-<p align="center">
-  <img src="docs/perf/v1.2.20/compare-bukkit.png" alt="동일 호스트 외부 비교: Ferrite v1.2.20 대 Paper, Folia, Purpur, Leaf 100·400봇" width="100%">
-</p>
-
-| 서버 | 100봇: 접속 p50 / p99 (ms) | 100봇: 피크 RSS (MiB) | 100봇: CPU (%) | 400봇: 접속 p50 / p99 (ms) | 400봇: 피크 RSS (MiB) | 400봇: CPU (%) | 400봇: 결과 |
-|---|---:|---:|---:|---:|---:|---:|---|
-| **Ferrite v1.2.20** | 2.8 / 18.1 | 676 | 40 | 10.8 / 164.8 | 904 | 59 | 성공 · 23.32 MiB/s |
-| Paper 26.3 (26.3-251) | 2,278 / 2,456 | 1,654 | 264 | 11,498 / 21,389 | 2,443 | 452 | 성공 · 18.43 MiB/s |
-| Folia 26.3 (26.3-26) | 5,363 / 9,466 | 1,635 | 229 | DNF | DNF | DNF | DNF (접속 타임아웃) |
-| Purpur 26.3 | 2,293 / 2,507 | 1,693 | 268 | 10,853 / 18,553 | 3,200 | 438 | 성공 · 18.71 MiB/s |
-| Leaf 26.3 | 2,212 / 2,408 | 1,674 | 258 | 6,357 / 17,231 | 3,382 | 430 | 성공 · 19.31 MiB/s |
-
-#### 비교 방법과 한계
-
-- **동일 호스트·새 월드.** 각 서버는 `.depot/compare-v1.2.20/` 아래 정리된 디렉터리에서 `online-mode=false`, `white-list=false`, `enforce-whitelist=false`, `view-distance=8`, `simulation-distance=8`, `level-seed=0`, `max-players=500`, `spawn-protection=0`, `127.0.0.1:25650`으로 실행했습니다. JVM은 `-Xms1G -Xmx4G`(OpenJDK 25), Ferrite는 릴리스 LTO `ferrite-server --headless`입니다.
-- **같은 클라이언트, 두 부하.** 릴리스 `ferrite-bench --cli N` 외부 클라이언트로 100·400봇을 5 ms 간격으로 접속시키고 10초 안정화 후 30초 동안 초당 1회 미세 이동과 `client_tick_end`를 보냈습니다. 바닐라 계열 서버가 반복 이동을 허용하도록 외부 클라이언트 경로에 `client_tick_end`를 추가했습니다(Ferrite는 무시).
-- **측정 항목.** 접속 시간은 봇별 TCP 연결부터 클라이언트 하니스가 본 플레이 준비 완료까지입니다. 피크 RSS는 `VmHWM`, CPU는 `/proc/<pid>/stat` utime+stime을 벽시계로 나눈 값(부팅 제외, 부팅 시간은 별도 기록)입니다. 처리량은 모든 봇이 받은 바이트를 전체 경과 시간(접속·안정화·주행)으로 나눈 값입니다. 봇 프로세스는 측정 대상 서버 프로세스 밖에서 돕니다.
-- **측정하지 않은 것·한계.** 공유 호스트에서 서버·부하별 1회 실행이며, JVM JIT 워밍업은 접속 시간에 포함되지 않지만 100/400봇 실행 중 워밍업은 포함됩니다. Ferrite 외 서버의 TPS/MSPT는 별도 프로브를 쓰지 않았습니다. 접속 시간은 실제 클라이언트 로딩 화면과 같지 않으며 JVM 서버는 플레이 준비 패킷 전에 더 많은 청크를 생성·전송합니다. Folia 400봇은 접속 단계를 끝내지 못했습니다(연결 타임아웃 후 하니스 중단). 2026-12-26 새 측정이며 튜닝한 최적 설정이 아닙니다. 100봇에서 p99는 100개 표본 중 99번째(두 번째로 느린 봇) 값이라 max에 가깝고, 400봇에서는 400개 중 396번째입니다. 전체 리포트에 p50/p90/p99/max가 있습니다.
-
-#### 아키텍처 및 기능 비교
-
-| Dimension | **Ferrite v1.2.20** | Paper 26.3 | Folia 26.3 | Purpur 26.3 | Leaf 26.3 |
-|---|---|---|---|---|---|
-| **Language & Runtime** | **Pure Rust** (`mimalloc`, zero GC) | Java (HotSpot JVM) | Java (HotSpot JVM) | Java (HotSpot JVM) | Java (HotSpot JVM) |
-| **Tick Threading** | **Folia-style parallel regions** + lock-free handoff | Single main tick thread | Regionized multithreading | Single main tick thread | Single main tick thread |
-| **External 100-bot join p50 / peak RSS** | **2.8 ms / 676 MiB** | 2,278 ms / 1,654 MiB | 5,363 ms / 1,635 MiB | 2,293 ms / 1,693 MiB | 2,212 ms / 1,674 MiB |
-| **External 400-bot join p50 / peak RSS** | **10.8 ms / 904 MiB** | 11,498 ms / 2,443 MiB | DNF | 10,853 ms / 3,200 MiB | 6,357 ms / 3,382 MiB |
-| **Worldgen Parity** | **Bit-exact 26.3** (`33a9ff429848d85d`), pure Rust (**1,071.7 ch/s** at 12T) | Vanilla JVM | Vanilla JVM | Vanilla JVM | Vanilla JVM |
-| **Chunk Fan-out** | **Zero-copy `SharedFramedBytes`** + TLS `encode_to_arc` | Per-connection / netty | Per-connection / netty | Per-connection / netty | Per-connection / netty |
-| **Storage Format** | **`.fworld` v4** (incremental zstd/LZ4 + xxh32) & Anvil | Anvil (`.mca`) | Anvil (`.mca`) | Anvil (`.mca`) | Anvil (`.mca`) |
-| **Plugin Ecosystem** | **Dual-path**: Embedded JVM (`.jar`) + auto `.jar` → **Rust C-ABI v2** | Bukkit / Spigot / Paper `.jar` | Folia-compatible `.jar` | Bukkit / Spigot / Paper `.jar` | Paper-compatible `.jar` |
-| **Operations & UI** | **Tauri 2 Windows App**, Prometheus `/metrics`, RCON, `/profile` | CLI + Spark | CLI + Spark | CLI + Spark | CLI + Spark |
-
-같은 조건의 수치는 2026-12-26 동일 호스트 외부 실행(깨끗한 월드, view-distance 8, seed 0, 같은 봇 클라이언트, 부하별 1회)에서 가져왔습니다. 방법과 한계는 위 성능 섹션의 비교 파트를 참고하세요. JVM 서버는 `-Xms1G -Xmx4G`로 실행했습니다.
-
-<details>
-<summary><b>전체 릴리스 매트릭스</b> — v1.2.20 13개 봇 시나리오</summary>
-
-<br>
-
-| 시나리오 | 평균 | p99 | 피크 RSS | 스레드 | 접속 p50 / p99 | CPU |
-|---|---:|---:|---:|---:|---:|---:|
-| **800봇 · Fixture view 10** | 9.08 ms | 17.89 ms | 974 MiB | 81 | 2.2 / 9 ms | 333% |
-| 800봇 · Fixture view 6 | 5.77 ms | 13.09 ms | 906 MiB | 80 | 2.1 / 8 ms | 250% |
-| 400봇 · Fixture view 10 | 5.46 ms | 10.56 ms | 551 MiB | 80 | 2.1 / 7 ms | 136% |
-| 1,000봇 · Fixture view 2 | 4.71 ms | 9.95 ms | 829 MiB | 74 | 2.5 / 8 ms | 275% |
-| 200봇 · Fixture view 16 | 4.58 ms | 8.25 ms | 455 MiB | 80 | 2.9 / 11 ms | 81% |
-| 400봇 · Fixture view 6 | 3.29 ms | 8.44 ms | 504 MiB | 80 | 2.0 / 5 ms | 92% |
-| 800봇 · standing still | 3.27 ms | 5.93 ms | 691 MiB | 80 | 2.1 / 8 ms | 94% |
-| 400봇 · forceload ×10 | 3.26 ms | 7.61 ms | 534 MiB | 80 | 2.0 / 6 ms | 93% |
-| 400봇 · Fixture view 2 | 1.78 ms | 4.18 ms | 365 MiB | 74 | 2.1 / 5 ms | 62% |
-| 400봇 · 1 ms join storm | 1.72 ms | 4.13 ms | 350 MiB | 88 | 2.2 / 10 ms | 64% |
-| 400봇 · Superflat | 0.78 ms | 1.90 ms | 274 MiB | 78 | 1.9 / 7 ms | 47% |
-| 100봇 · Fixture view 2 | 0.74 ms | 1.76 ms | 175 MiB | 66 | 2.0 / 4 ms | 15% |
-| 100봇 · Superflat | 0.28 ms | 0.62 ms | 136 MiB | 65 | 1.8 / 3 ms | 10% |
-
-</details>
-
-<details>
-<summary><b>마이크로벤치마크 및 월드젠 참고</b> — v1.2.20 릴리스 LTO</summary>
-
-<br>
-
-| 작업 | v1.2.20 |
-|---|---:|
-| 오버월드 스케일링 1–12스레드 (`worldgen_bench`) | 1T 182.0, 2T 344.5, 3T 502.8, 4T 635.1, 5T 797.5, 6T 922.1, 7T 931.1, 8T 954.6, 9T 1,007.1, 10T 1,040.6, 11T 1,013.8, 12T 1,071.7 cps; 12T 5.89×, 효율 49.1%, 12T p50/p99 9.85/21.86 ms |
-| 12스레드 네더 / 엔드 | 2,886.4 / 27,636.1 cps |
-| 지형만, 64청크 | 중앙값 1.637 ms/청크 (5회: 1.6403, 1.6360, 1.6220, 1.6373, 1.6690), 해시 `33a9ff429848d85d` |
-| `worldgen_hash` md5 | `d6066ba9b363437855e3f96cc4832be3` |
-
-이전 저장소·SLP·프리젠·팬아웃 마이크로벤치는 [`docs/perf/`](docs/perf/README.md)에 보관되어 있으며 v1.2.20 표에 이월하지 않습니다.
-
-</details>
-
-### 이전 벤치마크
-
-이전 리포트는 참고 링크만 남기며 위 표에 옛 수치를 재사용하지 않습니다: [v1.2.19](docs/perf/v1.2.19/README.md), [v1.2.17](docs/perf/v1.2.17/README.md), [v1.2.16](docs/perf/v1.2.16/README.md), [v1.2.15](docs/perf/v1.2.15/README.md), [v1.2.14](docs/perf/v1.2.14/README.md), [v1.2.13](docs/perf/v1.2.13/README.md), [v1.2.12](docs/perf/v1.2.12/README.md), [v1.2.9](docs/perf/v1.2.9/README.md), [v1.2.5](docs/perf/v1.2.5/README.md), [v1.2.3](docs/perf/v1.2.3/README.md), [v1.2.2](docs/perf/v1.2.2/README.md), [v1.2.1](docs/perf/v1.2.1/README.md), [v1.2.0](docs/perf/v1.2.0/README.md), 그리고 [`docs/perf/`](docs/perf/README.md) 아래 1.1.x·비교 아카이브.
-
----
-
-## Ferrite가 더 빠른 이유
-
-2026-12-26 같은 호스트에서 새로 실행한 외부 비교입니다(Ferrite v1.2.20 릴리스 LTO 대 Paper 26.3·Folia 26.3·Purpur 26.3·Leaf 26.3; 깨끗한 월드, view-distance 8, seed 0, 100·400봇, 부하별 1회). 이 섹션에는 이전 스냅샷 수치를 섞지 않았고, 방법과 한계는 위 성능 섹션의 비교 파트에 있습니다.
-
-### 이유별 근거
-
-| # | 주장 | v1.2.20 측정값 | 이유 (코드 위치) |
-|---|---|---|---|
-| 1 | 부하가 늘어도 접속이 빠름 | 100봇 접속 p50 **2.8 ms** vs Paper 2,278 ms · Folia 5,363 ms · Purpur 2,293 ms · Leaf 2,212 ms. 400봇: **10.8 ms** vs Paper 11,498 ms · Purpur 10,853 ms · Leaf 6,357 ms · Folia DNF | Rust 서버는 JIT 워밍업이 없고 accept 비용이 낮아 클라이언트 하니스가 플레이 준비 완료를 빨리 봅니다. 접속 정의는 실제 클라이언트 로딩 화면과 다르며, JVM 서버는 그 패킷 전에 더 많은 청크 작업을 합니다. |
-| 2 | 작은 메모리 | 외부 100봇 피크 RSS: **676 MiB** vs Paper 1,654, Folia 1,635, Purpur 1,693, Leaf 1,674 MiB. 400봇: **904 MiB** vs Paper 2,443, Purpur/Leaf 3,200 / 3,382 MiB | 네이티브 바이너리, `mimalloc`, 지연 레지스트리 테이블, JVM 힙 없음. JVM은 `-Xms1G -Xmx4G`로 실행해 RSS 일부가 설정된 힙입니다. |
-| 3 | 틱이 예산 안에 머무름 | 800봇/view 10: **평균 9.08 ms, p99 17.89 ms, 최대 30.2 ms, 50 ms 초과 0회**; 1,000봇/view 2: 평균 4.71 ms, p99 9.95 ms; 200봇/view 16: 평균 4.58 ms, p99 8.25 ms | 리전화된 병렬 틱 덕분에 바쁜 지역이 전역 틱 락을 잡지 않습니다(`ferrite-region` 스케줄러, 리전 소유 엔티티/유체/레드스톤). 인프로세스 수치에는 봇 클라이언트 CPU가 포함되며 서버 간 MSPT 주장은 하지 않습니다. |
-| 4 | 외부 테스트에서 서버 CPU가 낮음 | 400봇 서버 프로세스 평균 CPU: **59%** vs Paper 452% · Folia DNF · Purpur 438% · Leaf 430%; 100봇: **40%** vs Paper 264% · Folia 229% · Purpur 268% · Leaf 258%. 인프로세스 매트릭스 800/view 10은 봇 클라이언트 포함 333% | 네이티브 스레드, GC/JIT 스레드 없음, 공유 패킷 일괄 인코딩. CPU는 외부 실행에서 프로세스 utime+stime을 경과 시간으로 나눈 값이며 접속 중 변동이 크고 코어별 포화 프로파일이 아닙니다. |
-| 5 | 월드젠이 순수 Rust 병렬 | 12스레드 **1,071.7 chunks/s** (1스레드 182.0; 5.89×, 효율 49.1%), 네더 2,886.4 cps, 엔드 27,636.1 cps, 지형 1.637 ms/청크, 해시 `33a9ff429848d85d` (바닐라 블록 일치를 위해 의도적으로 변경) | 청크 생성은 순수 Rust이며 밀집 피처 타일, 융합 밀도 테이블, 메모이즈된 경계/구조 시작점, SIMD 배치 노이즈를 씁니다. 다른 서버의 월드젠 수치는 이 저장소에 없어 비교하지 않습니다. |
-
-### Ferrite가 더 낫지 않은 부분
-
-- **월드젠 스케일링은 완만해집니다.** 1,000 chunks/s 목표는 상단에서만 달성했습니다: 12스레드 오버월드 1,071.7 chunks/s(9스레드에서 처음 1,000 초과), 1스레드 대비 5.89×(효율 49.1%). 1스레드에서 청크당 p50 5.05 ms, p99 11.85 ms입니다.
-- **이번 실행에서 Paper·Purpur·Leaf·Folia 대비 틱 시간·TPS 우위는 주장하지 않습니다.** 외부 비교는 접속, 서버 RSS/CPU, 수신 처리량만 측정하며 JVM 서버의 서버 측 TPS/MSPT 프로브는 없습니다. 이 문서의 틱 시간은 Ferrite 인프로세스 매트릭스입니다.
-- **접속 지연 정의의 한계.** 하니스는 첫 플레이 준비 패킷에서 접속 타이머를 멈추므로 실제 클라이언트 로딩 화면과 같지 않고, JVM 서버는 그 전에 더 많은 청크를 생성·전송합니다. Folia 400봇 실행은 접속을 완료하지 못했고(연결 타임아웃), Paper 400봇도 Ferrite보다 훨씬 느리게 접속했으며 p99가 21,389 ms였습니다.
-- **CPU는 평균값이며 공유 호스트입니다.** 프로세스 CPU는 실행 전체 평균(부팅 제외)이고 코어별 피크가 아니며, 매트릭스 호스트 부하는 0.5~5.39였습니다. 코어·메모리가 적은 호스트에서는 병렬 스케줄러의 이점이 제한됩니다.
-- **비교 지점당 1회 실행.** 2026-12-26 비교는 서버·부하(100·400봇)별 새 실행 1회이며 튜닝한 A/B가 아닙니다. JVM 플래그는 `-Xms1G -Xmx4G`로 고정했고 기록한 설정 외 튜닝은 하지 않았습니다.
-- **플러그인 범위는 부분적입니다.** 내장 JVM 호스트는 핵심 Bukkit/Paper API 10개 클래스의 비-NMS 메서드 100%를 덮지만 전체 생태계는 아니며 NMS 플러그인은 범위 밖입니다.
-- **데스크톱 앱은 Windows 전용입니다.** Linux 데스크톱 GUI는 없고 Linux는 `--headless`로 실행합니다.
-- 출처: [v1.2.20 리포트](docs/perf/v1.2.20/README.md), [metrics.json](docs/perf/v1.2.20/metrics.json), `docs/perf/v1.2.20/raw/` 원시 로그. 이전 리포트는 [이전 벤치마크](#이전-벤치마크)에 링크만 남깁니다.
 
 ---
 
@@ -492,39 +498,7 @@ flowchart LR
 | ✅ **자동 검증 완료** | 프로토콜 26.3/777, 암호화, 서명 채팅, Velocity/Bungee, 리전 멀티스레딩, `.fworld`/Anvil IO, 병렬 라이팅, 전 차원 순수 Rust 월드젠(구조물 52/52), 몹 90/90, 엔티티 161/161, 블록 엔티티 49/49, 인챈트 43/43, 상태 효과 40/40, 레드스톤/피스톤/호퍼/양조/신호기, 네더·엔드 보스전, 명령어 루트 94/94, 비-NMS Paper/Bukkit API 커버리지, Ubuntu/Windows PGO 릴리스. |
 | ⛔ **수동 확인 대기** | 실제 Minecraft 26.3 클라이언트 화면/UI 검증([`docs/manual-checklist.md`](docs/manual-checklist.md)) 및 물리 Windows 데스크톱 Tauri 2 창 확인. |
 
-<details>
-<summary><b>문서 및 벤치마크 아카이브 색인</b></summary>
-
-<br>
-
-| 문서 | 내용 |
-|---|---|
-| [`docs/README.md`](docs/README.md) | 전체 문서 색인 |
-| [`docs/CONFIG.md`](docs/CONFIG.md) · [`docs/CONFIG-PAPER.md`](docs/CONFIG-PAPER.md) | `ferrite.toml` 및 Paper/Bukkit 설정 레퍼런스 |
-| [`docs/COMMANDS-STATUS.md`](docs/COMMANDS-STATUS.md) | 94개 명령어 루트 구현 현황 |
-| [`docs/OPTIMIZATIONS.md`](docs/OPTIMIZATIONS.md) | 성능 최적화 및 핫패스 개선 이력 |
-| [`docs/perf/v1.2.20/README.md`](docs/perf/v1.2.20/README.md) | `v1.2.20` 릴리스 LTO 전체 매트릭스: 13개 봇 시나리오, 월드젠 1~12스레드·전 차원, 지형 5회, Paper/Folia/Purpur/Leaf 동일 호스트 100/400봇 비교 |
-| [`docs/perf/v1.2.17/README.md`](docs/perf/v1.2.17/README.md) | `v1.2.17` 이전 전체 매트릭스: 13개 봇 시나리오, 월드젠 1~12스레드·전 차원, 지형 5회, Paper/Folia/Purpur/Leaf 동일 호스트 100/400봇 비교 |
-| [`docs/perf/v1.2.16/README.md`](docs/perf/v1.2.16/README.md) | `v1.2.16` 릴리스 LTO 전체 매트릭스: 13개 봇 시나리오, 월드젠 1~12스레드·전 차원, 지형 5회, Paper/Folia/Purpur/Leaf 동일 호스트 100/400봇 비교 |
-| [`docs/perf/v1.2.14/README.md`](docs/perf/v1.2.14/README.md) | `v1.2.14` 전체 매트릭스: 13개 봇 시나리오, 접속/RSS/CPU 차트, 틱 단계, 1~12스레드 월드젠 스케일링, 전 차원, 지형 해시 및 Bukkit 계열 서버 비교 |
-| [`docs/perf/v1.2.13/README.md`](docs/perf/v1.2.13/README.md) | `v1.2.13` 전체 매트릭스 (이전 기준선) |
-| [`docs/perf/v1.2.12/README.md`](docs/perf/v1.2.12/README.md) | `v1.2.12` 전체 매트릭스: 13개 봇 시나리오, 스레드/RSS/접속 차트, 월드젠 스케일링, 지형 해시 및 1.2.9 대비 델타 |
-| [`docs/perf/v1.2.9/README.md`](docs/perf/v1.2.9/README.md) | `v1.2.9` 전체 매트릭스: 13개 봇 시나리오, 틱 단계, 월드젠, 지형 해시 및 1.2.5 대비 델타 |
-| [`docs/perf/v1.2.5/README.md`](docs/perf/v1.2.5/README.md) | `v1.2.4` 전체 매트릭스: 13개 봇 시나리오, 틱 단계, 접속/RSS/CPU, 월드젠 스케일링, 지형 해시 및 1.2.3 대비 델타(저장·SLP·프리젠은 이월) |
-| [`docs/perf/v1.2.3/README.md`](docs/perf/v1.2.3/README.md) | `v1.2.3` 전체 매트릭스: 13개 봇 시나리오, 7개 차트, 틱 단계, 접속/RSS/CPU, 월드젠, 지형 해시 및 1.2.2 대비 델타(아카이브) |
-| [`docs/perf/v1.2.2/README.md`](docs/perf/v1.2.2/README.md) | `v1.2.2` 전체 매트릭스: 13개 봇 시나리오, 8개 차트, 틱 단계, 접속/RSS/CPU, 월드젠, 프리젠, 스토리지, SLP (아카이브) |
-| [`docs/perf/v1.2.1/README.md`](docs/perf/v1.2.1/README.md) | `v1.2.1` 릴리스 매트릭스 (아카이브): 13개 봇 시나리오, 월드젠 A/B, p99.9/피크 RSS/CPU 및 1.2.0 대비 델타 |
-| [`docs/perf/v1.2.0/README.md`](docs/perf/v1.2.0/README.md) | `v1.2.0` 전체 매트릭스: 13개 봇 시나리오, 틱 단계별 시간, 월드젠, SLP, 스토리지 및 1.1.4 대비 델타 |
-| [`docs/perf/v1.1.4/README.md`](docs/perf/v1.1.4/README.md) | `v1.1.4` 릴리스 매트릭스 (아카이브): 13개 봇 시나리오, 틱 단계별 시간, 월드젠, SLP, 스토리지 및 1.1.3 대비 델타 |
-| [`docs/perf/v1.1.3/README.md`](docs/perf/v1.1.3/README.md) | `v1.1.3` 릴리스 매트릭스 (아카이브): 13개 봇 시나리오, 틱 단계별 시간, 월드젠, SLP, 스토리지 및 델타 |
-| [`docs/perf/v1.1.1/README.md`](docs/perf/v1.1.1/README.md) | `v1.1.1` 릴리스 매트릭스: 13개 봇 시나리오, 틱 단계별 시간, 월드젠, SLP 및 스토리지 |
-| [`docs/perf/v1.1.0/README.md`](docs/perf/v1.1.0/README.md) | `v1.1.0` 릴리스 매트릭스: 100–1,000봇, 수신 처리량, 월드젠 및 SLP (이전) |
-| [`docs/perf/v1.0.9/README.md`](docs/perf/v1.0.9/README.md) · [`v1.0.9-extreme`](docs/perf/v1.0.9-extreme/README.md) | `v1.0.9` 벤치마크, 5개 버전 성능 추이 및 1,000봇 극한 부하 아카이브. |
-| [`docs/perf/v1.0.6/README.md`](docs/perf/v1.0.6/README.md) · [`v1.0.6-extreme`](docs/perf/v1.0.6-extreme/README.md) | `v1.0.6` 벤치마크 및 극한 부하 아카이브. |
-| [`docs/perf/2026-12-07/README.md`](docs/perf/2026-12-07/README.md) | 로케이터 바 샤딩 A/B (400/800봇, 교차 실행, 원시 로그) |
-| [`docs/BACKLOG.md`](docs/BACKLOG.md) | 미완료 과제 및 마일스톤 기록 |
-
-</details>
+문서: [목록](docs/README.md) · [설정](docs/CONFIG.md) · [명령어](docs/COMMANDS-STATUS.md) · [최적화 기록](docs/OPTIMIZATIONS.md) · [백로그](docs/BACKLOG.md) · [벤치 아카이브](docs/perf/README.md)
 
 ---
 
