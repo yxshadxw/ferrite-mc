@@ -56,27 +56,37 @@ Details: [release notes](docs/release-notes-v1.2.20.md).
 
 ### Performance change, 1.2.19 → 1.2.20
 
+Both versions were run alternately on the same host with the **same bot client** (medians). ⚪ marks differences within 8%, which is run-to-run noise.
+
 <p align="center">
-  <img src="docs/perf/v1.2.20/improvement.png" alt="Ratio chart of 1.2.20 against 1.2.19: worldgen 1.75 to 7 times faster, several tick-time and memory figures worse" width="100%">
+  <img src="docs/perf/v1.2.20/improvement.png" alt="Ratio chart of 1.2.20 against 1.2.19: faster worldgen, similar tick time, more memory" width="100%">
 </p>
 
 | Metric | 1.2.19 | 1.2.20 | Change |
 |---|---:|---:|:---:|
-| Overworld worldgen, 12 threads (cps) | 611.7 | **1,071.7** | 🟢 +75% |
-| Overworld worldgen, 1 thread (cps) | 99.9 | **182.0** | 🟢 +82% |
-| Nether worldgen, 12 threads (cps) | 872.5 | **2,886.4** | 🟢 +231% |
-| End worldgen, 12 threads (cps) | 3,920.2 | **27,636.1** | 🟢 +605% |
-| Join p50, 100 bots (ms) | 4.77 | **2.76** | 🟢 -42% |
-| Join p50, 400 bots (ms) | 9.43 | **10.81** | 🔴 +15% |
-| Terrain+surface (ms/chunk) | 1.47 | **1.64** | 🔴 +11% |
-| Peak RSS, 100 bots, server only (MiB) | 459 | **676** | 🔴 +47% |
-| Peak RSS, 400 bots, server only (MiB) | 703 | **904** | 🔴 +29% |
+| End worldgen, 12T (cps) | 3,919 | **30,232** | 🟢 +671% |
+| Nether worldgen, 12T (cps) | 887 | **2,884** | 🟢 +225% |
+| Overworld worldgen, 1T (cps) | 100 | **183** | 🟢 +82% |
+| Overworld worldgen, 12T (cps) | 600 | **1,073** | 🟢 +79% |
+| Join p50, 100 bots (ms) | 4.32 | **2.92** | 🟢 -32% |
+| Join p99, 100 bots (ms) | 97 | **17.30** | 🟢 -82% |
+| Join p99, 400 bots (ms) | 145 | **124** | 🟢 -14% |
+| Avg tick, 800 bots view 10 (ms) | 8.79 | **8.88** | ⚪ +1% |
+| p99 tick, 800 bots view 10 (ms) | 17.24 | **18.44** | ⚪ +7% |
+| Avg tick, 800 bots view 6 (ms) | 5.32 | **5.40** | ⚪ +2% |
+| Avg tick, 1,000 bots view 2 (ms) | 4.93 | **4.68** | ⚪ -5% |
+| Terrain+surface (µs/chunk) | 1,462 | **1,641** | 🔴 +12% |
+| Join p50, 400 bots (ms) | 3.85 | **9.92** | 🔴 +158% |
+| Server CPU, 100 bots (%) | 31 | **39** | 🔴 +26% |
+| Server CPU, 400 bots (%) | 47 | **56** | 🔴 +19% |
+| Server peak RSS, 100 bots (MiB) | 457 | **656** | 🔴 +44% |
+| Server peak RSS, 400 bots (MiB) | 695 | **877** | 🔴 +26% |
 
-Across the 13 bot scenarios, average tick time improved in **8**, got worse in **3** and stayed within 3% in **2** ([full table](#all-13-bot-scenarios)).
+In short: worldgen is much faster and tick time is unchanged. Server memory and CPU, 400-bot join p50 and terrain generation got worse.
 
-> [!IMPORTANT]
-> The two releases were measured on different days on a shared host with different load, so this is not a paired A/B run.
-> The causes of the slower tick times and higher memory have not been identified yet.
+> [!NOTE]
+> About half of the extra memory was waste in the terrain cache and is fixed on `main` (656 → 567 MiB at 100 bots, 877 → 790 MiB at 400). The published 1.2.20 binaries do not include the fix yet.
+> Tick and CPU figures in the older 1.2.19 report used the previous bot client and cannot be compared with the 1.2.20 report.
 
 ## Pros and cons
 
@@ -96,8 +106,8 @@ Across the 13 bot scenarios, average tick time improved in **8**, got worse in *
 
 | Weakness | Detail |
 |---|---|
-| Heavy-load tick time regressed | 800 bots / view 10: 7.32 → 9.08 ms average, p99 11.73 → 17.89 ms |
-| Memory went up | Server-only peak RSS 459 → 676 MiB (100 bots), 703 → 904 MiB (400 bots) |
+| Memory went up in 1.2.20 | Server peak RSS 457 → 656 MiB at 100 bots; 567 MiB with the fix on `main` |
+| 400-bot join p50 got slower | 3.85 → 9.92 ms (p99 improved); cause not yet known |
 | Worldgen scaling flattens | 5.9× on 12 threads (49% efficiency) |
 | NMS plugins do not run | Plugin coverage is partial, not the whole ecosystem |
 | GUI is Windows only | Linux runs `--headless` |
@@ -146,23 +156,21 @@ Full report: [v1.2.20](docs/perf/v1.2.20/README.md) · raw data: [metrics.json](
 
 ### All 13 bot scenarios
 
-Tick times in ms, `1.2.19 → 1.2.20`. 🟢 better · 🔴 worse · ⚪ within 3%.
-
-| Scenario | Average | Δ | p99 | Δ | Peak RSS MiB | CPU |
-|---|---:|:---:|---:|:---:|---:|---:|
-| 800 bots · view 10 | 7.32 → **9.08** | 🔴 +24% | 11.73 → **17.89** | 🔴 +53% | 974 | 333% |
-| 800 bots · view 6 | 5.56 → **5.77** | 🔴 +4% | 12.05 → **13.09** | 🔴 +9% | 906 | 250% |
-| 400 bots · view 10 | 5.95 → **5.46** | 🟢 -8% | 10.36 → **10.56** | ⚪ +2% | 551 | 136% |
-| 1,000 bots · view 2 | 4.33 → **4.71** | 🔴 +9% | 8.92 → **9.95** | 🔴 +11% | 829 | 275% |
-| 200 bots · view 16 | 4.75 → **4.58** | 🟢 -3% | 9.09 → **8.25** | 🟢 -9% | 455 | 81% |
-| 400 bots · view 6 | 3.72 → **3.29** | 🟢 -12% | 8.00 → **8.44** | 🔴 +5% | 504 | 92% |
-| 800 bots · standing still | 3.21 → **3.27** | ⚪ +2% | 5.30 → **5.93** | 🔴 +12% | 691 | 94% |
-| 400 bots · forceload ×10 | 3.52 → **3.26** | 🟢 -8% | 7.36 → **7.61** | 🔴 +3% | 534 | 93% |
-| 400 bots · view 2 | 1.99 → **1.78** | 🟢 -10% | 4.26 → **4.18** | ⚪ -2% | 365 | 62% |
-| 400 bots · 1 ms join storm | 1.96 → **1.72** | 🟢 -12% | 4.50 → **4.13** | 🟢 -8% | 350 | 64% |
-| 400 bots · superflat | 0.91 → **0.78** | 🟢 -14% | 1.98 → **1.90** | 🟢 -4% | 274 | 47% |
-| 100 bots · view 2 | 0.78 → **0.74** | 🟢 -5% | 2.14 → **1.76** | 🟢 -18% | 175 | 15% |
-| 100 bots · superflat | 0.29 → **0.28** | ⚪ -1% | 0.60 → **0.62** | ⚪ +3% | 136 | 10% |
+| Scenario | Average ms | p99 ms | Peak RSS MiB | CPU |
+|---|---:|---:|---:|---:|
+| 800 bots · view 10 | 9.08 | 17.89 | 974 | 333% |
+| 800 bots · view 6 | 5.77 | 13.09 | 906 | 250% |
+| 400 bots · view 10 | 5.46 | 10.56 | 551 | 136% |
+| 1,000 bots · view 2 | 4.71 | 9.95 | 829 | 275% |
+| 200 bots · view 16 | 4.58 | 8.25 | 455 | 81% |
+| 400 bots · view 6 | 3.29 | 8.44 | 504 | 92% |
+| 800 bots · standing still | 3.27 | 5.93 | 691 | 94% |
+| 400 bots · forceload ×10 | 3.26 | 7.61 | 534 | 93% |
+| 400 bots · view 2 | 1.78 | 4.18 | 365 | 62% |
+| 400 bots · 1 ms join storm | 1.72 | 4.13 | 350 | 64% |
+| 400 bots · superflat | 0.78 | 1.90 | 274 | 47% |
+| 100 bots · view 2 | 0.74 | 1.76 | 175 | 15% |
+| 100 bots · superflat | 0.28 | 0.62 | 136 | 10% |
 
 <details>
 <summary><b>Charts: tick time, join latency, resources, tick stages</b></summary>

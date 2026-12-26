@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chart v1.2.20 against v1.2.19 from both metrics.json files.
+"""Chart v1.2.20 against v1.2.19 from docs/perf/v1.2.20/ab-1.2.19.json.
 
 Each bar is a "times better" ratio: new/old for throughput, old/new for time and memory,
 so a bar to the right of 1.0 is an improvement and one to the left is a regression.
@@ -18,46 +18,13 @@ ROOT = Path(__file__).resolve().parent.parent
 PERF = ROOT / "docs" / "perf"
 
 
-def load(ver: str) -> dict:
-    return json.loads((PERF / ver / "metrics.json").read_text())
-
-
-def rows(old: dict, new: dict) -> list[tuple[str, float, float, bool]]:
-    """(label, old value, new value, higher_is_better)"""
-
-    def scen(m, key):
-        return next(s for s in m["scenarios"] if s["id"].split("-", 1)[1] == key)
-
-    def ext(m, bots):
-        return next(c for c in m["comparison"] if c["server"] == "ferrite" and c["bots"] == bots)
-
-    def gen(m, threads):
-        return next(r for r in m["worldgen"]["scaling"] if r["threads"] == threads)["cps"]
-
-    def dim(m, name):
-        return next(d for d in m["worldgen"]["dimensions"] if d["dimension"] == name)["12"]["cps"]
-
-    out = [
-        ("End worldgen, 12T (cps)", dim(old, "End"), dim(new, "End"), True),
-        ("Nether worldgen, 12T (cps)", dim(old, "Nether"), dim(new, "Nether"), True),
-        ("Overworld worldgen, 1T (cps)", gen(old, 1), gen(new, 1), True),
-        ("Overworld worldgen, 12T (cps)", gen(old, 12), gen(new, 12), True),
-        ("External join p50, 100 bots (ms)", ext(old, 100)["joinP50"], ext(new, 100)["joinP50"], False),
-    ]
-    for key, label in (("fix200v16", "200 bots view 16"), ("fix1000v2", "1,000 bots view 2"), ("fix800v10", "800 bots view 10")):
-        out.append((f"Avg tick, {label} (ms)", scen(old, key)["avgMspt"], scen(new, key)["avgMspt"], False))
-        out.append((f"p99 tick, {label} (ms)", scen(old, key)["p99Mspt"], scen(new, key)["p99Mspt"], False))
-    out += [
-        ("Terrain+surface (µs/chunk)", old["terrain"]["medianUs"], new["terrain"]["medianUs"], False),
-        ("External join p50, 400 bots (ms)", ext(old, 400)["joinP50"], ext(new, 400)["joinP50"], False),
-        ("External peak RSS, 100 bots (MiB)", ext(old, 100)["rssPeakMb"], ext(new, 100)["rssPeakMb"], False),
-        ("External peak RSS, 400 bots (MiB)", ext(old, 400)["rssPeakMb"], ext(new, 400)["rssPeakMb"], False),
-    ]
-    return out
+def load_rows() -> list:
+    """(label, 1.2.19, 1.2.20, higher_is_better) from the interleaved same-host A/B runs."""
+    return json.loads((PERF / "v1.2.20" / "ab-1.2.19.json").read_text())["rows"]
 
 
 def main() -> None:
-    data = rows(load("v1.2.19"), load("v1.2.20"))
+    data = load_rows()
     ratios = [(n / o if up else o / n) for _, o, n, up in data]
     order = sorted(range(len(data)), key=lambda i: ratios[i])
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 11})
@@ -80,7 +47,7 @@ def main() -> None:
         ax.spines[side].set_visible(False)
     ax.tick_params(axis="y", length=0)
     ax.set_title("Ferrite v1.2.19 → v1.2.20: right of 1× is better, left is worse", loc="left", fontsize=14, pad=14)
-    fig.text(0.01, 0.01, "Two sessions on a shared 12-vCPU Xeon 8358 at different host load; not a paired A/B run.", fontsize=9, color="#4b5563")
+    fig.text(0.01, 0.01, "Interleaved runs on one shared 12-vCPU Xeon 8358; same bot client for both versions.", fontsize=9, color="#4b5563")
     fig.tight_layout(rect=(0, 0.03, 1, 1))
     out = PERF / "v1.2.20" / "improvement.png"
     fig.savefig(out)

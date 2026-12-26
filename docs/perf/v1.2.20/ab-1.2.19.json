@@ -1,0 +1,107 @@
+{
+ "note": "Interleaved same-host runs on 2026-12-26; the 1.2.19 server used the 1.2.20 bot client.",
+ "rows": [
+  [
+   "End worldgen, 12T (cps)",
+   3918.8,
+   30232.5,
+   true
+  ],
+  [
+   "Nether worldgen, 12T (cps)",
+   886.6,
+   2884.5,
+   true
+  ],
+  [
+   "Overworld worldgen, 1T (cps)",
+   100.4,
+   183.0,
+   true
+  ],
+  [
+   "Overworld worldgen, 12T (cps)",
+   599.9,
+   1072.9,
+   true
+  ],
+  [
+   "Join p50, 100 bots (ms)",
+   4.32,
+   2.92,
+   false
+  ],
+  [
+   "Join p99, 100 bots (ms)",
+   97.2,
+   17.3,
+   false
+  ],
+  [
+   "Join p99, 400 bots (ms)",
+   144.6,
+   123.8,
+   false
+  ],
+  [
+   "Avg tick, 800 bots view 10 (ms)",
+   8.79,
+   8.88,
+   false
+  ],
+  [
+   "p99 tick, 800 bots view 10 (ms)",
+   17.24,
+   18.44,
+   false
+  ],
+  [
+   "Avg tick, 800 bots view 6 (ms)",
+   5.32,
+   5.4,
+   false
+  ],
+  [
+   "Avg tick, 1,000 bots view 2 (ms)",
+   4.93,
+   4.68,
+   false
+  ],
+  [
+   "Terrain+surface (µs/chunk)",
+   1462.3,
+   1641.3,
+   false
+  ],
+  [
+   "Join p50, 400 bots (ms)",
+   3.85,
+   9.92,
+   false
+  ],
+  [
+   "Server CPU, 100 bots (%)",
+   31,
+   39,
+   false
+  ],
+  [
+   "Server CPU, 400 bots (%)",
+   47,
+   56,
+   false
+  ],
+  [
+   "Server peak RSS, 100 bots (MiB)",
+   457,
+   656,
+   false
+  ],
+  [
+   "Server peak RSS, 400 bots (MiB)",
+   695,
+   877,
+   false
+  ]
+ ]
+}
