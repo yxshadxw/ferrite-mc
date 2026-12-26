@@ -1,0 +1,32 @@
+Ferrite pure-Rust worldgen — detailed measurement
+logical CPUs: 12, seed: 12345, data: vanilla/26.3/generated
+work: full RustGenerator::generate (terrain + structures + decoration), no lighting/serialization
+
+=== Overworld thread scaling (256 chunks x 5 reps) ===
+threads   median cps           min–max   speedup    effic.    p50 ms    p99 ms
+      1         45.4     44.3–45.5         1.00x    100.0%      0.93    319.03
+      2         69.6     69.4–70.1         1.53x     76.6%      1.03    244.67
+      3         86.2     85.8–86.5         1.90x     63.3%      1.23    168.40
+      4        125.9    122.9–127.4        2.77x     69.3%      1.23    329.50
+      5        141.1    139.9–142.2        3.11x     62.2%      1.30    292.79
+      6        153.8    148.9–157.2        3.39x     56.5%      1.54    258.14
+      7        180.2    173.9–184.6        3.97x     56.7%      1.66    288.91
+      8        186.5    180.7–189.2        4.11x     51.4%      1.88    297.88
+      9        193.0    191.1–193.6        4.25x     47.2%      5.12    299.43
+     10        198.2    193.1–199.6        4.37x     43.7%      3.88    312.79
+     11        209.4    199.0–212.0        4.61x     41.9%      8.95    326.54
+     12        211.3    208.3–217.2        4.65x     38.8%     13.36    324.91
+
+=== Dimension throughput (128 chunks x 3 reps) ===
+ dimension threads   median cps           min–max     ms/chunk     p99 ms
+ Overworld       1         29.9     29.7–30.0           33.452     395.64
+ Overworld       4         85.6     84.9–85.8           11.680     334.18
+ Overworld      12        144.7    141.8–150.3           6.910     381.38
+    Nether       1         77.6     70.3–77.8           12.886     162.48
+    Nether       4        232.9    220.3–241.8           4.294     128.38
+    Nether      12        391.2    375.6–391.2           2.556     136.76
+       End       1        475.0    474.2–482.1           2.105      24.73
+       End       4       1421.7   1244.9–1425.8          0.703      23.84
+       End      12       2165.6   2132.1–2192.9          0.462      24.18
+
+CSV: docs/perf/v1.2.22/worldgen-1221-1.csv

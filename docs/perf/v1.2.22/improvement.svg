@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="776" viewBox="0 0 1200 776" role="img" aria-label="Ferrite 1.2.22 against 1.2.21 on the same host">
+<rect x="0.5" y="0.5" width="1199" height="775" rx="6" fill="#ffffff" stroke="#d8dde3"/>
+<text x="32.0" y="46.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="24" font-weight="700" fill="#11161c" text-anchor="start" letter-spacing="-0.4">1.2.21 → 1.2.22</text>
+<text x="32.0" y="72.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#59636f" text-anchor="start">Same host, alternating runs, same bot client. Each row has its own scale.</text>
+<text x="1168.0" y="46.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="400" fill="#59636f" text-anchor="end">1.2.22</text>
+<rect x="1102.4" y="36.0" width="12.0" height="12.0" rx="2" fill="#d9480f"/>
+<text x="1080.4" y="46.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="400" fill="#59636f" text-anchor="end">1.2.21</text>
+<rect x="1014.8" y="36.0" width="12.0" height="12.0" rx="2" fill="#8f99a6"/>
+<line x1="32" y1="96" x2="1168" y2="96" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="124.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Worst tick p99, 100 bots (ms)</text>
+<rect x="360.0" y="106.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="115.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">0.26</text>
+<rect x="360.0" y="124.0" width="498.5" height="10.0" rx="1" fill="#d9480f"/>
+<text x="866.5" y="133.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">0.24</text>
+<text x="1168.0" y="124.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">-8%  noise</text>
+<line x1="32" y1="142" x2="1168" y2="142" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="170.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Join p50, 100 bots (ms)</text>
+<rect x="360.0" y="152.0" width="526.5" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="894.5" y="161.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">2.74</text>
+<rect x="360.0" y="170.0" width="540.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="908.0" y="179.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">2.81</text>
+<text x="1168.0" y="170.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">+3%  noise</text>
+<line x1="32" y1="188" x2="1168" y2="188" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="216.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Join p99, 100 bots (ms)</text>
+<rect x="360.0" y="198.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="207.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">17.3</text>
+<rect x="360.0" y="216.0" width="401.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="769.0" y="225.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">12.9</text>
+<text x="1168.0" y="216.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#0b7a55" text-anchor="end">-26%  better</text>
+<line x1="32" y1="234" x2="1168" y2="234" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="262.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Server peak RSS, 100 bots (MiB)</text>
+<rect x="360.0" y="244.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="253.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">516</text>
+<rect x="360.0" y="262.0" width="533.5" height="10.0" rx="1" fill="#d9480f"/>
+<text x="901.5" y="271.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">510</text>
+<text x="1168.0" y="262.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">-1%  noise</text>
+<line x1="32" y1="280" x2="1168" y2="280" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="308.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Server CPU, 100 bots (%)</text>
+<rect x="360.0" y="290.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="299.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">37.5</text>
+<rect x="360.0" y="308.0" width="496.6" height="10.0" rx="1" fill="#d9480f"/>
+<text x="864.6" y="317.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">34.5</text>
+<text x="1168.0" y="308.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#0b7a55" text-anchor="end">-8%  better</text>
+<line x1="32" y1="326" x2="1168" y2="326" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="354.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Worst tick p99, 400 bots (ms)</text>
+<rect x="360.0" y="336.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="345.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">4.15</text>
+<rect x="360.0" y="354.0" width="295.4" height="10.0" rx="1" fill="#d9480f"/>
+<text x="663.4" y="363.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">2.27</text>
+<text x="1168.0" y="354.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#0b7a55" text-anchor="end">-45%  better</text>
+<line x1="32" y1="372" x2="1168" y2="372" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="400.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Join p50, 400 bots (ms)</text>
+<rect x="360.0" y="382.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="391.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">12.7</text>
+<rect x="360.0" y="400.0" width="239.5" height="10.0" rx="1" fill="#d9480f"/>
+<text x="607.5" y="409.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">5.61</text>
+<text x="1168.0" y="400.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#0b7a55" text-anchor="end">-56%  better</text>
+<line x1="32" y1="418" x2="1168" y2="418" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="446.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Join p99, 400 bots (ms)</text>
+<rect x="360.0" y="428.0" width="420.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="788.0" y="437.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">161</text>
+<rect x="360.0" y="446.0" width="540.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="908.0" y="455.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">207</text>
+<text x="1168.0" y="446.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#b42318" text-anchor="end">+29%  worse</text>
+<line x1="32" y1="464" x2="1168" y2="464" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="492.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Server peak RSS, 400 bots (MiB)</text>
+<rect x="360.0" y="474.0" width="534.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="902.0" y="483.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">688</text>
+<rect x="360.0" y="492.0" width="540.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="908.0" y="501.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">696</text>
+<text x="1168.0" y="492.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">+1%  noise</text>
+<line x1="32" y1="510" x2="1168" y2="510" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="538.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Server CPU, 400 bots (%)</text>
+<rect x="360.0" y="520.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="529.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">53.7</text>
+<rect x="360.0" y="538.0" width="502.8" height="10.0" rx="1" fill="#d9480f"/>
+<text x="870.8" y="547.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">50.0</text>
+<text x="1168.0" y="538.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">-7%  noise</text>
+<line x1="32" y1="556" x2="1168" y2="556" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="584.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Avg tick, 800 bots view 10 (ms)</text>
+<rect x="360.0" y="566.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="575.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">8.87</text>
+<rect x="360.0" y="584.0" width="532.1" height="10.0" rx="1" fill="#d9480f"/>
+<text x="900.1" y="593.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">8.74</text>
+<text x="1168.0" y="584.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">-1%  noise</text>
+<line x1="32" y1="602" x2="1168" y2="602" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="630.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">p99 tick, 800 bots view 10 (ms)</text>
+<rect x="360.0" y="612.0" width="540.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="908.0" y="621.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">17.7</text>
+<rect x="360.0" y="630.0" width="534.4" height="10.0" rx="1" fill="#d9480f"/>
+<text x="902.4" y="639.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">17.5</text>
+<text x="1168.0" y="630.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#59636f" text-anchor="end">-1%  noise</text>
+<line x1="32" y1="648" x2="1168" y2="648" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="676.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld worldgen, 1 thread (chunks/s)</text>
+<rect x="360.0" y="658.0" width="455.7" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="823.7" y="667.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">45.4</text>
+<rect x="360.0" y="676.0" width="540.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="908.0" y="685.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">53.8</text>
+<text x="1168.0" y="676.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#0b7a55" text-anchor="end">+19%  better</text>
+<line x1="32" y1="694" x2="1168" y2="694" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="722.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld worldgen, 12 threads (chunks/s)</text>
+<rect x="360.0" y="704.0" width="453.3" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="821.3" y="713.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">211</text>
+<rect x="360.0" y="722.0" width="540.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="908.0" y="731.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">252</text>
+<text x="1168.0" y="722.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="14" font-weight="700" fill="#0b7a55" text-anchor="end">+19%  better</text>
+</svg>

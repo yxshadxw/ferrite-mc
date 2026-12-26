@@ -1,8 +1,7 @@
-> **Latest full report: [`v1.2.20/README.md`](v1.2.20/README.md) (2026-12-26).** All v1.2.20
-> bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix (800/view 10: 9.08 ms avg / 17.89 ms p99, 973.8 MiB peak RSS; 1,000/view 2: 4.71 ms / 9.95 ms / 829 MiB; join p99 9.3 ms and 7.5 ms), worldgen 1–12T & dimensions (182.0 → 1071.7 cps; Nether 2,886.4, End 27,636.1), terrain 1.637 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`.
-> Terrain hash `33a9ff429848d85d` and `worldgen_hash` md5 `d6066ba9b363437855e3f96cc4832be3` changed on purpose (vanilla block parity).
+> **Latest full report: [`v1.2.22/README.md`](v1.2.22/README.md) (2026-12-26).** Bot matrix and external comparison for 1.2.21 and 1.2.22 in alternating runs, and worldgen with an empty generator per repetition.
+> Worldgen figures in earlier reports mostly measured cached chunks and are not comparable.
 >
-> **Archives (reference links only):** [`v1.2.19`](v1.2.19/README.md), [`v1.2.18`](v1.2.18/README.md),
+> **Archives (reference links only):** [`v1.2.20`](v1.2.20/README.md), [`v1.2.19`](v1.2.19/README.md), [`v1.2.18`](v1.2.18/README.md),
 > [`v1.2.17`](v1.2.17/README.md), [`v1.2.16`](v1.2.16/README.md),
 > [`v1.2.15`](v1.2.15/README.md),
 > [`v1.2.14`](v1.2.14/README.md), [`v1.2.13`](v1.2.13/README.md), [`v1.2.12`](v1.2.12/README.md),

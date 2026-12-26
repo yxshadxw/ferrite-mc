@@ -3,10 +3,11 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
+  <a href="release-notes-v1.2.22.md"><b>v1.2.22 release notes</b></a> ·
   <a href="release-notes-v1.2.21.md"><b>v1.2.21 release notes</b></a> ·
   <a href="release-notes-v1.2.20.md"><b>v1.2.20 release notes</b></a> ·
   <a href="release-notes-v1.2.19.md"><b>v1.2.19 release notes</b></a> ·
-  <a href="perf/v1.2.20/README.md"><b>v1.2.20 performance report</b></a> ·
+  <a href="perf/v1.2.22/README.md"><b>v1.2.22 performance report</b></a> ·
   <a href="release-notes-v1.2.18.md"><b>v1.2.18 release notes</b></a> ·
   <a href="perf/v1.2.18/README.md"><b>v1.2.18 perf note</b></a> ·
   <a href="release-notes-v1.2.17.md"><b>v1.2.17 release notes</b></a> ·
@@ -26,12 +27,11 @@
 
 # Documentation map
 
-Current as of **2026-12-26 (`v1.2.20`; latest full benchmark matrix is `v1.2.20`)**.
+Current as of **2026-12-26 (`v1.2.22`; latest full benchmark matrix is `v1.2.22`)**.
 
-Start with the [v1.2.20 release notes](release-notes-v1.2.20.md) for the latest parity and
-performance release and the [v1.2.20 performance report](perf/v1.2.20/README.md) for the latest full measured matrix
-(13 bot scenarios, 1–12-thread worldgen and all dimensions, terrain hash, and same-host
-100/400-bot comparison against Paper, Folia, Purpur and Leaf). Earlier reports are archives;
+Start with the [v1.2.22 release notes](release-notes-v1.2.22.md) and the [v1.2.22 performance report](perf/v1.2.22/README.md). The older entries below describe their own releases.
+
+Earlier reports are archives;
 use the tables below to find the document for a task. The only open work queue is
 [`BACKLOG.md`](BACKLOG.md).
 

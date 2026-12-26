@@ -1,62 +1,166 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-label="Ferrite — a Minecraft server written in Rust">
-  <defs>
-    <radialGradient id="glow" cx="84%" cy="6%" r="70%">
-      <stop offset="0%" stop-color="#e11d48" stop-opacity="0.26"/>
-      <stop offset="55%" stop-color="#e11d48" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#e11d48" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="cool" cx="6%" cy="112%" r="60%">
-      <stop offset="0%" stop-color="#6366f1" stop-opacity="0.10"/>
-      <stop offset="100%" stop-color="#6366f1" stop-opacity="0"/>
-    </radialGradient>
-    <clipPath id="frame"><rect x="0.5" y="0.5" width="1199" height="339" rx="24"/></clipPath>
-  </defs>
-
-  <rect x="0.5" y="0.5" width="1199" height="339" rx="24" fill="#0a0a0b" stroke="#24242b"/>
-  <g clip-path="url(#frame)">
-    <rect width="1200" height="340" fill="url(#glow)"/>
-    <rect width="1200" height="340" fill="url(#cool)"/>
-  </g>
-  <rect x="72" y="52" width="1056" height="1" fill="#1a1a1e"/>
-
-  <!-- Brand -->
-  <rect x="72" y="72" width="30" height="30" rx="9" fill="#f4f4f5"/>
-  <path d="M80.5 79h14v3.9h-9.3v2.9h7.5v3.9h-7.5V94h-4.7z" fill="#0a0a0b"/>
-  <text x="116" y="93" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="11.5" font-weight="700" letter-spacing="4.2" fill="#8b8b94">FERRITE</text>
-  <text x="1128" y="93" text-anchor="end" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-        font-size="10.5" letter-spacing="1.4" fill="#6e6e77">MINECRAFT 26.3 · PROTOCOL 777</text>
-
-  <!-- Headline -->
-  <text x="70" y="190" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="58" font-weight="700" letter-spacing="-2.2" fill="#f4f4f5">A Minecraft server</text>
-  <text x="70" y="252" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="58" font-weight="700" letter-spacing="-2.2" fill="#f4f4f5">written in <tspan fill="#fb7185">Rust</tspan>.</text>
-  <text x="72" y="288" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
-        font-size="15" fill="#8b8b94">Folia-style region threading · native protocol · vanilla-true worldgen · v1.2.14</text>
-
-  <!-- Spec block -->
-  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
-    <text x="842" y="132" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#7a7a85">REGIONS</text>
-    <text x="842" y="152" font-size="13" fill="#d8d8dd">Folia-style, in parallel</text>
-    <rect x="842" y="166" width="286" height="1" fill="#1f1f25"/>
-
-    <text x="842" y="190" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#7a7a85">STORAGE</text>
-    <text x="842" y="210" font-size="13" fill="#d8d8dd">.fworld v4 zstd · Anvil</text>
-    <rect x="842" y="224" width="286" height="1" fill="#1f1f25"/>
-
-    <text x="842" y="248" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-          font-size="9" letter-spacing="1.6" fill="#7a7a85">v1.2.14</text>
-    <text x="842" y="268" font-size="13" fill="#d8d8dd">10.64 ms @ 800 bots · pure Rust</text>
-  </g>
-
-  <!-- Footer -->
-  <rect x="72" y="306" width="1056" height="1" fill="#1a1a1e"/>
-  <text x="72" y="329" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-        font-size="10" letter-spacing="0.6" fill="#6e6e77">90/90 MOBS   ·   52/52 STRUCTURES   ·   94/94 COMMANDS   ·   161/161 ENTITIES</text>
-  <text x="1128" y="329" text-anchor="end" font-family="ui-monospace, 'Cascadia Mono', Consolas, monospace"
-        font-size="10" letter-spacing="0.6" fill="#6e6e77">GPL-3.0-OR-LATER</text>
-
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="380" viewBox="0 0 1200 380" role="img" aria-label="Ferrite, a Minecraft Java 26.3 server written in Rust that ticks regions in parallel">
+<rect x="0.5" y="0.5" width="1199" height="379" rx="6" fill="#ffffff" stroke="#d8dde3"/>
+<text x="48.0" y="74.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="13" font-weight="700" fill="#d9480f" text-anchor="start" letter-spacing="5">FERRITE</text>
+<text x="45.0" y="152.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="56" font-weight="750" fill="#11161c" text-anchor="start" letter-spacing="-2">A Minecraft server,</text>
+<text x="45.0" y="214.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="56" font-weight="750" fill="#11161c" text-anchor="start" letter-spacing="-2">ticked in parallel.</text>
+<text x="48.0" y="256.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="16" font-weight="400" fill="#59636f" text-anchor="start">Written from scratch in Rust. Vanilla data comes from your own 26.3 server jar.</text>
+<rect x="48.0" y="292.0" width="174.1" height="32.0" rx="3" fill="#f4f6f8" stroke="#d8dde3"/>
+<text x="135.1" y="313.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="13" font-weight="400" fill="#11161c" text-anchor="middle">Minecraft Java 26.3</text>
+<rect x="232.1" y="292.0" width="118.8" height="32.0" rx="3" fill="#f4f6f8" stroke="#d8dde3"/>
+<text x="291.5" y="313.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="13" font-weight="400" fill="#11161c" text-anchor="middle">protocol 777</text>
+<rect x="360.9" y="292.0" width="150.4" height="32.0" rx="3" fill="#f4f6f8" stroke="#d8dde3"/>
+<text x="436.1" y="313.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="13" font-weight="400" fill="#11161c" text-anchor="middle">region threading</text>
+<rect x="521.3" y="292.0" width="126.7" height="32.0" rx="3" fill="#f4f6f8" stroke="#d8dde3"/>
+<text x="584.6" y="313.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="13" font-weight="400" fill="#11161c" text-anchor="middle">Paper plugins</text>
+<rect x="792.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="840.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="864.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="888.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="912.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="984.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1008.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1032.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1056.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1080.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1104.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1128.0" y="50.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="792.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="840.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="864.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="888.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="912.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="936.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="984.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1008.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1032.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1056.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1080.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1104.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1128.0" y="74.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="792.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="840.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="864.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="888.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="912.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="936.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="960.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="984.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1008.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1032.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1056.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1080.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1104.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1128.0" y="98.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="792.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="840.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="864.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="888.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="912.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="936.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="984.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1008.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1032.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1056.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1080.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#1f6f8b"/>
+<rect x="1104.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1128.0" y="122.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="792.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="840.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="864.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="888.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#d9480f"/>
+<rect x="912.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="984.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1008.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1032.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1056.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1080.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1104.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1128.0" y="146.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="792.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="840.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="864.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="888.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="912.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="984.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1008.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1032.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1056.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1080.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1104.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1128.0" y="170.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="792.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="840.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="864.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="888.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="912.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="960.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="984.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1008.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1032.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1056.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1080.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1104.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1128.0" y="194.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="792.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="840.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="864.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="888.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="912.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="960.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="984.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1008.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1032.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1056.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1080.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1104.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="1128.0" y="218.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="792.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="816.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="840.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="864.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="888.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="912.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="984.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1008.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#2f2f36"/>
+<rect x="1032.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1056.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1080.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="1104.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="1128.0" y="242.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="792.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="816.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="840.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="864.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#b7791f"/>
+<rect x="888.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="912.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="936.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="960.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="984.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1008.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1032.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1056.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<rect x="1080.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="1104.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#7a8794"/>
+<rect x="1128.0" y="266.0" width="21.0" height="21.0" rx="2" fill="#f4f6f8"/>
+<text x="792.0" y="322.0" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#59636f" text-anchor="start">each colour is a region with its own tick</text>
 </svg>

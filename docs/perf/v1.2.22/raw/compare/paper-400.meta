@@ -1,0 +1,10 @@
+server=paper
+bots=400
+status=ok
+boot_s=10.10
+wall_s=64.53
+ticks_before=4213
+ticks_after=33118
+clk_tck=100
+rss_peak_kb=2305844
+load=4.89

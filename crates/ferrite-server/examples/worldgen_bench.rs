@@ -129,6 +129,21 @@ fn run_trial(
     (started.elapsed().as_secs_f64() * 1e3, timings)
 }
 
+/// A generator with nothing cached but its lazy tables. Every trial takes a new one, or a
+/// repetition would time reading back the chunks of the one before instead of generating them.
+fn fresh_generator(registry: &Arc<RuntimeRegistry>, vanilla: &Path) -> RustGenerator {
+    let generator = RustGenerator::with_vanilla_data(12345, Arc::clone(registry), vanilla);
+    // Warm lazy tables and the per-thread evaluation cache away from the measured area.
+    for i in 0..8 {
+        std::hint::black_box(
+            generator
+                .generate(Dimension::Overworld, 1000 + i, 1000)
+                .unwrap(),
+        );
+    }
+    generator
+}
+
 fn measure(
     generator: &RustGenerator,
     section: &'static str,
@@ -160,7 +175,6 @@ fn measure(
 fn main() {
     let vanilla = Path::new("vanilla/26.3/generated");
     let registry = Arc::new(RuntimeRegistry::load(vanilla).unwrap());
-    let generator = RustGenerator::with_vanilla_data(12345, Arc::clone(&registry), vanilla);
 
     let csv_path = std::env::args()
         .nth(1)
@@ -182,15 +196,6 @@ fn main() {
         "work: full RustGenerator::generate (terrain + structures + decoration), no lighting/serialization"
     );
 
-    // Warm lazy tables and the per-thread evaluation cache away from the measured area.
-    for i in 0..8 {
-        std::hint::black_box(
-            generator
-                .generate(Dimension::Overworld, 1000 + i, 1000)
-                .unwrap(),
-        );
-    }
-
     let scaling_coords = chunk_grid(SCALING_CHUNKS, 16, 0);
     println!(
         "\n=== Overworld thread scaling ({} chunks x {} reps) ===",
@@ -208,7 +213,7 @@ fn main() {
         let mut p99_runs = Vec::with_capacity(SCALING_REPS);
         for rep in 0..SCALING_REPS {
             let trial = measure(
-                &generator,
+                &fresh_generator(&registry, vanilla),
                 "scaling",
                 Dimension::Overworld,
                 "Overworld",
@@ -255,7 +260,7 @@ fn main() {
             let mut p99_runs = Vec::with_capacity(DIM_REPS);
             for rep in 0..DIM_REPS {
                 let trial = measure(
-                    &generator,
+                    &fresh_generator(&registry, vanilla),
                     "dimension",
                     dimension,
                     dim_name,

@@ -1,0 +1,3 @@
+WALKING
+external bot join time: n=100, p50=2.964 ms, p90=8.656 ms, p99=22.474 ms, max=23.354 ms
+DONE: bots=100, elapsed_s=40.5, throughput=5.01 MiB/s (51.3 KiB/s per bot)

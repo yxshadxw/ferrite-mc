@@ -1,0 +1,10 @@
+server=leaf
+bots=100
+status=ok
+boot_s=11.10
+wall_s=42.85
+ticks_before=4492
+ticks_after=15853
+clk_tck=100
+rss_peak_kb=1654956
+load=2.76
