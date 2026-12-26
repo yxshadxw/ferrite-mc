@@ -237,7 +237,7 @@ impl TemperatureModel {
 }
 
 /// Fast biome membership test: O(1) bitmask for standard biome IDs `< 128`, with Vec fallback.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BiomeSet {
     mask_lo: u64,
     mask_hi: u64,
@@ -418,6 +418,11 @@ pub trait SurfaceEnv {
     fn vein_density(&mut self, _vein: usize, _x: i32, _y: i32, _z: i32) -> f32 {
         0.0
     }
+    /// [`Self::vein_density`] of a block column from the bottom of the world up, when the whole
+    /// column is known. Heights past its end have to be asked for alone.
+    fn vein_density_column(&mut self, _vein: usize, _x: i32, _z: i32) -> Option<&[f32]> {
+        None
+    }
     fn vein_richness(&mut self, _vein: usize, _x: i32, _y: i32, _z: i32) -> f32 {
         0.0
     }
@@ -511,6 +516,32 @@ enum BelowFast {
         /// Whether any vein has a vein index >= 64, which has no mask bit.
         has_wide_vein: bool,
     },
+}
+
+/// How the heights of a [`BelowGroup`] are handled.
+enum BelowKind<'a> {
+    /// The rule program runs for each block, right in its column.
+    Program,
+    /// One block replaces everything solid.
+    Block,
+    /// Ore veins and a default block, unless the biome is in the set.
+    Tail(Option<&'a BiomeSet>),
+}
+
+/// Heights below the preliminary surface, in one layer of biome cells, that are handled alike:
+/// `below_y[rows]`, from the highest.
+struct BelowGroup<'a> {
+    kind: BelowKind<'a>,
+    rows: std::ops::Range<usize>,
+    /// The 5x5 biome cells asked for so far, and those of them the biome rule cannot reach.
+    asked: u32,
+    open: u32,
+}
+
+/// The 5x5 biome cell of a chunk's block column, as a bit.
+#[inline]
+fn cell_bit(lx: usize, lz: usize) -> u32 {
+    1 << (((lz + 2) >> 2) * 5 + ((lx + 2) >> 2))
 }
 
 fn flatten_sequence<'a>(rule: &'a Rule, out: &mut Vec<&'a Rule>) {
@@ -1916,6 +1947,8 @@ impl MaterialSystem {
         } else {
             &[]
         };
+        let mut below_groups = self.below_groups(below_y);
+        let mut below_highs = [i16::MIN; 256];
         let z_coords: [f64; 16] = std::array::from_fn(|lz| f64::from(base_z + lz as i32));
         for lx in 0..16usize {
             let wx = base_x + lx as i32;
@@ -2120,96 +2153,68 @@ impl MaterialSystem {
                 let below_high = top.min(split_y - 1);
                 if below_high >= min_y {
                     if self.rule_below_context_free {
-                        for &y in below_y {
-                            if y > below_high {
-                                continue;
-                            }
-                            // SAFETY: `y` is inside `min_y..=max_y`.
-                            let idx = index(y, col);
-                            let old = unsafe { *chunk.blocks.get_unchecked(idx) };
-                            if old == air || is_fluid(old) {
-                                continue;
-                            }
-                            let off = y.wrapping_sub(self.rule_y_base) as u32 as usize;
-                            if off < self.below_fast_by_y.len()
-                                && let Some(fast) = self.below_fast_by_y.get(off)
-                            {
-                                match fast {
-                                    BelowFast::Block(state) => {
-                                        chunk.blocks[idx] = *state;
-                                        continue;
-                                    }
-                                    BelowFast::VeinsTail {
-                                        veins,
-                                        biome,
-                                        default,
-                                        has_wide_vein,
-                                    } => {
-                                        if biome.is_some() {
-                                            let py = (y - 2) >> 2;
-                                            if py != biome_cell_py {
-                                                biome_cell_py = py;
-                                                cell_uniform_biome =
-                                                    ctx.cached_uniform_biome(wx, y, wz);
-                                            }
-                                        }
-                                        let biome_rules_out = match (biome, cell_uniform_biome) {
-                                            (Some(set), Some(b)) => !set.contains(b),
-                                            (Some(set), None) => {
-                                                // No corner of the cell is in `set`, so the fuzzy biome
-                                                // cannot match and the biome-gated branch is dead for
-                                                // all blocks below the preliminary surface.
-                                                let px = (wx - 2) >> 2;
-                                                let py = (y - 2) >> 2;
-                                                let pz = (wz - 2) >> 2;
-                                                !ctx.env.biome_cell_may_match(px, py, pz, set)
-                                            }
-                                            (None, _) => true,
-                                        };
-                                        if biome_rules_out {
-                                            let mask = vein_masks[(y - min_y) as usize];
-                                            let mut state = default.unwrap_or(old);
-                                            let mut changed = default.is_some();
-                                            if mask != 0 || *has_wide_vein {
-                                                ctx.x = wx;
-                                                ctx.z = wz;
-                                                ctx.y = y;
-                                                for vein in veins.iter() {
-                                                    if (!mask & vein.bit) != 0 {
-                                                        continue;
-                                                    }
-                                                    if let Some(found) = ctx.apply_vein(vein) {
-                                                        state = found;
-                                                        changed = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if changed && state != old {
-                                                chunk.blocks[idx] = state;
-                                            }
+                        below_highs[col] = below_high as i16;
+                        for group in &mut below_groups {
+                            let rows = &below_y[group.rows.clone()];
+                            let solid = |chunk: &ChunkColumns<'_>, y: i32| {
+                                let old = chunk.blocks[index(y, col)];
+                                y <= below_high && old != air && !is_fluid(old)
+                            };
+                            match &group.kind {
+                                BelowKind::Block | BelowKind::Tail(None) => continue,
+                                BelowKind::Tail(Some(set)) => {
+                                    let cell = cell_bit(lx, lz);
+                                    if group.asked & cell == 0 {
+                                        if !rows.iter().any(|&y| solid(chunk, y)) {
                                             continue;
                                         }
+                                        group.asked |= cell;
+                                        let y = rows[0];
+                                        let rules_out = match ctx.cached_uniform_biome(wx, y, wz) {
+                                            Some(biome) => !set.contains(biome),
+                                            // No corner of the cell is in `set`, so the fuzzy
+                                            // biome cannot match and the biome-gated branch is
+                                            // dead for all of its blocks.
+                                            None => !ctx.env.biome_cell_may_match(
+                                                (wx - 2) >> 2,
+                                                (y - 2) >> 2,
+                                                (wz - 2) >> 2,
+                                                set,
+                                            ),
+                                        };
+                                        if rules_out {
+                                            group.open |= cell;
+                                        }
                                     }
-                                    BelowFast::Bytecode => {}
+                                    if group.open & cell != 0 {
+                                        continue;
+                                    }
                                 }
+                                BelowKind::Program => {}
                             }
-                            ctx.y = y;
-                            ctx.vein_active = vein_masks[(y - min_y) as usize];
-                            let py = (y - 2) >> 2;
-                            if py != biome_cell_py {
-                                biome_cell_py = py;
-                                cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
-                            }
-                            ctx.biome = cell_uniform_biome;
-                            if let Some(state) = ctx.apply(program_at(
-                                self.rule_y_base,
-                                &self.rule_below_by_y,
-                                &self.rule_below_program,
-                                y,
-                            )) && state != old
-                            {
-                                chunk.blocks[idx] = state;
+                            for &y in rows {
+                                if !solid(chunk, y) {
+                                    continue;
+                                }
+                                let idx = index(y, col);
+                                let old = chunk.blocks[idx];
+                                ctx.y = y;
+                                ctx.vein_active = vein_masks[(y - min_y) as usize];
+                                let py = (y - 2) >> 2;
+                                if py != biome_cell_py {
+                                    biome_cell_py = py;
+                                    cell_uniform_biome = ctx.cached_uniform_biome(wx, y, wz);
+                                }
+                                ctx.biome = cell_uniform_biome;
+                                if let Some(state) = ctx.apply(program_at(
+                                    self.rule_y_base,
+                                    &self.rule_below_by_y,
+                                    &self.rule_below_program,
+                                    y,
+                                )) && state != old
+                                {
+                                    chunk.blocks[idx] = state;
+                                }
                             }
                         }
                     } else {
@@ -2297,7 +2302,174 @@ impl MaterialSystem {
                 }
             }
         }
+        self.fill_below(
+            &mut ctx,
+            chunk,
+            below_y,
+            &below_groups,
+            &below_highs,
+            vein_masks,
+        );
         heights
+    }
+
+    /// Splits `below_y` where the biome cell layer or the way to handle the heights changes.
+    fn below_groups(&self, below_y: &[i32]) -> Vec<BelowGroup<'_>> {
+        let is_solid = |state: u16| {
+            state != self.states.air && state != self.states.water && state != self.states.lava
+        };
+        let mut groups: Vec<BelowGroup<'_>> = Vec::with_capacity(below_y.len());
+        for (row, &y) in below_y.iter().enumerate() {
+            let kind = match self.below_fast(y) {
+                Some(BelowFast::Block(_)) => BelowKind::Block,
+                // The veins look for solid blocks after the default filled them in.
+                Some(BelowFast::VeinsTail { biome, default, .. })
+                    if default.is_none_or(is_solid) =>
+                {
+                    BelowKind::Tail(biome.as_ref())
+                }
+                _ => BelowKind::Program,
+            };
+            if let Some(last) = groups.last_mut()
+                && (below_y[last.rows.start] - 2) >> 2 == (y - 2) >> 2
+                && match (&last.kind, &kind) {
+                    (BelowKind::Program, BelowKind::Program)
+                    | (BelowKind::Block, BelowKind::Block) => true,
+                    (BelowKind::Tail(a), BelowKind::Tail(b)) => a == b,
+                    _ => false,
+                }
+            {
+                last.rows.end = row + 1;
+                continue;
+            }
+            groups.push(BelowGroup {
+                kind,
+                rows: row..row + 1,
+                asked: 0,
+                open: 0,
+            });
+        }
+        groups
+    }
+
+    #[inline]
+    fn below_fast(&self, y: i32) -> Option<&BelowFast> {
+        self.below_fast_by_y
+            .get(y.wrapping_sub(self.rule_y_base) as u32 as usize)
+    }
+
+    /// The part of the below-surface rules that needs no column context: whole layers of
+    /// default blocks, then the ore veins. `highs` holds the highest such block of each column.
+    fn fill_below<E: SurfaceEnv + ?Sized>(
+        &self,
+        ctx: &mut Ctx<'_, E>,
+        chunk: &mut ChunkColumns<'_>,
+        below_y: &[i32],
+        groups: &[BelowGroup<'_>],
+        highs: &[i16; 256],
+        vein_masks: &[u64],
+    ) {
+        let min_y = chunk.min_y;
+        let (air, water, lava) = (self.states.air, self.states.water, self.states.lava);
+        let top = i32::from(highs.iter().copied().max().unwrap_or(i16::MIN));
+        // The heights to look for veins at. A vein without a mask bit may be at any of them.
+        let mut vein_rows: Vec<(i32, &[OreVein], &BelowGroup<'_>)> = Vec::new();
+        let mut some_wide = false;
+        for group in groups {
+            let mut open = [0u16; 256];
+            match group.kind {
+                BelowKind::Program => continue,
+                BelowKind::Tail(Some(_)) => {
+                    if group.open == 0 {
+                        continue;
+                    }
+                    for (col, open) in open.iter_mut().enumerate() {
+                        if group.open & cell_bit(col & 15, col >> 4) != 0 {
+                            *open = u16::MAX;
+                        }
+                    }
+                }
+                BelowKind::Block | BelowKind::Tail(None) => open = [u16::MAX; 256],
+            }
+            for &y in &below_y[group.rows.clone()] {
+                if y > top {
+                    continue;
+                }
+                let fill = match self.below_fast(y) {
+                    Some(BelowFast::Block(state)) => Some(*state),
+                    Some(BelowFast::VeinsTail {
+                        veins,
+                        default,
+                        has_wide_vein,
+                        ..
+                    }) => {
+                        if *has_wide_vein || vein_masks[(y - min_y) as usize] != 0 {
+                            some_wide |= *has_wide_vein;
+                            vein_rows.push((y, veins, group));
+                        }
+                        *default
+                    }
+                    _ => None,
+                };
+                if let Some(state) = fill {
+                    let base = (y - min_y) as usize * 256;
+                    let row: &mut [u16; 256] = (&mut chunk.blocks[base..base + 256])
+                        .try_into()
+                        .expect("a layer is 256 blocks");
+                    let y = y as i16;
+                    for col in 0..256 {
+                        let old = row[col];
+                        let solid = (old != air) & (old != water) & (old != lava);
+                        let replace = solid & (highs[col] >= y) & (open[col] != 0);
+                        row[col] = if replace { state } else { old };
+                    }
+                }
+            }
+        }
+        if vein_rows.is_empty() {
+            return;
+        }
+        let mut candidates = vec![false; vein_rows.len()];
+        for (col, &high) in highs.iter().enumerate() {
+            let (lx, lz) = (col & 15, col >> 4);
+            let (wx, wz) = (
+                chunk.chunk_x * 16 + lx as i32,
+                chunk.chunk_z * 16 + lz as i32,
+            );
+            candidates.fill(some_wide);
+            for vein in &self.rule.veins {
+                let bit = if vein.vein < 64 { 1u64 << vein.vein } else { 0 };
+                match ctx.env.vein_density_column(vein.vein, wx, wz) {
+                    Some(column) => {
+                        for (candidate, &(y, ..)) in candidates.iter_mut().zip(&vein_rows) {
+                            let rel = (y - min_y) as usize;
+                            *candidate |= vein_masks[rel] & bit != 0
+                                && column.get(rel).is_none_or(|&density| density > 0.0);
+                        }
+                    }
+                    None => candidates.fill(true),
+                }
+            }
+            for (_, &(y, veins, group)) in candidates.iter().zip(&vein_rows).filter(|(at, _)| **at)
+            {
+                let idx = (y - min_y) as usize * 256 + col;
+                let old = chunk.blocks[idx];
+                let closed = matches!(group.kind, BelowKind::Tail(Some(_)))
+                    && group.open & cell_bit(lx, lz) == 0;
+                if y > i32::from(high) || closed || old == air || old == water || old == lava {
+                    continue;
+                }
+                (ctx.x, ctx.y, ctx.z) = (wx, y, wz);
+                let mask = vein_masks[(y - min_y) as usize];
+                let found = veins
+                    .iter()
+                    .filter(|vein| !mask & vein.bit == 0)
+                    .find_map(|vein| ctx.apply_vein(vein));
+                if let Some(state) = found {
+                    chunk.blocks[idx] = state;
+                }
+            }
+        }
     }
 
     fn new_ctx<'a, E: SurfaceEnv + ?Sized>(

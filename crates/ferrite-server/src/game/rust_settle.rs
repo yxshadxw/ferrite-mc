@@ -91,8 +91,8 @@ pub(super) fn blocks_seen_from(
         let decoration = generator.decoration(dimension, origin);
         let filled = blocks.len().max(decoration.filled(origin, chunk));
         blocks.resize(filled, generator.deco.air as u16);
-        for &(at, state) in decoration.writes_to(origin, chunk) {
-            blocks[at as usize] = state;
+        for write in decoration.writes_to(origin, chunk) {
+            blocks[write.at()] = write.state();
         }
     }
     blocks

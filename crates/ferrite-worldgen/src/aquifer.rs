@@ -40,6 +40,9 @@ pub struct AquiferConfig {
     pub id: u64,
 }
 
+/// How many surface levels a thread keeps, enough for the chunks around the ones it works on.
+const SURFACE_LEVELS_LEN: usize = 1 << 15;
+
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
@@ -339,7 +342,7 @@ impl<'a> Aquifer<'a> {
         let level = self.sample(Which::Surface, qx, 0, qz).floor() as i32;
         SURFACE_LEVELS.with(|c| {
             let mut map = c.borrow_mut();
-            if map.len() > 1 << 20 {
+            if map.len() >= SURFACE_LEVELS_LEN {
                 map.clear();
             }
             map.insert(key, level);

@@ -355,6 +355,8 @@ struct CornerColumnSlot {
     wx: i32,
     wz: i32,
     len: u16,
+    /// How many values are known; the column is open above them.
+    known: u16,
     values: [f32; CORNER_COLUMN_MAX_Y],
 }
 
@@ -363,6 +365,7 @@ const EMPTY_CORNER_COLUMN_SLOT: CornerColumnSlot = CornerColumnSlot {
     wx: 0,
     wz: 0,
     len: 0,
+    known: 0,
     values: [0.0; CORNER_COLUMN_MAX_Y],
 };
 
@@ -387,7 +390,7 @@ fn corner_column_lookup(
     wx: i32,
     wz: i32,
     len: u16,
-) -> Option<[f32; CORNER_COLUMN_MAX_Y]> {
+) -> Option<([f32; CORNER_COLUMN_MAX_Y], usize)> {
     if generator_id == 0 {
         return None;
     }
@@ -398,11 +401,18 @@ fn corner_column_lookup(
         }
         let slot = &cache[corner_column_index(generator_id, wx, wz)];
         (slot.generator_id == generator_id && slot.wx == wx && slot.wz == wz && slot.len == len)
-            .then_some(slot.values)
+            .then_some((slot.values, usize::from(slot.known)))
     })
 }
 
-fn corner_column_store(generator_id: u64, wx: i32, wz: i32, len: u16, values: &[f32]) {
+fn corner_column_store(
+    generator_id: u64,
+    wx: i32,
+    wz: i32,
+    len: u16,
+    known: usize,
+    values: &[f32],
+) {
     if generator_id == 0 || values.len() > CORNER_COLUMN_MAX_Y {
         return;
     }
@@ -416,6 +426,7 @@ fn corner_column_store(generator_id: u64, wx: i32, wz: i32, len: u16, values: &[
         slot.wx = wx;
         slot.wz = wz;
         slot.len = len;
+        slot.known = known as u16;
         slot.values[..values.len()].copy_from_slice(values);
     });
 }
@@ -453,6 +464,8 @@ struct GenSurfaceEnv<'a> {
     biomes_grid: Vec<u32>,
     /// Flat `6 x 6` per-quart-column 2D climate cache.
     columns_grid: [Option<SurfaceColumn>; 36],
+    /// Per column of `columns_grid`: `BiomeSource::on_surface_edge`, once a cell asked for it.
+    edges_grid: [Option<bool>; 36],
     /// Fallback maps for any out-of-range quart coordinates.
     biomes_extra: std::collections::HashMap<(i32, i32, i32), u32>,
     columns_extra: std::collections::HashMap<(i32, i32), QuartColumn>,
@@ -764,10 +777,16 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
                 self.cache,
                 base_2d,
             );
+            let edge = col_zero.is_some()
+                && if in_grid {
+                    *self.edges_grid[dz as usize * 6 + dx as usize]
+                        .get_or_insert_with(|| settings.biome_source.on_surface_edge(base_2d))
+                } else {
+                    settings.biome_source.on_surface_edge(base_2d)
+                };
             match col_zero {
                 Some((zero_biome, zero_dist))
-                    if settings.biome_source.may_tie(target, zero_biome, zero_dist)
-                        || settings.biome_source.on_surface_edge(base_2d) =>
+                    if edge || settings.biome_source.may_tie(target, zero_biome, zero_dist) =>
                 {
                     self.tied_neighbor_biome(quart_x, quart_y, quart_z)
                 }
@@ -856,6 +875,23 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
             return 0.0;
         };
         crate::ore_vein::sample_block(&mut self.veins, &mut ctx, &functions.density, x, y, z)
+    }
+
+    fn vein_density_column(&mut self, vein: usize, x: i32, z: i32) -> Option<&[f32]> {
+        let min_y = self.generator.settings.min_y;
+        // The first call builds the table of a vein that has one. With another fallback the
+        // table does not hold the heights outside the vein's range.
+        let gate = self.vein_gate(vein)?;
+        if vein >= 64 || !gate.y_fallback_nonpos() {
+            return None;
+        }
+        if self.vein_density_tables[vein].is_none() {
+            self.vein_density(vein, x, min_y, z);
+        }
+        let table = self.vein_density_tables[vein].as_ref()?;
+        let height = (crate::ore_vein::VOLUME_TOP - min_y) as usize;
+        let column = ((z - self.base_z) * 16 + x - self.base_x) as usize;
+        table.get(column * height..(column + 1) * height)
     }
 
     fn vein_may_apply(&mut self, vein: usize, y: i32) -> bool {
@@ -1047,6 +1083,7 @@ pub struct NoiseChunkGenerator {
     pub noises: NoiseMap,
     pub cache_count: usize,
     pub(crate) column_cache_id: u64,
+    pub(crate) carver_cache: crate::carver::CarverCache,
     pub settings: NoiseGeneratorSettings,
 }
 
@@ -1163,6 +1200,7 @@ impl NoiseChunkGenerator {
             noises,
             cache_count: 0,
             column_cache_id: next_column_cache_id(),
+            carver_cache: Default::default(),
             settings: NoiseGeneratorSettings {
                 dimension: DimensionKind::Overworld,
                 min_y: -64,
@@ -1260,6 +1298,7 @@ impl NoiseChunkGenerator {
             noises,
             cache_count: 0,
             column_cache_id: next_column_cache_id(),
+            carver_cache: Default::default(),
             settings: NoiseGeneratorSettings {
                 dimension: DimensionKind::Nether,
                 min_y: 0,
@@ -1313,6 +1352,7 @@ impl NoiseChunkGenerator {
             noises: NoiseMap::new(),
             cache_count: 0,
             column_cache_id: next_column_cache_id(),
+            carver_cache: Default::default(),
             settings: NoiseGeneratorSettings {
                 dimension: DimensionKind::End,
                 min_y: 0,
@@ -1679,6 +1719,64 @@ impl NoiseChunkGenerator {
         )
     }
 
+    /// How many corner levels need their real densities: from the last of them upwards, every
+    /// corner column of the chunk is open and above the sea.
+    fn levels_below_open_air(
+        &self,
+        inner: &DensityFunction,
+        (base_x, base_z): (i32, i32),
+        (cells_x, cells_y, cells_z): (usize, usize, usize),
+        cache: &mut EvalCache,
+    ) -> usize {
+        let min_y = self.settings.min_y;
+        let (cell_w, cell_h) = (self.settings.cell_w.max(1), self.settings.cell_h.max(1));
+        let above_sea = (self.settings.sea_level - min_y).max(0) as usize;
+        let mut open = above_sea.div_ceil(cell_h).min(cells_y);
+        for cz in 0..cells_z {
+            let wz = base_z + (cz * cell_w) as i32;
+            for cx in 0..cells_x {
+                let wx = base_x + (cx * cell_w) as i32;
+                let closed = (open..cells_y).rev().find(|&cy| {
+                    let ctx = FunctionContext::new(wx, min_y + (cy * cell_h) as i32, wz);
+                    inner.upper_limit(ctx, &self.noises, cache) > -1.0e-3
+                });
+                open = closed.map_or(open, |cy| cy + 1);
+            }
+        }
+        (open + 1).min(cells_y)
+    }
+
+    /// The densities of a corner column, shared by the chunks that meet there. Those from the
+    /// level `known` on may be any value of an open corner.
+    fn corner_column(
+        &self,
+        inner: &DensityFunction,
+        wx: i32,
+        wz: i32,
+        levels: usize,
+        known: usize,
+        cache: &mut EvalCache,
+    ) -> [f32; CORNER_COLUMN_MAX_Y] {
+        let id = self.column_cache_id;
+        let (mut values, cached) = corner_column_lookup(id, wx, wz, levels as u16)
+            .unwrap_or(([-1.0; CORNER_COLUMN_MAX_Y], 0));
+        if cached >= known {
+            return values;
+        }
+        for (level, value) in values.iter_mut().enumerate().take(known).skip(cached) {
+            let wy = self.settings.min_y + (level * self.settings.cell_h.max(1)) as i32;
+            *value = inner.compute_cached_clamped(
+                FunctionContext::new(wx, wy, wz),
+                &self.noises,
+                cache,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+            ) as f32;
+        }
+        corner_column_store(id, wx, wz, levels as u16, known, &values[..levels]);
+        values
+    }
+
     fn fill_base_terrain<'a>(
         &'a self,
         chunk_x: i32,
@@ -1735,6 +1833,8 @@ impl NoiseChunkGenerator {
         corners.clear();
         corners.resize(corner_count, 0.0);
         let idx = |cx: usize, cy: usize, cz: usize| (cy * cells_z + cz) * cells_x + cx;
+        // The corners of the levels from here on are open and hold no real density.
+        let mut known_levels = cells_y;
         // Vanilla interpolates the `interpolated` input and evaluates the rest per block in f32.
         let exact_inner = self
             .settings
@@ -1825,7 +1925,6 @@ impl NoiseChunkGenerator {
         {
             let inner_opt = primary.sole_interpolated().filter(|_| min_exact.is_some());
             let use_corner_cache = inner_opt.is_some() && cells_y <= CORNER_COLUMN_MAX_Y;
-            let corner_cache_id = self.column_cache_id;
             let mut y_has_pos = [false; 128];
             let mut y_has_pos_heap = if cells_y > 128 {
                 vec![false; cells_y]
@@ -1837,16 +1936,25 @@ impl NoiseChunkGenerator {
             } else {
                 &mut y_has_pos_heap
             };
-            for cz in 0..cells_z {
-                let wz = base_z + (cz * cell_w) as i32;
-                for cx in 0..cells_x {
-                    let wx = base_x + (cx * cell_w) as i32;
-                    if use_corner_cache
-                        && let Some(cached) =
-                            corner_column_lookup(corner_cache_id, wx, wz, cells_y as u16)
-                    {
+            if let Some(inner) = inner_opt.filter(|_| use_corner_cache) {
+                // Cells that are open at every corner are skipped above the sea and the aquifer,
+                // whatever their densities are: high above the ground those are not computed.
+                if self.settings.dimension == DimensionKind::Overworld && beardifier.is_none() {
+                    known_levels = self.levels_below_open_air(
+                        inner,
+                        (base_x, base_z),
+                        (cells_x, cells_y, cells_z),
+                        eval_cache,
+                    );
+                }
+                for cz in 0..cells_z {
+                    let wz = base_z + (cz * cell_w) as i32;
+                    for cx in 0..cells_x {
+                        let wx = base_x + (cx * cell_w) as i32;
+                        let column =
+                            self.corner_column(inner, wx, wz, cells_y, known_levels, eval_cache);
                         for cy in 0..cells_y {
-                            let v = cached[cy];
+                            let v = column[cy];
                             inner_c[idx(cx, cy, cz)] = v;
                             let val = f64::from(primary.eval_outer_f32(v));
                             corners[idx(cx, cy, cz)] = val;
@@ -1854,46 +1962,33 @@ impl NoiseChunkGenerator {
                                 y_flags[cy] = true;
                             }
                         }
-                        continue;
                     }
-                    let mut col_vals = [0.0f32; CORNER_COLUMN_MAX_Y];
-                    for cy in 0..cells_y {
-                        let wy = min_y + (cy * cell_h) as i32;
-                        let val = if let Some(inner) = inner_opt {
-                            let v = inner.compute_cached_clamped(
+                }
+            } else {
+                for cz in 0..cells_z {
+                    let wz = base_z + (cz * cell_w) as i32;
+                    for cx in 0..cells_x {
+                        let wx = base_x + (cx * cell_w) as i32;
+                        for cy in 0..cells_y {
+                            let wy = min_y + (cy * cell_h) as i32;
+                            let val = inner_opt.unwrap_or(primary).compute_cached_clamped(
                                 FunctionContext::new(wx, wy, wz),
                                 &self.noises,
                                 eval_cache,
                                 f64::NEG_INFINITY,
                                 f64::INFINITY,
-                            ) as f32;
-                            inner_c[idx(cx, cy, cz)] = v;
-                            if use_corner_cache {
-                                col_vals[cy] = v;
+                            );
+                            let val = if inner_opt.is_some() {
+                                inner_c[idx(cx, cy, cz)] = val as f32;
+                                f64::from(primary.eval_outer_f32(val as f32))
+                            } else {
+                                val
+                            };
+                            corners[idx(cx, cy, cz)] = val;
+                            if val > 0.0 {
+                                y_flags[cy] = true;
                             }
-                            f64::from(primary.eval_outer_f32(v))
-                        } else {
-                            primary.compute_cached_clamped(
-                                FunctionContext::new(wx, wy, wz),
-                                &self.noises,
-                                eval_cache,
-                                f64::NEG_INFINITY,
-                                f64::INFINITY,
-                            )
-                        };
-                        corners[idx(cx, cy, cz)] = val;
-                        if val > 0.0 {
-                            y_flags[cy] = true;
                         }
-                    }
-                    if use_corner_cache {
-                        corner_column_store(
-                            corner_cache_id,
-                            wx,
-                            wz,
-                            cells_y as u16,
-                            &col_vals[..cells_y],
-                        );
                     }
                 }
             }
@@ -2025,6 +2120,26 @@ impl NoiseChunkGenerator {
         let aquifer_skip_y = aquifer
             .as_ref()
             .map_or(i32::MIN, |a| a.skip_sampling_above_y);
+        // The lowest cell without real densities has to lie where open cells are skipped.
+        let first_open = min_y + (known_levels as i32 - 1) * cell_h as i32;
+        if known_levels < cells_y
+            && first_open <= aquifer_skip_y
+            && let Some(inner) = min_exact.and_then(|(primary, _)| primary.sole_interpolated())
+        {
+            let mut cache = take_eval_cache(self.cache_count);
+            for cz in 0..cells_z {
+                for cx in 0..cells_x {
+                    let wx = base_x + (cx * cell_w) as i32;
+                    let wz = base_z + (cz * cell_w) as i32;
+                    let column = self.corner_column(inner, wx, wz, cells_y, cells_y, &mut cache);
+                    for cy in known_levels..cells_y {
+                        inner_c[idx(cx, cy, cz)] = column[cy];
+                        corners[idx(cx, cy, cz)] =
+                            min_exact.map_or(0.0, |(p, _)| f64::from(p.eval_outer_f32(column[cy])));
+                    }
+                }
+            }
+        }
         let material_bedrock = self.settings.material.is_some();
         // The bedrock floor (and the nether's roof) are `vertical_gradient` surface rules.
         let bedrock_floor = (!material_bedrock && dim != DimensionKind::End).then(|| {
@@ -3078,6 +3193,7 @@ impl NoiseChunkGenerator {
             cache: &mut surface_cache,
             biomes_grid,
             columns_grid,
+            edges_grid: [None; 36],
             biomes_extra: std::collections::HashMap::new(),
             columns_extra: std::collections::HashMap::new(),
             tied_neighbors: Vec::new(),
@@ -3116,6 +3232,7 @@ impl NoiseChunkGenerator {
         let mut carved_fluids: Vec<([usize; 2], i32, CarvedFluid)> = Vec::new();
         if carve && !self.settings.carvers.is_empty() {
             let mask = crate::carver::carve_chunk(
+                &self.carver_cache,
                 &self.settings.carvers,
                 self.seed,
                 chunk_x,
@@ -3131,13 +3248,14 @@ impl NoiseChunkGenerator {
                         // re-grasses the dirt below.
                         let mut has_grass = false;
                         let mut run_top = mask.max_y();
-                        for wy in (mask.min_y()..=mask.max_y()).rev() {
-                            if !mask.is_carved(lx, wy, lz) {
+                        let mut below_last = run_top;
+                        for wy in mask.carved_down(lx, lz) {
+                            if wy != below_last {
                                 // `CarvingMask.visit` treats every run of carved blocks alone.
                                 has_grass = false;
-                                run_top = wy - 1;
-                                continue;
+                                run_top = wy;
                             }
+                            below_last = wy - 1;
                             let index = ((wy - min_y) as usize) * 256 + lz * 16 + lx;
                             if blocks[index] == pal.bedrock {
                                 continue;

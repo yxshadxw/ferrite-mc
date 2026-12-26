@@ -3986,15 +3986,43 @@ const TILE_EMPTY: u16 = u16::MAX;
 const TILE_WIDTH: i32 = 48;
 
 thread_local! {
-    /// The last tile's value cells, reused across chunks. Stale values are ignored while the
-    /// presence bit is clear, so the buffer does not need clearing.
-    static SPARE_TILE_VALUES: std::cell::Cell<Vec<std::cell::Cell<u16>>> =
-        const { std::cell::Cell::new(Vec::new()) };
+    /// The last tile's cells, reused across chunks.
+    static SPARE_TILE: std::cell::Cell<SpareTile> = const {
+        std::cell::Cell::new(SpareTile {
+            values: Vec::new(),
+            depth: 0,
+            air: TILE_EMPTY,
+            used_layers: [0; 9],
+        })
+    };
+}
+
+struct SpareTile {
+    values: Vec<std::cell::Cell<u16>>,
+    depth: i32,
+    /// What the layers above `used_layers` hold, for each of the 3×3 chunks (by `dz`, then `dx`).
+    air: u16,
+    used_layers: [usize; 9],
 }
 
 impl Drop for Tile {
     fn drop(&mut self) {
-        SPARE_TILE_VALUES.set(std::mem::take(&mut self.values));
+        let mut used_layers = self.used_layers;
+        for (slot, used) in used_layers.iter_mut().enumerate() {
+            let (dx, dz) = (slot % 3 * 16, slot / 3 * 16);
+            for x in dx..dx + 16 {
+                for z in dz..dz + 16 {
+                    let written = self.column_top(x, z) + 1 - self.min_y;
+                    *used = (*used).max(written.max(0) as usize);
+                }
+            }
+        }
+        SPARE_TILE.set(SpareTile {
+            values: std::mem::take(&mut self.values),
+            depth: self.depth,
+            air: self.air,
+            used_layers,
+        });
     }
 }
 
@@ -4016,6 +4044,9 @@ pub(super) struct Tile {
     row_stride: usize,
     /// Block states indexed like `blocks`.
     values: Vec<std::cell::Cell<u16>>,
+    /// See [`SpareTile`]; without the features' writes, which `max_written_y` bounds.
+    air: u16,
+    used_layers: [usize; 9],
     /// Monotonic upper bound on feature-written y per tile column `[x][z]`.
     max_written_y: Vec<std::cell::Cell<i32>>,
     /// Whether any tile cell could not be filled from a host raw chunk and holds `TILE_EMPTY`.
@@ -4055,7 +4086,12 @@ impl Tile {
         let base = (dx * 48 + dz * 16) * self.row_stride;
         let above = [air; 16];
         for z in 0..16 {
-            for y in 0..self.depth as usize {
+            // Only written cells can differ, and none is above its column's highest write.
+            let top = (0..16)
+                .map(|x| self.column_top(dx * 16 + x, dz * 16 + z))
+                .max();
+            let layers = (top.unwrap_or(self.min_y - 1) + 1 - self.min_y).clamp(0, self.depth);
+            for y in 0..layers as usize {
                 let row = &self.values[base + z * self.row_stride + y * 16..][..16];
                 let at = y * 256 + z * 16;
                 let old = before.get(at..at + 16).unwrap_or(&above);
@@ -4082,12 +4118,19 @@ impl Tile {
 
     pub(super) fn new(chunk: (i32, i32), min_y: i32, depth: i32) -> Self {
         let cells = (TILE_WIDTH as usize) * (TILE_WIDTH as usize) * (depth as usize);
-        let mut values = SPARE_TILE_VALUES.take();
-        if values.len() < cells {
-            values.resize(cells, std::cell::Cell::new(TILE_EMPTY));
+        let spare = SPARE_TILE.replace(SpareTile {
+            values: Vec::new(),
+            depth: 0,
+            air: TILE_EMPTY,
+            used_layers: [0; 9],
+        });
+        let mut values = spare.values;
+        let (air, used_layers) = if spare.depth == depth && values.len() == cells {
+            (spare.air, spare.used_layers)
         } else {
-            values.truncate(cells);
-        }
+            values.resize(cells, std::cell::Cell::new(TILE_EMPTY));
+            (TILE_EMPTY, [depth as usize; 9])
+        };
         Self {
             x0: (chunk.0 - 1) * 16,
             z0: (chunk.1 - 1) * 16,
@@ -4095,6 +4138,8 @@ impl Tile {
             depth,
             row_stride: depth as usize * 16,
             values,
+            air,
+            used_layers,
             max_written_y: vec![
                 std::cell::Cell::new(min_y - 1);
                 (TILE_WIDTH as usize) * (TILE_WIDTH as usize)
@@ -4111,6 +4156,7 @@ impl Tile {
         let depth = self.depth as usize;
         let row_stride = self.row_stride;
         let values = &self.values;
+        let spare_air = self.air;
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
         for dz in 0..3usize {
@@ -4124,8 +4170,10 @@ impl Tile {
                 }
                 // Rows of chunk `(dx, dz)` start at `(dx * 48 + dz * 16) * row_stride`.
                 let chunk_base = (dx * 48 + dz * 16) * row_stride;
+                let used = &mut self.used_layers[dz * 3 + dx];
                 let Some((raw, raw_min_y, air)) = host.raw_chunk(cx, cz) else {
                     self.has_empty = true;
+                    *used = depth;
                     let dest = unsafe { values.as_ptr().add(chunk_base) as *mut u16 };
                     for i in 0..depth * 256 {
                         unsafe { *dest.add(i) = TILE_EMPTY };
@@ -4133,6 +4181,20 @@ impl Tile {
                     continue;
                 };
                 let layers = raw.len() / 256;
+                // The buffer still has air above what the last tile used of it.
+                let fill_to = if raw_min_y == self.min_y {
+                    let filled = layers.min(depth);
+                    let last = std::mem::replace(used, filled);
+                    if spare_air == air {
+                        filled.max(last)
+                    } else {
+                        depth
+                    }
+                } else {
+                    *used = depth;
+                    depth
+                };
+                self.air = air;
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 {
                     // SAFETY: AVX2 support is checked above; `raw` covers `layers * 256` cells and
@@ -4145,7 +4207,7 @@ impl Tile {
                             raw.as_ptr(),
                             raw_min_y,
                             self.min_y,
-                            depth,
+                            fill_to,
                             layers,
                             air,
                         )
@@ -4155,7 +4217,7 @@ impl Tile {
                     }
                     continue;
                 }
-                for ly in 0..depth {
+                for ly in 0..fill_to {
                     let rel = self.min_y + ly as i32 - raw_min_y;
                     if rel >= 0 && (rel as usize) < layers {
                         let src = unsafe { raw.as_ptr().add(rel as usize * 256) };
@@ -4331,6 +4393,8 @@ struct Scratch {
     block_entities: Vec<([i32; 3], super::decorate::DecoratedBlockEntity)>,
     /// Last raw neighbour chunk looked up through [`Host::raw_chunk`] (see [`RawChunk`]).
     raw_chunk: std::cell::Cell<Option<RawChunk>>,
+    /// The layers of the chunk below which every block but air lies, once a heightmap asked.
+    filled_layers: std::cell::Cell<Option<usize>>,
 }
 
 /// Cached raw neighbour chunk for [`World::host_block`]: the chunk coordinates and a pointer into
@@ -5569,6 +5633,11 @@ impl World<'_> {
         if let Some(at) = self.index(x, y, z) {
             // SAFETY: `index` returns a position inside `blocks`.
             unsafe { *self.blocks.get_unchecked_mut(at) = state };
+            if let Some(filled) = self.scratch.filled_layers.get()
+                && at >> 8 >= filled
+            {
+                self.scratch.filled_layers.set(Some((at >> 8) + 1));
+            }
         } else {
             self.set_world_block_outside(x, y, z, state);
         }
@@ -5694,6 +5763,20 @@ impl World<'_> {
         self.min_y
     }
 
+    /// The layers of this chunk that may hold more than air.
+    fn filled_layers(&self) -> usize {
+        self.scratch.filled_layers.get().unwrap_or_else(|| {
+            let air = &state_flags().air;
+            let layers = self.blocks.as_chunks::<256>().0;
+            let top = layers
+                .iter()
+                .rposition(|layer| !flag_bit(air, layer[0]) || *layer != [layer[0]; 256]);
+            let filled = top.map_or(0, |y| y + 1);
+            self.scratch.filled_layers.set(Some(filled));
+            filled
+        })
+    }
+
     fn heightmap_at(&self, kind: HeightmapKind, x: i32, z: i32) -> i32 {
         let (lx, lz) = (x - self.chunk.0 * 16, z - self.chunk.1 * 16);
         match kind {
@@ -5706,7 +5789,7 @@ impl World<'_> {
                 }
                 if (0..16).contains(&lx) && (0..16).contains(&lz) {
                     let blocking = Self::ocean_floor_blocks();
-                    let layers = self.blocks.len() / 256;
+                    let layers = self.filled_layers();
                     let col = lz as usize * 16 + lx as usize;
                     for y in (0..layers).rev() {
                         if blocking
@@ -5730,7 +5813,7 @@ impl World<'_> {
                     return heights.world_surface[lz as usize * 16 + lx as usize];
                 }
                 if (0..16).contains(&lx) && (0..16).contains(&lz) {
-                    let layers = self.blocks.len() / 256;
+                    let layers = self.filled_layers();
                     let col = lz as usize * 16 + lx as usize;
                     let air = &state_flags().air;
                     for y in (0..layers).rev() {
@@ -5768,7 +5851,7 @@ impl World<'_> {
                     _ => !flag_bit(air, state),
                 };
                 if (0..16).contains(&lx) && (0..16).contains(&lz) {
-                    let layers = self.blocks.len() / 256;
+                    let layers = self.filled_layers();
                     let col = lz as usize * 16 + lx as usize;
                     for y in (0..layers).rev() {
                         if matches(self.blocks[y * 256 + col]) {
@@ -5797,7 +5880,7 @@ impl World<'_> {
                     _ => unreachable!(),
                 };
                 if (0..16).contains(&lx) && (0..16).contains(&lz) {
-                    let layers = self.blocks.len() / 256;
+                    let layers = self.filled_layers();
                     let col = lz as usize * 16 + lx as usize;
                     for y in (0..layers).rev() {
                         if flag_bit(bits, self.blocks[y * 256 + col]) {
@@ -7286,14 +7369,24 @@ impl World<'_> {
         let ice = cached_state("minecraft:ice");
         let snow = cached_state("minecraft:snow");
         let max_y = self.min_y + self.depth - 1;
+        let mut last_climate = None;
         for lx in 0..16 {
             for lz in 0..16 {
                 let wx = origin[0] + lx;
                 let wz = origin[2] + lz;
                 let top_y = self.heightmap_at(HeightmapKind::MotionBlocking, wx, wz);
                 let below_y = top_y - 1;
-                let biome_name = self.host.biome(wx, top_y, wz);
-                let Some(&climate) = self.climates.get(biome_name.as_ref()) else {
+                let biome = self.host.biome_id(wx, top_y, wz);
+                let climate = match last_climate {
+                    Some((id, climate)) if biome == Some(id) => climate,
+                    _ => {
+                        let name = self.host.biome(wx, top_y, wz);
+                        let climate = self.climates.get(name.as_ref()).copied();
+                        last_climate = biome.map(|id| (id, climate));
+                        climate
+                    }
+                };
+                let Some(climate) = climate else {
                     continue;
                 };
                 if self.freezes_in(climate, [wx, below_y, wz]) {

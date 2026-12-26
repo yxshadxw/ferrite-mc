@@ -714,7 +714,158 @@ fn cached_child(
     }
 }
 
+/// No less than the absolute value of any [`BlendedNoise::sample`]: its octaves have weights that
+/// add up to less than 1, and a smeared Perlin octave stays below 1.55. Includes rounding.
+const BLENDED_NOISE_BOUND: f64 = 1.6;
+
+/// The node below transparent wrappers.
+fn peeled(mut df: &DensityFunction) -> &DensityFunction {
+    while let DensityFunction::Wrapper(inner) | DensityFunction::Interpolated(inner) = df {
+        df = inner;
+    }
+    df
+}
+
+/// Limits of a tree of constant sums and products around a cached `cheap + old_blended_noise`,
+/// found without sampling the noise; `None` for any other tree.
+fn blended_limits(
+    df: &DensityFunction,
+    ctx: FunctionContext,
+    noises: &NoiseMap,
+    cache: &mut EvalCache,
+) -> Option<(f64, f64)> {
+    match peeled(df) {
+        DensityFunction::Cached {
+            id,
+            is_2d: false,
+            input,
+        } => {
+            let DensityFunction::Binary {
+                op: BinaryOp::Add,
+                arg1,
+                arg2,
+            } = peeled(input)
+            else {
+                return None;
+            };
+            if !matches!(
+                peeled(arg2),
+                DensityFunction::OldBlendedNoise { blended: Some(_) }
+            ) {
+                return None;
+            }
+            if let Some(&(generation, x, y, z, value)) = cache.slots_3d.get(*id)
+                && generation == cache.generation
+                && (x, y, z) == (ctx.x, ctx.y, ctx.z)
+            {
+                return Some((value, value));
+            }
+            let cheap = cached_child(arg1, ctx, noises, cache);
+            Some((cheap - BLENDED_NOISE_BOUND, cheap + BLENDED_NOISE_BOUND))
+        }
+        DensityFunction::Binary { op, arg1, arg2 } => {
+            let (input, k) = match (peeled(arg1), peeled(arg2)) {
+                (input, DensityFunction::Constant(k)) | (DensityFunction::Constant(k), input) => {
+                    (input, *k)
+                }
+                _ => return None,
+            };
+            if !matches!(op, BinaryOp::Add | BinaryOp::Mul) {
+                return None;
+            }
+            let (lo, hi) = blended_limits(input, ctx, noises, cache)?;
+            Some(match op {
+                BinaryOp::Add => (lo + k, hi + k),
+                _ => ((lo * k).min(hi * k), (lo * k).max(hi * k)),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The input of a `range_choice` when its limits already tell whether it is in the range.
+fn range_known(limits: Option<(f64, f64)>, min_inclusive: f64, max_exclusive: f64) -> Option<bool> {
+    // Absorbs the rounding of the exact value.
+    const MARGIN: f64 = 1.0e-4;
+    let (lo, hi) = limits?;
+    if lo >= max_exclusive + MARGIN || hi < min_inclusive - MARGIN {
+        Some(false)
+    } else if lo >= min_inclusive + MARGIN && hi < max_exclusive - MARGIN {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 impl DensityFunction {
+    /// An upper limit of the value at a position that costs no 3D noise; infinite if unknown.
+    pub fn upper_limit(
+        &self,
+        ctx: FunctionContext,
+        noises: &NoiseMap,
+        cache: &mut EvalCache,
+    ) -> f64 {
+        match peeled(self) {
+            DensityFunction::Constant(v) => *v,
+            DensityFunction::Lerp {
+                alpha,
+                first,
+                second,
+            } => {
+                if !matches!(peeled(alpha), DensityFunction::Gradient { .. }) {
+                    return f64::INFINITY;
+                }
+                let t = cached_child(alpha, ctx, noises, cache);
+                if !(0.0..=1.0).contains(&t) {
+                    return f64::INFINITY;
+                }
+                if t == 1.0 {
+                    return second.upper_limit(ctx, noises, cache);
+                }
+                let a = first.upper_limit(ctx, noises, cache);
+                if t == 0.0 {
+                    return a;
+                }
+                (1.0 - t) * a + t * second.upper_limit(ctx, noises, cache)
+            }
+            DensityFunction::Binary {
+                op: BinaryOp::Min,
+                arg1,
+                arg2,
+            } => {
+                let a = arg1.upper_limit(ctx, noises, cache);
+                a.min(arg2.upper_limit(ctx, noises, cache))
+            }
+            DensityFunction::Binary {
+                op: BinaryOp::Mul,
+                arg1,
+                arg2,
+            } => match (peeled(arg1), peeled(arg2)) {
+                (input, DensityFunction::Constant(k)) | (DensityFunction::Constant(k), input)
+                    if *k > 0.0 =>
+                {
+                    input.upper_limit(ctx, noises, cache) * k
+                }
+                _ => f64::INFINITY,
+            },
+            DensityFunction::RangeChoice {
+                input,
+                min_inclusive,
+                max_exclusive,
+                when_in_range,
+                when_out_of_range,
+            } => {
+                let limits = blended_limits(input, ctx, noises, cache);
+                match range_known(limits, *min_inclusive, *max_exclusive) {
+                    Some(true) => when_in_range.upper_limit(ctx, noises, cache),
+                    Some(false) => when_out_of_range.upper_limit(ctx, noises, cache),
+                    None => f64::INFINITY,
+                }
+            }
+            other => blended_limits(other, ctx, noises, cache).map_or(f64::INFINITY, |(_, hi)| hi),
+        }
+    }
+
     /// Pre-binds `Arc<NormalNoise>` pointers on all noise nodes so evaluation avoids string
     /// `HashMap` lookups in the inner worldgen loop.
     pub fn bind_noises(&mut self, noises: &NoiseMap) {
@@ -1663,8 +1814,13 @@ impl DensityFunction {
                 when_in_range,
                 when_out_of_range,
             } => {
-                let v = input.compute_cached(ctx, noises, cache);
-                if v >= *min_inclusive && v < *max_exclusive {
+                let limits = blended_limits(input, ctx, noises, cache);
+                let in_range =
+                    range_known(limits, *min_inclusive, *max_exclusive).unwrap_or_else(|| {
+                        let v = input.compute_cached(ctx, noises, cache);
+                        v >= *min_inclusive && v < *max_exclusive
+                    });
+                if in_range {
                     when_in_range.compute_cached_clamped(ctx, noises, cache, lo, hi)
                 } else {
                     when_out_of_range.compute_cached_clamped(ctx, noises, cache, lo, hi)
@@ -1817,6 +1973,14 @@ impl DensityFunction {
                 lerp(t, a, b)
             }
             DensityFunction::Clamp { input, min, max } => {
+                if let Some((lo, hi)) = blended_limits(input, ctx, noises, cache) {
+                    if hi < *min - 1.0e-4 {
+                        return *min;
+                    }
+                    if lo > *max + 1.0e-4 {
+                        return *max;
+                    }
+                }
                 cached_child(input, ctx, noises, cache).clamp(*min, *max)
             }
             DensityFunction::Noise {
@@ -2595,6 +2759,84 @@ mod tests {
                 &mut cache_scalar,
             );
             assert_eq!(batch_out[i].to_bits(), scalar.to_bits(), "lane {i}");
+        }
+    }
+
+    /// Skipping the 3D noise where its bound decides gives what sampling it does.
+    #[test]
+    fn blended_noise_bounds_do_not_change_values() {
+        let constant = |v: f64| Box::new(DensityFunction::Constant(v));
+        let gradient = |from: f64, to: f64| {
+            Box::new(DensityFunction::Gradient {
+                axis: Axis::Y,
+                from_coordinate: -64,
+                to_coordinate: 320,
+                from_value: from,
+                to_value: to,
+            })
+        };
+        let binary = |op, arg1, arg2| Box::new(DensityFunction::Binary { op, arg1, arg2 });
+        let noises = NoiseMap::new();
+        for seed in 0..8 {
+            let mut rng = XoroshiroRandom::from_seed(seed);
+            let noise = Arc::new(BlendedNoise::new(&mut rng, 0.25, 0.125, 80.0, 160.0, 8.0));
+            // `noise + 0` has no known bound, so everything is sampled.
+            let sloped = |bounded: bool| {
+                let blended = Box::new(DensityFunction::OldBlendedNoise {
+                    blended: Some(noise.clone()),
+                });
+                let blended = if bounded {
+                    blended
+                } else {
+                    binary(BinaryOp::Add, blended, constant(0.0))
+                };
+                Box::new(DensityFunction::Cached {
+                    id: 0,
+                    is_2d: false,
+                    input: binary(BinaryOp::Add, gradient(6.0, -6.0), blended),
+                })
+            };
+            let choice = |bounded| DensityFunction::RangeChoice {
+                input: sloped(bounded),
+                min_inclusive: -1_000_000.0,
+                max_exclusive: 1.5625,
+                when_in_range: binary(BinaryOp::Mul, sloped(bounded), constant(0.5)),
+                when_out_of_range: constant(-3.0),
+            };
+            let clamped = |bounded| DensityFunction::Clamp {
+                input: binary(
+                    BinaryOp::Add,
+                    constant(-0.2),
+                    binary(BinaryOp::Mul, sloped(bounded), constant(-0.64)),
+                ),
+                min: -1.0,
+                max: 1.0,
+            };
+            let trees = [
+                (choice(true), choice(false)),
+                (clamped(true), clamped(false)),
+            ];
+            let mut cache = EvalCache::new(1);
+            for i in 0..4000 {
+                let ctx = FunctionContext::new(i * 37 - 9000, i % 96 * 4 - 64, i * 91 % 7001);
+                let sample = noise.sample(ctx.x, ctx.y, ctx.z);
+                assert!(sample.abs() < BLENDED_NOISE_BOUND, "{sample}");
+                for (df, sampled) in &trees {
+                    cache.reset(1);
+                    let exact = sampled.compute_cached(ctx, &noises, &mut cache);
+                    cache.reset(1);
+                    let limit = df.upper_limit(ctx, &noises, &mut cache);
+                    assert!(exact <= limit + 1.0e-4, "{exact} {limit}");
+                    let fast = df.compute_cached(ctx, &noises, &mut cache);
+                    assert_eq!(fast.to_bits(), exact.to_bits(), "{ctx:?}");
+                    cache.reset(1);
+                    let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+                    let exact = sampled.compute_cached_clamped(ctx, &noises, &mut cache, lo, hi);
+                    cache.reset(1);
+                    let fast = df.compute_cached_clamped(ctx, &noises, &mut cache, lo, hi);
+                    assert_eq!(fast.to_bits(), exact.to_bits(), "{ctx:?}");
+                }
+            }
         }
     }
 }

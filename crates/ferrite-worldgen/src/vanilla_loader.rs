@@ -325,6 +325,7 @@ pub fn load_dimension_generator(
         noises,
         cache_count: next_cache_id,
         column_cache_id: crate::chunk_gen::next_column_cache_id(),
+        carver_cache: Default::default(),
         settings: NoiseGeneratorSettings {
             dimension,
             min_y,

@@ -72,6 +72,15 @@ impl<K: Eq + Hash, V> ShardedOnceCache<K, V> {
                 .or_insert_with_key(|key| old.remove(key).unwrap_or_default()),
         )
     }
+
+    /// Drops an entry. Whoever holds its slot keeps it; the next lookup computes it anew.
+    fn remove(&self, key: &K) {
+        let mut guard = self.shards[self.shard_index(key)].write();
+        let [recent, old] = &mut *guard;
+        let removed = (recent.remove(key), old.remove(key));
+        drop(guard);
+        drop(removed);
+    }
 }
 
 #[repr(align(64))]
@@ -285,7 +294,7 @@ struct Terrain {
     /// neighbour worldgen heightmap modifiers never see pieces or features.
     world_surface_wg: [i32; 256],
     /// The chunk's biome ids by quart: section, then `(y * 4 + z) * 4 + x`.
-    biomes: Vec<u32>,
+    biomes: Arc<[u32]>,
     /// Bitset of the biome ids present in `biomes`; `None` when any id is 128 or above.
     biome_mask: Option<(u64, u64)>,
     /// The fluids the carvers left, in the order they did.
@@ -574,7 +583,7 @@ impl ore_features::Host for OreHost<'_> {
         let names = Arc::new(self.with_terrain((cx, cz), |terrain| {
             let mut seen_ids = FxSet::default();
             let mut names = FxSet::default();
-            for &id in &terrain.biomes {
+            for &id in terrain.biomes.iter() {
                 if seen_ids.insert(id) {
                     names.insert(self.generator.biome_name_of(id).to_owned());
                 }
@@ -1474,6 +1483,8 @@ pub struct RustGenerator {
     claimed_decorations: ClaimedJobs,
     /// Terrain built for a neighbour's ore step, kept for the chunk's own `generate`.
     prebuilt: ShardedMap<(Dimension, i32, i32), Prebuilt>,
+    /// Which chunks are generated, a bit each by 8×8 chunks (see `forget_finished`).
+    generated: ShardedMap<(Dimension, i32, i32), u64>,
     /// What decorating each chunk changed, see [`Decoration`].
     decorations: ShardedOnceCache<(Dimension, i32, i32), Arc<Decoration>>,
     /// The 128 stronghold start chunks of this seed, filled on first use. Per generator, so
@@ -1515,6 +1526,15 @@ enum Bare {
     Other(Arc<Vec<u16>>),
 }
 
+impl Bare {
+    fn shared(&self) -> Arc<Vec<u16>> {
+        match self {
+            Bare::Overworld(terrain) => Arc::clone(&terrain.blocks),
+            Bare::Other(blocks) => Arc::clone(blocks),
+        }
+    }
+}
+
 impl std::ops::Deref for Bare {
     type Target = [u16];
 
@@ -1526,14 +1546,43 @@ impl std::ops::Deref for Bare {
     }
 }
 
+/// One changed cell of a chunk and its new state in one number: the caches hold thousands of
+/// these for every decorated chunk.
+#[derive(Clone, Copy)]
+struct Write(u32);
+
+impl Write {
+    /// The cells of the highest chunk times this just fit.
+    const STATES: u32 = 43_690;
+
+    fn new(at: usize, state: u16) -> Self {
+        Self(at as u32 * Self::STATES + u32::from(state))
+    }
+
+    fn at(self) -> usize {
+        (self.0 / Self::STATES) as usize
+    }
+
+    fn state(self) -> u16 {
+        (self.0 % Self::STATES) as u16
+    }
+}
+
+const _: () = assert!(
+    ferrite_data::blocks::STATE_COUNT <= Write::STATES as usize
+        && 384 * 256 * Write::STATES as u64 <= 1 << 32
+);
+
 /// What the structures and features of one chunk did to it and to the eight chunks around it.
 ///
 /// Vanilla decorates chunks one after another in whatever order they are asked for, and each sees
 /// what those before it left. Here the order is fixed by [`decoration_turn`], so the world comes
 /// out the same however it is explored, and every chunk is decorated once.
 struct Decoration {
-    /// The changed cells of the 3×3 chunks (by `dz`, then `dx`) with their new states.
-    writes: [Box<[(u32, u16)]>; 9],
+    /// The changed cells of the 3×3 chunks (by `dz`, then `dx`).
+    writes: Box<[Write]>,
+    /// Where the changes of each of the chunks end in `writes`.
+    ends: [u32; 9],
     /// Block entities with the state they belong to.
     entities: Vec<([i32; 3], u16, BlockEntity)>,
     /// Entities that structures spawn in the chunk.
@@ -1554,14 +1603,16 @@ impl Decoration {
         let highest = self
             .writes_to(origin, chunk)
             .iter()
-            .map(|&(at, _)| at)
+            .map(|write| write.at())
             .max();
-        highest.map_or(0, |at| (at as usize / 4096 + 1) * 4096)
+        highest.map_or(0, |at| (at / 4096 + 1) * 4096)
     }
 
     /// The changes the decoration of `origin` made to `chunk`, one of the 3×3 chunks around it.
-    fn writes_to(&self, origin: (i32, i32), chunk: (i32, i32)) -> &[(u32, u16)] {
-        &self.writes[((chunk.1 - origin.1 + 1) * 3 + chunk.0 - origin.0 + 1) as usize]
+    fn writes_to(&self, origin: (i32, i32), chunk: (i32, i32)) -> &[Write] {
+        let i = ((chunk.1 - origin.1 + 1) * 3 + chunk.0 - origin.0 + 1) as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.writes[start as usize..self.ends[i] as usize]
     }
 }
 
@@ -2234,13 +2285,19 @@ impl RustGenerator {
         let reaches = |b: &[i32; 6]| {
             b[0] <= cx * 16 + 15 && b[3] >= cx * 16 && b[2] <= cz * 16 + 15 && b[5] >= cz * 16
         };
+        // No piece is this far from the start; vanilla gives up beyond 8 chunks. Checked first,
+        // since laying out a structure is slow.
+        const REACH: i32 = 10;
+        let start = |spec: &StructureSpec, rx: i32, rz: i32| {
+            self.spec_start_chunk_within(spec, rx, rz, (cx, cz), REACH)
+        };
         let mut found = Vec::new();
         if let Some(spec) = fortress_spec(dimension, id) {
             // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
             let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
             for dz in -1..=1 {
                 for dx in -1..=1 {
-                    if let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) {
+                    if let Some((scx, scz)) = start(spec, rx + dx, rz + dz) {
                         found.extend(self.fortress_layout(scx, scz).into_iter().filter(reaches));
                     }
                 }
@@ -2260,7 +2317,7 @@ impl RustGenerator {
             };
             for dz in -cell_reach..=cell_reach {
                 for dx in -cell_reach..=cell_reach {
-                    let Some((scx, scz)) = self.spec_start_chunk(spec, rx + dx, rz + dz) else {
+                    let Some((scx, scz)) = start(spec, rx + dx, rz + dz) else {
                         continue;
                     };
                     if let Some(boxes) = self.jigsaw_piece_boxes(dimension, spec.id, scx, scz) {
@@ -2802,10 +2859,14 @@ impl RustGenerator {
             (false, mineshaft_blocks::INDEX_NORMAL)
         };
         let mut random = mineshaft_blocks::feature_random(self.seed, x, z, index);
+        let set = placement::set_of(id);
         let mut reaching = Vec::new();
         for cx in x - 8..=x + 8 {
             for cz in z - 8..=z + 8 {
                 // Fast O(1) frequency filter skips ~99.6% of chunks before touching the cache.
+                if set.is_some_and(|set| !placement::is_structure_chunk(set, self.seed, cx, cz)) {
+                    continue;
+                }
                 if !self
                     .spec_start_chunk(spec, cx, cz)
                     .is_some_and(|c| c == (cx, cz))
@@ -3220,6 +3281,7 @@ impl RustGenerator {
             // Entries are tiny; room for the loaded area of a few hundred spread-out players.
             structure_boxes: ShardedMap::new(65536),
             prebuilt: ShardedMap::new(2048),
+            generated: ShardedMap::new(65536),
             decorations: ShardedOnceCache::new(4096),
             decorated_entities: ShardedMap::new(1024),
             structure_order: std::sync::OnceLock::new(),
@@ -3439,7 +3501,7 @@ impl RustGenerator {
                 Arc::new(buffer),
                 floors,
                 min_y,
-                biomes,
+                biomes.into(),
                 world_surface_wg,
                 carved.into(),
             )
@@ -3465,13 +3527,17 @@ impl RustGenerator {
     }
 
     /// The blocks of a chunk once the decorations around it whose turn comes before `turn` ran, up
-    /// to the highest one that may not be air.
-    fn blocks_before(&self, dimension: Dimension, (x, z): (i32, i32), turn: u32) -> Vec<u16> {
+    /// to the highest one that may not be air. The bare blocks themselves when nothing changed them.
+    fn blocks_before(&self, dimension: Dimension, (x, z): (i32, i32), turn: u32) -> Arc<Vec<u16>> {
         let bare = self.bare_blocks(dimension, x, z);
         let decorations: Vec<_> = decorations_around(x, z)
             .filter(|&(_, t)| t < turn)
             .map(|(origin, _)| (origin, self.decoration(dimension, origin)))
+            .filter(|(origin, decoration)| !decoration.writes_to(*origin, (x, z)).is_empty())
             .collect();
+        if decorations.is_empty() {
+            return bare.shared();
+        }
         let filled = decorations
             .iter()
             .map(|(origin, decoration)| decoration.filled(*origin, (x, z)))
@@ -3480,11 +3546,11 @@ impl RustGenerator {
         blocks.extend_from_slice(&bare);
         blocks.resize(filled, self.deco.air as u16);
         for (origin, decoration) in &decorations {
-            for &(at, state) in decoration.writes_to(*origin, (x, z)) {
-                blocks[at as usize] = state;
+            for write in decoration.writes_to(*origin, (x, z)) {
+                blocks[write.at()] = write.state();
             }
         }
-        blocks
+        Arc::new(blocks)
     }
 
     /// What decorating the chunk `origin` changes. Every decoration it builds on has an earlier
@@ -3547,6 +3613,54 @@ impl RustGenerator {
         }
     }
 
+    /// Marks chunk `(x, z)` as generated and drops the terrain and the decorations that no chunk
+    /// left to generate reads. Generating a chunk reads the terrain up to one chunk away and the
+    /// decorations up to two, so only a band along the edge of the generated area stays. Whatever
+    /// is needed again after all, for a chunk generated twice, is computed again.
+    fn forget_finished(&self, dimension: Dimension, x: i32, z: i32) {
+        let bit = |x: i32, z: i32| 1u64 << ((z & 7) * 8 + (x & 7));
+        // Of two chunks finished at once, the later one to get here sees both marks.
+        self.generated
+            .update((dimension, x >> 3, z >> 3), |word| *word |= bit(x, z));
+        const REACH: i32 = 4;
+        let mut words = [[0u64; 3]; 3];
+        let (word_x, word_z) = ((x - REACH) >> 3, (z - REACH) >> 3);
+        for (dz, row) in words.iter_mut().enumerate() {
+            for (dx, word) in row.iter_mut().enumerate() {
+                let key = (dimension, word_x + dx as i32, word_z + dz as i32);
+                if key.1 <= (x + REACH) >> 3 && key.2 <= (z + REACH) >> 3 {
+                    *word = self.generated.get_cloned(&key).unwrap_or(0);
+                }
+            }
+        }
+        let finished = |(cx, cz): (i32, i32), reach: i32| {
+            (cz - reach..=cz + reach).all(|z| {
+                (cx - reach..=cx + reach).all(|x| {
+                    let word = words[((z >> 3) - word_z) as usize][((x >> 3) - word_x) as usize];
+                    word & bit(x, z) != 0
+                })
+            })
+        };
+        for dz in -2..=2i32 {
+            for dx in -2..=2i32 {
+                let at = (x + dx, z + dz);
+                let key = (dimension, at.0, at.1);
+                if dx.abs() <= 1 && dz.abs() <= 1 && finished(at, 1) {
+                    if dimension == Dimension::Overworld {
+                        self.floors.remove(&at);
+                    } else {
+                        self.dim_terrain.remove(&key);
+                    }
+                    self.claimed_terrain.remove(&key);
+                }
+                if finished(at, 2) {
+                    self.decorations.remove(&key);
+                    self.claimed_decorations.remove(&key);
+                }
+            }
+        }
+    }
+
     /// `ChunkGenerator.applyBiomeDecoration` of one chunk: its structures and features, on top of
     /// the decorations around it with an earlier turn.
     fn decorate(&self, dimension: Dimension, x: i32, z: i32) -> Decoration {
@@ -3557,7 +3671,7 @@ impl RustGenerator {
         let bare = self.bare_blocks(dimension, x, z);
         let around: [Arc<Vec<u16>>; 9] = std::array::from_fn(|i| {
             let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
-            Arc::new(self.blocks_before(dimension, (x + dx, z + dz), turn))
+            self.blocks_before(dimension, (x + dx, z + dz), turn)
         });
         let air = self.deco.air as u16;
         let whole = |blocks: &[u16]| {
@@ -3599,14 +3713,14 @@ impl RustGenerator {
                 let terrain = self.terrain_of(chunk.0, chunk.1);
                 seen.insert(
                     chunk,
-                    if i == 4 {
+                    if i == 4 || Arc::ptr_eq(blocks, &terrain.blocks) {
                         terrain
                     } else {
                         self.terrain_from(
                             Arc::clone(blocks),
                             terrain.floors,
                             min_y,
-                            terrain.biomes.clone(),
+                            Arc::clone(&terrain.biomes),
                             terrain.world_surface_wg,
                             Box::default(),
                         )
@@ -3912,8 +4026,8 @@ impl RustGenerator {
         }
 
         let air_layer = [air; 256];
-        let writes = std::array::from_fn(|i| {
-            let mut out = Vec::new();
+        let mut out = Vec::new();
+        let ends = std::array::from_fn(|i| {
             if i == 4 {
                 for (layer, new) in raw_blocks.as_chunks::<256>().0.iter().enumerate() {
                     let base = layer * 256;
@@ -3922,16 +4036,16 @@ impl RustGenerator {
                         out.extend(
                             (0..256)
                                 .filter(|&at| old[at] != new[at])
-                                .map(|at| ((base + at) as u32, new[at])),
+                                .map(|at| Write::new(base + at, new[at])),
                         );
                     }
                 }
             } else {
                 tile.changes((i % 3, i / 3), &around[i], air, |at, state| {
-                    out.push((at as u32, state));
+                    out.push(Write::new(at, state));
                 });
             }
-            out.into_boxed_slice()
+            out.len() as u32
         });
         spawned.extend(
             self.decorated_entities
@@ -3950,7 +4064,8 @@ impl RustGenerator {
             })
             .collect();
         Decoration {
-            writes,
+            writes: out.into(),
+            ends,
             entities,
             spawned,
             drained,
@@ -4022,7 +4137,7 @@ impl RustGenerator {
         blocks: Arc<Vec<u16>>,
         floors: [i32; 256],
         min_y: i32,
-        biomes: Vec<u32>,
+        biomes: Arc<[u32]>,
         world_surface_wg: [i32; 256],
         carved: Box<[CarvedFluid]>,
     ) -> Arc<Terrain> {
@@ -4349,6 +4464,53 @@ fn initial_block_light_from_u16(num_sec: usize, raw_blocks: &[u16]) -> Vec<Light
     })
 }
 
+/// Spreads the sky light left by the vertical pass sideways, up and below overhangs, from the
+/// layer `lowest` up. `grid` and `opacity` hold a byte per block.
+fn spread_sky_light(grid: &mut [u8], opacity: &[u8], lowest: usize) {
+    let layers = grid.len() / 256;
+    let neighbours = |at: usize| {
+        let (x, z, y) = (at & 15, at >> 4 & 15, at >> 8);
+        [
+            (x > 0, at.wrapping_sub(1)),
+            (x < 15, at + 1),
+            (z > 0, at.wrapping_sub(16)),
+            (z < 15, at + 16),
+            (y > 0, at.wrapping_sub(256)),
+            (y + 1 < layers, at + 256),
+        ]
+        .into_iter()
+        .filter_map(|(inside, at)| inside.then_some(at))
+    };
+    // One sweep lets every block take light from its neighbours; from then on only blocks next to
+    // a changed one can change.
+    let mut changed = Vec::new();
+    for at in lowest * 256..grid.len() {
+        // Full light only falls, which the vertical pass did.
+        if opacity[at] >= 15 || grid[at] >= 14 {
+            continue;
+        }
+        let brightest = neighbours(at).map(|n| grid[n]).max().unwrap_or(0);
+        let light = brightest.saturating_sub(opacity[at].max(1));
+        if light > grid[at] {
+            grid[at] = light;
+            changed.push(at as u32);
+        }
+    }
+    while let Some(at) = changed.pop() {
+        let light = grid[at as usize];
+        for n in neighbours(at as usize) {
+            if opacity[n] >= 15 {
+                continue;
+            }
+            let next = light.saturating_sub(opacity[n].max(1));
+            if next > grid[n] {
+                grid[n] = next;
+                changed.push(n as u32);
+            }
+        }
+    }
+}
+
 fn initial_light_from_u16(
     dimension: Dimension,
     chunk: &Chunk,
@@ -4512,56 +4674,7 @@ fn initial_light_from_u16(
         // Propagate sky light horizontally/vertically across transparent blocks (e.g. under
         // tree canopies and shallow cliff overhangs) so sunlit ground doesn't stay at light 0.
         if needs_spread {
-            for _ in 0..15 {
-                let mut changed = false;
-                for y_off in min_air_y..grid_h {
-                    let row = y_off * 256;
-                    for lz in 0..16usize {
-                        let z_row = row + lz * 16;
-                        for lx in 0..16usize {
-                            let idx = z_row + lx;
-                            let op = opac[idx];
-                            if op >= 15 {
-                                continue;
-                            }
-                            let mut best = grid[idx];
-                            if best == 15 {
-                                continue;
-                            }
-                            let step = op.max(1);
-                            if lx > 0 {
-                                best = best.max(grid[idx - 1].saturating_sub(step));
-                            }
-                            if lx < 15 {
-                                best = best.max(grid[idx + 1].saturating_sub(step));
-                            }
-                            if lz > 0 {
-                                best = best.max(grid[idx - 16].saturating_sub(step));
-                            }
-                            if lz < 15 {
-                                best = best.max(grid[idx + 16].saturating_sub(step));
-                            }
-                            if y_off > 0 {
-                                best = best.max(grid[idx - 256].saturating_sub(step));
-                            }
-                            if y_off + 1 < grid_h {
-                                let above = grid[idx + 256];
-                                let loss = if above == 15 { op } else { step };
-                                best = best.max(above.saturating_sub(loss));
-                            } else {
-                                best = best.max(15u8.saturating_sub(op));
-                            }
-                            if best > grid[idx] {
-                                grid[idx] = best;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-                if !changed {
-                    break;
-                }
-            }
+            spread_sky_light(grid, opac, min_air_y);
         }
 
         for sy in 0..num_sec {
@@ -4703,8 +4816,11 @@ impl ChunkGenerator for RustGenerator {
         let min_y = chunk.min_y();
         let sections = chunk.sections().len();
         let air_u16 = self.deco.air as u16;
-        let mut raw_blocks = self.blocks_before(dimension, (x, z), u32::MAX);
+        let decorated = self.blocks_before(dimension, (x, z), u32::MAX);
+        let mut raw_blocks = Vec::with_capacity(sections * 4096);
+        raw_blocks.extend_from_slice(&decorated);
         raw_blocks.resize(sections * 4096, air_u16);
+        drop(decorated);
         let mut spawned = Vec::new();
         let mut marked: Vec<u32> = Vec::new();
         for (origin, _) in decorations_around(x, z) {
@@ -4812,6 +4928,7 @@ impl ChunkGenerator for RustGenerator {
                 heights(&mut chunk, &raw_blocks[..filled * 4096]);
             }
         }
+        self.forget_finished(dimension, x, z);
         Ok(Generated { chunk, light })
     }
 
@@ -5843,7 +5960,7 @@ mod tests {
         let generator = RustGenerator::with_vanilla_data(12345, registry, &base);
         let hashes = |&(dimension, x, z, ..): &(Dimension, i32, i32, u64, u64)| {
             let mut terrain = 0xcbf2_9ce4_8422_2325_u64;
-            let mut blocks = generator.blocks_before(dimension, (x, z), 0);
+            let mut blocks = Arc::unwrap_or_clone(generator.blocks_before(dimension, (x, z), 0));
             let filled = blocks.iter().rposition(|&state| state != 0);
             blocks.truncate(filled.map_or(0, |at| at + 1));
             fnv_bytes(
@@ -7595,6 +7712,100 @@ mod tests {
     }
 
     /// Sky light loses a level per block once a leaf has dimmed it, also straight down.
+    /// Sweeps over all blocks until none changes, like the first version of the light did.
+    fn spread_sky_light_by_sweeps(grid: &mut [u8], opacity: &[u8], lowest: usize) {
+        let grid_h = grid.len() / 256;
+        for _ in 0..15 {
+            let mut changed = false;
+            for y_off in lowest..grid_h {
+                let row = y_off * 256;
+                for lz in 0..16usize {
+                    let z_row = row + lz * 16;
+                    for lx in 0..16usize {
+                        let idx = z_row + lx;
+                        let op = opacity[idx];
+                        if op >= 15 {
+                            continue;
+                        }
+                        let mut best = grid[idx];
+                        if best == 15 {
+                            continue;
+                        }
+                        let step = op.max(1);
+                        if lx > 0 {
+                            best = best.max(grid[idx - 1].saturating_sub(step));
+                        }
+                        if lx < 15 {
+                            best = best.max(grid[idx + 1].saturating_sub(step));
+                        }
+                        if lz > 0 {
+                            best = best.max(grid[idx - 16].saturating_sub(step));
+                        }
+                        if lz < 15 {
+                            best = best.max(grid[idx + 16].saturating_sub(step));
+                        }
+                        if y_off > 0 {
+                            best = best.max(grid[idx - 256].saturating_sub(step));
+                        }
+                        if y_off + 1 < grid_h {
+                            let above = grid[idx + 256];
+                            let loss = if above == 15 { op } else { step };
+                            best = best.max(above.saturating_sub(loss));
+                        } else {
+                            best = best.max(15u8.saturating_sub(op));
+                        }
+                        if best > grid[idx] {
+                            grid[idx] = best;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn sky_light_spreads_like_repeated_sweeps() {
+        let mut state = 0x1234_5678_9abc_def1_u64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for round in 0..200 {
+            let layers = 16 * (1 + round % 3);
+            // From nearly open to nearly solid, with leaves, water and slabs in between.
+            let solid = 5 + next(90);
+            let opacity: Vec<u8> = (0..layers * 256)
+                .map(|_| match next(100) {
+                    roll if roll < solid => 15,
+                    roll if roll % 5 == 0 => 1 + next(4) as u8,
+                    _ => 0,
+                })
+                .collect();
+            let mut grid = vec![0u8; layers * 256];
+            let mut falling = [15u8; 256];
+            for at in (0..layers * 256).rev() {
+                let (op, light) = (opacity[at], &mut falling[at & 255]);
+                let loss = if *light == 15 { op } else { op.max(1) };
+                *light = if op >= 15 {
+                    0
+                } else {
+                    light.saturating_sub(loss)
+                };
+                grid[at] = *light;
+            }
+            let mut swept = grid.clone();
+            spread_sky_light(&mut grid, &opacity, 0);
+            spread_sky_light_by_sweeps(&mut swept, &opacity, 0);
+            assert!(grid == swept, "round {round}");
+        }
+    }
+
     #[test]
     fn sky_light_fades_below_leaves() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
@@ -7661,6 +7872,47 @@ mod tests {
             .unwrap();
         assert_eq!(entity.type_id, brushable);
         assert_eq!(entity.data.get("LootTableSeed"), Some(&Tag::Long(5)));
+    }
+
+    /// The terrain and decorations in the middle of a generated area are dropped, the ones along
+    /// its edge stay, and a chunk whose surroundings were dropped comes out the same again.
+    #[test]
+    fn finished_terrain_and_decorations_are_dropped() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(12345, Arc::new(registry), &base);
+        let encode = |x, z| {
+            let generated = g.generate(Dimension::Overworld, x, z).unwrap();
+            let sections = generated.chunk.sections().iter();
+            sections.map(|s| s.encode_network()).collect::<Vec<_>>()
+        };
+        let middle = encode(0, 0);
+        for (x, z) in (-3..=3i32).flat_map(|x| (-3..=3i32).map(move |z| (x, z))) {
+            if (x, z) != (0, 0) {
+                encode(x, z);
+            }
+        }
+        let terrain = |x, z| g.floors.slot((x, z)).get().is_some();
+        let decoration = |x, z| {
+            let slot = g.decorations.slot((Dimension::Overworld, x, z));
+            slot.get().is_some()
+        };
+        for (x, z) in (-3..=3i32).flat_map(|x| (-3..=3i32).map(move |z| (x, z))) {
+            let from_edge = 3 - x.abs().max(z.abs());
+            assert_eq!(terrain(x, z), from_edge < 1, "{x} {z}");
+            assert_eq!(decoration(x, z), from_edge < 2, "{x} {z}");
+        }
+        assert!(encode(0, 0) == middle);
+    }
+
+    #[test]
+    fn a_write_keeps_its_cell_and_state() {
+        for (at, state) in [(0, 0), (98_303, 43_689), (98_303, 0), (4_096, 1)] {
+            let write = Write::new(at, state);
+            assert_eq!((write.at(), write.state()), (at, state));
+        }
     }
 
     /// Only one worker is sent to build a chunk's terrain ahead of time: not a second one, and
