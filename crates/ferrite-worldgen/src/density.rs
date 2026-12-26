@@ -141,6 +141,82 @@ pub enum BinaryOp {
     Max,
 }
 
+/// A value as vanilla's `float` holds it. For `+`, `-`, `*`, `/` and `sqrt` of `f32` values the
+/// `f64` result rounded once is exactly the `f32` result.
+#[inline(always)]
+pub(crate) fn round32(v: f64) -> f64 {
+    f64::from(v as f32)
+}
+
+impl MappedOp {
+    /// `UnaryFunction`'s samplers, in vanilla's `float` arithmetic.
+    #[inline(always)]
+    pub fn apply(self, x: f32) -> f32 {
+        let leaky = |factor: f32| if x > 0.0 { x } else { x * factor };
+        match self {
+            MappedOp::Abs => x.abs(),
+            MappedOp::Square => x * x,
+            MappedOp::Cube => x * x * x,
+            MappedOp::HalfNegative => leaky(0.5),
+            MappedOp::QuarterNegative => leaky(0.25),
+            MappedOp::Squeeze => {
+                let c = x.clamp(-1.0, 1.0);
+                c / 2.0 - c * c * c / 24.0
+            }
+            MappedOp::Negate => -x,
+        }
+    }
+
+    #[inline(always)]
+    fn apply_wide(self, x: f64) -> f64 {
+        f64::from(self.apply(x as f32))
+    }
+}
+
+impl BinaryOp {
+    /// `BinaryFunction`'s samplers, in vanilla's `float` arithmetic.
+    #[inline(always)]
+    pub fn apply(self, a: f32, b: f32) -> f32 {
+        match self {
+            BinaryOp::Add => a + b,
+            BinaryOp::Sub => a - b,
+            BinaryOp::Mul => a * b,
+            // `DivSampler` does not even look at the divisor of a zero.
+            BinaryOp::Div if a == 0.0 => 0.0,
+            BinaryOp::Div => a / b,
+            BinaryOp::Min => a.min(b),
+            BinaryOp::Max => a.max(b),
+        }
+    }
+
+    #[inline(always)]
+    fn apply_wide(self, a: f64, b: f64) -> f64 {
+        f64::from(self.apply(a as f32, b as f32))
+    }
+}
+
+/// `Mth.lerp(float, float, float)`.
+#[inline(always)]
+fn lerp(t: f64, a: f64, b: f64) -> f64 {
+    let (t, a, b) = (t as f32, a as f32, b as f32);
+    f64::from(a + t * (b - a))
+}
+
+/// `DistanceMetric.EUCLIDEAN.compute`.
+fn distance_f32(dx: f64, dy: f64, dz: f64) -> f64 {
+    let (dx, dy, dz) = (dx as f32, dy as f32, dz as f32);
+    f64::from((dx * dx + dy * dy + dz * dz).sqrt())
+}
+
+/// `GradientFunction.ClampedSampler.compute`.
+#[inline(always)]
+fn gradient_at(coord: i32, (from, to): (i32, i32), (from_value, to_value): (f64, f64)) -> f64 {
+    let (from_value, to_value) = (from_value as f32, to_value as f32);
+    let factor = (to_value - from_value) / (to - from) as f32;
+    let along = coord.clamp(from.min(to), from.max(to)) - from;
+    f64::from(from_value + along as f32 * factor)
+}
+
 /// Per-chunk local evaluation cache for [`DensityFunction::Cached`] nodes.
 ///
 /// 2D nodes use an 8x8 direct-indexed column table (`64` slots per node) so all `5x5` cell corners
@@ -381,7 +457,8 @@ fn node_bounds(df: &DensityFunction, noises: &NoiseMap) -> Option<(f64, f64)> {
     if let Some(bounds) = hit {
         return bounds;
     }
-    let bounds = compute_node_bounds(df, noises);
+    // Rounding is monotone, so rounded limits hold for the rounded values.
+    let bounds = compute_node_bounds(df, noises).map(|(lo, hi)| (round32(lo), round32(hi)));
     BOUND_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if cache.is_empty() {
@@ -510,13 +587,7 @@ fn compute_node_bounds(df: &DensityFunction, noises: &NoiseMap) -> Option<(f64, 
                     let upper = if hi > 0.0 { hi } else { hi * 0.25 };
                     (lower, upper)
                 }
-                MappedOp::Squeeze => {
-                    let f = |v: f64| {
-                        let c = v.clamp(-1.0, 1.0);
-                        c / 2.0 - c * c * c / 24.0
-                    };
-                    (f(lo), f(hi))
-                }
+                MappedOp::Squeeze => (op.apply_wide(lo), op.apply_wide(hi)),
                 MappedOp::Negate => (-hi, -lo),
             };
             (out.0.is_finite() && out.1.is_finite()).then_some(out)
@@ -950,42 +1021,12 @@ impl DensityFunction {
             DensityFunction::Wrapper(inner) => inner.eval_outer_multi_f32(vals, base),
             DensityFunction::Mapped { op, input } => {
                 let x = input.eval_outer_multi_f32(vals, base);
-                match op {
-                    MappedOp::Abs => x.abs(),
-                    MappedOp::Square => x * x,
-                    MappedOp::Cube => x * x * x,
-                    MappedOp::HalfNegative => {
-                        if x > 0.0 {
-                            x
-                        } else {
-                            x * 0.5
-                        }
-                    }
-                    MappedOp::QuarterNegative => {
-                        if x > 0.0 {
-                            x
-                        } else {
-                            x * 0.25
-                        }
-                    }
-                    MappedOp::Squeeze => {
-                        let c = x.clamp(-1.0, 1.0);
-                        c / 2.0 - c * c * c / 24.0
-                    }
-                    MappedOp::Negate => -x,
-                }
+                op.apply(x)
             }
             DensityFunction::Binary { op, arg1, arg2 } => {
                 let a = arg1.eval_outer_multi_f32(vals, base);
                 let b = arg2.eval_outer_multi_f32(vals, base + arg1.interpolated_count());
-                match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Min => a.min(b),
-                    BinaryOp::Max => a.max(b),
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Div => a / b,
-                }
+                op.apply(a, b)
             }
             DensityFunction::RangeChoice {
                 input,
@@ -1048,15 +1089,11 @@ impl DensityFunction {
                         Axis::Y => y,
                         Axis::Z => zs[i],
                     };
-                    out[i] = if coord <= *from_coordinate {
-                        *from_value
-                    } else if coord >= *to_coordinate {
-                        *to_value
-                    } else {
-                        let t = (coord - *from_coordinate) as f64
-                            / (*to_coordinate - *from_coordinate) as f64;
-                        from_value + t * (to_value - from_value)
-                    };
+                    out[i] = gradient_at(
+                        coord,
+                        (*from_coordinate, *to_coordinate),
+                        (*from_value, *to_value),
+                    );
                 }
             }
             DensityFunction::Cached { id, is_2d, input } if *is_2d => {
@@ -1095,30 +1132,7 @@ impl DensityFunction {
                 input.compute_batch_xz(xs, y, zs, noises, cache, out);
                 for v in out.iter_mut() {
                     let x = *v;
-                    *v = match op {
-                        MappedOp::Abs => x.abs(),
-                        MappedOp::Square => x * x,
-                        MappedOp::Cube => x * x * x,
-                        MappedOp::HalfNegative => {
-                            if x > 0.0 {
-                                x
-                            } else {
-                                x * 0.5
-                            }
-                        }
-                        MappedOp::QuarterNegative => {
-                            if x > 0.0 {
-                                x
-                            } else {
-                                x * 0.25
-                            }
-                        }
-                        MappedOp::Squeeze => {
-                            let c = x.clamp(-1.0, 1.0);
-                            c / 2.0 - c * c * c / 24.0
-                        }
-                        MappedOp::Negate => -x,
-                    };
+                    *v = op.apply_wide(x);
                 }
             }
             DensityFunction::Binary { op, arg1, arg2 } => {
@@ -1128,20 +1142,7 @@ impl DensityFunction {
                 for i in 0..len {
                     let a = out[i];
                     let b = rhs[i];
-                    out[i] = match op {
-                        BinaryOp::Add => a + b,
-                        BinaryOp::Sub => a - b,
-                        BinaryOp::Mul => a * b,
-                        BinaryOp::Div => {
-                            if b == 0.0 {
-                                0.0
-                            } else {
-                                a / b
-                            }
-                        }
-                        BinaryOp::Min => a.min(b),
-                        BinaryOp::Max => a.max(b),
-                    };
+                    out[i] = op.apply_wide(a, b);
                 }
             }
             DensityFunction::Lerp {
@@ -1155,7 +1156,7 @@ impl DensityFunction {
                 first.compute_batch_xz(xs, y, zs, noises, cache, out);
                 second.compute_batch_xz(xs, y, zs, noises, cache, &mut b[..len]);
                 for i in 0..len {
-                    out[i] += t[i] * (b[i] - out[i]);
+                    out[i] = lerp(t[i], out[i], b[i]);
                 }
             }
             DensityFunction::Clamp { input, min, max } => {
@@ -1480,42 +1481,12 @@ impl DensityFunction {
             DensityFunction::Wrapper(inner) => inner.eval_outer_f32(v),
             DensityFunction::Mapped { op, input } => {
                 let x = input.eval_outer_f32(v);
-                match op {
-                    MappedOp::Abs => x.abs(),
-                    MappedOp::Square => x * x,
-                    MappedOp::Cube => x * x * x,
-                    MappedOp::HalfNegative => {
-                        if x > 0.0 {
-                            x
-                        } else {
-                            x * 0.5
-                        }
-                    }
-                    MappedOp::QuarterNegative => {
-                        if x > 0.0 {
-                            x
-                        } else {
-                            x * 0.25
-                        }
-                    }
-                    MappedOp::Squeeze => {
-                        let c = x.clamp(-1.0, 1.0);
-                        c / 2.0 - c * c * c / 24.0
-                    }
-                    MappedOp::Negate => -x,
-                }
+                op.apply(x)
             }
             DensityFunction::Binary { op, arg1, arg2 } => {
                 let a = arg1.eval_outer_f32(v);
                 let b = arg2.eval_outer_f32(v);
-                match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Min => a.min(b),
-                    BinaryOp::Max => a.max(b),
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Div => a / b,
-                }
+                op.apply(a, b)
             }
             _ => v,
         }
@@ -1546,7 +1517,7 @@ impl DensityFunction {
                 let c = input
                     .compute_cached_clamped(ctx, noises, cache, -1.0, 1.0)
                     .clamp(-1.0, 1.0);
-                c / 2.0 - c * c * c / 24.0
+                MappedOp::Squeeze.apply_wide(c)
             }
             DensityFunction::Binary { op, arg1, arg2 } => match op {
                 BinaryOp::Min => {
@@ -1629,21 +1600,29 @@ impl DensityFunction {
                     if let DensityFunction::Constant(k) = arg2.as_ref()
                         && *k > 0.0
                     {
-                        return arg1.compute_cached_clamped(ctx, noises, cache, lo / k, hi / k) * k;
+                        return round32(
+                            arg1.compute_cached_clamped(ctx, noises, cache, lo / k, hi / k) * k,
+                        );
                     }
                     if let DensityFunction::Constant(k) = arg1.as_ref()
                         && *k > 0.0
                     {
-                        return k * arg2.compute_cached_clamped(ctx, noises, cache, lo / k, hi / k);
+                        return round32(
+                            k * arg2.compute_cached_clamped(ctx, noises, cache, lo / k, hi / k),
+                        );
                     }
                     self.compute_cached(ctx, noises, cache)
                 }
                 BinaryOp::Add => {
                     if let DensityFunction::Constant(k) = arg2.as_ref() {
-                        return arg1.compute_cached_clamped(ctx, noises, cache, lo - k, hi - k) + k;
+                        return round32(
+                            arg1.compute_cached_clamped(ctx, noises, cache, lo - k, hi - k) + k,
+                        );
                     }
                     if let DensityFunction::Constant(k) = arg1.as_ref() {
-                        return k + arg2.compute_cached_clamped(ctx, noises, cache, lo - k, hi - k);
+                        return round32(
+                            k + arg2.compute_cached_clamped(ctx, noises, cache, lo - k, hi - k),
+                        );
                     }
                     self.compute_cached(ctx, noises, cache)
                 }
@@ -1663,17 +1642,19 @@ impl DensityFunction {
                 }
                 let a = first.compute_cached(ctx, noises, cache);
                 let b = if t > 0.0 {
+                    // A little wider than the exact limits, so that no rounding of the three steps
+                    // of the interpolation can bring a skipped value back into the range.
                     second.compute_cached_clamped(
                         ctx,
                         noises,
                         cache,
-                        a + (lo - a) / t,
-                        a + (hi - a) / t,
+                        a + (lo - 1.0e-4 - a) / t,
+                        a + (hi + 1.0e-4 - a) / t,
                     )
                 } else {
                     second.compute_cached(ctx, noises, cache)
                 };
-                a + t * (b - a)
+                lerp(t, a, b)
             }
             DensityFunction::RangeChoice {
                 input,
@@ -1726,15 +1707,11 @@ impl DensityFunction {
                     Axis::Y => ctx.y,
                     Axis::Z => ctx.z,
                 };
-                if coord <= *from_coordinate {
-                    *from_value
-                } else if coord >= *to_coordinate {
-                    *to_value
-                } else {
-                    let t = (coord - *from_coordinate) as f64
-                        / (*to_coordinate - *from_coordinate) as f64;
-                    from_value + t * (to_value - from_value)
-                }
+                gradient_at(
+                    coord,
+                    (*from_coordinate, *to_coordinate),
+                    (*from_value, *to_value),
+                )
             }
             DensityFunction::Cached { id, is_2d, input } => {
                 let cur_gen = cache.generation;
@@ -1772,30 +1749,7 @@ impl DensityFunction {
             DensityFunction::Spline(spline) => spline.evaluate_cached(ctx, noises, cache),
             DensityFunction::Mapped { op, input } => {
                 let v = cached_child(input, ctx, noises, cache);
-                match op {
-                    MappedOp::Abs => v.abs(),
-                    MappedOp::Square => v * v,
-                    MappedOp::Cube => v * v * v,
-                    MappedOp::HalfNegative => {
-                        if v > 0.0 {
-                            v
-                        } else {
-                            v * 0.5
-                        }
-                    }
-                    MappedOp::QuarterNegative => {
-                        if v > 0.0 {
-                            v
-                        } else {
-                            v * 0.25
-                        }
-                    }
-                    MappedOp::Squeeze => {
-                        let c = v.clamp(-1.0, 1.0);
-                        c / 2.0 - c * c * c / 24.0
-                    }
-                    MappedOp::Negate => -v,
-                }
+                op.apply_wide(v)
             }
             DensityFunction::Binary { op, arg1, arg2 } => match op {
                 BinaryOp::Min => {
@@ -1849,19 +1803,7 @@ impl DensityFunction {
                 _ => {
                     let a = cached_child(arg1, ctx, noises, cache);
                     let b = cached_child(arg2, ctx, noises, cache);
-                    match op {
-                        BinaryOp::Add => a + b,
-                        BinaryOp::Sub => a - b,
-                        BinaryOp::Mul => a * b,
-                        BinaryOp::Div => {
-                            if b == 0.0 {
-                                0.0
-                            } else {
-                                a / b
-                            }
-                        }
-                        BinaryOp::Min | BinaryOp::Max => unreachable!(),
-                    }
+                    op.apply_wide(a, b)
                 }
             },
             DensityFunction::Lerp {
@@ -1872,7 +1814,7 @@ impl DensityFunction {
                 let t = cached_child(alpha, ctx, noises, cache);
                 let a = cached_child(first, ctx, noises, cache);
                 let b = cached_child(second, ctx, noises, cache);
-                a + t * (b - a)
+                lerp(t, a, b)
             }
             DensityFunction::Clamp { input, min, max } => {
                 cached_child(input, ctx, noises, cache).clamp(*min, *max)
@@ -1986,7 +1928,7 @@ impl DensityFunction {
                 let dx = ctx.x as f64 - point[0];
                 let dy = ctx.y as f64 - point[1];
                 let dz = ctx.z as f64 - point[2];
-                (dx * dx + dy * dy + dz * dz).sqrt()
+                distance_f32(dx, dy, dz)
             }
             DensityFunction::EndOuterIslands(simplex) => simplex.end_island_density(ctx.x, ctx.z),
             _ => df.compute(ctx, noises),
@@ -2064,48 +2006,12 @@ impl DensityFunction {
                 .unwrap_or(0.0),
             DensityFunction::Mapped { op, input } => {
                 let v = input.compute(ctx, noises);
-                match op {
-                    MappedOp::Abs => v.abs(),
-                    MappedOp::Square => v * v,
-                    MappedOp::Cube => v * v * v,
-                    MappedOp::HalfNegative => {
-                        if v > 0.0 {
-                            v
-                        } else {
-                            v * 0.5
-                        }
-                    }
-                    MappedOp::QuarterNegative => {
-                        if v > 0.0 {
-                            v
-                        } else {
-                            v * 0.25
-                        }
-                    }
-                    MappedOp::Squeeze => {
-                        let c = v.clamp(-1.0, 1.0);
-                        c / 2.0 - c * c * c / 24.0
-                    }
-                    MappedOp::Negate => -v,
-                }
+                op.apply_wide(v)
             }
             DensityFunction::Binary { op, arg1, arg2 } => {
                 let a = arg1.compute(ctx, noises);
                 let b = arg2.compute(ctx, noises);
-                match op {
-                    BinaryOp::Add => a + b,
-                    BinaryOp::Sub => a - b,
-                    BinaryOp::Mul => a * b,
-                    BinaryOp::Div => {
-                        if b == 0.0 {
-                            0.0
-                        } else {
-                            a / b
-                        }
-                    }
-                    BinaryOp::Min => a.min(b),
-                    BinaryOp::Max => a.max(b),
-                }
+                op.apply_wide(a, b)
             }
             DensityFunction::Lerp {
                 alpha,
@@ -2115,7 +2021,7 @@ impl DensityFunction {
                 let t = alpha.compute(ctx, noises);
                 let a = first.compute(ctx, noises);
                 let b = second.compute(ctx, noises);
-                a + t * (b - a)
+                lerp(t, a, b)
             }
             DensityFunction::Clamp { input, min, max } => {
                 input.compute(ctx, noises).clamp(*min, *max)
@@ -2132,15 +2038,11 @@ impl DensityFunction {
                     Axis::Y => ctx.y,
                     Axis::Z => ctx.z,
                 };
-                if coord <= *from_coordinate {
-                    *from_value
-                } else if coord >= *to_coordinate {
-                    *to_value
-                } else {
-                    let t = (coord - *from_coordinate) as f64
-                        / (*to_coordinate - *from_coordinate) as f64;
-                    from_value + t * (to_value - from_value)
-                }
+                gradient_at(
+                    coord,
+                    (*from_coordinate, *to_coordinate),
+                    (*from_value, *to_value),
+                )
             }
             DensityFunction::Slice {
                 axis,
@@ -2185,7 +2087,7 @@ impl DensityFunction {
                 let dx = ctx.x as f64 - point[0];
                 let dy = ctx.y as f64 - point[1];
                 let dz = ctx.z as f64 - point[2];
-                (dx * dx + dy * dy + dz * dz).sqrt()
+                distance_f32(dx, dy, dz)
             }
             DensityFunction::FindTopSurface {
                 density,
@@ -2520,44 +2422,14 @@ impl OuterProgram {
                 }
                 OuterOp::Mapped(op) => {
                     let x = stack[sp - 1];
-                    stack[sp - 1] = match op {
-                        MappedOp::Abs => x.abs(),
-                        MappedOp::Square => x * x,
-                        MappedOp::Cube => x * x * x,
-                        MappedOp::HalfNegative => {
-                            if x > 0.0 {
-                                x
-                            } else {
-                                x * 0.5
-                            }
-                        }
-                        MappedOp::QuarterNegative => {
-                            if x > 0.0 {
-                                x
-                            } else {
-                                x * 0.25
-                            }
-                        }
-                        MappedOp::Squeeze => {
-                            let c = x.clamp(-1.0, 1.0);
-                            c / 2.0 - c * c * c / 24.0
-                        }
-                        MappedOp::Negate => -x,
-                    };
+                    stack[sp - 1] = op.apply(x);
                     pc += 1;
                 }
                 OuterOp::Binary(op) => {
                     sp -= 1;
                     let a = stack[sp - 1];
                     let b = stack[sp];
-                    stack[sp - 1] = match op {
-                        BinaryOp::Add => a + b,
-                        BinaryOp::Sub => a - b,
-                        BinaryOp::Mul => a * b,
-                        BinaryOp::Div => a / b,
-                        BinaryOp::Min => a.min(b),
-                        BinaryOp::Max => a.max(b),
-                    };
+                    stack[sp - 1] = op.apply(a, b);
                     pc += 1;
                 }
                 OuterOp::JumpIfOutside {

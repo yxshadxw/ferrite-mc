@@ -34,6 +34,8 @@ mod blocks;
 mod composter;
 mod consume;
 mod generator;
+mod java_math;
+mod java_set;
 mod lighting;
 mod painting;
 #[cfg(test)]

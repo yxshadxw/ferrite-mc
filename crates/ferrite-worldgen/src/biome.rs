@@ -856,6 +856,83 @@ impl MultiNoiseBiomeSource {
         best.id
     }
 
+    /// Whether another entry may be exactly as close as the one a column cell got. Vanilla then
+    /// keeps the entry of the lookup before (`Climate.RTree.lastResult`), which the column queries
+    /// do not know: such a chunk has to be filled with [`Self::find_biome_after`].
+    pub fn may_tie(&self, target: [f32; 6], zero_biome: u32, zero_dist_sq_5d: i64) -> bool {
+        let Some(caves) = &self.fast_caves else {
+            return false;
+        };
+        let q = quantize_target(target);
+        let d = i64::from(q[4]);
+        if d <= 0 {
+            return false;
+        }
+        let surface = zero_dist_sq_5d + (d * d).min((d - 10_000) * (d - 10_000));
+        let (mut best, mut tied) = (surface, false);
+        let mut best_id = zero_biome;
+        for (cave, id) in caves {
+            let dist = cave.dist_sq(q);
+            if dist < best {
+                (best, best_id, tied) = (dist, *id, false);
+            } else if dist == best && *id != best_id {
+                tied = true;
+            }
+        }
+        tied
+    }
+
+    /// Whether the column's climate lies on the edge of the surface entry it got, which the
+    /// neighbouring entry shares, or is as close to another entry.
+    pub fn on_surface_edge(&self, mut base_2d: [f32; 6]) -> bool {
+        let Some(tree) = &self.zero_depth_tree else {
+            return false;
+        };
+        base_2d[4] = 0.0;
+        let q = quantize_target(base_2d);
+        if self.fast_caves.is_none() {
+            // The points of the Nether have no edges: it is halfway between two of them.
+            let mut nearest = [i64::MAX; 2];
+            for (point, _) in &self.entries {
+                let distance = point.fitness(q.map(i64::from));
+                if distance < nearest[1] {
+                    nearest[1] = distance.max(nearest[0]);
+                    nearest[0] = distance.min(nearest[0]);
+                }
+            }
+            return nearest[0] == nearest[1];
+        }
+        let key = std::ptr::from_ref(tree.as_ref()) as usize;
+        let mut best = last_rtree_hint(key, q, true);
+        let hint = RTREE_LAST.with(std::cell::Cell::get);
+        tree.search(q, &mut best);
+        let leaf = match (best.leaf, hint) {
+            (Some(leaf), _) => tree.leaves[leaf as usize],
+            (None, Some((_, leaf))) => leaf,
+            (None, None) => return false,
+        };
+        [0, 1, 2, 3, 5]
+            .into_iter()
+            .any(|i| q[i] == leaf.qbox.min[i] || q[i] == leaf.qbox.max[i])
+    }
+
+    /// `Climate.RTree.search` with an explicit `lastResult`, which it updates. `None` stands for
+    /// the state before the first search.
+    pub fn find_biome_after(&self, target: [f32; 6], last: &mut Option<u32>) -> Option<u32> {
+        let tree = self.tree.as_ref()?;
+        let q = quantize_target(target);
+        let hint = last.map(|leaf| tree.leaves[leaf as usize]);
+        let mut best = RTreeBest {
+            id: hint.map_or(0, |leaf| leaf.id),
+            dist: hint.map_or(i64::MAX, |leaf| leaf.qbox.dist_sq(q)),
+            is_zero: false,
+            leaf: *last,
+        };
+        tree.search(q, &mut best);
+        *last = best.leaf;
+        Some(best.id)
+    }
+
     /// Evaluates the winning biome at `target` and returns `(biome_id, holds_for_all_non_positive_depth)`.
     /// When `target[4] == 0.0` and the second element is `true`, any query with the same 5 horizontal
     /// climate channels and `depth <= 0.0` is mathematically guaranteed to return `biome_id`.

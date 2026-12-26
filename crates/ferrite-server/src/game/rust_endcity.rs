@@ -365,23 +365,24 @@ impl RustGenerator {
             pieces
                 .into_iter()
                 .map(|p| super::pieces::TemplatePiece {
+                    kind: super::pieces::PieceKind::EndCity {
+                        // `addPiece(…, overwrite)`.
+                        overwrite: !matches!(
+                            p.location.as_str(),
+                            "end_city/second_floor_1"
+                                | "end_city/second_floor_2"
+                                | "end_city/third_floor_1"
+                                | "end_city/third_floor_2"
+                                | "end_city/second_roof"
+                        ),
+                    },
                     location: p.location,
                     origin: p.position,
                     rotation: p.rotation,
                     mirror: 0,
                     pivot: [0, 0],
                     bounds: p.bounds,
-                    snap_to_surface: false,
-                    ocean_floor: false,
-                    mossiness: 0.0,
-                    air_pocket: false,
-                    ruined_portal: false,
-                    overgrown: false,
-                    cold: false,
-                    vines: false,
-                    replace_with_blackstone: false,
-                    in_nether: false,
-                    feature_index: 0,
+                    ..Default::default()
                 })
                 .collect()
         })

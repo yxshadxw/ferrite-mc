@@ -1,9 +1,6 @@
 //! Piece boxes of mineshafts, after vanilla `MineshaftStructure.findGenerationPoint` and
 //! `MineshaftPieces` (room, corridor, crossing and stairs), including `moveBelowSeaLevel`.
 
-use std::collections::HashSet;
-use std::sync::Mutex;
-
 use super::fortress::Legacy;
 use super::{Dimension, RustGenerator};
 
@@ -39,11 +36,27 @@ pub(super) struct Layout {
     pub(super) pieces: Vec<Piece>,
     pub(super) entrances: Vec<[i32; 6]>,
     pub(super) mesa: bool,
-    /// `MineShaftCorridor.hasPlacedSpider`, by piece index. Vanilla keeps the flag on the structure
-    /// start (`hps` in its NBT) and shares that start across every chunk pass that places it, so a
-    /// spider corridor places one spawner and later chunks skip the spider block's random draws.
-    /// The layout is cached per start, which gives the same lifetime here.
-    pub(super) spiders: Mutex<HashSet<usize>>,
+    /// How far the pieces moved from the height they were laid out at.
+    pub(super) offset: i32,
+}
+
+impl Layout {
+    /// Whether the box around all pieces touches a chunk, which makes the chunk refer to the start.
+    pub(super) fn reaches(&self, chunk_x: i32, chunk_z: i32) -> bool {
+        let edge = |i: usize, far: bool| {
+            let of = self.pieces.iter().map(|piece| piece.bounds[i]);
+            if far { of.max() } else { of.min() }
+        };
+        let (Some(x0), Some(z0), Some(x1), Some(z1)) =
+            (edge(0, false), edge(2, false), edge(3, true), edge(5, true))
+        else {
+            return false;
+        };
+        x0 <= chunk_x * 16 + 15
+            && x1 >= chunk_x * 16
+            && z0 <= chunk_z * 16 + 15
+            && z1 >= chunk_z * 16
+    }
 }
 
 /// `StructurePiecesBuilder` plus the random the pieces are generated with.
@@ -393,7 +406,7 @@ impl RustGenerator {
                 .map(|b| shifted(*b, 0, dy, 0))
                 .collect(),
             mesa,
-            spiders: Mutex::new(HashSet::new()),
+            offset: dy,
         }
     }
 }

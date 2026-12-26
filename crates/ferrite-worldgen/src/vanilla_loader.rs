@@ -15,6 +15,7 @@ use crate::chunk_gen::{
 };
 use crate::density::{
     Axis, BinaryOp, CubicSpline, DensityFunction, MappedOp, NoiseMap, SplinePoint, SplineValue,
+    round32,
 };
 use crate::noise::{BlendedNoise, NormalNoise, SimplexNoise};
 use crate::random::{NoiseFactory, NoiseRandom, XoroshiroRandom};
@@ -436,7 +437,7 @@ fn compile_density(
     next_cache_id: &mut usize,
 ) -> Result<DensityFunction, LoaderError> {
     if let Some(num) = val.as_f64() {
-        return Ok(DensityFunction::Constant(num));
+        return Ok(DensityFunction::Constant(round32(num)));
     }
     if let Some(id) = val.as_str() {
         if let Some(cached) = resolved.get(id) {
@@ -545,8 +546,16 @@ fn compile_density(
         }),
         "minecraft:clamp" => Ok(DensityFunction::Clamp {
             input: Box::new(sub("input")?),
-            min: obj.get("min").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            max: obj.get("max").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            min: obj
+                .get("min")
+                .and_then(|v| v.as_f64())
+                .map(round32)
+                .unwrap_or(0.0),
+            max: obj
+                .get("max")
+                .and_then(|v| v.as_f64())
+                .map(round32)
+                .unwrap_or(0.0),
         }),
         "minecraft:gradient" => Ok(DensityFunction::Gradient {
             axis: parse_axis(obj.get("axis").and_then(|v| v.as_str())),
@@ -561,8 +570,13 @@ fn compile_density(
             from_value: obj
                 .get("from_value")
                 .and_then(|v| v.as_f64())
+                .map(round32)
                 .unwrap_or(0.0),
-            to_value: obj.get("to_value").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            to_value: obj
+                .get("to_value")
+                .and_then(|v| v.as_f64())
+                .map(round32)
+                .unwrap_or(0.0),
         }),
         "minecraft:slice" => Ok(DensityFunction::Slice {
             axis: parse_axis(obj.get("axis").and_then(|v| v.as_str())),
@@ -654,10 +668,12 @@ fn compile_density(
             min_inclusive: obj
                 .get("min_inclusive")
                 .and_then(|v| v.as_f64())
+                .map(round32)
                 .unwrap_or(0.0),
             max_exclusive: obj
                 .get("max_exclusive")
                 .and_then(|v| v.as_f64())
+                .map(round32)
                 .unwrap_or(0.0),
             when_in_range: Box::new(sub("when_in_range")?),
             when_out_of_range: Box::new(sub("when_out_of_range")?),
@@ -667,7 +683,7 @@ fn compile_density(
             let thresholds = obj
                 .get("thresholds")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_f64()).collect())
+                .map(|arr| arr.iter().filter_map(|x| x.as_f64()).map(round32).collect())
                 .unwrap_or_default();
             let mut functions = Vec::new();
             if let Some(arr) = obj.get("functions").and_then(|v| v.as_array()) {

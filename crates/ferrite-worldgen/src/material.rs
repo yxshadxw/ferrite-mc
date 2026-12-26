@@ -1926,7 +1926,8 @@ impl MaterialSystem {
             for (lz, &sd_n) in sd_noise.iter().enumerate() {
                 let col = lz * 16 + lx;
                 let wz = base_z + lz as i32;
-                let starting_height = heights[col] + 1;
+                // `getHeight(WORLD_SURFACE_WG) + 1`: the cell above the highest block.
+                let starting_height = heights[col];
                 ctx.x = wx;
                 ctx.y = starting_height;
                 ctx.z = wz;
@@ -2385,7 +2386,6 @@ impl MaterialSystem {
         ctx.apply(&self.rule)
     }
 
-    /// `MaterialSystem.erodedBadlandsExtension`: the pillars of the eroded badlands.
     /// `MaterialSystem.frozenOceanExtension`: icebergs of packed ice and snow.
     fn frozen_ocean_extension(
         &self,
@@ -2588,8 +2588,8 @@ pub fn load_for_generator(
         legacy_random: settings["legacy_random_source"].as_bool().unwrap_or(false),
         sea_level,
         states,
-        min_gen_y: settings["min_y"].as_i64().unwrap_or(-64) as i32,
-        gen_depth: settings["height"].as_i64().unwrap_or(384) as i32,
+        min_gen_y: settings["noise"]["min_y"].as_i64().unwrap_or(-64) as i32,
+        gen_depth: settings["noise"]["height"].as_i64().unwrap_or(384) as i32,
     };
     MaterialSystem::load(&settings["material_rule"], &resolver)
 }

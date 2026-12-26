@@ -9,8 +9,7 @@
 //! Per template block, in vanilla's order: `BlockIgnore(structure_block)`, jigsaw replacement
 //! (done by `Template`), the element's processor list (`rule`, `protected_blocks`,
 //! `block_rot`), then the terrain-matching `GravityProcessor`; the result is rotated and
-//! written when it lies inside the chunk. Not modelled: the `capped` processor, template
-//! entities, waterlogging beyond `waterlogged` blocks standing in water.
+//! written when it lies inside the chunk. The `capped` processor picks its blocks after that.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,9 +38,51 @@ enum Test {
     StateMatch(Option<u16>),
 }
 
+/// `AxisAlignedLinearPosTest`: a chance that grows with the distance from the reference position of
+/// the structure.
+struct LinearPos {
+    /// 0, 1 or 2 for x, y or z.
+    axis: usize,
+    min_chance: f32,
+    max_chance: f32,
+    min_dist: i32,
+    max_dist: i32,
+}
+
+impl LinearPos {
+    fn parse(json: &Value) -> Option<Self> {
+        if json.get("predicate_type").and_then(Value::as_str).map(norm)
+            != Some("axis_aligned_linear_pos")
+        {
+            return None;
+        }
+        let chance = |key: &str| json.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let dist = |key: &str| json.get(key).and_then(Value::as_i64).unwrap_or(0) as i32;
+        Some(Self {
+            axis: match json.get("axis").and_then(Value::as_str) {
+                Some("x") => 0,
+                Some("z") => 2,
+                _ => 1,
+            },
+            min_chance: chance("min_chance"),
+            max_chance: chance("max_chance"),
+            min_dist: dist("min_dist"),
+            max_dist: dist("max_dist"),
+        })
+    }
+
+    fn test(&self, pos: [i32; 3], reference: [i32; 3], random: &mut Legacy) -> bool {
+        let distance = (pos[self.axis] - reference[self.axis]).abs() as f32;
+        let (from, to) = (self.min_dist as f32, self.max_dist as f32);
+        let along = ((distance - from) / (to - from)).clamp(0.0, 1.0);
+        random.next_float() <= self.min_chance + along * (self.max_chance - self.min_chance)
+    }
+}
+
 struct Rule {
     input: Test,
     location: Test,
+    position: Option<LinearPos>,
     output: Option<u16>,
 }
 
@@ -65,7 +106,7 @@ fn norm(name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
-fn block_name(state: u16) -> &'static str {
+pub(super) fn block_name(state: u16) -> &'static str {
     ferrite_data::blocks::state(state).map_or("", |(name, _)| norm(name))
 }
 
@@ -144,6 +185,7 @@ fn parse_processor(json: &Value) -> Processor {
                             location: parse_test(
                                 r.get("location_predicate").unwrap_or(&Value::Null),
                             ),
+                            position: r.get("position_predicate").and_then(LinearPos::parse),
                             output: r.get("output_state").and_then(parse_state_json),
                         })
                         .collect()
@@ -280,20 +322,22 @@ fn in_tag(tag: &Members, state: u16) -> bool {
 }
 
 /// `waterlogged=false` becomes `true` for a block standing in water.
-fn waterlog(state: u16) -> u16 {
+pub(super) fn waterlog(state: u16) -> u16 {
     let Some((name, props)) = ferrite_data::blocks::state(state) else {
         return state;
     };
-    if !props.contains(&("waterlogged", "false")) {
+    // `SlabBlock.placeLiquid` leaves double slabs dry.
+    if !props.contains(&("waterlogged", "false")) || props.contains(&("type", "double")) {
         return state;
     }
     let changed: Vec<(&str, &str)> = props
         .iter()
         .map(|&(k, v)| {
-            if k == "waterlogged" {
-                (k, "true")
-            } else {
-                (k, v)
+            match k {
+                "waterlogged" => (k, "true"),
+                // Campfires and candles go out.
+                "lit" if name.contains("campfire") || name.contains("candle") => (k, "false"),
+                _ => (k, v),
             }
         })
         .collect();
@@ -311,12 +355,14 @@ struct Candidate<'t> {
 }
 
 /// `RuleProcessor`, `ProtectedBlockProcessor` and `BlockRotProcessor` on one block; `None` drops it.
-/// `location` is the world block at the position, unknown outside the chunk.
+/// `reference` is the reference position of the structure, `location` the world block at `pos`, unknown outside the
+/// chunk.
 fn run_processor(
     processor: &Processor,
     original: u16,
     state: u16,
     pos: [i32; 3],
+    reference: [i32; 3],
     location: Option<u16>,
 ) -> Option<u16> {
     let fresh = || Legacy::new(get_seed(pos[0], pos[1], pos[2]) as i64);
@@ -326,6 +372,10 @@ fn run_processor(
             for rule in rules {
                 if rule_test(&rule.input, Some(state), &mut random)
                     && rule_test(&rule.location, location, &mut random)
+                    && rule
+                        .position
+                        .as_ref()
+                        .is_none_or(|test| test.test(pos, reference, &mut random))
                 {
                     return Some(rule.output.unwrap_or(state));
                 }
@@ -383,11 +433,25 @@ pub(super) fn piece_entities(piece: &Piece, chunk_x: i32, chunk_z: i32) -> Vec<C
     out
 }
 
-/// The blocks of `piece` that fall inside `view`'s chunk.
+/// The order `CappedProcessor` tries the `len` blocks of a piece at `position` in.
+pub(super) fn capped_order(seed: u64, position: [i32; 3], len: usize) -> Vec<usize> {
+    let factory = Legacy::new(seed as i64).next_long();
+    let [x, y, z] = position;
+    let mut random = Legacy::new(get_seed(x, y, z) as i64 ^ factory);
+    let mut order: Vec<usize> = (0..len).collect();
+    for i in (2..=len).rev() {
+        order.swap(i - 1, random.next_int(i as i32) as usize);
+    }
+    order
+}
+
+/// The blocks of `piece` that fall inside `view`'s chunk; `reference` is the position under the
+/// middle of the structure's first piece.
 pub(super) fn piece_blocks(
     root: &Path,
     seed: u64,
     piece: &Piece,
+    reference: [i32; 3],
     view: &ChunkView<'_>,
 ) -> Vec<PlacedBlock> {
     let mut out = Vec::new();
@@ -430,7 +494,7 @@ pub(super) fn piece_blocks(
             let mut current = state;
             let mut keep = true;
             for processor in list.iter() {
-                match run_processor(processor, state, current, pos, location) {
+                match run_processor(processor, state, current, pos, reference, location) {
                     Some(next) => current = next,
                     None => {
                         keep = false;
@@ -464,18 +528,9 @@ pub(super) fn piece_blocks(
             if *limit <= 0 || blocks.is_empty() {
                 continue;
             }
-            let mut factory = Legacy::new(seed as i64);
-            let factory_seed = factory.next_long();
-            let at = piece.position;
-            let mut random = Legacy::new(get_seed(at[0], at[1], at[2]) as i64 ^ factory_seed);
             let max = (*limit as usize).min(blocks.len());
-            let mut order: Vec<usize> = (0..blocks.len()).collect();
-            for i in (2..=order.len()).rev() {
-                let swap_to = random.next_int(i as i32) as usize;
-                order.swap(i - 1, swap_to);
-            }
             let mut replaced = 0;
-            for index in order {
+            for index in capped_order(seed, piece.position, blocks.len()) {
                 if replaced >= max {
                     break;
                 }
@@ -485,8 +540,14 @@ pub(super) fn piece_blocks(
                     .find(|(local, _, _)| *local == candidate.local)
                     .map_or(candidate.state, |(_, s, _)| s);
                 let location = view.state(candidate.pos[0], candidate.pos[1], candidate.pos[2]);
-                let changed =
-                    run_processor(delegate, original, candidate.state, candidate.pos, location);
+                let changed = run_processor(
+                    delegate,
+                    original,
+                    candidate.state,
+                    candidate.pos,
+                    reference,
+                    location,
+                );
                 if let Some(next) = changed
                     && next != candidate.state
                 {
@@ -507,9 +568,10 @@ pub(super) fn piece_blocks(
                 continue;
             }
             let mut state = transform_state(candidate.state, rotation, Mirror::None);
-            if view
-                .state(x, y, z)
-                .is_some_and(|s| block_name(s) == "water")
+            if piece.waterlog
+                && view
+                    .state(x, y, z)
+                    .is_some_and(|s| block_name(s) == "water")
             {
                 state = waterlog(state);
             }
@@ -561,6 +623,7 @@ mod tests {
             rigid: true,
             ground_level_delta: 0,
             junctions: Vec::new(),
+            waterlog: true,
         };
         // Block 100 is in chunk 6, block 200 in chunk 12.
         let here = piece_entities(&piece, 6, 12);
@@ -594,7 +657,7 @@ mod tests {
         };
         assert_eq!(*limit, 2);
         let stone = ferrite_data::blocks::default_state("stone").unwrap();
-        let out = run_processor(delegate, stone, stone, [0, 0, 0], None);
+        let out = run_processor(delegate, stone, stone, [0, 0, 0], [0; 3], None);
         assert_eq!(
             out,
             ferrite_data::blocks::default_state("suspicious_gravel")
@@ -610,8 +673,8 @@ mod tests {
         };
         let stone = ferrite_data::blocks::default_state("stone").unwrap();
         for x in 0..32 {
-            let first = run_processor(&rot, stone, stone, [x, 64, 3], None);
-            let second = run_processor(&rot, stone, stone, [x, 64, 3], None);
+            let first = run_processor(&rot, stone, stone, [x, 64, 3], [0; 3], None);
+            let second = run_processor(&rot, stone, stone, [x, 64, 3], [0; 3], None);
             assert_eq!(first, second);
         }
     }

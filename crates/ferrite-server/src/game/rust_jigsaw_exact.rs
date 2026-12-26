@@ -472,6 +472,7 @@ struct Def {
     max_horizontal: i32,
     max_vertical: i32,
     expansion_hack: bool,
+    waterlog: bool,
     project_to_heightmap: bool,
     start_height: StartHeight,
     padding_bottom: i32,
@@ -515,6 +516,8 @@ pub(super) struct Piece {
     pub ground_level_delta: i32,
     /// `JigsawJunction` source `(x, groundY, z)` of each junction of the piece.
     pub junctions: Vec<[i32; 3]>,
+    /// `LiquidSettings.APPLY_WATERLOGGING`: blocks placed into water take it up.
+    pub waterlog: bool,
 }
 
 /// The start of a jigsaw structure: the stub position (for the biome check) and its pieces.
@@ -868,6 +871,7 @@ impl Library {
                     rigid: p.element.rigid(),
                     ground_level_delta: p.ground_level_delta,
                     junctions: p.junctions,
+                    waterlog: def.waterlog,
                 })
                 .collect(),
         })
@@ -982,6 +986,8 @@ fn parse_def(json: &Value) -> Option<Def> {
         max_depth: json.get("size")?.as_i64()? as i32,
         max_horizontal,
         max_vertical,
+        waterlog: json.get("liquid_settings").and_then(Value::as_str)
+            != Some("ignore_waterlogging"),
         expansion_hack: json
             .get("use_expansion_hack")
             .and_then(Value::as_bool)

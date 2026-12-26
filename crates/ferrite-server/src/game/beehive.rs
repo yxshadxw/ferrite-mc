@@ -64,6 +64,17 @@ impl Occupant {
         })
     }
 
+    /// `BeehiveBlockEntity.Occupant.create`: a bee that has never left the nest.
+    pub fn new_bee(ticks_in_hive: i32) -> Self {
+        let mut entity_data = Compound::new();
+        entity_data.insert("id".into(), Tag::String("minecraft:bee".into()));
+        Self {
+            entity_data,
+            ticks_in_hive,
+            min_ticks_in_hive: MIN_OCCUPATION_TICKS_NECTARLESS,
+        }
+    }
+
     /// `BeeData.hasNectar` reads `HasNectar` from the stored entity NBT.
     pub fn has_nectar(&self) -> bool {
         matches!(

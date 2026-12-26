@@ -666,6 +666,44 @@ impl<'a> Aquifer<'a> {
         Some(fluid)
     }
 
+    /// `shouldScheduleFluidUpdate` after `computeSubstance` put a fluid at a position: whether that
+    /// fluid is near the border to another fluid level, and has to flow once its chunk is complete.
+    pub fn schedules_fluid(&mut self, x: i32, y: i32, z: i32) -> bool {
+        /// `FLOWING_UPDATE_SIMULARITY`, as the difference of two squared distances.
+        const NEAR: i32 = 12 * 12 - 10 * 10;
+        if y > self.skip_sampling_above_y || self.global_fluid(y).at(y) == Fluid::Lava {
+            return false;
+        }
+        self.ensure_candidates([grid_x(x - 5), grid_y(y + 1), grid_x(z - 5)]);
+        // The four nearest centres; of two as near, the later one comes first.
+        let mut nearest = [(i32::MAX, 0usize); 4];
+        for i in 0..12 {
+            let [dx, dy, dz] = [
+                self.last_cand_x[i] - x,
+                self.last_cand_y[i] - y,
+                self.last_cand_z[i] - z,
+            ];
+            let distance = dx * dx + dy * dy + dz * dz;
+            if let Some(slot) = nearest.iter().position(|&(other, _)| distance <= other) {
+                nearest[slot..].rotate_right(1);
+                nearest[slot] = (distance, self.last_cand_idx[i]);
+            }
+        }
+        let status = nearest.map(|(_, index)| self.status(index));
+        let differ =
+            |a: usize, b: usize| nearest[b].0 - nearest[a].0 <= NEAR && status[a] != status[b];
+        if nearest[1].0 - nearest[0].0 >= 25 {
+            return differ(0, 1);
+        }
+        if status[0].at(y) == Fluid::Water && self.global_fluid(y - 1).at(y - 1) == Fluid::Lava {
+            return true;
+        }
+        status[0] != status[1]
+            || differ(1, 2)
+            || differ(0, 2)
+            || nearest[2].0 - nearest[0].0 <= NEAR && differ(0, 3)
+    }
+
     fn pressure(
         &mut self,
         x: i32,
@@ -836,7 +874,8 @@ impl<'a> Aquifer<'a> {
         let cell_y = y.div_euclid(40);
         let cell_z = z.div_euclid(16);
         let middle_y = cell_y * 40 + 20;
-        let spread = self.sample(Which::Spread, cell_x, cell_y, cell_z) * 10.0;
+        // A float product, like the sample itself.
+        let spread = f64::from(self.sample(Which::Spread, cell_x, cell_y, cell_z) as f32 * 10.0);
         let quantized = (spread / 3.0).floor() as i32 * 3;
         lowest_surface_level.min(middle_y + quantized)
     }

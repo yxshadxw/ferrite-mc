@@ -82,8 +82,13 @@ pub struct TemplateEntity {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
     pub size: [i32; 3],
-    palette: Vec<Option<u16>>,
+    /// One or more variants of the palette (the woods of a shipwreck).
+    palettes: Vec<Vec<Option<u16>>>,
+    /// In the order vanilla places them (`StructureTemplate.buildInfoList`): full blocks, the
+    /// others, then those with NBT, each sorted by y, x and z.
     blocks: Vec<([i32; 3], usize, Option<Compound>)>,
+    /// The jigsaw blocks among them, by position, and what they become.
+    jigsaws: Vec<([i32; 3], u16)>,
     entities: Vec<TemplateEntity>,
 }
 
@@ -152,18 +157,19 @@ impl Template {
     /// Parses the decompressed root compound of a template file.
     pub fn from_nbt(root: &Compound) -> Option<Self> {
         let size = ints(root.get("size"))?;
-        let palette_entries: Vec<&Compound> = match root.get("palette") {
-            Some(tag) => compounds(Some(tag)),
-            None => match root.get("palettes") {
-                Some(Tag::List(List::List(lists))) => match lists.first() {
-                    Some(List::Compound(values)) => values.iter().collect(),
+        let states = |entries: Vec<&Compound>| entries.into_iter().map(palette_state).collect();
+        let palettes: Vec<Vec<Option<u16>>> = match (root.get("palette"), root.get("palettes")) {
+            (None, Some(Tag::List(List::List(lists)))) if !lists.is_empty() => lists
+                .iter()
+                .map(|list| match list {
+                    List::Compound(values) => states(values.iter().collect()),
                     _ => Vec::new(),
-                },
-                _ => Vec::new(),
-            },
+                })
+                .collect(),
+            (palette, _) => vec![states(compounds(palette))],
         };
-        let palette = palette_entries.iter().map(|e| palette_state(e)).collect();
         let mut blocks = Vec::new();
+        let mut jigsaws = Vec::new();
         for block in compounds(root.get("blocks")) {
             let pos = ints(block.get("pos"))?;
             let Some(Tag::Int(state)) = block.get("state") else {
@@ -171,23 +177,32 @@ impl Template {
             };
             let mut index = usize::try_from(*state).ok()?;
             let pos = [*pos.first()?, *pos.get(1)?, *pos.get(2)?];
+            let class = if block.get("nbt").is_some() {
+                2
+            } else {
+                let state = palettes[0].get(index).copied().flatten();
+                u8::from(!state.is_some_and(super::neighbors::full_block))
+            };
             // Jigsaw blocks turn into what they were meant to become.
             if let Some(Tag::Compound(nbt)) = block.get("nbt")
                 && let Some(Tag::String(final_state)) = nbt.get("final_state")
                 && let Some(id) = parse_state(final_state)
             {
-                blocks.push((pos, usize::MAX - usize::from(id), None));
+                jigsaws.push((pos, id));
+                blocks.push((class, (pos, usize::MAX - usize::from(id), None)));
                 continue;
             }
-            if index >= palette_entries.len() {
+            if index >= palettes[0].len() {
                 index = usize::MAX;
             }
             let nbt = match block.get("nbt") {
                 Some(Tag::Compound(nbt)) if nbt.get("id").is_some() => Some(nbt.clone()),
                 _ => None,
             };
-            blocks.push((pos, index, nbt));
+            blocks.push((class, (pos, index, nbt)));
         }
+        blocks.sort_by_key(|&(class, ([x, y, z], _, _))| (class, y, x, z));
+        let blocks = blocks.into_iter().map(|(_, block)| block).collect();
         let mut entities = Vec::new();
         for entity in compounds(root.get("entities")) {
             let (Some(Tag::List(List::Double(pos))), Some(Tag::Compound(nbt))) =
@@ -207,8 +222,9 @@ impl Template {
         }
         Some(Self {
             size: [*size.first()?, *size.get(1)?, *size.get(2)?],
-            palette,
+            palettes,
             blocks,
+            jigsaws,
             entities,
         })
     }
@@ -217,11 +233,30 @@ impl Template {
     /// their `final_state`) and block entity NBT. `structure_void` and `structure_block` are
     /// included; callers drop them like vanilla's `BlockIgnoreProcessor`.
     pub fn raw_blocks(&self) -> impl Iterator<Item = ([i32; 3], u16, Option<&Compound>)> + '_ {
+        self.palette_blocks(0)
+    }
+
+    /// The jigsaw blocks and what they become.
+    pub fn jigsaws(&self) -> &[([i32; 3], u16)] {
+        &self.jigsaws
+    }
+
+    /// How many variants of its palette the template has.
+    pub fn palette_count(&self) -> usize {
+        self.palettes.len()
+    }
+
+    /// [`Self::raw_blocks`] with one of the [`Self::palette_count`] palettes.
+    pub fn palette_blocks(
+        &self,
+        palette: usize,
+    ) -> impl Iterator<Item = ([i32; 3], u16, Option<&Compound>)> + '_ {
+        let palette = self.palettes.get(palette).map_or(&[][..], Vec::as_slice);
         self.blocks.iter().filter_map(|(pos, index, nbt)| {
             let state = if *index > usize::MAX / 2 {
                 u16::try_from(usize::MAX - index).ok()
             } else {
-                self.palette.get(*index).copied().flatten()
+                palette.get(*index).copied().flatten()
             }?;
             Some((*pos, state, nbt.as_ref()))
         })
@@ -281,7 +316,7 @@ impl Template {
             let state = if *index > usize::MAX / 2 {
                 u16::try_from(usize::MAX - index).ok()
             } else {
-                self.palette.get(*index).copied().flatten()
+                self.palettes[0].get(*index).copied().flatten()
             };
             let Some(state) = state else { continue };
             let Some((name, _)) = ferrite_data::blocks::state(state) else {
@@ -562,6 +597,21 @@ pub fn transform_state(state: u16, rotation: Rotation, mirror: Mirror) -> u16 {
     transformed
 }
 
+/// `StairBlock.mirror`: corners change hands when the stairs turn around, but an inner corner only
+/// does so in a `LEFT_RIGHT` mirror.
+fn mirror_stairs_shape(shape: &str, facing: &str, mirror: Mirror) -> String {
+    let turns = match mirror {
+        Mirror::None => false,
+        Mirror::LeftRight => matches!(facing, "north" | "south"),
+        Mirror::FrontBack => matches!(facing, "east" | "west") && shape.starts_with("outer"),
+    };
+    match shape.split_once('_') {
+        Some((corner, "left")) if turns => format!("{corner}_right"),
+        Some((corner, "right")) if turns => format!("{corner}_left"),
+        _ => shape.to_owned(),
+    }
+}
+
 fn transform_state_uncached(state: u16, rotation: Rotation, mirror: Mirror) -> u16 {
     let Some((name, props)) = ferrite_data::blocks::state(state) else {
         return state;
@@ -608,6 +658,13 @@ fn transform_state_uncached(state: u16, rotation: Rotation, mirror: Mirror) -> u
                 if let Some(value_from) = from.and_then(|d| get(&d)) {
                     *value = value_from;
                 }
+            }
+            // `DoorBlock.mirror`.
+            "hinge" if mirror != Mirror::None => {
+                *value = if value == "left" { "right" } else { "left" }.to_owned();
+            }
+            "shape" if name.ends_with("_stairs") => {
+                *value = mirror_stairs_shape(value, &get("facing").unwrap_or_default(), mirror);
             }
             _ => {}
         }
@@ -702,7 +759,8 @@ mod tests {
         let template = Template::from_nbt(&root).unwrap();
         let stone = id("minecraft:stone");
         let placed = template.place(Rotation::Clockwise90, Mirror::None, 1.0, 1);
-        assert_eq!(placed, vec![([0, 0, 1], stone), ([-1, 0, 0], stone)]);
+        // Sorted by y, x and z before the rotation.
+        assert_eq!(placed, vec![([-1, 0, 0], stone), ([0, 0, 1], stone)]);
         assert!(
             template
                 .place(Rotation::None, Mirror::None, 0.0, 1)

@@ -662,8 +662,9 @@ pub(super) fn ring_positions(
         let dist = f64::from(4 * distance)
             + f64::from(distance * circle * 6)
             + (random.next_double() - 0.5) * (f64::from(distance) * 2.5);
-        let initial_x = (angle.cos() * dist + 0.5).floor() as i64 as i32;
-        let initial_z = (angle.sin() * dist + 0.5).floor() as i64 as i32;
+        let (sin, cos) = crate::game::java_math::sin_cos(angle);
+        let initial_x = (cos * dist + 0.5).floor() as i64 as i32;
+        let initial_z = (sin * dist + 0.5).floor() as i64 as i32;
         let fork = Legacy::new(random.next_long());
         searches.push((initial_x, initial_z, fork));
         angle += std::f64::consts::PI * 2.0 / f64::from(spread);
@@ -720,8 +721,9 @@ where
         let dist = f64::from(4 * distance)
             + f64::from(distance * circle * 6)
             + (random.next_double() - 0.5) * (f64::from(distance) * 2.5);
-        let initial_x = (angle.cos() * dist + 0.5).floor() as i64 as i32;
-        let initial_z = (angle.sin() * dist + 0.5).floor() as i64 as i32;
+        let (sin, cos) = crate::game::java_math::sin_cos(angle);
+        let initial_x = (cos * dist + 0.5).floor() as i64 as i32;
+        let initial_z = (sin * dist + 0.5).floor() as i64 as i32;
         let fork = Legacy::new(random.next_long());
         searches.push((initial_x, initial_z, fork));
         angle += std::f64::consts::PI * 2.0 / f64::from(spread);

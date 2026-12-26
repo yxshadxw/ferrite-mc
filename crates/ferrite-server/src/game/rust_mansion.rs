@@ -553,23 +553,14 @@ impl Placer<'_> {
             a[2].max(b[2]) + pos[2],
         ];
         self.pieces.push(super::pieces::TemplatePiece {
+            kind: super::pieces::PieceKind::Mansion,
             location,
             origin: pos,
             rotation,
             mirror,
             pivot: [0, 0],
             bounds,
-            snap_to_surface: false,
-            ocean_floor: false,
-            mossiness: 0.0,
-            air_pocket: false,
-            ruined_portal: false,
-            overgrown: false,
-            cold: false,
-            vines: false,
-            replace_with_blackstone: false,
-            in_nether: false,
-            feature_index: 0,
+            ..Default::default()
         });
     }
 

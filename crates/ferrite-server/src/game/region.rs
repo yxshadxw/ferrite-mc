@@ -8903,7 +8903,7 @@ impl Region {
             // fluid that the aquifer left next to open space. Fluid placed by worldgen never got
             // a tick here, so a pool or waterfall beside a cave opening stayed frozen until a
             // neighbour changed. Any liquid with a cell below or beside it that can hold the
-            // fluid is woken; a settled pool just runs one no-op tick.
+            // fluid is woken; settled fluid just runs one no-op tick.
             let fluid_wakes = source.with_loaded_chunk(chunk.0, chunk.1, |loaded| {
                 let min = loaded.min_y();
                 let sections = loaded.sections();
@@ -8914,32 +8914,30 @@ impl Region {
                 };
                 for (index, section) in sections.iter().enumerate() {
                     let palette = section.blocks().palette();
-                    let mut water_source = None;
-                    let mut lava_source = None;
+                    // Flowing fluid too: generation lets some flow by a block, and it goes on here.
+                    let mut waters: Vec<u32> = Vec::new();
+                    let mut lavas: Vec<u32> = Vec::new();
                     for &state in palette {
                         if ferrite_fluid::is_liquid_block(state) {
-                            let fluid = ferrite_fluid::fluid_state(state);
-                            if fluid.source {
-                                match fluid.kind {
-                                    ferrite_fluid::FluidKind::Water => water_source = Some(state),
-                                    ferrite_fluid::FluidKind::Lava => lava_source = Some(state),
-                                    ferrite_fluid::FluidKind::Empty => {}
-                                }
+                            match ferrite_fluid::fluid_state(state).kind {
+                                ferrite_fluid::FluidKind::Water => waters.push(state),
+                                ferrite_fluid::FluidKind::Lava => lavas.push(state),
+                                ferrite_fluid::FluidKind::Empty => {}
                             }
                         }
                     }
-                    if water_source.is_none() && lava_source.is_none() {
+                    if waters.is_empty() && lavas.is_empty() {
                         continue;
                     }
                     let below_palette = (index > 0).then(|| sections[index - 1].blocks().palette());
-                    let active = |source: Option<u32>, kind: ferrite_fluid::FluidKind| {
-                        source.is_some()
+                    let active = |liquids: &[u32], kind: ferrite_fluid::FluidKind| {
+                        !liquids.is_empty()
                             && (palette.iter().any(|&n| open_for(n, kind))
                                 || below_palette
                                     .is_some_and(|p| p.iter().any(|&n| open_for(n, kind))))
                     };
-                    let water_active = active(water_source, ferrite_fluid::FluidKind::Water);
-                    let lava_active = active(lava_source, ferrite_fluid::FluidKind::Lava);
+                    let water_active = active(&waters, ferrite_fluid::FluidKind::Water);
+                    let lava_active = active(&lavas, ferrite_fluid::FluidKind::Lava);
                     if !water_active && !lava_active {
                         continue;
                     }
@@ -8947,9 +8945,9 @@ impl Region {
                         // A homogeneous source section has no open cell inside it, so only the
                         // bottom layer can touch an open block below. Skip the 4096-cell scan.
                         let only = palette[0];
-                        let kind = if water_active && Some(only) == water_source {
+                        let kind = if water_active && waters.contains(&only) {
                             Some(ferrite_fluid::FluidKind::Water)
-                        } else if lava_active && Some(only) == lava_source {
+                        } else if lava_active && lavas.contains(&only) {
                             Some(ferrite_fluid::FluidKind::Lava)
                         } else {
                             None
@@ -8993,9 +8991,9 @@ impl Region {
                                 let Some(state) = blocks.get(idx) else {
                                     continue;
                                 };
-                                let kind = if water_active && Some(state) == water_source {
+                                let kind = if water_active && waters.contains(&state) {
                                     Some(ferrite_fluid::FluidKind::Water)
-                                } else if lava_active && Some(state) == lava_source {
+                                } else if lava_active && lavas.contains(&state) {
                                     Some(ferrite_fluid::FluidKind::Lava)
                                 } else {
                                     None
@@ -9035,9 +9033,9 @@ impl Region {
                         };
                         let bit = 1u64 << (idx & 63);
                         let word = idx >> 6;
-                        if water_active && Some(state) == water_source {
+                        if water_active && waters.contains(&state) {
                             sources[0][word] |= bit;
-                        } else if lava_active && Some(state) == lava_source {
+                        } else if lava_active && lavas.contains(&state) {
                             sources[1][word] |= bit;
                         } else if water_active && open_for(state, water_kind) {
                             opens[0][word] |= bit;
@@ -9096,7 +9094,24 @@ impl Region {
                 }
                 out
             });
+            // Flowing fluid that nothing feeds was left like that, and stays until a block changes.
+            let fed = |(x, y, z): (i32, i32, i32)| {
+                let fluid = |x, y, z| {
+                    let state = source.block(x, y, z).unwrap_or(0);
+                    ferrite_fluid::fluid_state(state)
+                };
+                let here = fluid(x, y, z);
+                here.source
+                    || fluid(x, y + 1, z).kind == here.kind
+                    || [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| {
+                        let beside = fluid(x + dx, y, z + dz);
+                        beside.kind == here.kind && beside.amount > here.amount
+                    })
+            };
             for pos in fluid_wakes.unwrap_or_default() {
+                if !fed(pos) {
+                    continue;
+                }
                 self.schedule_fluid(pos);
             }
             drop(_fluid_scope);
@@ -35550,6 +35565,25 @@ mod neighbor_ownership_tests {
             !region.fluid_ticks.contains((10, 70, 10)),
             "enclosed water must stay asleep"
         );
+    }
+
+    /// Generation lets a marked fluid flow by one block: what flowed goes on from there.
+    #[tokio::test]
+    async fn a_freshly_held_chunk_wakes_water_that_flowed_in_generation() {
+        let source = loaded(&[(0, 0)]).await;
+        let level = |level| ferrite_data::blocks::state_id("water", &[("level", level)]).unwrap();
+        source.set_block(4, 70, 4, u32::from(level("1"))).unwrap();
+        source.set_block(3, 70, 4, id("water")).unwrap();
+        source.set_block(4, 69, 4, id("stone")).unwrap();
+        source.set_block(5, 70, 4, id("air")).unwrap();
+        // Nothing feeds this one.
+        source.set_block(10, 70, 10, u32::from(level("1"))).unwrap();
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let (signals, _rx) = tokio::sync::mpsc::unbounded_channel();
+        region.wake_loaded_chunks(&source, &signals);
+        assert!(region.fluid_ticks.contains((4, 70, 4)));
+        assert!(!region.fluid_ticks.contains((10, 70, 10)));
     }
 
     /// Cross region: the newly loaded chunk is the east region's, and the water that stopped at

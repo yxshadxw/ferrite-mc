@@ -4,6 +4,7 @@
 //! coordinates, clipped to the chunk being generated.
 
 use super::fortress::{Dir, Kind, Legacy, PlacedPiece};
+use super::ore_features::WorldgenRandom;
 use crate::game::structure_template::{Mirror, Rotation, parse_state, transform_state};
 
 const NORTH: usize = 1;
@@ -87,15 +88,14 @@ pub(super) struct ChunkWriter<'a> {
     pub min_y: i32,
     pub chunk_x: i32,
     pub chunk_z: i32,
-    pub max_written_y: i32,
     pub entities: Vec<((u8, i32, u8), FortressEntity)>,
-    pub world_seed: u64,
-    /// World positions of the fences placed, whose connections the post-processing recomputes.
-    pub fences: Vec<[i32; 3]>,
+    /// The chunks around it.
+    pub around: Option<&'a super::ore_features::Tile>,
 }
 
 struct Placer<'a, 'b> {
     out: &'a mut ChunkWriter<'b>,
+    random: &'a mut WorldgenRandom,
     piece: PlacedPiece,
     s: States,
 }
@@ -131,9 +131,8 @@ impl Placer<'_, '_> {
         let pos = self.world(x, y, z);
         if let Some(index) = self.index(pos) {
             self.out.blocks[index] = state;
-            self.out.max_written_y = self.out.max_written_y.max(pos[1]);
-            if self.s.fence.contains(&state) {
-                self.out.fences.push(pos);
+            if let Some(around) = self.out.around.filter(|_| self.s.fence.contains(&state)) {
+                around.mark(pos);
             }
         }
     }
@@ -192,84 +191,29 @@ impl Placer<'_, '_> {
         }
     }
 
-    fn solid(&self, pos: [i32; 3]) -> bool {
-        self.index(pos).is_some_and(|index| {
-            let state = self.out.blocks[index];
-            ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
-                matches!(
-                    name,
-                    "minecraft:nether_bricks" | "minecraft:soul_sand" | "minecraft:netherrack"
-                )
-            })
-        })
-    }
-
     /// `createChest` with `StructurePiece.reorient`.
     fn chest(&mut self, x: i32, y: i32, z: i32) {
         let pos = self.world(x, y, z);
         let Some(index) = self.index(pos) else {
             return;
         };
-        let step = |name: &str| match name {
-            "north" => [0, 0, -1],
-            "east" => [1, 0, 0],
-            "south" => [0, 0, 1],
-            _ => [-1, 0, 0],
-        };
-        let opposite = |name: &'static str| match name {
-            "north" => "south",
-            "south" => "north",
-            "east" => "west",
-            _ => "east",
-        };
-        let clockwise = |name: &'static str| match name {
-            "north" => "east",
-            "east" => "south",
-            "south" => "west",
-            _ => "north",
-        };
-        let at = |name: &str| {
-            let s = step(name);
-            [pos[0] + s[0], pos[1] + s[1], pos[2] + s[2]]
-        };
-        let mut solid_neighbor: Option<&'static str> = None;
-        for name in ["north", "east", "south", "west"] {
-            if self.solid(at(name)) {
-                if solid_neighbor.is_some() {
-                    solid_neighbor = None;
-                    break;
-                }
-                solid_neighbor = Some(name);
-            }
+        let chest = base("minecraft:chest[facing=north]");
+        if ferrite_data::blocks::same_block(self.out.blocks[index], chest) {
+            return;
         }
-        let facing = if let Some(side) = solid_neighbor {
-            opposite(side)
-        } else {
-            let mut lock = "north";
-            if self.solid(at(lock)) {
-                lock = opposite(lock);
-            }
-            if self.solid(at(lock)) {
-                lock = clockwise(lock);
-            }
-            if self.solid(at(lock)) {
-                lock = opposite(lock);
-            }
-            lock
-        };
-        self.out.blocks[index] = base(&format!("minecraft:chest[facing={facing}]"));
-        self.out.max_written_y = self.out.max_written_y.max(pos[1]);
+        self.out.blocks[index] =
+            crate::game::neighbors::reoriented_chest(chest, pos, |[x, y, z]| {
+                match self.index([x, y, z]) {
+                    Some(index) => Some(self.out.blocks[index]),
+                    None => self.out.around?.get(x, y, z),
+                }
+            });
         let lx = (pos[0] - self.out.chunk_x * 16) as u8;
         let lz = (pos[2] - self.out.chunk_z * 16) as u8;
-        let mut hash = self.out.world_seed
-            ^ (pos[0] as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ (pos[1] as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (pos[2] as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
-        hash = (hash ^ (hash >> 31)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.out.entities.push((
-            (lx, pos[1], lz),
-            FortressEntity::Chest { seed: hash as i64 },
-        ));
+        let seed = self.random.next_i64();
+        self.out
+            .entities
+            .push(((lx, pos[1], lz), FortressEntity::Chest { seed }));
     }
 
     fn spawner(&mut self, x: i32, y: i32, z: i32) {
@@ -278,7 +222,6 @@ impl Placer<'_, '_> {
             return;
         };
         self.out.blocks[index] = self.s.spawner;
-        self.out.max_written_y = self.out.max_written_y.max(pos[1]);
         let lx = (pos[0] - self.out.chunk_x * 16) as u8;
         let lz = (pos[2] - self.out.chunk_z * 16) as u8;
         self.out
@@ -747,7 +690,11 @@ impl Placer<'_, '_> {
 }
 
 /// Places every part of the fortress `pieces` that lies in the chunk of `writer`.
-pub(super) fn place_chunk(pieces: &[PlacedPiece], writer: &mut ChunkWriter<'_>) {
+pub(super) fn place_chunk(
+    pieces: &[PlacedPiece],
+    writer: &mut ChunkWriter<'_>,
+    random: &mut WorldgenRandom,
+) {
     let (cx0, cz0) = (writer.chunk_x * 16, writer.chunk_z * 16);
     for piece in pieces {
         let b = piece.bounds;
@@ -757,6 +704,7 @@ pub(super) fn place_chunk(pieces: &[PlacedPiece], writer: &mut ChunkWriter<'_>) 
         let (rotation, mirror) = rotation_and_mirror(piece.dir);
         let mut placer = Placer {
             out: writer,
+            random,
             piece: *piece,
             s: States::new(rotation, mirror),
         };
@@ -776,54 +724,5 @@ pub(super) fn place_chunk(pieces: &[PlacedPiece], writer: &mut ChunkWriter<'_>) 
             Kind::RoomCrossing => placer.room_crossing(),
             Kind::StairsRoom => placer.stairs_room(),
         }
-    }
-}
-
-/// The connection of a `nether_brick_fence` to a neighbour (`FenceBlock.connectsTo`): another
-/// nether brick fence, or a block whose face towards the fence is sturdy. `direction` is the
-/// step from the fence to the neighbour.
-pub(super) fn fence_connects(neighbour: u16, direction: Dir) -> bool {
-    let Some((name, props)) = ferrite_data::blocks::state(neighbour) else {
-        return false;
-    };
-    match name {
-        "minecraft:nether_brick_fence" => true,
-        "minecraft:nether_bricks"
-        | "minecraft:red_nether_bricks"
-        | "minecraft:netherrack"
-        | "minecraft:bedrock"
-        | "minecraft:glowstone"
-        | "minecraft:soul_soil"
-        | "minecraft:soul_sand"
-        | "minecraft:bone_block"
-        | "minecraft:gravel"
-        | "minecraft:magma_block"
-        | "minecraft:basalt"
-        | "minecraft:blackstone"
-        | "minecraft:nether_quartz_ore"
-        | "minecraft:nether_gold_ore"
-        | "minecraft:ancient_debris"
-        | "minecraft:crimson_nylium"
-        | "minecraft:warped_nylium"
-        | "minecraft:nether_wart_block"
-        | "minecraft:warped_wart_block"
-        | "minecraft:shroomlight" => true,
-        "minecraft:nether_brick_stairs" => {
-            // A stair's `facing` is the side of its tall back, which is its full face; the
-            // fence sits on the opposite side of the step from the neighbour to the fence.
-            let facing = props
-                .iter()
-                .find(|(k, _)| *k == "facing")
-                .map(|(_, v)| *v)
-                .unwrap_or("north");
-            let towards_fence = match direction {
-                Dir::North => "south",
-                Dir::East => "west",
-                Dir::South => "north",
-                Dir::West => "east",
-            };
-            facing == towards_fence
-        }
-        _ => false,
     }
 }

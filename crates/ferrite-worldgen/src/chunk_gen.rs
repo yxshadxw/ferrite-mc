@@ -432,6 +432,18 @@ pub(crate) fn next_column_cache_id() -> u64 {
 /// `set_biomes_u32` and silently left at biome 0 (`badlands`).
 const GENERATED_BIOME_BITS: u8 = 7;
 
+/// A fluid a carver left, which its aquifer may mark for post-processing.
+#[derive(Clone, Copy, Debug)]
+pub struct CarvedFluid {
+    /// The block, as an index of the blocks of its chunk.
+    pub index: u32,
+    /// Whether the terrain had a fluid there already, which can have a mark of its own.
+    pub filled_before: bool,
+}
+
+/// The biomes of a chunk, section by section.
+type SectionBiomes = Vec<[u32; 64]>;
+
 /// The world access of the surface build: biomes from the climate sampler and the preliminary
 /// surface level of the chunk.
 struct GenSurfaceEnv<'a> {
@@ -444,6 +456,8 @@ struct GenSurfaceEnv<'a> {
     /// Fallback maps for any out-of-range quart coordinates.
     biomes_extra: std::collections::HashMap<(i32, i32, i32), u32>,
     columns_extra: std::collections::HashMap<(i32, i32), QuartColumn>,
+    /// The biomes of neighbouring chunks that had a cell with two equally close biomes.
+    tied_neighbors: Vec<((i32, i32), SectionBiomes)>,
     base_x: i32,
     base_z: i32,
     min_quart_x: i32,
@@ -461,6 +475,23 @@ struct GenSurfaceEnv<'a> {
 }
 
 impl<'a> GenSurfaceEnv<'a> {
+    /// The biome a neighbouring chunk stores for a cell that may have two equally close ones.
+    /// Vanilla's surface rules read it from that chunk.
+    #[cold]
+    fn tied_neighbor_biome(&mut self, quart_x: i32, quart_y: i32, quart_z: i32) -> u32 {
+        let chunk = (quart_x >> 2, quart_z >> 2);
+        let known = self.tied_neighbors.iter().position(|(at, _)| *at == chunk);
+        let at = known.unwrap_or_else(|| {
+            let sections = ((self.max_quart_y - self.min_quart_y + 1) / 4) as usize;
+            let biomes = self.generator.ordered_biomes(chunk, sections, self.cache);
+            self.tied_neighbors.push((chunk, biomes));
+            self.tied_neighbors.len() - 1
+        });
+        let y = (quart_y - self.min_quart_y) as usize;
+        let cell = ((y & 3) * 4 + (quart_z & 3) as usize) * 4 + (quart_x & 3) as usize;
+        self.tied_neighbors[at].1[y >> 2][cell]
+    }
+
     /// The shortcuts of vein `vein`'s density function, built on first use.
     fn vein_gate(&mut self, vein: usize) -> Option<&crate::ore_vein::VeinFast<'a>> {
         if self.vein_gates.len() <= vein {
@@ -734,6 +765,12 @@ impl crate::material::SurfaceEnv for GenSurfaceEnv<'_> {
                 base_2d,
             );
             match col_zero {
+                Some((zero_biome, zero_dist))
+                    if settings.biome_source.may_tie(target, zero_biome, zero_dist)
+                        || settings.biome_source.on_surface_edge(base_2d) =>
+                {
+                    self.tied_neighbor_biome(quart_x, quart_y, quart_z)
+                }
                 Some((zero_biome, zero_dist)) => settings
                     .biome_source
                     .find_biome_with_column_zero_depth(target, zero_biome, zero_dist),
@@ -920,6 +957,21 @@ unsafe fn fill_many_5(dsts: [*mut f32; 5], corners: [[f32; 8]; 5], cell_w: usize
             }
         }
     }
+}
+
+/// Whether a noodle cave can open a cell, given the four `interpolated` inputs of the noodle
+/// expression (gate, thickness, ridge a, ridge b) at the cell's eight corners. A tunnel follows
+/// the line where both ridges cross zero, so it can run through a cell whose corners are all solid.
+fn noodle_may_open_cell([gate, thickness, ridge_a, ridge_b]: [[f32; 8]; 4]) -> bool {
+    // Absorbs the rounding of the cell interpolation.
+    const MARGIN: f32 = 1.0e-4;
+    if gate.iter().all(|&v| v < -MARGIN) {
+        return false;
+    }
+    let lowest = |v: [f32; 8]| v.into_iter().fold(f32::INFINITY, f32::min);
+    // The smallest `|v|` interpolation can reach: zero once the corners differ in sign.
+    let lowest_abs = |v: [f32; 8]| lowest(v).max(lowest(v.map(|x| -x))).max(0.0);
+    lowest(thickness) + lowest_abs(ridge_a).max(lowest_abs(ridge_b)) * 1.5 <= MARGIN
 }
 
 /// Evaluates `min(primary(in), noodle)` for a whole cell (8 blocks at a time) with AVX2. The
@@ -1314,6 +1366,32 @@ impl NoiseChunkGenerator {
         })
     }
 
+    /// Which of the fluids at `positions` in a chunk its aquifer marks for post-processing.
+    pub fn scheduled_fluids(
+        &self,
+        chunk_x: i32,
+        chunk_z: i32,
+        positions: &[[i32; 3]],
+    ) -> Vec<bool> {
+        let Some(config) = self.settings.aquifer.as_deref() else {
+            return vec![false; positions.len()];
+        };
+        let (base_x, base_z, min_y) = (chunk_x * 16, chunk_z * 16, self.settings.min_y);
+        let top = min_y + self.settings.gen_height.min(self.settings.height) - 1;
+        let mut cache = take_eval_cache(self.cache_count);
+        let mut aquifer = Aquifer::new(
+            config,
+            &self.noises,
+            &mut cache,
+            [base_x, min_y, base_z],
+            [base_x + 15, top, base_z + 15],
+        );
+        positions
+            .iter()
+            .map(|&[x, y, z]| aquifer.schedules_fluid(x, y, z))
+            .collect()
+    }
+
     /// Returns the biome registry ID at block coordinates `(wx, wy, wz)`.
     pub fn biome_id_at(&self, wx: i32, wy: i32, wz: i32) -> u32 {
         let settings = &self.settings;
@@ -1344,6 +1422,12 @@ impl NoiseChunkGenerator {
                     base_2d,
                 );
                 match col_zero {
+                    Some((zero_biome, zero_dist))
+                        if settings.biome_source.may_tie(target, zero_biome, zero_dist)
+                            || settings.biome_source.on_surface_edge(base_2d) =>
+                    {
+                        self.stored_tied_biome(wx, wy, wz, cache)
+                    }
                     Some((zero_biome, zero_dist)) => settings
                         .biome_source
                         .find_biome_with_column_zero_depth(target, zero_biome, zero_dist),
@@ -1502,7 +1586,9 @@ impl NoiseChunkGenerator {
         chunk_z: i32,
         blocks: &mut Vec<u16>,
     ) -> (Chunk, usize) {
-        self.generate_chunk_into_u16_with(chunk_x, chunk_z, blocks, None, false)
+        let (chunk, sections, _) =
+            self.generate_chunk_into_u16_with(chunk_x, chunk_z, blocks, None, false);
+        (chunk, sections)
     }
 
     /// Fast path for `ChunkGenerator.getBaseHeight` (`WORLD_SURFACE_WG` and `OCEAN_FLOOR_WG`):
@@ -1552,7 +1638,7 @@ impl NoiseChunkGenerator {
         blocks: &mut Vec<u16>,
         beardifier: Option<&crate::beardifier::Beardifier>,
         carve: bool,
-    ) -> (Chunk, usize) {
+    ) -> (Chunk, usize, Vec<CarvedFluid>) {
         let min_y = self.settings.min_y;
         let chunk_height = self.settings.height;
         let gen_height = self.settings.gen_height.min(chunk_height);
@@ -1701,15 +1787,18 @@ impl NoiseChunkGenerator {
         } else {
             None
         };
+        // Which corners have the inputs of the second operand.
+        let mut sec_known = vec![false; if sec_pure { corner_count } else { 0 }];
         let cell_volume = cell_w * cell_w * cell_h;
-        #[cfg(target_arch = "x86_64")]
-        let fast_outer = min_exact.is_some()
-            && primary_fast.is_some()
-            && sec_pure
+        let noodle_secondary = sec_pure
             && sec_nodes.len() == 4
             && sec_prog
                 .as_ref()
-                .is_some_and(crate::density::OuterProgram::is_noodle_fast)
+                .is_some_and(crate::density::OuterProgram::is_noodle_fast);
+        #[cfg(target_arch = "x86_64")]
+        let fast_outer = min_exact.is_some()
+            && primary_fast.is_some()
+            && noodle_secondary
             && cell_volume.is_multiple_of(8)
             && cell_volume <= 512
             && std::arch::is_x86_feature_detected!("avx2");
@@ -1808,6 +1897,9 @@ impl NoiseChunkGenerator {
                     }
                 }
             }
+            // The second operand counts in every cell with a solid corner of the first one. The
+            // loop lowers `corners`, so the signs are taken before it.
+            let primary_solid: Vec<bool> = corners.iter().map(|&v| v > 0.0).collect();
             for cz in 0..cells_z {
                 let wz = base_z + (cz * cell_w) as i32;
                 let z0 = cz.saturating_sub(1);
@@ -1819,11 +1911,17 @@ impl NoiseChunkGenerator {
                     for cy in 0..cells_y {
                         let y0 = cy.saturating_sub(1);
                         let y1 = (cy + 1).min(cells_y - 1);
-                        if !y_flags[y0..=y1].iter().any(|&p| p) {
+                        let i = idx(cx, cy, cz);
+                        // The beardifier can also fill cells without a solid corner.
+                        let mut near_pos = primary_solid[i]
+                            || beardifier.is_some_and(|b| {
+                                let (w, h) = (cell_w as i32, cell_h as i32);
+                                let wy = min_y + cy as i32 * h;
+                                b.affects_box([wx - w, wy - h, wz - w], [wx + w, wy + h, wz + w])
+                            });
+                        if !near_pos && !y_flags[y0..=y1].iter().any(|&p| p) {
                             continue;
                         }
-                        let i = idx(cx, cy, cz);
-                        let mut near_pos = corners[i] > 0.0;
                         if !near_pos {
                             'nbr: for ny in y0..=y1 {
                                 if !y_flags[ny] {
@@ -1831,7 +1929,7 @@ impl NoiseChunkGenerator {
                                 }
                                 for nz in z0..=z1 {
                                     for nx in x0..=x1 {
-                                        if corners[idx(nx, ny, nz)] > 0.0 {
+                                        if primary_solid[idx(nx, ny, nz)] {
                                             near_pos = true;
                                             break 'nbr;
                                         }
@@ -1843,6 +1941,7 @@ impl NoiseChunkGenerator {
                             let wy = min_y + (cy * cell_h) as i32;
                             let ctx = FunctionContext::new(wx, wy, wz);
                             let s = if sec_pure {
+                                sec_known[i] = true;
                                 let mut vals = [0.0f32; 8];
                                 let n = sec_nodes.len();
                                 if n <= vals.len() {
@@ -2002,7 +2101,21 @@ impl NoiseChunkGenerator {
                                 ],
                             )
                         });
+                    let cell_corners = |a: &[f32]| {
+                        [
+                            a[idx(cx, cy, cz)],
+                            a[idx(cx + 1, cy, cz)],
+                            a[idx(cx, cy + 1, cz)],
+                            a[idx(cx + 1, cy + 1, cz)],
+                            a[idx(cx, cy, cz + 1)],
+                            a[idx(cx + 1, cy, cz + 1)],
+                            a[idx(cx, cy + 1, cz + 1)],
+                            a[idx(cx + 1, cy + 1, cz + 1)],
+                        ]
+                    };
                     // Fast skip: if all 8 corners are <= 0 above sea level (and in End or Overworld), the cell is air.
+                    // With a second operand the first one alone must be open at every corner: corners
+                    // opened by different operands say nothing about the blocks between them.
                     let all_non_pos = !near_beard_cover
                         && c000 <= 0.0
                         && c100 <= 0.0
@@ -2011,7 +2124,9 @@ impl NoiseChunkGenerator {
                         && c001 <= 0.0
                         && c101 <= 0.0
                         && c011 <= 0.0
-                        && c111 <= 0.0;
+                        && c111 <= 0.0
+                        && (min_exact.is_none()
+                            || cell_corners(&inner_c).iter().all(|&v| v <= 0.0));
                     if all_non_pos
                         && ((dim != DimensionKind::Nether
                             && cell_wy_base >= sea_level
@@ -2047,7 +2162,12 @@ impl NoiseChunkGenerator {
                         && c001 > 0.0
                         && c101 > 0.0
                         && c011 > 0.0
-                        && c111 > 0.0;
+                        && c111 > 0.0
+                        && (!sec_pure
+                            || (noodle_secondary
+                                && !noodle_may_open_cell(std::array::from_fn(|i| {
+                                    cell_corners(&sec_inputs[i])
+                                }))));
                     if all_pos {
                         let solid_state = match dim {
                             DimensionKind::Overworld
@@ -2212,6 +2332,11 @@ impl NoiseChunkGenerator {
                     }
                     let x_base = base_x + (cx * cell_w) as i32;
                     let z_base = base_z + (cz * cell_w) as i32;
+                    let sec_open = sec_pure
+                        && (0..8).any(|c| {
+                            !sec_known[idx(cx + (c & 1), cy + (c >> 1 & 1), cz + (c >> 2))]
+                        });
+                    let mut sec_missing = sec_open;
                     for dy in 0..cell_h {
                         let wy = cell_wy_base + dy as i32;
                         let y_off = ((wy - min_y) as usize) * 256;
@@ -2273,6 +2398,64 @@ impl NoiseChunkGenerator {
                                                 Some(aq.global_fluid_at(wy))
                                             } else {
                                                 aq.compute_substance(wx, wy, wz, density)
+                                            };
+                                            // The first operand opened the whole cell, so the
+                                            // second one was left out. It counts where the
+                                            // barrier between two fluids closes the block.
+                                            let substance = if substance.is_none() && sec_open {
+                                                if sec_missing {
+                                                    sec_missing = false;
+                                                    for c in 0..8 {
+                                                        let (x, y, z) = (
+                                                            cx + (c & 1),
+                                                            cy + (c >> 1 & 1),
+                                                            cz + (c >> 2),
+                                                        );
+                                                        let i = idx(x, y, z);
+                                                        if std::mem::replace(
+                                                            &mut sec_known[i],
+                                                            true,
+                                                        ) {
+                                                            continue;
+                                                        }
+                                                        let ctx = FunctionContext::new(
+                                                            base_x + (x * cell_w) as i32,
+                                                            min_y + (y * cell_h) as i32,
+                                                            base_z + (z * cell_w) as i32,
+                                                        );
+                                                        for (node, values) in
+                                                            sec_nodes.iter().zip(&mut sec_inputs)
+                                                        {
+                                                            values[i] = node
+                                                                .compute(ctx, &self.noises)
+                                                                as f32;
+                                                        }
+                                                    }
+                                                    for (cell, values) in
+                                                        cell_nodes.iter_mut().zip(&sec_inputs)
+                                                    {
+                                                        fill(cell, cell_corners(values));
+                                                    }
+                                                }
+                                                let mut vals = [0.0f32; 8];
+                                                for (val, nodes) in vals.iter_mut().zip(&cell_nodes)
+                                                {
+                                                    *val = nodes[cell];
+                                                }
+                                                let other =
+                                                    min_exact.map_or(0.0, |(_, secondary)| {
+                                                        f64::from(
+                                                            secondary
+                                                                .eval_outer_multi_f32(&vals, 0),
+                                                        )
+                                                    });
+                                                if other < density {
+                                                    aq.compute_substance(wx, wy, wz, other)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                substance
                                             };
                                             match substance {
                                                 None if wy < 0 => pal.deepslate,
@@ -2380,6 +2563,85 @@ impl NoiseChunkGenerator {
         (max_solid_y, aquifer, aquifer_skip_y)
     }
 
+    /// [`Self::fill_biomes_in_order`] for the chunk at `chunk`.
+    fn ordered_biomes(
+        &self,
+        chunk: (i32, i32),
+        sections: usize,
+        cache: &mut EvalCache,
+    ) -> Vec<[u32; 64]> {
+        let base = (chunk.0 * 16, chunk.1 * 16);
+        let columns = std::array::from_fn(|i| {
+            let (x, z) = (base.0 + (i as i32 & 3) * 4, base.1 + (i as i32 >> 2) * 4);
+            self.settings.climate.sample_2d_channels_cached(
+                FunctionContext::new(x, self.settings.sea_level + 4, z),
+                &self.noises,
+                cache,
+            )
+        });
+        let mut biomes = vec![[0u32; 64]; sections];
+        self.fill_biomes_in_order(base, &columns, cache, &mut biomes);
+        biomes
+    }
+
+    /// The biome a chunk stores at a block whose climate is as close to a second biome.
+    #[cold]
+    fn stored_tied_biome(&self, wx: i32, wy: i32, wz: i32, cache: &mut EvalCache) -> u32 {
+        type Tied = ((u64, i32, i32), Vec<[u32; 64]>);
+        const KEPT: usize = 16;
+        thread_local! {
+            static CHUNKS: std::cell::RefCell<std::collections::VecDeque<Tied>> =
+                const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+        }
+        let key = (self.column_cache_id, wx >> 4, wz >> 4);
+        // The chunks of the Nether are taller than its terrain.
+        let sections = (self.settings.height as usize / 16).max(16);
+        let y = (wy - self.settings.min_y).clamp(0, sections as i32 * 16 - 1) as usize >> 2;
+        let cell = ((y & 3) * 4 + (wz as usize >> 2 & 3)) * 4 + (wx as usize >> 2 & 3);
+        CHUNKS.with_borrow_mut(|chunks| {
+            if let Some((_, biomes)) = chunks.iter().find(|(at, _)| *at == key) {
+                return biomes[y >> 2][cell];
+            }
+            let biomes = self.ordered_biomes((key.1, key.2), sections, cache);
+            let biome = biomes[y >> 2][cell];
+            if chunks.len() == KEPT {
+                chunks.pop_front();
+            }
+            chunks.push_back((key, biomes));
+            biome
+        })
+    }
+
+    /// The biomes of a chunk, looked up in the order of `LevelChunkSection.fillBiomesFromNoise`,
+    /// each search starting from the last result: that decides between equally close biomes.
+    fn fill_biomes_in_order(
+        &self,
+        (base_x, base_z): (i32, i32),
+        base_2ds: &[[f32; 6]; 16],
+        cache: &mut EvalCache,
+        sections: &mut [[u32; 64]],
+    ) {
+        let mut last = None;
+        for (sy, biomes) in sections.iter_mut().enumerate() {
+            for (bx, by, bz) in (0..64).map(|i| (i >> 4, (i >> 2) & 3, i & 3)) {
+                let target = self.settings.climate.sample_depth_with_2d(
+                    FunctionContext::new(
+                        base_x + bx * 4,
+                        self.settings.min_y + (sy as i32 * 4 + by) * 4,
+                        base_z + bz * 4,
+                    ),
+                    &self.noises,
+                    cache,
+                    base_2ds[(bz * 4 + bx) as usize],
+                );
+                let source = &self.settings.biome_source;
+                if let Some(biome) = source.find_biome_after(target, &mut last) {
+                    biomes[((by * 4 + bz) * 4 + bx) as usize] = biome;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish_chunk_surface_and_biomes(
         &self,
@@ -2399,7 +2661,7 @@ impl NoiseChunkGenerator {
         aquifer_skip_y: i32,
         blocks: &mut [u16],
         mut chunk: Chunk,
-    ) -> (Chunk, usize) {
+    ) -> (Chunk, usize, Vec<CarvedFluid>) {
         let _ = (sea_level, max_solid_y);
         let top_gen_y = min_y + gen_height - 1;
         // The aquifer keeps the terrain cache borrowed until the carvers are done.
@@ -2444,6 +2706,18 @@ impl NoiseChunkGenerator {
                 }
             }
             section_biomes.fill(surf_sec);
+            if self.settings.end_biomes.is_none()
+                && targets
+                    .iter()
+                    .any(|&target| self.settings.biome_source.on_surface_edge(target))
+            {
+                self.fill_biomes_in_order(
+                    (base_x, base_z),
+                    &targets,
+                    &mut surface_cache,
+                    &mut section_biomes,
+                );
+            }
         } else if !self.settings.climate.horizontal_channels_depend_on_y() {
             let mut xs = [0i32; 16];
             let mut zs = [0i32; 16];
@@ -2463,6 +2737,7 @@ impl NoiseChunkGenerator {
                 false,
             );
             let mut sampled_columns: [Option<[f32; 6]>; 16] = [None; 16];
+            let mut ties = false;
             for bx in 0..4 {
                 let wx = base_x + (bx * 4) as i32;
                 for bz in 0..4 {
@@ -2497,24 +2772,34 @@ impl NoiseChunkGenerator {
                         self.biome_from_sample(wx, wz, surf_target)
                     };
                     surface_biomes_4x4[bz * 4 + bx] = surf_biome;
+                    // The overworld's depth only falls with height, so the surface biome holds from
+                    // the first cell without any depth upwards. Under a mountain that is well above
+                    // the sea level: cave biomes reach up there too.
+                    let mut above_ground = None;
+                    ties |=
+                        col_zero.is_some() && self.settings.biome_source.on_surface_edge(base_2d);
                     for (sy, sy_biomes) in section_biomes.iter_mut().enumerate() {
                         let wy = min_y + (sy * 16) as i32;
-                        // In Overworld above sea level, depth <= 0 everywhere so the surface biome
-                        // holds across all 4 vertical biome cells in the section without cave queries.
-                        if dim == DimensionKind::Overworld && wy >= sea_level + 4 {
-                            for by in 0..4 {
-                                sy_biomes[(by * 4 + bz) * 4 + bx] = surf_biome;
-                            }
-                            continue;
-                        }
                         for by in 0..4 {
+                            if let Some(surface) = above_ground {
+                                sy_biomes[(by * 4 + bz) * 4 + bx] = surface;
+                                continue;
+                            }
                             let target = self.settings.climate.sample_depth_with_2d(
                                 FunctionContext::new(wx, wy + (by * 4) as i32, wz),
                                 &self.noises,
                                 &mut surface_cache,
                                 base_2d,
                             );
+                            if dim == DimensionKind::Overworld && target[4] <= 0.0 {
+                                above_ground = col_zero.map(|(zero_biome, _)| zero_biome);
+                            }
                             let biome_id = if let Some((zero_biome, zero_dist_sq)) = col_zero {
+                                ties |= self.settings.biome_source.may_tie(
+                                    target,
+                                    zero_biome,
+                                    zero_dist_sq,
+                                );
                                 self.settings
                                     .biome_source
                                     .find_biome_with_column_zero_depth(
@@ -2529,6 +2814,16 @@ impl NoiseChunkGenerator {
                         }
                     }
                 }
+            }
+            if ties {
+                // Two biomes are equally close somewhere: repeat the lookups in the order of
+                // `LevelChunkSection.fillBiomesFromNoise`, each starting from the last result.
+                self.fill_biomes_in_order(
+                    (base_x, base_z),
+                    &base_2ds,
+                    &mut surface_cache,
+                    &mut section_biomes,
+                );
             }
             if self.settings.end_biomes.is_none() {
                 chunk_columns = Some(sampled_columns);
@@ -2702,6 +2997,13 @@ impl NoiseChunkGenerator {
         biomes_grid.resize(quart_height * 36, u32::MAX);
         let min_quart_x = (base_x - 2) >> 2;
         let min_quart_z = (base_z - 2) >> 2;
+        // The chunk's own cells are the ones just stored.
+        for (sy, biomes) in section_biomes.iter().enumerate() {
+            for (i, &biome) in biomes.iter().enumerate() {
+                let (bx, bz, by) = (i & 3, (i >> 2) & 3, i >> 4);
+                biomes_grid[((sy * 4 + by) * 6 + bz + 1) * 6 + bx + 1] = biome;
+            }
+        }
         let mut columns_grid: [Option<SurfaceColumn>; 36] = [None; 36];
         if let Some(sampled) = chunk_columns {
             for bz in 0..4usize {
@@ -2778,6 +3080,7 @@ impl NoiseChunkGenerator {
             columns_grid,
             biomes_extra: std::collections::HashMap::new(),
             columns_extra: std::collections::HashMap::new(),
+            tied_neighbors: Vec::new(),
             base_x,
             base_z,
             min_quart_x,
@@ -2810,6 +3113,7 @@ impl NoiseChunkGenerator {
         let _carver_timer = crate::stage::enter(crate::stage::Stage::Carvers);
         // Carvers cut caves, rooms and ravines into the finished terrain; the aquifer (or the
         // dimension's global fluid) decides what fills each carved block.
+        let mut carved_fluids: Vec<([usize; 2], i32, CarvedFluid)> = Vec::new();
         if carve && !self.settings.carvers.is_empty() {
             let mask = crate::carver::carve_chunk(
                 &self.settings.carvers,
@@ -2823,11 +3127,15 @@ impl NoiseChunkGenerator {
                 for lz in 0..16usize {
                     for lx in 0..16usize {
                         let (wx, wz) = (base_x + lx as i32, base_z + lz as i32);
-                        // `NoiseBasedChunkGenerator.carveColumn`: grass above a carved block
-                        // re-grasses the dirt below it.
+                        // `NoiseBasedChunkGenerator.applyCarvingMask`: carving through grass
+                        // re-grasses the dirt below.
                         let mut has_grass = false;
+                        let mut run_top = mask.max_y();
                         for wy in (mask.min_y()..=mask.max_y()).rev() {
                             if !mask.is_carved(lx, wy, lz) {
+                                // `CarvingMask.visit` treats every run of carved blocks alone.
+                                has_grass = false;
+                                run_top = wy - 1;
                                 continue;
                             }
                             let index = ((wy - min_y) as usize) * 256 + lz * 16 + lx;
@@ -2859,6 +3167,14 @@ impl NoiseChunkGenerator {
                             let Some(state) = state else {
                                 continue;
                             };
+                            let is_fluid = |state| state == pal.water || state == pal.lava;
+                            if is_fluid(state) {
+                                let carved = CarvedFluid {
+                                    index: index as u32,
+                                    filled_before: is_fluid(blocks[index]),
+                                };
+                                carved_fluids.push(([lx, lz], run_top, carved));
+                            }
                             blocks[index] = state;
                             if has_grass
                                 && wy > min_y
@@ -2904,12 +3220,23 @@ impl NoiseChunkGenerator {
                 .max()
                 .unwrap_or(min_y)
                 .max(sea_level);
-            (((max_y - min_y) as usize) / 16 + 1).min(sections)
+            let terrain = (((max_y - min_y) as usize) / 16 + 1).min(sections);
+            // Badlands pillars and icebergs grow out of the terrain in the surface pass.
+            blocks[terrain * 4096..]
+                .as_chunks::<4096>()
+                .0
+                .iter()
+                .rposition(|section| section.iter().any(|&state| state != pal.air))
+                .map_or(terrain, |above| terrain + above + 1)
         } else {
             ((gen_height as usize).div_ceil(16)).min(sections)
         };
 
-        (chunk, active_sections)
+        // `CarvingMask.visit`: one column of a row of `x` after another, the runs from the lowest,
+        // each from its top.
+        carved_fluids.sort_by_key(|&(column, run_top, _)| (column, run_top));
+        let carved_fluids = carved_fluids.into_iter().map(|(.., carved)| carved);
+        (chunk, active_sections, carved_fluids.collect())
     }
 }
 
@@ -2952,6 +3279,57 @@ unsafe fn density_pos_mask_4x_avx2(z0: f64, d_x: f64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: a cell with eight solid corners was filled with stone even when a noodle cave
+    /// ran between the corners, which cut the tunnels into pieces.
+    #[test]
+    fn a_noodle_between_solid_corners_keeps_its_cell_open() {
+        let solid = [[0.5; 8], [-0.07; 8], [0.1; 8], [0.1; 8]];
+        assert!(!noodle_may_open_cell(solid));
+        let mut crossing = solid;
+        for i in 0..4 {
+            crossing[2][i * 2] = -0.1;
+            crossing[3][i * 2 + 1] = -0.1;
+        }
+        assert!(noodle_may_open_cell(crossing));
+        crossing[0] = [-0.5; 8];
+        assert!(!noodle_may_open_cell(crossing), "the gate is closed");
+
+        // Whenever the shortcut is taken, no point of the cell is open.
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut closed = 0;
+        for _ in 0..4000 {
+            let shift = [
+                next() - 0.5,
+                -0.1,
+                (next() - 0.5) * 0.6,
+                (next() - 0.5) * 0.6,
+            ];
+            let nodes: [[f32; 8]; 4] =
+                shift.map(|shift| std::array::from_fn(|_| shift + (next() - 0.5) * 0.1));
+            if noodle_may_open_cell(nodes) {
+                continue;
+            }
+            closed += 1;
+            for _ in 0..40 {
+                let (x, y, z) = (next(), next(), next());
+                let at = nodes.map(|v| {
+                    let mix = |t: f32, a: f32, b: f32| a + t * (b - a);
+                    let edge = |i: usize| mix(x, v[i], v[i + 1]);
+                    mix(z, mix(y, edge(0), edge(2)), mix(y, edge(4), edge(6)))
+                });
+                let open = at[0] >= 0.0 && at[1] + at[2].abs().max(at[3].abs()) * 1.5 <= 0.0;
+                assert!(!open, "{nodes:?} is open at {x} {y} {z}");
+            }
+        }
+        assert!(closed > 1000, "the shortcut still applies: {closed}");
+    }
     use crate::biome::{Parameter, ParameterPoint};
 
     use ferrite_world::BlockFlags;

@@ -9,13 +9,18 @@
 //! that reached a neighbour first are not seen. A spring writes only its own block, so it is run
 //! for the chunk itself only.
 
+use crate::game::java_math;
+use crate::game::java_set::{JavaPosSet, java_set_order};
+use crate::game::structure_template::{Mirror, Rotation, transform_state};
 use ferrite_data::block_props::FluidKind;
+use ferrite_math::Direction;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ferrite_worldgen::random::XoroshiroRandom;
+use super::fortress::Legacy;
+use ferrite_worldgen::random::{XoroshiroRandom, get_seed};
 use serde_json::Value;
 
 use crate::game::fx::{FxMap, FxSet};
@@ -56,73 +61,6 @@ impl std::hash::Hasher for OverlayHasher {
 #[derive(Default)]
 pub(super) struct OverlayMap {
     map: std::collections::HashMap<u64, u16, std::hash::BuildHasherDefault<OverlayHasher>>,
-    /// Optional 2-bit-per-key presence filter, allocated once the map has enough entries for a
-    /// hash-map probe to be worth filtering. Most outside-tile reads miss both overlays.
-    bloom: Vec<u64>,
-}
-
-const OVERLAY_BLOOM_WORDS: usize = 1024;
-const OVERLAY_BLOOM_SMALL_WORDS: usize = 4;
-const OVERLAY_BLOOM_UPGRADE_LEN: usize = 64;
-
-#[inline(always)]
-fn overlay_bloom_hash(key: u64) -> u64 {
-    let mut x = key;
-    x ^= x >> 32;
-    x = x.wrapping_mul(0x9e37_79b1_85eb_ca87);
-    x ^ (x >> 32)
-}
-
-/// One block write made by a single feature origin, replayed verbatim when a neighbouring chunk
-/// reuses that origin's cached result. `direct` marks a write that bypasses the chunk routing
-/// (some feature kinds assign their own chunk's block array after an `index` check).
-#[derive(Clone, Copy)]
-pub(super) struct OriginWrite {
-    key: u64,
-    state: u16,
-    direct: bool,
-}
-
-/// The writes and block-entity candidates produced by one `(step, origin)` run.
-/// Cached ore vein candidates grouped by the chunk they fall in, relative to the origin chunk
-/// (`dx`, `dz` in `-2..=1`). Each entry packs the chunk-local coordinates as
-/// `(ly << 8) | (lz << 4) | lx`, so replay writes straight into the target chunk or its tile.
-pub(super) struct OreBuckets {
-    offsets: [u32; 17],
-    entries: Box<[u32]>,
-}
-
-impl OreBuckets {
-    fn from_packed(list: &[u32]) -> Self {
-        let mut counts = [0u32; 16];
-        for &packed in list {
-            let lx = (packed & 63) as i32 - 32;
-            let lz = ((packed >> 6) & 63) as i32 - 32;
-            let bucket = (((lx >> 4) + 2) * 4 + ((lz >> 4) + 2)) as usize;
-            counts[bucket] += 1;
-        }
-        let mut offsets = [0u32; 17];
-        for i in 0..16 {
-            offsets[i + 1] = offsets[i] + counts[i];
-        }
-        let mut entries = vec![0u32; list.len()].into_boxed_slice();
-        let mut next = offsets;
-        for &packed in list {
-            let lx = (packed & 63) as i32 - 32;
-            let lz = ((packed >> 6) & 63) as i32 - 32;
-            let ly = packed >> 12;
-            let bucket = (((lx >> 4) + 2) * 4 + ((lz >> 4) + 2)) as usize;
-            let at = next[bucket] as usize;
-            next[bucket] += 1;
-            entries[at] = (ly << 8) | (((lz & 15) as u32) << 4) | ((lx & 15) as u32);
-        }
-        Self { offsets, entries }
-    }
-}
-
-pub(super) struct OriginOutput {
-    writes: Box<[OriginWrite]>,
-    entities: Box<[([i32; 3], super::decorate::DecoratedBlockEntity)]>,
 }
 
 impl OverlayMap {
@@ -142,79 +80,9 @@ impl OverlayMap {
         [x, y, z]
     }
 
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            map: std::collections::HashMap::with_capacity_and_hasher(capacity, Default::default()),
-            bloom: Vec::new(),
-        }
-    }
-
-    #[inline(always)]
-    fn bloom_set(&mut self, key: u64) {
-        // Small maps get a 256-bit filter: it is cheap to clear per origin but still skips the
-        // hash probe for almost every outside read. Larger maps use the 64K-bit filter.
-        let target_words = if self.bloom.is_empty()
-            || (self.bloom.len() == OVERLAY_BLOOM_SMALL_WORDS
-                && self.map.len() >= OVERLAY_BLOOM_UPGRADE_LEN)
-        {
-            if self.map.len() < OVERLAY_BLOOM_UPGRADE_LEN {
-                OVERLAY_BLOOM_SMALL_WORDS
-            } else {
-                OVERLAY_BLOOM_WORDS
-            }
-        } else {
-            0
-        };
-        if target_words != 0 {
-            let mut bloom = vec![0u64; target_words];
-            for &existing in self.map.keys() {
-                Self::bloom_insert(&mut bloom, existing);
-            }
-            self.bloom = bloom;
-        } else {
-            Self::bloom_insert(&mut self.bloom, key);
-        }
-    }
-
-    #[inline(always)]
-    fn bloom_insert(bloom: &mut [u64], key: u64) {
-        let h = overlay_bloom_hash(key) as usize;
-        let mask = bloom.len() * 64 - 1;
-        let a = h & mask;
-        let b = (h >> 17) & mask;
-        // SAFETY: `mask = len * 64 - 1`, so both word indices are below `bloom.len()`.
-        unsafe {
-            *bloom.get_unchecked_mut(a >> 6) |= 1u64 << (a & 63);
-            *bloom.get_unchecked_mut(b >> 6) |= 1u64 << (b & 63);
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn may_contain_hash(&self, h: usize) -> bool {
-        if self.bloom.is_empty() {
-            return true;
-        }
-        let mask = self.bloom.len() * 64 - 1;
-        let a = h & mask;
-        let b = (h >> 17) & mask;
-        // SAFETY: `mask = len * 64 - 1`, so both word indices are below `bloom.len()`.
-        unsafe {
-            (*self.bloom.get_unchecked(a >> 6) & (1u64 << (a & 63))) != 0
-                && (*self.bloom.get_unchecked(b >> 6) & (1u64 << (b & 63))) != 0
-        }
-    }
-
     #[inline]
     pub(super) fn insert(&mut self, pos: [i32; 3], state: u16) {
-        let key = Self::pack(pos);
-        self.map.insert(key, state);
-        self.bloom_set(key);
-    }
-
-    #[inline]
-    pub(super) fn insert_packed(&mut self, key: u64, state: u16) {
-        self.map.insert(key, state);
-        self.bloom_set(key);
+        self.map.insert(Self::pack(pos), state);
     }
 
     #[inline]
@@ -222,41 +90,15 @@ impl OverlayMap {
         self.map.get(&Self::pack(*pos))
     }
 
-    #[inline]
-    pub(super) fn get_packed(&self, key: u64) -> Option<&u16> {
-        self.map.get(&key)
-    }
-
     pub(super) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    pub(super) fn reserve(&mut self, additional: usize) {
-        self.map.reserve(additional);
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.map.clear();
-        if self.bloom.len() > OVERLAY_BLOOM_SMALL_WORDS {
-            self.bloom.truncate(OVERLAY_BLOOM_SMALL_WORDS);
-        }
-        if !self.bloom.is_empty() {
-            self.bloom.fill(0);
-        }
-    }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = ([i32; 3], u16)> + '_ {
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = ([i32; 3], u16)> + '_ {
         self.map
             .iter()
             .map(|(&key, &state)| (Self::unpack(key), state))
-    }
-
-    pub(super) fn drain_packed(&mut self) -> impl Iterator<Item = (u64, u16)> + '_ {
-        self.map.drain()
     }
 }
 
@@ -319,10 +161,10 @@ pub(super) trait Host {
     fn chunk_biome_mask(&self, _cx: i32, _cz: i32) -> Option<(u64, u64)> {
         None
     }
-
-    /// Like [`Self::chunk_biome_mask`], but must not start building an ungenerated chunk.
-    fn chunk_biome_mask_cached(&self, cx: i32, cz: i32) -> Option<(u64, u64)> {
-        self.chunk_biome_mask(cx, cz)
+    /// Whether the light engine has storage at `pos` while `origin` is decorated. Vanilla reads a
+    /// block without it as lit by the full sky.
+    fn stores_light(&self, _origin: (i32, i32), _pos: [i32; 3]) -> bool {
+        true
     }
     /// Optional highest non-air terrain Y for column `(x, z)` in a neighbor chunk, used to avoid
     /// scanning empty sky sections in `heightmap_at`.
@@ -353,31 +195,6 @@ pub(super) trait Host {
         y_min: i32,
     ) -> bool {
         (x0..=x1).any(|x| (z0..=z1).any(|z| self.ocean_floor(origin, x, z) >= y_min))
-    }
-    /// Cached writes of one decoration origin for this decoration step, when the host keeps a
-    /// cross-chunk cache. Default `None` recomputes every origin.
-    fn origin_cache_get(&self, _step: usize, _origin: (i32, i32)) -> Option<Arc<OriginOutput>> {
-        None
-    }
-    /// Stores the writes of one decoration origin in the host's cross-chunk cache.
-    fn origin_cache_put(&self, _step: usize, _origin: (i32, i32), _output: Arc<OriginOutput>) {}
-    /// Cached ore candidate positions for one `(step, entry, origin)`, packed relative to the
-    /// origin chunk, when every candidate was generated from context-free inputs.
-    fn ore_candidate_cache_get(
-        &self,
-        _step: usize,
-        _entry: u32,
-        _origin: (i32, i32),
-    ) -> Option<Arc<OreBuckets>> {
-        None
-    }
-    fn ore_candidate_cache_put(
-        &self,
-        _step: usize,
-        _entry: u32,
-        _origin: (i32, i32),
-        _candidates: Arc<OreBuckets>,
-    ) {
     }
 }
 
@@ -594,7 +411,8 @@ enum Predicate {
     Fluids(Arc<Vec<u64>>, [i32; 3]),
     InsideWorldBounds([i32; 3]),
     WouldSurvive(u16, [i32; 3]),
-    HasSturdyFace([i32; 3]),
+    /// `HasSturdyFacePredicate`: the offset and the face, an index into [`MF_DIRECTIONS`].
+    HasSturdyFace([i32; 3], usize),
     Replaceable([i32; 3]),
     /// `HeightRangePredicate`: the tested block's own y within the resolved anchors.
     HeightRange(Anchor, Anchor),
@@ -846,6 +664,26 @@ enum TreeDecorator {
     },
     Beehive(f32),
     CreakingHeart(f32),
+    AttachedToLogs {
+        probability: f32,
+        provider: StateProvider,
+        directions: Vec<usize>,
+    },
+    AttachedToLeaves {
+        probability: f32,
+        exclusion_xz: i32,
+        exclusion_y: i32,
+        provider: StateProvider,
+        required_empty: i32,
+        directions: Vec<usize>,
+    },
+    ShelfMushroom(f32),
+    PaleMoss {
+        leaves: f32,
+        trunk: f32,
+        ground: f32,
+        patch: Box<Kind>,
+    },
 }
 
 struct FoliagePlacer {
@@ -860,7 +698,24 @@ struct FoliageAttachment {
     double_trunk: bool,
 }
 
+/// `MangroveRootPlacer`: the trunk stands on roots that reach down to the ground.
+struct RootPlacer {
+    trunk_offset: IntProvider,
+    roots: StateProvider,
+    muddy_roots: StateProvider,
+    above_roots: Option<(f32, StateProvider)>,
+    grows_through: Arc<Vec<u64>>,
+    muddy_in: Arc<Vec<u64>>,
+    max_width: i32,
+    max_length: usize,
+    skew_chance: f32,
+}
+
 struct Tree {
+    root_placer: Option<RootPlacer>,
+    /// The trunk also replaces these blocks (`can_grow_through`).
+    trunk_grows_through: Option<Arc<Vec<u64>>>,
+    ignore_vines: bool,
     trunk_provider: StateProvider,
     foliage_provider: StateProvider,
     below_trunk_provider: Option<StateProvider>,
@@ -898,21 +753,14 @@ impl Spring {
     /// The `SpringFeature.place` checks before the world write: air above, a valid block below
     /// when `requires_block_below`, air (or a `features_cannot_replace` block) at the spring
     /// itself, and the rock/hole counts among four sides and below.
-    fn fits(
-        &self,
-        above: &str,
-        current: &str,
-        below: &str,
-        sides: [&str; 4],
-        cannot_replace: &FxSet<String>,
-    ) -> bool {
-        if !is_air_block(above) {
+    fn fits(&self, above: &str, current: &str, below: &str, sides: [&str; 4]) -> bool {
+        if !self.valid_blocks.contains(above) {
             return false;
         }
         if self.requires_block_below && !self.valid_blocks.contains(below) {
             return false;
         }
-        if !is_air_block(current) && !cannot_replace.contains(current) {
+        if !is_air_block(current) && !self.valid_blocks.contains(current) {
             return false;
         }
         let mut rocks = 0;
@@ -940,6 +788,27 @@ struct Lake {
 struct FallenTree {
     trunk_provider: StateProvider,
     log_length: IntProvider,
+    stump_decorators: Vec<TreeDecorator>,
+    log_decorators: Vec<TreeDecorator>,
+}
+
+/// `SculkPatchFeature`.
+struct SculkPatch {
+    charge_count: i32,
+    amount_per_charge: i32,
+    spread_attempts: i32,
+    growth_rounds: i32,
+    spread_rounds: i32,
+}
+
+/// `SculkSpreader.ChargeCursor`.
+struct SculkCursor {
+    pos: [i32; 3],
+    charge: i32,
+    update_delay: i32,
+    decay_delay: i32,
+    /// The faces of the vein the cursor last stood on, as indices into [`MF_DIRECTIONS`].
+    facings: Option<Vec<usize>>,
 }
 
 struct Spike {
@@ -1058,10 +927,15 @@ struct FossilCfg {
     fossil_structures: Vec<String>,
     overlay_structures: Vec<String>,
     max_empty_corners_allowed: i32,
+    /// `fossil_diamonds` turns the coal of the overlay into diamond ore.
+    diamond_overlay: bool,
 }
 
 struct TemplateFeatureCfg {
-    templates: Vec<(i32, String)>,
+    /// Weight, template and the turns it may be placed with.
+    templates: Vec<(i32, String, Vec<Rotation>)>,
+    /// The blocks that hide items, with their loot tables.
+    loot: Vec<(String, String)>,
 }
 
 /// The blocks shared by `SpeleothemFeature` and `SpeleothemClusterFeature`.
@@ -1098,6 +972,60 @@ struct SpeleothemCluster {
     max_distance_from_center_height_bias: i32,
 }
 
+/// `LargeDripstoneFeature`.
+struct LargeDripstone {
+    replaceable: Arc<Vec<u64>>,
+    floor_to_ceiling_search_range: i32,
+    /// Smallest and largest column radius.
+    column_radius: (i32, i32),
+    height_scale: FloatProvider,
+    max_column_radius_to_cave_height_ratio: f32,
+    stalactite_bluntness: FloatProvider,
+    stalagmite_bluntness: FloatProvider,
+    wind_speed: FloatProvider,
+    min_radius_for_wind: i32,
+    min_bluntness_for_wind: f32,
+}
+
+/// One half of a large dripstone: a stalagmite (`up` is 1) or a stalactite (-1).
+struct DripstoneCone {
+    root: [i32; 3],
+    up: i32,
+    radius: i32,
+    bluntness: f64,
+    scale: f64,
+}
+
+impl DripstoneCone {
+    /// `getHeightAtRadius` over `SpeleothemUtils.getSpeleothemHeight`: the blocks a column at
+    /// `distance` from the axis is long.
+    fn height_at(&self, distance: f32) -> i32 {
+        let radius = f64::from(self.radius);
+        let r = f64::from(distance).max(self.bluntness) / radius * 0.384;
+        let height =
+            self.scale * (0.75 * r.powf(4.0 / 3.0) - r.powf(2.0 / 3.0) - 1.0 / 3.0 * r.ln());
+        (height.max(0.0) / 0.384 * radius) as i32
+    }
+}
+
+/// `LargeDripstoneFeature.WindOffsetter`: how far a slanted dripstone drifts per block of height.
+#[derive(Clone, Copy)]
+struct DripstoneWind {
+    origin_y: i32,
+    speed: [f64; 2],
+    max_offset: i32,
+}
+
+impl DripstoneWind {
+    fn offset(&self, [x, y, z]: [i32; 3]) -> [i32; 3] {
+        let dy = f64::from(self.origin_y - y);
+        let [sx, sz] = self
+            .speed
+            .map(|speed| floor(speed * dy).clamp(-self.max_offset, self.max_offset));
+        [x + sx, y, z + sz]
+    }
+}
+
 struct RootSystem {
     feature: Box<SubPlaced>,
     required_vertical_space_for_tree: i32,
@@ -1109,6 +1037,8 @@ struct RootSystem {
     hanging_root_radius: i32,
     hanging_roots_vertical_span: i32,
     hanging_root_placement_attempts: i32,
+    allowed_vertical_water_for_tree: i32,
+    root_replaceable: Arc<Vec<u64>>,
     root_state_provider: StateProvider,
     hanging_root_state_provider: StateProvider,
     allowed_tree_position: Predicate,
@@ -1141,19 +1071,10 @@ enum Kind {
     MultifaceGrowth(Box<MultifaceGrowth>),
     Sequence(Vec<SubPlaced>),
     Overlay(Vec<SubPlaced>),
-    SculkPatch {
-        charge_count: i32,
-        amount_per_charge: i32,
-        spread_attempts: i32,
-        growth_rounds: i32,
-        spread_rounds: i32,
-        catalyst_chance: f32,
-        extra_rare_growths_min: i32,
-        extra_rare_growths_max: i32,
-    },
+    SculkPatch(SculkPatch),
     Speleothem(Box<Speleothem>),
     SpeleothemCluster(Box<SpeleothemCluster>),
-    LargeDripstone,
+    LargeDripstone(Box<LargeDripstone>),
     RootSystem(Box<RootSystem>),
     ReplaceBlobs(ReplaceBlobs),
     RandomNeighborSpread(Box<RandomNeighborSpread>),
@@ -1369,28 +1290,9 @@ struct Entry {
     biome_ids: Option<Box<[u32]>>,
     /// Bitset of `biome_ids` when every id is below 128, for an O(1) biome-filter check.
     biome_mask: Option<(u64, u64)>,
-    /// Whether the feature writes only at its origin, so neighbouring chunks never need it.
-    local_only: bool,
     /// Whether every `biome` placement modifier is guaranteed to test a position inside the
     /// origin chunk, so a chunk whose biomes are disjoint from this entry's set can skip it.
     biome_local: bool,
-    /// Whether this entry's ore candidate positions depend only on the origin seed and frozen
-    /// heightmaps, so they can be replayed on another target chunk without regenerating them.
-    ore_cacheable: bool,
-}
-
-/// Placement modifiers whose result depends only on random, position and frozen heightmaps
-/// (or biomes), never on blocks written by earlier features.
-fn ore_modifier_context_free(modifier: &Modifier) -> bool {
-    match modifier {
-        Modifier::Count(_)
-        | Modifier::InSquare
-        | Modifier::HeightRange(_)
-        | Modifier::Biome
-        | Modifier::Rarity(_) => true,
-        Modifier::RandomlySelected(list) => list.iter().all(ore_modifier_context_free),
-        _ => false,
-    }
 }
 
 /// Whether every `Modifier::Biome` test reached from the origin corner stays inside the origin
@@ -1422,56 +1324,6 @@ fn biome_filter_stays_local(modifiers: &[Modifier]) -> bool {
         }
     }
     saw_biome
-}
-
-#[inline]
-fn entry_active_for_origin(
-    entry: &Entry,
-    origin_biomes: Option<&Arc<FxSet<String>>>,
-    origin_mask: Option<(u64, u64)>,
-) -> bool {
-    if !entry.biome_local {
-        return true;
-    }
-    if let (Some(req), Some(mask)) = (entry.biome_mask, origin_mask) {
-        return ((req.0 & mask.0) | (req.1 & mask.1)) != 0;
-    }
-    match (&entry.biomes, origin_biomes) {
-        (Some(required), Some(present)) => !required.is_disjoint(present),
-        _ => true,
-    }
-}
-
-/// Union of the biome-id masks of the nine chunks around `(ox, oz)`. Uses the target
-/// neighbourhood's masks or the host's cache-only lookup; `None` when any chunk is unavailable.
-#[allow(clippy::too_many_arguments)]
-fn origin_region_mask(
-    host: &dyn Host,
-    chunk: (i32, i32),
-    nearby: Option<&[(u64, u64); 9]>,
-    extra: &mut FxMap<(i32, i32), Option<(u64, u64)>>,
-    ox: i32,
-    oz: i32,
-) -> Option<(u64, u64)> {
-    let mut region = (0u64, 0u64);
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            let (cx, cz) = (ox + dx, oz + dz);
-            let mask = if (cx - chunk.0).abs() <= 1 && (cz - chunk.1).abs() <= 1 {
-                let sets = nearby?;
-                let idx = (cz - (chunk.1 - 1)) as usize * 3 + (cx - (chunk.0 - 1)) as usize;
-                *sets.get(idx)?
-            } else {
-                let entry = extra
-                    .entry((cx, cz))
-                    .or_insert_with(|| host.chunk_biome_mask_cached(cx, cz));
-                (*entry)?
-            };
-            region.0 |= mask.0;
-            region.1 |= mask.1;
-        }
-    }
-    Some(region)
 }
 
 /// The features of one decoration step of the overworld, in vanilla order.
@@ -1618,7 +1470,7 @@ fn predicate(value: &Value) -> Option<Predicate> {
             offset_of(value),
         )),
         "matching_fluids" => Some(Predicate::Fluids(
-            names_bitset(&name_set(&value["fluids"])?),
+            fluids_bitset(&name_set(&value["fluids"])?),
             offset_of(value),
         )),
         "solid" => Some(Predicate::Blocks(solid_bitset(), offset_of(value))),
@@ -1627,7 +1479,11 @@ fn predicate(value: &Value) -> Option<Predicate> {
             super::structure_blocks::parse_state_json(&value["state"])?,
             offset_of(value),
         )),
-        "has_sturdy_face" => Some(Predicate::HasSturdyFace(offset_of(value))),
+        "has_sturdy_face" => {
+            let face = value["direction"].as_str()?;
+            let face = MF_DIRECTIONS.iter().position(|(key, _)| *key == face)?;
+            Some(Predicate::HasSturdyFace(offset_of(value), face))
+        }
         "replaceable" => Some(Predicate::Replaceable(offset_of(value))),
         "height_range" => Some(Predicate::HeightRange(
             anchor(&value["min_inclusive"])?,
@@ -1798,13 +1654,15 @@ fn block_set(root: &Path, value: &Value) -> Option<Vec<u16>> {
 
 fn state_provider(data_root: Option<&Path>, value: &Value) -> Option<StateProvider> {
     if let Some(id) = value.as_str() {
-        if let Some(state) = crate::game::structure_template::parse_state(id) {
-            return Some(StateProvider::Simple(state));
-        }
+        // A registered provider can have the name of a block, like `mangrove_propagule`.
         let short = id.strip_prefix("minecraft:").unwrap_or(id);
-        let json =
-            read_json(&data_root?.join(format!("worldgen/block_state_provider/{short}.json")))?;
-        return state_provider(data_root, &json);
+        let registered = data_root.and_then(|root| {
+            read_json(&root.join(format!("worldgen/block_state_provider/{short}.json")))
+        });
+        return match registered {
+            Some(json) => state_provider(data_root, &json),
+            None => crate::game::structure_template::parse_state(id).map(StateProvider::Simple),
+        };
     }
     let Some(kind) = value["type"].as_str() else {
         return Some(StateProvider::Simple(
@@ -2169,27 +2027,35 @@ fn block_rule_bitmap(name: &str) -> Arc<Vec<u64>> {
     bits
 }
 
-/// Whether each state is solid (`solid`: not air, water, or lava), as a 64-bit bitset.
+/// [`is_solid`] of every state as a 64-bit bitset: the `solid` predicate.
 fn solid_bitset() -> Arc<Vec<u64>> {
     static BITS: std::sync::OnceLock<Arc<Vec<u64>>> = std::sync::OnceLock::new();
     Arc::clone(BITS.get_or_init(|| {
-        let mut bits = vec![0u64; ferrite_data::blocks::STATE_COUNT.div_ceil(64)];
-        for id in 0..ferrite_data::blocks::STATE_COUNT {
-            if ferrite_data::blocks::state(id as u16).is_some_and(|(name, _)| {
-                !matches!(
-                    name,
-                    "minecraft:air"
-                        | "minecraft:cave_air"
-                        | "minecraft:void_air"
-                        | "minecraft:water"
-                        | "minecraft:lava"
-                )
-            }) {
-                bits[id >> 6] |= 1u64 << (id & 63);
-            }
-        }
-        Arc::new(bits)
+        let solid: Vec<u16> = (0..ferrite_data::blocks::STATE_COUNT as u16)
+            .filter(|&state| crate::game::neighbors::is_solid(state))
+            .collect();
+        state_bitset(&solid)
     }))
+}
+
+/// The states whose fluid is one of `names`. A waterlogged block or seagrass holds
+/// `minecraft:water`, and water below its full level is `minecraft:flowing_water`.
+fn fluids_bitset(names: &HashSet<String>) -> Arc<Vec<u64>> {
+    let mut bits = vec![0u64; ferrite_data::blocks::STATE_COUNT.div_ceil(64)];
+    for id in 0..ferrite_data::blocks::STATE_COUNT {
+        let name = match ferrite_data::block_props::get(id as u16).fluid {
+            Some((FluidKind::Water, ..)) => "minecraft:water",
+            Some((FluidKind::FlowingWater, ..)) => "minecraft:flowing_water",
+            Some((FluidKind::Lava, ..)) => "minecraft:lava",
+            Some((FluidKind::FlowingLava, ..)) => "minecraft:flowing_lava",
+            Some((FluidKind::Other(name), ..)) => name,
+            None => "minecraft:empty",
+        };
+        if names.contains(name) {
+            bits[id >> 6] |= 1 << (id & 63);
+        }
+    }
+    Arc::new(bits)
 }
 
 /// Bitset of all states whose block name is in `names`.
@@ -2202,6 +2068,14 @@ fn names_bitset(names: &HashSet<String>) -> Arc<Vec<u64>> {
                 bits[usize::from(id) >> 6] |= 1u64 << (id & 63);
             }
         }
+    }
+    Arc::new(bits)
+}
+
+fn state_bitset(states: &[u16]) -> Arc<Vec<u64>> {
+    let mut bits = vec![0u64; ferrite_data::blocks::STATE_COUNT.div_ceil(64)];
+    for &state in states {
+        bits[usize::from(state >> 6)] |= 1 << (state & 63);
     }
     Arc::new(bits)
 }
@@ -2561,6 +2435,43 @@ fn parse_tree(data_root: &Path, value: &Value) -> Option<Tree> {
         offset,
         kind: foliage_kind,
     };
+    // Every state of the blocks: a hanging propagule is as replaceable as a planted one.
+    let blocks = |value: &Value| {
+        let names = block_set(data_root, value)?
+            .iter()
+            .filter_map(|&state| ferrite_data::blocks::state(state))
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        Some(names_bitset(&names))
+    };
+    let trunk_grows_through = match &tp["can_grow_through"] {
+        Value::Null => None,
+        set => Some(blocks(set)?),
+    };
+    let root_placer = match &value["root_placer"] {
+        Value::Null => None,
+        rp => {
+            let placement = &rp["mangrove_root_placement"];
+            let above = &rp["above_root_placement"];
+            Some(RootPlacer {
+                trunk_offset: int_provider(&rp["trunk_offset_y"])?,
+                roots: state_provider(Some(data_root), &rp["root_provider"])?,
+                muddy_roots: state_provider(Some(data_root), &placement["muddy_roots_provider"])?,
+                above_roots: match above {
+                    Value::Null => None,
+                    above => Some((
+                        above["above_root_placement_chance"].as_f64()? as f32,
+                        state_provider(Some(data_root), &above["above_root_provider"])?,
+                    )),
+                },
+                grows_through: blocks(&placement["can_grow_through"])?,
+                muddy_in: blocks(&placement["muddy_roots_in"])?,
+                max_width: placement["max_root_width"].as_i64()? as i32,
+                max_length: placement["max_root_length"].as_u64()? as usize,
+                skew_chance: placement["random_skew_chance"].as_f64()? as f32,
+            })
+        }
+    };
     let ms = &value["minimum_size"];
     let min_clipped = ms["min_clipped_height"].as_i64().map(|v| v as i32);
     let minimum_size = match ms["type"].as_str()?.trim_start_matches("minecraft:") {
@@ -2580,40 +2491,11 @@ fn parse_tree(data_root: &Path, value: &Value) -> Option<Tree> {
         },
         _ => return None,
     };
-    let decorators = value["decorators"]
-        .as_array()
-        .map(|list| {
-            list.iter()
-                .filter_map(
-                    |d| match d["type"].as_str()?.trim_start_matches("minecraft:") {
-                        "trunk_vine" => Some(TreeDecorator::TrunkVine),
-                        "leave_vine" => {
-                            Some(TreeDecorator::LeaveVine(d["probability"].as_f64()? as f32))
-                        }
-                        "cocoa" => Some(TreeDecorator::Cocoa(d["probability"].as_f64()? as f32)),
-                        "alter_ground" => Some(TreeDecorator::AlterGround(state_provider(
-                            Some(data_root),
-                            &d["provider"],
-                        )?)),
-                        "place_on_ground" => Some(TreeDecorator::PlaceOnGround {
-                            tries: d["tries"].as_i64().unwrap_or(128) as i32,
-                            radius: d["radius"].as_i64().unwrap_or(2) as i32,
-                            height: d["height"].as_i64().unwrap_or(1) as i32,
-                            provider: state_provider(Some(data_root), &d["block_state_provider"])?,
-                        }),
-                        "beehive" => {
-                            Some(TreeDecorator::Beehive(d["probability"].as_f64()? as f32))
-                        }
-                        "creaking_heart" => Some(TreeDecorator::CreakingHeart(
-                            d["probability"].as_f64()? as f32,
-                        )),
-                        _ => None,
-                    },
-                )
-                .collect()
-        })
-        .unwrap_or_default();
+    let decorators = tree_decorators(data_root, &value["decorators"])?;
     Some(Tree {
+        root_placer,
+        trunk_grows_through,
+        ignore_vines: value["ignore_vines"].as_bool().unwrap_or(false),
         trunk_provider,
         foliage_provider,
         below_trunk_provider,
@@ -2622,6 +2504,67 @@ fn parse_tree(data_root: &Path, value: &Value) -> Option<Tree> {
         minimum_size,
         decorators,
     })
+}
+
+/// The `TreeDecorator` list of a tree; a decorator that cannot be read fails the whole feature.
+fn tree_decorators(data_root: &Path, list: &Value) -> Option<Vec<TreeDecorator>> {
+    let Some(list) = list.as_array() else {
+        return Some(Vec::new());
+    };
+    let decorator = |d: &Value| {
+        let int = |key: &str, default| d[key].as_i64().map_or(default, |n| n as i32);
+        let chance = |key: &str| d[key].as_f64().map(|p| p as f32);
+        let provider = |key: &str| state_provider(Some(data_root), &d[key]);
+        let directions = || {
+            d["directions"]
+                .as_array()?
+                .iter()
+                .map(|name| {
+                    let name = name.as_str()?;
+                    MF_DIRECTIONS.iter().position(|(key, _)| *key == name)
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        Some(match d["type"].as_str()?.trim_start_matches("minecraft:") {
+            "trunk_vine" => TreeDecorator::TrunkVine,
+            "leave_vine" => TreeDecorator::LeaveVine(chance("probability")?),
+            "cocoa" => TreeDecorator::Cocoa(chance("probability")?),
+            "alter_ground" => TreeDecorator::AlterGround(provider("provider")?),
+            "place_on_ground" => TreeDecorator::PlaceOnGround {
+                tries: int("tries", 128),
+                radius: int("radius", 2),
+                height: int("height", 1),
+                provider: provider("block_state_provider")?,
+            },
+            "beehive" => TreeDecorator::Beehive(chance("probability")?),
+            "creaking_heart" => TreeDecorator::CreakingHeart(chance("probability")?),
+            "attached_to_logs" => TreeDecorator::AttachedToLogs {
+                probability: chance("probability")?,
+                provider: provider("block_provider")?,
+                directions: directions()?,
+            },
+            "attached_to_leaves" => TreeDecorator::AttachedToLeaves {
+                probability: chance("probability")?,
+                exclusion_xz: int("exclusion_radius_xz", 0),
+                exclusion_y: int("exclusion_radius_y", 0),
+                provider: provider("block_provider")?,
+                required_empty: int("required_empty_blocks", 1),
+                directions: directions()?,
+            },
+            "shelf_mushroom" => TreeDecorator::ShelfMushroom(chance("probability")?),
+            "pale_moss" => TreeDecorator::PaleMoss {
+                leaves: chance("leaves_probability")?,
+                trunk: chance("trunk_probability")?,
+                ground: chance("ground_probability")?,
+                patch: Box::new(parse_kind(
+                    data_root,
+                    &read_json(&data_root.join("worldgen/feature/pale_moss_patch.json"))?,
+                )?),
+            },
+            _ => return None,
+        })
+    };
+    list.iter().map(decorator).collect()
 }
 
 fn speleothem_blocks(value: &Value) -> Option<SpeleothemBlocks> {
@@ -2912,6 +2855,8 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
         "fallen_tree" => Some(Kind::FallenTree(Box::new(FallenTree {
             trunk_provider: state_provider(Some(data_root), &value["trunk_provider"])?,
             log_length: int_provider(&value["log_length"])?,
+            stump_decorators: tree_decorators(data_root, &value["stump_decorators"])?,
+            log_decorators: tree_decorators(data_root, &value["log_decorators"])?,
         }))),
         "blue_ice" => Some(Kind::BlueIce),
         "spike" => Some(Kind::Spike(Box::new(Spike {
@@ -2985,32 +2930,14 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
             (!subs.is_empty()).then_some(Kind::Overlay(subs))
         }
         "sculk_patch" => {
-            let extra = &value["extra_rare_growths"];
-            let (extra_min, extra_max) = if let Some(n) = extra.as_i64() {
-                (n as i32, n as i32)
-            } else if let Some(obj) = extra.as_object() {
-                let min = obj
-                    .get("min_inclusive")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0) as i32;
-                let max = obj
-                    .get("max_inclusive")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(min as i64) as i32;
-                (min, max.max(min))
-            } else {
-                (0, 0)
-            };
-            Some(Kind::SculkPatch {
-                charge_count: value["charge_count"].as_i64().unwrap_or(10) as i32,
-                amount_per_charge: value["amount_per_charge"].as_i64().unwrap_or(32) as i32,
-                spread_attempts: value["spread_attempts"].as_i64().unwrap_or(64) as i32,
-                growth_rounds: value["growth_rounds"].as_i64().unwrap_or(0) as i32,
-                spread_rounds: value["spread_rounds"].as_i64().unwrap_or(1) as i32,
-                catalyst_chance: value["catalyst_chance"].as_f64().unwrap_or(0.5) as f32,
-                extra_rare_growths_min: extra_min,
-                extra_rare_growths_max: extra_max,
-            })
+            let count = |key: &str| value[key].as_i64().map(|n| n as i32);
+            Some(Kind::SculkPatch(SculkPatch {
+                charge_count: count("charge_count")?,
+                amount_per_charge: count("amount_per_charge")?,
+                spread_attempts: count("spread_attempts")?,
+                growth_rounds: count("growth_rounds")?,
+                spread_rounds: count("spread_rounds")?,
+            }))
         }
         "speleothem" => Some(Kind::Speleothem(Box::new(Speleothem {
             blocks: speleothem_blocks(value)?,
@@ -3043,7 +2970,27 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
             max_distance_from_center_height_bias:
                 value["max_distance_from_center_affecting_height_bias"].as_i64()? as i32,
         }))),
-        "large_dripstone" => Some(Kind::LargeDripstone),
+        "large_dripstone" => Some(Kind::LargeDripstone(Box::new(LargeDripstone {
+            replaceable: tag_rule_bitmap(value["replaceable_blocks"].as_str()?)?,
+            floor_to_ceiling_search_range: value["floor_to_ceiling_search_range"]
+                .as_i64()
+                .unwrap_or(30) as i32,
+            column_radius: match int_provider(&value["column_radius"])? {
+                IntProvider::Constant(radius) => (radius, radius),
+                IntProvider::Uniform(min, max) | IntProvider::Clamped { min, max, .. } => {
+                    (min, max)
+                }
+                _ => return None,
+            },
+            height_scale: float_provider(&value["height_scale"])?,
+            max_column_radius_to_cave_height_ratio: value["max_column_radius_to_cave_height_ratio"]
+                .as_f64()? as f32,
+            stalactite_bluntness: float_provider(&value["stalactite_bluntness"])?,
+            stalagmite_bluntness: float_provider(&value["stalagmite_bluntness"])?,
+            wind_speed: float_provider(&value["wind_speed"])?,
+            min_radius_for_wind: value["min_radius_for_wind"].as_i64()? as i32,
+            min_bluntness_for_wind: value["min_bluntness_for_wind"].as_f64()? as f32,
+        }))),
         "root_system" => {
             let feature = parse_sub_placed(data_root, &value["feature"])?;
             let root_state_provider =
@@ -3071,6 +3018,9 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
                 hanging_root_placement_attempts: value["hanging_root_placement_attempts"]
                     .as_i64()
                     .unwrap_or(20) as i32,
+                allowed_vertical_water_for_tree: value["allowed_vertical_water_for_tree"]
+                    .as_i64()? as i32,
+                root_replaceable: tag_rule_bitmap(value["root_replaceable"].as_str()?)?,
                 root_state_provider,
                 hanging_root_state_provider,
                 allowed_tree_position,
@@ -3159,6 +3109,8 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
                 overlay_structures: strs("overlay_structures").unwrap_or_default(),
                 max_empty_corners_allowed: value["max_empty_corners_allowed"].as_i64().unwrap_or(4)
                     as i32,
+                diamond_overlay: value["overlay_processors"].as_str()
+                    == Some("minecraft:fossil_diamonds"),
             })))
         }
         "template" => {
@@ -3168,11 +3120,32 @@ fn parse_kind(data_root: &Path, value: &Value) -> Option<Kind> {
                 .map(|e| {
                     let w = e["weight"].as_i64().unwrap_or(1) as i32;
                     let id = e["data"]["id"].as_str()?.to_owned();
-                    Some((w, id))
+                    let turns = match e["data"]["rotations"].as_array() {
+                        Some(names) => names
+                            .iter()
+                            .map(|name| Rotation::parse(name.as_str()?))
+                            .collect::<Option<Vec<_>>>()?,
+                        None => (0..4).map(Rotation::from_steps).collect(),
+                    };
+                    Some((w, id, turns))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            (!templates.is_empty())
-                .then_some(Kind::Template(Box::new(TemplateFeatureCfg { templates })))
+            let loot = value["processors"]["processors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|processor| processor["rules"].as_array())
+                .flatten()
+                .filter_map(|rule| {
+                    let block = rule["input_predicate"]["block"].as_str()?;
+                    let table = rule["block_entity_modifier"]["loot_table"].as_str()?;
+                    Some((block.to_owned(), table.to_owned()))
+                })
+                .collect();
+            (!templates.is_empty()).then_some(Kind::Template(Box::new(TemplateFeatureCfg {
+                templates,
+                loot,
+            })))
         }
         "end_island" => Some(Kind::EndIsland),
         "end_spike" => Some(Kind::EndSpike),
@@ -3379,10 +3352,17 @@ impl WorldgenRandom {
     pub(super) fn next_f64(&mut self) -> f64 {
         let upper = i64::from(self.next(26));
         let lower = i64::from(self.next(27));
-        // `BitRandomSource.nextDouble` is `long * 1.110223E-16F`: Java promotes both operands to
-        // `float`, so the product is rounded to f32 before it is widened back to double.
-        (((upper << 27) + lower) as f32 * 1.110_223e-16_f32) as f64
+        ((upper << 27) + lower) as f64 * (1.0 / (1u64 << 53) as f64)
     }
+}
+
+/// `WorldGenRegion.getRandom` of the region that decorates a chunk.
+pub(super) fn region_random(seed: u64, chunk: (i32, i32)) -> XoroshiroRandom {
+    XoroshiroRandom::from_seed(seed)
+        .fork_positional()
+        .from_hash_of("minecraft:worldgen_region_random")
+        .fork_positional()
+        .at(chunk.0 * 16, 0, chunk.1 * 16)
 }
 
 /// `WorldgenRandom.setDecorationSeed` then `setFeatureSeed(.., index, step)`.
@@ -3429,12 +3409,112 @@ const MF_DIRECTIONS: [(&str, [i32; 3]); 6] = [
     ("east", [1, 0, 0]),
 ];
 
+/// `PoplarFoliagePlacer.getCornerBlocksToCutForRhombusShape`: one diagonal is fuller than the other.
+fn poplar_corner_cut(dx: i32, dz: i32, r: i32, partial: bool, flipped: bool) -> i32 {
+    let full_corner = if flipped { dx * dz > 0 } else { dx * dz < 0 };
+    if full_corner {
+        r - 1
+    } else {
+        r + i32::from(partial)
+    }
+}
+
+/// The value of `key` in `state`.
+fn property(state: u16, key: &str) -> Option<&'static str> {
+    let (_, properties) = ferrite_data::blocks::state(state)?;
+    properties
+        .iter()
+        .find_map(|&(name, value)| (name == key).then_some(value))
+}
+
+/// `LeavesBlock.getOptionalDistanceAt`: 0 for a log, the stored distance for leaves.
+fn leaf_distance(state: u16) -> Option<usize> {
+    static TABLE: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        (0..ferrite_data::blocks::STATE_COUNT as u16)
+            .map(|state| {
+                if World::tag_has("minecraft:prevents_nearby_leaf_decay", state) {
+                    return 0;
+                }
+                let leaves = ferrite_data::blocks::state(state)
+                    .is_some_and(|(name, _)| name.ends_with("_leaves"));
+                match property(state, "distance") {
+                    Some(d) if leaves => d.parse().unwrap_or(u8::MAX),
+                    _ => u8::MAX,
+                }
+            })
+            .collect()
+    });
+    match TABLE[usize::from(state)] {
+        u8::MAX => None,
+        distance => Some(usize::from(distance)),
+    }
+}
+
+/// `state` with its leaf `distance` (1..=6).
+fn leaf_with_distance(state: u16, distance: usize) -> u16 {
+    static TABLE: std::sync::LazyLock<Vec<[u16; 6]>> = std::sync::LazyLock::new(|| {
+        (0..ferrite_data::blocks::STATE_COUNT as u16)
+            .map(|state| match leaf_distance(state) {
+                Some(1..) => ["1", "2", "3", "4", "5", "6"]
+                    .map(|distance| set_property(state, "distance", distance)),
+                _ => [state; 6],
+            })
+            .collect()
+    });
+    TABLE[usize::from(state)][distance - 1]
+}
+
 /// `Util.shuffle`: Fisher-Yates from the back.
 fn shuffle_list<T>(list: &mut [T], random: &mut WorldgenRandom) {
     for i in (2..=list.len()).rev() {
         let swap_to = random.next_i32_bound(i as i32) as usize;
         list.swap(i - 1, swap_to);
     }
+}
+
+fn is_block(state: u16, name: &str) -> bool {
+    ferrite_data::blocks::state(state).is_some_and(|(block, _)| block == name)
+}
+
+/// Whether the block is a `DoublePlantBlock`.
+fn is_double_plant(state: u16) -> bool {
+    ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
+        matches!(
+            name,
+            "minecraft:tall_grass"
+                | "minecraft:large_fern"
+                | "minecraft:sunflower"
+                | "minecraft:lilac"
+                | "minecraft:rose_bush"
+                | "minecraft:peony"
+                | "minecraft:pitcher_plant"
+                | "minecraft:tall_seagrass"
+                | "minecraft:small_dripleaf"
+        )
+    })
+}
+
+/// Indices into [`MF_DIRECTIONS`].
+const DOWN: usize = 0;
+const UP: usize = 1;
+const NORTH: usize = 2;
+const SOUTH: usize = 3;
+const WEST: usize = 4;
+const EAST: usize = 5;
+
+const MF_FACES: [Direction; 6] = [
+    Direction::Down,
+    Direction::Up,
+    Direction::North,
+    Direction::South,
+    Direction::West,
+    Direction::East,
+];
+
+/// `BlockPos.relative`, with an index into [`MF_DIRECTIONS`].
+fn relative(pos: [i32; 3], direction: usize) -> [i32; 3] {
+    let step = MF_DIRECTIONS[direction].1;
+    [pos[0] + step[0], pos[1] + step[1], pos[2] + step[2]]
 }
 
 fn random_direction_step(random: &mut WorldgenRandom, pos: [i32; 3]) -> [i32; 3] {
@@ -3455,7 +3535,7 @@ const DIRECTION_NAMES: [&str; 6] = ["down", "up", "north", "south", "west", "eas
 
 type PropertyCache = HashMap<u64, Vec<(u16, String, String, u16)>>;
 
-fn set_property(state: u16, key: &str, value: &str) -> u16 {
+pub(super) fn set_property(state: u16, key: &str, value: &str) -> u16 {
     use std::cell::RefCell;
     thread_local! {
         static CACHE: RefCell<PropertyCache> = RefCell::new(HashMap::new());
@@ -3512,21 +3592,34 @@ fn set_property(state: u16, key: &str, value: &str) -> u16 {
     out
 }
 
-/// `FluidState.isSource` of a block state: a still water block or a waterlogged block.
 /// `FancyFoliagePlacer.shouldSkipLocation`: the leaf row is a disc of the given radius measured
 /// from the cell centres (`localX`/`localZ` are absolute offsets from the trunk).
 fn fancy_foliage_skips(local_x: i32, local_z: i32, radius: i32) -> bool {
     (local_x as f32 + 0.5).powi(2) + (local_z as f32 + 0.5).powi(2) > (radius * radius) as f32
 }
 
-fn is_water_source(state: u16) -> bool {
-    let Some((name, props)) = ferrite_data::blocks::state(state) else {
-        return false;
-    };
-    (name == "minecraft:water" && props.iter().any(|(k, v)| *k == "level" && *v == "0"))
-        || props
-            .iter()
-            .any(|(k, v)| *k == "waterlogged" && *v == "true")
+/// `FluidState.isSourceOfType(WATER)`: still water, waterlogged blocks and the plants that only
+/// live in water.
+pub(super) fn is_water_source(state: u16) -> bool {
+    matches!(
+        ferrite_data::block_props::get(state).fluid,
+        Some((FluidKind::Water, ..))
+    )
+}
+
+/// `SculkSpreader.createWorldGenSpreader`: one draw in this many costs a charge.
+const SCULK_CHARGE_DECAY: i32 = 5;
+
+pub(super) fn is_fungus(state: u16) -> bool {
+    is_block(state, "minecraft:brown_mushroom") || is_block(state, "minecraft:red_mushroom")
+}
+
+fn is_sculk(state: u16) -> bool {
+    ferrite_data::blocks::same_block(state, cached_state("minecraft:sculk"))
+}
+
+fn is_sculk_vein(state: u16) -> bool {
+    ferrite_data::blocks::same_block(state, cached_state("minecraft:sculk_vein"))
 }
 
 /// `Blocks.WATER` with a full fluid (`BuddingAmethystBlock.canClusterGrowAtState`).
@@ -3592,14 +3685,27 @@ fn sample_height(height: &Height, random: &mut WorldgenRandom, min_y: i32, depth
     }
 }
 
+/// Entries of `Mth.SIN` per radian.
+const RADIANS_TO_INDEX: f64 = 10430.378350470453;
+
+/// An entry of `Mth.SIN`.
+fn sin_entry(index: f64) -> f32 {
+    static TABLE: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(|| {
+        (0..65536)
+            .map(|i| (f64::from(i) / RADIANS_TO_INDEX).sin() as f32)
+            .collect()
+    });
+    TABLE[(index as i64 & 0xFFFF) as usize]
+}
+
 /// `Mth.sin(double)`: the 65536-entry table, not the exact sine.
 fn sin_table(value: f64) -> f32 {
-    thread_local! {
-        static TABLE: Vec<f32> = (0..65536)
-            .map(|i| (f64::from(i) / 10430.378350470453).sin() as f32)
-            .collect();
-    }
-    TABLE.with(|t| t[((value * 10430.378350470453) as i64 & 0xFFFF) as usize])
+    sin_entry(value * RADIANS_TO_INDEX)
+}
+
+/// `Mth.cos(double)`.
+fn cos_table(value: f64) -> f32 {
+    sin_entry(value * RADIANS_TO_INDEX + 16384.0)
 }
 
 fn floor(v: f64) -> i32 {
@@ -3649,6 +3755,11 @@ impl Features {
             }
         }
         Some(biomes)
+    }
+
+    /// The decoration step these features belong to.
+    pub(super) fn step(&self) -> usize {
+        self.step
     }
 
     #[cfg(test)]
@@ -3720,12 +3831,7 @@ impl Features {
                 }
                 Some((lo, hi))
             });
-            let local_only = matches!(&*kind, Kind::Spring(_) | Kind::FreezeTopLayer);
             let biome_local = biome_filter_stays_local(&modifiers);
-            let ore_cacheable = matches!(
-                &*kind,
-                Kind::Ore(ore) if ore.discard <= 0.0 || ore.discard >= 1.0
-            ) && modifiers.iter().all(ore_modifier_context_free);
             entries.push(Entry {
                 index,
                 modifiers,
@@ -3733,9 +3839,7 @@ impl Features {
                 biomes: have,
                 biome_ids,
                 biome_mask,
-                local_only,
                 biome_local,
-                ore_cacheable,
             });
         }
         (!entries.is_empty()).then_some(Self {
@@ -3791,402 +3895,89 @@ impl Features {
         );
     }
 
-    /// Places the features of the 3x3 chunks around `chunk` into its `blocks` (`min_y` is the
-    /// lowest block, `depth` the world height), using a fresh per-step cross-chunk overlay.
-    #[allow(dead_code)]
-    pub(super) fn apply(
-        &self,
-        seed: u64,
-        chunk: (i32, i32),
-        min_y: i32,
-        depth: i32,
-        blocks: &mut [u16],
-        host: &dyn Host,
-    ) -> Vec<([i32; 3], super::decorate::DecoratedBlockEntity)> {
-        let mut overlay = OverlayMap::default();
-        let mut tile = None;
-        self.apply_with_overlay(
-            seed,
-            chunk,
-            min_y,
-            depth,
-            blocks,
-            host,
-            None,
-            &mut overlay,
-            &mut tile,
-            true,
-        )
-    }
-
-    /// Like [`Self::apply`], sharing a caller-owned `overlay` of neighbor-chunk writes across
-    /// consecutive decoration steps so later steps see earlier steps' neighbor blocks while
-    /// remaining 100% independent of chunk generation order.
+    /// Runs this step's features of the chunk `origin`. `blocks` are the blocks of `chunk` and
+    /// `tile` those of the eight chunks around it; the features read and write both.
+    /// Returns the block entities they placed.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_with_overlay(
+    pub(super) fn run_origin(
         &self,
         seed: u64,
         chunk: (i32, i32),
+        origin: (i32, i32),
         min_y: i32,
         depth: i32,
         blocks: &mut [u16],
         host: &dyn Host,
         frozen: Option<&WorldgenHeights>,
         overlay: &mut OverlayMap,
-        tile: &mut Option<Tile>,
-        propagate: bool,
+        tile: &Tile,
     ) -> Vec<([i32; 3], super::decorate::DecoratedBlockEntity)> {
-        #[cfg(debug_assertions)]
-        let _ = ();
-        // Biome-id bitmasks of the 3×3 neighborhood when the host provides them; otherwise the
-        // biome-name sets are used. Biome-restricted entries that cannot match anywhere nearby
-        // are skipped without RNG or heightmap work.
-        let nearby_masks: Option<[(u64, u64); 9]> = (|| {
-            let mut masks = [(0u64, 0u64); 9];
-            let mut k = 0usize;
-            for oz in chunk.1 - 1..=chunk.1 + 1 {
-                for ox in chunk.0 - 1..=chunk.0 + 1 {
-                    masks[k] = host.chunk_biome_mask(ox, oz)?;
-                    k += 1;
+        let around =
+            || (-1..=1).flat_map(move |dz| (-1..=1).map(move |dx| (origin.0 + dx, origin.1 + dz)));
+        // The biomes `ChunkGenerator.applyBiomeDecoration` collects: those of the 3×3 chunks.
+        let region = around().try_fold((0u64, 0u64), |mask, (x, z)| {
+            let next = host.chunk_biome_mask(x, z)?;
+            Some((mask.0 | next.0, mask.1 | next.1))
+        });
+        let mut names: Option<Option<Vec<Arc<FxSet<String>>>>> = None;
+        let mut scratch = Scratch::default();
+        // `setFeatureSeed` keeps the spare gaussian, so it reaches the chunk's next feature.
+        let mut spare_gaussian = None;
+        for entry in &self.entries {
+            let present = match (&entry.biomes, entry.biome_mask, region) {
+                (None, ..) => true,
+                (Some(_), Some(mask), Some(region)) => {
+                    ((region.0 & mask.0) | (region.1 & mask.1)) != 0
                 }
+                (Some(allowed), ..) => names
+                    .get_or_insert_with(|| around().map(|(x, z)| host.chunk_biomes(x, z)).collect())
+                    .as_ref()
+                    .is_none_or(|sets| sets.iter().any(|set| !allowed.is_disjoint(set))),
+            };
+            if !present {
+                continue;
             }
-            Some(masks)
-        })();
-        let need_names = nearby_masks.is_none()
-            || self
-                .entries
-                .iter()
-                .any(|entry| entry.biomes.is_some() && entry.biome_mask.is_none());
-        let nearby_biomes: Option<Vec<Arc<FxSet<String>>>> = if need_names {
-            let mut sets = Vec::with_capacity(9);
-            let mut ok = true;
-            for oz in chunk.1 - 1..=chunk.1 + 1 {
-                for ox in chunk.0 - 1..=chunk.0 + 1 {
-                    if let Some(set) = host.chunk_biomes(ox, oz) {
-                        sets.push(set);
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    break;
-                }
-            }
-            ok.then_some(sets)
-        } else {
-            None
-        };
-        // A biome-local entry whose allowed set contains every biome in the 3×3 chunks around
-        // its origin can skip the biome modifier entirely, without any RNG or heightmap effect.
-        let skip_biome_for = |entry: &Entry, region: Option<(u64, u64)>| -> bool {
-            entry.biome_local
+            // Where every biome around allows the feature, the biome filter always passes.
+            let skip_biome = entry.biome_local
                 && match (entry.biome_mask, region) {
-                    (Some(req), Some(region)) => {
-                        (region.0 & !req.0) == 0 && (region.1 & !req.1) == 0
+                    (Some(mask), Some(region)) => {
+                        (region.0 & !mask.0) == 0 && (region.1 & !mask.1) == 0
                     }
                     _ => false,
-                }
-        };
-        let active_entries: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                let Some(req) = &entry.biomes else {
-                    return true;
                 };
-                if let (Some(mask), Some(masks)) = (entry.biome_mask, nearby_masks.as_ref()) {
-                    return masks.iter().any(|m| ((m.0 & mask.0) | (m.1 & mask.1)) != 0);
-                }
-                match &nearby_biomes {
-                    Some(sets) => sets.iter().any(|set| !req.is_disjoint(set)),
-                    None => true,
-                }
-            })
-            .collect();
-        if active_entries.is_empty() {
-            return Vec::new();
-        }
-        // The top-layer step (`freeze_top_layer`) only reads and writes its own chunk, so it never
-        // touches the neighbour tile: skip the 1.77 MB fill and the overlay copy for it.
-        let needs_tile = self.step != TOP_LAYER_MODIFICATION_STEP
-            || active_entries
-                .iter()
-                .any(|entry| !matches!(&*entry.kind, Kind::FreezeTopLayer));
-        // Keep one dense tile for the whole chunk generation: every feature write stays valid
-        // across steps, while cells no feature has written yet still read raw neighbour terrain
-        // from the host. Only the small presence bitmap is zeroed per chunk; the value buffer is
-        // reused with stale entries ignored.
-        let fresh_tile = needs_tile && tile.is_none();
-        if fresh_tile {
-            let mut new_tile = Tile::new(chunk, min_y, depth);
-            new_tile.fill_raw(host);
-            *tile = Some(new_tile);
-        }
-        let tile_ref = if needs_tile { tile.as_ref() } else { None };
-        // Earlier steps' cross-chunk writes live in `overlay`; `block_at` reads only the tile, so
-        // copy them in. (Probing the overlay lazily on every tile miss was slower: the first read
-        // of every raw neighbour cell paid a hash probe.)
-        if fresh_tile && let Some(tile) = tile_ref {
-            for (pos, state) in overlay.iter() {
-                tile.set(pos[0], pos[1], pos[2], state);
-            }
-        }
-        let mut scratch = Scratch::default();
-        if self.step == VEGETAL_DECORATION_STEP {
-            // Every origin starts from the same pre-step state: copies of the chunk's blocks and
-            // one shared overlay. The overlay is not cloned per origin (42k entries) any more —
-            // reads go through the dense tile, filled from the overlay once here, and each
-            // origin's cross-chunk writes go to `local` so no origin can observe another's work.
-            let base_blocks = blocks.to_vec();
-            let mut merged_blocks = base_blocks.clone();
-            // Ordered writes; applying them after the origin loop gives the same last-write-wins
-            // result as a map, without hashing every write twice.
-            let mut merged_overlay: Vec<(u64, u16)> = MERGED_OVERLAY_POOL.with(|cell| {
-                let mut v = cell.take();
-                v.clear();
-                v
-            });
-            scratch.layering = true;
-            scratch.local = Some(OverlayMap::default());
-            scratch.track_writes = true;
-            let mut extra_region_masks: FxMap<(i32, i32), Option<(u64, u64)>> = FxMap::default();
-            for (ox, oz) in replay_order(chunk) {
-                scratch.writes.clear();
-                if let Some(local) = scratch.local.as_mut() {
-                    local.clear();
-                }
-                let origin_idx = (oz - (chunk.1 - 1)) as usize * 3 + (ox - (chunk.0 - 1)) as usize;
-                let origin_biomes = nearby_biomes.as_ref().and_then(|sets| sets.get(origin_idx));
-                let origin_mask = nearby_masks
-                    .as_ref()
-                    .and_then(|masks| masks.get(origin_idx).copied());
-                let origin_region = origin_region_mask(
-                    host,
-                    chunk,
-                    nearby_masks.as_ref(),
-                    &mut extra_region_masks,
-                    ox,
-                    oz,
-                );
-                for &entry in &active_entries {
-                    if entry.local_only && (ox, oz) != chunk {
-                        continue;
-                    }
-                    if !entry_active_for_origin(entry, origin_biomes, origin_mask) {
-                        continue;
-                    }
-                    let mut random =
-                        decoration_random(seed, ox, oz, entry.index as i64, self.step as i64);
-                    let mut world = World {
-                        seed,
-                        chunk,
-                        origin: (ox, oz),
-                        min_y,
-                        depth,
-                        blocks: &mut *blocks,
-                        host,
-                        frozen,
-                        scratch: &mut scratch,
-                        climates: &self.climates,
-                        overlay,
-                        tile: tile_ref,
-                    };
-                    let skip_biome = skip_biome_for(entry, origin_region);
-                    world.run(entry, &mut random, 0, [ox * 16, min_y, oz * 16], skip_biome);
-                }
-                for &idx in &scratch.writes {
-                    merged_blocks[idx] = blocks[idx];
-                    blocks[idx] = base_blocks[idx];
-                }
-                if let Some(tile) = tile_ref {
-                    if propagate {
-                        // Final value of every layered cell, then put the cells back.
-                        for &(at, _, key) in &scratch.undo {
-                            merged_overlay.push((key, tile.value_at(at)));
-                        }
-                    }
-                    for &(at, previous, _) in scratch.undo.iter().rev() {
-                        tile.set_value(at, previous);
-                    }
-                    scratch.undo.clear();
-                }
-                if propagate && let Some(local) = scratch.local.as_mut() {
-                    for (key, state) in local.drain_packed() {
-                        merged_overlay.push((key, state));
-                    }
-                }
-            }
-            scratch.track_writes = false;
-            scratch.layering = false;
-            scratch.local = None;
-            blocks.copy_from_slice(&merged_blocks);
-            if propagate {
-                overlay.reserve(merged_overlay.len());
-                for (key, state) in merged_overlay.drain(..) {
-                    overlay.insert_packed(key, state);
-                }
-            } else {
-                merged_overlay.clear();
-            }
-            MERGED_OVERLAY_POOL.with(|cell| *cell.borrow_mut() = merged_overlay);
-        } else {
-            scratch.track_writes = false;
-            // Lakes/geodes (step 1) and underground decoration (step 7) read blocks written by
-            // earlier origins in the same step, so their origin outputs are context-dependent and
-            // are recomputed. Local modifications and the structure steps only depend on raw
-            // terrain and the origin seed, so their writes replay exactly across target chunks.
-            let cacheable = matches!(
-                self.step,
-                LOCAL_MODIFICATIONS_STEP | UNDERGROUND_STRUCTURES_STEP | SURFACE_STRUCTURES_STEP
-            ) && !active_entries.iter().any(|entry| entry.local_only);
-            let mut extra_region_masks: FxMap<(i32, i32), Option<(u64, u64)>> = FxMap::default();
-            for (ox, oz) in replay_order(chunk) {
-                if cacheable && let Some(cached) = host.origin_cache_get(self.step, (ox, oz)) {
-                    let mut world = World {
-                        seed,
-                        chunk,
-                        origin: (ox, oz),
-                        min_y,
-                        depth,
-                        blocks: &mut *blocks,
-                        host,
-                        frozen,
-                        scratch: &mut scratch,
-                        climates: &self.climates,
-                        overlay,
-                        tile: tile_ref,
-                    };
-                    world.replay_origin(&cached);
-                    continue;
-                }
-                if cacheable {
-                    scratch.capture_writes.clear();
-                    scratch.capture_entities.clear();
-                    scratch.capturing = true;
-                }
-                let origin_idx = (oz - (chunk.1 - 1)) as usize * 3 + (ox - (chunk.0 - 1)) as usize;
-                let origin_biomes = nearby_biomes.as_ref().and_then(|sets| sets.get(origin_idx));
-                let origin_mask = nearby_masks
-                    .as_ref()
-                    .and_then(|masks| masks.get(origin_idx).copied());
-                let origin_region = origin_region_mask(
-                    host,
-                    chunk,
-                    nearby_masks.as_ref(),
-                    &mut extra_region_masks,
-                    ox,
-                    oz,
-                );
-                for &entry in &active_entries {
-                    if entry.local_only && (ox, oz) != chunk {
-                        continue;
-                    }
-                    if !entry_active_for_origin(entry, origin_biomes, origin_mask) {
-                        continue;
-                    }
-                    let skip_biome = skip_biome_for(entry, origin_region);
-                    if entry.ore_cacheable
-                        && frozen.is_some()
-                        && let Kind::Ore(ore) = &*entry.kind
-                    {
-                        if let Some(cached) =
-                            host.ore_candidate_cache_get(self.step, entry.index as u32, (ox, oz))
-                        {
-                            let mut world = World {
-                                seed,
-                                chunk,
-                                origin: (ox, oz),
-                                min_y,
-                                depth,
-                                blocks: &mut *blocks,
-                                host,
-                                frozen,
-                                scratch: &mut scratch,
-                                climates: &self.climates,
-                                overlay,
-                                tile: tile_ref,
-                            };
-                            world.replay_ore_candidates(ore, (ox - chunk.0, oz - chunk.1), &cached);
-                            continue;
-                        }
-                        let mut random =
-                            decoration_random(seed, ox, oz, entry.index as i64, self.step as i64);
-                        scratch.ore_candidates.clear();
-                        scratch.ore_overflow = false;
-                        scratch.record_ore_candidates = true;
-                        {
-                            let mut world = World {
-                                seed,
-                                chunk,
-                                origin: (ox, oz),
-                                min_y,
-                                depth,
-                                blocks: &mut *blocks,
-                                host,
-                                frozen,
-                                scratch: &mut scratch,
-                                climates: &self.climates,
-                                overlay,
-                                tile: tile_ref,
-                            };
-                            world.run(entry, &mut random, 0, [ox * 16, min_y, oz * 16], skip_biome);
-                        }
-                        scratch.record_ore_candidates = false;
-                        if !scratch.ore_overflow {
-                            let list = std::mem::take(&mut scratch.ore_candidates);
-                            let buckets = OreBuckets::from_packed(&list);
-                            host.ore_candidate_cache_put(
-                                self.step,
-                                entry.index as u32,
-                                (ox, oz),
-                                Arc::new(buckets),
-                            );
-                            scratch.ore_candidates = list;
-                        }
-                        continue;
-                    }
-                    let mut random =
-                        decoration_random(seed, ox, oz, entry.index as i64, self.step as i64);
-                    let mut world = World {
-                        seed,
-                        chunk,
-                        origin: (ox, oz),
-                        min_y,
-                        depth,
-                        blocks: &mut *blocks,
-                        host,
-                        frozen,
-                        scratch: &mut scratch,
-                        climates: &self.climates,
-                        overlay,
-                        tile: tile_ref,
-                    };
-                    world.run(entry, &mut random, 0, [ox * 16, min_y, oz * 16], skip_biome);
-                }
-                if cacheable {
-                    scratch.capturing = false;
-                    let output = Arc::new(OriginOutput {
-                        writes: std::mem::take(&mut scratch.capture_writes).into_boxed_slice(),
-                        entities: std::mem::take(&mut scratch.capture_entities).into_boxed_slice(),
-                    });
-                    host.origin_cache_put(self.step, (ox, oz), output);
-                }
-            }
+            let mut random = decoration_random(
+                seed,
+                origin.0,
+                origin.1,
+                entry.index as i64,
+                self.step as i64,
+            );
+            random.1 = spare_gaussian;
+            let mut world = World {
+                seed,
+                chunk,
+                origin,
+                min_y,
+                depth,
+                blocks: &mut *blocks,
+                host,
+                frozen,
+                scratch: &mut scratch,
+                climates: &self.climates,
+                overlay,
+                tile: Some(tile),
+            };
+            world.run(
+                entry,
+                &mut random,
+                0,
+                [origin.0 * 16, min_y, origin.1 * 16],
+                skip_biome,
+            );
+            spare_gaussian = random.1;
         }
         scratch.block_entities
     }
-}
-
-/// The 3×3 chunks whose decorations touch `chunk`, in the order vanilla ran them.
-///
-/// The decoration tasks of a forceloaded area run column by column — ascending x, and ascending z
-/// inside a column (traced on the vanilla 26.3 server: `(0,0) (0,1) (0,2) (1,0) (1,1) …` in two
-/// separate runs). A vein of an earlier chunk is therefore overwritten by a later one when both
-/// may replace it (`andesite`/`diorite`/`granite` are all in `stone_ore_replaceables`).
-fn replay_order(chunk: (i32, i32)) -> impl Iterator<Item = (i32, i32)> {
-    (chunk.0 - 1..=chunk.0 + 1)
-        .flat_map(move |ox| (chunk.1 - 1..=chunk.1 + 1).map(move |oz| (ox, oz)))
 }
 
 /// "Not cached" marker for [`Tile`]; `u16::MAX` is not a block state (see `blocks::state`).
@@ -4199,9 +3990,6 @@ thread_local! {
     /// presence bit is clear, so the buffer does not need clearing.
     static SPARE_TILE_VALUES: std::cell::Cell<Vec<std::cell::Cell<u16>>> =
         const { std::cell::Cell::new(Vec::new()) };
-    /// Reusable buffer for the vegetation step's ordered cross-chunk writes.
-    static MERGED_OVERLAY_POOL: std::cell::RefCell<Vec<(u64, u16)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 impl Drop for Tile {
@@ -4233,10 +4021,66 @@ pub(super) struct Tile {
     /// Whether any tile cell could not be filled from a host raw chunk and holds `TILE_EMPTY`.
     /// Fixed once `fill_raw` finishes; read by every hot tile lookup without a `Cell` load.
     has_empty: bool,
+    /// `ProtoChunk.postProcessing`: the positions whose blocks look at their neighbours again when
+    /// the chunk is finished, in the order they were marked.
+    marked: std::cell::RefCell<Vec<[i32; 3]>>,
 }
 
 impl Tile {
-    fn new(chunk: (i32, i32), min_y: i32, depth: i32) -> Self {
+    /// `ChunkAccess.markPosForPostProcessing`.
+    pub(super) fn mark(&self, pos: [i32; 3]) {
+        self.marked.borrow_mut().push(pos);
+    }
+
+    pub(super) fn take_marked(&self) -> Vec<[i32; 3]> {
+        self.marked.take()
+    }
+
+    /// The blocks around `chunk` as `host` has them.
+    pub(super) fn filled(chunk: (i32, i32), min_y: i32, depth: i32, host: &dyn Host) -> Self {
+        let mut tile = Self::new(chunk, min_y, depth);
+        tile.fill_raw(host);
+        tile
+    }
+
+    /// Calls `write` with every cell of the neighbour `(dx, dz)` (0..3) that no longer holds what
+    /// `before` has (`air` above its end): its index there and its state.
+    pub(super) fn changes(
+        &self,
+        (dx, dz): (usize, usize),
+        before: &[u16],
+        air: u16,
+        mut write: impl FnMut(usize, u16),
+    ) {
+        let base = (dx * 48 + dz * 16) * self.row_stride;
+        let above = [air; 16];
+        for z in 0..16 {
+            for y in 0..self.depth as usize {
+                let row = &self.values[base + z * self.row_stride + y * 16..][..16];
+                let at = y * 256 + z * 16;
+                let old = before.get(at..at + 16).unwrap_or(&above);
+                // SAFETY: `Cell<u16>` has the layout of `u16`, and nothing writes the tile here.
+                let row = unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u16>(), 16) };
+                if row == old {
+                    continue;
+                }
+                for x in 0..16 {
+                    if row[x] != old[x] && row[x] != TILE_EMPTY {
+                        write(at + x, row[x]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The block at a position of the eight chunks around the centre.
+    pub(super) fn get(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.index(x, y, z)
+            .map(|at| self.value_at(at))
+            .filter(|&state| state != TILE_EMPTY)
+    }
+
+    pub(super) fn new(chunk: (i32, i32), min_y: i32, depth: i32) -> Self {
         let cells = (TILE_WIDTH as usize) * (TILE_WIDTH as usize) * (depth as usize);
         let mut values = SPARE_TILE_VALUES.take();
         if values.len() < cells {
@@ -4256,6 +4100,7 @@ impl Tile {
                 (TILE_WIDTH as usize) * (TILE_WIDTH as usize)
             ],
             has_empty: false,
+            marked: std::cell::RefCell::default(),
         }
     }
 
@@ -4406,19 +4251,8 @@ impl Tile {
         self.max_written_y[lx * TILE_WIDTH as usize + lz].get()
     }
 
-    /// [`Self::note_write`] for a caller that already has the tile-relative column index
-    /// `lx * 48 + lz` (and validated it).
-    #[inline(always)]
-    fn note_write_col(&self, col: usize, y: i32) {
-        // SAFETY: callers pass a column computed from in-tile coordinates.
-        let slot = unsafe { self.max_written_y.get_unchecked(col) };
-        if y > slot.get() {
-            slot.set(y);
-        }
-    }
-
     #[inline]
-    fn set(&self, x: i32, y: i32, z: i32, state: u16) {
+    pub(super) fn set(&self, x: i32, y: i32, z: i32, state: u16) {
         if let Some(index) = self.index(x, y, z) {
             self.note_write(x, y, z);
             self.set_value(index, state);
@@ -4475,40 +4309,28 @@ unsafe fn fill_raw_chunk_avx2(
 
 #[derive(Default)]
 struct Scratch {
+    /// The random of the chunk's `WorldGenRegion`, once something drew from it.
+    region_random: Option<XoroshiroRandom>,
     tested: Vec<u64>,
     /// Reused `[x, y, z, radius]` lane buffer for ore placement.
     ore_data: Vec<f64>,
-    /// Blocks written in this chunk by the running replay, so the vegetarian branch can merge
-    /// only real changes instead of rescanning every block of every origin.
-    writes: Vec<usize>,
     /// Reused position buffers for vegetation patches (ground cells and waterlogged cells).
     vegetation_ground: Vec<[i32; 3]>,
-    vegetation_enclosed: Vec<[i32; 3]>,
-    track_writes: bool,
+    /// The leaves placed by the tree being grown (vanilla's `FoliageSetter`).
+    tree_leaves: Vec<[i32; 3]>,
+    /// Blocks set by the decorators of the current tree.
+    tree_decorations: Vec<[i32; 3]>,
+    tree_roots: Vec<[i32; 3]>,
+    /// Positions waiting for their leaf distance, per distance.
+    leaves_waiting: [JavaPosSet; 7],
+    /// What the tree's trunk setter placed: its logs and the soil below them.
+    tree_trunk: Vec<[i32; 3]>,
     /// The geode noise (`NormalNoise.createParity(-4, 1.0)` on `LegacyRandomSource(seed)`).
     geode_noise: Option<Arc<ferrite_worldgen::noise::NormalNoise>>,
     /// Block entities emitted by features placed inside this chunk (e.g. dungeon spawners/chests).
     block_entities: Vec<([i32; 3], super::decorate::DecoratedBlockEntity)>,
-    /// While the vegetation step runs, each origin's cross-chunk writes land here instead of the
-    /// shared overlay, so one origin cannot see another's placement (the per-origin overlay
-    /// clones this replaces). Cleared between origins.
-    local: Option<OverlayMap>,
-    /// Tile cells written by the running origin while `layering`: `(cell, previous, position)`,
-    /// in write order. Undone at the end of the origin so the next one starts from the step's
-    /// state without a second dense array or a per-read hash probe.
-    undo: Vec<(usize, u16, u64)>,
-    /// `true` while writes go to `local` / the tile's undo layer.
-    layering: bool,
     /// Last raw neighbour chunk looked up through [`Host::raw_chunk`] (see [`RawChunk`]).
     raw_chunk: std::cell::Cell<Option<RawChunk>>,
-    /// While recording one origin on a cache miss, every attempted write in execution order.
-    capturing: bool,
-    capture_writes: Vec<OriginWrite>,
-    capture_entities: Vec<([i32; 3], super::decorate::DecoratedBlockEntity)>,
-    /// Packed ore candidate positions of the entry being run for the ore candidate cache.
-    ore_candidates: Vec<u32>,
-    record_ore_candidates: bool,
-    ore_overflow: bool,
 }
 
 /// Cached raw neighbour chunk for [`World::host_block`]: the chunk coordinates and a pointer into
@@ -4603,6 +4425,8 @@ struct StateFlags {
     delta_keeps: [u64; STATE_WORDS],
     motion_blocking: [u64; STATE_WORDS],
     motion_blocking_no_leaves: [u64; STATE_WORDS],
+    /// `isFaceSturdy` per face, in [`MF_DIRECTIONS`] order.
+    sturdy: [[u64; STATE_WORDS]; 6],
 }
 
 #[inline(always)]
@@ -4630,6 +4454,7 @@ fn state_flags() -> &'static StateFlags {
             delta_keeps: [0; STATE_WORDS],
             motion_blocking: [0; STATE_WORDS],
             motion_blocking_no_leaves: [0; STATE_WORDS],
+            sturdy: [[0; STATE_WORDS]; 6],
         };
         for id in 0..ferrite_data::blocks::STATE_COUNT {
             let props = ferrite_data::block_props::get(id as u16);
@@ -4641,6 +4466,11 @@ fn state_flags() -> &'static StateFlags {
             }
             if props.replaceable {
                 set_flag_bit(&mut flags.replaceable, id);
+            }
+            for (bits, face) in flags.sturdy.iter_mut().zip(MF_FACES) {
+                if crate::game::neighbors::sturdy(id as u16, face) {
+                    set_flag_bit(bits, id);
+                }
             }
             if props.heightmaps & ferrite_data::block_props::MOTION_BLOCKING != 0 {
                 set_flag_bit(&mut flags.motion_blocking, id);
@@ -4677,10 +4507,16 @@ fn state_is_air(state: u16) -> bool {
     flag_bit(&state_flags().air, state)
 }
 
-#[inline]
-fn is_fluid_state(state: u16) -> bool {
-    flag_bit(&state_flags().fluid, state)
+/// Whether the fluid of the state is water, still or flowing.
+fn holds_water(state: u16) -> bool {
+    matches!(
+        ferrite_data::block_props::get(state).fluid,
+        Some((FluidKind::Water | FluidKind::FlowingWater, ..))
+    )
 }
+
+/// The sea level of the overworld, above which it gets colder with height.
+const SEA_LEVEL: i32 = 63;
 
 fn biome_temperature(climate: BiomeClimate, x: i32, y: i32, z: i32, sea_level: i32) -> f32 {
     let mut temp = climate.temperature;
@@ -4861,7 +4697,6 @@ unsafe fn prune_ore_pairs_avx2(ptr: *mut f64, size: usize) {
 enum FastBits<'a> {
     Always(bool),
     Set { bits: &'a [u64], neg: bool },
-    Collision { neg: bool },
     Replaceable { neg: bool },
 }
 
@@ -4871,7 +4706,6 @@ impl FastBits<'_> {
         match self {
             FastBits::Always(v) => FastBits::Always(!v),
             FastBits::Set { bits, neg } => FastBits::Set { bits, neg: !neg },
-            FastBits::Collision { neg } => FastBits::Collision { neg: !neg },
             FastBits::Replaceable { neg } => FastBits::Replaceable { neg: !neg },
         }
     }
@@ -4881,9 +4715,6 @@ impl FastBits<'_> {
         match self {
             FastBits::Always(v) => v,
             FastBits::Set { bits, neg } => (state.is_some_and(|s| state_in_bitset(bits, s))) != neg,
-            FastBits::Collision { neg } => {
-                (state.is_some_and(|s| flag_bit(&flags.full_collision, s))) != neg
-            }
             FastBits::Replaceable { neg } => {
                 (state.is_some_and(|s| flag_bit(&flags.replaceable, s))) != neg
             }
@@ -4942,14 +4773,23 @@ fn fast_bits(predicate: &Predicate) -> Option<FastBits<'_>> {
                 neg: false,
             })
         }
-        Predicate::HasSturdyFace(by) if *by == [0, 0, 0] => {
-            Some(FastBits::Collision { neg: false })
-        }
         Predicate::Replaceable(by) if *by == [0, 0, 0] => {
             Some(FastBits::Replaceable { neg: false })
         }
         Predicate::Not(inner) => fast_bits(inner).map(FastBits::negate),
         _ => None,
+    }
+}
+
+impl crate::game::neighbors::BlockWorld for World<'_> {
+    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.block_at(x, y, z)
+    }
+}
+
+impl crate::game::neighbors::GeneratedWorld for World<'_> {
+    fn put(&mut self, [x, y, z]: [i32; 3], state: u16) {
+        self.set_world_block(x, y, z, state);
     }
 }
 
@@ -5006,7 +4846,7 @@ impl World<'_> {
                     at += 1;
                 }
                 Modifier::HeightRange(height) => {
-                    pos[1] = sample_height(height, random, self.min_y, self.depth);
+                    pos[1] = sample_height(height, random, self.min_y, self.generated_depth());
                     at += 1;
                 }
                 Modifier::Biome => {
@@ -5076,8 +4916,8 @@ impl World<'_> {
                     at += 1;
                 }
                 Modifier::SurfaceWaterDepth(max_depth) => {
-                    let floor = self.heightmap_at(HeightmapKind::OceanFloorWg, pos[0], pos[2]);
-                    let surface = self.heightmap_at(HeightmapKind::WorldSurfaceWg, pos[0], pos[2]);
+                    let floor = self.heightmap_at(HeightmapKind::OceanFloor, pos[0], pos[2]);
+                    let surface = self.heightmap_at(HeightmapKind::WorldSurface, pos[0], pos[2]);
                     if surface - floor > *max_depth {
                         return false;
                     }
@@ -5092,7 +4932,7 @@ impl World<'_> {
                 Kind::Disk(disk) => self.place_disk(disk, random, pos),
                 Kind::Geode(geode) => self.place_geode(geode, random, pos),
                 Kind::Spring(spring) => self.place_spring(spring, pos),
-                Kind::Lake(lake) => self.place_lake(lake, random, pos),
+                Kind::Lake(lake) => return self.place_lake(lake, random, pos),
                 Kind::Iceberg(state) => self.place_iceberg(*state, random, pos),
                 Kind::SimpleBlock(provider) => {
                     return self.place_simple_block(provider, random, pos);
@@ -5163,7 +5003,7 @@ impl World<'_> {
                     return self.place_vegetation_patch(patch, random, pos);
                 }
                 Kind::BlockColumn(col) => self.place_block_column(col, random, pos),
-                Kind::Tree(tree) => self.place_tree(tree, random, pos),
+                Kind::Tree(tree) => return self.place_tree(tree, random, pos),
                 Kind::FallenTree(fallen) => self.place_fallen_tree(fallen, random, pos),
                 Kind::BlueIce => self.place_blue_ice(random, pos),
                 Kind::Spike(spike) => self.place_spike(spike, random, pos),
@@ -5178,7 +5018,12 @@ impl World<'_> {
                 Kind::Bamboo(prob) => self.place_bamboo(*prob, random, pos),
                 Kind::Vines => self.place_vines(pos),
                 Kind::MultifaceGrowth(cfg) => self.place_multiface_growth(cfg, random, pos),
-                Kind::Sequence(subs) | Kind::Overlay(subs) => {
+                Kind::Sequence(subs) => {
+                    return subs.iter().all(|sub| {
+                        self.run_modifiers(&sub.modifiers, &sub.kind, biomes, random, 0, pos)
+                    });
+                }
+                Kind::Overlay(subs) => {
                     let mut placed = false;
                     for sub in subs {
                         placed |=
@@ -5186,29 +5031,10 @@ impl World<'_> {
                     }
                     return placed;
                 }
-                Kind::SculkPatch {
-                    charge_count,
-                    amount_per_charge,
-                    spread_attempts,
-                    growth_rounds,
-                    spread_rounds,
-                    catalyst_chance,
-                    extra_rare_growths_min,
-                    extra_rare_growths_max,
-                } => self.place_sculk_patch(
-                    *charge_count,
-                    *amount_per_charge,
-                    *spread_attempts,
-                    *growth_rounds,
-                    *spread_rounds,
-                    *catalyst_chance,
-                    (*extra_rare_growths_min, *extra_rare_growths_max),
-                    random,
-                    pos,
-                ),
+                Kind::SculkPatch(cfg) => return self.place_sculk_patch(cfg, random, pos),
                 Kind::Speleothem(cfg) => self.place_speleothem(cfg, random, pos),
                 Kind::SpeleothemCluster(cfg) => self.place_speleothem_cluster(cfg, random, pos),
-                Kind::LargeDripstone => self.place_large_dripstone(random, pos),
+                Kind::LargeDripstone(cfg) => self.place_large_dripstone(cfg, random, pos),
                 Kind::RootSystem(cfg) => self.place_root_system(cfg, biomes, random, pos),
                 Kind::ReplaceBlobs(cfg) => self.place_replace_blobs(cfg, random, pos),
                 Kind::RandomNeighborSpread(cfg) => {
@@ -5247,7 +5073,7 @@ impl World<'_> {
                 self.run_modifiers(modifiers, kind, biomes, random, at + 1, [x, pos[1], z])
             }
             Modifier::HeightRange(height) => {
-                let y = sample_height(height, random, self.min_y, self.depth);
+                let y = sample_height(height, random, self.min_y, self.generated_depth());
                 self.run_modifiers(modifiers, kind, biomes, random, at + 1, [pos[0], y, pos[2]])
             }
             Modifier::Biome => {
@@ -5432,8 +5258,8 @@ impl World<'_> {
                 placed
             }
             Modifier::SurfaceWaterDepth(max_depth) => {
-                let floor = self.heightmap_at(HeightmapKind::OceanFloorWg, pos[0], pos[2]);
-                let surface = self.heightmap_at(HeightmapKind::WorldSurfaceWg, pos[0], pos[2]);
+                let floor = self.heightmap_at(HeightmapKind::OceanFloor, pos[0], pos[2]);
+                let surface = self.heightmap_at(HeightmapKind::WorldSurface, pos[0], pos[2]);
                 surface - floor <= *max_depth
                     && self.run_modifiers(modifiers, kind, biomes, random, at + 1, pos)
             }
@@ -5700,88 +5526,40 @@ impl World<'_> {
 
     #[inline(never)]
     fn load_outside_slow(&self, x: i32, y: i32, z: i32) -> Option<u16> {
-        let has_local = self
-            .scratch
-            .local
-            .as_ref()
-            .is_some_and(|local| !local.is_empty());
-        let has_overlay = !self.overlay.is_empty();
-        if has_local || has_overlay {
-            let key = OverlayMap::pack([x, y, z]);
-            let h = overlay_bloom_hash(key) as usize;
-            if has_local
-                && let Some(local) = &self.scratch.local
-                && local.may_contain_hash(h)
-                && let Some(state) = local.get_packed(key)
-            {
-                return Some(*state);
-            }
-            if has_overlay
-                && self.overlay.may_contain_hash(h)
-                && let Some(state) = self.overlay.get_packed(key).copied()
-            {
-                return Some(state);
-            }
+        if !self.overlay.is_empty()
+            && let Some(state) = self.overlay.get(&[x, y, z])
+        {
+            return Some(*state);
         }
         self.host_block(x, y, z)
     }
 
-    /// Replays the recorded writes of one cached feature origin on the current target chunk.
-    fn replay_origin(&mut self, output: &OriginOutput) {
-        for &write in output.writes.iter() {
-            let [x, y, z] = OverlayMap::unpack(write.key);
-            if write.direct {
-                if let Some(at) = self.index(x, y, z) {
-                    // SAFETY: `index` returns a position inside `blocks`.
-                    let slot = unsafe { self.blocks.get_unchecked_mut(at) };
-                    if *slot != write.state {
-                        *slot = write.state;
-                    }
-                }
-            } else {
-                self.set_world_block(x, y, z, write.state);
-            }
-        }
-        for (pos, entity) in output.entities.iter() {
-            if self.index(pos[0], pos[1], pos[2]).is_some() {
-                self.scratch.block_entities.push((*pos, entity.clone()));
-            }
+    /// `ChunkAccess.markPosForPostProcessing`: the block looks at its neighbours again once the
+    /// chunk is complete.
+    fn mark_for_post_processing(&self, pos: [i32; 3]) {
+        if let Some(tile) = self.tile {
+            tile.mark(pos);
         }
     }
 
-    /// A feature's direct write into its own chunk after an `index` check: it never routes to a
-    /// neighbour tile.
-    #[inline]
-    fn write_direct(&mut self, x: i32, y: i32, z: i32, state: u16) {
-        if let Some(at) = self.index(x, y, z) {
-            // SAFETY: `index` returns a position inside `blocks`.
-            let slot = unsafe { self.blocks.get_unchecked_mut(at) };
-            if *slot != state {
-                *slot = state;
+    /// `Feature.markAboveForPostProcessing`: the two blocks above, up to the first air.
+    fn mark_above_for_post_processing(&self, [x, y, z]: [i32; 3]) {
+        for above in 1..=2 {
+            let state = self.block_at(x, y + above, z);
+            if state.is_none_or(|state| ferrite_data::block_props::get(state).is_air) {
+                return;
             }
-        }
-        if self.scratch.capturing {
-            self.scratch.capture_writes.push(OriginWrite {
-                key: OverlayMap::pack([x, y, z]),
-                state,
-                direct: true,
-            });
+            self.mark_for_post_processing([x, y + above, z]);
         }
     }
 
-    /// Records a feature block entity, including attempts outside the current target so the
-    /// cached origin can be replayed into a target chunk that contains the position.
+    /// Records a feature block entity.
     fn record_block_entity(
         &mut self,
         pos: [i32; 3],
         entity: super::decorate::DecoratedBlockEntity,
     ) {
-        if self.scratch.capturing {
-            self.scratch.capture_entities.push((pos, entity.clone()));
-        }
-        if self.index(pos[0], pos[1], pos[2]).is_some() {
-            self.scratch.block_entities.push((pos, entity));
-        }
+        self.scratch.block_entities.push((pos, entity));
     }
 
     /// Writes a block into this chunk if inside bounds, or records it into the cross-step
@@ -5789,93 +5567,25 @@ impl World<'_> {
     #[inline(always)]
     fn set_world_block(&mut self, x: i32, y: i32, z: i32, state: u16) {
         if let Some(at) = self.index(x, y, z) {
-            if self.scratch.capturing {
-                self.scratch.capture_writes.push(OriginWrite {
-                    key: OverlayMap::pack([x, y, z]),
-                    state,
-                    direct: false,
-                });
-            }
             // SAFETY: `index` returns a position inside `blocks`.
-            let slot = unsafe { self.blocks.get_unchecked_mut(at) };
-            if *slot != state {
-                *slot = state;
-                if self.scratch.track_writes {
-                    self.scratch.writes.push(at);
-                }
-            }
-            return;
+            unsafe { *self.blocks.get_unchecked_mut(at) = state };
+        } else {
+            self.set_world_block_outside(x, y, z, state);
         }
-        self.set_world_block_outside(x, y, z, state);
     }
 
     #[inline]
     fn set_world_block_outside(&mut self, x: i32, y: i32, z: i32, state: u16) {
-        if y >= self.min_y && y < self.min_y + self.depth {
-            if self.scratch.layering {
-                let tile = self.tile;
-                let scratch = &mut *self.scratch;
-                match tile.and_then(|t| t.index(x, y, z).map(|i| (t, i))) {
-                    Some((tile, at)) => {
-                        if scratch.capturing {
-                            scratch.capture_writes.push(OriginWrite {
-                                key: OverlayMap::pack([x, y, z]),
-                                state,
-                                direct: false,
-                            });
-                        }
-                        // Layer the write in the tile itself; `undo` restores the cell when the
-                        // origin ends (see `apply_with_overlay`).
-                        let previous = tile.value_at(at);
-                        if previous != state {
-                            scratch
-                                .undo
-                                .push((at, previous, OverlayMap::pack([x, y, z])));
-                            tile.set_value(at, state);
-                            tile.note_write(x, y, z);
-                        }
-                    }
-                    None => {
-                        if scratch.capturing {
-                            scratch.capture_writes.push(OriginWrite {
-                                key: OverlayMap::pack([x, y, z]),
-                                state,
-                                direct: false,
-                            });
-                        }
-                        scratch
-                            .local
-                            .get_or_insert_with(OverlayMap::default)
-                            .insert([x, y, z], state);
-                    }
-                }
-            } else if let Some(tile) = self.tile
-                && let Some(at) = tile.index(x, y, z)
-            {
-                if self.scratch.capturing {
-                    self.scratch.capture_writes.push(OriginWrite {
-                        key: OverlayMap::pack([x, y, z]),
-                        state,
-                        direct: false,
-                    });
-                }
-                if tile.value_at(at) == state {
-                    return;
-                }
-                // The persistent tile is the authoritative copy for every position it covers,
-                // so later steps read the write from the cell without an overlay hash insert.
-                tile.set_value(at, state);
-                tile.note_write(x, y, z);
-            } else {
-                if self.scratch.capturing {
-                    self.scratch.capture_writes.push(OriginWrite {
-                        key: OverlayMap::pack([x, y, z]),
-                        state,
-                        direct: false,
-                    });
-                }
-                self.overlay.insert([x, y, z], state);
-            }
+        if y < self.min_y || y >= self.min_y + self.depth {
+            return;
+        }
+        if let Some(tile) = self.tile
+            && let Some(at) = tile.index(x, y, z)
+        {
+            tile.set_value(at, state);
+            tile.note_write(x, y, z);
+        } else {
+            self.overlay.insert([x, y, z], state);
         }
     }
 
@@ -5888,16 +5598,6 @@ impl World<'_> {
     #[inline]
     fn is_air(&self, x: i32, y: i32, z: i32) -> bool {
         self.block_at(x, y, z).is_some_and(state_is_air)
-    }
-
-    /// The block ids of `FEATURES_CANNOT_REPLACE`, read once.
-    fn cannot_replace() -> &'static FxSet<String> {
-        static SET: std::sync::OnceLock<FxSet<String>> = std::sync::OnceLock::new();
-        SET.get_or_init(|| {
-            crate::game::block_tags::members("minecraft:features_cannot_replace")
-                .map(|set| set.iter().cloned().collect())
-                .unwrap_or_default()
-        })
     }
 
     /// `SpringFeature.place`.
@@ -5918,14 +5618,8 @@ impl World<'_> {
         ) else {
             return;
         };
-        if spring.fits(
-            above,
-            current,
-            below,
-            [west, east, north, south],
-            Self::cannot_replace(),
-        ) {
-            self.write_direct(x, y, z, spring.state);
+        if spring.fits(above, current, below, [west, east, north, south]) {
+            self.set_world_block(x, y, z, spring.state);
         }
     }
 
@@ -6140,144 +5834,151 @@ impl World<'_> {
             .unwrap_or(false)
     }
 
-    /// Vanilla `BlockState.canSurvive` for the vegetation blocks placed in `vegetal_decoration`.
+    /// Vanilla `BlockState.canSurvive` of the blocks features place. Blocks without a rule of their
+    /// own always survive.
     fn can_survive(&self, state: u16, pos: [i32; 3]) -> bool {
-        let Some((name, _)) = ferrite_data::blocks::state(state) else {
-            return false;
-        };
-        // `BlockState.canSurvive` is true by default: only plant-like blocks (no full collision
-        // box) have a support rule, so a full block such as `potent_sulfur` always survives.
+        // Every block with a rule is less than a full cube.
         if flag_bit(&state_flags().full_collision, state) {
             return true;
         }
-        let below = self.block_at(pos[0], pos[1] - 1, pos[2]);
-        let above = self.block_at(pos[0], pos[1] + 1, pos[2]);
-        let below_name = below.and_then(ferrite_data::blocks::state).map(|(n, _)| n);
-        match name {
-            "minecraft:lily_pad" => {
-                let cur_not_fluid = self
-                    .block_at(pos[0], pos[1], pos[2])
-                    .is_some_and(|s| ferrite_data::block_props::get(s).fluid.is_none());
-                cur_not_fluid
-                    && below.is_some_and(|s| Self::tag_has("minecraft:supports_lily_pad", s))
+        let Some((name, _)) = ferrite_data::blocks::state(state) else {
+            return false;
+        };
+        let at = |dx: i32, dy: i32, dz: i32| self.block_at(pos[0] + dx, pos[1] + dy, pos[2] + dz);
+        let sturdy = |dx: i32, dy: i32, dz: i32, face: usize| {
+            self.sturdy_at([pos[0] + dx, pos[1] + dy, pos[2] + dz], face)
+        };
+        let below = |tag: &'static str| at(0, -1, 0).is_some_and(|s| Self::tag_has(tag, s));
+        let below_is = |block: &str| at(0, -1, 0).is_some_and(|s| is_block(s, block));
+        let fluid = |s: Option<u16>| s.and_then(|s| ferrite_data::block_props::get(s).fluid);
+        let water = |s: Option<u16>| {
+            matches!(
+                fluid(s),
+                Some((FluidKind::Water | FluidKind::FlowingWater, ..))
+            )
+        };
+        const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+        let short = name.strip_prefix("minecraft:").unwrap_or(name);
+        match short {
+            "lily_pad" => {
+                (water(at(0, -1, 0)) || below("minecraft:supports_lily_pad"))
+                    && fluid(at(0, 0, 0)).is_none()
             }
-            "minecraft:brown_mushroom" | "minecraft:red_mushroom" => {
-                below.is_some_and(|s| ferrite_data::block_props::get(s).is_solid_render)
+            // No chunk that features write to is lit, so its light is 0 or missing.
+            "brown_mushroom" | "red_mushroom" => {
+                below("minecraft:overrides_mushroom_light_requirement")
+                    || at(0, -1, 0)
+                        .is_some_and(|s| ferrite_data::block_props::get(s).is_solid_render)
+                        && self.host.stores_light(self.origin, pos)
             }
-            "minecraft:spore_blossom" => {
-                above.is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
+            "spore_blossom" => sturdy(0, 1, 0, DOWN) && !water(at(0, 0, 0)),
+            "hanging_roots" => sturdy(0, 1, 0, DOWN),
+            "pale_hanging_moss" => {
+                sturdy(0, 1, 0, DOWN)
+                    || at(0, 1, 0).is_some_and(|s| is_block(s, "minecraft:pale_hanging_moss"))
             }
-            "minecraft:moss_carpet" | "minecraft:pale_moss_carpet" => {
-                below.is_some_and(|s| !ferrite_data::block_props::get(s).is_air)
+            "pale_moss_carpet" if property(state, "bottom") == Some("false") => at(0, -1, 0)
+                .is_some_and(|s| {
+                    is_block(s, "minecraft:pale_moss_carpet")
+                        && property(s, "bottom") == Some("true")
+                }),
+            "pale_moss_carpet" => !self.is_empty_block([pos[0], pos[1] - 1, pos[2]]),
+            _ if short.ends_with("_carpet") => !self.is_empty_block([pos[0], pos[1] - 1, pos[2]]),
+            "leaf_litter" => sturdy(0, -1, 0, UP),
+            "dead_bush" | "short_dry_grass" | "tall_dry_grass" => {
+                below("minecraft:supports_dry_vegetation")
             }
-            "minecraft:leaf_litter" => {
-                below.is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
-            }
-            "minecraft:dead_bush" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_dry_vegetation", s))
-            }
-            // `NetherRootsBlock`, `NetherSproutsBlock` and `NetherFungusBlock`: the block below
-            // must carry the block's own support tag.
-            "minecraft:crimson_roots" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_crimson_roots", s))
-            }
-            "minecraft:warped_roots" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_warped_roots", s))
-            }
-            "minecraft:nether_sprouts" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_nether_sprouts", s))
-            }
-            "minecraft:crimson_fungus" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_crimson_fungus", s))
-            }
-            "minecraft:warped_fungus" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_warped_fungus", s))
-            }
+            "crimson_roots" => below("minecraft:supports_crimson_roots"),
+            "warped_roots" => below("minecraft:supports_warped_roots"),
+            "nether_sprouts" => below("minecraft:supports_nether_sprouts"),
+            "crimson_fungus" => below("minecraft:supports_crimson_fungus"),
+            "warped_fungus" => below("minecraft:supports_warped_fungus"),
+            "wither_rose" => below("minecraft:supports_wither_rose"),
+            "azalea" | "flowering_azalea" => below("minecraft:supports_azalea"),
+            "bamboo" | "bamboo_sapling" => below("minecraft:supports_bamboo"),
+            "mangrove_propagule" if property(state, "hanging") == Some("true") => at(0, 1, 0)
+                .is_some_and(|s| Self::tag_has("minecraft:supports_hanging_mangrove_propagule", s)),
+            "mangrove_propagule" => below("minecraft:supports_mangrove_propagule"),
             // `SoulFireBlock.canSurviveOnBlock`.
-            "minecraft:soul_fire" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:soul_fire_base_blocks", s))
+            "soul_fire" => below("minecraft:soul_fire_base_blocks"),
+            // `FireBlock.canSurvive` also accepts flammable neighbours, but fire is only
+            // generated in the Nether, where nothing burns.
+            "fire" => sturdy(0, -1, 0, UP),
+            "cactus" => {
+                SIDES.iter().all(|&(dx, dz)| {
+                    let side = at(dx, 0, dz);
+                    !side.is_some_and(crate::game::neighbors::is_solid)
+                        && !matches!(
+                            fluid(side),
+                            Some((FluidKind::Lava | FluidKind::FlowingLava, ..))
+                        )
+                }) && (below_is("minecraft:cactus") || below("minecraft:supports_cactus"))
+                    && !at(0, 1, 0).is_some_and(|s| {
+                        is_block(s, "minecraft:water") || is_block(s, "minecraft:lava")
+                    })
             }
-            // `FireBlock.canSurvive`: a sturdy top face below, or any flammable neighbour (the
-            // Nether's blocks do not burn, so only the sturdy face is ported).
-            "minecraft:fire" => {
-                below.is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
+            "cactus_flower" => {
+                below("minecraft:support_override_cactus_flower") || sturdy(0, -1, 0, UP)
             }
-            "minecraft:azalea" | "minecraft:flowering_azalea" => {
-                below.is_some_and(|s| Self::tag_has("minecraft:supports_azalea", s))
+            "sugar_cane" => {
+                below_is("minecraft:sugar_cane")
+                    || (below("minecraft:supports_sugar_cane")
+                        && SIDES.iter().any(|&(dx, dz)| {
+                            let side = at(dx, -1, dz);
+                            water(side)
+                                || side.is_some_and(|s| {
+                                    Self::tag_has("minecraft:supports_sugar_cane_adjacently", s)
+                                })
+                        }))
             }
-            "minecraft:cactus" => {
-                let base_ok = below.is_some_and(|s| Self::tag_has("minecraft:supports_cactus", s));
-                let sides_ok = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().all(|&(dx, dz)| {
-                    self.block_at(pos[0] + dx, pos[1], pos[2] + dz)
-                        .is_none_or(|s| {
-                            !ferrite_data::block_props::get(s).blocks_motion
-                                && ferrite_data::blocks::state(s)
-                                    .is_none_or(|(n, _)| n != "minecraft:lava")
-                        })
-                });
-                base_ok && sides_ok
+            "seagrass" => sturdy(0, -1, 0, UP) && !below("minecraft:cannot_support_seagrass"),
+            "tall_seagrass" => {
+                sturdy(0, -1, 0, UP)
+                    && !below("minecraft:cannot_support_seagrass")
+                    && at(0, 0, 0).is_some_and(is_full_water)
             }
-            "minecraft:cactus_flower" => below.is_some_and(|s| {
-                below_name == Some("minecraft:cactus")
-                    || ferrite_data::block_props::get(s).full_collision
-            }),
-            "minecraft:sugar_cane" => {
-                if below_name == Some("minecraft:sugar_cane") {
-                    return true;
-                }
-                let soil = below.is_some_and(|s| Self::tag_has("minecraft:supports_sugar_cane", s));
-                soil && [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| {
-                    self.block_at(pos[0] + dx, pos[1] - 1, pos[2] + dz)
-                        .is_some_and(|s| {
-                            Self::tag_has("minecraft:supports_sugar_cane_adjacently", s)
-                        })
-                })
+            // `SeaPickleBlock.mayPlaceOn` takes any block whose collision box has a top.
+            "sea_pickle" => {
+                at(0, -1, 0).is_some_and(|s| ferrite_data::block_props::get(s).blocks_motion)
+                    || sturdy(0, -1, 0, UP)
             }
-            "minecraft:pumpkin" | "minecraft:melon" => true,
-            // `SeagrassBlock`/`TallSeagrassBlock.mayPlaceOn`: a sturdy top face that is not
-            // `CANNOT_SUPPORT_SEAGRASS`; the tall lower half also needs full water.
-            "minecraft:seagrass" | "minecraft:tall_seagrass" => {
-                let sturdy = below.is_some_and(|s| {
-                    ferrite_data::block_props::get(s).full_collision
-                        && !Self::tag_has("minecraft:cannot_support_seagrass", s)
-                });
-                if name == "minecraft:tall_seagrass" {
-                    sturdy
-                        && self
-                            .block_at(pos[0], pos[1], pos[2])
-                            .is_some_and(is_full_water)
-                } else {
-                    sturdy
-                }
+            "small_dripleaf" => {
+                below("minecraft:supports_small_dripleaf")
+                    || (at(0, 0, 0).is_some_and(is_full_water)
+                        && below("minecraft:supports_vegetation"))
             }
-            // `SeaPickleBlock.mayPlaceOn`: a collision face (full blocks qualify).
-            "minecraft:sea_pickle" => {
-                below.is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
+            "big_dripleaf" => {
+                below_is("minecraft:big_dripleaf")
+                    || below_is("minecraft:big_dripleaf_stem")
+                    || below("minecraft:supports_big_dripleaf")
             }
-            // `BaseCoralWallFanBlock.canSurvive`: the block behind the facing direction is
-            // sturdy (`pos.relative(facing.getOpposite())`).
+            "big_dripleaf_stem" => {
+                (below_is("minecraft:big_dripleaf_stem")
+                    || below("minecraft:supports_big_dripleaf"))
+                    && at(0, 1, 0).is_some_and(|s| {
+                        is_block(s, "minecraft:big_dripleaf_stem")
+                            || is_block(s, "minecraft:big_dripleaf")
+                    })
+            }
+            "dried_ghast" | "pumpkin" | "melon" | "sulfur_spike" | "candle" | "sculk_shrieker" => {
+                true
+            }
+            // `BaseCoralWallFanBlock` hangs on the block behind it.
             _ if Self::tag_has("minecraft:wall_corals", state) => {
-                let facing = ferrite_data::blocks::state(state).and_then(|(_, props)| {
-                    props
-                        .iter()
-                        .find(|(key, _)| *key == "facing")
-                        .map(|(_, value)| *value)
-                });
-                let (dx, dz) = match facing {
-                    Some("north") => (0, 1),
-                    Some("south") => (0, -1),
-                    Some("west") => (1, 0),
-                    Some("east") => (-1, 0),
-                    _ => (0, 0),
+                let (dx, dz, face) = match property(state, "facing") {
+                    Some("north") => (0, 1, NORTH),
+                    Some("south") => (0, -1, SOUTH),
+                    Some("west") => (1, 0, WEST),
+                    _ => (-1, 0, EAST),
                 };
-                self.block_at(pos[0] + dx, pos[1], pos[2] + dz)
-                    .is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
+                sturdy(dx, 0, dz, face)
             }
-            // `BaseCoralPlantTypeBlock.canSurvive`: a sturdy top face below (plants and fans).
-            _ if Self::tag_has("minecraft:coral_plants", state) => {
-                below.is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
-            }
-            _ => below.is_some_and(|s| Self::tag_has("minecraft:supports_vegetation", s)),
+            // `BaseCoralPlantTypeBlock` (plants and fans).
+            _ if short.ends_with("_coral") || short.ends_with("_coral_fan") => sturdy(0, -1, 0, UP),
+            // `DoublePlantBlock`.
+            _ if property(state, "half") == Some("upper") => at(0, -1, 0)
+                .is_some_and(|s| is_block(s, name) && property(s, "half") == Some("lower")),
+            _ => below("minecraft:supports_vegetation"),
         }
     }
 
@@ -6296,16 +5997,16 @@ impl World<'_> {
                 let y = pos[1] + by[1];
                 y >= self.min_y && y < self.min_y + self.depth
             }
-            Predicate::HasSturdyFace(by) => self
-                .block_at(pos[0] + by[0], pos[1] + by[1], pos[2] + by[2])
-                .is_some_and(|s| flag_bit(&state_flags().full_collision, s)),
+            Predicate::HasSturdyFace(by, face) => {
+                self.sturdy_at([pos[0] + by[0], pos[1] + by[1], pos[2] + by[2]], *face)
+            }
             Predicate::Replaceable(by) => self
                 .block_at(pos[0] + by[0], pos[1] + by[1], pos[2] + by[2])
                 .is_some_and(|s| flag_bit(&state_flags().replaceable, s)),
             Predicate::HeightRange(min, max) => {
                 let (lo, hi) = (
-                    min.resolve(self.min_y, self.depth),
-                    max.resolve(self.min_y, self.depth),
+                    min.resolve(self.min_y, self.generated_depth()),
+                    max.resolve(self.min_y, self.generated_depth()),
                 );
                 pos[1] >= lo && pos[1] <= hi
             }
@@ -6436,21 +6137,19 @@ impl World<'_> {
                 variety,
                 states,
             } => {
-                let slow = slow_noise.get_value(
-                    f64::from(pos[0] as f32 * *slow_scale),
-                    f64::from(pos[1] as f32 * *slow_scale),
-                    f64::from(pos[2] as f32 * *slow_scale),
-                ) as f32 as f64;
+                // `getSlowNoiseValue`, which also picks the states of the pool.
+                let slow_at = |at: [i32; 3]| {
+                    let [x, y, z] = at.map(|v| f64::from(v as f32 * *slow_scale));
+                    slow_noise.get_value(x, y, z) as f32
+                };
+                let slow = f64::from(slow_at(pos));
                 let t = ((slow + 1.0) / 2.0).clamp(0.0, 1.0);
                 let count =
                     (f64::from(variety.0) + t * f64::from(variety.1 + 1 - variety.0)) as usize;
                 let mut pool = Vec::with_capacity(count.max(1));
                 for i in 0..count {
-                    let v = noise.get_value(
-                        f64::from(pos[0] + i as i32 * 54545) * f64::from(*scale),
-                        f64::from(pos[1]) * f64::from(*scale),
-                        f64::from(pos[2] + i as i32 * 34234) * f64::from(*scale),
-                    ) as f32;
+                    let i = i as i32;
+                    let v = slow_at([pos[0] + i * 54545, pos[1], pos[2] + i * 34234]);
                     pool.push(pick_by_noise(states, v));
                 }
                 if pool.is_empty() {
@@ -6558,21 +6257,7 @@ impl World<'_> {
         if !self.can_survive(state, pos) {
             return false;
         }
-        let is_double = ferrite_data::blocks::state(state).is_some_and(|(name, props)| {
-            props.iter().any(|(k, _)| *k == "half")
-                && matches!(
-                    name,
-                    "minecraft:tall_grass"
-                        | "minecraft:large_fern"
-                        | "minecraft:sunflower"
-                        | "minecraft:lilac"
-                        | "minecraft:rose_bush"
-                        | "minecraft:peony"
-                        | "minecraft:pitcher_plant"
-                        | "minecraft:tall_seagrass"
-                )
-        });
-        if is_double {
+        if is_double_plant(state) {
             let Some(above) = self.block_at(pos[0], pos[1] + 1, pos[2]) else {
                 return false;
             };
@@ -6581,14 +6266,97 @@ impl World<'_> {
             if !above_props.is_air && !(same_fluid && above_props.replaceable) {
                 return false;
             }
-            let lower = set_property(state, "half", "lower");
-            let upper = set_property(state, "half", "upper");
-            self.set_world_block(pos[0], pos[1], pos[2], lower);
-            self.set_world_block(pos[0], pos[1] + 1, pos[2], upper);
+            for (y, half) in [(pos[1], "lower"), (pos[1] + 1, "upper")] {
+                // `DoublePlantBlock.copyWaterloggedFrom`.
+                let wet = self.block_at(pos[0], y, pos[2]).is_some_and(|s| {
+                    ferrite_data::block_props::get(s)
+                        .fluid
+                        .is_some_and(|f| f.0 == FluidKind::Water)
+                });
+                let state = set_property(state, "half", half);
+                let wet = if wet { "true" } else { "false" };
+                let state = set_property(state, "waterlogged", wet);
+                self.set_world_block(pos[0], y, pos[2], state);
+            }
+        } else if is_block(state, "minecraft:pale_moss_carpet") {
+            self.place_mossy_carpet(state, pos);
         } else {
             self.set_world_block(pos[0], pos[1], pos[2], state);
+            // Mushrooms have a `getPostProcessPos`. The ones on trees and logs are placed with the
+            // flag that leaves it out.
+            if is_fungus(state) {
+                self.mark_for_post_processing(pos);
+            }
         }
         true
+    }
+
+    /// `MossyCarpetBlock.placeAt`, which draws from the random of the `WorldGenRegion`.
+    fn place_mossy_carpet(&mut self, carpet: u16, pos: [i32; 3]) {
+        let base = self.mossy_carpet_state(set_property(carpet, "bottom", "true"), pos);
+        self.set_world_block(pos[0], pos[1], pos[2], base);
+        // `createTopperWithSideChance`.
+        let above = [pos[0], pos[1] + 1, pos[2]];
+        let old = self.state_or_air(above);
+        let blocked = if is_block(old, "minecraft:pale_moss_carpet") {
+            property(old, "bottom") == Some("true")
+        } else {
+            !ferrite_data::block_props::get(old).replaceable
+        };
+        if blocked {
+            return;
+        }
+        let mut topper = self.mossy_carpet_state(set_property(carpet, "bottom", "false"), above);
+        let mut random = self
+            .scratch
+            .region_random
+            .take()
+            .unwrap_or_else(|| region_random(self.seed, self.origin));
+        let mut has_faces = false;
+        for side in ["north", "east", "south", "west"] {
+            if property(topper, side) != Some("none") {
+                if random.next_u64() & 1 != 0 {
+                    has_faces = true;
+                } else {
+                    topper = set_property(topper, side, "none");
+                }
+            }
+        }
+        self.scratch.region_random = Some(random);
+        if has_faces && topper != old {
+            self.set_world_block(above[0], above[1], above[2], topper);
+            let base = self.mossy_carpet_state(base, pos);
+            self.set_world_block(pos[0], pos[1], pos[2], base);
+        }
+    }
+
+    /// `MossyCarpetBlock.getUpdatedState` with `createSides`.
+    fn mossy_carpet_state(&self, mut state: u16, pos: [i32; 3]) -> u16 {
+        let bottom = property(state, "bottom") == Some("true");
+        let above = self.state_or_air([pos[0], pos[1] + 1, pos[2]]);
+        let below = self.state_or_air([pos[0], pos[1] - 1, pos[2]]);
+        let carpet = |s: u16| is_block(s, "minecraft:pale_moss_carpet");
+        for direction in [NORTH, EAST, SOUTH, WEST] {
+            let side = MF_DIRECTIONS[direction].0;
+            let mut value = if self.mf_can_attach(pos, direction) {
+                "low"
+            } else {
+                "none"
+            };
+            if value == "low" {
+                if carpet(above)
+                    && property(above, side) != Some("none")
+                    && property(above, "bottom") == Some("false")
+                {
+                    value = "tall";
+                }
+                if !bottom && carpet(below) && property(below, side) == Some("none") {
+                    value = "none";
+                }
+            }
+            state = set_property(state, side, value);
+        }
+        state
     }
 
     /// `VegetationPatchFeature.place`.
@@ -6609,8 +6377,6 @@ impl World<'_> {
         let air_bits = &flags.air;
         let mut ground_positions = std::mem::take(&mut self.scratch.vegetation_ground);
         ground_positions.clear();
-        let mut enclosed = std::mem::take(&mut self.scratch.vegetation_enclosed);
-        enclosed.clear();
         let tile = self.tile;
         let tile_min_y = tile.map_or(0, |t| t.min_y);
         let tile_depth = tile.map_or(0, |t| t.depth);
@@ -6694,7 +6460,7 @@ impl World<'_> {
                 let below = [cur[0], cur[1] + dir, cur[2]];
                 let sturdy = vcol
                     .state(self, below[1])
-                    .is_some_and(|s| flag_bit(&flags.full_collision, s));
+                    .is_some_and(|s| flag_bit(&flags.sturdy[if dir < 0 { UP } else { DOWN }], s));
                 if !sturdy {
                     continue;
                 }
@@ -6708,7 +6474,7 @@ impl World<'_> {
                         0
                     };
                 let mut gpos = below;
-                let mut placed_any = false;
+                let mut placed_any = true;
                 if let StateProvider::Simple(simple) = &patch.ground_state {
                     let gstate = *simple;
                     for i in 0..depth {
@@ -6717,9 +6483,6 @@ impl World<'_> {
                         };
                         let same_block = ferrite_data::blocks::same_block(gstate, existing);
                         if same_block {
-                            if i == 0 {
-                                placed_any = true;
-                            }
                             continue;
                         }
                         if !state_in_bitset(&patch.replaceable, existing) {
@@ -6728,7 +6491,6 @@ impl World<'_> {
                         }
                         self.set_world_block(gpos[0], gpos[1], gpos[2], gstate);
                         gpos[1] += dir;
-                        placed_any = true;
                     }
                 } else {
                     for i in 0..depth {
@@ -6738,9 +6500,6 @@ impl World<'_> {
                         };
                         let same_block = ferrite_data::blocks::same_block(gstate, existing);
                         if same_block {
-                            if i == 0 {
-                                placed_any = true;
-                            }
                             continue;
                         }
                         if !state_in_bitset(&patch.replaceable, existing) {
@@ -6749,7 +6508,6 @@ impl World<'_> {
                         }
                         self.set_world_block(gpos[0], gpos[1], gpos[2], gstate);
                         gpos[1] += dir;
-                        placed_any = true;
                     }
                 }
                 if placed_any {
@@ -6759,30 +6517,30 @@ impl World<'_> {
         }
         // `WaterloggedVegetationPatchFeature.placeGroundPatch`: ground cells with no open face
         // become water, and only those cells grow vegetation (the returned set).
-        let vegetation_positions = if patch.waterlogged {
-            for &pos in &ground_positions {
-                let exposed = [(-1, 0, 0), (1, 0, 0), (0, 0, -1), (0, 0, 1), (0, -1, 0)]
-                    .iter()
-                    .any(|&(dx, dy, dz)| {
-                        self.block_at(pos[0] + dx, pos[1] + dy, pos[2] + dz)
-                            .is_none_or(|s| !flag_bit(&flags.full_collision, s))
-                    });
-                if !exposed {
-                    enclosed.push(pos);
-                }
-            }
+        // Both are Java hash sets, whose order decides which plant draws which random numbers.
+        let mut vegetation_positions = java_set_order(&ground_positions);
+        if patch.waterlogged {
+            vegetation_positions.retain(|&[x, y, z]| {
+                [
+                    (0, 0, -1, SOUTH),
+                    (1, 0, 0, WEST),
+                    (0, 0, 1, NORTH),
+                    (-1, 0, 0, EAST),
+                    (0, -1, 0, UP),
+                ]
+                .iter()
+                .all(|&(dx, dy, dz, face)| self.sturdy_at([x + dx, y + dy, z + dz], face))
+            });
+            vegetation_positions = java_set_order(&vegetation_positions);
             let water = cached_state("minecraft:water");
-            for &pos in &enclosed {
-                self.set_world_block(pos[0], pos[1], pos[2], water);
+            for &[x, y, z] in &vegetation_positions {
+                self.set_world_block(x, y, z, water);
             }
-            &enclosed
-        } else {
-            &ground_positions
-        };
-        for pos in vegetation_positions {
+        }
+        for pos in &vegetation_positions {
             if patch.vegetation_chance > 0.0 && random.next_f32() < patch.vegetation_chance {
-                // The waterlogged override runs the plant one cell below the usual spot and then
-                // waterlogs the cell above the new plant when it supports the property.
+                // The waterlogged override runs the plant one cell below the usual spot, in the
+                // water, and then waterlogs it when it supports the property.
                 let veg_pos = if patch.waterlogged {
                     *pos
                 } else {
@@ -6796,24 +6554,22 @@ impl World<'_> {
                     0,
                     veg_pos,
                 );
-                if patch.waterlogged && placed {
-                    let above = [pos[0], pos[1] + 1, pos[2]];
-                    if let Some(state) = self.block_at(above[0], above[1], above[2])
-                        && ferrite_data::blocks::state(state).is_some_and(|(_, props)| {
-                            props
-                                .iter()
-                                .any(|(key, value)| *key == "waterlogged" && *value == "false")
-                        })
-                    {
-                        let wet = set_property(state, "waterlogged", "true");
-                        self.set_world_block(above[0], above[1], above[2], wet);
-                    }
+                if patch.waterlogged
+                    && placed
+                    && let Some(state) = self.block_at(pos[0], pos[1], pos[2])
+                    && ferrite_data::blocks::state(state).is_some_and(|(_, props)| {
+                        props
+                            .iter()
+                            .any(|(key, value)| *key == "waterlogged" && *value == "false")
+                    })
+                {
+                    let wet = set_property(state, "waterlogged", "true");
+                    self.set_world_block(pos[0], pos[1], pos[2], wet);
                 }
             }
         }
         let placed_any = !vegetation_positions.is_empty();
         self.scratch.vegetation_ground = ground_positions;
-        self.scratch.vegetation_enclosed = enclosed;
         placed_any
     }
 
@@ -6836,15 +6592,10 @@ impl World<'_> {
         if !self.test(&cfg.can_place_on, [origin[0], origin[1] - 1, origin[2]]) {
             return false;
         }
-        // `isValidPosition`: every cell of the cap's footprint is air or leaves.
+        // `isValidPosition` asks `getTreeRadiusForHeight` with a height of -1. The brown mushroom
+        // ignores that height, the red one finds no cap and so only checks its own column.
         for dy in 0..=height {
-            let radius = if cfg.red {
-                if dy >= height - 3 {
-                    cfg.foliage_radius
-                } else {
-                    0
-                }
-            } else if dy > 3 {
+            let radius = if !cfg.red && dy > 3 {
                 cfg.foliage_radius
             } else {
                 0
@@ -6895,7 +6646,7 @@ impl World<'_> {
                 for dz in -radius..=radius {
                     let x_edge = dx == -radius || dx == radius;
                     let z_edge = dz == -radius || dz == radius;
-                    if dy < height && (x_edge || z_edge) {
+                    if dy < height && x_edge == z_edge {
                         continue;
                     }
                     let mut state = self.sample_provider(&cfg.cap, random, origin);
@@ -7068,7 +6819,7 @@ impl World<'_> {
                 (dx, 0, dz, random.next_i32_bound(3) + 2)
             } else {
                 cursor[1] += 1;
-                let up = random.next_i32_bound(2) == 0;
+                let up = random.next_i32_bound(2) == 1;
                 let height = random.next_i32_bound(3) + 3;
                 if up {
                     (0, 1, 0, height)
@@ -7088,6 +6839,8 @@ impl World<'_> {
             cursor[1] -= gy;
             cursor[2] -= gz;
             cursor[1] += 1;
+            // Every arm bends towards the claw's own direction.
+            let (dx, dz) = HORIZONTAL[dir];
             for _ in 0..height {
                 cursor[0] += dx;
                 cursor[2] += dz;
@@ -7169,9 +6922,9 @@ impl World<'_> {
             [([0, -1], "z"), ([1, 0], "x"), ([0, 1], "z"), ([-1, 0], "x")];
         // Stump first (matches vanilla RNG order)
         let stump_st = self.sample_provider(&fallen.trunk_provider, random, origin);
-        if self.tree_valid_pos(origin) {
-            self.set_world_block(origin[0], origin[1], origin[2], stump_st);
-        }
+        self.set_world_block(origin[0], origin[1], origin[2], stump_st);
+        self.mark_above_for_post_processing(origin);
+        self.tree_apply_decorators(&fallen.stump_decorators, random, &[origin], &[]);
         let (dir, axis) = DIRS[random.next_i32_bound(4) as usize];
         let len = fallen.log_length.sample(random) - 2;
         if len <= 0 {
@@ -7185,9 +6938,8 @@ impl World<'_> {
         ];
         // setGroundHeightForFallenLogStartPos
         for _ in 0..6 {
-            let below = self.block_at(start[0], start[1] - 1, start[2]);
-            let on_solid = below.is_some_and(|s| !ferrite_data::block_props::get(s).is_air);
-            if on_solid && self.tree_valid_pos(start) {
+            if self.tree_valid_pos(start) && self.sturdy_at([start[0], start[1] - 1, start[2]], UP)
+            {
                 break;
             }
             start[1] -= 1;
@@ -7199,10 +6951,7 @@ impl World<'_> {
             if !self.tree_valid_pos(p) {
                 return;
             }
-            let solid_below = self
-                .block_at(p[0], p[1] - 1, p[2])
-                .is_some_and(|s| !ferrite_data::block_props::get(s).is_air);
-            if solid_below {
+            if self.sturdy_at([p[0], p[1] - 1, p[2]], UP) {
                 overhang = 0;
             } else {
                 overhang += 1;
@@ -7212,6 +6961,7 @@ impl World<'_> {
             }
         }
         // placeFallenLog
+        let mut log = Vec::with_capacity(len as usize);
         for i in 0..len {
             let p = [start[0] + dir[0] * i, start[1], start[2] + dir[1] * i];
             let st = set_property(
@@ -7220,7 +6970,11 @@ impl World<'_> {
                 axis,
             );
             self.set_world_block(p[0], p[1], p[2], st);
+            self.mark_above_for_post_processing(p);
+            log.push(p);
         }
+        let logs = java_set_order(&log);
+        self.tree_apply_decorators(&fallen.log_decorators, random, &logs, &[]);
     }
 
     /// `BlueIceFeature.place`: places blue ice clusters underneath/beside iceberg packed ice.
@@ -7323,6 +7077,9 @@ impl World<'_> {
         if width > 1 && random.next_i32_bound(60) == 0 {
             origin[1] += 10 + random.next_i32_bound(30);
         }
+        let replaces = |world: &Self, [x, y, z]: [i32; 3]| {
+            world.is_empty_block([x, y, z]) || world.test(&spike.can_replace, [x, y, z])
+        };
         for dy in 0..height {
             let f = (1.0 - dy as f32 / height as f32) * width as f32;
             let rad = f.ceil() as i32;
@@ -7339,13 +7096,13 @@ impl World<'_> {
                         continue;
                     }
                     let p_up = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
-                    if self.test(&spike.can_replace, p_up) {
-                        self.write_direct(p_up[0], p_up[1], p_up[2], spike.state);
+                    if replaces(self, p_up) {
+                        self.set_world_block(p_up[0], p_up[1], p_up[2], spike.state);
                     }
                     if dy != 0 && rad > 1 {
                         let p_dn = [origin[0] + dx, origin[1] - dy, origin[2] + dz];
-                        if self.test(&spike.can_replace, p_dn) {
-                            self.write_direct(p_dn[0], p_dn[1], p_dn[2], spike.state);
+                        if replaces(self, p_dn) {
+                            self.set_world_block(p_dn[0], p_dn[1], p_dn[2], spike.state);
                         }
                     }
                 }
@@ -7367,10 +7124,10 @@ impl World<'_> {
                     let Some(st) = self.block_at(p[0], p[1], p[2]) else {
                         break;
                     };
-                    if !self.test(&spike.can_replace, p) && st != spike.state {
+                    if !replaces(self, p) && st != spike.state {
                         break;
                     }
-                    self.write_direct(p[0], p[1], p[2], spike.state);
+                    self.set_world_block(p[0], p[1], p[2], spike.state);
                     y -= 1;
                     steps -= 1;
                     if steps <= 0 {
@@ -7395,7 +7152,7 @@ impl World<'_> {
         let flags = state_flags();
         let is_solid = |w: &Self, x: i32, y: i32, z: i32| -> bool {
             w.block_at(x, y, z)
-                .is_some_and(|s| !flag_bit(&flags.air, s) && !flag_bit(&flags.fluid, s))
+                .is_some_and(crate::game::neighbors::is_solid)
         };
         let is_empty = |w: &Self, x: i32, y: i32, z: i32| -> bool {
             w.block_at(x, y, z).is_some_and(|s| flag_bit(&flags.air, s))
@@ -7471,7 +7228,12 @@ impl World<'_> {
                         .count();
                     if adj_solid == 1 {
                         let loot_seed = random.next_i64();
-                        self.set_world_block(cx, cy, cz, chest);
+                        let turned = crate::game::neighbors::reoriented_chest(
+                            chest,
+                            [cx, cy, cz],
+                            |[x, y, z]| self.block_at(x, y, z),
+                        );
+                        self.set_world_block(cx, cy, cz, turned);
                         self.record_block_entity(
                             [cx, cy, cz],
                             super::decorate::DecoratedBlockEntity::LootChest {
@@ -7502,10 +7264,25 @@ impl World<'_> {
         }
     }
 
+    /// `Biome.shouldFreeze` without the check for open edges, in the climate of `climate`.
+    fn freezes_in(&self, climate: BiomeClimate, [x, y, z]: [i32; 3]) -> bool {
+        (self.min_y..self.min_y + self.depth).contains(&y)
+            && biome_temperature(climate, x, y, z, SEA_LEVEL) < 0.15
+            && self
+                .block_at(x, y, z)
+                .is_some_and(|state| is_block(state, "minecraft:water"))
+    }
+
+    /// Whether the water at a position freezes in the biome it lies in.
+    fn freezes(&self, at: [i32; 3]) -> bool {
+        self.climates
+            .get(self.host.biome(at[0], at[1], at[2]).as_ref())
+            .is_some_and(|&climate| self.freezes_in(climate, at))
+    }
+
     /// `SnowAndFreezeFeature.place`: step 10 (`top_layer_modification`), freezes exposed cold
     /// water to `ice`, places 1-layer `snow` on snowable surfaces, and sets `snowy=true` below.
     fn place_freeze_top_layer(&mut self, origin: [i32; 3]) {
-        const SEA_LEVEL: i32 = 63;
         let ice = cached_state("minecraft:ice");
         let snow = cached_state("minecraft:snow");
         let max_y = self.min_y + self.depth - 1;
@@ -7519,14 +7296,8 @@ impl World<'_> {
                 let Some(&climate) = self.climates.get(biome_name.as_ref()) else {
                     continue;
                 };
-                // shouldFreeze(level, belowPos, false)
-                if below_y >= self.min_y
-                    && below_y <= max_y
-                    && biome_temperature(climate, wx, below_y, wz, SEA_LEVEL) < 0.15
-                    && let Some(below_st) = self.block_at(wx, below_y, wz)
-                    && is_water_source(below_st)
-                {
-                    self.write_direct(wx, below_y, wz, ice);
+                if self.freezes_in(climate, [wx, below_y, wz]) {
+                    self.set_world_block(wx, below_y, wz, ice);
                 }
                 // shouldSnow(level, topPos)
                 if climate.has_precipitation
@@ -7535,41 +7306,21 @@ impl World<'_> {
                     && biome_temperature(climate, wx, top_y, wz, SEA_LEVEL) < 0.15
                 {
                     let top_st = self.block_at(wx, top_y, wz).unwrap_or(0);
-                    let top_ok = ferrite_data::block_props::get(top_st).is_air || top_st == snow;
+                    let top_ok = ferrite_data::block_props::get(top_st).is_air
+                        || is_block(top_st, "minecraft:snow");
                     if top_ok
                         && let Some(below_st) = self.block_at(wx, below_y, wz)
-                        && self.snow_can_survive_on(below_st)
+                        && crate::game::neighbors::holds_snow(below_st)
                     {
-                        self.write_direct(wx, top_y, wz, snow);
+                        self.set_world_block(wx, top_y, wz, snow);
                         let snowy_below = set_property(below_st, "snowy", "true");
                         if snowy_below != below_st {
-                            self.write_direct(wx, below_y, wz, snowy_below);
+                            self.set_world_block(wx, below_y, wz, snowy_below);
                         }
                     }
                 }
             }
         }
-    }
-
-    fn snow_can_survive_on(&self, below: u16) -> bool {
-        if Self::tag_has("minecraft:cannot_support_snow_layer", below) {
-            return false;
-        }
-        if Self::tag_has("minecraft:support_override_snow_layer", below) {
-            return true;
-        }
-        let props = ferrite_data::block_props::get(below);
-        if props.is_air || is_fluid_state(below) {
-            return false;
-        }
-        // Full top collision face: solid full blocks and leaves, excluding non-full plants/slabs/etc.
-        let Some((name, _)) = ferrite_data::blocks::state(below) else {
-            return false;
-        };
-        if name.ends_with("_leaves") {
-            return true;
-        }
-        props.can_occlude
     }
 
     /// `ScatteredOreFeature.place`: `ore_ancient_debris_large` / `ore_debris_small`.
@@ -7598,7 +7349,7 @@ impl World<'_> {
                 {
                     break;
                 }
-                self.write_direct(p[0], p[1], p[2], target.state);
+                self.set_world_block(p[0], p[1], p[2], target.state);
                 break;
             }
         }
@@ -7649,9 +7400,10 @@ impl World<'_> {
             return;
         }
         let r = cfg.placement_radius;
-        for dx in -r..=r {
+        // `BlockPos.betweenClosed` runs x fastest and z slowest.
+        for dz in -r..=r {
             for dy in -r..=r {
-                for dz in -r..=r {
+                for dx in -r..=r {
                     if random.next_f32() >= cfg.placement_probability {
                         continue;
                     }
@@ -7838,7 +7590,7 @@ impl World<'_> {
                 for dy in -ry..=ry {
                     for dz in -rz..=rz {
                         if (dx * dx + dy * dy + dz * dz) as f32 <= rad_sq {
-                            self.write_direct(
+                            self.set_world_block(
                                 origin[0] + dx,
                                 origin[1] + dy,
                                 origin[2] + dz,
@@ -7862,12 +7614,7 @@ impl World<'_> {
         {
             return;
         }
-        let below = self
-            .block_at(origin[0], origin[1] - 1, origin[2])
-            .unwrap_or(0);
-        if !Self::tag_has("minecraft:bamboo_plantable_on", below)
-            && !Self::tag_has("minecraft:supports_vegetation", below)
-        {
+        if !self.can_survive(cached_state("minecraft:bamboo"), origin) {
             return;
         }
         let height = random.next_i32_bound(12) + 5;
@@ -7879,36 +7626,30 @@ impl World<'_> {
                     let dx = wx - origin[0];
                     let dz = wz - origin[2];
                     if dx * dx + dz * dz <= rad * rad {
-                        let top = self.heightmap_at(HeightmapKind::WorldSurfaceWg, wx, wz) - 1;
+                        let top = self.heightmap_at(HeightmapKind::WorldSurface, wx, wz) - 1;
                         if let Some(st) = self.block_at(wx, top, wz)
-                            && Self::tag_has("minecraft:dirt", st)
+                            && Self::tag_has("minecraft:beneath_bamboo_podzol_replaceable", st)
                         {
-                            self.write_direct(wx, top, wz, podzol);
+                            self.set_world_block(wx, top, wz, podzol);
                         }
                     }
                 }
             }
         }
-        let bamboo_none = cached_state("minecraft:bamboo");
-        let bamboo_large = set_property(bamboo_none, "leaves", "large");
-        let bamboo_small = set_property(bamboo_none, "leaves", "small");
-        let bamboo_top = set_property(bamboo_large, "stage", "1");
-        let mut h = 0;
-        for i in 0..height {
-            let y = origin[1] + i;
-            if !self
-                .block_at(origin[0], y, origin[2])
-                .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
-            {
-                break;
-            }
-            self.write_direct(origin[0], y, origin[2], bamboo_none);
-            h = i + 1;
+        let trunk = set_property(cached_state("minecraft:bamboo"), "age", "1");
+        let large = set_property(trunk, "leaves", "large");
+        let small = set_property(trunk, "leaves", "small");
+        let [x, y, z] = origin;
+        let mut top = y;
+        while top < y + height && self.is_empty_block([x, top, z]) {
+            self.set_world_block(x, top, z, trunk);
+            top += 1;
         }
-        if h >= 3 {
-            self.write_direct(origin[0], origin[1] + h - 1, origin[2], bamboo_top);
-            self.write_direct(origin[0], origin[1] + h - 2, origin[2], bamboo_large);
-            self.write_direct(origin[0], origin[1] + h - 3, origin[2], bamboo_small);
+        // The leaves start one block above the last piece of trunk.
+        if top - y >= 3 {
+            self.set_world_block(x, top, z, set_property(large, "stage", "1"));
+            self.set_world_block(x, top - 1, z, large);
+            self.set_world_block(x, top - 2, z, small);
         }
     }
 
@@ -7924,23 +7665,10 @@ impl World<'_> {
         if vine == 0 {
             return;
         }
-        const DIRS: [([i32; 3], &str); 4] = [
-            ([0, 0, -1], "north"),
-            ([0, 0, 1], "south"),
-            ([-1, 0, 0], "west"),
-            ([1, 0, 0], "east"),
-        ];
-        for (d, face) in DIRS {
-            if self
-                .block_at(origin[0] + d[0], origin[1] + d[1], origin[2] + d[2])
-                .is_some_and(|s| ferrite_data::block_props::get(s).can_occlude)
-            {
-                self.set_world_block(
-                    origin[0],
-                    origin[1],
-                    origin[2],
-                    set_property(vine, face, "true"),
-                );
+        for direction in [UP, NORTH, SOUTH, WEST, EAST] {
+            if self.mf_can_attach(origin, direction) {
+                let state = set_property(vine, MF_DIRECTIONS[direction].0, "true");
+                self.set_world_block(origin[0], origin[1], origin[2], state);
                 return;
             }
         }
@@ -8027,10 +7755,12 @@ impl World<'_> {
             if !allowed {
                 continue;
             }
-            let Some(new_state) = self.mf_state_for_placement(cfg, old, pos, direction) else {
+            let Some(new_state) = self.mf_state_for_placement(cfg.block, old, pos, direction)
+            else {
                 return false;
             };
             self.set_world_block(pos[0], pos[1], pos[2], new_state);
+            self.mark_for_post_processing(pos);
             if random.next_f32() < cfg.chance_of_spreading {
                 self.mf_spread_toward_random_direction(cfg, new_state, pos, direction, random);
             }
@@ -8052,20 +7782,20 @@ impl World<'_> {
         let step = MF_DIRECTIONS[direction].1;
         self.block_at(pos[0] + step[0], pos[1] + step[1], pos[2] + step[2])
             .is_some_and(|s| {
-                let props = ferrite_data::block_props::get(s);
-                props.full_collision || props.full_occlusion
+                flag_bit(&state_flags().sturdy[direction ^ 1], s)
+                    || flag_bit(&state_flags().full_collision, s)
             })
     }
 
     /// `MultifaceBlock.getStateForPlacement(oldState, level, pos, direction)`.
     fn mf_state_for_placement(
         &self,
-        cfg: &MultifaceGrowth,
+        block: u16,
         old: u16,
         pos: [i32; 3],
         direction: usize,
     ) -> Option<u16> {
-        let name = ferrite_data::blocks::state(cfg.block).map(|(n, _)| n)?;
+        let name = ferrite_data::blocks::state(block).map(|(n, _)| n)?;
         let old_is_block = ferrite_data::blocks::state(old).is_some_and(|(n, _)| n == name);
         if (old_is_block && Self::mf_has_face(old, direction))
             || !self.mf_can_attach(pos, direction)
@@ -8075,9 +7805,9 @@ impl World<'_> {
         let base = if old_is_block {
             old
         } else if is_water_source(old) {
-            set_property(cfg.block, "waterlogged", "true")
+            set_property(block, "waterlogged", "true")
         } else {
-            cfg.block
+            block
         };
         Some(set_property(base, MF_DIRECTIONS[direction].0, "true"))
     }
@@ -8131,200 +7861,409 @@ impl World<'_> {
             let Some(existing) = self.block_at(target[0], target[1], target[2]) else {
                 continue;
             };
-            let replaceable = ferrite_data::block_props::get(existing).is_air
-                || ferrite_data::blocks::state(existing).is_some_and(|(n, _)| {
-                    n == name || (n == "minecraft:water" && is_water_source(existing))
-                });
+            let replaceable = if is_sculk_vein(cfg.block) {
+                self.sculk_vein_replaces(pos, target, face, existing)
+            } else {
+                ferrite_data::block_props::get(existing).is_air
+                    || ferrite_data::blocks::state(existing).is_some_and(|(n, _)| {
+                        n == name || (n == "minecraft:water" && is_water_source(existing))
+                    })
+            };
             if !replaceable
                 || self
-                    .mf_state_for_placement(cfg, existing, target, face)
+                    .mf_state_for_placement(cfg.block, existing, target, face)
                     .is_none()
             {
                 continue;
             }
-            let Some(new_state) = self.mf_state_for_placement(cfg, existing, target, face) else {
+            let Some(new_state) = self.mf_state_for_placement(cfg.block, existing, target, face)
+            else {
                 continue;
             };
+            self.mark_for_post_processing(target);
             self.set_world_block(target[0], target[1], target[2], new_state);
             return true;
         }
         false
     }
 
-    fn is_air_state(st: u16) -> bool {
-        ferrite_data::blocks::state(st).is_some_and(|(name, _)| {
-            matches!(
-                name,
-                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-            )
-        })
+    /// `ChunkGenerator.getGenDepth`: the terrain of the Nether and the End is lower than their
+    /// chunks, whose upper half only counts for what grows on top.
+    fn generated_depth(&self) -> i32 {
+        if self.min_y == 0 {
+            self.depth.min(128)
+        } else {
+            self.depth
+        }
     }
 
-    /// `SculkPatchFeature.canSpreadFrom`: origin must be air/water/sculk_vein and touch a solid face.
-    fn can_spread_sculk_from(&self, origin: [i32; 3], vein: u16) -> bool {
-        let Some(origin_st) = self.block_at(origin[0], origin[1], origin[2]) else {
-            return false;
-        };
-        let origin_open = Self::is_air_state(origin_st)
-            || origin_st == vein
-            || ferrite_data::blocks::state(origin_st)
-                .is_some_and(|(name, _)| name == "minecraft:water");
-        if !origin_open {
+    /// `BlockState.isFaceSturdy`, with an index into [`MF_DIRECTIONS`].
+    fn sturdy_at(&self, pos: [i32; 3], face: usize) -> bool {
+        self.block_at(pos[0], pos[1], pos[2])
+            .is_some_and(|s| flag_bit(&state_flags().sturdy[face], s))
+    }
+
+    fn state_or_air(&self, pos: [i32; 3]) -> u16 {
+        self.block_at(pos[0], pos[1], pos[2]).unwrap_or(0)
+    }
+
+    /// `SculkPatchFeature.place`: every round drops the same charges on the origin and lets them
+    /// wander over the sculk they grow.
+    fn place_sculk_patch(
+        &mut self,
+        cfg: &SculkPatch,
+        random: &mut WorldgenRandom,
+        origin: [i32; 3],
+    ) -> bool {
+        let here = self.state_or_air(origin);
+        let spreads = is_sculk(here)
+            || is_sculk_vein(here)
+            || (state_is_air(here) || is_full_water(here))
+                && (0..6).any(|face| {
+                    let state = self.state_or_air(relative(origin, face));
+                    flag_bit(&state_flags().full_collision, state)
+                });
+        if !spreads {
             return false;
         }
-        for [dx, dy, dz] in [
-            [1, 0, 0],
-            [-1, 0, 0],
-            [0, 1, 0],
-            [0, -1, 0],
-            [0, 0, 1],
-            [0, 0, -1],
-        ] {
-            if let Some(st) = self.block_at(origin[0] + dx, origin[1] + dy, origin[2] + dz)
-                && !Self::is_air_state(st)
-                && ferrite_data::block_props::get(st).can_occlude
-            {
-                return true;
+        for round in 0..cfg.spread_rounds + cfg.growth_rounds {
+            // `SculkSpreader.addCursors`: at most 32 cursors.
+            let mut cursors: Vec<SculkCursor> = (0..cfg.charge_count.min(32))
+                .map(|_| SculkCursor {
+                    pos: origin,
+                    charge: cfg.amount_per_charge,
+                    update_delay: 0,
+                    decay_delay: 1,
+                    facings: None,
+                })
+                .collect();
+            let spread_veins = round < cfg.spread_rounds;
+            for _ in 0..cfg.spread_attempts {
+                cursors.retain_mut(|cursor| {
+                    self.update_sculk_cursor(cursor, origin, random, spread_veins);
+                    cursor.charge > 0
+                });
             }
+        }
+        true
+    }
+
+    /// `ChargeCursor.update` during world generation.
+    fn update_sculk_cursor(
+        &mut self,
+        cursor: &mut SculkCursor,
+        origin: [i32; 3],
+        random: &mut WorldgenRandom,
+        spread_veins: bool,
+    ) {
+        if cursor.update_delay > 0 {
+            cursor.update_delay -= 1;
+            return;
+        }
+        let pos = cursor.pos;
+        let mut state = self.state_or_air(pos);
+        if spread_veins {
+            let spread = if is_sculk(state) || is_sculk_vein(state) {
+                self.spread_sculk_vein(state, pos, 3)
+            } else {
+                match &cursor.facings {
+                    None => self.spread_sculk_vein(state, pos, 1),
+                    Some(faces) if faces.is_empty() => self.spread_sculk_vein(state, pos, 3),
+                    Some(faces) => self.regrow_sculk_vein(state, pos, faces),
+                }
+            };
+            if spread && !is_sculk(state) {
+                state = self.state_or_air(pos);
+            }
+        }
+        cursor.charge = if is_sculk(state) {
+            self.use_sculk_charge(cursor, origin, random)
+        } else if is_sculk_vein(state) {
+            if spread_veins && self.grow_sculk_behind(pos, random) {
+                cursor.charge - 1
+            } else if random.next_i32_bound(SCULK_CHARGE_DECAY) == 0 {
+                cursor.charge / 2
+            } else {
+                cursor.charge
+            }
+        } else if cursor.decay_delay > 0 {
+            cursor.charge
+        } else {
+            0
+        };
+        if cursor.charge <= 0 {
+            self.discharge_sculk_vein(state, pos);
+            return;
+        }
+        let next = self.next_sculk_position(pos, origin, random);
+        self.discharge_sculk_vein(state, pos);
+        let Some(next) = next else {
+            cursor.charge = 0;
+            return;
+        };
+        cursor.pos = next;
+        let moved_to = self.state_or_air(next);
+        if is_sculk(moved_to) || is_sculk_vein(moved_to) {
+            let faces = (0..6).filter(|&f| Self::mf_has_face(moved_to, f));
+            cursor.facings = Some(faces.collect());
+        }
+        cursor.decay_delay = if is_sculk(state) || is_sculk_vein(state) {
+            1
+        } else {
+            (cursor.decay_delay - 1).max(0)
+        };
+        cursor.update_delay = 1;
+    }
+
+    /// `SculkBlock.attemptUseCharge`: the charge left after decaying or growing a sensor or a
+    /// shrieker on top.
+    fn use_sculk_charge(
+        &mut self,
+        cursor: &SculkCursor,
+        origin: [i32; 3],
+        random: &mut WorldgenRandom,
+    ) -> i32 {
+        const GROWTH_COST: i32 = 50;
+        const NO_GROWTH_RADIUS: i32 = 1;
+        let (pos, charge) = (cursor.pos, cursor.charge);
+        if charge == 0 || random.next_i32_bound(SCULK_CHARGE_DECAY) != 0 {
+            return charge;
+        }
+        let distance_sq: i32 = (0..3).map(|i| (pos[i] - origin[i]).pow(2)).sum();
+        let near = distance_sq < NO_GROWTH_RADIUS * NO_GROWTH_RADIUS;
+        if !near && self.can_place_sculk_growth(pos) {
+            if random.next_i32_bound(GROWTH_COST) < charge {
+                let above = relative(pos, UP);
+                let mut growth = if random.next_i32_bound(11) == 0 {
+                    let shrieker = cached_state("minecraft:sculk_shrieker");
+                    set_property(shrieker, "can_summon", "true")
+                } else {
+                    cached_state("minecraft:sculk_sensor")
+                };
+                let fluid = ferrite_data::block_props::get(self.state_or_air(above)).fluid;
+                if fluid.is_some() {
+                    growth = set_property(growth, "waterlogged", "true");
+                }
+                self.set_world_block(above[0], above[1], above[2], growth);
+            }
+            return (charge - GROWTH_COST).max(0);
+        }
+        if random.next_i32_bound(10) != 0 {
+            return charge;
+        }
+        if near {
+            return charge - 1;
+        }
+        let beyond = f64::from(distance_sq).sqrt() as f32 - NO_GROWTH_RADIUS as f32;
+        let reach = (24 - NO_GROWTH_RADIUS).pow(2) as f32;
+        let share = (beyond * beyond / reach).min(1.0);
+        charge - ((charge as f32 * share * 0.5) as i32).max(1)
+    }
+
+    /// `SculkBlock.canPlaceGrowth`.
+    fn can_place_sculk_growth(&self, pos: [i32; 3]) -> bool {
+        let above = self.state_or_air(relative(pos, UP));
+        if !state_is_air(above) && !is_full_water(above) {
+            return false;
+        }
+        let mut inhibitors = 0;
+        for y in 0..=2 {
+            for z in -4..=4 {
+                for x in -4..=4 {
+                    let state = self.state_or_air([pos[0] + x, pos[1] + y, pos[2] + z]);
+                    if Self::tag_has("minecraft:sculk_growth_inhibitors", state) {
+                        inhibitors += 1;
+                    }
+                }
+            }
+        }
+        inhibitors <= 2
+    }
+
+    /// `ChargeCursor.getValidMovementPos`: the last sculk neighbour tried, or the first vein with
+    /// something left to convert.
+    fn next_sculk_position(
+        &self,
+        pos: [i32; 3],
+        origin: [i32; 3],
+        random: &mut WorldgenRandom,
+    ) -> Option<[i32; 3]> {
+        // `NON_CORNER_NEIGHBOURS`, in `BlockPos.betweenClosed` order.
+        let mut offsets = Vec::with_capacity(18);
+        for z in -1..=1 {
+            for y in -1..=1 {
+                for x in -1..=1 {
+                    if (x == 0 || y == 0 || z == 0) && [x, y, z] != [0, 0, 0] {
+                        offsets.push([x, y, z]);
+                    }
+                }
+            }
+        }
+        shuffle_list(&mut offsets, random);
+        let mut found = None;
+        for by in offsets {
+            let next = [pos[0] + by[0], pos[1] + by[1], pos[2] + by[2]];
+            if (next[0] - origin[0]).pow(2) + (next[2] - origin[2]).pow(2) > 144 {
+                continue;
+            }
+            let state = self.state_or_air(next);
+            if !(is_sculk(state) || is_sculk_vein(state)) || !self.sculk_can_move(pos, by) {
+                continue;
+            }
+            found = Some(next);
+            let has_substrate = is_sculk_vein(state)
+                && (0..6).any(|face| {
+                    Self::mf_has_face(state, face)
+                        && Self::tag_has(
+                            "minecraft:sculk_replaceable",
+                            self.state_or_air(relative(next, face)),
+                        )
+                });
+            if has_substrate {
+                break;
+            }
+        }
+        found
+    }
+
+    /// `ChargeCursor.isMovementUnobstructed`: a diagonal step needs one of its two corners open.
+    fn sculk_can_move(&self, pos: [i32; 3], by: [i32; 3]) -> bool {
+        let open = |axis: usize| {
+            by[axis] != 0 && {
+                let face = [[4, 5], [0, 1], [2, 3]][axis][usize::from(by[axis] > 0)];
+                !self.sturdy_at(relative(pos, face), face ^ 1)
+            }
+        };
+        by.iter().map(|d| d.abs()).sum::<i32>() == 1 || (0..3).any(open)
+    }
+
+    /// `MultifaceSpreader.spreadAll` of the sculk vein with its first `types` spread types.
+    fn spread_sculk_vein(&mut self, state: u16, pos: [i32; 3], types: usize) -> bool {
+        let vein = cached_state("minecraft:sculk_vein");
+        let from_vein = is_sculk_vein(state);
+        let mut spread = false;
+        for from in 0..6 {
+            if from_vein && !Self::mf_has_face(state, from) {
+                continue;
+            }
+            for toward in 0..6 {
+                if toward / 2 == from / 2 || from_vein && Self::mf_has_face(state, toward) {
+                    continue;
+                }
+                let beside = relative(pos, toward);
+                let candidates = [
+                    (pos, toward),
+                    (beside, from),
+                    (relative(beside, from), toward ^ 1),
+                ];
+                for (target, face) in candidates.into_iter().take(types) {
+                    let old = self.state_or_air(target);
+                    if self.sculk_vein_replaces(pos, target, face, old)
+                        && let Some(new) = self.mf_state_for_placement(vein, old, target, face)
+                    {
+                        self.mark_for_post_processing(target);
+                        self.set_world_block(target[0], target[1], target[2], new);
+                        spread = true;
+                        break;
+                    }
+                }
+            }
+        }
+        spread
+    }
+
+    /// `SculkVeinSpreaderConfig.stateCanBeReplaced`.
+    fn sculk_vein_replaces(&self, from: [i32; 3], target: [i32; 3], face: usize, old: u16) -> bool {
+        let support = self.state_or_air(relative(target, face));
+        if is_sculk(support)
+            || ferrite_data::blocks::state(support).is_some_and(|(name, _)| {
+                matches!(name, "minecraft:sculk_catalyst" | "minecraft:moving_piston")
+            })
+        {
+            return false;
+        }
+        let distance: i32 = (0..3).map(|i| (from[i] - target[i]).abs()).sum();
+        if distance == 2 && self.sturdy_at(relative(from, face ^ 1), face) {
+            return false;
+        }
+        let props = ferrite_data::block_props::get(old);
+        if props.fluid.is_some_and(|fluid| fluid.0 != FluidKind::Water)
+            || Self::tag_has("minecraft:fire", old)
+        {
+            return false;
+        }
+        props.replaceable || props.is_air || is_sculk_vein(old) || is_full_water(old)
+    }
+
+    /// `SculkVeinBlock.regrow`.
+    fn regrow_sculk_vein(&mut self, state: u16, pos: [i32; 3], faces: &[usize]) -> bool {
+        let props = ferrite_data::block_props::get(state);
+        if !props.is_air && !props.fluid.is_some_and(|fluid| fluid.0 == FluidKind::Water) {
+            return false;
+        }
+        let mut vein = cached_state("minecraft:sculk_vein");
+        let mut attached = false;
+        for &face in faces {
+            if self.mf_can_attach(pos, face) {
+                vein = set_property(vein, MF_DIRECTIONS[face].0, "true");
+                attached = true;
+            }
+        }
+        if attached {
+            if props.fluid.is_some() {
+                vein = set_property(vein, "waterlogged", "true");
+            }
+            self.set_world_block(pos[0], pos[1], pos[2], vein);
+        }
+        attached
+    }
+
+    /// `SculkVeinBlock.attemptPlaceSculk`: turns one block behind the vein into sculk.
+    fn grow_sculk_behind(&mut self, pos: [i32; 3], random: &mut WorldgenRandom) -> bool {
+        let state = self.state_or_air(pos);
+        let mut order = [0, 1, 2, 3, 4, 5];
+        shuffle_list(&mut order, random);
+        for face in order {
+            if !Self::mf_has_face(state, face) {
+                continue;
+            }
+            let behind = relative(pos, face);
+            let replaced = self.state_or_air(behind);
+            if !Self::tag_has("minecraft:sculk_replaceable_world_gen", replaced) {
+                continue;
+            }
+            let sculk = cached_state("minecraft:sculk");
+            self.set_world_block(behind[0], behind[1], behind[2], sculk);
+            self.spread_sculk_vein(sculk, behind, 3);
+            for around in (0..6).filter(|&f| f != face ^ 1) {
+                let next = relative(behind, around);
+                self.discharge_sculk_vein(self.state_or_air(next), next);
+            }
+            return true;
         }
         false
     }
 
-    /// `SculkPatchFeature.place`: honors `canSpreadFrom`, `growth_rounds`, `spread_rounds`,
-    /// `#sculk_replaceable_world_gen`, `sculk_vein`, `sculk_sensor`, `sculk_shrieker[can_summon=true]`,
-    /// `extra_rare_growths`, and `catalyst_chance`.
-    #[allow(clippy::too_many_arguments)]
-    fn place_sculk_patch(
-        &mut self,
-        charge_count: i32,
-        amount_per_charge: i32,
-        spread_attempts: i32,
-        growth_rounds: i32,
-        spread_rounds: i32,
-        catalyst_chance: f32,
-        extra_rare_growths: (i32, i32),
-        random: &mut WorldgenRandom,
-        origin: [i32; 3],
-    ) {
-        let sculk = cached_state("minecraft:sculk");
-        if sculk == 0 {
+    /// `SculkVeinBlock.onDischarged`: the vein lets go of the blocks that became sculk.
+    fn discharge_sculk_vein(&mut self, state: u16, pos: [i32; 3]) {
+        if !is_sculk_vein(state) {
             return;
         }
-        let vein_down = ferrite_data::blocks::state_id(
-            "minecraft:sculk_vein",
-            &[
-                ("down", "true"),
-                ("east", "false"),
-                ("north", "false"),
-                ("south", "false"),
-                ("up", "false"),
-                ("waterlogged", "false"),
-                ("west", "false"),
-            ],
-        )
-        .or_else(|| ferrite_data::blocks::default_state("minecraft:sculk_vein"))
-        .unwrap_or(0);
-        let sensor = ferrite_data::blocks::default_state("minecraft:sculk_sensor").unwrap_or(0);
-        let shrieker = ferrite_data::blocks::state_id(
-            "minecraft:sculk_shrieker",
-            &[
-                ("can_summon", "true"),
-                ("shrieking", "false"),
-                ("waterlogged", "false"),
-            ],
-        )
-        .or_else(|| ferrite_data::blocks::default_state("minecraft:sculk_shrieker"))
-        .unwrap_or(0);
-        let catalyst = ferrite_data::blocks::default_state("minecraft:sculk_catalyst").unwrap_or(0);
-
-        if !self.can_spread_sculk_from(origin, vein_down) {
-            return;
-        }
-        let total_rounds = (growth_rounds.max(0) + spread_rounds.max(0)).max(1);
-        let is_replaceable = |st: u16| {
-            Self::tag_has("minecraft:sculk_replaceable_world_gen", st)
-                || Self::tag_has("minecraft:sculk_replaceable", st)
-        };
-        let mut placed_sculk: Vec<[i32; 3]> = Vec::new();
-        for round in 0..total_rounds {
-            let is_growth_round = round < growth_rounds.max(0);
-            let mut cursors: Vec<([i32; 3], i32)> = (0..charge_count.max(1))
-                .map(|_| (origin, amount_per_charge.max(1)))
-                .collect();
-            for _ in 0..spread_attempts.max(1) {
-                let mut any_active = false;
-                for (cur, charge) in &mut cursors {
-                    if *charge <= 0 {
-                        continue;
-                    }
-                    any_active = true;
-                    let nx = cur[0] + random.next_i32_bound(3) - 1;
-                    let ny = cur[1] + random.next_i32_bound(3) - 1;
-                    let nz = cur[2] + random.next_i32_bound(3) - 1;
-                    let next = [nx, ny, nz];
-                    if let Some(st) = self.block_at(nx, ny, nz) {
-                        if is_replaceable(st) && self.adjacent_to_air(nx, ny, nz) {
-                            self.set_world_block(nx, ny, nz, sculk);
-                            placed_sculk.push(next);
-                            *cur = next;
-                            *charge -= 1;
-                            if let Some(above) = self.block_at(nx, ny + 1, nz)
-                                && Self::is_air_state(above)
-                            {
-                                if is_growth_round {
-                                    let roll = random.next_i32_bound(11);
-                                    if roll == 0 && shrieker != 0 {
-                                        self.set_world_block(nx, ny + 1, nz, shrieker);
-                                    } else if roll <= 2 && sensor != 0 {
-                                        self.set_world_block(nx, ny + 1, nz, sensor);
-                                    } else if vein_down != 0 && random.next_i32_bound(3) == 0 {
-                                        self.set_world_block(nx, ny + 1, nz, vein_down);
-                                    }
-                                } else if vein_down != 0 && random.next_i32_bound(3) == 0 {
-                                    self.set_world_block(nx, ny + 1, nz, vein_down);
-                                }
-                            }
-                        } else if st == sculk || Self::is_air_state(st) {
-                            *cur = next;
-                        }
-                    }
-                }
-                if !any_active {
-                    break;
-                }
+        let mut left = state;
+        for (face, direction) in MF_DIRECTIONS.iter().enumerate() {
+            if Self::mf_has_face(state, face) && is_sculk(self.state_or_air(relative(pos, face))) {
+                left = set_property(left, direction.0, "false");
             }
         }
-
-        if extra_rare_growths.1 > 0 && shrieker != 0 && !placed_sculk.is_empty() {
-            let span = (extra_rare_growths.1 - extra_rare_growths.0).max(0) + 1;
-            let extra_count = extra_rare_growths.0 + random.next_i32_bound(span);
-            for _ in 0..extra_count.max(0) {
-                let p = placed_sculk[random.next_i32_bound(placed_sculk.len() as i32) as usize];
-                if self
-                    .block_at(p[0], p[1] + 1, p[2])
-                    .is_some_and(Self::is_air_state)
-                {
-                    self.set_world_block(p[0], p[1] + 1, p[2], shrieker);
-                }
-            }
+        if !(0..6).any(|face| Self::mf_has_face(left, face)) {
+            let fluid = ferrite_data::block_props::get(self.state_or_air(pos)).fluid;
+            left = if fluid.is_some() {
+                cached_state("minecraft:water")
+            } else {
+                self.air_state()
+            };
         }
-
-        if catalyst != 0 && random.next_f32() < catalyst_chance {
-            if let Some(st) = self.block_at(origin[0], origin[1] - 1, origin[2])
-                && st == sculk
-                && self
-                    .block_at(origin[0], origin[1], origin[2])
-                    .is_some_and(Self::is_air_state)
-            {
-                self.set_world_block(origin[0], origin[1], origin[2], catalyst);
-            } else if let Some(&p) = placed_sculk.first()
-                && self
-                    .block_at(p[0], p[1] + 1, p[2])
-                    .is_some_and(Self::is_air_state)
-            {
-                self.set_world_block(p[0], p[1] + 1, p[2], catalyst);
-            }
-        }
+        self.set_world_block(pos[0], pos[1], pos[2], left);
     }
 
     fn speleo_is_base(&self, state: u16, b: &SpeleothemBlocks) -> bool {
@@ -8686,25 +8625,166 @@ impl World<'_> {
         }
     }
 
-    /// `LargeDripstoneFeature.place`: large dripstone stalactites/stalagmites.
-    fn place_large_dripstone(&mut self, random: &mut WorldgenRandom, origin: [i32; 3]) {
-        let drip = cached_state("minecraft:dripstone_block");
-        if drip == 0 {
+    /// `SpeleothemUtils.isEmptyOrWaterOrLava`.
+    fn speleo_empty_or_fluid(&self, pos: [i32; 3]) -> bool {
+        self.speleo_empty_or_water(pos) || self.is_lava(pos)
+    }
+
+    fn is_lava(&self, pos: [i32; 3]) -> bool {
+        self.name_at(pos[0], pos[1], pos[2]) == Some("minecraft:lava")
+    }
+
+    /// `LargeDripstoneFeature.place`: a stalactite and a stalagmite on one axis between the
+    /// ceiling and the floor of a cave, slanted by a common wind when both are blunt and wide.
+    fn place_large_dripstone(
+        &mut self,
+        cfg: &LargeDripstone,
+        random: &mut WorldgenRandom,
+        origin: [i32; 3],
+    ) {
+        let Some((Some(floor), Some(ceiling))) =
+            self.speleo_scan(origin, cfg.floor_to_ceiling_search_range)
+        else {
+            return;
+        };
+        let holds = |w: &Self, y: i32| {
+            w.block_at(origin[0], y, origin[2]).is_some_and(|state| {
+                state_in_bitset(&cfg.replaceable, state)
+                    || ferrite_data::blocks::same_block(
+                        state,
+                        cached_state("minecraft:dripstone_block"),
+                    )
+            }) || w.is_lava([origin[0], y, origin[2]])
+        };
+        let cave_height = ceiling - floor - 1;
+        if !holds(self, floor) || !holds(self, ceiling) || cave_height < 4 {
             return;
         }
-        let rad = (random.next_i32_bound(17) + 3).min(6);
-        let h = random.next_i32_bound(10) + 4;
-        for dy in 0..h {
-            let r = ((1.0 - dy as f32 / h as f32) * rad as f32).ceil() as i32;
-            for dx in -r..=r {
-                for dz in -r..=r {
-                    if dx * dx + dz * dz <= r * r
-                        && self
-                            .block_at(origin[0] + dx, origin[1] + dy, origin[2] + dz)
-                            .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
-                    {
-                        self.write_direct(origin[0] + dx, origin[1] + dy, origin[2] + dz, drip);
+        let (min_radius, max_radius) = cfg.column_radius;
+        let widest = ((cave_height as f32 * cfg.max_column_radius_to_cave_height_ratio) as i32)
+            .clamp(min_radius, max_radius);
+        let radius = between(random, min_radius, widest);
+        let mut cone = |y: i32, up: i32, bluntness: &FloatProvider| DripstoneCone {
+            root: [origin[0], y, origin[2]],
+            up,
+            radius,
+            bluntness: f64::from(bluntness.sample(random)),
+            scale: f64::from(cfg.height_scale.sample(random)),
+        };
+        let mut stalactite = cone(ceiling - 1, -1, &cfg.stalactite_bluntness);
+        let mut stalagmite = cone(floor + 1, 1, &cfg.stalagmite_bluntness);
+        let takes_wind = |cone: &DripstoneCone| {
+            cone.radius >= cfg.min_radius_for_wind
+                && cone.bluntness >= f64::from(cfg.min_bluntness_for_wind)
+        };
+        let mut wind = DripstoneWind {
+            origin_y: origin[1],
+            speed: [0.0; 2],
+            max_offset: 16 - radius,
+        };
+        if takes_wind(&stalactite) && takes_wind(&stalagmite) {
+            let speed = cfg.wind_speed.sample(random);
+            let angle = f64::from(random.next_f32() * std::f32::consts::PI);
+            wind.speed = [cos_table(angle), sin_table(angle)].map(|part| f64::from(part * speed));
+        }
+        let stalactite_holds = self.embed_dripstone(&mut stalactite, wind);
+        let stalagmite_holds = self.embed_dripstone(&mut stalagmite, wind);
+        if stalactite_holds {
+            self.write_dripstone(&stalactite, random, wind);
+        }
+        if stalagmite_holds {
+            self.write_dripstone(&stalagmite, random, wind);
+        }
+    }
+
+    /// `LargeDripstone.moveBackUntilBaseIsInsideStoneAndShrinkRadiusIfNecessary`: whether the
+    /// base found a place where its whole rim is inside stone.
+    fn embed_dripstone(&self, cone: &mut DripstoneCone, wind: DripstoneWind) -> bool {
+        while cone.radius > 1 {
+            let mut root = cone.root;
+            for _ in 0..cone.height_at(0.0).min(10) {
+                if self.is_lava(root) {
+                    return false;
+                }
+                if self.dripstone_rim_in_stone(wind.offset(root), cone.radius) {
+                    cone.root = root;
+                    return true;
+                }
+                root[1] -= cone.up;
+            }
+            cone.radius /= 2;
+        }
+        false
+    }
+
+    /// `SpeleothemUtils.isCircleMostlyEmbeddedInStone`.
+    fn dripstone_rim_in_stone(&self, center: [i32; 3], radius: i32) -> bool {
+        if self.speleo_empty_or_fluid(center) {
+            return false;
+        }
+        let step = 6.0 / radius as f32;
+        let mut angle = 0.0f32;
+        while angle < std::f32::consts::TAU {
+            let dx = (cos_table(f64::from(angle)) * radius as f32) as i32;
+            let dz = (sin_table(f64::from(angle)) * radius as f32) as i32;
+            if self.speleo_empty_or_fluid([center[0] + dx, center[1], center[2] + dz]) {
+                return false;
+            }
+            angle += step;
+        }
+        true
+    }
+
+    /// `LargeDripstone.placeBlocks`.
+    fn write_dripstone(
+        &mut self,
+        cone: &DripstoneCone,
+        random: &mut WorldgenRandom,
+        wind: DripstoneWind,
+    ) {
+        let block = cached_state("minecraft:dripstone_block");
+        let radius = cone.radius;
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                let distance = ((dx * dx + dz * dz) as f32).sqrt();
+                if distance > radius as f32 {
+                    continue;
+                }
+                let mut height = cone.height_at(distance);
+                if height <= 0 {
+                    continue;
+                }
+                if random.next_f32() < 0.2 {
+                    height = (height as f32 * (random.next_f32() * (1.0 - 0.8) + 0.8)) as i32;
+                }
+                let mut at = [cone.root[0] + dx, cone.root[1], cone.root[2] + dz];
+                let top = if cone.up > 0 {
+                    self.heightmap_at(HeightmapKind::WorldSurfaceWg, at[0], at[2])
+                } else {
+                    i32::MAX
+                };
+                let mut left_stone = false;
+                for _ in 0..height {
+                    if at[1] >= top {
+                        break;
                     }
+                    let [x, y, z] = wind.offset(at);
+                    if self.speleo_empty_or_fluid([x, y, z]) {
+                        left_stone = true;
+                        // A feature may only write one chunk around the one it decorates.
+                        if ((x >> 4) - self.origin.0).abs() <= 1
+                            && ((z >> 4) - self.origin.1).abs() <= 1
+                        {
+                            self.set_world_block(x, y, z, block);
+                        }
+                    } else if left_stone
+                        && self.block_at(x, y, z).is_some_and(|state| {
+                            Self::tag_has("minecraft:base_stone_overworld", state)
+                        })
+                    {
+                        break;
+                    }
+                    at[1] += cone.up;
                 }
             }
         }
@@ -8718,93 +8798,100 @@ impl World<'_> {
         random: &mut WorldgenRandom,
         origin: [i32; 3],
     ) {
-        // Search upward for tree placement position (matches vanilla `RootSystemFeature`)
-        let is_solid = |w: &Self, x: i32, y: i32, z: i32| {
-            w.block_at(x, y, z)
-                .is_some_and(|s| !ferrite_data::block_props::get(s).is_air && !is_fluid_state(s))
+        let air = |state: Option<u16>| {
+            state.is_none_or(|state| ferrite_data::block_props::get(state).is_air)
         };
-        let mut tree_y = None;
-        for dy in 1..cfg.root_column_max_height {
-            let y = origin[1] + dy;
-            if y >= self.min_y + self.depth - cfg.required_vertical_space_for_tree {
+        let [x, _, z] = origin;
+        if !air(self.block_at(x, origin[1], z)) {
+            return;
+        }
+        // `placeDirtAndTree`: up from the cave to the first place the tree grows on.
+        let mut top = None;
+        for y in origin[1] + 1..=origin[1] + cfg.root_column_max_height {
+            if self.heightmap_at(HeightmapKind::WorldSurface, x, z) < y {
+                return;
+            }
+            if !self.test(&cfg.allowed_tree_position, [x, y, z])
+                || !self.space_for_tree(cfg, [x, y, z])
+            {
+                continue;
+            }
+            if !self
+                .block_at(x, y - 1, z)
+                .is_some_and(crate::game::neighbors::is_solid)
+            {
+                return;
+            }
+            let feature = &cfg.feature;
+            if self.run_modifiers(
+                &feature.modifiers,
+                &feature.kind,
+                biomes,
+                random,
+                0,
+                [x, y, z],
+            ) {
+                top = Some(y);
                 break;
             }
-            if !self.test(&cfg.allowed_tree_position, [origin[0], y, origin[2]]) {
-                continue;
-            }
-            if !is_solid(self, origin[0], y - 1, origin[2]) {
-                continue;
-            }
-            let space_ok = (1..=cfg.required_vertical_space_for_tree).all(|k| {
-                self.block_at(origin[0], y + k, origin[2])
-                    .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
-            });
-            if !space_ok {
-                continue;
-            }
-            if cfg.level_test_distance > 0 {
-                let d = cfg.level_test_distance;
-                let dev = cfg.max_level_deviation;
-                let level_ok = [[-d, 0], [d, 0], [0, -d], [0, d]].iter().all(|off| {
-                    let (wx, wz) = (origin[0] + off[0], origin[2] + off[1]);
-                    is_solid(self, wx, y - dev, wz)
-                        && self
-                            .block_at(wx, y + dev, wz)
-                            .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
-                });
-                if !level_ok {
-                    continue;
-                }
-            }
-            tree_y = Some(y);
-            break;
         }
-        let Some(ty) = tree_y else {
+        let Some(top) = top else {
             return;
         };
-        // Place tree/feature at surface
-        self.run_modifiers(
-            &cfg.feature.modifiers,
-            &cfg.feature.kind,
-            biomes,
-            random,
-            0,
-            [origin[0], ty, origin[2]],
-        );
-        // Place rooted dirt column from origin.y up to ty
-        for y in origin[1]..ty {
+        // One layer short of the block under the tree.
+        for y in origin[1]..top - 1 {
             for _ in 0..cfg.root_placement_attempts {
-                let wx =
-                    origin[0] + random.next_i32_bound(cfg.root_radius * 2 + 1) - cfg.root_radius;
-                let wz =
-                    origin[2] + random.next_i32_bound(cfg.root_radius * 2 + 1) - cfg.root_radius;
-                if let Some(st) = self.block_at(wx, y, wz)
-                    && Self::tag_has("minecraft:azalea_root_replaceable", st)
+                let mut spread = || {
+                    random.next_i32_bound(cfg.root_radius) - random.next_i32_bound(cfg.root_radius)
+                };
+                let (dx, dz) = (spread(), spread());
+                let at = [x + dx, y, z + dz];
+                if self
+                    .block_at(at[0], y, at[2])
+                    .is_some_and(|state| state_in_bitset(&cfg.root_replaceable, state))
                 {
-                    let root = self.sample_provider(&cfg.root_state_provider, random, [wx, y, wz]);
-                    self.write_direct(wx, y, wz, root);
+                    let root = self.sample_provider(&cfg.root_state_provider, random, at);
+                    self.set_world_block(at[0], y, at[2], root);
                 }
             }
         }
-        // Hanging roots below origin
+        // `placeRoots`.
         for _ in 0..cfg.hanging_root_placement_attempts {
-            let wx = origin[0] + random.next_i32_bound(cfg.hanging_root_radius * 2 + 1)
-                - cfg.hanging_root_radius;
-            let wy = origin[1] - random.next_i32_bound(cfg.hanging_roots_vertical_span.max(1));
-            let wz = origin[2] + random.next_i32_bound(cfg.hanging_root_radius * 2 + 1)
-                - cfg.hanging_root_radius;
+            let mut spread = |span| random.next_i32_bound(span) - random.next_i32_bound(span);
+            let dx = spread(cfg.hanging_root_radius);
+            let dy = spread(cfg.hanging_roots_vertical_span);
+            let dz = spread(cfg.hanging_root_radius);
+            let at = [x + dx, origin[1] + dy, z + dz];
+            if !air(self.block_at(at[0], at[1], at[2])) {
+                continue;
+            }
+            let hanging = self.sample_provider(&cfg.hanging_root_state_provider, random, at);
             if self
-                .block_at(wx, wy, wz)
-                .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
-                && self
-                    .block_at(wx, wy + 1, wz)
-                    .is_some_and(|s| ferrite_data::block_props::get(s).can_occlude)
+                .block_at(at[0], at[1] + 1, at[2])
+                .is_some_and(|above| crate::game::neighbors::sturdy(above, Direction::Down))
             {
-                let hst =
-                    self.sample_provider(&cfg.hanging_root_state_provider, random, [wx, wy, wz]);
-                self.write_direct(wx, wy, wz, hst);
+                self.set_world_block(at[0], at[1], at[2], hanging);
             }
         }
+    }
+
+    /// `RootSystemFeature.spaceForTree`.
+    fn space_for_tree(&self, cfg: &RootSystem, [x, y, z]: [i32; 3]) -> bool {
+        let air = |x, y, z| {
+            self.block_at(x, y, z)
+                .is_none_or(|state| ferrite_data::block_props::get(state).is_air)
+        };
+        let free = |up: i32| {
+            air(x, y + up, z)
+                || up < cfg.allowed_vertical_water_for_tree
+                    && self.block_at(x, y + up, z).is_some_and(holds_water)
+        };
+        let (d, deviation) = (cfg.level_test_distance, cfg.max_level_deviation);
+        (1..=cfg.required_vertical_space_for_tree).all(free)
+            && (d == 0
+                || [[0, d], [-d, 0], [0, -d], [d, 0]].iter().all(|[dx, dz]| {
+                    !air(x + dx, y - deviation, z + dz) && air(x + dx, y + deviation, z + dz)
+                }))
     }
 
     /// `ReplaceBlobsFeature.place`: `basalt_blobs` and `blackstone_blobs` in Nether.
@@ -8960,7 +9047,7 @@ impl World<'_> {
         if random.next_i32_bound(12) == 0 {
             height *= 2;
         }
-        if !cfg.planted && origin[1] + height + 1 >= self.min_y + self.depth {
+        if !cfg.planted && origin[1] + height + 1 >= self.min_y + self.generated_depth() {
             return;
         }
         let huge = !cfg.planted && random.next_f32() < 0.06;
@@ -9185,7 +9272,7 @@ impl World<'_> {
 
     /// `FossilFeature.place`: underground bone/coal/diamond fossil templates.
     fn place_fossil(&mut self, cfg: &FossilCfg, random: &mut WorldgenRandom, origin: [i32; 3]) {
-        use crate::game::structure_template::{Mirror, Rotation, Template};
+        use crate::game::structure_template::{Rotation, Template};
         if cfg.fossil_structures.is_empty() {
             return;
         }
@@ -9198,7 +9285,7 @@ impl World<'_> {
             .overlay_structures
             .get(idx)
             .and_then(|id| Template::load(id));
-        let [sx, _sy, sz] = fossil_tpl.size;
+        let [sx, sy, sz] = fossil_tpl.size;
         let (rx, rz) = match rot {
             Rotation::None | Rotation::Clockwise180 => (sx, sz),
             Rotation::Clockwise90 | Rotation::CounterClockwise90 => (sz, sx),
@@ -9217,46 +9304,84 @@ impl World<'_> {
         }
         let place_y = (min_surface - 15 - random.next_i32_bound(10)).max(self.min_y + 10);
         let origin = [base_x, place_y, base_z];
-        let corners = [
-            [origin[0], origin[1], origin[2]],
-            [origin[0] + rx - 1, origin[1], origin[2]],
-            [origin[0], origin[1], origin[2] + rz - 1],
-            [origin[0] + rx - 1, origin[1], origin[2] + rz - 1],
-        ];
-        let empty_corners = corners
-            .iter()
-            .filter(|c| {
-                self.block_at(c[0], c[1], c[2])
-                    .is_none_or(|s| ferrite_data::block_props::get(s).is_air)
+        // `BoundingBox.forAllCorners`.
+        let empty_corners = (0..8)
+            .filter(|corner| {
+                let far = |bit: i32, size: i32| if corner & bit != 0 { size - 1 } else { 0 };
+                let at = [
+                    origin[0] + far(1, rx),
+                    origin[1] + far(2, sy),
+                    origin[2] + far(4, rz),
+                ];
+                self.block_at(at[0], at[1], at[2]).is_none_or(|s| {
+                    ferrite_data::block_props::get(s).is_air
+                        || is_block(s, "minecraft:lava")
+                        || is_block(s, "minecraft:water")
+                })
             })
             .count() as i32;
         if empty_corners > cfg.max_empty_corners_allowed {
             return;
         }
-        let cannot_replace = |s: u16| Self::tag_has("minecraft:features_cannot_replace", s);
-        for (rel, st) in fossil_tpl
-            .place_with_entities(rot, Mirror::None, 0.9, self.seed)
-            .0
-        {
-            if ferrite_data::block_props::get(st).is_air {
+        let diamonds = cfg.diamond_overlay.then(|| {
+            (
+                cached_state("minecraft:coal_ore"),
+                cached_state("minecraft:deepslate_diamond_ore"),
+            )
+        });
+        self.place_fossil_part(&fossil_tpl, rot, origin, 0.9, None, random);
+        if let Some(overlay) = overlay_tpl {
+            self.place_fossil_part(&overlay, rot, origin, 0.1, diamonds, random);
+        }
+    }
+
+    /// `StructureTemplate.placeInWorld` with the processors of a fossil: `block_rot` drops blocks
+    /// by the feature's own random, a rule may swap a block, `protected_blocks` keeps what
+    /// features must not replace.
+    fn place_fossil_part(
+        &mut self,
+        template: &crate::game::structure_template::Template,
+        rotation: crate::game::structure_template::Rotation,
+        origin: [i32; 3],
+        integrity: f32,
+        swap: Option<(u16, u16)>,
+        random: &mut WorldgenRandom,
+    ) {
+        use crate::game::structure_template::{Mirror, Rotation, transform_state};
+        // `StructurePlaceSettings.getRandomPalette`.
+        random.next_i32_bound(1);
+        let [sx, _, sz] = template.size;
+        let mut blocks: Vec<([i32; 3], u16)> = template
+            .raw_blocks()
+            .map(|(pos, state, _)| (pos, state))
+            .collect();
+        blocks.sort_by_key(|&([x, y, z], _)| (y, x, z));
+        let mut placed = Vec::new();
+        for ([x, y, z], state) in blocks {
+            let (x, z) = match rotation {
+                Rotation::None => (x, z),
+                Rotation::Clockwise90 => (sz - 1 - z, x),
+                Rotation::Clockwise180 => (sx - 1 - x, sz - 1 - z),
+                Rotation::CounterClockwise90 => (z, sx - 1 - x),
+            };
+            let at = [origin[0] + x, origin[1] + y, origin[2] + z];
+            if random.next_f32() > integrity
+                || self
+                    .block_at(at[0], at[1], at[2])
+                    .is_some_and(|s| Self::tag_has("minecraft:features_cannot_replace", s))
+            {
                 continue;
             }
-            let (wx, wy, wz) = (origin[0] + rel[0], origin[1] + rel[1], origin[2] + rel[2]);
-            if !cannot_replace(self.block_at(wx, wy, wz).unwrap_or(0)) {
-                self.write_direct(wx, wy, wz, st);
-            }
+            let state = match swap {
+                Some((from, to)) if from == state => to,
+                _ => state,
+            };
+            placed.push((at, transform_state(state, rotation, Mirror::None)));
         }
-        if let Some(ov) = overlay_tpl {
-            for (rel, st) in ov.place_with_entities(rot, Mirror::None, 0.1, self.seed).0 {
-                if ferrite_data::block_props::get(st).is_air {
-                    continue;
-                }
-                let (wx, wy, wz) = (origin[0] + rel[0], origin[1] + rel[1], origin[2] + rel[2]);
-                if !cannot_replace(self.block_at(wx, wy, wz).unwrap_or(0)) {
-                    self.write_direct(wx, wy, wz, st);
-                }
-            }
+        for &([x, y, z], state) in &placed {
+            self.set_world_block(x, y, z, state);
         }
+        crate::game::neighbors::update_shapes_around(self, placed.iter().map(|&(at, _)| at));
     }
 
     /// `TemplateFeature.place`: places a weighted NBT structure template (e.g. `desert_well`).
@@ -9266,29 +9391,52 @@ impl World<'_> {
         random: &mut WorldgenRandom,
         origin: [i32; 3],
     ) {
-        use crate::game::structure_template::{Mirror, Rotation, Template};
-        let total: i32 = cfg.templates.iter().map(|(w, _)| *w).sum();
+        let total: i32 = cfg.templates.iter().map(|(w, ..)| *w).sum();
         if total <= 0 {
             return;
         }
         let mut pick = random.next_i32_bound(total);
-        let mut chosen = &cfg.templates[0].1;
-        for (w, id) in &cfg.templates {
-            pick -= *w;
-            if pick < 0 {
-                chosen = id;
-                break;
-            }
-        }
-        let Some(tpl) = Template::load(chosen) else {
+        let Some((_, id, turns)) = cfg.templates.iter().find(|(weight, ..)| {
+            pick -= weight;
+            pick < 0
+        }) else {
             return;
         };
-        for (rel, st) in tpl
-            .place_with_entities(Rotation::None, Mirror::None, 1.0, self.seed)
-            .0
-        {
-            let (wx, wy, wz) = (origin[0] + rel[0], origin[1] + rel[1], origin[2] + rel[2]);
-            self.write_direct(wx, wy, wz, st);
+        let turn = turns[random.next_i32_bound(turns.len() as i32) as usize];
+        let Some(template) = super::template_place::template(id) else {
+            return;
+        };
+        let palette = random.next_i32_bound(template.palette_count() as i32) as usize;
+        // The template stands centred on the origin, whichever way it is turned.
+        let [half_x, half_z] = [template.size[0] / 2, template.size[2] / 2];
+        let blocks: Vec<([i32; 3], u16)> = template
+            .palette_blocks(palette)
+            .map(|([x, y, z], state, _)| {
+                let (x, z) = (x - half_x, z - half_z);
+                let (x, z) = match turn {
+                    Rotation::None => (x, z),
+                    Rotation::Clockwise90 => (-z, x),
+                    Rotation::Clockwise180 => (-x, -z),
+                    Rotation::CounterClockwise90 => (z, -x),
+                };
+                let at = [origin[0] + x, origin[1] + y, origin[2] + z];
+                (at, transform_state(state, turn, Mirror::None))
+            })
+            .collect();
+        super::template_place::settle(self, blocks.iter().copied(), true);
+        for &(pos, state) in &blocks {
+            let Some((_, table)) = cfg.loot.iter().find(|(block, _)| is_block(state, block)) else {
+                continue;
+            };
+            // `RuleProcessor` seeds its random with `Mth.getSeed` of the block.
+            let seed = Legacy::new(get_seed(pos[0], pos[1], pos[2]) as i64).next_long();
+            self.record_block_entity(
+                pos,
+                super::decorate::DecoratedBlockEntity::Suspicious {
+                    loot_table: table.clone(),
+                    seed,
+                },
+            );
         }
     }
 
@@ -9315,8 +9463,9 @@ impl World<'_> {
         let chunk_z = origin[2].div_euclid(16);
         for (i, &s) in sizes.iter().enumerate() {
             let angle = 2.0 * (-std::f64::consts::PI + (std::f64::consts::PI / 10.0) * i as f64);
-            let cx = (42.0 * angle.cos()).floor() as i32;
-            let cz = (42.0 * angle.sin()).floor() as i32;
+            let (sin, cos) = java_math::sin_cos(angle);
+            let cx = (42.0 * cos).floor() as i32;
+            let cz = (42.0 * sin).floor() as i32;
             if cx.div_euclid(16) != chunk_x || cz.div_euclid(16) != chunk_z {
                 continue;
             }
@@ -9330,14 +9479,10 @@ impl World<'_> {
                     let dz = wz - cz;
                     if dx * dx + dz * dz <= r_sq {
                         for wy in self.min_y..height {
-                            if let Some(at) = self.index(wx, wy, wz) {
-                                self.blocks[at] = obsidian;
-                            }
+                            self.set_world_block(wx, wy, wz, obsidian);
                         }
                         for wy in height..height + 10 {
-                            if let Some(at) = self.index(wx, wy, wz) {
-                                self.blocks[at] = air;
-                            }
+                            self.set_world_block(wx, wy, wz, air);
                         }
                     }
                 }
@@ -9349,18 +9494,14 @@ impl World<'_> {
                             let edge_x = dx.abs() == 2;
                             let edge_z = dz.abs() == 2;
                             let top = dy == 3;
-                            if (edge_x || edge_z || top)
-                                && let Some(at) = self.index(cx + dx, height + dy, cz + dz)
-                            {
-                                self.blocks[at] = iron_bars;
+                            if edge_x || edge_z || top {
+                                self.set_world_block(cx + dx, height + dy, cz + dz, iron_bars);
                             }
                         }
                     }
                 }
             }
-            if let Some(at) = self.index(cx, height, cz) {
-                self.blocks[at] = bedrock;
-            }
+            self.set_world_block(cx, height, cz, bedrock);
         }
     }
 
@@ -9377,10 +9518,13 @@ impl World<'_> {
             let hi = rad.ceil() as i32;
             for dx in lo..=hi {
                 for dz in lo..=hi {
-                    if (dx * dx + dz * dz) as f32 <= (rad + 1.0) * (rad + 1.0)
-                        && let Some(at) = self.index(origin[0] + dx, origin[1] + dy, origin[2] + dz)
-                    {
-                        self.blocks[at] = end_stone;
+                    if (dx * dx + dz * dz) as f32 <= (rad + 1.0) * (rad + 1.0) {
+                        self.set_world_block(
+                            origin[0] + dx,
+                            origin[1] + dy,
+                            origin[2] + dz,
+                            end_stone,
+                        );
                     }
                 }
             }
@@ -9407,9 +9551,7 @@ impl World<'_> {
                     } else {
                         continue;
                     };
-                    if let Some(at) = self.index(wx, wy, wz) {
-                        self.blocks[at] = st;
-                    }
+                    self.set_world_block(wx, wy, wz, st);
                 }
             }
         }
@@ -9417,24 +9559,93 @@ impl World<'_> {
 
     /// `ChorusPlantFeature.place`: chorus plants on outer End `end_stone`.
     fn place_chorus_plant(&mut self, random: &mut WorldgenRandom, origin: [i32; 3]) {
-        let end_stone = ferrite_data::blocks::default_state("minecraft:end_stone").unwrap_or(0);
-        let plant = ferrite_data::blocks::default_state("minecraft:chorus_plant").unwrap_or(0);
-        let flower = ferrite_data::blocks::default_state("minecraft:chorus_flower").unwrap_or(0);
-        if self.block_at(origin[0], origin[1] - 1, origin[2]) != Some(end_stone)
+        let [x, y, z] = origin;
+        if !self.is_empty_block(origin)
             || !self
-                .block_at(origin[0], origin[1], origin[2])
-                .is_some_and(|s| ferrite_data::block_props::get(s).is_air)
+                .block_at(x, y - 1, z)
+                .is_some_and(|s| Self::tag_has("minecraft:supports_chorus_plant", s))
         {
             return;
         }
-        let h = random.next_i32_bound(4) + 1;
-        for dy in 0..h {
-            if let Some(at) = self.index(origin[0], origin[1] + dy, origin[2]) {
-                self.blocks[at] = plant;
+        self.set_chorus_plant(origin);
+        self.grow_chorus(random, origin, origin, 8, 0);
+    }
+
+    fn is_empty_block(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.block_at(x, y, z)
+            .is_none_or(|s| ferrite_data::block_props::get(s).is_air)
+    }
+
+    /// `ChorusPlantBlock.getStateWithConnections`.
+    fn set_chorus_plant(&mut self, [x, y, z]: [i32; 3]) {
+        let mut state = cached_state("minecraft:chorus_plant");
+        for (side, [dx, dy, dz]) in [
+            ("down", [0, -1, 0]),
+            ("up", [0, 1, 0]),
+            ("north", [0, 0, -1]),
+            ("east", [1, 0, 0]),
+            ("south", [0, 0, 1]),
+            ("west", [-1, 0, 0]),
+        ] {
+            let connects = self.block_at(x + dx, y + dy, z + dz).is_some_and(|s| {
+                ferrite_data::blocks::same_block(s, state)
+                    || ferrite_data::blocks::same_block(s, cached_state("minecraft:chorus_flower"))
+                    || (side == "down" && Self::tag_has("minecraft:supports_chorus_plant", s))
+            });
+            state = set_property(state, side, if connects { "true" } else { "false" });
+        }
+        self.set_world_block(x, y, z, state);
+    }
+
+    /// `ChorusFlowerBlock.growTreeRecursive`.
+    fn grow_chorus(
+        &mut self,
+        random: &mut WorldgenRandom,
+        from: [i32; 3],
+        start: [i32; 3],
+        max_spread: i32,
+        depth: i32,
+    ) {
+        // `Direction.Plane.HORIZONTAL`: north, east, south, west.
+        const HORIZONTAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+        let neighbours_empty = |world: &Self, [x, y, z]: [i32; 3], except: Option<usize>| {
+            (0..4)
+                .filter(|&d| Some(d) != except)
+                .all(|d| world.is_empty_block([x + HORIZONTAL[d][0], y, z + HORIZONTAL[d][1]]))
+        };
+        let [x, y, z] = from;
+        let height = random.next_i32_bound(4) + 1 + i32::from(depth == 0);
+        for dy in 1..=height {
+            let target = [x, y + dy, z];
+            if !neighbours_empty(self, target, None) {
+                return;
+            }
+            self.set_chorus_plant(target);
+            self.set_chorus_plant([x, y + dy - 1, z]);
+        }
+        let mut branched = false;
+        if depth < 4 {
+            let branches = random.next_i32_bound(4) + i32::from(depth == 0);
+            for _ in 0..branches {
+                let side = random.next_i32_bound(4) as usize;
+                let [dx, dz] = HORIZONTAL[side];
+                let target = [x + dx, y + height, z + dz];
+                if (target[0] - start[0]).abs() < max_spread
+                    && (target[2] - start[2]).abs() < max_spread
+                    && self.is_empty_block(target)
+                    && self.is_empty_block([target[0], target[1] - 1, target[2]])
+                    && neighbours_empty(self, target, Some((side + 2) % 4))
+                {
+                    branched = true;
+                    self.set_chorus_plant(target);
+                    self.set_chorus_plant([x, y + height, z]);
+                    self.grow_chorus(random, target, start, max_spread, depth + 1);
+                }
             }
         }
-        if let Some(at) = self.index(origin[0], origin[1] + h, origin[2]) {
-            self.blocks[at] = flower;
+        if !branched {
+            let flower = set_property(cached_state("minecraft:chorus_flower"), "age", "5");
+            self.set_world_block(x, y + height, z, flower);
         }
     }
 
@@ -9446,9 +9657,7 @@ impl World<'_> {
             for dx in -2..=2 {
                 for dy in -1..3 {
                     let st = if dy == -1 { obsidian } else { air };
-                    if let Some(at) = self.index(origin[0] + dx, origin[1] + dy, origin[2] + dz) {
-                        self.blocks[at] = st;
-                    }
+                    self.set_world_block(origin[0] + dx, origin[1] + dy, origin[2] + dz, st);
                 }
             }
         }
@@ -9476,15 +9685,17 @@ impl World<'_> {
             && let Some(state) = self.sample_provider_opt(prov, random, p)
         {
             self.set_world_block(p[0], p[1], p[2], state);
+            self.scratch.tree_trunk.push(p);
         }
     }
 
     fn tree_place_log(&mut self, tree: &Tree, random: &mut WorldgenRandom, p: [i32; 3]) -> bool {
-        if !self.tree_valid_pos(p) {
+        if !self.tree_valid_pos(p) && !self.trunk_grows_through(tree, p) {
             return false;
         }
         let state = self.sample_provider(&tree.trunk_provider, random, p);
         self.set_world_block(p[0], p[1], p[2], state);
+        self.scratch.tree_trunk.push(p);
         true
     }
 
@@ -9495,7 +9706,7 @@ impl World<'_> {
         p: [i32; 3],
         axis: &str,
     ) -> bool {
-        if !self.tree_valid_pos(p) {
+        if !self.tree_valid_pos(p) && !self.trunk_grows_through(tree, p) {
             return false;
         }
         let state = set_property(
@@ -9504,33 +9715,32 @@ impl World<'_> {
             axis,
         );
         self.set_world_block(p[0], p[1], p[2], state);
+        self.scratch.tree_trunk.push(p);
         true
     }
 
-    fn tree_place_leaf(&mut self, tree: &Tree, random: &mut WorldgenRandom, p: [i32; 3]) {
-        if !self.tree_valid_pos(p) {
-            return;
+    /// `FoliagePlacer.tryPlaceLeaf`: whether the leaf was placed.
+    fn tree_place_leaf(&mut self, tree: &Tree, random: &mut WorldgenRandom, p: [i32; 3]) -> bool {
+        if !self.tree_valid_pos(p)
+            || self
+                .block_at(p[0], p[1], p[2])
+                .is_some_and(|s| property(s, "persistent") == Some("true"))
+        {
+            return false;
         }
         let mut state = self.sample_provider(&tree.foliage_provider, random, p);
-        // Vanilla `TreeFeature.updateLeaves` sets leaf distance (1..=6) after placing logs so
-        // generated trees do not decay on random ticks. Vanilla's JSON `foliage_provider` defaults
-        // to `distance=7, persistent=false`, which otherwise causes freshly generated canopies to
-        // decay into sparse fragments.
-        if ferrite_data::blocks::state(state).is_some_and(|(name, props)| {
-            name.ends_with("_leaves") && props.contains(&("distance", "7"))
-        }) {
-            state = set_property(state, "distance", "1");
-        }
         if let Some(existing) = self.block_at(p[0], p[1], p[2])
             && is_water_source(existing)
         {
             state = set_property(state, "waterlogged", "true");
         }
         self.set_world_block(p[0], p[1], p[2], state);
+        self.scratch.tree_leaves.push(p);
+        true
     }
 
-    /// `TreeFeature.doPlace`.
-    fn place_tree(&mut self, tree: &Tree, random: &mut WorldgenRandom, origin: [i32; 3]) {
+    /// `TreeFeature.place`: whether the tree grew.
+    fn place_tree(&mut self, tree: &Tree, random: &mut WorldgenRandom, origin: [i32; 3]) -> bool {
         let tp = &tree.trunk_placer;
         let tree_height = tp.base_height
             + random.next_i32_bound(tp.height_rand_a + 1)
@@ -9553,26 +9763,32 @@ impl World<'_> {
         };
         let trunk_top = tree_height - foliage_height;
         let foliage_radius = match &tree.foliage_placer.kind {
-            FoliageKind::Spruce { .. } => {
-                tree.foliage_placer.radius.sample(random)
-                    + random.next_i32_bound((trunk_top + 1).max(1))
-            }
             FoliageKind::Pine { .. } => {
                 tree.foliage_placer.radius.sample(random)
                     + random.next_i32_bound((trunk_top + 1).max(1))
             }
             _ => tree.foliage_placer.radius.sample(random),
         };
+        // `RootPlacer.getTrunkOrigin`.
+        let ground = origin;
+        let mut origin = origin;
+        if let Some(roots) = &tree.root_placer {
+            origin[1] += roots.trunk_offset.sample(random);
+        }
         let max_y = self.min_y + self.depth;
-        if origin[1] < self.min_y + 1 || origin[1] + tree_height + 1 > max_y {
-            return;
+        if ground[1] < self.min_y + 1 || origin[1] + tree_height + 1 > max_y {
+            return false;
         }
         let mut max_free = tree_height;
         'free: for y in 0..=(tree_height + 1) {
             let r = tree.minimum_size.size_at_height(tree_height, y);
             for dx in -r..=r {
                 for dz in -r..=r {
-                    if !self.tree_is_free([origin[0] + dx, origin[1] + y, origin[2] + dz]) {
+                    let at = [origin[0] + dx, origin[1] + y, origin[2] + dz];
+                    if !(self.tree_is_free(at) || self.trunk_grows_through(tree, at))
+                        || (!tree.ignore_vines
+                            && self.name_at(at[0], at[1], at[2]) == Some("minecraft:vine"))
+                    {
                         max_free = y - 2;
                         break 'free;
                     }
@@ -9581,14 +9797,22 @@ impl World<'_> {
         }
         if max_free < tree_height {
             let Some(min_clip) = tree.minimum_size.min_clipped_height() else {
-                return;
+                return false;
             };
             if max_free < min_clip {
-                return;
+                return false;
             }
         }
-        let mut logs = Vec::new();
-        let attachments = self.tree_place_trunk(tree, random, max_free, origin, &mut logs);
+        self.scratch.tree_leaves.clear();
+        self.scratch.tree_trunk.clear();
+        self.scratch.tree_decorations.clear();
+        self.scratch.tree_roots.clear();
+        if let Some(roots) = &tree.root_placer
+            && !self.place_mangrove_roots(roots, random, ground, origin)
+        {
+            return false;
+        }
+        let attachments = self.tree_place_trunk(tree, random, max_free, origin);
         for att in attachments {
             let offset = tree.foliage_placer.offset.sample(random);
             self.tree_place_foliage(
@@ -9601,11 +9825,222 @@ impl World<'_> {
                 offset,
             );
         }
-        if !tree.decorators.is_empty() {
-            logs.sort_unstable();
-            logs.dedup();
-            self.tree_apply_decorators(tree, random, &logs);
+        if self.scratch.tree_trunk.is_empty() && self.scratch.tree_leaves.is_empty() {
+            return false;
         }
+        if !tree.decorators.is_empty() {
+            // `TreeDecorator.Context`: both sets in Java's iteration order, sorted by height.
+            let sorted = |set: &[[i32; 3]]| {
+                let mut list = java_set_order(set);
+                list.sort_by_key(|p| p[1]);
+                list
+            };
+            let logs = sorted(&self.scratch.tree_trunk);
+            let leaves = sorted(&self.scratch.tree_leaves);
+            self.tree_apply_decorators(&tree.decorators, random, &logs, &leaves);
+        }
+        self.update_leaf_distances();
+        true
+    }
+
+    /// `UpwardsBranchingTrunkPlacer.validTreePos` beyond what every trunk may replace.
+    fn trunk_grows_through(&self, tree: &Tree, [x, y, z]: [i32; 3]) -> bool {
+        tree.trunk_grows_through.as_ref().is_some_and(|set| {
+            self.block_at(x, y, z)
+                .is_some_and(|s| state_in_bitset(set, s))
+        })
+    }
+
+    fn root_fits(&self, roots: &RootPlacer, p: [i32; 3]) -> bool {
+        self.tree_valid_pos(p)
+            || self
+                .block_at(p[0], p[1], p[2])
+                .is_some_and(|s| state_in_bitset(&roots.grows_through, s))
+    }
+
+    /// `MangroveRootPlacer.placeRoots`: whether the roots found their way down to the ground.
+    fn place_mangrove_roots(
+        &mut self,
+        roots: &RootPlacer,
+        random: &mut WorldgenRandom,
+        ground: [i32; 3],
+        trunk: [i32; 3],
+    ) -> bool {
+        if !(ground[1]..trunk[1]).all(|y| self.root_fits(roots, [ground[0], y, ground[2]])) {
+            return false;
+        }
+        let mut all = vec![[trunk[0], trunk[1] - 1, trunk[2]]];
+        for face in [NORTH, EAST, SOUTH, WEST] {
+            let start = relative(trunk, face);
+            let mut side = Vec::new();
+            if !self.simulate_roots(roots, random, start, face, trunk, &mut side, 0) {
+                return false;
+            }
+            all.append(&mut side);
+            all.push(start);
+        }
+        for p in all {
+            self.place_root(roots, random, p);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_roots(
+        &self,
+        roots: &RootPlacer,
+        random: &mut WorldgenRandom,
+        from: [i32; 3],
+        face: usize,
+        trunk: [i32; 3],
+        found: &mut Vec<[i32; 3]>,
+        depth: usize,
+    ) -> bool {
+        if depth == roots.max_length || found.len() > roots.max_length {
+            return false;
+        }
+        // `potentialRootPositions`.
+        let below = relative(from, DOWN);
+        let out = relative(from, face);
+        let distance: i32 = (0..3).map(|axis| (from[axis] - trunk[axis]).abs()).sum();
+        let (first, second) = if distance > roots.max_width {
+            (below, None)
+        } else if distance > roots.max_width - 3 {
+            let skewed = random.next_f32() < roots.skew_chance;
+            (below, skewed.then(|| relative(out, DOWN)))
+        } else if random.next_f32() < roots.skew_chance || !random.next_bool() {
+            (below, None)
+        } else {
+            (out, None)
+        };
+        for p in [Some(first), second].into_iter().flatten() {
+            if self.root_fits(roots, p) {
+                found.push(p);
+                if !self.simulate_roots(roots, random, p, face, trunk, found, depth + 1) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// `MangroveRootPlacer.placeRoot`.
+    fn place_root(&mut self, roots: &RootPlacer, random: &mut WorldgenRandom, p: [i32; 3]) {
+        let muddy = self
+            .block_at(p[0], p[1], p[2])
+            .is_some_and(|s| state_in_bitset(&roots.muddy_in, s));
+        if muddy {
+            let state = self.sample_provider(&roots.muddy_roots, random, p);
+            self.set_root(p, state);
+            return;
+        }
+        if !self.root_fits(roots, p) {
+            return;
+        }
+        let state = self.sample_provider(&roots.roots, random, p);
+        self.set_root(p, state);
+        if let Some((chance, provider)) = &roots.above_roots {
+            let above = relative(p, UP);
+            if random.next_f32() < *chance && self.is_air(above[0], above[1], above[2]) {
+                let state = self.sample_provider(provider, random, above);
+                self.set_root(above, state);
+            }
+        }
+    }
+
+    fn set_root(&mut self, [x, y, z]: [i32; 3], mut state: u16) {
+        let wet = self
+            .block_at(x, y, z)
+            .and_then(|s| ferrite_data::block_props::get(s).fluid)
+            .is_some_and(|(kind, ..)| matches!(kind, FluidKind::Water | FluidKind::FlowingWater));
+        if wet && property(state, "waterlogged").is_some() {
+            state = set_property(state, "waterlogged", "true");
+        }
+        self.set_world_block(x, y, z, state);
+        self.scratch.tree_roots.push([x, y, z]);
+    }
+
+    /// `TreeDecorator.Context.setBlock`.
+    fn decorate_tree(&mut self, x: i32, y: i32, z: i32, state: u16) {
+        self.set_world_block(x, y, z, state);
+        self.scratch.tree_decorations.push([x, y, z]);
+    }
+
+    /// `TreeFeature.updateLeaves`: gives the leaves inside the bounds of the tree that just grew
+    /// their distance to the nearest log, so that they do not decay.
+    fn update_leaf_distances(&mut self) {
+        const DECAY: usize = 7;
+        let trunk = std::mem::take(&mut self.scratch.tree_trunk);
+        let leaves = std::mem::take(&mut self.scratch.tree_leaves);
+        let decorations = std::mem::take(&mut self.scratch.tree_decorations);
+        let (mut min, mut max) = ([i32::MAX; 3], [i32::MIN; 3]);
+        let roots = std::mem::take(&mut self.scratch.tree_roots);
+        for p in roots
+            .iter()
+            .chain(&trunk)
+            .chain(&leaves)
+            .chain(&decorations)
+        {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+        }
+        let span = [0, 1, 2].map(|axis| (max[axis] - min[axis] + 1) as usize);
+        let cell = |p: [i32; 3]| {
+            let at = [0, 1, 2].map(|axis| p[axis].wrapping_sub(min[axis]) as usize);
+            (0..3)
+                .all(|axis| at[axis] < span[axis])
+                .then(|| (at[1] * span[2] + at[2]) * span[0] + at[0])
+        };
+        let mut done = vec![false; span[0] * span[1] * span[2]];
+        for &p in decorations.iter().chain(&roots) {
+            done[cell(p).expect("inside the bounds")] = true;
+        }
+        // A leaf can wait at two distances at once, and the one that comes out last wins: the
+        // result depends on the order of Java's hash sets.
+        let mut waiting = std::mem::take(&mut self.scratch.leaves_waiting);
+        waiting.iter_mut().for_each(JavaPosSet::clear);
+        for p in java_set_order(&trunk) {
+            waiting[0].insert(p);
+        }
+        let mut distance = 0;
+        while distance < DECAY {
+            let Some(p) = waiting[distance].pop_first() else {
+                distance += 1;
+                continue;
+            };
+            let Some(at) = cell(p) else { continue };
+            if distance != 0
+                && let Some(state) = self.block_at(p[0], p[1], p[2])
+            {
+                self.set_world_block(p[0], p[1], p[2], leaf_with_distance(state, distance));
+            }
+            done[at] = true;
+            for (_, step) in MF_DIRECTIONS {
+                let next = [p[0] + step[0], p[1] + step[1], p[2] + step[2]];
+                if cell(next).is_none_or(|at| done[at]) {
+                    continue;
+                }
+                let Some(found) = self
+                    .block_at(next[0], next[1], next[2])
+                    .and_then(leaf_distance)
+                else {
+                    continue;
+                };
+                let found = found.min(distance + 1);
+                if found < DECAY {
+                    waiting[found].insert(next);
+                    distance = distance.min(found);
+                }
+            }
+        }
+        self.scratch.leaves_waiting = waiting;
+        crate::game::neighbors::update_shapes_at_edge(self, &done, min, span);
+        self.scratch.tree_trunk = trunk;
+        self.scratch.tree_leaves = leaves;
+        self.scratch.tree_decorations = decorations;
+        self.scratch.tree_roots = roots;
     }
 
     fn tree_place_trunk(
@@ -9614,7 +10049,6 @@ impl World<'_> {
         random: &mut WorldgenRandom,
         free_height: i32,
         origin: [i32; 3],
-        logs: &mut Vec<[i32; 3]>,
     ) -> Vec<FoliageAttachment> {
         const HDIRS: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
         match &tree.trunk_placer.kind {
@@ -9622,9 +10056,7 @@ impl World<'_> {
                 self.tree_place_below(tree, random, [origin[0], origin[1] - 1, origin[2]]);
                 for y in 0..free_height {
                     let p = [origin[0], origin[1] + y, origin[2]];
-                    if self.tree_place_log(tree, random, p) {
-                        logs.push(p);
-                    }
+                    self.tree_place_log(tree, random, p);
                 }
                 vec![FoliageAttachment {
                     pos: [origin[0], origin[1] + free_height, origin[2]],
@@ -9687,40 +10119,7 @@ impl World<'_> {
                 }
                 out
             }
-            TrunkKind::Giant => {
-                for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    self.tree_place_below(
-                        tree,
-                        random,
-                        [origin[0] + dx, origin[1] - 1, origin[2] + dz],
-                    );
-                }
-                for y in 0..free_height {
-                    self.tree_place_log(tree, random, [origin[0], origin[1] + y, origin[2]]);
-                    if y < free_height - 1 {
-                        self.tree_place_log(
-                            tree,
-                            random,
-                            [origin[0] + 1, origin[1] + y, origin[2]],
-                        );
-                        self.tree_place_log(
-                            tree,
-                            random,
-                            [origin[0] + 1, origin[1] + y, origin[2] + 1],
-                        );
-                        self.tree_place_log(
-                            tree,
-                            random,
-                            [origin[0], origin[1] + y, origin[2] + 1],
-                        );
-                    }
-                }
-                vec![FoliageAttachment {
-                    pos: [origin[0], origin[1] + free_height, origin[2]],
-                    radius_offset: 0,
-                    double_trunk: true,
-                }]
-            }
+            TrunkKind::Giant => self.giant_trunk(tree, random, free_height, origin),
             TrunkKind::DarkOak => {
                 for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     self.tree_place_below(
@@ -9742,7 +10141,12 @@ impl World<'_> {
                         bend_steps -= 1;
                     }
                     let wy = origin[1] + y;
-                    if self.tree_is_free([cx, wy, cz]) {
+                    // `TreeFeature.isAirOrLeaves`.
+                    let free = self.block_at(cx, wy, cz).is_some_and(|s| {
+                        ferrite_data::block_props::get(s).is_air
+                            || Self::tag_has("minecraft:leaves", s)
+                    });
+                    if free {
                         for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                             self.tree_place_log(tree, random, [cx + dx, wy, cz + dz]);
                         }
@@ -9767,7 +10171,7 @@ impl World<'_> {
                                 );
                             }
                             out.push(FoliageAttachment {
-                                pos: [cx + dx, top_y, cz + dz],
+                                pos: [origin[0] + dx, top_y, origin[2] + dz],
                                 radius_offset: 0,
                                 double_trunk: false,
                             });
@@ -9780,8 +10184,6 @@ impl World<'_> {
                 let total_h = free_height + 2;
                 let trunk_h = (f64::from(total_h) * 0.618).floor() as i32;
                 self.tree_place_below(tree, random, [origin[0], origin[1] - 1, origin[2]]);
-                let branches_per_y =
-                    ((1.382 + (f64::from(total_h) / 13.0).powi(2)).floor() as i32).max(1);
                 let branch_top = origin[1] + trunk_h;
                 let mut rel_y = total_h - 5;
                 let mut nodes: Vec<([i32; 3], i32)> =
@@ -9789,31 +10191,30 @@ impl World<'_> {
                 while rel_y >= 0 {
                     let shape = fancy_tree_shape(total_h, rel_y);
                     if shape >= 0.0 {
-                        for _ in 0..branches_per_y {
-                            let len =
-                                1.0 * f64::from(shape) * (f64::from(random.next_f32()) + 0.328);
-                            let angle = f64::from(random.next_f32()) * 2.0 * std::f64::consts::PI;
-                            let bx = len * angle.sin() + 0.5;
-                            let bz = len * angle.cos() + 0.5;
-                            let tip = [
-                                origin[0] + bx.floor() as i32,
-                                origin[1] + rel_y - 1,
-                                origin[2] + bz.floor() as i32,
-                            ];
-                            let above = [tip[0], tip[1] + 5, tip[2]];
-                            if self.fancy_make_limb(tree, random, tip, above, false) {
-                                let dx = f64::from(origin[0] - tip[0]);
-                                let dz = f64::from(origin[2] - tip[2]);
-                                let base_y = f64::from(tip[1]) - (dx * dx + dz * dz).sqrt() * 0.381;
-                                let by = if base_y > f64::from(branch_top) {
-                                    branch_top
-                                } else {
-                                    base_y as i32
-                                };
-                                let start = [origin[0], by, origin[2]];
-                                if self.fancy_make_limb(tree, random, start, tip, false) {
-                                    nodes.push((tip, by));
-                                }
+                        // Vanilla caps the clusters of a level at one, however tall the tree is.
+                        let len = 1.0 * f64::from(shape) * (f64::from(random.next_f32()) + 0.328);
+                        let angle = f64::from(random.next_f32()) * 2.0 * std::f64::consts::PI;
+                        let (sin, cos) = java_math::sin_cos(angle);
+                        let bx = len * sin + 0.5;
+                        let bz = len * cos + 0.5;
+                        let tip = [
+                            origin[0] + bx.floor() as i32,
+                            origin[1] + rel_y - 1,
+                            origin[2] + bz.floor() as i32,
+                        ];
+                        let above = [tip[0], tip[1] + 5, tip[2]];
+                        if self.fancy_make_limb(tree, random, tip, above, false) {
+                            let dx = f64::from(origin[0] - tip[0]);
+                            let dz = f64::from(origin[2] - tip[2]);
+                            let base_y = f64::from(tip[1]) - (dx * dx + dz * dz).sqrt() * 0.381;
+                            let by = if base_y > f64::from(branch_top) {
+                                branch_top
+                            } else {
+                                base_y as i32
+                            };
+                            let start = [origin[0], by, origin[2]];
+                            if self.fancy_make_limb(tree, random, start, tip, false) {
+                                nodes.push((tip, by));
                             }
                         }
                     }
@@ -9856,9 +10257,7 @@ impl World<'_> {
                         cur[2] += dir[1];
                     }
                     if self.tree_valid_pos(cur) {
-                        if self.tree_place_log(tree, random, cur) {
-                            logs.push(cur);
-                        }
+                        self.tree_place_log(tree, random, cur);
                         if i >= *min_height_for_leaves {
                             out.push(FoliageAttachment {
                                 pos: cur,
@@ -9871,9 +10270,7 @@ impl World<'_> {
                 }
                 let blen = bend_length.sample(random);
                 for _ in 0..=blen {
-                    if self.tree_valid_pos(cur) && self.tree_place_log(tree, random, cur) {
-                        logs.push(cur);
-                    }
+                    self.tree_place_log(tree, random, cur);
                     out.push(FoliageAttachment {
                         pos: cur,
                         radius_offset: 0,
@@ -9912,9 +10309,7 @@ impl World<'_> {
                 };
                 for y in 0..trunk_h {
                     let p = [origin[0], origin[1] + y, origin[2]];
-                    if self.tree_place_log(tree, random, p) {
-                        logs.push(p);
-                    }
+                    self.tree_place_log(tree, random, p);
                 }
                 let mut out = Vec::new();
                 if has_three {
@@ -9925,76 +10320,65 @@ impl World<'_> {
                     });
                 }
                 let dir_idx = random.next_i32_bound(4) as usize;
-                let mut place_branch = |this: &mut Self,
-                                        rng: &mut WorldgenRandom,
-                                        start_y: i32,
-                                        dir: [i32; 2],
-                                        with_side: bool| {
-                    let axis = if dir[0] != 0 { "x" } else { "z" };
-                    let mut p = [origin[0], origin[1] + start_y, origin[2]];
-                    let end_y = free_height - 1 + branch_end_offset.sample(rng);
-                    let horiz = branch_horizontal_length.sample(rng)
-                        + i32::from(with_side || end_y < start_y);
-                    let steps = if end_y < start_y { horiz } else { horiz - 1 };
-                    for _ in 0..steps {
-                        p[0] += dir[0];
-                        p[2] += dir[1];
-                        if this.tree_place_log_axis(tree, rng, p, axis) {
-                            logs.push(p);
+                // `CherryTrunkPlacer.generateBranch`: one or two logs straight out, then a random
+                // staircase to the end.
+                let place_branch =
+                    |this: &mut Self, rng: &mut WorldgenRandom, start_y: i32, dir: [i32; 2]| {
+                        let axis = if dir[0] != 0 { "x" } else { "z" };
+                        let mut p = [origin[0], origin[1] + start_y, origin[2]];
+                        let end_y = free_height - 1 + branch_end_offset.sample(rng);
+                        let long = start_y < trunk_h - 1 || end_y < start_y;
+                        let length = branch_horizontal_length.sample(rng) + i32::from(long);
+                        let end = [
+                            origin[0] + dir[0] * length,
+                            origin[1] + end_y,
+                            origin[2] + dir[1] * length,
+                        ];
+                        for _ in 0..(if long { 2 } else { 1 }) {
+                            p[0] += dir[0];
+                            p[2] += dir[1];
+                            this.tree_place_log_axis(tree, rng, p, axis);
                         }
-                    }
-                    let y_dir = if end_y > start_y { 1 } else { -1 };
-                    while p[1] != origin[1] + end_y {
-                        p[1] += y_dir;
-                        if this.tree_place_log(tree, rng, p) {
-                            logs.push(p);
+                        let y_dir = if end[1] > p[1] { 1 } else { -1 };
+                        loop {
+                            let rise = (end[1] - p[1]).abs();
+                            let left = rise + (end[0] - p[0]).abs() + (end[2] - p[2]).abs();
+                            if left == 0 {
+                                break;
+                            }
+                            if rng.next_f32() < rise as f32 / left as f32 {
+                                p[1] += y_dir;
+                                this.tree_place_log(tree, rng, p);
+                            } else {
+                                p[0] += dir[0];
+                                p[2] += dir[1];
+                                this.tree_place_log_axis(tree, rng, p, axis);
+                            }
                         }
-                    }
-                    FoliageAttachment {
-                        pos: [p[0], p[1] + 1, p[2]],
-                        radius_offset: 0,
-                        double_trunk: false,
-                    }
-                };
-                out.push(place_branch(self, random, b1_start, HDIRS[dir_idx], false));
+                        FoliageAttachment {
+                            pos: [end[0], end[1] + 1, end[2]],
+                            radius_offset: 0,
+                            double_trunk: false,
+                        }
+                    };
+                out.push(place_branch(self, random, b1_start, HDIRS[dir_idx]));
                 if has_two_plus {
                     let opp = HDIRS[(dir_idx + 2) % 4];
-                    out.push(place_branch(self, random, b2_start, opp, true));
+                    out.push(place_branch(self, random, b2_start, opp));
                 }
                 out
             }
             TrunkKind::MegaJungle => {
-                for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    self.tree_place_below(
-                        tree,
-                        random,
-                        [origin[0] + dx, origin[1] - 1, origin[2] + dz],
-                    );
-                }
-                for y in 0..free_height {
-                    for (dx, dz) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
-                        let p = [origin[0] + dx, origin[1] + y, origin[2] + dz];
-                        if self.tree_place_log(tree, random, p) {
-                            logs.push(p);
-                        }
-                    }
-                }
-                let mut out = vec![FoliageAttachment {
-                    pos: [origin[0], origin[1] + free_height, origin[2]],
-                    radius_offset: 0,
-                    double_trunk: true,
-                }];
+                let mut out = self.giant_trunk(tree, random, free_height, origin);
                 let mut y = free_height - 2 - random.next_i32_bound(4);
                 while y > free_height / 2 {
-                    let angle = random.next_f32() * std::f32::consts::TAU;
+                    let angle = f64::from(random.next_f32() * std::f32::consts::TAU);
                     let (mut bx, mut bz) = (0, 0);
                     for s in 0..5 {
-                        bx = (1.5 + angle.cos() * s as f32) as i32;
-                        bz = (1.5 + angle.sin() * s as f32) as i32;
+                        bx = (1.5 + cos_table(angle) * s as f32) as i32;
+                        bz = (1.5 + sin_table(angle) * s as f32) as i32;
                         let p = [origin[0] + bx, origin[1] + y - 3 + s / 2, origin[2] + bz];
-                        if self.tree_place_log(tree, random, p) {
-                            logs.push(p);
-                        }
+                        self.tree_place_log(tree, random, p);
                     }
                     out.push(FoliageAttachment {
                         pos: [origin[0] + bx, origin[1] + y, origin[2] + bz],
@@ -10011,41 +10395,44 @@ impl World<'_> {
                 extra_branch_length,
             } => {
                 let mut out = Vec::new();
-                for y in 0..free_height {
-                    let p = [origin[0], origin[1] + y, origin[2]];
-                    if self.tree_place_log(tree, random, p) {
-                        logs.push(p);
-                        if y < free_height - 1 && random.next_f32() < *place_branch_prob {
-                            let dir = HDIRS[random.next_i32_bound(4) as usize];
-                            let len = extra_branch_length.sample(random);
-                            let steps = extra_branch_steps.sample(random);
-                            let mut cur = p;
-                            let mut remaining = len;
-                            for _ in 0..steps {
-                                cur[0] += dir[0];
-                                cur[2] += dir[1];
-                                if remaining > 0 {
-                                    remaining -= 1;
-                                } else {
-                                    cur[1] += 1;
-                                }
-                                if self.tree_place_log(tree, random, cur) {
-                                    logs.push(cur);
-                                }
-                            }
-                            out.push(FoliageAttachment {
-                                pos: [cur[0], cur[1] + 1, cur[2]],
-                                radius_offset: 0,
-                                double_trunk: false,
-                            });
+                let mut attach = |pos| {
+                    out.push(FoliageAttachment {
+                        pos,
+                        radius_offset: 0,
+                        double_trunk: false,
+                    });
+                };
+                for step in 0..free_height {
+                    let y = origin[1] + step;
+                    if !self.tree_place_log(tree, random, [origin[0], y, origin[2]])
+                        || step >= free_height - 1
+                        || random.next_f32() >= *place_branch_prob
+                    {
+                        continue;
+                    }
+                    let dir = HDIRS[random.next_i32_bound(4) as usize];
+                    let length = extra_branch_length.sample(random);
+                    let start = (length - extra_branch_length.sample(random) - 1).max(0);
+                    let steps = extra_branch_steps.sample(random);
+                    // `placeBranch`.
+                    let (mut x, mut z) = (origin[0], origin[2]);
+                    let mut top = y + start;
+                    for up in start.max(1)..free_height.min(start + steps) {
+                        x += dir[0];
+                        z += dir[1];
+                        let at = [x, y + up, z];
+                        top = at[1];
+                        if self.tree_place_log(tree, random, at) {
+                            top += 1;
                         }
+                        attach(at);
+                    }
+                    if top - y > 1 {
+                        attach([x, top, z]);
+                        attach([x, top - 2, z]);
                     }
                 }
-                out.push(FoliageAttachment {
-                    pos: [origin[0], origin[1] + free_height, origin[2]],
-                    radius_offset: 0,
-                    double_trunk: false,
-                });
+                attach([origin[0], origin[1] + free_height, origin[2]]);
                 out
             }
             TrunkKind::Poplar {
@@ -10054,25 +10441,28 @@ impl World<'_> {
             } => {
                 self.tree_place_below(tree, random, [origin[0], origin[1] - 1, origin[2]]);
                 let branch_y = free_height - trunk_height_above_branches.sample(random);
-                let mut placed_branches = 0;
-                let max_branches = branch_amount.sample(random);
                 for y in 0..free_height {
                     let p = [origin[0], origin[1] + y, origin[2]];
-                    if self.tree_place_log(tree, random, p) {
-                        logs.push(p);
+                    self.tree_place_log(tree, random, p);
+                    let mut directions = [0, 1, 2, 3, 4, 5];
+                    shuffle_list(&mut directions, random);
+                    if y != branch_y - 1 {
+                        continue;
                     }
-                    if y >= branch_y && y < free_height - 1 && placed_branches < max_branches {
-                        let dir = HDIRS[random.next_i32_bound(4) as usize];
-                        let axis = if dir[0] != 0 { "x" } else { "z" };
-                        let bp = [p[0] + dir[0], p[1], p[2] + dir[1]];
-                        if self.tree_place_log_axis(tree, random, bp, axis) {
-                            logs.push(bp);
-                            placed_branches += 1;
-                        }
+                    let branches = branch_amount.sample(random) as usize;
+                    for step in directions
+                        .map(|face| MF_DIRECTIONS[face].1)
+                        .iter()
+                        .filter(|step| step[1] == 0)
+                        .take(branches)
+                    {
+                        let axis = if step[0] != 0 { "x" } else { "z" };
+                        let branch = [p[0] + step[0], p[1], p[2] + step[2]];
+                        self.tree_place_log_axis(tree, random, branch, axis);
                     }
                 }
                 vec![FoliageAttachment {
-                    pos: [origin[0], origin[1] + free_height, origin[2]],
+                    pos: [origin[0], origin[1] + branch_y, origin[2]],
                     radius_offset: 0,
                     double_trunk: false,
                 }]
@@ -10080,6 +10470,37 @@ impl World<'_> {
         }
     }
 
+    /// `GiantTrunkPlacer.placeTrunk`: two by two, with only one log in the top layer.
+    fn giant_trunk(
+        &mut self,
+        tree: &Tree,
+        random: &mut WorldgenRandom,
+        free_height: i32,
+        origin: [i32; 3],
+    ) -> Vec<FoliageAttachment> {
+        for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            self.tree_place_below(
+                tree,
+                random,
+                [origin[0] + dx, origin[1] - 1, origin[2] + dz],
+            );
+        }
+        for y in 0..free_height {
+            self.tree_place_log(tree, random, [origin[0], origin[1] + y, origin[2]]);
+            if y < free_height - 1 {
+                self.tree_place_log(tree, random, [origin[0] + 1, origin[1] + y, origin[2]]);
+                self.tree_place_log(tree, random, [origin[0] + 1, origin[1] + y, origin[2] + 1]);
+                self.tree_place_log(tree, random, [origin[0], origin[1] + y, origin[2] + 1]);
+            }
+        }
+        vec![FoliageAttachment {
+            pos: [origin[0], origin[1] + free_height, origin[2]],
+            radius_offset: 0,
+            double_trunk: true,
+        }]
+    }
+
+    /// `FancyTrunkPlacer.makeLimb`: places the logs of a limb, or only checks that the way is free.
     fn fancy_make_limb(
         &mut self,
         tree: &Tree,
@@ -10088,32 +10509,22 @@ impl World<'_> {
         to: [i32; 3],
         place: bool,
     ) -> bool {
-        if !place && from == to {
-            return true;
-        }
         let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let steps = d[0].abs().max(d[1].abs()).max(d[2].abs());
         if steps == 0 {
             return true;
         }
-        let step = [
-            f64::from(d[0]) / f64::from(steps),
-            f64::from(d[1]) / f64::from(steps),
-            f64::from(d[2]) / f64::from(steps),
-        ];
+        let step = d.map(|d| d as f32 / steps as f32);
         for i in 0..=steps {
-            let p = [
-                from[0] + (0.5 + f64::from(i) * step[0]).floor() as i32,
-                from[1] + (0.5 + f64::from(i) * step[1]).floor() as i32,
-                from[2] + (0.5 + f64::from(i) * step[2]).floor() as i32,
-            ];
+            let at = |axis: usize| from[axis] + (0.5 + i as f32 * step[axis]).floor() as i32;
+            let p = [at(0), at(1), at(2)];
             if place {
                 let ax = (p[0] - from[0]).abs();
                 let az = (p[2] - from[2]).abs();
-                let axis = if ax.max(az) > 0 {
-                    if ax > az { "x" } else { "z" }
-                } else {
-                    "y"
+                let axis = match ax.max(az) {
+                    0 => "y",
+                    most if most == ax => "x",
+                    _ => "z",
                 };
                 self.tree_place_log_axis(tree, random, p, axis);
             } else if !self.tree_is_free(p) {
@@ -10175,13 +10586,13 @@ impl World<'_> {
                 let mut cur_r = random.next_i32_bound(2);
                 let mut max_r = 1;
                 let mut min_r = 0;
-                for dy in 0..=foliage_height {
+                for y in (-foliage_height..=offset).rev() {
                     self.tree_leaves_row(
                         tree,
                         random,
                         att.pos,
                         cur_r,
-                        offset - dy,
+                        y,
                         att.double_trunk,
                         |_, dx, _, dz, rad, _| dx == rad && dz == rad && rad > 0,
                     );
@@ -10215,58 +10626,45 @@ impl World<'_> {
             }
             FoliageKind::Acacia => {
                 let top = [att.pos[0], att.pos[1] + offset, att.pos[2]];
-                self.tree_leaves_row(
-                    tree,
-                    random,
-                    top,
-                    base_r,
-                    -1,
-                    att.double_trunk,
-                    |_, dx, dy, dz, rad, _| {
-                        if dy == 0 {
-                            (dx > 1 || dz > 1) && dx != 0 && dz != 0
-                        } else {
-                            dx == rad && dz == rad && rad > 0
-                        }
-                    },
-                );
-                self.tree_leaves_row(
-                    tree,
-                    random,
-                    top,
-                    base_r - 1,
-                    0,
-                    att.double_trunk,
-                    |_, dx, _, dz, _, _| (dx > 1 || dz > 1) && dx != 0 && dz != 0,
-                );
-                self.tree_leaves_row(
-                    tree,
-                    random,
-                    top,
-                    base_r - 1,
-                    -1,
-                    att.double_trunk,
-                    |_, dx, _, dz, rad, _| dx == rad && dz == rad && rad > 0,
-                );
+                let rows = [(base_r, -1), (foliage_radius - 1, 0), (base_r - 1, 0)];
+                for (radius, y) in rows {
+                    self.tree_leaves_row(
+                        tree,
+                        random,
+                        top,
+                        radius,
+                        y,
+                        att.double_trunk,
+                        |_, dx, dy, dz, rad, _| {
+                            if dy == 0 {
+                                (dx > 1 || dz > 1) && dx != 0 && dz != 0
+                            } else {
+                                dx == rad && dz == rad && rad > 0
+                            }
+                        },
+                    );
+                }
             }
             FoliageKind::DarkOak => {
                 let top = [att.pos[0], att.pos[1] + offset, att.pos[2]];
-                let dbl = att.double_trunk;
-                if dbl {
-                    self.tree_leaves_row(tree, random, top, base_r + 2, -1, dbl, dark_oak_skip);
-                    self.tree_leaves_row(tree, random, top, base_r + 3, 0, dbl, dark_oak_skip);
-                    self.tree_leaves_row(tree, random, top, base_r + 2, 1, dbl, dark_oak_skip);
+                let wide = att.double_trunk;
+                let mut row = |radius: i32, y: i32, random: &mut WorldgenRandom| {
+                    self.dark_oak_row(tree, random, top, radius, y, wide);
+                };
+                row(foliage_radius + 2, -1, random);
+                if wide {
+                    row(foliage_radius + 3, 0, random);
+                    row(foliage_radius + 2, 1, random);
                     if random.next_bool() {
-                        self.tree_leaves_row(tree, random, top, base_r, 2, dbl, dark_oak_skip);
+                        row(foliage_radius, 2, random);
                     }
                 } else {
-                    self.tree_leaves_row(tree, random, top, base_r + 2, -1, dbl, dark_oak_skip);
-                    self.tree_leaves_row(tree, random, top, base_r + 1, 0, dbl, dark_oak_skip);
+                    row(foliage_radius + 1, 0, random);
                 }
             }
             FoliageKind::Bush { .. } => {
                 for y in (offset - foliage_height..=offset).rev() {
-                    let r = (base_r - 1 - y).max(0);
+                    let r = base_r - 1 - y;
                     self.tree_leaves_row(
                         tree,
                         random,
@@ -10318,14 +10716,7 @@ impl World<'_> {
                         r,
                         y,
                         att.double_trunk,
-                        |rng, dx, _, dz, rad, _| {
-                            if dx + dz >= 7 {
-                                true
-                            } else {
-                                dx * dx + dz * dz > rad * rad
-                                    || (dx == rad && dz == rad && rng.next_i32_bound(2) == 0)
-                            }
-                        },
+                        |_, dx, _, dz, rad, _| dx + dz >= 7 || dx * dx + dz * dz > rad * rad,
                     );
                 }
             }
@@ -10337,112 +10728,210 @@ impl World<'_> {
                 ..
             } => {
                 let top = [att.pos[0], att.pos[1] + offset, att.pos[2]];
-                let r = base_r;
-                self.tree_leaves_row(
-                    tree,
-                    random,
-                    top,
-                    r - 2,
-                    foliage_height - 1,
-                    att.double_trunk,
-                    |rng, dx, _, dz, rad, _| {
-                        dx == rad && dz == rad && rng.next_f32() < *corner_hole_chance
-                    },
-                );
-                self.tree_leaves_row(
-                    tree,
-                    random,
-                    top,
-                    r - 1,
-                    foliage_height - 2,
-                    att.double_trunk,
-                    |rng, dx, _, dz, rad, _| {
-                        dx == rad && dz == rad && rng.next_f32() < *corner_hole_chance
-                    },
-                );
-                for y in (0..=(foliage_height - 3)).rev() {
+                let r = base_r - 1;
+                let rows = [(r - 2, foliage_height - 3), (r - 1, foliage_height - 4)]
+                    .into_iter()
+                    .chain((0..=foliage_height - 5).rev().map(|y| (r, y)))
+                    .chain([(r, -1), (r - 1, -2)]);
+                for (radius, y) in rows {
                     self.tree_leaves_row(
                         tree,
                         random,
                         top,
-                        r,
+                        radius,
                         y,
                         att.double_trunk,
-                        |rng, dx, _, dz, rad, _| {
-                            dx == rad && dz == rad && rng.next_f32() < *corner_hole_chance
+                        // `CherryFoliagePlacer.shouldSkipLocation`.
+                        |rng, dx, dy, dz, rad, _| {
+                            if dy == -1
+                                && (dx == rad || dz == rad)
+                                && rng.next_f32() < *wide_bottom_hole_chance
+                            {
+                                return true;
+                            }
+                            let corner = dx == rad && dz == rad;
+                            if rad > 2 {
+                                corner
+                                    || (dx + dz > rad * 2 - 2
+                                        && rng.next_f32() < *corner_hole_chance)
+                            } else {
+                                corner && rng.next_f32() < *corner_hole_chance
+                            }
                         },
                     );
-                }
-                self.tree_leaves_row(
-                    tree,
-                    random,
-                    top,
-                    r,
-                    -1,
-                    att.double_trunk,
-                    |rng, dx, _, dz, rad, _| {
-                        if dx == rad && dz == rad {
-                            true
-                        } else {
-                            (dx == rad || dz == rad) && rng.next_f32() < *wide_bottom_hole_chance
-                        }
-                    },
-                );
-                for dx in -r..=r {
-                    for dz in -r..=r {
-                        if (dx.abs() == r || dz.abs() == r) && random.next_f32() < *hanging_chance {
-                            self.tree_place_leaf(
-                                tree,
-                                random,
-                                [top[0] + dx, top[1] - 2, top[2] + dz],
-                            );
-                            if random.next_f32() < *hanging_ext_chance {
-                                self.tree_place_leaf(
-                                    tree,
-                                    random,
-                                    [top[0] + dx, top[1] - 3, top[2] + dz],
-                                );
-                            }
-                        }
+                    if y < 0 {
+                        self.tree_hanging_leaves(
+                            tree,
+                            random,
+                            [top[0], top[1] + y, top[2]],
+                            [top[0], top[1] - 1, top[2]],
+                            [radius + i32::from(att.double_trunk), radius],
+                            [*hanging_chance, *hanging_ext_chance],
+                        );
                     }
                 }
             }
             FoliageKind::RandomSpread { attempts, .. } => {
-                let top = [att.pos[0], att.pos[1] + offset, att.pos[2]];
+                let top = att.pos;
+                let r = foliage_radius;
                 for _ in 0..*attempts {
-                    let dx = random.next_i32_bound(base_r + 1) - random.next_i32_bound(base_r + 1);
-                    let dy = random.next_i32_bound(foliage_height + 1)
-                        - random.next_i32_bound(foliage_height + 1);
-                    let dz = random.next_i32_bound(base_r + 1) - random.next_i32_bound(base_r + 1);
+                    let dx = random.next_i32_bound(r) - random.next_i32_bound(r);
+                    let dy = random.next_i32_bound(foliage_height)
+                        - random.next_i32_bound(foliage_height);
+                    let dz = random.next_i32_bound(r) - random.next_i32_bound(r);
                     self.tree_place_leaf(tree, random, [top[0] + dx, top[1] + dy, top[2] + dz]);
                 }
             }
             FoliageKind::Poplar {
                 side_hole_chance, ..
             } => {
-                let top = [att.pos[0], att.pos[1] + offset, att.pos[2]];
-                let r = (base_r - 1).max(1);
-                let _flip = random.next_bool();
-                for y in (0..foliage_height).rev() {
-                    let layer_r = if y == foliage_height - 1 {
-                        (r - 2).max(1)
-                    } else if y == foliage_height - 2 || y == 0 {
-                        (r - 1).max(1)
-                    } else {
-                        r
-                    };
-                    self.tree_leaves_row(
-                        tree,
-                        random,
-                        top,
-                        layer_r,
-                        y,
-                        att.double_trunk,
-                        |rng, dx, _, dz, rad, _| {
-                            dx * dx + dz * dz > rad * rad + 1
-                                || ((dx == rad || dz == rad) && rng.next_f32() < *side_hole_chance)
-                        },
-                    );
+                let center = [att.pos[0], att.pos[1] + offset, att.pos[2]];
+                let radius = base_r - 1;
+                let flipped = random.next_bool();
+                let rows = [
+                    (radius - 2, foliage_height - 1),
+                    (radius - 1, foliage_height - 2),
+                    (radius - 1, foliage_height - 3),
+                ]
+                .into_iter()
+                .chain((1..=foliage_height - 4).rev().map(|y| (radius, y)));
+                let row = |world: &mut Self, random: &mut WorldgenRandom, r: i32, y: i32| {
+                    let partial = y == foliage_height - 1 || y == foliage_height - 2;
+                    for dx in -r..=r + i32::from(att.double_trunk) {
+                        for dz in -r..=r + i32::from(att.double_trunk) {
+                            if partial && (dx.abs() == r || dz.abs() == r) {
+                                continue;
+                            }
+                            let hole = i32::from(random.next_f32() <= *side_hole_chance);
+                            let cut = poplar_corner_cut(dx, dz, r, partial, flipped);
+                            if dx.abs() + dz.abs() <= r * 2 - (cut + hole) {
+                                let p = [center[0] + dx, center[1] + y, center[2] + dz];
+                                world.tree_place_leaf(tree, random, p);
+                            }
+                        }
+                    }
+                };
+                for (r, y) in rows {
+                    row(self, random, r, y);
+                }
+                self.poplar_branches(
+                    tree,
+                    random,
+                    [center[0], center[1] + foliage_height - 4, center[2]],
+                    radius,
+                    att.double_trunk,
+                    flipped,
+                );
+                row(self, random, radius - 1, 0);
+                row(self, random, (radius - 2).clamp(1, 2), -1);
+            }
+        }
+    }
+
+    /// A row of `DarkOakFoliagePlacer`, which alone tells the two sides of a row apart.
+    fn dark_oak_row(
+        &mut self,
+        tree: &Tree,
+        random: &mut WorldgenRandom,
+        center: [i32; 3],
+        radius: i32,
+        y: i32,
+        wide: bool,
+    ) {
+        let reach = -radius..=radius + i32::from(wide);
+        let edge = |d: i32| d == -radius || d >= radius;
+        let away = |d: i32| {
+            if wide {
+                d.abs().min((d - 1).abs())
+            } else {
+                d.abs()
+            }
+        };
+        for dx in reach.clone() {
+            for dz in reach.clone() {
+                let (ax, az) = (away(dx), away(dz));
+                let skip = match y {
+                    0 => wide && edge(dx) && edge(dz),
+                    -1 => !wide && ax == radius && az == radius,
+                    1 => ax + az > radius * 2 - 2,
+                    _ => false,
+                };
+                if !skip {
+                    let p = [center[0] + dx, center[1] + y, center[2] + dz];
+                    self.tree_place_leaf(tree, random, p);
+                }
+            }
+        }
+    }
+
+    /// `PoplarFoliagePlacer.replaceLeavesWithLog`: logs reaching from the trunk into the widest row.
+    fn poplar_branches(
+        &mut self,
+        tree: &Tree,
+        random: &mut WorldgenRandom,
+        center: [i32; 3],
+        r: i32,
+        double_trunk: bool,
+        flipped: bool,
+    ) {
+        for dx in -r..=r + i32::from(double_trunk) {
+            for dz in -r..=r + i32::from(double_trunk) {
+                let (ax, az) = (dx.abs(), dz.abs());
+                let cut = poplar_corner_cut(dx, dz, r, false, flipped);
+                if ax + az > r * 2 - (cut + 2)
+                    || !(az == 0 && r - ax >= 4 || ax == 0 && r - az >= 4)
+                {
+                    continue;
+                }
+                let p = [center[0] + dx, center[1], center[2] + dz];
+                let leaf = self.sample_provider(&tree.foliage_provider, random, p);
+                if self.block_at(p[0], p[1], p[2]) != Some(leaf) {
+                    continue;
+                }
+                let log = self.sample_provider(&tree.trunk_provider, random, p);
+                let log = set_property(log, "axis", if az == 0 { "x" } else { "z" });
+                self.set_world_block(p[0], p[1], p[2], log);
+                self.scratch.tree_leaves.push(p);
+            }
+        }
+    }
+
+    /// The hanging half of `FoliagePlacer.placeLeavesRowWithHangingLeavesBelow`: walks the rim of
+    /// the row at `center` and hangs up to two leaves under each leaf found there. `log` is the
+    /// block under the attachment, `wide` the reach towards positive x and z.
+    fn tree_hanging_leaves(
+        &mut self,
+        tree: &Tree,
+        random: &mut WorldgenRandom,
+        center: [i32; 3],
+        log: [i32; 3],
+        [wide, radius]: [i32; 2],
+        [chance, extension_chance]: [f32; 2],
+    ) {
+        // Leaves farther than this from the block under the attachment would decay.
+        const REACH: i32 = 7;
+        for (dir, side) in [
+            ([0, -1], [1, 0]),
+            ([1, 0], [0, 1]),
+            ([0, 1], [-1, 0]),
+            ([-1, 0], [0, -1]),
+        ] {
+            let out = if side[0] + side[1] > 0 { wide } else { radius };
+            for along in -radius..wide {
+                let x = center[0] + side[0] * out + dir[0] * along;
+                let z = center[2] + side[1] * out + dir[1] * along;
+                if !self.scratch.tree_leaves.contains(&[x, center[1], z]) {
+                    continue;
+                }
+                for (below, chance) in [(1, chance), (2, extension_chance)] {
+                    let p = [x, center[1] - below, z];
+                    let far = (x - log[0]).abs() + (p[1] - log[1]).abs() + (z - log[2]).abs();
+                    if far >= REACH
+                        || random.next_f32() > chance
+                        || !self.tree_place_leaf(tree, random, p)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -10486,12 +10975,13 @@ impl World<'_> {
 
     fn tree_apply_decorators(
         &mut self,
-        tree: &Tree,
+        decorators: &[TreeDecorator],
         random: &mut WorldgenRandom,
         logs: &[[i32; 3]],
+        leaves: &[[i32; 3]],
     ) {
         let vine = cached_state("minecraft:vine");
-        for dec in &tree.decorators {
+        for dec in decorators {
             match dec {
                 TreeDecorator::TrunkVine => {
                     if vine == 0 {
@@ -10507,7 +10997,7 @@ impl World<'_> {
                             if random.next_i32_bound(3) > 0 {
                                 let t = [p[0] + dx, p[1], p[2] + dz];
                                 if self.is_air(t[0], t[1], t[2]) {
-                                    self.set_world_block(
+                                    self.decorate_tree(
                                         t[0],
                                         t[1],
                                         t[2],
@@ -10518,7 +11008,104 @@ impl World<'_> {
                         }
                     }
                 }
-                TreeDecorator::LeaveVine(_prob) => {}
+                TreeDecorator::LeaveVine(probability) => {
+                    for &p in leaves {
+                        for face in [4, 5, 2, 3] {
+                            if random.next_f32() >= *probability {
+                                continue;
+                            }
+                            let state = set_property(vine, MF_DIRECTIONS[face ^ 1].0, "true");
+                            // `addHangingVine`: the first vine and up to four below it.
+                            let mut at = relative(p, face);
+                            for _ in 0..5 {
+                                if !self.is_air(at[0], at[1], at[2]) {
+                                    break;
+                                }
+                                self.decorate_tree(at[0], at[1], at[2], state);
+                                at[1] -= 1;
+                            }
+                        }
+                    }
+                }
+                TreeDecorator::AttachedToLogs {
+                    probability,
+                    provider,
+                    directions,
+                } => {
+                    let mut logs = logs.to_vec();
+                    shuffle_list(&mut logs, random);
+                    for p in logs {
+                        let pick = random.next_i32_bound(directions.len() as i32) as usize;
+                        let at = relative(p, directions[pick]);
+                        if random.next_f32() <= *probability && self.is_air(at[0], at[1], at[2]) {
+                            let state = self.sample_provider(provider, random, at);
+                            self.decorate_tree(at[0], at[1], at[2], state);
+                        }
+                    }
+                }
+                TreeDecorator::AttachedToLeaves {
+                    probability,
+                    exclusion_xz,
+                    exclusion_y,
+                    provider,
+                    required_empty,
+                    directions,
+                } => {
+                    let mut taken: Vec<[i32; 3]> = Vec::new();
+                    let mut leaves = leaves.to_vec();
+                    shuffle_list(&mut leaves, random);
+                    for p in leaves {
+                        let pick = random.next_i32_bound(directions.len() as i32) as usize;
+                        let direction = directions[pick];
+                        let at = relative(p, direction);
+                        let excluded = taken.iter().any(|t| {
+                            (t[0] - at[0]).abs() <= *exclusion_xz
+                                && (t[1] - at[1]).abs() <= *exclusion_y
+                                && (t[2] - at[2]).abs() <= *exclusion_xz
+                        });
+                        if excluded || random.next_f32() >= *probability {
+                            continue;
+                        }
+                        let step = MF_DIRECTIONS[direction].1;
+                        let empty = (1..=*required_empty).all(|n| {
+                            self.is_air(p[0] + step[0] * n, p[1] + step[1] * n, p[2] + step[2] * n)
+                        });
+                        if empty {
+                            taken.push(at);
+                            let state = self.sample_provider(provider, random, at);
+                            self.decorate_tree(at[0], at[1], at[2], state);
+                        }
+                    }
+                }
+                TreeDecorator::ShelfMushroom(probability) => {
+                    if random.next_f32() < *probability && !logs.is_empty() {
+                        self.place_shelf_mushrooms(logs, random);
+                    }
+                }
+                TreeDecorator::PaleMoss {
+                    leaves: leaf_chance,
+                    trunk,
+                    ground,
+                    patch,
+                } => {
+                    let mut shuffled = logs.to_vec();
+                    shuffle_list(&mut shuffled, random);
+                    let Some(&lowest) = shuffled.iter().min_by_key(|p| p[1]) else {
+                        continue;
+                    };
+                    if random.next_f32() < *ground
+                        && let Kind::VegetationPatch(patch) = &**patch
+                    {
+                        self.place_vegetation_patch(patch, random, relative(lowest, UP));
+                    }
+                    for (positions, chance) in [(logs, trunk), (leaves, leaf_chance)] {
+                        for &p in positions {
+                            if random.next_f32() < *chance {
+                                self.hang_pale_moss(relative(p, DOWN), random);
+                            }
+                        }
+                    }
+                }
                 TreeDecorator::Cocoa(prob) => {
                     if random.next_f32() >= *prob || logs.is_empty() {
                         continue;
@@ -10530,9 +11117,9 @@ impl World<'_> {
                     for &p in logs {
                         if p[1] - min_y <= 2 {
                             for (dx, dz, facing) in [
-                                (0, -1, "south"),
                                 (0, 1, "north"),
                                 (-1, 0, "east"),
+                                (0, -1, "south"),
                                 (1, 0, "west"),
                             ] {
                                 if random.next_f32() <= 0.25 {
@@ -10544,7 +11131,7 @@ impl World<'_> {
                                             "age",
                                             &age,
                                         );
-                                        self.set_world_block(t[0], t[1], t[2], st);
+                                        self.decorate_tree(t[0], t[1], t[2], st);
                                     }
                                 }
                             }
@@ -10556,25 +11143,19 @@ impl World<'_> {
                         continue;
                     };
                     for &r in logs.iter().filter(|p| p[1] == min_y) {
-                        for dx in -2i32..=2 {
-                            for dz in -2i32..=2 {
-                                if dx.abs() == 2 && dz.abs() == 2 {
-                                    continue;
-                                }
-                                for dy in (-3..=2).rev() {
-                                    let p = [r[0] + dx, r[1] + dy, r[2] + dz];
-                                    if self
-                                        .block_at(p[0], p[1], p[2])
-                                        .is_some_and(|s| Self::tag_has("minecraft:dirt", s))
-                                    {
-                                        let st = self.sample_provider(provider, random, p);
-                                        self.set_world_block(p[0], p[1], p[2], st);
-                                        break;
-                                    }
-                                    if !self.is_air(p[0], p[1], p[2]) && dy < 0 {
-                                        break;
-                                    }
-                                }
+                        for (dx, dz) in [(-1, -1), (2, -1), (-1, 2), (2, 2)] {
+                            self.alter_ground_circle(
+                                provider,
+                                random,
+                                [r[0] + dx, r[1], r[2] + dz],
+                            );
+                        }
+                        for _ in 0..5 {
+                            let pick = random.next_i32_bound(64);
+                            let (dx, dz) = (pick % 8, pick / 8);
+                            if dx == 0 || dx == 7 || dz == 0 || dz == 7 {
+                                let at = [r[0] - 3 + dx, r[1], r[2] - 3 + dz];
+                                self.alter_ground_circle(provider, random, at);
                             }
                         }
                     }
@@ -10599,54 +11180,183 @@ impl World<'_> {
                     let max_z = roots.iter().map(|p| p[2]).max().unwrap() + *radius;
                     for _ in 0..*tries {
                         let px = between(random, min_x, max_x);
-                        let py = between(random, min_y - *height, min_y + *height);
+                        let below = between(random, min_y - *height, min_y + *height);
                         let pz = between(random, min_z, max_z);
-                        if self.is_air(px, py, pz)
+                        let py = below + 1;
+                        let vacant = self.is_air(px, py, pz)
+                            || self.name_at(px, py, pz) == Some("minecraft:vine");
+                        if vacant
                             && self
-                                .block_at(px, py - 1, pz)
-                                .is_some_and(|s| ferrite_data::block_props::get(s).full_collision)
+                                .block_at(px, below, pz)
+                                .is_some_and(|s| ferrite_data::block_props::get(s).is_solid_render)
+                            && self.heightmap_at(HeightmapKind::MotionBlockingNoLeaves, px, pz)
+                                <= py
                         {
                             let st = self.sample_provider(provider, random, [px, py, pz]);
-                            self.set_world_block(px, py, pz, st);
+                            self.decorate_tree(px, py, pz, st);
                         }
                     }
                 }
                 TreeDecorator::Beehive(prob) => {
-                    if random.next_f32() >= *prob || logs.is_empty() {
+                    let (Some(lowest), Some(highest)) = (
+                        logs.iter().map(|p| p[1]).min(),
+                        logs.iter().map(|p| p[1]).max(),
+                    ) else {
+                        continue;
+                    };
+                    if random.next_f32() >= *prob {
                         continue;
                     }
-                    let Some(nest) = ferrite_data::blocks::default_state("minecraft:bee_nest")
+                    // `BeehiveDecorator`: right under the crown, or low on a bare trunk.
+                    let y = match leaves.first().map(|p| p[1]) {
+                        Some(leaf) => (leaf - 1).max(lowest + 1),
+                        None => (lowest + 1 + random.next_i32_bound(3)).min(highest),
+                    };
+                    let mut spots: Vec<[i32; 3]> = logs
+                        .iter()
+                        .filter(|p| p[1] == y)
+                        .flat_map(|p| {
+                            [[1, 0], [0, 1], [-1, 0]].map(|[dx, dz]| [p[0] + dx, y, p[2] + dz])
+                        })
+                        .collect();
+                    for i in (2..=spots.len()).rev() {
+                        spots.swap(i - 1, random.next_i32_bound(i as i32) as usize);
+                    }
+                    let Some(&spot) = spots
+                        .iter()
+                        .find(|p| self.is_air(p[0], y, p[2]) && self.is_air(p[0], y, p[2] + 1))
                     else {
                         continue;
                     };
-                    let log_min = logs.iter().map(|p| p[1]).min().unwrap();
-                    let target_y = log_min + 2;
-                    for &p in logs {
-                        if p[1] == target_y {
-                            let nest_pos = [p[0], p[1], p[2] + 1];
-                            if self.is_air(nest_pos[0], nest_pos[1], nest_pos[2]) {
-                                self.set_world_block(
-                                    nest_pos[0],
-                                    nest_pos[1],
-                                    nest_pos[2],
-                                    set_property(nest, "facing", "south"),
-                                );
-                                break;
-                            }
-                        }
-                    }
+                    let nest = set_property(cached_state("minecraft:bee_nest"), "facing", "south");
+                    self.decorate_tree(spot[0], y, spot[2], nest);
+                    let bees = 2 + random.next_i32_bound(2);
+                    let ticks_in_hive = (0..bees).map(|_| random.next_i32_bound(599)).collect();
+                    self.record_block_entity(
+                        spot,
+                        super::decorate::DecoratedBlockEntity::BeeNest { ticks_in_hive },
+                    );
                 }
                 TreeDecorator::CreakingHeart(prob) => {
-                    if random.next_f32() >= *prob || logs.is_empty() {
+                    if logs.is_empty() || random.next_f32() >= *prob {
                         continue;
                     }
-                    let Some(heart) =
-                        ferrite_data::blocks::default_state("minecraft:creaking_heart")
-                    else {
-                        continue;
-                    };
-                    let pick = logs[random.next_i32_bound(logs.len() as i32) as usize];
-                    self.set_world_block(pick[0], pick[1], pick[2], heart);
+                    let mut shuffled = logs.to_vec();
+                    shuffle_list(&mut shuffled, random);
+                    let enclosed = shuffled.into_iter().find(|&p| {
+                        (0..6).all(|face| {
+                            let [x, y, z] = relative(p, face);
+                            self.block_at(x, y, z)
+                                .is_some_and(|s| Self::tag_has("minecraft:logs", s))
+                        })
+                    });
+                    if let Some([x, y, z]) = enclosed {
+                        let heart = cached_state("minecraft:creaking_heart");
+                        let heart = set_property(heart, "creaking_heart_state", "dormant");
+                        self.decorate_tree(x, y, z, set_property(heart, "natural", "true"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// `AlterGroundDecorator.placeCircle`.
+    fn alter_ground_circle(
+        &mut self,
+        provider: &StateProvider,
+        random: &mut WorldgenRandom,
+        center: [i32; 3],
+    ) {
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                if dx.abs() == 2 && dz.abs() == 2 {
+                    continue;
+                }
+                for dy in (-3..=2).rev() {
+                    let p = [center[0] + dx, center[1] + dy, center[2] + dz];
+                    if let Some(state) = self.sample_provider_opt(provider, random, p) {
+                        self.decorate_tree(p[0], p[1], p[2], state);
+                        break;
+                    }
+                    if !self.is_air(p[0], p[1], p[2]) && dy < 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `PaleMossDecorator.addMossHanger`, for the block under a log or leaf.
+    fn hang_pale_moss(&mut self, start: [i32; 3], random: &mut WorldgenRandom) {
+        let [x, mut y, z] = start;
+        if !self.is_air(x, y, z) {
+            return;
+        }
+        let moss = cached_state("minecraft:pale_hanging_moss");
+        while self.is_air(x, y - 1, z) && f64::from(random.next_f32()) >= 0.5 {
+            self.decorate_tree(x, y, z, set_property(moss, "tip", "false"));
+            y -= 1;
+        }
+        self.decorate_tree(x, y, z, set_property(moss, "tip", "true"));
+    }
+
+    /// `ShelfMushroomDecorator` after its probability check, for a standing or a fallen trunk.
+    fn place_shelf_mushrooms(&mut self, logs: &[[i32; 3]], random: &mut WorldgenRandom) {
+        const CLOCKWISE: [usize; 4] = [2, 5, 3, 4];
+        let shelf = cached_state("minecraft:shelf_mushroom");
+        let is_shelf = |w: &Self, [x, y, z]: [i32; 3]| {
+            w.block_at(x, y, z)
+                .is_some_and(|s| ferrite_data::blocks::same_block(s, shelf))
+        };
+        let (first, last) = (logs[0], logs[logs.len() - 1]);
+        let fallen = first[1] == last[1];
+        let faces = if !fallen {
+            let pick = random.next_i32_bound(4) as usize;
+            [CLOCKWISE[pick], CLOCKWISE[(pick + 1) % 4]]
+        } else if first[0] != last[0] {
+            [2, 3]
+        } else {
+            [5, 4]
+        };
+        for &log in logs {
+            if !fallen && !(1..=4).contains(&(log[1] - first[1])) {
+                continue;
+            }
+            for face in faces {
+                if random.next_f32() > 0.25 {
+                    continue;
+                }
+                let at = relative(log, face);
+                let [x, y, z] = at;
+                let is_water = |w: &Self, [x, y, z]: [i32; 3]| {
+                    w.block_at(x, y, z)
+                        .is_some_and(|s| flag_bit(&state_flags().water, s))
+                };
+                let free = self
+                    .block_at(x, y, z)
+                    .is_some_and(|s| flag_bit(&state_flags().replaceable, s))
+                    && !is_water(self, at)
+                    && !CLOCKWISE.iter().any(|&f| is_water(self, relative(at, f)));
+                let crowded = if fallen {
+                    [at, log]
+                        .into_iter()
+                        .any(|p| CLOCKWISE.iter().any(|&f| is_shelf(self, relative(p, f))))
+                } else {
+                    is_shelf(self, relative(at, DOWN))
+                };
+                if !free || crowded {
+                    continue;
+                }
+                let age = random.next_i32_bound(2).to_string();
+                let state = set_property(shelf, "age", &age);
+                self.decorate_tree(
+                    x,
+                    y,
+                    z,
+                    set_property(state, "facing", MF_DIRECTIONS[face].0),
+                );
+                if !fallen {
+                    break;
                 }
             }
         }
@@ -10663,13 +11373,19 @@ impl World<'_> {
                 if xd * xd + zd * zd > r * r {
                     continue;
                 }
+                let mut placed_above = false;
                 for y in (bottom + 1..=top).rev() {
                     let pos = [x, y, z];
                     if !self.test(&disk.target, pos) {
+                        placed_above = false;
                         continue;
                     }
                     let state = self.sample_provider(&disk.provider, random, pos);
                     self.set_world_block(x, y, z, state);
+                    if !placed_above {
+                        self.mark_above_for_post_processing(pos);
+                    }
+                    placed_above = true;
                 }
             }
         }
@@ -10682,7 +11398,7 @@ impl World<'_> {
         let points_count = between(random, g.distribution_points.0, g.distribution_points.1);
         let seed = self.seed;
         let noise = Arc::clone(self.scratch.geode_noise.get_or_insert_with(|| {
-            Arc::new(ferrite_worldgen::noise::NormalNoise::new(
+            Arc::new(ferrite_worldgen::noise::NormalNoise::parity(
                 &mut LegacyRandom::new(seed),
                 -4,
                 &[1.0],
@@ -11216,9 +11932,9 @@ impl World<'_> {
     /// `LakeFeature.place`: union of 4..=7 random ellipsoids in a 16x8x16 box, boundary check
     /// against liquids above and non-solid/non-fluid below, carving to `cave_air` / `fluid`, and
     /// lining the shell with `barrier`.
-    fn place_lake(&mut self, lake: &Lake, random: &mut WorldgenRandom, pos: [i32; 3]) {
+    fn place_lake(&mut self, lake: &Lake, random: &mut WorldgenRandom, pos: [i32; 3]) -> bool {
         if pos[1] <= self.min_y + 4 {
-            return;
+            return false;
         }
         let origin = [pos[0] - 8, pos[1] - 4, pos[2] - 8];
         let mut grid = [false; 2048];
@@ -11273,19 +11989,16 @@ impl World<'_> {
                         origin[2] + z as i32,
                     ];
                     let Some(state) = self.block_at(p[0], p[1], p[2]) else {
-                        return;
+                        return false;
                     };
                     if y >= 4 && is_liquid(state) {
-                        return;
+                        return false;
                     }
-                    if y < 4
-                        && !ferrite_data::block_props::get(state).blocks_motion
-                        && state != fluid
-                    {
-                        return;
+                    if y < 4 && !crate::game::neighbors::is_solid(state) && state != fluid {
+                        return false;
                     }
                     if !self.test(&lake.can_place_feature, p) {
-                        return;
+                        return false;
                     }
                 }
             }
@@ -11306,6 +12019,9 @@ impl World<'_> {
                         continue;
                     }
                     self.set_world_block(p[0], p[1], p[2], if y >= 4 { cave_air } else { fluid });
+                    if y >= 4 {
+                        self.mark_above_for_post_processing(p);
+                    }
                 }
             }
         }
@@ -11326,15 +12042,27 @@ impl World<'_> {
                             origin[2] + z as i32,
                         ];
                         if let Some(state) = self.block_at(p[0], p[1], p[2])
-                            && ferrite_data::block_props::get(state).blocks_motion
+                            && crate::game::neighbors::is_solid(state)
                             && self.test(&lake.can_replace_with_barrier, p)
                         {
                             self.set_world_block(p[0], p[1], p[2], barrier);
+                            self.mark_above_for_post_processing(p);
                         }
                     }
                 }
             }
         }
+        if is_water_source(fluid) {
+            for x in 0..16 {
+                for z in 0..16 {
+                    let at = [origin[0] + x, origin[1] + 4, origin[2] + z];
+                    if self.freezes(at) && self.test(&lake.can_replace_with_air_or_fluid, at) {
+                        self.set_world_block(at[0], at[1], at[2], cached_state("minecraft:ice"));
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// `GeodeFeature.safeSetBlock`: not over `#features_cannot_replace`.
@@ -11357,7 +12085,7 @@ impl World<'_> {
         let dir = random.next_f32() * std::f32::consts::PI;
         let spread_xy = size as f32 / 8.0;
         let max_radius = ((size as f32 / 16.0 * 2.0 + 1.0) / 2.0).ceil() as i32;
-        let (sin, cos) = (f64::from(dir).sin(), f64::from(dir).cos());
+        let (sin, cos) = java_math::sin_cos(f64::from(dir));
         let x0 = f64::from(origin[0]) + sin * f64::from(spread_xy);
         let x1 = f64::from(origin[0]) - sin * f64::from(spread_xy);
         let z0 = f64::from(origin[2]) + cos * f64::from(spread_xy);
@@ -11545,23 +12273,6 @@ impl World<'_> {
                     while fresh != 0 {
                         let z = z_start + fresh.trailing_zeros() as i32;
                         fresh &= fresh - 1;
-                        if self.scratch.record_ore_candidates {
-                            let lx = x - self.origin.0 * 16;
-                            let lz = z - self.origin.1 * 16;
-                            let ly = y - self.min_y;
-                            if (-32..32).contains(&lx)
-                                && (-32..32).contains(&lz)
-                                && (0..512).contains(&ly)
-                            {
-                                self.scratch.ore_candidates.push(
-                                    ((lx + 32) as u32)
-                                        | (((lz + 32) as u32) << 6)
-                                        | ((ly as u32) << 12),
-                                );
-                            } else {
-                                self.scratch.ore_overflow = true;
-                            }
-                        }
                         self.try_block(ore, random, [x, y, z]);
                     }
                 }
@@ -11636,166 +12347,6 @@ impl World<'_> {
             }
             self.set_world_block(x, y, z, target.state);
             return;
-        }
-    }
-
-    /// Candidate replay for cacheable ores (no random draws, no capture/layering tracking in the
-    /// ore step): decodes the packed origin-relative candidates once and looks each target cell
-    /// up through the central block slice or the dense tile directly.
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn ore_target_state(
-        &self,
-        ore: &Ore,
-        state: u16,
-        y: i32,
-        wx: i32,
-        wz: i32,
-        discard: f32,
-        use_fast: bool,
-    ) -> Option<u16> {
-        let id = usize::from(state);
-        let valid = id < ferrite_data::blocks::STATE_COUNT;
-        if use_fast && valid {
-            let class = unsafe { *ore.fast.get_unchecked(id) };
-            if class == 0 {
-                return None;
-            }
-            if class != 0xFF {
-                return Some(ore.targets[class as usize - 1].state);
-            }
-        }
-        let (word, bit) = (id >> 6, 1u64 << (id & 63));
-        for target in &ore.targets {
-            let matched = match &target.rule {
-                Rule::TagAHeightOrTagB { a, b, lo, hi } => {
-                    let in_a = valid && (unsafe { *a.get_unchecked(word) } & bit) != 0;
-                    if in_a {
-                        y >= *lo && y <= *hi
-                    } else {
-                        valid && (unsafe { *b.get_unchecked(word) } & bit) != 0
-                    }
-                }
-                Rule::Tag(set) | Rule::Block(set) => {
-                    valid && (unsafe { *set.get_unchecked(word) } & bit) != 0
-                }
-                Rule::Height(min, max) => *min <= y && y <= *max,
-                rule => self.rule_matches_slow(rule, state, y),
-            };
-            if !matched {
-                continue;
-            }
-            if discard >= 1.0 && self.exposed_to_air(wx, y, wz) {
-                continue;
-            }
-            return Some(target.state);
-        }
-        None
-    }
-
-    fn replay_ore_candidates(&mut self, ore: &Ore, origin_chunk: (i32, i32), cached: &OreBuckets) {
-        let depth = self.depth as usize;
-        let min_y = self.min_y;
-        let chunk_base_x = self.chunk.0 * 16;
-        let chunk_base_z = self.chunk.1 * 16;
-        let discard = ore.discard;
-        let tile = self.tile;
-        let tile_row_stride = tile.map_or(0, |t| t.row_stride);
-        let use_fast = discard == 0.0 && !ore.fast.is_empty();
-        let tile_has_empty = tile.is_some_and(|t| t.has_empty);
-        for bdx in 0..4i32 {
-            for bdz in 0..4i32 {
-                let bucket = (bdx * 4 + bdz) as usize;
-                let entries = &cached.entries
-                    [cached.offsets[bucket] as usize..cached.offsets[bucket + 1] as usize];
-                if entries.is_empty() {
-                    continue;
-                }
-                let dx = bdx - 2;
-                let dz = bdz - 2;
-                // Chunk offsets of this candidate bucket relative to the target chunk.
-                let tx_chunk = origin_chunk.0 + dx;
-                let tz_chunk = origin_chunk.1 + dz;
-                let central = tx_chunk == 0 && tz_chunk == 0;
-                let tx_in = tx_chunk + 1;
-                let tz_in = tz_chunk + 1;
-                let in_tile = (tx_in as u32) < 3 && (tz_in as u32) < 3;
-                let world_base_x = chunk_base_x + tx_chunk * 16;
-                let world_base_z = chunk_base_z + tz_chunk * 16;
-                // Tile offset of the bucket's first cell at y = min_y; adding
-                // `lz * row_stride + ly * 16 + lx` addresses any candidate.
-                let (tile_bucket_base, tile_col_base) = if in_tile {
-                    (
-                        ((tx_in as usize) * 48 + (tz_in as usize) * 16) * tile_row_stride,
-                        (tx_in as usize) * 16 * 48 + (tz_in as usize) * 16,
-                    )
-                } else {
-                    (0, 0)
-                };
-                for &packed in entries {
-                    let ly = (packed >> 8) as usize;
-                    if ly >= depth {
-                        continue;
-                    }
-                    let lx = (packed & 15) as i32;
-                    let lz = ((packed >> 4) & 15) as i32;
-                    let y = min_y + ly as i32;
-                    if central {
-                        let at = ly * 256 + (lz as usize) * 16 + lx as usize;
-                        // SAFETY: central local coordinates and `ly < depth` index inside blocks.
-                        let state = unsafe { *self.blocks.get_unchecked(at) };
-                        let wx = chunk_base_x + lx;
-                        let wz = chunk_base_z + lz;
-                        if let Some(new_state) =
-                            self.ore_target_state(ore, state, y, wx, wz, discard, use_fast)
-                        {
-                            // SAFETY: same index validated above.
-                            let slot = unsafe { self.blocks.get_unchecked_mut(at) };
-                            if *slot != new_state {
-                                *slot = new_state;
-                            }
-                        }
-                        continue;
-                    }
-                    let wx = world_base_x + lx;
-                    let wz = world_base_z + lz;
-                    let mut tile_at = usize::MAX;
-                    let mut tile_state = None;
-                    if in_tile && let Some(tile) = tile {
-                        let at = tile_bucket_base
-                            + lz as usize * tile_row_stride
-                            + ly * 16
-                            + lx as usize;
-                        tile_at = at;
-                        let s = tile.value_at(at);
-                        if !tile_has_empty || s != TILE_EMPTY {
-                            tile_state = Some(s);
-                        }
-                    }
-                    let state = match tile_state {
-                        Some(s) => s,
-                        None => match self.block_at(wx, y, wz) {
-                            Some(s) => s,
-                            None => continue,
-                        },
-                    };
-                    let Some(new_state) =
-                        self.ore_target_state(ore, state, y, wx, wz, discard, use_fast)
-                    else {
-                        continue;
-                    };
-                    if tile_at != usize::MAX
-                        && let Some(tile) = tile
-                    {
-                        if tile_state != Some(new_state) {
-                            tile.set_value(tile_at, new_state);
-                            tile.note_write_col(tile_col_base + lx as usize * 48 + lz as usize, y);
-                        }
-                    } else {
-                        self.overlay.insert([wx, y, wz], new_state);
-                    }
-                }
-            }
         }
     }
 }
@@ -12012,8 +12563,7 @@ fn iceberg_signed_dist_ellipse(
 ) -> f64 {
     let dx = f64::from(x - center[0]);
     let dz = f64::from(z - center[2]);
-    let cos = angle.cos();
-    let sin = angle.sin();
+    let (sin, cos) = java_math::sin_cos(angle);
     ((dx * cos - dz * sin) / f64::from(a)).powi(2) + ((dx * sin + dz * cos) / f64::from(c)).powi(2)
         - 1.0
 }
@@ -12056,27 +12606,6 @@ fn fancy_tree_shape(total_h: i32, y: i32) -> f32 {
         0.0
     } else {
         r * 0.5
-    }
-}
-
-fn dark_oak_skip(
-    random: &mut WorldgenRandom,
-    dx: i32,
-    dy: i32,
-    dz: i32,
-    rad: i32,
-    double_trunk: bool,
-) -> bool {
-    if dy == 0 && double_trunk && (dx == -rad || dx >= rad) && (dz == -rad || dz >= rad) {
-        return true;
-    }
-    if dy == -1 && !double_trunk {
-        dx == rad && dz == rad
-    } else if dy == 1 {
-        dx + dz > rad * 2 - 2
-    } else {
-        let _ = random;
-        false
     }
 }
 
@@ -12527,17 +13056,15 @@ mod tests {
             "minecraft:packed_ice",
             "minecraft:packed_ice",
         ];
-        let none = FxSet::default();
         assert!(parsed.fits(
-            "minecraft:air",
+            "minecraft:packed_ice",
             "minecraft:air",
             "minecraft:packed_ice",
             three_sides,
-            &none
         ));
         // Three rock sides and one hole, but air below: the rock count drops.
         assert!(!parsed.fits(
-            "minecraft:air",
+            "minecraft:packed_ice",
             "minecraft:air",
             "minecraft:air",
             [
@@ -12546,15 +13073,13 @@ mod tests {
                 "minecraft:stone",
                 "minecraft:stone"
             ],
-            &none
         ));
-        // The block above must be air.
+        // The block above must be one of the valid blocks.
         assert!(!parsed.fits(
-            "minecraft:stone",
+            "minecraft:air",
             "minecraft:air",
             "minecraft:packed_ice",
             three_sides,
-            &none
         ));
     }
 
@@ -12826,6 +13351,132 @@ mod tests {
             })
             .count();
         assert!(selectors >= 2, "pointed_dripstone and sulfur_spike");
+    }
+
+    /// A cave of air between a stone floor (`y` up to 4) and a stone ceiling at `ceiling`.
+    struct CaveHost {
+        ceiling: i32,
+        stone: u16,
+        air: u16,
+    }
+
+    impl Host for CaveHost {
+        fn ocean_floor(&self, _: (i32, i32), _: i32, _: i32) -> i32 {
+            48
+        }
+        fn block(&self, _: i32, y: i32, _: i32) -> Option<u16> {
+            Some(if y > 4 && y < self.ceiling {
+                self.air
+            } else {
+                self.stone
+            })
+        }
+        fn biome(&self, _: i32, _: i32, _: i32) -> Cow<'_, str> {
+            "minecraft:dripstone_caves".into()
+        }
+    }
+
+    fn vanilla_large_dripstone() -> Option<LargeDripstone> {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let root = data.join("data/minecraft");
+        let feature = read_json(&root.join("worldgen/feature/large_dripstone.json"))?;
+        match parse_kind(&root, &feature) {
+            Some(Kind::LargeDripstone(cfg)) => Some(*cfg),
+            _ => panic!("large_dripstone parses"),
+        }
+    }
+
+    /// Every block that placing at `pos` changes, as `chunk` sees it when chunk (1, 0) decorates.
+    fn large_dripstone_blocks(
+        cfg: &LargeDripstone,
+        ceiling: i32,
+        chunk: (i32, i32),
+        pos: [i32; 3],
+        seed: u64,
+    ) -> BTreeMap<[i32; 3], u16> {
+        let host = CaveHost {
+            ceiling,
+            stone: ferrite_data::blocks::default_state("minecraft:stone").unwrap(),
+            air: ferrite_data::blocks::default_state("minecraft:air").unwrap(),
+        };
+        let mut blocks = cave_blocks(48, 4, ceiling, host.stone, host.air);
+        let before = blocks.clone();
+        let mut overlay = OverlayMap::default();
+        let mut scratch = Scratch::default();
+        let mut world = World {
+            seed,
+            chunk,
+            origin: (1, 0),
+            min_y: 0,
+            depth: 48,
+            blocks: &mut blocks,
+            host: &host,
+            frozen: None,
+            scratch: &mut scratch,
+            climates: &FxMap::default(),
+            overlay: &mut overlay,
+            tile: None,
+        };
+        world.place_large_dripstone(cfg, &mut WorldgenRandom::new(seed), pos);
+        let mut changed: BTreeMap<_, _> = overlay.iter().collect();
+        for (i, (&old, &new)) in before.iter().zip(&blocks).enumerate() {
+            if old != new {
+                let (x, y, z) = (i % 16, i / 256, i / 16 % 16);
+                let at = [chunk.0 * 16 + x as i32, y as i32, chunk.1 * 16 + z as i32];
+                changed.insert(at, new);
+            }
+        }
+        changed
+    }
+
+    #[test]
+    fn the_large_dripstone_config_parses() {
+        let Some(cfg) = vanilla_large_dripstone() else {
+            return;
+        };
+        assert_eq!(cfg.column_radius, (3, 16));
+        assert_eq!(cfg.floor_to_ceiling_search_range, 30);
+        assert_eq!(cfg.height_scale, FloatProvider::Uniform(0.4, 2.0));
+        assert_eq!(cfg.min_radius_for_wind, 4);
+        let granite = ferrite_data::blocks::default_state("minecraft:granite").unwrap();
+        assert!(state_in_bitset(&cfg.replaceable, granite));
+    }
+
+    /// The feature used to fill a cone of dripstone into any air, with nothing holding it.
+    #[test]
+    fn a_large_dripstone_needs_a_floor_and_a_ceiling() {
+        let Some(cfg) = vanilla_large_dripstone() else {
+            return;
+        };
+        for seed in 0..40 {
+            for (ceiling, y, why) in [
+                (46, 10, "ceiling out of reach"),
+                (8, 6, "cave three blocks high"),
+                (24, 2, "origin inside the floor"),
+            ] {
+                let placed = large_dripstone_blocks(&cfg, ceiling, (1, 0), [24, y, 8], seed);
+                assert!(placed.is_empty(), "{why}, seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_dripstone_grows_from_both_ends_and_agrees_across_a_chunk_border() {
+        let Some(cfg) = vanilla_large_dripstone() else {
+            return;
+        };
+        let dripstone = ferrite_data::blocks::default_state("minecraft:dripstone_block").unwrap();
+        for seed in 0..40 {
+            let own = large_dripstone_blocks(&cfg, 24, (1, 0), [16, 12, 8], seed);
+            let replayed = large_dripstone_blocks(&cfg, 24, (0, 0), [16, 12, 8], seed);
+            assert_eq!(own, replayed, "seed {seed}");
+            assert!(own.values().all(|&state| state == dripstone));
+            // Only the cave is filled, never its stone.
+            assert!(own.keys().all(|at| (5..24).contains(&at[1])), "seed {seed}");
+            for (y, end) in [(5, "stalagmite"), (23, "stalactite")] {
+                assert!(own.keys().any(|at| at[1] == y), "no {end}, seed {seed}");
+            }
+        }
     }
 
     /// A dungeon on a chunk border is placed by the chunk it starts in and replayed by its
@@ -13177,25 +13828,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn neighbour_decorations_replay_column_by_column_like_vanilla() {
-        let order: Vec<_> = replay_order((1, 1)).collect();
-        assert_eq!(
-            order,
-            [
-                (0, 0),
-                (0, 1),
-                (0, 2),
-                (1, 0),
-                (1, 1),
-                (1, 2),
-                (2, 0),
-                (2, 1),
-                (2, 2)
-            ]
-        );
     }
 
     #[test]
@@ -13644,6 +14276,216 @@ mod tests {
         }
     }
 
+    /// Runs `body` in an empty chunk whose ground (grass) ends below y 10.
+    fn on_flat_ground<T>(
+        seed: u64,
+        body: impl FnOnce(&mut World<'_>, &mut WorldgenRandom) -> T,
+    ) -> T {
+        let air = ferrite_data::blocks::default_state("minecraft:air").unwrap();
+        let grass = ferrite_data::blocks::default_state("minecraft:grass_block").unwrap();
+        let mut blocks = vec![air; 48 * 256];
+        blocks[9 * 256..10 * 256].fill(grass);
+        // Above the whole chunk the host is air as well, so trees may reach over its border.
+        let host = CaveHost {
+            ceiling: i32::MAX,
+            stone: grass,
+            air,
+        };
+        let mut scratch = Scratch::default();
+        let mut world = World {
+            seed,
+            chunk: (0, 0),
+            origin: (0, 0),
+            min_y: 0,
+            depth: 48,
+            blocks: &mut blocks,
+            host: &host,
+            frozen: None,
+            scratch: &mut scratch,
+            climates: &FxMap::default(),
+            overlay: &mut OverlayMap::default(),
+            tile: None,
+        };
+        body(&mut world, &mut WorldgenRandom::new(seed))
+    }
+
+    /// Only the plain water block freezes, not a plant or a bubble column in the water.
+    #[test]
+    fn only_water_blocks_freeze() {
+        on_flat_ground(1, |world, _| {
+            let cold = BiomeClimate {
+                temperature: -1.0,
+                has_precipitation: true,
+                frozen_ocean: false,
+            };
+            for (x, name, freezes) in [
+                (1, "minecraft:water", true),
+                (2, "minecraft:kelp", false),
+                (3, "minecraft:bubble_column", false),
+                (4, "minecraft:seagrass", false),
+            ] {
+                world.set_world_block(x, 9, 1, ferrite_data::blocks::default_state(name).unwrap());
+                assert_eq!(world.freezes_in(cold, [x, 9, 1]), freezes, "{name}");
+            }
+        });
+    }
+
+    /// Mushrooms look at the light again when their chunk is complete, other plants do not.
+    #[test]
+    fn placed_mushrooms_are_marked_for_post_processing() {
+        let id = |name: &str| ferrite_data::blocks::default_state(name).unwrap();
+        let tile: &Tile = Box::leak(Box::new(Tile::new((0, 0), 0, 48)));
+        on_flat_ground(1, |world, random| {
+            world.tile = Some(tile);
+            for (x, name) in [
+                (3, "minecraft:brown_mushroom"),
+                (5, "minecraft:short_grass"),
+            ] {
+                let provider = StateProvider::Simple(id(name));
+                assert!(
+                    world.place_simple_block(&provider, random, [x, 10, 3]),
+                    "{name}"
+                );
+            }
+        });
+        assert_eq!(tile.take_marked(), [[3, 10, 3]]);
+        assert!(tile.take_marked().is_empty());
+    }
+
+    /// Two suspicious sands per desert well, each with the loot of its place.
+    #[test]
+    fn a_desert_well_hides_two_finds() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let root = data.join("data/minecraft");
+        let Some(json) = read_json(&root.join("worldgen/feature/desert_well.json")) else {
+            return;
+        };
+        let kind = parse_kind(&root, &json).unwrap();
+        for seed in 0..5 {
+            on_flat_ground(seed, |world, random| {
+                world.run_modifiers(&[], &kind, BiomeFilter::default(), random, 0, [8, 9, 8]);
+                let found = world.scratch.block_entities.clone();
+                assert_eq!(found.len(), 2);
+                for (pos, entity) in found {
+                    let super::super::decorate::DecoratedBlockEntity::Suspicious {
+                        loot_table,
+                        seed,
+                    } = entity
+                    else {
+                        panic!("only the sand has a block entity");
+                    };
+                    let state = world.block_at(pos[0], pos[1], pos[2]).unwrap();
+                    assert!(is_block(state, "minecraft:suspicious_sand"));
+                    assert_eq!(loot_table, "minecraft:archaeology/desert_well");
+                    let place = get_seed(pos[0], pos[1], pos[2]) as i64;
+                    assert_eq!(seed, Legacy::new(place).next_long());
+                }
+            });
+        }
+    }
+
+    fn vanilla_tree(name: &str) -> Option<Box<Tree>> {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let root = data.join("data/minecraft");
+        let json = read_json(&root.join(format!("worldgen/feature/{name}.json")))?;
+        match parse_kind(&root, &json) {
+            Some(Kind::Tree(tree)) => Some(tree),
+            _ => panic!("{name} is a tree"),
+        }
+    }
+
+    /// Tall fancy oaks grew two or three leaf clusters per level and reported none of their logs,
+    /// so they were twice as bushy as vanilla's and never carried a bee nest or leaf litter.
+    #[test]
+    fn fancy_oaks_have_one_cluster_per_level_and_report_their_logs() {
+        let Some(tree) = vanilla_tree("fancy_oak") else {
+            return;
+        };
+        for seed in 0..40 {
+            let height = 14;
+            let (clusters, logs) = on_flat_ground(seed, |world, random| {
+                let out = world.tree_place_trunk(&tree, random, height, [8, 10, 8]);
+                (out, world.scratch.tree_trunk.clone())
+            });
+            // Levels `0.3 * 16 ..= 11` plus the crown.
+            assert!(clusters.len() <= 8, "{} clusters", clusters.len());
+            assert!(logs.contains(&[8, 10, 8]), "the trunk is reported");
+        }
+    }
+
+    /// Cherry crowns were one block too wide and two layers too high.
+    #[test]
+    fn a_cherry_crown_has_vanillas_rows() {
+        let Some(tree) = vanilla_tree("cherry") else {
+            return;
+        };
+        for seed in 0..40 {
+            let leaves = on_flat_ground(seed, |world, random| {
+                let crown = FoliageAttachment {
+                    pos: [8, 30, 8],
+                    radius_offset: 0,
+                    double_trunk: false,
+                };
+                world.tree_place_foliage(&tree, random, 8, &crown, 5, 4, 0);
+                world.scratch.tree_leaves.clone()
+            });
+            let row = |y: i32| leaves.iter().filter(|p| p[1] == 30 + y).count();
+            assert!((5..=9).contains(&row(2)), "top row {}", row(2));
+            assert!((21..=25).contains(&row(1)), "second row {}", row(1));
+            assert_eq!(row(3), 0);
+            // Two leaves can hang below the lowest row, but no farther than six from the trunk.
+            assert_eq!(row(-5), 0);
+            assert!(leaves.iter().all(|p| {
+                let (dx, dz) = ((p[0] - 8).abs(), (p[2] - 8).abs());
+                dx.max(dz) <= 3 && dx + dz < 6
+            }));
+            assert!((100..=175).contains(&leaves.len()), "{}", leaves.len());
+        }
+    }
+
+    #[test]
+    fn a_bee_tree_carries_a_nest_with_bees() {
+        let Some(tree) = vanilla_tree("fancy_oak_bees") else {
+            return;
+        };
+        let nest = set_property(
+            ferrite_data::blocks::default_state("minecraft:bee_nest").unwrap(),
+            "facing",
+            "south",
+        );
+        let mut nests = 0;
+        for seed in 0..20 {
+            let before = nests;
+            let lowest_leaf = on_flat_ground(seed, |world, random| {
+                world.place_tree(&tree, random, [8, 10, 8]);
+                for (pos, entity) in world.scratch.block_entities.clone() {
+                    let super::super::decorate::DecoratedBlockEntity::BeeNest { ticks_in_hive } =
+                        entity
+                    else {
+                        panic!("only the nest has a block entity");
+                    };
+                    assert_eq!(world.block_at(pos[0], pos[1], pos[2]), Some(nest));
+                    assert!((2..=3).contains(&ticks_in_hive.len()));
+                    nests += 1;
+                }
+                world
+                    .scratch
+                    .tree_leaves
+                    .iter()
+                    .map(|p| p[1])
+                    .min()
+                    .unwrap()
+            });
+            // The crown of a small tree reaches down to the second log and may leave no room.
+            let found = nests - before;
+            assert!(
+                found == 1 || found == 0 && lowest_leaf <= 11,
+                "seed {seed}, lowest leaf at {lowest_leaf}, {found} nests"
+            );
+        }
+        assert!(nests > 0);
+    }
+
     /// A `pile_hay` placed at a flat ground makes a hay mound: only on air above a sturdy top
     /// face, one or two blocks thick, deterministic for a given random.
     #[test]
@@ -13922,6 +14764,13 @@ mod tests {
             ],
         )
         .unwrap();
+        let patch = SculkPatch {
+            charge_count: 10,
+            amount_per_charge: 32,
+            spread_attempts: 64,
+            growth_rounds: 0,
+            spread_rounds: 1,
+        };
         let min_y = 0;
         let height = 16;
         let mut blocks = vec![air; 16 * 16 * height as usize];
@@ -13966,7 +14815,7 @@ mod tests {
                 tile: None,
             };
             // Floating air at y=10 cannot spread (no solid neighbor).
-            world.place_sculk_patch(10, 32, 64, 1, 1, 0.5, (1, 2), &mut rng, [8, 10, 8]);
+            world.place_sculk_patch(&patch, &mut rng, [8, 10, 8]);
         }
         assert!(
             !blocks.contains(&sculk),
@@ -13989,12 +14838,26 @@ mod tests {
                 overlay: &mut overlay,
                 tile: None,
             };
-            world.place_sculk_patch(10, 32, 64, 1, 1, 0.5, (2, 2), &mut rng, [8, 6, 8]);
+            world.place_sculk_patch(&patch, &mut rng, [8, 6, 8]);
         }
         assert!(blocks.contains(&sculk), "sculk_patch must place sculk");
+        // Sensors and one shrieker for ten of them grow on the sculk, away from the origin.
+        let (mut shriekers, mut sensors) = (0, 0);
+        for seed in 0..200 {
+            on_flat_ground(seed, |world, random| {
+                world.blocks[..10 * 256].fill(deepslate);
+                for _ in 0..5 {
+                    world.place_sculk_patch(&patch, random, [8, 10, 8]);
+                }
+                for &state in &world.blocks[10 * 256..] {
+                    shriekers += usize::from(state == shrieker);
+                    sensors += usize::from(is_block(state, "minecraft:sculk_sensor"));
+                }
+            });
+        }
         assert!(
-            blocks.contains(&shrieker),
-            "sculk_patch with growth_rounds/extra_rare_growths must place sculk_shrieker[can_summon=true]"
+            shriekers > 0 && sensors > shriekers,
+            "{sensors} {shriekers}"
         );
     }
 }

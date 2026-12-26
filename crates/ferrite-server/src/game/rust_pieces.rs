@@ -3,10 +3,36 @@
 //! `NetherFossilPieces`, `RuinedPortalStructure` and `StructureTemplate.getBoundingBox`.
 
 use super::fortress::Legacy;
+use super::template_place::Site;
 use super::{Arc, Dimension, HashMap, RustGenerator};
+use ferrite_math::Direction;
+
+/// The piece class of a template piece, with what only that class has.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum PieceKind {
+    #[default]
+    NetherFossil,
+    RuinedPortal,
+    Shipwreck {
+        beached: bool,
+    },
+    Igloo,
+    OceanRuin {
+        warm: bool,
+        large: bool,
+        integrity: f32,
+    },
+    Mansion,
+    EndCity {
+        /// Whether the air of the template replaces what stood there.
+        overwrite: bool,
+    },
+}
 
 /// A placed NBT template piece of a non-jigsaw vanilla structure.
+#[derive(Default)]
 pub(super) struct TemplatePiece {
+    pub(super) kind: PieceKind,
     pub(super) location: String,
     pub(super) origin: [i32; 3],
     pub(super) rotation: u8,
@@ -14,15 +40,14 @@ pub(super) struct TemplatePiece {
     pub(super) mirror: u8,
     pub(super) pivot: [i32; 2],
     pub(super) bounds: [i32; 6],
-    /// When `true`, `origin[1]` is pre-placement `90` and should be projected to terrain/ocean floor.
-    pub(super) snap_to_surface: bool,
     pub(super) ocean_floor: bool,
+    /// Placement is `on_land_surface` or `on_ocean_floor`: the portal's netherrack follows the
+    /// terrain. The other placements keep it at the portal's floor.
+    pub(super) follows_surface: bool,
     /// `RuinedPortalPiece` mossiness, fed to the `BlockAgeProcessor` equivalent.
     pub(super) mossiness: f32,
     /// `RuinedPortalPiece` air pocket: when false, template air is ignored.
     pub(super) air_pocket: bool,
-    /// Only ruined portals run the rule and block-age processor chain.
-    pub(super) ruined_portal: bool,
     /// `RuinedPortalPiece` overgrown property (jungle/swamp setups).
     pub(super) overgrown: bool,
     /// `RuinedPortalPiece` cold property (coldEnoughToSnow when `can_be_cold` is set).
@@ -31,11 +56,22 @@ pub(super) struct TemplatePiece {
     pub(super) vines: bool,
     /// `RuinedPortalPiece` blackstone property (`ruined_portal_nether`).
     pub(super) replace_with_blackstone: bool,
-    /// Placement is `in_nether` (suppresses random lava -> magma_block conversion).
+    /// Placement is `in_nether`: netherrack spreads over lava too.
     pub(super) in_nether: bool,
-    /// Position of the structure id among `surface_structures` (registry order), for the
-    /// feature-seeded post-process random.
-    pub(super) feature_index: i64,
+}
+
+impl TemplatePiece {
+    /// Whether the piece's box reaches a chunk.
+    pub(super) fn touches(&self, (x, z): (i32, i32)) -> bool {
+        let [x0, _, z0, x1, _, z1] = self.bounds;
+        (x0 >> 4..=x1 >> 4).contains(&x) && (z0 >> 4..=z1 >> 4).contains(&z)
+    }
+
+    /// The chunks the piece's box reaches.
+    pub(super) fn chunks(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        let [x0, _, z0, x1, _, z1] = self.bounds;
+        (z0 >> 4..=z1 >> 4).flat_map(move |z| (x0 >> 4..=x1 >> 4).map(move |x| (x, z)))
+    }
 }
 
 /// Whether a template block is a block entity vanilla treats as a `RandomizableContainer`.
@@ -44,8 +80,16 @@ pub(super) fn is_randomizable_container(state: u16) -> bool {
         let name = name.strip_prefix("minecraft:").unwrap_or(name);
         matches!(
             name,
-            "chest" | "trapped_chest" | "barrel" | "dispenser" | "dropper" | "hopper"
+            "chest"
+                | "trapped_chest"
+                | "barrel"
+                | "dispenser"
+                | "dropper"
+                | "hopper"
+                | "crafter"
+                | "decorated_pot"
         ) || name.ends_with("shulker_box")
+            || name.ends_with("copper_chest")
     })
 }
 
@@ -224,17 +268,8 @@ impl RustGenerator {
             mirror: 0,
             pivot: [0, 0],
             bounds,
-            snap_to_surface: false,
-            ocean_floor: false,
-            mossiness: 0.0,
-            air_pocket: false,
-            ruined_portal: false,
-            overgrown: false,
-            cold: false,
-            vines: false,
-            replace_with_blackstone: false,
-            in_nether: false,
-            feature_index: 0,
+            kind: PieceKind::NetherFossil,
+            ..TemplatePiece::default()
         })
     }
 
@@ -394,32 +429,25 @@ impl RustGenerator {
                 origin[1],
             );
         Some(TemplatePiece {
+            kind: PieceKind::RuinedPortal,
             location: template,
             origin,
             rotation,
             mirror,
             pivot,
             bounds,
-            snap_to_surface: false,
             ocean_floor,
+            follows_surface: matches!(
+                setup.placement.as_str(),
+                "on_land_surface" | "on_ocean_floor"
+            ),
             mossiness: setup.mossiness,
             air_pocket,
-            ruined_portal: true,
             overgrown: setup.overgrown,
             cold,
             vines: setup.vines,
             replace_with_blackstone: setup.replace_with_blackstone,
             in_nether,
-            feature_index: match short {
-                "ruined_portal" => 28,
-                "ruined_portal_desert" => 29,
-                "ruined_portal_jungle" => 30,
-                "ruined_portal_mountain" => 31,
-                "ruined_portal_nether" => 32,
-                "ruined_portal_ocean" => 33,
-                "ruined_portal_swamp" => 34,
-                _ => 28,
-            },
         })
     }
 
@@ -649,27 +677,24 @@ impl RustGenerator {
             let index = random.next_int(8);
             vec![format!("underwater_ruin/warm_{}", index + 1)]
         };
-        for name in names {
+        // The cracked and mossy variants of a cold ruin are more ruined.
+        let intact = if large { 0.9 } else { 0.8 };
+        for (name, integrity) in names.into_iter().zip([intact, 0.7, 0.5]) {
             let size = self.assembly.template_size(&name)?;
             let bounds = template_box(size, position, rotation, 0, [0, 0]);
             pieces.push(TemplatePiece {
+                kind: PieceKind::OceanRuin {
+                    warm: !cold,
+                    large,
+                    integrity,
+                },
                 location: name,
                 origin: position,
                 rotation,
                 mirror: 0,
                 pivot: [0, 0],
                 bounds,
-                snap_to_surface: true,
-                ocean_floor: true,
-                mossiness: 0.0,
-                air_pocket: false,
-                ruined_portal: false,
-                overgrown: false,
-                cold: false,
-                vines: false,
-                replace_with_blackstone: false,
-                in_nether: false,
-                feature_index: 0,
+                ..TemplatePiece::default()
             });
         }
         Some(())
@@ -732,17 +757,8 @@ impl RustGenerator {
             mirror: 0,
             pivot: [4, 15],
             bounds,
-            snap_to_surface: true,
-            ocean_floor: !beached,
-            mossiness: 0.0,
-            air_pocket: false,
-            ruined_portal: false,
-            overgrown: false,
-            cold: false,
-            vines: false,
-            replace_with_blackstone: false,
-            in_nether: false,
-            feature_index: 0,
+            kind: PieceKind::Shipwreck { beached },
+            ..TemplatePiece::default()
         })
     }
 
@@ -772,17 +788,8 @@ impl RustGenerator {
                 mirror: 0,
                 pivot,
                 bounds,
-                snap_to_surface: true,
-                ocean_floor: false,
-                mossiness: 0.0,
-                air_pocket: false,
-                ruined_portal: false,
-                overgrown: false,
-                cold: false,
-                vines: false,
-                replace_with_blackstone: false,
-                in_nether: false,
-                feature_index: 0,
+                kind: PieceKind::Igloo,
+                ..TemplatePiece::default()
             })
         };
         let mut pieces = Vec::new();
@@ -908,89 +915,55 @@ pub(super) fn age_block(state: u16, mossiness: f32, x: i32, y: i32, z: i32) -> u
     }
 }
 
-/// `RuinedPortalPiece`'s `RuleProcessor` + optional `blackstone` swap for nether portals:
-/// gold gone 30%, lava to magma (unless `in_nether`), netherrack to magma 7% when not `cold`.
-#[cfg(test)]
-pub(super) fn apply_rules(state: u16, ocean_floor: bool, x: i32, y: i32, z: i32) -> u16 {
-    apply_rules_with(state, ocean_floor, false, false, false, x, y, z)
-}
-
-/// Full parameterised `RuinedPortalPiece` processor respecting `cold`, `replace_with_blackstone`,
-/// and `in_nether`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn apply_rules_with(
-    state: u16,
-    ocean_floor: bool,
-    cold: bool,
-    replace_with_blackstone: bool,
-    in_nether: bool,
-    x: i32,
-    y: i32,
-    z: i32,
-) -> u16 {
+/// The `RuleProcessor` of a ruined portal: gold is gone at 30%, lava becomes magma or netherrack,
+/// netherrack becomes magma at 7% where it is not cold.
+pub(super) fn portal_rules(state: u16, piece: &TemplatePiece, [x, y, z]: [i32; 3]) -> u16 {
     use ferrite_worldgen::random::{LegacyRandom, get_seed};
 
+    let default = |target: &str| ferrite_data::blocks::default_state(target).unwrap_or(state);
+    let chance = |probability: f32| {
+        let mut random = LegacyRandom::new(get_seed(x, y, z));
+        (random.next(24) as f32 / (1u32 << 24) as f32) < probability
+    };
+    match ferrite_data::blocks::state(state).map_or("", |(name, _)| name) {
+        "minecraft:gold_block" if chance(0.3) => default("minecraft:air"),
+        "minecraft:lava" if piece.ocean_floor => default("minecraft:magma_block"),
+        "minecraft:lava" if piece.cold => default("minecraft:netherrack"),
+        "minecraft:lava" if chance(0.2) => default("minecraft:magma_block"),
+        "minecraft:netherrack" if !piece.cold && chance(0.07) => default("minecraft:magma_block"),
+        _ => state,
+    }
+}
+
+/// `BlackstoneReplaceProcessor`: stairs keep their facing and half, slabs their type.
+pub(super) fn blackstone(state: u16) -> u16 {
     let Some((name, props)) = ferrite_data::blocks::state(state) else {
         return state;
     };
-    let short = name.strip_prefix("minecraft:").unwrap_or(name);
-    let default = |target: &str| ferrite_data::blocks::default_state(target).unwrap_or(state);
-    let mut state_after_blackstone = state;
-    let mut effective_short = short;
-    if replace_with_blackstone {
-        let replacement = match short {
-            "stone" | "cobblestone" => Some("minecraft:blackstone"),
-            "stone_bricks" | "mossy_stone_bricks" | "cracked_stone_bricks" => {
-                Some("minecraft:polished_blackstone_bricks")
-            }
-            "chiseled_stone_bricks" => Some("minecraft:chiseled_polished_blackstone"),
-            "stone_brick_stairs" => Some("minecraft:polished_blackstone_brick_stairs"),
-            "stone_brick_slab" | "mossy_stone_brick_slab" => {
-                Some("minecraft:polished_blackstone_brick_slab")
-            }
-            "stone_slab" | "smooth_stone_slab" => Some("minecraft:blackstone_slab"),
-            "stone_brick_wall" | "mossy_stone_brick_wall" => {
-                Some("minecraft:polished_blackstone_brick_wall")
-            }
-            "iron_bars" => Some("minecraft:gilded_blackstone"),
-            _ => None,
-        };
-        if let Some(target) = replacement {
-            state_after_blackstone = if props.is_empty() || target == "minecraft:gilded_blackstone"
-            {
-                default(target)
-            } else {
-                ferrite_data::blocks::state_id(target, props).unwrap_or_else(|| default(target))
-            };
-            effective_short = target.strip_prefix("minecraft:").unwrap_or(target);
-        }
-    }
-    let mut random = LegacyRandom::new(get_seed(x, y, z));
-    let mut next_float = || random.next(24) as f32 / (1u32 << 24) as f32;
-    match effective_short {
-        "gold_block" => {
-            if next_float() < 0.3 {
-                default("minecraft:air")
-            } else {
-                state_after_blackstone
-            }
-        }
-        "lava" => {
-            if !in_nether && (ocean_floor || next_float() < 0.2) {
-                default("minecraft:magma_block")
-            } else {
-                state_after_blackstone
-            }
-        }
-        "netherrack" => {
-            if !cold && next_float() < 0.07 {
-                default("minecraft:magma_block")
-            } else {
-                state_after_blackstone
-            }
-        }
-        _ => state_after_blackstone,
-    }
+    let target = match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "cobblestone" | "mossy_cobblestone" => "blackstone",
+        "stone" => "polished_blackstone",
+        "stone_bricks" | "mossy_stone_bricks" => "polished_blackstone_bricks",
+        "cobblestone_stairs" | "mossy_cobblestone_stairs" => "blackstone_stairs",
+        "stone_stairs" => "polished_blackstone_stairs",
+        "stone_brick_stairs" | "mossy_stone_brick_stairs" => "polished_blackstone_brick_stairs",
+        "cobblestone_slab" | "mossy_cobblestone_slab" => "blackstone_slab",
+        "smooth_stone_slab" | "stone_slab" => "polished_blackstone_slab",
+        "stone_brick_slab" | "mossy_stone_brick_slab" => "polished_blackstone_brick_slab",
+        "stone_brick_wall" | "mossy_stone_brick_wall" => "polished_blackstone_brick_wall",
+        "cobblestone_wall" | "mossy_cobblestone_wall" => "blackstone_wall",
+        "chiseled_stone_bricks" => "chiseled_polished_blackstone",
+        "cracked_stone_bricks" => "cracked_polished_blackstone_bricks",
+        "iron_bars" => "iron_chain",
+        _ => return state,
+    };
+    let default = ferrite_data::blocks::default_state(target).unwrap_or(state);
+    props
+        .iter()
+        .filter(|(key, _)| matches!(*key, "facing" | "half" | "type"))
+        .fold(default, |state, &(key, value)| {
+            super::ore_features::set_property(state, key, value)
+        })
 }
 
 fn is_cold_portal_biome(biome: &str, y: i32) -> bool {
@@ -1031,154 +1004,81 @@ pub(super) fn portal_centre_chunk(piece: &TemplatePiece) -> (i32, i32) {
     )
 }
 
-/// `RuinedPortalPiece.postProcess`: `spreadNetherrack` and
-/// `addNetherrackDripColumnsBelowPortal`, run after the template placement with the chunk's
-/// feature-seeded `WorldgenRandom` (surface-structures step, registry index). Cells outside the
-/// chunk being generated still consume their draws so the stream stays aligned. Vanilla's
-/// `WorldGenRegion` writes them into the neighbouring chunk (the write radius of `FEATURES` is
-/// one), so they are returned in `spill` for the neighbour to apply.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn spread_ruined_portal<F, G>(
+/// `RuinedPortalPiece.postProcess` after the template stands: `spreadNetherrack`,
+/// `addNetherrackDripColumnsBelowPortal`, vines and leaves, on the random the template drew its loot
+/// seeds from. `surface` is `getSurfaceY`.
+pub(super) fn spread_ruined_portal(
     piece: &TemplatePiece,
-    blocks: &mut [u16],
-    floors: &[i32; 256],
-    min_y: i32,
-    height_blocks: usize,
-    base_x: i32,
-    base_z: i32,
-    world_seed: u64,
-    cx: i32,
-    cz: i32,
-    loot_containers: usize,
-    base_surface: F,
-    neighbour_block: G,
-    spill: &mut Vec<([i32; 3], u16)>,
-) where
-    F: Fn(i32, i32) -> i32,
-    G: Fn(i32, i32, i32) -> Option<u16>,
-{
-    use super::ore_features::decoration_random;
-
-    let [x0, y0, z0, x1, _y1, z1] = piece.bounds;
+    site: &mut Site<'_>,
+    random: &mut super::ore_features::WorldgenRandom,
+    surface: impl Fn(i32, i32) -> i32,
+) {
+    type Random = super::ore_features::WorldgenRandom;
+    let [x0, y0, z0, x1, y1, z1] = piece.bounds;
     // `BoundingBox.getCenter()` is `min + span / 2`: one block above the midpoint of the corners
     // when the span is even.
     let center_x = x0 + (x1 - x0 + 1) / 2;
     let center_z = z0 + (z1 - z0 + 1) / 2;
     let average_width = ((x1 - x0 + 1) + (z1 - z0 + 1)) / 2;
-    let mut random = decoration_random(world_seed, cx, cz, piece.feature_index, 4);
-    // `StructureTemplate.placeInWorld` runs first on the same random and draws a `LootTableSeed`
-    // long for every placed block entity that is a `RandomizableContainer`.
-    for _ in 0..loot_containers {
-        random.next_i64();
-    }
     let distance_adjustment = random.next_i32_bound((8 - average_width / 2).max(1));
 
+    let is_air = |state| ferrite_data::block_props::get(state).is_air;
     let default = |name: &str| ferrite_data::blocks::default_state(name).unwrap_or(0);
     let air = default("minecraft:air");
     let netherrack = default("minecraft:netherrack");
     let magma = default("minecraft:magma_block");
-    let leaves = default("minecraft:jungle_leaves");
+    let vine = default("minecraft:vine");
+    let leaves = ferrite_data::blocks::state_id(
+        "minecraft:jungle_leaves",
+        &[
+            ("distance", "7"),
+            ("persistent", "true"),
+            ("waterlogged", "false"),
+        ],
+    )
+    .unwrap_or(air);
 
-    let index_of = |x: i32, y: i32, z: i32| -> Option<usize> {
-        if x < base_x
-            || x >= base_x + 16
-            || z < base_z
-            || z >= base_z + 16
-            || y < min_y
-            || y >= min_y + height_blocks as i32
-        {
-            return None;
-        }
-        Some(((y - min_y) as usize) * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize))
-    };
-    // Cells written beyond the chunk: later cells of the same spread read them back.
-    let outside: std::cell::RefCell<HashMap<[i32; 3], u16>> =
-        std::cell::RefCell::new(HashMap::new());
-    let get = |blocks: &[u16], x: i32, y: i32, z: i32| -> u16 {
-        match index_of(x, y, z) {
-            Some(i) => blocks[i],
-            None => outside
-                .borrow()
-                .get(&[x, y, z])
-                .copied()
-                .or_else(|| neighbour_block(x, y, z))
-                .unwrap_or(air),
-        }
-    };
-    let set = |blocks: &mut [u16], x: i32, y: i32, z: i32, state: u16| {
-        if let Some(i) = index_of(x, y, z) {
-            blocks[i] = state;
-        } else if y >= min_y && y < min_y + height_blocks as i32 {
-            outside.borrow_mut().insert([x, y, z], state);
-        }
-    };
     let can_replace = |state: u16| -> bool {
         let Some((name, _)) = ferrite_data::blocks::state(state) else {
             return false;
         };
         let name = name.strip_prefix("minecraft:").unwrap_or(name);
-        !matches!(
-            name,
-            "air"
-                | "obsidian"
-                | "lava"
-                | "bedrock"
-                | "spawner"
-                | "chest"
-                | "end_portal_frame"
-                | "reinforced_deepslate"
-                | "trial_spawner"
-                | "vault"
-        )
+        (piece.in_nether || name != "lava")
+            && !matches!(
+                name,
+                "air"
+                    | "obsidian"
+                    | "bedrock"
+                    | "spawner"
+                    | "chest"
+                    | "end_portal_frame"
+                    | "reinforced_deepslate"
+                    | "trial_spawner"
+                    | "vault"
+            )
     };
-    // Outside the chunk vanilla's `WorldGenRegion` reads the neighbour's blocks; the state is
-    // never written here (that chunk places its own cells) but the draw depends on it.
-    let replaceable = |blocks: &[u16], x: i32, y: i32, z: i32| -> bool {
-        if index_of(x, y, z).is_some() {
-            can_replace(get(blocks, x, y, z))
-        } else if y >= min_y && y < min_y + height_blocks as i32 {
-            outside
-                .borrow()
-                .get(&[x, y, z])
-                .copied()
-                .or_else(|| neighbour_block(x, y, z))
-                .is_none_or(can_replace)
-        } else {
-            false
+    let place = |site: &mut Site<'_>, random: &mut Random, pos: [i32; 3]| {
+        if can_replace(site.get(pos)) {
+            let hot = !piece.cold && random.next_f32() < 0.07;
+            site.set(pos, if hot { magma } else { netherrack });
         }
     };
-    let place = |blocks: &mut [u16],
-                 random: &mut super::ore_features::WorldgenRandom,
-                 x: i32,
-                 y: i32,
-                 z: i32| {
-        if replaceable(blocks, x, y, z) {
-            let state = if !piece.cold && random.next_f32() < 0.07 {
-                magma
-            } else {
-                netherrack
-            };
-            set(blocks, x, y, z, state);
-        }
-    };
-    let drip = |blocks: &mut [u16],
-                random: &mut super::ore_features::WorldgenRandom,
-                x: i32,
-                mut y: i32,
-                z: i32| {
-        place(blocks, random, x, y, z);
+    let drip = |site: &mut Site<'_>, random: &mut Random, [x, mut y, z]: [i32; 3]| {
+        place(site, random, [x, y, z]);
         let mut cap = 8;
         while cap > 0 && random.next_f32() < 0.5 {
             cap -= 1;
             y -= 1;
-            place(blocks, random, x, y, z);
+            place(site, random, [x, y, z]);
         }
     };
-    let surface = |x: i32, z: i32| -> i32 {
-        if x >= base_x && x < base_x + 16 && z >= base_z && z < base_z + 16 {
-            floors[((z & 15) * 16 + (x & 15)) as usize] - 1
-        } else {
-            base_surface(x, z)
+    // `maybeAddLeavesAbove`.
+    let leaves_above = |site: &mut Site<'_>, random: &mut Random, [x, y, z]: [i32; 3]| {
+        if random.next_f32() < 0.5
+            && site.get([x, y, z]) == netherrack
+            && is_air(site.get([x, y + 1, z]))
+        {
+            site.set([x, y + 1, z], leaves);
         }
     };
 
@@ -1195,89 +1095,59 @@ pub(super) fn spread_ruined_portal<F, G>(
             if random.next_f64() >= f64::from(PROBABILITY[adjusted as usize]) {
                 continue;
             }
-            let y = surface(x, z);
-            let in_range = (y - y0).abs() <= 3;
-            let can = replaceable(blocks, x, y, z);
-            if !in_range || !can {
+            let ground = surface(x, z);
+            let y = if piece.follows_surface {
+                ground
+            } else {
+                y0.min(ground)
+            };
+            if (y - y0).abs() > 3 || !can_replace(site.get([x, y, z])) {
                 continue;
             }
-            place(blocks, &mut random, x, y, z);
+            place(site, random, [x, y, z]);
             if piece.overgrown {
-                let leaf = random.next_f32() < 0.5;
-                if leaf && get(blocks, x, y, z) == netherrack && get(blocks, x, y + 1, z) == air {
-                    set(blocks, x, y + 1, z, leaves);
-                }
+                leaves_above(site, random, [x, y, z]);
             }
-            drip(blocks, &mut random, x, y - 1, z);
+            drip(site, random, [x, y - 1, z]);
         }
     }
 
     for x in x0 + 1..x1 {
         for z in z0 + 1..z1 {
-            if get(blocks, x, y0, z) == netherrack {
-                drip(blocks, &mut random, x, y0 - 1, z);
+            if site.get([x, y0, z]) == netherrack {
+                drip(site, random, [x, y0 - 1, z]);
             }
         }
     }
 
-    if piece.vines {
-        let min_vx = x0.min(x1);
-        let max_vx = x0.max(x1);
-        let min_vz = z0.min(z1);
-        let max_vz = z0.max(z1);
-        let [_, py0, _, _, py1, _] = piece.bounds;
-        for x in min_vx..=max_vx {
-            for z in min_vz..=max_vz {
-                for y in py0..=py1 {
-                    if get(blocks, x, y, z) != air {
-                        continue;
-                    }
-                    let face = [
-                        ("north", 0, -1),
-                        ("south", 0, 1),
-                        ("west", -1, 0),
-                        ("east", 1, 0),
-                    ]
-                    .into_iter()
-                    .find(|&(_, dx, dz)| {
-                        let st = get(blocks, x + dx, y, z + dz);
-                        st != air && ferrite_data::block_props::get(st).full_collision
-                    });
-                    if let Some((side, _, _)) = face
-                        && random.next_f32() < 0.25
-                        && let Some(vine) =
-                            ferrite_data::blocks::state_id("minecraft:vine", &[(side, "true")])
-                    {
-                        let len = random.next_i32_bound(4) + 1;
-                        for dy in 0..len {
-                            let vy = y - dy;
-                            if vy < min_y || get(blocks, x, vy, z) != air {
-                                break;
-                            }
-                            set(blocks, x, vy, z, vine);
+    if !piece.vines && !piece.overgrown {
+        return;
+    }
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                if piece.vines {
+                    // `maybeAddVines`: a random side of the block, if it is a full face next to air.
+                    let state = site.get([x, y, z]);
+                    if !is_air(state) && !ferrite_data::blocks::same_block(state, vine) {
+                        let (step, towards, face) = [
+                            ([0, -1], "south", Direction::North),
+                            ([1, 0], "west", Direction::East),
+                            ([0, 1], "north", Direction::South),
+                            ([-1, 0], "east", Direction::West),
+                        ][random.next_i32_bound(4) as usize];
+                        let side = [x + step[0], y, z + step[1]];
+                        if is_air(site.get(side)) && super::super::neighbors::full_face(state, face)
+                        {
+                            site.set(
+                                side,
+                                super::ore_features::set_property(vine, towards, "true"),
+                            );
                         }
                     }
                 }
-            }
-        }
-    }
-
-    spill.extend(outside.borrow().iter().map(|(&pos, &state)| (pos, state)));
-
-    // Vanilla's `setBlockAndUpdate` on a magma block runs `BubbleColumnBlock.updateColumn`,
-    // which turns the water above it into bubble columns up to the surface.
-    let water = default("minecraft:water");
-    let bubble = default("minecraft:bubble_column");
-    let top = min_y + height_blocks as i32;
-    for y in (min_y..top).rev() {
-        for z in base_z..base_z + 16 {
-            for x in base_x..base_x + 16 {
-                if get(blocks, x, y, z) == magma && get(blocks, x, y + 1, z) == water {
-                    let mut above = y + 1;
-                    while above < top && get(blocks, x, above, z) == water {
-                        set(blocks, x, above, z, bubble);
-                        above += 1;
-                    }
+                if piece.overgrown {
+                    leaves_above(site, random, [x, y, z]);
                 }
             }
         }
@@ -1286,8 +1156,9 @@ pub(super) fn spread_ruined_portal<F, G>(
 
 #[cfg(test)]
 mod tests {
-    use super::super::ore_features::decoration_random;
-    use super::{TemplatePiece, age_block, apply_rules, is_randomizable_container};
+    use super::super::ore_features::{Tile, decoration_random};
+    use super::super::template_place::Site;
+    use super::{PieceKind, TemplatePiece, age_block, is_randomizable_container, portal_rules};
 
     fn name(state: u16) -> &'static str {
         ferrite_data::blocks::state(state).map_or("?", |(name, _)| name)
@@ -1327,20 +1198,31 @@ mod tests {
     #[test]
     fn ruined_portal_rules_match_vanilla() {
         assert_eq!(
-            name(apply_rules(state("minecraft:lava"), true, 27, 42, 18)),
+            name(portal_rules(
+                state("minecraft:lava"),
+                &portal(),
+                [27, 42, 18]
+            )),
             "minecraft:magma_block"
         );
         assert_eq!(
-            name(apply_rules(state("minecraft:gold_block"), true, 27, 42, 18)),
+            name(portal_rules(
+                state("minecraft:gold_block"),
+                &portal(),
+                [27, 42, 18]
+            )),
             "minecraft:air"
         );
         assert_eq!(
-            name(apply_rules(state("minecraft:netherrack"), true, 27, 41, 17)),
+            name(portal_rules(
+                state("minecraft:netherrack"),
+                &portal(),
+                [27, 41, 17]
+            )),
             "minecraft:netherrack"
         );
     }
 
-    const BASE_X: i32 = 16;
     const MIN_Y: i32 = 0;
     const LAYERS: usize = 64;
 
@@ -1353,136 +1235,86 @@ mod tests {
             pivot: [0, 0],
             // 14 x 9 columns: an even x span, so `getCenter` is one above the corner midpoint.
             bounds: [17, 38, 16, 30, 46, 24],
-            snap_to_surface: false,
             ocean_floor: true,
+            follows_surface: true,
             mossiness: 0.0,
             air_pocket: false,
-            ruined_portal: true,
+            kind: PieceKind::RuinedPortal,
             overgrown: false,
             cold: false,
             vines: false,
             replace_with_blackstone: false,
             in_nether: false,
-            feature_index: 33,
         }
     }
 
+    /// A cold portal has no lava, and its netherrack never turns into magma.
     #[test]
-    fn ruined_portal_cold_blackstone_and_nether_rules_apply() {
-        use super::apply_rules_with;
-        assert_eq!(
-            name(apply_rules_with(
-                state("minecraft:lava"),
-                false,
-                false,
-                true,
-                true,
-                27,
-                42,
-                18
-            )),
-            "minecraft:lava"
-        );
-        assert_eq!(
-            name(apply_rules_with(
-                state("minecraft:stone_bricks"),
-                false,
-                false,
-                true,
-                true,
-                10,
-                50,
-                10
-            )),
-            "minecraft:polished_blackstone_bricks"
-        );
-        assert_eq!(
-            name(apply_rules_with(
-                state("minecraft:iron_bars"),
-                false,
-                false,
-                true,
-                true,
-                10,
-                50,
-                10
-            )),
-            "minecraft:gilded_blackstone"
-        );
-        assert_eq!(
-            name(apply_rules_with(
-                state("minecraft:netherrack"),
-                false,
-                true,
-                false,
-                false,
-                27,
-                41,
-                17
-            )),
-            "minecraft:netherrack"
-        );
+    fn cold_ruined_portals_have_no_heat() {
+        let cold = TemplatePiece {
+            ocean_floor: false,
+            cold: true,
+            ..portal()
+        };
+        for x in 0..64 {
+            let at = [x, 42, 18];
+            for block in ["minecraft:lava", "minecraft:netherrack"] {
+                let placed = portal_rules(state(block), &cold, at);
+                assert_eq!(name(placed), "minecraft:netherrack");
+            }
+        }
     }
 
-    /// Runs the spread over flat stone with the surface at `y = 37` and returns the chunk.
-    fn spread(seed: u64, loot_containers: usize) -> Vec<u16> {
-        let stone = state("minecraft:stone");
-        let mut blocks = vec![state("minecraft:air"); LAYERS * 256];
-        for layer in 0..38 {
-            blocks[layer * 256..(layer + 1) * 256].fill(stone);
+    /// Runs the spread over flat stone with the surface at `y = 37`. Returns the chunk and what
+    /// was written to the chunks around it.
+    fn spread_around(seed: u64, loot_containers: usize) -> (Vec<u16>, Vec<([i32; 3], u16)>) {
+        let (stone, air) = (state("minecraft:stone"), state("minecraft:air"));
+        let mut blocks = vec![air; LAYERS * 256];
+        blocks[..38 * 256].fill(stone);
+        let tile = Tile::new((1, 1), MIN_Y, LAYERS as i32);
+        let flat = blocks.clone();
+        for at in 0..48 * 48 * LAYERS {
+            let (column, y) = (at % (48 * 48), at / (48 * 48));
+            let (x, z) = ((column % 48) as i32, (column / 48) as i32);
+            tile.set(x, y as i32, z, flat[y * 256]);
         }
-        let floors = [38i32; 256];
-        super::spread_ruined_portal(
-            &portal(),
-            &mut blocks,
-            &floors,
-            MIN_Y,
-            LAYERS,
-            BASE_X,
-            BASE_X,
-            seed,
-            1,
-            1,
-            loot_containers,
-            |_, _| 37,
-            |_, _, _| None,
-            &mut Vec::new(),
-        );
-        blocks
+        let mut random = decoration_random(seed, 1, 1, 33, 4);
+        for _ in 0..loot_containers {
+            random.next_i64();
+        }
+        let mut site = Site {
+            chunk: (1, 1),
+            min_y: MIN_Y,
+            height: LAYERS as i32,
+            blocks: &mut blocks,
+            around: &tile,
+            air,
+        };
+        super::spread_ruined_portal(&portal(), &mut site, &mut random, |_, _| 37);
+        let mut spill = Vec::new();
+        for i in (0..9).filter(|&i| i != 4) {
+            tile.changes((i % 3, i / 3), &flat, air, |at, state| {
+                let (at, chunk) = (at as i32, [i as i32 % 3 * 16, i as i32 / 3 * 16]);
+                spill.push((
+                    [chunk[0] + at % 16, at / 256, chunk[1] + at / 16 % 16],
+                    state,
+                ));
+            });
+        }
+        (blocks, spill)
+    }
+
+    fn spread(seed: u64, loot_containers: usize) -> Vec<u16> {
+        spread_around(seed, loot_containers).0
     }
 
     /// The spread writes beyond the chunk the piece is placed in (vanilla's `WorldGenRegion`
-    /// accepts writes one chunk out), and hands those cells back for the neighbour.
+    /// accepts writes one chunk out).
     #[test]
     fn the_spread_reaches_into_the_neighbouring_chunks() {
-        let stone = state("minecraft:stone");
-        let mut blocks = vec![state("minecraft:air"); LAYERS * 256];
-        for layer in 0..38 {
-            blocks[layer * 256..(layer + 1) * 256].fill(stone);
-        }
-        let mut spill = Vec::new();
-        super::spread_ruined_portal(
-            &portal(),
-            &mut blocks,
-            &[38i32; 256],
-            MIN_Y,
-            LAYERS,
-            BASE_X,
-            BASE_X,
-            7,
-            1,
-            1,
-            0,
-            |_, _| 37,
-            |_, _, _| Some(stone),
-            &mut spill,
-        );
+        let (_, spill) = spread_around(7, 0);
         assert!(!spill.is_empty(), "nothing was spread beyond the chunk");
-        for ([x, _, z], block) in &spill {
-            assert!(
-                *x < BASE_X || *x >= BASE_X + 16 || *z < BASE_X || *z >= BASE_X + 16,
-                "({x},{z}) is inside the chunk"
-            );
+        for (_, block) in &spill {
             assert!(matches!(
                 name(*block),
                 "minecraft:netherrack" | "minecraft:magma_block"

@@ -242,8 +242,22 @@ impl DecorationPalette {
 /// Block entity metadata emitted during deterministic chunk decoration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DecoratedBlockEntity {
-    LootChest { loot_table: &'static str, seed: i64 },
-    MobSpawner { entity_id: &'static str },
+    LootChest {
+        loot_table: &'static str,
+        seed: i64,
+    },
+    MobSpawner {
+        entity_id: &'static str,
+    },
+    /// Suspicious sand or gravel that hides an item.
+    Suspicious {
+        loot_table: String,
+        seed: i64,
+    },
+    /// A tree's bee nest: how long each bee has been inside.
+    BeeNest {
+        ticks_in_hive: Vec<i32>,
+    },
 }
 
 pub(super) type PlacedBlockEntities = Vec<((u8, i32, u8), DecoratedBlockEntity)>;
@@ -400,9 +414,10 @@ pub(super) fn decorate_chunk_u16(
         };
     }
 
-    // 1. Deep lava pools in vanilla noise-carved caves (y <= -55). Vanilla `final_density`
+    // 1. Deep lava pools in vanilla noise-carved caves (y <= -55); the exact pipeline already filled
+    // them, and air there now belongs to features (a geode is hollow below y = -54). Vanilla `final_density`
     // already carves cheese/spaghetti/noodle caves; avoid synthetic grid ribbons on top of them.
-    if dimension == Dimension::Overworld && pal.lava != 0 {
+    if dimension == Dimension::Overworld && !exact_ores && pal.lava != 0 {
         let lava_u16 = pal.lava as u16;
         let air_u16 = pal.air as u16;
         let lava_hi = (-55).min(max_y - 1);

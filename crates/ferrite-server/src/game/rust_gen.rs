@@ -11,7 +11,9 @@ use ferrite_world::{
     RuntimeRegistry,
 };
 use ferrite_worldgen::biome::{EndBiomeSource, MultiNoiseBiomeSource, Parameter, ParameterPoint};
-use ferrite_worldgen::chunk_gen::{NoiseChunkGenerator, SurfaceBiomeIds, TerrainPalette};
+use ferrite_worldgen::chunk_gen::{
+    CarvedFluid, NoiseChunkGenerator, SurfaceBiomeIds, TerrainPalette,
+};
 use ferrite_worldgen::stage::{self, Stage};
 use ferrite_worldgen::vanilla_loader::{
     load_end_generator, load_multi_noise_biomes, load_nether_generator, load_overworld_generator,
@@ -30,15 +32,19 @@ const WORLDGEN_CACHE_SHARDS: usize = 16;
 /// 16-way sharded `RwLock<FxMap<K, Arc<OnceLock<V>>>>` cache for concurrent worldgen workers.
 /// Replaces single global `std::sync::Mutex<HashMap<..>>` + whole-cache `clear()` cliffs.
 struct ShardedOnceCache<K, V> {
-    shards: [RwLock<FxMap<K, Arc<std::sync::OnceLock<V>>>>; WORLDGEN_CACHE_SHARDS],
+    /// Per shard the entries in use and those of the generation before: a full shard drops only
+    /// what nobody asked for since the last time it was full.
+    shards: [RwLock<[OnceSlots<K, V>; 2]>; WORLDGEN_CACHE_SHARDS],
     max_per_shard: usize,
 }
+
+type OnceSlots<K, V> = FxMap<K, Arc<std::sync::OnceLock<V>>>;
 
 impl<K: Eq + Hash, V> ShardedOnceCache<K, V> {
     fn new(total_capacity: usize) -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(FxMap::default())),
-            max_per_shard: (total_capacity / WORLDGEN_CACHE_SHARDS).max(16),
+            shards: std::array::from_fn(|_| RwLock::new([FxMap::default(), FxMap::default()])),
+            max_per_shard: (total_capacity / WORLDGEN_CACHE_SHARDS / 2).max(8),
         }
     }
 
@@ -52,18 +58,18 @@ impl<K: Eq + Hash, V> ShardedOnceCache<K, V> {
     fn slot(&self, key: K) -> Arc<std::sync::OnceLock<V>> {
         let idx = self.shard_index(&key);
         let shard = &self.shards[idx];
-        if let Some(existing) = shard.read().get(&key) {
+        if let Some(existing) = shard.read()[0].get(&key) {
             return Arc::clone(existing);
         }
         let mut guard = shard.write();
-        if guard.len() >= self.max_per_shard {
-            // Evict only this shard (1/16th of cache) instead of wiping all threads' hot entries.
-            guard.clear();
+        if guard[0].len() >= self.max_per_shard {
+            guard[1] = std::mem::take(&mut guard[0]);
         }
+        let [recent, old] = &mut *guard;
         Arc::clone(
-            guard
+            recent
                 .entry(key)
-                .or_insert_with(|| Arc::new(std::sync::OnceLock::new())),
+                .or_insert_with_key(|key| old.remove(key).unwrap_or_default()),
         )
     }
 }
@@ -149,20 +155,26 @@ mod mansion;
 mod mineshaft;
 #[path = "rust_mineshaft_blocks.rs"]
 mod mineshaft_blocks;
+#[path = "rust_ocean_monument.rs"]
+mod ocean_monument;
 #[path = "rust_ore_features.rs"]
 mod ore_features;
 #[path = "rust_pieces.rs"]
 mod pieces;
 #[path = "rust_placement.rs"]
 mod placement;
-#[path = "rust_procedural_structures.rs"]
-mod procedural_structures;
+#[path = "rust_scattered.rs"]
+mod scattered;
+#[path = "rust_settle.rs"]
+mod settle;
 #[path = "rust_stronghold.rs"]
 mod stronghold;
 #[path = "rust_stronghold_blocks.rs"]
 mod stronghold_blocks;
 #[path = "rust_structure_blocks.rs"]
 mod structure_blocks;
+#[path = "rust_template_place.rs"]
+mod template_place;
 
 /// `BiomeManager.obfuscateSeed`: the first eight bytes of the SHA-256 of the little-endian seed.
 fn zoom_seed_of(seed: u64) -> i64 {
@@ -264,10 +276,8 @@ fn zoomed_quart(zoom_seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
 /// The raw terrain of an overworld chunk (before any feature) and its ocean floor heights.
 struct Terrain {
     min_y: i32,
-    blocks: Arc<[u16]>,
+    blocks: Arc<Vec<u16>>,
     floors: [i32; 256],
-    /// The heights once the chunk's own structures stand on it (the chunk's own decoration).
-    built_floors: [i32; 256],
     /// `WORLD_SURFACE` of `blocks` (structures, portals and their spills included): one past
     /// the highest non-air block, used as the scan bound for live neighbour heightmaps.
     world_surface: [i32; 256],
@@ -278,6 +288,8 @@ struct Terrain {
     biomes: Vec<u32>,
     /// Bitset of the biome ids present in `biomes`; `None` when any id is 128 or above.
     biome_mask: Option<(u64, u64)>,
+    /// The fluids the carvers left, in the order they did.
+    carved: Box<[CarvedFluid]>,
 }
 
 /// The biome ids of every quart of `chunk`, section by section.
@@ -294,14 +306,6 @@ fn chunk_biomes(chunk: &ferrite_world::Chunk) -> Vec<u32> {
 /// A freshly generated chunk and its raw blocks, before structures and features.
 struct Prebuilt {
     chunk: ferrite_world::Chunk,
-    active: usize,
-    blocks: Vec<u16>,
-    /// The mineshaft block entities of `blocks` when `mineshafts_placed` is set.
-    entities: Vec<((u8, i32, u8), decorate::DecoratedBlockEntity)>,
-    /// Whether the mineshafts are already written into `blocks`. `terrain_of` places them before
-    /// stashing; the ore host stashes bare terrain. A second `place_mineshafts` pass would read its
-    /// own first pass (pillars, support fences, cobweb sturdiness), so it must only run once.
-    mineshafts_placed: bool,
 }
 
 /// The chunk of the last terrain lookup of an [`OreHost`] and a pointer into the `Arc` kept
@@ -385,7 +389,7 @@ impl OreHost<'_> {
             let mut seen = self.seen.borrow_mut();
             let terrain = seen
                 .entry(chunk)
-                .or_insert_with(|| self.generator.terrain_for_features(chunk.0, chunk.1));
+                .or_insert_with(|| self.generator.terrain_of(chunk.0, chunk.1));
             Arc::as_ptr(terrain)
         };
         self.last.set(Some((chunk, ptr)));
@@ -395,23 +399,35 @@ impl OreHost<'_> {
 }
 
 impl ore_features::Host for OreHost<'_> {
-    fn ocean_floor(&self, origin: (i32, i32), x: i32, z: i32) -> i32 {
+    fn ocean_floor(&self, _origin: (i32, i32), x: i32, z: i32) -> i32 {
         let chunk = (x >> 4, z >> 4);
         let column = (((z & 15) << 4) | (x & 15)) as usize;
-        self.with_terrain(chunk, |terrain| {
-            // The origin chunk's structures are placed before its ores; a neighbour's only if it
-            // was decorated first, which is taken as not.
-            if chunk == origin {
-                terrain.built_floors[column]
-            } else {
-                terrain.floors[column]
-            }
+        self.with_terrain(chunk, |terrain| terrain.floors[column])
+    }
+
+    /// `INITIALIZE_LIGHT`, which follows the decoration of a chunk, makes storage for its sections
+    /// that aren't empty and for those around them.
+    fn stores_light(&self, origin: (i32, i32), [x, y, z]: [i32; 3]) -> bool {
+        let turn = decoration_turn(origin.0, origin.1);
+        (-1..=1).any(|dz| {
+            (-1..=1).any(|dx| {
+                let chunk = ((x >> 4) + dx, (z >> 4) + dz);
+                decoration_turn(chunk.0, chunk.1) < turn
+                    && self.with_terrain(chunk, |terrain| {
+                        let top = terrain
+                            .world_surface_wg
+                            .iter()
+                            .max()
+                            .map_or(0, |top| top - 1);
+                        y >> 4 <= (top >> 4) + 1
+                    })
+            })
         })
     }
 
     fn ocean_floor_reaches(
         &self,
-        origin: (i32, i32),
+        _origin: (i32, i32),
         x0: i32,
         x1: i32,
         z0: i32,
@@ -426,11 +442,7 @@ impl ore_features::Host for OreHost<'_> {
             for cx in cx0..=cx1 {
                 let chunk = (cx, cz);
                 let hit = self.with_terrain(chunk, |terrain| {
-                    let heights = if chunk == origin {
-                        &terrain.built_floors
-                    } else {
-                        &terrain.floors
-                    };
+                    let heights = &terrain.floors;
                     let lx0 = (x0 - cx * 16).clamp(0, 15) as usize;
                     let lx1 = (x1 - cx * 16).clamp(0, 15) as usize;
                     let lz0 = (z0 - cz * 16).clamp(0, 15) as usize;
@@ -516,10 +528,10 @@ impl ore_features::Host for OreHost<'_> {
         let chunk = (quart.0 >> 2, quart.2 >> 2);
         let result = self
             .with_terrain(chunk, |terrain| {
-                let block_y = quart.1 * 4 - terrain.min_y;
-                if block_y < 0 {
-                    return None;
-                }
+                // `ChunkAccess.getNoiseBiome` clamps to the chunk: above the build limit the
+                // biome is that of the topmost quart, not of the climate up there.
+                let top = (terrain.biomes.len() / 16) as i32 * 4 - 4;
+                let block_y = (quart.1 * 4 - terrain.min_y).clamp(0, top);
                 let section = (block_y >> 4) as usize;
                 let index = section * 64
                     + (((block_y >> 2) & 3) * 4 + (quart.2 & 3)) as usize * 4
@@ -579,11 +591,6 @@ impl ore_features::Host for OreHost<'_> {
         self.with_terrain((cx, cz), |terrain| terrain.biome_mask)
     }
 
-    fn chunk_biome_mask_cached(&self, cx: i32, cz: i32) -> Option<(u64, u64)> {
-        let _ = self.generator.floors.slot((cx, cz)).get()?;
-        self.with_terrain((cx, cz), |terrain| terrain.biome_mask)
-    }
-
     fn block_top_y(&self, x: i32, z: i32) -> Option<i32> {
         let chunk = (x >> 4, z >> 4);
         let column = (((z & 15) << 4) | (x & 15)) as usize;
@@ -607,7 +614,7 @@ impl ore_features::Host for OreHost<'_> {
                 let mut seen = self.seen.borrow_mut();
                 let terrain = seen
                     .entry(chunk)
-                    .or_insert_with(|| self.generator.terrain_for_features(chunk.0, chunk.1));
+                    .or_insert_with(|| self.generator.terrain_of(chunk.0, chunk.1));
                 Arc::as_ptr(terrain)
             };
             self.last.set(Some((chunk, ptr)));
@@ -619,50 +626,6 @@ impl ore_features::Host for OreHost<'_> {
         let blocks =
             unsafe { std::slice::from_raw_parts(terrain.blocks.as_ptr(), terrain.blocks.len()) };
         Some((blocks, terrain.min_y, self.generator.deco.air as u16))
-    }
-
-    fn origin_cache_get(
-        &self,
-        step: usize,
-        origin: (i32, i32),
-    ) -> Option<Arc<ore_features::OriginOutput>> {
-        self.generator
-            .feature_origins
-            .get_cloned(&(step, origin.0, origin.1))
-    }
-
-    fn origin_cache_put(
-        &self,
-        step: usize,
-        origin: (i32, i32),
-        output: Arc<ore_features::OriginOutput>,
-    ) {
-        self.generator
-            .feature_origins
-            .insert((step, origin.0, origin.1), output);
-    }
-
-    fn ore_candidate_cache_get(
-        &self,
-        step: usize,
-        entry: u32,
-        origin: (i32, i32),
-    ) -> Option<Arc<ore_features::OreBuckets>> {
-        self.generator
-            .ore_candidates
-            .get_cloned(&(step, entry, origin.0, origin.1))
-    }
-
-    fn ore_candidate_cache_put(
-        &self,
-        step: usize,
-        entry: u32,
-        origin: (i32, i32),
-        candidates: Arc<ore_features::OreBuckets>,
-    ) {
-        self.generator
-            .ore_candidates
-            .insert((step, entry, origin.0, origin.1), candidates);
     }
 }
 
@@ -1489,6 +1452,10 @@ pub struct RustGenerator {
     assembly: assembly::Library,
     /// Template entities of freshly generated chunks, until the world spawns them.
     pending_entities: ShardedMap<(u8, i32, i32), Vec<Compound>>,
+    /// The entities of the structures a running [`RustGenerator::decorate`] has placed so far.
+    decorated_entities: ShardedMap<(u8, i32, i32), Vec<Compound>>,
+    /// See [`Self::structures_of_step`]: step, index in it and structure.
+    structure_order: std::sync::OnceLock<Vec<(usize, i64, &'static StructureSpec)>>,
     /// Lazily loaded (parallel via std::thread::scope) Overworld feature tables.
     overworld_features: std::sync::OnceLock<OverworldFeatures>,
     /// Lazily loaded Nether decoration steps (only initialized when a Nether chunk is generated).
@@ -1502,19 +1469,13 @@ pub struct RustGenerator {
     /// computation per `(x, z)` without global mutex contention or whole-cache clear cliffs.
     floors: ShardedOnceCache<(i32, i32), Arc<Terrain>>,
     /// Chunks whose raw terrain some worker has taken on (see `build_unclaimed_terrain`).
-    claimed_terrain: ShardedMap<(Dimension, i32, i32), bool>,
-    /// The netherrack/magma a ruined portal's spread wrote beyond its own chunk, by the chunk that
-    /// placed the portal (vanilla's `WorldGenRegion` writes them into the neighbour).
-    portal_spills: ShardedMap<(i32, i32), Arc<PortalSpill>>,
-    /// The overworld terrain with the ruined portals around it standing (see `terrain_for_features`).
-    portal_terrain: ShardedMap<(i32, i32), Arc<Terrain>>,
+    claimed_terrain: ClaimedJobs,
+    /// Decorations some worker has started (see `decorate_around`).
+    claimed_decorations: ClaimedJobs,
     /// Terrain built for a neighbour's ore step, kept for the chunk's own `generate`.
     prebuilt: ShardedMap<(Dimension, i32, i32), Prebuilt>,
-    /// Writes of each decoration origin's features, shared across the neighbouring target chunks
-    /// that replay it (keyed by decoration step and origin chunk).
-    feature_origins: ShardedMap<(usize, i32, i32), Arc<ore_features::OriginOutput>>,
-    /// Context-free ore candidate positions per `(step, entry, origin chunk)`.
-    ore_candidates: ShardedMap<(usize, u32, i32, i32), Arc<ore_features::OreBuckets>>,
+    /// What decorating each chunk changed, see [`Decoration`].
+    decorations: ShardedOnceCache<(Dimension, i32, i32), Arc<Decoration>>,
     /// The 128 stronghold start chunks of this seed, filled on first use. Per generator, so
     /// concurrent chunk workers share one `OnceLock` instead of hashing a global map under a
     /// single mutex on every structure probe.
@@ -1528,11 +1489,11 @@ pub struct RustGenerator {
     structure_boxes: ShardedMap<(u8, i32, i32), StructureBoxes>,
 }
 
+/// Jobs taken by a worker, by dimension and chunk.
+type ClaimedJobs = ShardedMap<(Dimension, i32, i32), bool>;
+
 /// The boxes found in one chunk for each structure id or `#tag` asked about so far.
 type StructureBoxes = Vec<(Box<str>, Box<[[i32; 6]]>)>;
-
-/// The blocks a ruined portal's spread wrote beyond its own chunk.
-type PortalSpill = Vec<([i32; 3], u16)>;
 
 /// Stronghold start chunks indexed by their ring cell.
 type StrongholdCells = Arc<HashMap<(i32, i32), (i32, i32)>>;
@@ -1545,39 +1506,226 @@ struct StructureFeatures<'a> {
     /// The chunk's `_WG` heightmaps, frozen before the `FEATURES` status.
     frozen: Option<&'a ore_features::WorldgenHeights>,
     overlay: &'a mut ore_features::OverlayMap,
-    tile: Option<&'a ore_features::Tile>,
+    tile: &'a ore_features::Tile,
 }
 
-/// Which steps' structures [`RustGenerator::place_structure_blocks`] writes.
-///
-/// `ChunkGenerator.applyBiomeDecoration` places the structures of a step before that step's
-/// features, so the `underground_structures` structures (here the trial chambers) must be written
-/// before the `monster_room` dungeons and every other structure after them.
-#[derive(Clone, Copy)]
-enum StructureSteps {
-    /// Every structure: the neighbour terrain snapshot features read through the host.
-    All,
-    /// Only `GenerationStep.Decoration.UNDERGROUND_STRUCTURES`.
-    Underground,
-    /// Every other step (surface structures such as villages and ruined portals).
-    Later,
+/// The bare terrain of a chunk, see [`RustGenerator::bare_blocks`].
+enum Bare {
+    Overworld(Arc<Terrain>),
+    Other(Arc<Vec<u16>>),
 }
 
-impl StructureSteps {
-    /// Whether a structure of `step` is written in this pass. A structure without a step in the
-    /// data files is written in the later pass.
-    fn accepts(self, step: Option<i64>) -> bool {
-        let underground =
-            step.is_some_and(|step| step as usize == ore_features::UNDERGROUND_STRUCTURES_STEP);
+impl std::ops::Deref for Bare {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
         match self {
-            StructureSteps::All => true,
-            StructureSteps::Underground => underground,
-            StructureSteps::Later => !underground,
+            Bare::Overworld(terrain) => &terrain.blocks,
+            Bare::Other(blocks) => blocks,
         }
     }
 }
 
+/// What the structures and features of one chunk did to it and to the eight chunks around it.
+///
+/// Vanilla decorates chunks one after another in whatever order they are asked for, and each sees
+/// what those before it left. Here the order is fixed by [`decoration_turn`], so the world comes
+/// out the same however it is explored, and every chunk is decorated once.
+struct Decoration {
+    /// The changed cells of the 3×3 chunks (by `dz`, then `dx`) with their new states.
+    writes: [Box<[(u32, u16)]>; 9],
+    /// Block entities with the state they belong to.
+    entities: Vec<([i32; 3], u16, BlockEntity)>,
+    /// Entities that structures spawn in the chunk.
+    spawned: Vec<Compound>,
+    /// The positions marked for the post-processing of their chunk, in order.
+    marked: Vec<[i32; 3]>,
+    /// See [`template_place::Placed::drained`].
+    drained: Vec<[i32; 3]>,
+    /// The bounds of the mineshaft spider corridors whose spawner stands in the chunk.
+    spiders: Vec<[i32; 6]>,
+    /// The heights temples found for themselves here, by the chunks they start in.
+    settled: Vec<((i32, i32), i32)>,
+}
+
+impl Decoration {
+    /// How many blocks of `chunk` reach up to the highest change.
+    fn filled(&self, origin: (i32, i32), chunk: (i32, i32)) -> usize {
+        let highest = self
+            .writes_to(origin, chunk)
+            .iter()
+            .map(|&(at, _)| at)
+            .max();
+        highest.map_or(0, |at| (at as usize / 4096 + 1) * 4096)
+    }
+
+    /// The changes the decoration of `origin` made to `chunk`, one of the 3×3 chunks around it.
+    fn writes_to(&self, origin: (i32, i32), chunk: (i32, i32)) -> &[(u32, u16)] {
+        &self.writes[((chunk.1 - origin.1 + 1) * 3 + chunk.0 - origin.0 + 1) as usize]
+    }
+}
+
+/// When a chunk is decorated: `0` first, `8` last. Decorations reach one chunk far, so two of them
+/// can meet when they are up to two chunks apart; chunks with the same turn are three apart. Of
+/// the possible orders this one needs the fewest other chunks to finish one.
+fn decoration_turn(x: i32, z: i32) -> u32 {
+    const TURNS: [[u32; 3]; 3] = [[1, 2, 0], [5, 3, 4], [6, 7, 8]];
+    TURNS[z.rem_euclid(3) as usize][x.rem_euclid(3) as usize]
+}
+
+/// The chunk that is decorated before the others.
+fn first_decorated(chunks: impl Iterator<Item = (i32, i32)>) -> Option<(i32, i32)> {
+    chunks.min_by_key(|&(x, z)| decoration_turn(x, z))
+}
+
+/// The nine chunks whose decorations reach a chunk, in the order of their turns.
+fn decorations_around(x: i32, z: i32) -> impl Iterator<Item = ((i32, i32), u32)> {
+    let mut all: [((i32, i32), u32); 9] = std::array::from_fn(|i| {
+        let at = (x + i as i32 % 3 - 1, z + i as i32 / 3 - 1);
+        (at, decoration_turn(at.0, at.1))
+    });
+    all.sort_unstable_by_key(|&(_, turn)| turn);
+    all.into_iter()
+}
+
+/// The open sky of a chunk and of the chunks around it.
+struct SkyAround<'a> {
+    generator: &'a RustGenerator,
+    dimension: Dimension,
+    chunk: (i32, i32),
+    min_y: i32,
+    blocks: &'a [u16],
+    /// The neighbours looked at so far, as the decorations around `chunk` leave them.
+    neighbours: std::cell::RefCell<HashMap<(i32, i32), Vec<u16>>>,
+}
+
+impl<'a> SkyAround<'a> {
+    fn new(
+        generator: &'a RustGenerator,
+        dimension: Dimension,
+        chunk: (i32, i32),
+        min_y: i32,
+        blocks: &'a [u16],
+    ) -> Self {
+        Self {
+            generator,
+            dimension,
+            chunk,
+            min_y,
+            blocks,
+            neighbours: std::cell::RefCell::default(),
+        }
+    }
+
+    /// The opacity of a block, `None` if full sky light reaches it.
+    fn shade(&self, pos: [i32; 3]) -> Option<u8> {
+        let shade = |blocks: &[u16]| {
+            let at = cell_index(pos, self.min_y);
+            let mut above = blocks
+                .iter()
+                .skip(at)
+                .step_by(256)
+                .map(|&state| match state {
+                    0 => 0,
+                    state => ferrite_light::vanilla_properties(state).opacity,
+                });
+            let here = above.next().unwrap_or(0);
+            (here > 0 || above.any(|opacity| opacity > 0)).then_some(here)
+        };
+        let chunk = (pos[0] >> 4, pos[2] >> 4);
+        if chunk == self.chunk {
+            return shade(self.blocks);
+        }
+        let mut neighbours = self.neighbours.borrow_mut();
+        let blocks = neighbours.entry(chunk).or_insert_with(|| {
+            settle::blocks_seen_from(self.generator, self.dimension, self.chunk, chunk)
+        });
+        shade(blocks)
+    }
+
+    /// Whether sky light from beyond the border of the chunk reaches 13 at `pos`: the light of the
+    /// chunk alone leaves it out. Only light that comes from two blocks away is that strong.
+    fn lights_border(&self, pos: [i32; 3]) -> bool {
+        let near = |v: i32| !(2..14).contains(&(v & 15));
+        if !near(pos[0]) && !near(pos[2]) || pos[1] <= self.min_y + 2 {
+            return false;
+        }
+        const STEPS: [[i32; 3]; 6] = [
+            [0, 1, 0],
+            [0, -1, 0],
+            [0, 0, -1],
+            [0, 0, 1],
+            [-1, 0, 0],
+            [1, 0, 0],
+        ];
+        let step = |at: [i32; 3], by: [i32; 3]| [at[0] + by[0], at[1] + by[1], at[2] + by[2]];
+        STEPS
+            .iter()
+            .map(|&by| step(pos, by))
+            .any(|beside| match self.shade(beside) {
+                None => true,
+                Some(0 | 1) => STEPS
+                    .iter()
+                    .any(|&by| self.shade(step(beside, by)).is_none()),
+                Some(_) => false,
+            })
+    }
+}
+
+/// The index of a block in the blocks of its chunk.
+fn cell_index([x, y, z]: [i32; 3], min_y: i32) -> usize {
+    (y - min_y) as usize * 256 + ((z & 15) * 16 + (x & 15)) as usize
+}
+
+/// The position of the block at an index of the blocks of `chunk`.
+fn cell_position(at: usize, chunk: (i32, i32), min_y: i32) -> [i32; 3] {
+    [
+        chunk.0 * 16 + (at & 15) as i32,
+        min_y + (at >> 8) as i32,
+        chunk.1 * 16 + ((at >> 4) & 15) as i32,
+    ]
+}
+
+/// The decoration step (`GenerationStep.Decoration`) a structure is placed in, before the features
+/// of that step.
+fn structure_step(short: &str) -> usize {
+    match short {
+        "buried_treasure" | "trail_ruins" | "trial_chambers" => {
+            ore_features::UNDERGROUND_STRUCTURES_STEP
+        }
+        "ancient_city" | "fortress" | "nether_fossil" => ore_features::UNDERGROUND_DECORATION_STEP,
+        _ if short.starts_with("mineshaft") => ore_features::UNDERGROUND_STRUCTURES_STEP,
+        _ => ore_features::SURFACE_STRUCTURES_STEP,
+    }
+}
+
 impl RustGenerator {
+    /// The structures of a decoration step in the order `applyBiomeDecoration` places them.
+    fn structures_of_step(
+        &self,
+        dimension: Dimension,
+        step: usize,
+    ) -> impl Iterator<Item = &'static StructureSpec> + '_ {
+        self.structure_order
+            .get_or_init(|| {
+                let mut order: Vec<(usize, i64, &'static StructureSpec)> = STRUCTURE_SPECS
+                    .iter()
+                    .map(|spec| {
+                        let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
+                        match self.assembly.decoration_index(short) {
+                            Some((index, step)) => (step as usize, index, spec),
+                            None => (structure_step(short), i64::MAX, spec),
+                        }
+                    })
+                    .collect();
+                order.sort_by_key(|&(step, index, _)| (step, index));
+                order
+            })
+            .iter()
+            .filter(move |&&(at, _, spec)| at == step && spec.dimension == dimension)
+            .map(|&(_, _, spec)| spec)
+    }
+
     fn nether_gen(&self) -> &NoiseChunkGenerator {
         self.nether.get_or_init(|| {
             let resolve_biome = |name: &str| -> u32 {
@@ -2259,7 +2407,11 @@ impl RustGenerator {
             "fortress" => Some((cx * 16, 64, cz * 16)),
             "bastion_remnant" => Some((mid_x, 33, mid_z)),
             "nether_fossil" => self.nether_fossil(cx, cz).map(|(p, _)| (p[0], p[1], p[2])),
-            "mineshaft" | "mineshaft_mesa" => Some((cx * 16 + 8, 50, cz * 16)),
+            "mineshaft" | "mineshaft_mesa" => {
+                // The biome is checked at the height the pieces moved to.
+                let layout = self.mineshaft_layout(id == "mineshaft_mesa", cx, cz);
+                Some((cx * 16 + 8, 50 + layout.offset, cz * 16))
+            }
             id if id.starts_with("ruined_portal") => self
                 .ruined_portal(dimension, id, cx, cz)
                 .map(|(p, _)| (p[0], p[1], p[2])),
@@ -2280,15 +2432,12 @@ impl RustGenerator {
             .clone()
     }
 
-    /// `Beardifier.forStructuresInChunk`: the terrain adaptation of the jigsaw structures near a
-    /// chunk. A start counts when its pieces' box touches the chunk, as in the structure
-    /// references vanilla keeps per chunk; its pieces then count within 12 blocks.
     /// Writes the template blocks of every jigsaw piece that touches chunk `(x, z)` and returns
     /// the block entities among them.
     #[allow(clippy::too_many_arguments)]
     fn place_structure_blocks(
         &self,
-        dimension: Dimension,
+        spec: &StructureSpec,
         x: i32,
         z: i32,
         min_y: i32,
@@ -2296,7 +2445,6 @@ impl RustGenerator {
         raw_blocks: &mut [u16],
         surface_h: &[u16; 256],
         mut features: Option<StructureFeatures<'_>>,
-        steps: StructureSteps,
     ) -> Vec<((u8, i32, u8), BlockEntity)> {
         let mut entities = Vec::new();
         let mut surface = [0i32; 256];
@@ -2305,119 +2453,136 @@ impl RustGenerator {
         }
         let max_y = min_y + height_blocks as i32 - 1;
         let (base_x, base_z) = (x * 16, z * 16);
-        let mut seen: Vec<(&str, i32, i32)> = Vec::new();
         let root = self.assembly.data_root();
-        for spec in STRUCTURE_SPECS.iter().filter(|s| s.dimension == dimension) {
-            let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
-            if !self.assembly.knows(short) {
-                continue;
+        let dimension = spec.dimension;
+        let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
+        // The structures of one kind share the random numbers of the chunk.
+        let mut random = self
+            .assembly
+            .decoration_index(short)
+            .map(|(index, step)| ore_features::decoration_random(self.seed, x, z, index, step));
+        let mut reaching = Vec::new();
+        let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
+        let reach = 160 / (spec.spacing * 16) + 1;
+        for dz in -reach..=reach {
+            for dx in -reach..=reach {
+                let Some((scx, scz)) =
+                    self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
+                else {
+                    continue;
+                };
+                if reaching.iter().any(|(at, _)| *at == (scx, scz)) {
+                    continue;
+                }
+                if let Some(start) = self.jigsaw_start(dimension, short, scx, scz) {
+                    reaching.push(((scx, scz), start));
+                }
             }
-            let decoration = self.assembly.decoration_index(short);
-            if !steps.accepts(decoration.map(|(_, step)| step)) {
+        }
+        reaching.sort_by_key(|&(at, _)| at);
+        let order: Vec<(i32, i32)> = reaching
+            .iter()
+            .filter(|(_, start)| {
+                start.pieces.iter().any(|piece| {
+                    let [x0, _, z0, x1, _, z1] = piece.bounds;
+                    (x0 >> 4..=x1 >> 4).contains(&x) && (z0 >> 4..=z1 >> 4).contains(&z)
+                })
+            })
+            .map(|&(at, _)| at)
+            .collect();
+        for at in crate::game::java_set::long_set_order(&order) {
+            let Some((_, start)) = reaching.iter().find(|&&(start, _)| start == at) else {
                 continue;
-            }
-            // Per-chunk feature randoms for this structure, advanced in piece order like
-            // `StructureStart.placeInChunk`'s `setFeatureSeed(decorationSeed, index, step)`.
-            let mut feature_randoms: HashMap<(i32, i32), ore_features::WorldgenRandom> =
-                HashMap::new();
-            let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
-            let reach = 160 / (spec.spacing * 16) + 1;
-            for dz in -reach..=reach {
-                for dx in -reach..=reach {
-                    let Some((scx, scz)) =
-                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
-                    else {
-                        continue;
+            };
+            // No pre-clear of the piece bounds: vanilla only writes the blocks its
+            // templates list (`SinglePoolElement` ignores structure blocks only), so the
+            // cells a template omits keep the terrain — for `encapsulate` structures that
+            // is the beardifier's stone shell around the carved rooms.
+            let Some(first) = start.pieces.first() else {
+                continue;
+            };
+            // `StructureStart.placeInChunk`: the processors measure from under the middle
+            // of the first piece.
+            let [x0, y0, z0, x1, _, z1] = first.bounds;
+            let reference = [x0 + (x1 - x0 + 1) / 2, y0, z0 + (z1 - z0 + 1) / 2];
+            for piece in &start.pieces {
+                let spawned = structure_blocks::piece_entities(piece, x, z);
+                if !spawned.is_empty() {
+                    self.decorated_entities
+                        .update((dimension as u8, x, z), |pending| pending.extend(spawned));
+                }
+                let placed = {
+                    let view = structure_blocks::ChunkView {
+                        blocks: raw_blocks,
+                        min_y,
+                        max_y,
+                        base_x,
+                        base_z,
+                        surface: &surface,
                     };
-                    if seen.contains(&(spec.id, scx, scz)) {
-                        continue;
+                    structure_blocks::piece_blocks(root, self.seed, piece, reference, &view)
+                };
+                for block in placed {
+                    let [bx, by, bz] = block.pos;
+                    let (lx, lz) = ((bx - base_x) as usize, (bz - base_z) as usize);
+                    raw_blocks[(by - min_y) as usize * 256 + lz * 16 + lx] = block.state;
+                    let key = (lx as u8, by, lz as u8);
+                    entities.retain(|(k, _): &((u8, i32, u8), BlockEntity)| *k != key);
+                    let mut nbt = block.nbt;
+                    // `RandomizableContainer`: the seed is drawn whether or not there is
+                    // loot.
+                    if let (Some(nbt), Some(random), true) = (
+                        nbt.as_mut(),
+                        random.as_mut(),
+                        pieces::is_randomizable_container(block.state),
+                    ) {
+                        let seed = random.next_i64();
+                        if nbt.get("LootTable").is_some() {
+                            nbt.insert("LootTableSeed".into(), Tag::Long(seed));
+                        }
                     }
-                    seen.push((spec.id, scx, scz));
-                    let Some(start) = self.jigsaw_start(dimension, short, scx, scz) else {
-                        continue;
-                    };
-                    // No pre-clear of the piece bounds: vanilla only writes the blocks its
-                    // templates list (`SinglePoolElement` ignores structure blocks only), so the
-                    // cells a template omits keep the terrain — for `encapsulate` structures that
-                    // is the beardifier's stone shell around the carved rooms.
-                    for piece in &start.pieces {
-                        let spawned = structure_blocks::piece_entities(piece, x, z);
-                        if !spawned.is_empty() {
-                            self.pending_entities
-                                .update((dimension as u8, x, z), |pending| pending.extend(spawned));
+                    if let Some(mut nbt) = nbt
+                        && let Some(id) = nbt.iter().find_map(|(k, v)| match (k.as_str(), v) {
+                            ("id", Tag::String(id)) => Some(id.clone()),
+                            _ => None,
+                        })
+                        && let Some(type_id) = self.registry.entity_id(&id)
+                    {
+                        nbt.retain(|k, _| !matches!(k.as_str(), "id" | "x" | "y" | "z"));
+                        entities.push((key, BlockEntity { type_id, data: nbt }));
+                    }
+                }
+                // `StructureStart.placeInChunk` places a piece's template blocks and
+                // then its `FeaturePoolElement`s, before the next piece, so a later
+                // piece's template can overwrite what an earlier piece's feature wrote.
+                if let (Some(fx), Some(random)) = (features.as_mut(), random.as_mut()) {
+                    for feature in &piece.features {
+                        let (pcx, pcz) = (
+                            piece.position[0].div_euclid(16),
+                            piece.position[2].div_euclid(16),
+                        );
+                        if (pcx, pcz) != (x, z) {
+                            continue;
                         }
-                        let placed = {
-                            let view = structure_blocks::ChunkView {
-                                blocks: raw_blocks,
-                                min_y,
-                                max_y,
-                                base_x,
-                                base_z,
-                                surface: &surface,
-                            };
-                            structure_blocks::piece_blocks(root, self.seed, piece, &view)
+                        let Some(feature) = ore_features::StandaloneFeature::load(root, feature)
+                        else {
+                            continue;
                         };
-                        for block in placed {
-                            let [bx, by, bz] = block.pos;
-                            let (lx, lz) = ((bx - base_x) as usize, (bz - base_z) as usize);
-                            raw_blocks[(by - min_y) as usize * 256 + lz * 16 + lx] = block.state;
-                            let key = (lx as u8, by, lz as u8);
-                            entities.retain(|(k, _): &((u8, i32, u8), BlockEntity)| *k != key);
-                            if let Some(mut nbt) = block.nbt
-                                && let Some(id) =
-                                    nbt.iter().find_map(|(k, v)| match (k.as_str(), v) {
-                                        ("id", Tag::String(id)) => Some(id.clone()),
-                                        _ => None,
-                                    })
-                                && let Some(type_id) = self.registry.entity_id(&id)
-                            {
-                                nbt.retain(|k, _| !matches!(k.as_str(), "id" | "x" | "y" | "z"));
-                                entities.push((key, BlockEntity { type_id, data: nbt }));
-                            }
-                        }
-                        // `StructureStart.placeInChunk` places a piece's template blocks and
-                        // then its `FeaturePoolElement`s, before the next piece, so a later
-                        // piece's template can overwrite what an earlier piece's feature wrote.
-                        if let (Some(fx), Some((index, step))) = (features.as_mut(), decoration) {
-                            for feature in &piece.features {
-                                let (pcx, pcz) = (
-                                    piece.position[0].div_euclid(16),
-                                    piece.position[2].div_euclid(16),
-                                );
-                                if (pcx - x).abs() > 1 || (pcz - z).abs() > 1 {
-                                    continue;
-                                }
-                                let Some(feature) =
-                                    ore_features::StandaloneFeature::load(root, feature)
-                                else {
-                                    continue;
-                                };
-                                // The feature draws from the decoration random of the chunk it
-                                // stands in, so a neighbour chunk's stream is replayed exactly
-                                // as if that chunk were the one being generated.
-                                let random =
-                                    feature_randoms.entry((pcx, pcz)).or_insert_with(|| {
-                                        ore_features::decoration_random(
-                                            self.seed, pcx, pcz, index, step,
-                                        )
-                                    });
-                                fx.features.place_standalone(
-                                    &feature,
-                                    self.seed,
-                                    (x, z),
-                                    (pcx, pcz),
-                                    min_y,
-                                    height_blocks as i32,
-                                    raw_blocks,
-                                    fx.host,
-                                    fx.frozen,
-                                    &mut *fx.overlay,
-                                    fx.tile,
-                                    random,
-                                    piece.position,
-                                );
-                            }
-                        }
+                        fx.features.place_standalone(
+                            &feature,
+                            self.seed,
+                            (x, z),
+                            (pcx, pcz),
+                            min_y,
+                            height_blocks as i32,
+                            raw_blocks,
+                            fx.host,
+                            fx.frozen,
+                            &mut *fx.overlay,
+                            Some(fx.tile),
+                            random,
+                            piece.position,
+                        );
                     }
                 }
             }
@@ -2425,678 +2590,249 @@ impl RustGenerator {
         entities
     }
 
-    /// Stamps real vanilla NBT template pieces (`ruined_portal*`, `nether_fossil`, `shipwreck*`,
-    /// `igloo`, `ocean_ruin_*`, `mansion`, `end_city`) overlapping chunk `(x, z)` directly into
-    /// `raw_blocks`.
-    #[allow(clippy::too_many_arguments)]
+    /// Places the pieces of one template structure (`ruined_portal*`, `nether_fossil`,
+    /// `shipwreck*`, `igloo`, `ocean_ruin_*`, `mansion`, `end_city`) that reach the chunk of `site`.
     fn place_template_structures(
         &self,
-        dimension: Dimension,
-        x: i32,
-        z: i32,
-        min_y: i32,
-        height_blocks: u32,
-        raw_blocks: &mut [u16],
-        terrain_floors: Option<&[i32; 256]>,
-        collect_entities: bool,
-    ) -> Vec<((u8, i32, u8), BlockEntity)> {
-        use super::structure_template::{Mirror, Rotation, Template, transform_state};
+        spec: &StructureSpec,
+        site: &mut template_place::Site<'_>,
+        out: &mut template_place::Placed,
+    ) {
         type PiecesCache =
             ShardedOnceCache<(u64, u8, usize, i32, i32), Option<Arc<Vec<pieces::TemplatePiece>>>>;
-        type TemplateCache = ShardedOnceCache<String, Option<Arc<Template>>>;
         static PIECES_CACHE: std::sync::OnceLock<PiecesCache> = std::sync::OnceLock::new();
-        static TEMPLATE_CACHE: std::sync::OnceLock<TemplateCache> = std::sync::OnceLock::new();
 
-        let mut block_entities: Vec<((u8, i32, u8), BlockEntity)> = Vec::new();
-        let max_y = min_y + height_blocks as i32 - 1;
-        let (base_x, base_z) = (x * 16, z * 16);
-        let structure_void = ferrite_data::blocks::default_state("minecraft:structure_void");
-        let jigsaw_block = ferrite_data::blocks::default_state("minecraft:jigsaw");
-        let air_states = [
-            ferrite_data::blocks::default_state("minecraft:air"),
-            ferrite_data::blocks::default_state("minecraft:cave_air"),
-            ferrite_data::blocks::default_state("minecraft:void_air"),
-        ];
-        let water_state = ferrite_data::blocks::default_state("minecraft:water");
-        let mut seen: Vec<(&str, i32, i32)> = Vec::new();
-        // Vanilla `getSurfaceY` reads the proto-chunk's `OCEAN_FLOOR_WG` heightmap, which neither
-        // feature nor template writes during decoration update. Prefer the pre-decoration terrain
-        // floors; recomputing here would count the portal's own frame and earlier features.
-        let base_floors = terrain_floors
-            .copied()
-            .unwrap_or_else(|| self.ocean_floor_of(raw_blocks, min_y));
-        for spec in STRUCTURE_SPECS.iter().filter(|s| s.dimension == dimension) {
-            let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
-            if !pieces::has_template_pieces(short) {
-                continue;
-            }
-            let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
-            let reach = 160 / (spec.spacing * 16) + 1;
+        let dimension = spec.dimension;
+        let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
+        let Some((index, step)) = self.assembly.decoration_index(short) else {
+            return;
+        };
+        let (x, z) = site.chunk;
+        let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
+        let reach = 160 / (spec.spacing * 16) + 1;
+        type Pieces = Arc<Vec<pieces::TemplatePiece>>;
+        let mut reaching: Vec<((i32, i32), Pieces)> = Vec::new();
+        for dx in -reach..=reach {
             for dz in -reach..=reach {
-                for dx in -reach..=reach {
-                    let Some((scx, scz)) =
-                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
-                    else {
-                        continue;
-                    };
-                    if seen.contains(&(spec.id, scx, scz)) {
-                        continue;
-                    }
-                    seen.push((spec.id, scx, scz));
-                    let Ok(starts) = self.structure_starts(dimension, scx, scz) else {
-                        continue;
-                    };
-                    if !starts.iter().any(|(id, _)| id == spec.id) {
-                        continue;
-                    }
-                    let key = (
-                        self.seed,
-                        dimension as u8,
-                        spec.id.as_ptr() as usize,
-                        scx,
-                        scz,
-                    );
-                    let tpl_pieces = PIECES_CACHE
-                        .get_or_init(|| ShardedOnceCache::new(2048))
-                        .slot(key)
-                        .get_or_init(|| {
-                            self.template_pieces(dimension, short, scx, scz)
-                                .map(Arc::new)
-                        })
-                        .clone();
-                    let Some(tpl_pieces) = tpl_pieces else {
-                        continue;
-                    };
-                    for piece in tpl_pieces.iter() {
-                        if piece.bounds[3] < base_x
-                            || piece.bounds[0] > base_x + 15
-                            || piece.bounds[5] < base_z
-                            || piece.bounds[2] > base_z + 15
-                        {
-                            continue;
-                        }
-                        let tpl = TEMPLATE_CACHE
-                            .get_or_init(|| ShardedOnceCache::new(2048))
-                            .slot(piece.location.clone())
-                            .get_or_init(|| Template::load(&piece.location).map(Arc::new))
-                            .clone();
-                        let Some(tpl) = tpl else {
-                            continue;
-                        };
-                        // Cells where the gold rule drops a template block into air: vanilla keeps
-                        // the ocean water there (the air never survives to the saved chunk, but it
-                        // is visible to the netherrack spread, which skips non-replaceable air).
-                        let mut restore_water: Vec<usize> = Vec::new();
-                        let y_shift = if piece.snap_to_surface {
-                            let (min_x, max_x) = (piece.bounds[0], piece.bounds[3]);
-                            let (min_z, max_z) = (piece.bounds[2], piece.bounds[5]);
-                            let cx = (min_x + max_x) / 2;
-                            let cz = (min_z + max_z) / 2;
-                            // Sample corners + center and anchor to the lowest support point
-                            // (matching vanilla `ShipwreckPiece` / surface templates) so sloped
-                            // beaches or seabed ridges never leave shipwrecks floating in mid-air.
-                            let samples = [
-                                (min_x, min_z),
-                                (max_x, min_z),
-                                (min_x, max_z),
-                                (max_x, max_z),
-                                (cx, cz),
-                            ];
-                            let mut ground_y = i32::MAX;
-                            for (sx, sz) in samples {
-                                ground_y = ground_y.min(self.base_height(
-                                    dimension,
-                                    sx,
-                                    sz,
-                                    piece.ocean_floor,
-                                ));
-                            }
-                            let sink = i32::from(piece.location.starts_with("shipwreck/"));
-                            (ground_y - sink) - 90
-                        } else {
-                            0
-                        };
-                        let rot = Rotation::from_steps(piece.rotation);
-                        let mirror = match piece.mirror {
-                            1 => Mirror::LeftRight,
-                            2 => Mirror::FrontBack,
-                            _ => Mirror::None,
-                        };
-                        for (rel, st, block_nbt) in tpl.raw_blocks() {
-                            if Some(st) == structure_void || Some(st) == jigsaw_block {
-                                continue;
-                            }
-                            // `BlockIgnoreProcessor.STRUCTURE_AND_AIR` when there is no air pocket.
-                            if !piece.air_pocket && air_states.contains(&Some(st)) {
-                                continue;
-                            }
-                            let tr =
-                                pieces::transform(rel, piece.mirror, piece.rotation, piece.pivot);
-                            let wx = piece.origin[0] + tr[0];
-                            let wy = piece.origin[1] + tr[1] + y_shift;
-                            let wz = piece.origin[2] + tr[2];
-                            if wx < base_x
-                                || wx > base_x + 15
-                                || wz < base_z
-                                || wz > base_z + 15
-                                || wy < min_y
-                                || wy > max_y
-                            {
-                                continue;
-                            }
-                            let lx = (wx - base_x) as usize;
-                            let lz = (wz - base_z) as usize;
-                            let idx = (wy - min_y) as usize * 256 + lz * 16 + lx;
-                            let before = raw_blocks[idx];
-                            // Processors see the template state; the mirror/rotation is applied
-                            // to the processed state afterwards (vanilla `processBlockInfos`).
-                            let mut placed = st;
-                            if piece.ruined_portal {
-                                placed = pieces::apply_rules_with(
-                                    placed,
-                                    piece.ocean_floor,
-                                    piece.cold,
-                                    piece.replace_with_blackstone,
-                                    piece.in_nether,
-                                    wx,
-                                    wy,
-                                    wz,
-                                );
-                                placed = pieces::age_block(placed, piece.mossiness, wx, wy, wz);
-                                if !piece.air_pocket
-                                    && air_states.contains(&Some(placed))
-                                    && Some(before) == water_state
-                                {
-                                    restore_water.push(idx);
-                                }
-                            }
-                            raw_blocks[idx] = transform_state(placed, rot, mirror);
-                            if collect_entities {
-                                let key = (lx as u8, wy, lz as u8);
-                                block_entities.retain(|(k, _)| *k != key);
-                                if let Some(nbt_ref) = block_nbt
-                                    && let Some(Tag::String(id)) = nbt_ref.get("id").cloned()
-                                    && let Some(type_id) = self.registry.entity_id(&id)
-                                {
-                                    let mut nbt = nbt_ref.clone();
-                                    for field in ["id", "x", "y", "z"] {
-                                        nbt.shift_remove(field);
-                                    }
-                                    block_entities.push((key, BlockEntity { type_id, data: nbt }));
-                                }
-                            }
-                        }
-                        if collect_entities {
-                            let mut spawned = Vec::new();
-                            for mut entity in tpl.place_entities(rot, mirror) {
-                                // `place_entities` transforms around origin `[0, 0, 0]`; adjust for
-                                // any non-zero piece pivot just like `pieces::transform`.
-                                let [px, pz] = piece.pivot;
-                                let shift = if px != 0 || pz != 0 {
-                                    let p0 = pieces::transform(
-                                        [0, 0, 0],
-                                        piece.mirror,
-                                        piece.rotation,
-                                        piece.pivot,
-                                    );
-                                    [f64::from(p0[0]), f64::from(p0[1]), f64::from(p0[2])]
-                                } else {
-                                    [0.0, 0.0, 0.0]
-                                };
-                                let wx = f64::from(piece.origin[0]) + entity.pos[0] + shift[0];
-                                let wy =
-                                    f64::from(piece.origin[1] + y_shift) + entity.pos[1] + shift[1];
-                                let wz = f64::from(piece.origin[2]) + entity.pos[2] + shift[2];
-                                if (wx.floor() as i32).div_euclid(16) == x
-                                    && (wz.floor() as i32).div_euclid(16) == z
-                                {
-                                    entity.nbt.insert(
-                                        "Pos".into(),
-                                        Tag::List(ferrite_nbt::List::Double(vec![wx, wy, wz])),
-                                    );
-                                    if let Some(bp) = entity.block_pos {
-                                        entity.nbt.insert(
-                                            "block_pos".into(),
-                                            Tag::IntArray(vec![
-                                                piece.origin[0] + bp[0] + shift[0] as i32,
-                                                piece.origin[1] + y_shift + bp[1] + shift[1] as i32,
-                                                piece.origin[2] + bp[2] + shift[2] as i32,
-                                            ]),
-                                        );
-                                    }
-                                    spawned.push(entity.nbt);
-                                }
-                            }
-                            if !spawned.is_empty() {
-                                self.pending_entities
-                                    .update((dimension as u8, x, z), |pending| {
-                                        pending.extend(spawned)
-                                    });
-                            }
-                        }
-                        if piece.ruined_portal && pieces::portal_centre_chunk(piece) == (x, z) {
-                            // Neighbour columns read that chunk's terrain-only `OCEAN_FLOOR_WG`
-                            // heightmap, not the noise-only `generate_base_heights` estimate.
-                            let base_surface = |wx: i32, wz: i32| {
-                                let terrain = self.terrain_of(wx.div_euclid(16), wz.div_euclid(16));
-                                let col = ((wz & 15) * 16 + (wx & 15)) as usize;
-                                terrain.floors[col] - 1
-                            };
-                            let mut spill = Vec::new();
-                            pieces::spread_ruined_portal(
-                                piece,
-                                raw_blocks,
-                                &base_floors,
-                                min_y,
-                                height_blocks as usize,
-                                base_x,
-                                base_z,
-                                self.seed,
-                                x,
-                                z,
-                                tpl.raw_blocks()
-                                    .filter(|(_, st, nbt)| {
-                                        nbt.is_some() && pieces::is_randomizable_container(*st)
-                                    })
-                                    .count(),
-                                base_surface,
-                                |wx, wy, wz| {
-                                    let terrain =
-                                        self.terrain_of(wx.div_euclid(16), wz.div_euclid(16));
-                                    let layer = usize::try_from(wy - terrain.min_y).ok()?;
-                                    let col = ((wz & 15) * 16 + (wx & 15)) as usize;
-                                    terrain.blocks.get(layer * 256 + col).copied()
-                                },
-                                &mut spill,
-                            );
-                            self.portal_spills.insert((x, z), Arc::new(spill));
-                            if let Some(water) = water_state {
-                                for idx in restore_water {
-                                    raw_blocks[idx] = water;
-                                }
-                            }
-                        }
-                    }
+                let Some(start) = self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 8)
+                else {
+                    continue;
+                };
+                if reaching.iter().any(|&(at, _)| at == start)
+                    || !self
+                        .structure_starts(dimension, start.0, start.1)
+                        .is_ok_and(|starts| starts.iter().any(|(id, _)| id == spec.id))
+                {
+                    continue;
                 }
-            }
-        }
-        block_entities
-    }
-
-    /// The centre chunks of the ruined portal pieces in the 3x3 chunks around `(x, z)`, itself
-    /// included.
-    fn portal_centres_near(&self, dimension: Dimension, x: i32, z: i32) -> Vec<(i32, i32)> {
-        let mut centres: Vec<(i32, i32)> = Vec::new();
-        for spec in STRUCTURE_SPECS
-            .iter()
-            .filter(|s| s.dimension == dimension && s.id.starts_with("minecraft:ruined_portal"))
-        {
-            let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
-            let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
-            let reach = 160 / (spec.spacing * 16) + 1;
-            for dz in -reach..=reach {
-                for dx in -reach..=reach {
-                    let Some((scx, scz)) =
-                        self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), 3)
-                    else {
-                        continue;
-                    };
-                    let Ok(starts) = self.structure_starts(dimension, scx, scz) else {
-                        continue;
-                    };
-                    if !starts.iter().any(|(id, _)| id == spec.id) {
-                        continue;
-                    }
-                    let Some(pieces) = self.template_pieces(dimension, short, scx, scz) else {
-                        continue;
-                    };
-                    // `RuinedPortalPiece.postProcess` only runs in the chunk that holds the centre of
-                    // the piece's box, and its spread reaches at most one chunk further.
-                    for piece in pieces.iter().filter(|p| p.ruined_portal) {
-                        let centre = pieces::portal_centre_chunk(piece);
-                        if (centre.0 - x).abs() <= 1
-                            && (centre.1 - z).abs() <= 1
-                            && !centres.contains(&centre)
-                        {
-                            centres.push(centre);
-                        }
-                    }
-                }
-            }
-        }
-        centres
-    }
-
-    fn has_portal_centre(&self, dimension: Dimension, x: i32, z: i32) -> bool {
-        self.portal_centres_near(dimension, x, z).contains(&(x, z))
-    }
-
-    /// The netherrack and magma that ruined portals in the neighbouring chunks spread into chunk
-    /// `(x, z)`: vanilla's `WorldGenRegion` lets the portal's `spreadNetherrack` write one chunk
-    /// beyond the chunk that places the piece. Each neighbour that holds a portal piece is run on
-    /// its terrain snapshot (the spread only depends on its own stream and the blocks it reads).
-    fn portal_spills_into(
-        &self,
-        dimension: Dimension,
-        x: i32,
-        z: i32,
-        min_y: i32,
-        height_blocks: u32,
-    ) -> Vec<([i32; 3], u16)> {
-        let neighbours: Vec<(i32, i32)> = self
-            .portal_centres_near(dimension, x, z)
-            .into_iter()
-            .filter(|c| *c != (x, z))
-            .collect();
-        let mut out = Vec::new();
-        for (nx, nz) in neighbours {
-            let terrain = self.terrain_of(nx, nz);
-            let mut blocks = terrain.blocks.to_vec();
-            blocks.resize(height_blocks as usize * 256, self.deco.air as u16);
-            self.place_template_structures(
-                dimension,
-                nx,
-                nz,
-                min_y,
-                height_blocks,
-                &mut blocks,
-                Some(&terrain.floors),
-                false,
-            );
-            let spill = self.portal_spills.get_cloned(&(nx, nz));
-            for (pos, state) in spill.iter().flat_map(|s| s.iter()) {
-                if pos[0].div_euclid(16) == x && pos[2].div_euclid(16) == z {
-                    out.push((*pos, *state));
-                }
-            }
-        }
-        out
-    }
-
-    /// The terrain of chunk `(x, z)` as a neighbour's features see it: `terrain_of` plus the ruined
-    /// portal whose centre is in the chunk and the netherrack that portals next door spread into
-    /// it. Vanilla's neighbour already ran its `FEATURES` step, so the portal stands there; the raw
-    /// snapshot (which the spread itself reads, so there is no recursion) lacks it.
-    fn terrain_for_features(&self, x: i32, z: i32) -> Arc<Terrain> {
-        let raw = self.terrain_of(x, z);
-        if let Some(done) = self.portal_terrain.get_cloned(&(x, z)) {
-            return done;
-        }
-        const HEIGHT_BLOCKS: u32 = 384;
-        let min_y = raw.min_y;
-        let spills = self.portal_spills_into(Dimension::Overworld, x, z, min_y, HEIGHT_BLOCKS);
-        let own = self.has_portal_centre(Dimension::Overworld, x, z);
-        let result = if spills.is_empty() && !own {
-            raw
-        } else {
-            let mut blocks = raw.blocks.to_vec();
-            blocks.resize(HEIGHT_BLOCKS as usize * 256, self.deco.air as u16);
-            if own {
-                self.place_template_structures(
-                    Dimension::Overworld,
-                    x,
-                    z,
-                    min_y,
-                    HEIGHT_BLOCKS,
-                    &mut blocks,
-                    Some(&raw.floors),
-                    false,
+                let key = (
+                    self.seed,
+                    dimension as u8,
+                    spec.id.as_ptr() as usize,
+                    start.0,
+                    start.1,
                 );
-            }
-            for (pos, state) in spills {
-                let idx = (pos[1] - min_y) as usize * 256
-                    + (pos[2].rem_euclid(16) * 16 + pos[0].rem_euclid(16)) as usize;
-                if let Some(slot) = blocks.get_mut(idx) {
-                    *slot = state;
+                let pieces = PIECES_CACHE
+                    .get_or_init(|| ShardedOnceCache::new(2048))
+                    .slot(key)
+                    .get_or_init(|| {
+                        self.template_pieces(dimension, short, start.0, start.1)
+                            .map(Arc::new)
+                    })
+                    .clone();
+                if let Some(pieces) = pieces
+                    && pieces.iter().any(|piece| piece.touches((x, z)))
+                {
+                    reaching.push((start, pieces));
                 }
             }
-            self.terrain_from(
-                blocks,
-                raw.floors,
-                raw.built_floors,
-                min_y,
-                raw.biomes.clone(),
-                raw.world_surface_wg,
-            )
+        }
+        if reaching.is_empty() {
+            return;
+        }
+        let top = site.min_y + site.height;
+        let height = |bx: i32, bz: i32, ocean_floor: bool| {
+            if dimension != Dimension::Overworld {
+                return top;
+            }
+            let terrain = self.terrain_of(bx >> 4, bz >> 4);
+            let column = ((bz & 15) * 16 + (bx & 15)) as usize;
+            if ocean_floor {
+                terrain.floors[column]
+            } else {
+                terrain.world_surface_wg[column]
+            }
         };
-        self.portal_terrain.insert((x, z), result.clone());
-        result
+        let mut random = ore_features::decoration_random(self.seed, x, z, index, step);
+        reaching.sort_by_key(|&(start, _)| start);
+        let order: Vec<(i32, i32)> = reaching.iter().map(|&(at, _)| at).collect();
+        for start in crate::game::java_set::long_set_order(&order) {
+            let Some((_, pieces)) = reaching.iter().find(|&&(at, _)| at == start) else {
+                continue;
+            };
+            for piece in pieces.iter().filter(|piece| piece.touches((x, z))) {
+                // `RuinedPortalPiece.postProcess` places the whole portal from the chunk that holds
+                // its centre.
+                if piece.kind == pieces::PieceKind::RuinedPortal
+                    && pieces::portal_centre_chunk(piece) != (x, z)
+                {
+                    continue;
+                }
+                // A beached wreck finds its height in the first chunk that places it.
+                let first = matches!(piece.kind, pieces::PieceKind::Shipwreck { beached: true })
+                    .then(|| first_decorated(piece.chunks()))
+                    .flatten()
+                    .filter(|&first| first != (x, z));
+                let mut context = template_place::Context {
+                    seed: self.seed,
+                    sea_level: self.generator_for(dimension).settings.sea_level,
+                    height: &height,
+                    first_random: first.map(|(fx, fz)| {
+                        ore_features::decoration_random(self.seed, fx, fz, index, step)
+                    }),
+                    entity_id: &|id| self.registry.entity_id(id),
+                };
+                template_place::place_piece(piece, site, &mut random, &mut context, out);
+            }
+            if short == "mansion" {
+                template_place::place_mansion_foundation(pieces, site);
+            }
+        }
     }
 
-    /// Places the 5 procedural overworld structures (`buried_treasure`, `swamp_hut`,
-    /// `desert_pyramid`, `jungle_pyramid`, `monument`) overlapping chunk `(x, z)`.
-    fn place_procedural_structures(
+    /// Places what reaches the chunk of `site` of a structure whose pieces are written in code and
+    /// only exist once: temples, huts, buried treasure and ocean monuments. Returns the height a
+    /// piece found there, with the chunk its structure starts in.
+    fn place_scattered_structure(
         &self,
-        dimension: Dimension,
-        x: i32,
-        z: i32,
-        min_y: i32,
-        height_blocks: u32,
-        raw_blocks: &mut [u16],
-    ) -> Vec<((u8, i32, u8), decorate::DecoratedBlockEntity)> {
-        if dimension != Dimension::Overworld {
-            return Vec::new();
+        spec: &StructureSpec,
+        site: &mut template_place::Site<'_>,
+        ocean_floor: &dyn Fn(i32, i32) -> i32,
+        out: &mut template_place::Placed,
+    ) -> Option<((i32, i32), i32)> {
+        let dimension = spec.dimension;
+        let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
+        let (index, step) = self.assembly.decoration_index(short)?;
+        let (x, z) = site.chunk;
+        // How many chunks the piece may be away from the one its structure starts in.
+        let distance = if short == "monument" { 2 } else { 1 };
+        let start = (-1..=1)
+            .flat_map(|dz| (-1..=1).map(move |dx| (dx, dz)))
+            .find_map(|(dx, dz)| {
+                let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
+                self.spec_start_chunk_within(spec, rx + dx, rz + dz, (x, z), distance)
+                    .filter(|&(sx, sz)| {
+                        self.structure_starts(dimension, sx, sz)
+                            .is_ok_and(|starts| starts.iter().any(|(id, _)| id == spec.id))
+                    })
+            })?;
+        let mut random = ore_features::decoration_random(self.seed, x, z, index, step);
+        if short == "monument" {
+            let elders = ocean_monument::place(site, &mut random, self.seed, start.0, start.1);
+            out.spawned.extend(elders);
+            return None;
         }
-        let mut spawned_mobs: Vec<ferrite_nbt::Compound> = Vec::new();
-        let mut chunk = stronghold_blocks::Chunk {
-            blocks: &mut raw_blocks[..height_blocks as usize * 256],
-            min_y,
-            chunk_x: x,
-            chunk_z: z,
-            max_written_y: min_y - 1,
-            entities: Vec::new(),
+        let settled = |chunks: &[(i32, i32)]| {
+            let first = first_decorated(chunks.iter().copied()).filter(|&at| at != (x, z))?;
+            let decoration = self.decoration(dimension, first);
+            decoration
+                .settled
+                .iter()
+                .find_map(|&(at, y)| (at == start).then_some(y))
         };
-        let mut seen: Vec<(&str, i32, i32)> = Vec::new();
-        for spec in STRUCTURE_SPECS
-            .iter()
-            .filter(|s| s.dimension == Dimension::Overworld)
-        {
-            let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
-            if !procedural_structures::has_procedural_structure(short) {
-                continue;
-            }
-            let max_chunk_dist = if short == "monument" {
-                4
-            } else if short == "buried_treasure" {
-                0
-            } else {
-                2
-            };
-            let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
-            let reach = (max_chunk_dist * 16) / (spec.spacing * 16).max(1) + 1;
-            for dz in -reach..=reach {
-                for dx in -reach..=reach {
-                    let Some((scx, scz)) = self.spec_start_chunk_within(
-                        spec,
-                        rx + dx,
-                        rz + dz,
-                        (x, z),
-                        max_chunk_dist,
-                    ) else {
-                        continue;
-                    };
-                    if seen.contains(&(spec.id, scx, scz)) {
-                        continue;
-                    }
-                    seen.push((spec.id, scx, scz));
-                    let Ok(starts) = self.structure_starts(Dimension::Overworld, scx, scz) else {
-                        continue;
-                    };
-                    if !starts.iter().any(|(id, _)| id == spec.id) {
-                        continue;
-                    }
-                    let mut random = ore_features::decoration_random(self.seed, x, z, 0, 4);
-                    match short {
-                        "buried_treasure" => {
-                            let ocean_y = self.base_height(
-                                Dimension::Overworld,
-                                scx * 16 + 9,
-                                scz * 16 + 9,
-                                true,
-                            );
-                            procedural_structures::place_buried_treasure(
-                                &mut chunk,
-                                &mut random,
-                                scx,
-                                scz,
-                                ocean_y,
-                            );
-                        }
-                        "swamp_hut" => {
-                            let gy = self.base_height(
-                                Dimension::Overworld,
-                                scx * 16 + 3,
-                                scz * 16 + 4,
-                                false,
-                            );
-                            spawned_mobs.extend(procedural_structures::place_swamp_hut(
-                                &mut chunk,
-                                &mut random,
-                                self.seed,
-                                scx,
-                                scz,
-                                gy,
-                            ));
-                        }
-                        "desert_pyramid" => {
-                            let gy = self.base_height(
-                                Dimension::Overworld,
-                                scx * 16 + 10,
-                                scz * 16 + 10,
-                                false,
-                            );
-                            procedural_structures::place_desert_pyramid(
-                                &mut chunk,
-                                &mut random,
-                                self.seed,
-                                scx,
-                                scz,
-                                gy,
-                            );
-                        }
-                        "jungle_pyramid" => {
-                            let gy = self.base_height(
-                                Dimension::Overworld,
-                                scx * 16 + 6,
-                                scz * 16 + 7,
-                                false,
-                            );
-                            procedural_structures::place_jungle_pyramid(
-                                &mut chunk,
-                                &mut random,
-                                self.seed,
-                                scx,
-                                scz,
-                                gy,
-                            );
-                        }
-                        "monument" => {
-                            spawned_mobs.extend(procedural_structures::place_ocean_monument(
-                                &mut chunk,
-                                &mut random,
-                                self.seed,
-                                scx,
-                                scz,
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if !spawned_mobs.is_empty() {
-            self.pending_entities
-                .update((dimension as u8, x, z), |pending| {
-                    pending.extend(spawned_mobs)
-                });
-        }
-        chunk.entities
+        let context = scattered::Context {
+            seed: self.seed,
+            start,
+            ocean_floor,
+            settled: &settled,
+            entity_id: &|id| self.registry.entity_id(id),
+        };
+        scattered::place(short, site, &mut random, &context, out).map(|y| (start, y))
     }
 
     /// Mineshaft blocks (`underground_structures` step) of every mineshaft reaching this chunk.
     #[allow(clippy::too_many_arguments)]
     fn place_mineshafts(
         &self,
+        spec: &StructureSpec,
         x: i32,
         z: i32,
         min_y: i32,
         height_blocks: u32,
         raw_blocks: &mut [u16],
         floors: &[i32; 256],
-        biomes: &[u32],
-    ) -> Vec<((u8, i32, u8), decorate::DecoratedBlockEntity)> {
+        host: &dyn ore_features::Host,
+        spiders: &mut Vec<[i32; 6]>,
+        tile: &ore_features::Tile,
+    ) -> decorate::PlacedBlockEntities {
         type Layouts = ShardedMap<(u64, bool, i32, i32), Option<Arc<mineshaft::Layout>>>;
         static CACHE: std::sync::OnceLock<Layouts> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| ShardedMap::new(16_384));
-        let mut deep_dark_id: Option<u32> = None;
-        let mut last_seen = u32::MAX;
-        for &id in biomes {
-            if id != last_seen {
-                last_seen = id;
-                if self.biome_name_of(id) == "minecraft:deep_dark" {
-                    deep_dark_id = Some(id);
-                    break;
-                }
-            }
-        }
-        let blocking_biome = |bx: i32, by: i32, bz: i32| -> bool {
-            let Some(dd) = deep_dark_id else {
-                return false;
-            };
-            let block_y = (by - min_y).max(0);
-            let index = (block_y >> 4) as usize * 64
-                + (((block_y >> 2) & 3) * 4 + ((bz & 15) >> 2)) as usize * 4
-                + ((bx & 15) >> 2) as usize;
-            biomes.get(index).copied() == Some(dd)
+        let blocking_biome =
+            |bx: i32, by: i32, bz: i32| host.biome(bx, by, bz) == "minecraft:deep_dark";
+        // A corridor is at most 20 blocks long: the other chunks it touches are at most two away,
+        // so those with an earlier turn are decorated already.
+        let turn = decoration_turn(x, z);
+        let spider_placed = |b: &[i32; 6]| {
+            (b[2] >> 4..=b[5] >> 4)
+                .flat_map(|cz| (b[0] >> 4..=b[3] >> 4).map(move |cx| (cx, cz)))
+                .filter(|&(cx, cz)| decoration_turn(cx, cz) < turn)
+                .any(|at| {
+                    let earlier = self.decoration(Dimension::Overworld, at);
+                    earlier.spiders.contains(b)
+                })
         };
         let around = mineshaft_blocks::Surroundings {
             floors,
             blocking_biome: &blocking_biome,
+            spider_placed: &spider_placed,
         };
         let mut chunk = stronghold_blocks::Chunk {
             blocks: &mut raw_blocks[..height_blocks as usize * 256],
             min_y,
             chunk_x: x,
             chunk_z: z,
-            max_written_y: min_y - 1,
             entities: Vec::new(),
+            around: Some(tile),
         };
-        for (mesa, index) in [
-            (false, mineshaft_blocks::INDEX_NORMAL),
-            (true, mineshaft_blocks::INDEX_MESA),
-        ] {
-            let id = if mesa {
-                "minecraft:mineshaft_mesa"
-            } else {
-                "minecraft:mineshaft"
-            };
-            let Some(spec) = STRUCTURE_SPECS.iter().find(|s| s.id == id) else {
-                continue;
-            };
-            let mut random = mineshaft_blocks::feature_random(self.seed, x, z, index);
+        let id = spec.id;
+        let (mesa, index) = if id == "minecraft:mineshaft_mesa" {
+            (true, mineshaft_blocks::INDEX_MESA)
+        } else {
+            (false, mineshaft_blocks::INDEX_NORMAL)
+        };
+        let mut random = mineshaft_blocks::feature_random(self.seed, x, z, index);
+        let mut reaching = Vec::new();
+        for cx in x - 8..=x + 8 {
             for cz in z - 8..=z + 8 {
-                for cx in x - 8..=x + 8 {
-                    // Fast O(1) frequency filter skips ~99.6% of chunks before touching the cache.
-                    if !self
-                        .spec_start_chunk(spec, cx, cz)
-                        .is_some_and(|c| c == (cx, cz))
-                    {
-                        continue;
-                    }
-                    let key = (self.seed, mesa, cx, cz);
-                    let layout = cache.get_cloned(&key).unwrap_or_else(|| {
-                        let starts_here = self
-                            .structure_starts(Dimension::Overworld, cx, cz)
-                            .is_ok_and(|all| all.iter().any(|(sid, _)| sid == id));
-                        let made =
-                            starts_here.then(|| Arc::new(self.mineshaft_layout(mesa, cx, cz)));
-                        cache.insert(key, made.clone());
-                        made
-                    });
-                    if let Some(layout) = layout {
-                        mineshaft_blocks::place_chunk(&layout, &mut chunk, &mut random, &around);
-                    }
+                // Fast O(1) frequency filter skips ~99.6% of chunks before touching the cache.
+                if !self
+                    .spec_start_chunk(spec, cx, cz)
+                    .is_some_and(|c| c == (cx, cz))
+                {
+                    continue;
                 }
+                let key = (self.seed, mesa, cx, cz);
+                let layout = cache.get_cloned(&key).unwrap_or_else(|| {
+                    let starts_here = self
+                        .structure_starts(Dimension::Overworld, cx, cz)
+                        .is_ok_and(|all| all.iter().any(|(sid, _)| sid == id));
+                    let made = starts_here.then(|| Arc::new(self.mineshaft_layout(mesa, cx, cz)));
+                    cache.insert(key, made.clone());
+                    made
+                });
+                if let Some(layout) = layout
+                    && layout.reaches(x, z)
+                {
+                    reaching.push(((cx, cz), layout));
+                }
+            }
+        }
+        // The mineshafts of a chunk share its random numbers, so their order counts.
+        let order: Vec<(i32, i32)> = reaching.iter().map(|&(at, _)| at).collect();
+        for at in crate::game::java_set::long_set_order(&order) {
+            for (_, layout) in reaching.iter().filter(|(start, _)| *start == at) {
+                mineshaft_blocks::place_chunk(layout, &mut chunk, &mut random, &around, spiders);
             }
         }
         chunk.entities
@@ -3110,7 +2846,8 @@ impl RustGenerator {
         min_y: i32,
         height_blocks: u32,
         raw_blocks: &mut [u16],
-    ) -> Vec<((u8, i32, u8), decorate::DecoratedBlockEntity)> {
+        tile: &ore_features::Tile,
+    ) -> decorate::PlacedBlockEntities {
         type Layouts = ShardedMap<(u64, i32, i32), Arc<Vec<stronghold::Piece>>>;
         static CACHE: std::sync::OnceLock<Layouts> = std::sync::OnceLock::new();
         let mut chunk = stronghold_blocks::Chunk {
@@ -3118,8 +2855,8 @@ impl RustGenerator {
             min_y,
             chunk_x: x,
             chunk_z: z,
-            max_written_y: min_y - 1,
             entities: Vec::new(),
+            around: Some(tile),
         };
         // Position of `stronghold` among the `surface_structures` (registry order, alphabetical).
         // Which brick variant a block gets depends on it, and on which blocks were air before.
@@ -3146,6 +2883,9 @@ impl RustGenerator {
         chunk.entities
     }
 
+    /// `Beardifier.forStructuresInChunk`: the terrain adaptation of the jigsaw structures near a
+    /// chunk. A start counts when its pieces' box touches the chunk, as in the structure
+    /// references vanilla keeps per chunk; its pieces then count within 12 blocks.
     fn beardifier_for_chunk(
         &self,
         dimension: Dimension,
@@ -3244,103 +2984,24 @@ impl RustGenerator {
         raw: &mut [u16],
         min_y: i32,
         height_blocks: u32,
-    ) -> (
-        i32,
-        Vec<((u8, i32, u8), fortress_blocks::FortressEntity)>,
-        Vec<[i32; 3]>,
-    ) {
+        tile: &ore_features::Tile,
+    ) -> Vec<((u8, i32, u8), fortress_blocks::FortressEntity)> {
         let pieces = self.fortress_pieces_near(x, z);
         if pieces.is_empty() {
-            return (min_y - 1, Vec::new(), Vec::new());
+            return Vec::new();
         }
         let mut writer = fortress_blocks::ChunkWriter {
             blocks: &mut raw[..height_blocks as usize * 256],
             min_y,
             chunk_x: x,
             chunk_z: z,
-            max_written_y: min_y - 1,
             entities: Vec::new(),
-            world_seed: self.seed,
-            fences: Vec::new(),
+            around: Some(tile),
         };
-        fortress_blocks::place_chunk(&pieces, &mut writer);
-        (writer.max_written_y, writer.entities, writer.fences)
-    }
-
-    /// `markPosForPostprocessing` of fences: once the neighbouring chunks exist, every fence
-    /// recomputes its four connections from the blocks around it, across chunk borders too.
-    fn fix_fortress_fences(
-        &self,
-        x: i32,
-        z: i32,
-        raw: &mut [u16],
-        min_y: i32,
-        height_blocks: u32,
-        fences: &[[i32; 3]],
-    ) {
-        if fences.is_empty() {
-            return;
-        }
-        let mut neighbours: HashMap<(i32, i32), Vec<u16>> = HashMap::new();
-        let index = |pos: [i32; 3]| {
-            ((pos[1] - min_y) as usize) * 256
-                + (pos[2].rem_euclid(16) as usize) * 16
-                + pos[0].rem_euclid(16) as usize
-        };
-        for fence in fences {
-            let mut flags = [false; 4];
-            for (slot, (dir, (dx, dz))) in [
-                (fortress::Dir::North, (0, -1)),
-                (fortress::Dir::East, (1, 0)),
-                (fortress::Dir::South, (0, 1)),
-                (fortress::Dir::West, (-1, 0)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let pos = [fence[0] + dx, fence[1], fence[2] + dz];
-                let chunk = (pos[0].div_euclid(16), pos[2].div_euclid(16));
-                let state = if chunk == (x, z) {
-                    raw[index(pos)]
-                } else {
-                    let blocks = neighbours.entry(chunk).or_insert_with(|| {
-                        let mut blocks = Vec::new();
-                        let _ = self
-                            .generator_for(Dimension::Nether)
-                            .generate_chunk_into_u16_with(
-                                chunk.0,
-                                chunk.1,
-                                &mut blocks,
-                                None,
-                                true,
-                            );
-                        let _ = self.build_fortress(
-                            chunk.0,
-                            chunk.1,
-                            &mut blocks,
-                            min_y,
-                            height_blocks,
-                        );
-                        blocks
-                    });
-                    blocks[index(pos)]
-                };
-                flags[slot] = fortress_blocks::fence_connects(state, dir);
-            }
-            let text = |b: bool| if b { "true" } else { "false" };
-            if let Some(state) = ferrite_data::blocks::state_id(
-                "minecraft:nether_brick_fence",
-                &[
-                    ("north", text(flags[0])),
-                    ("east", text(flags[1])),
-                    ("south", text(flags[2])),
-                    ("west", text(flags[3])),
-                    ("waterlogged", "false"),
-                ],
-            ) {
-                raw[index(*fence)] = state;
-            }
-        }
+        let (index, step) = self.assembly.decoration_index("fortress").unwrap_or((0, 7));
+        let mut random = ore_features::decoration_random(self.seed, x, z, index, step);
+        fortress_blocks::place_chunk(&pieces, &mut writer, &mut random);
+        writer.entities
     }
 
     /// Every fortress piece, with its blocks' inputs, that can touch chunk `(x, z)`.
@@ -3555,13 +3216,13 @@ impl RustGenerator {
             // instead of clearing half-built neighbours under concurrent workers.
             floors: ShardedOnceCache::new(4096),
             claimed_terrain: ShardedMap::new(4096),
-            portal_spills: ShardedMap::new(1024),
+            claimed_decorations: ShardedMap::new(8192),
             // Entries are tiny; room for the loaded area of a few hundred spread-out players.
             structure_boxes: ShardedMap::new(65536),
-            portal_terrain: ShardedMap::new(1024),
             prebuilt: ShardedMap::new(2048),
-            feature_origins: ShardedMap::new(4096),
-            ore_candidates: ShardedMap::new(4096),
+            decorations: ShardedOnceCache::new(4096),
+            decorated_entities: ShardedMap::new(1024),
+            structure_order: std::sync::OnceLock::new(),
             stronghold: std::sync::OnceLock::new(),
             dim_terrain: ShardedOnceCache::new(2048),
             nether_biome_masks: ShardedOnceCache::new(4096),
@@ -3582,28 +3243,6 @@ impl RustGenerator {
                 })
                 .collect()
         })
-    }
-
-    /// Layer-major top-down `OCEAN_FLOOR_WG` scan (sequential 512B cache-line access).
-    fn ocean_floor_of(&self, blocks: &[u16], min_y: i32) -> [i32; 256] {
-        let blocking = Self::ocean_floor_blocking_table();
-        let layers = blocks.len() / 256;
-        let mut out = [min_y; 256];
-        let mut remaining = 256usize;
-        for y in (0..layers).rev() {
-            let layer = &blocks[y * 256..(y + 1) * 256];
-            let h = min_y + y as i32 + 1;
-            for (slot, &id) in out.iter_mut().zip(layer.iter()) {
-                if *slot == min_y && blocking.get(usize::from(id)).copied().unwrap_or(false) {
-                    *slot = h;
-                    remaining -= 1;
-                    if remaining == 0 {
-                        return out;
-                    }
-                }
-            }
-        }
-        out
     }
 
     /// Single layer-major top-down pass computing `OCEAN_FLOOR_WG` and `WORLD_SURFACE_WG` together.
@@ -3659,11 +3298,15 @@ impl RustGenerator {
     /// Takes the job of building the raw terrain of a chunk; `false` when another worker (or an
     /// earlier chunk) already has it.
     fn claim_terrain(&self, dimension: Dimension, x: i32, z: i32) -> bool {
+        self.claim(&self.claimed_terrain, (dimension, x, z))
+    }
+
+    /// Marks a job as taken; `false` when it already was.
+    fn claim(&self, jobs: &ClaimedJobs, job: (Dimension, i32, i32)) -> bool {
         let mut first = false;
-        self.claimed_terrain
-            .update((dimension, x, z), |claimed: &mut bool| {
-                first = !std::mem::replace(claimed, true);
-            });
+        jobs.update(job, |claimed: &mut bool| {
+            first = !std::mem::replace(claimed, true);
+        });
         first
     }
 
@@ -3723,7 +3366,7 @@ impl RustGenerator {
                 self.beardifier_for_chunk(dimension, x, z)
             });
             let mut blocks = Vec::new();
-            let (chunk, active) = self.generator_for(dimension).generate_chunk_into_u16_with(
+            let (chunk, active, _) = self.generator_for(dimension).generate_chunk_into_u16_with(
                 x,
                 z,
                 &mut blocks,
@@ -3731,16 +3374,7 @@ impl RustGenerator {
                 true,
             );
             let terrain = Arc::new(blocks[..active * 4096].to_vec());
-            self.prebuilt.insert(
-                (dimension, x, z),
-                Prebuilt {
-                    chunk,
-                    active,
-                    blocks,
-                    entities: Vec::new(),
-                    mineshafts_placed: false,
-                },
-            );
+            self.prebuilt.insert((dimension, x, z), Prebuilt { chunk });
             terrain
         }))
     }
@@ -3785,7 +3419,7 @@ impl RustGenerator {
                 self.beardifier_for_chunk(Dimension::Overworld, x, z)
             });
             let mut buffer = Vec::new();
-            let (chunk, active) = self.overworld.generate_chunk_into_u16_with(
+            let (chunk, active, carved) = self.overworld.generate_chunk_into_u16_with(
                 x,
                 z,
                 &mut buffer,
@@ -3794,69 +3428,602 @@ impl RustGenerator {
             );
             let _post_timer = stage::enter(Stage::TerrainPost);
             let min_y = chunk.min_y();
-            let height = chunk.height_blocks();
             let biomes = chunk_biomes(&chunk);
-            let terrain_only = buffer[..active * 4096].to_vec();
-            let floors = self.ocean_floor_of(&terrain_only, min_y);
-            let mineshaft_entities =
-                self.place_mineshafts(x, z, min_y, height, &mut buffer, &floors, &biomes);
-            self.prebuilt.insert(
-                (Dimension::Overworld, x, z),
-                Prebuilt {
-                    chunk,
-                    active,
-                    blocks: buffer.clone(),
-                    entities: mineshaft_entities,
-                    mineshafts_placed: true,
-                },
-            );
-            let mut surface_h = [0u16; 256];
-            ferrite_world::simd_heightmap::scan_surface_heights_u16_air2(
-                &terrain_only,
-                self.deco.air as u16,
-                self.cave_air,
-                &mut surface_h,
-            );
-            self.place_structure_blocks(
-                Dimension::Overworld,
-                x,
-                z,
-                min_y,
-                height,
-                &mut buffer,
-                &surface_h,
-                None,
-                StructureSteps::All,
-            );
-            self.place_strongholds(x, z, min_y, height, &mut buffer);
-            let built_floors = self.ocean_floor_of(&buffer, min_y);
-            // `FEATURES` only needs its neighbours at `TERRAIN`, but a neighbour that already ran its
-            // own `FEATURES` has its structure pieces in place, and the oracle worlds read it that
-            // way: lichen, ores and dungeons at a chunk edge see the neighbour's pieces (trial
-            // chambers 63 -> 14 differing cells, stronghold 34 -> 27).
-            let structured = buffer[..active * 4096].to_vec();
-            let world_surface_wg = self.world_surface_of(&terrain_only, min_y);
+            buffer.truncate(active * 4096);
+            let (floors, world_surface_wg) = self.ocean_and_world_surface_of(&buffer, min_y);
+            self.prebuilt
+                .insert((Dimension::Overworld, x, z), Prebuilt { chunk });
             self.terrain_from(
-                structured,
+                Arc::new(buffer),
                 floors,
-                built_floors,
                 min_y,
                 biomes,
                 world_surface_wg,
+                carved.into(),
             )
         }))
     }
 
+    /// The world of a dimension: its lowest block and its height.
+    fn build_limits(dimension: Dimension) -> (i32, u32) {
+        if dimension == Dimension::Overworld {
+            (-64, 384)
+        } else {
+            (0, 256)
+        }
+    }
+
+    /// The bare blocks of a chunk up to its highest filled section: noise, surface and carvers.
+    fn bare_blocks(&self, dimension: Dimension, x: i32, z: i32) -> Bare {
+        if dimension == Dimension::Overworld {
+            Bare::Overworld(self.terrain_of(x, z))
+        } else {
+            Bare::Other(self.dim_terrain_of(dimension, x, z))
+        }
+    }
+
+    /// The blocks of a chunk once the decorations around it whose turn comes before `turn` ran, up
+    /// to the highest one that may not be air.
+    fn blocks_before(&self, dimension: Dimension, (x, z): (i32, i32), turn: u32) -> Vec<u16> {
+        let bare = self.bare_blocks(dimension, x, z);
+        let decorations: Vec<_> = decorations_around(x, z)
+            .filter(|&(_, t)| t < turn)
+            .map(|(origin, _)| (origin, self.decoration(dimension, origin)))
+            .collect();
+        let filled = decorations
+            .iter()
+            .map(|(origin, decoration)| decoration.filled(*origin, (x, z)))
+            .fold(bare.len(), usize::max);
+        let mut blocks = Vec::with_capacity(filled);
+        blocks.extend_from_slice(&bare);
+        blocks.resize(filled, self.deco.air as u16);
+        for (origin, decoration) in &decorations {
+            for &(at, state) in decoration.writes_to(*origin, (x, z)) {
+                blocks[at as usize] = state;
+            }
+        }
+        blocks
+    }
+
+    /// What decorating the chunk `origin` changes. Every decoration it builds on has an earlier
+    /// turn, so the calls below it end, and two workers never wait for each other.
+    fn decoration(&self, dimension: Dimension, origin: (i32, i32)) -> Arc<Decoration> {
+        let slot = self.decorations.slot((dimension, origin.0, origin.1));
+        Arc::clone(slot.get_or_init(|| Arc::new(self.decorate(dimension, origin.0, origin.1))))
+    }
+
+    /// Runs the decorations a chunk needs, the earliest turns first: that keeps
+    /// [`Self::decoration`] from recursing.
+    fn decorate_around(&self, dimension: Dimension, x: i32, z: i32) {
+        let mut turns: [Vec<(i32, i32)>; 9] = Default::default();
+        let mut seen = FxSet::default();
+        for (origin, turn) in decorations_around(x, z) {
+            seen.insert(origin);
+            turns[turn as usize].push(origin);
+        }
+        for turn in (0..9).rev() {
+            let mut at = 0;
+            while let Some(&(ox, oz)) = turns[turn].get(at) {
+                let slot = self.decorations.slot((dimension, ox, oz));
+                if slot.get().is_some() {
+                    turns[turn].swap_remove(at);
+                    continue;
+                }
+                at += 1;
+                for dz in -2..=2 {
+                    for dx in -2..=2 {
+                        let next = (ox + dx, oz + dz);
+                        let earlier = decoration_turn(next.0, next.1) as usize;
+                        if earlier < turn && seen.insert(next) {
+                            turns[earlier].push(next);
+                        }
+                    }
+                }
+            }
+        }
+        // Workers on neighbouring chunks need mostly the same decorations: each takes one nobody
+        // has started and that is ready to run, and only waits when there is none.
+        let mut missing: Vec<(i32, i32)> = turns.into_iter().flatten().collect();
+        let done = |(ox, oz): (i32, i32)| {
+            let slot = self.decorations.slot((dimension, ox, oz));
+            slot.get().is_some()
+        };
+        while !missing.is_empty() {
+            missing.retain(|&origin| !done(origin));
+            let next = missing.iter().position(|&(ox, oz)| {
+                let turn = decoration_turn(ox, oz);
+                let ready = missing.iter().all(|&(mx, mz)| {
+                    (mx - ox).abs() > 2 || (mz - oz).abs() > 2 || decoration_turn(mx, mz) >= turn
+                });
+                ready && self.claim(&self.claimed_decorations, (dimension, ox, oz))
+            });
+            // The first one left has the earliest turn: whoever runs it is not waiting for us.
+            let Some(&origin) = missing.get(next.unwrap_or(0)) else {
+                break;
+            };
+            self.decoration(dimension, origin);
+        }
+    }
+
+    /// `ChunkGenerator.applyBiomeDecoration` of one chunk: its structures and features, on top of
+    /// the decorations around it with an earlier turn.
+    fn decorate(&self, dimension: Dimension, x: i32, z: i32) -> Decoration {
+        let _generate_timer = stage::enter(Stage::Generate);
+        let (min_y, height_blocks) = Self::build_limits(dimension);
+        let sections = height_blocks as usize / 16;
+        let turn = decoration_turn(x, z);
+        let bare = self.bare_blocks(dimension, x, z);
+        let around: [Arc<Vec<u16>>; 9] = std::array::from_fn(|i| {
+            let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
+            Arc::new(self.blocks_before(dimension, (x + dx, z + dz), turn))
+        });
+        let air = self.deco.air as u16;
+        let whole = |blocks: &[u16]| {
+            let mut out = Vec::with_capacity(height_blocks as usize * 256);
+            out.extend_from_slice(blocks);
+            out.resize(height_blocks as usize * 256, air);
+            out
+        };
+        let mut raw_blocks = whole(&around[4]);
+        let scan_timer = stage::enter(Stage::HeightScan);
+        let mut surface_h = [0u16; 256];
+        ferrite_world::simd_heightmap::scan_surface_heights_u16_air2(
+            &bare,
+            self.deco.air as u16,
+            self.cave_air,
+            &mut surface_h,
+        );
+        drop(scan_timer);
+        // The `_WG` heightmaps are frozen before the `FEATURES` status writes anything
+        // (`ChunkStatus.FEATURES` only tracks `FINAL_HEIGHTMAPS`), so the heightmap modifiers read
+        // the heights of the bare terrain, never pieces or features.
+        let (ocean_floor, world_surface) = match &bare {
+            Bare::Overworld(terrain) => (terrain.floors, terrain.world_surface_wg),
+            Bare::Other(blocks) => self.ocean_and_world_surface_of(blocks, min_y),
+        };
+        let worldgen_heights = ore_features::WorldgenHeights {
+            ocean_floor,
+            world_surface,
+        };
+        let ow_feats = (dimension == Dimension::Overworld).then(|| self.overworld_features());
+        let exact_ores = ow_feats.is_some_and(|f| f.ore.is_some());
+        let nether_feats = (dimension == Dimension::Nether).then(|| self.nether_features());
+        let end_feats = (dimension == Dimension::End).then(|| self.end_features());
+
+        let host: Box<dyn ore_features::Host + '_> = if dimension == Dimension::Overworld {
+            let mut seen = FxMap::default();
+            for (i, blocks) in around.iter().enumerate() {
+                let chunk = (x + i as i32 % 3 - 1, z + i as i32 / 3 - 1);
+                let terrain = self.terrain_of(chunk.0, chunk.1);
+                seen.insert(
+                    chunk,
+                    if i == 4 {
+                        terrain
+                    } else {
+                        self.terrain_from(
+                            Arc::clone(blocks),
+                            terrain.floors,
+                            min_y,
+                            terrain.biomes.clone(),
+                            terrain.world_surface_wg,
+                            Box::default(),
+                        )
+                    },
+                );
+            }
+            Box::new(OreHost {
+                generator: self,
+                seen: std::cell::RefCell::new(seen),
+                last: std::cell::Cell::new(None),
+                biome_sets: std::cell::RefCell::new(FxMap::default()),
+            })
+        } else {
+            let mut seen = HashMap::new();
+            for (i, blocks) in around.iter().enumerate() {
+                let chunk = (x + i as i32 % 3 - 1, z + i as i32 / 3 - 1);
+                seen.insert(chunk, Arc::clone(blocks));
+            }
+            Box::new(DimHost {
+                generator: self,
+                dimension,
+                min_y,
+                seen: std::cell::RefCell::new(seen),
+            })
+        };
+        let host = &*host;
+        // The terrain of the Nether ends at 128. Mushrooms grow on its roof, and nothing reaches
+        // higher than a section above it.
+        let depth = if dimension == Dimension::Nether {
+            144
+        } else {
+            height_blocks as i32
+        };
+        let tile = ore_features::Tile::filled((x, z), min_y, depth, host);
+        let mut overlay = ore_features::OverlayMap::default();
+        let mut structure_overlay = ore_features::OverlayMap::default();
+        let mut entities: Vec<([i32; 3], BlockEntity)> = Vec::new();
+        let at = |(lx, y, lz): (u8, i32, u8)| [x * 16 + i32::from(lx), y, z * 16 + i32::from(lz)];
+        let mut run = |features: &ore_features::Features,
+                       raw_blocks: &mut Vec<u16>,
+                       entities: &mut Vec<([i32; 3], BlockEntity)>| {
+            let placed = features.run_origin(
+                self.seed,
+                (x, z),
+                (x, z),
+                min_y,
+                depth,
+                raw_blocks,
+                host,
+                Some(&worldgen_heights),
+                &mut overlay,
+                &tile,
+            );
+            entities.extend(
+                placed
+                    .into_iter()
+                    .filter_map(|(pos, e)| Some((pos, self.block_entity_of(e)?))),
+            );
+        };
+        let mut spiders = Vec::new();
+        let mut spawned = Vec::new();
+        let mut drained = Vec::new();
+        let mut settled = Vec::new();
+
+        let pool_features = ow_feats
+            .filter(|_| exact_ores)
+            .and_then(|ow| ow.vegetation.as_ref().or(ow.surface_structure.as_ref()));
+        let mut assembled = |spec, raw_blocks: &mut Vec<u16>, entities: &mut Vec<_>| {
+            let _timer = stage::enter(Stage::StructBlocks);
+            let placed = self.place_structure_blocks(
+                spec,
+                x,
+                z,
+                min_y,
+                height_blocks,
+                raw_blocks,
+                &surface_h,
+                pool_features.map(|features| StructureFeatures {
+                    features,
+                    host,
+                    frozen: Some(&worldgen_heights),
+                    overlay: &mut structure_overlay,
+                    tile: &tile,
+                }),
+            );
+            entities.extend(placed.into_iter().map(|(pos, e)| (at(pos), e)));
+        };
+        let starts = self.structure_starts(dimension, x, z).unwrap_or_default();
+        let assembled_structure: Option<Vec<([i32; 3], u32)>> =
+            starts.first().and_then(|(structure_id, bounds)| {
+                let max_y = min_y + height_blocks as i32 - 1;
+                let surf = Some(surface_h[8 * 16 + 8])
+                    .filter(|&h| h > 0)
+                    .map(|h| min_y + i32::from(h) - 1)
+                    .unwrap_or_else(|| (bounds[1] + bounds[4]) / 2);
+                let anchor_y = if dimension == Dimension::Nether {
+                    48
+                } else {
+                    (surf + 1).clamp(min_y + 2, max_y - 24)
+                };
+                let s = self.seed ^ ((x as i64 as u64) << 32) ^ (z as i64 as u64 & 0xFFFF_FFFF);
+                self.jigsaw
+                    .assemble_structure(structure_id, s, [x * 16 + 8, anchor_y, z * 16 + 8], 10)
+                    .map(|blocks| {
+                        blocks
+                            .into_iter()
+                            .map(|(p, st)| (p, u32::from(st)))
+                            .collect()
+                    })
+            });
+        let biome_y = (64 - min_y).div_euclid(16).min(sections as i32 - 1) * 16 + min_y;
+        let center_biome = self.biome_name_of(self.generator_for(dimension).biome_id_at(
+            x * 16 + 8,
+            biome_y,
+            z * 16 + 8,
+        ));
+        let features: [Option<&ore_features::Features>; 11] = {
+            let mut by_step = [None; 11];
+            let overworld = ow_feats.filter(|_| exact_ores).map(|ow| {
+                [
+                    &ow.lake,
+                    &ow.geode,
+                    &ow.underground_structure,
+                    &ow.surface_structure,
+                    &ow.ore,
+                    &ow.underground_decoration,
+                    &ow.spring,
+                    &ow.vegetation,
+                    &ow.top_layer,
+                ]
+            });
+            for features in overworld
+                .into_iter()
+                .flatten()
+                .flatten()
+                .chain(nether_feats.into_iter().chain(end_feats).flatten())
+            {
+                by_step[features.step()] = Some(features);
+            }
+            by_step
+        };
+        // `applyBiomeDecoration`: step by step, first the structures and then the features.
+        for (step, features) in features.into_iter().enumerate() {
+            for spec in self.structures_of_step(dimension, step) {
+                let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
+                if self.assembly.knows(short) {
+                    assembled(spec, &mut raw_blocks, &mut entities);
+                    continue;
+                }
+                let _timer = stage::enter(Stage::StructBlocks);
+                let scattered = scattered::has_scattered_structure(short);
+                if scattered || pieces::has_template_pieces(short) {
+                    let mut site = template_place::Site {
+                        chunk: (x, z),
+                        min_y,
+                        height: height_blocks as i32,
+                        blocks: &mut raw_blocks,
+                        around: &tile,
+                        air,
+                    };
+                    let mut placed = template_place::Placed::default();
+                    if scattered {
+                        let floor = |bx: i32, bz: i32| {
+                            worldgen_heights.ocean_floor[((bz & 15) * 16 + (bx & 15)) as usize]
+                        };
+                        settled.extend(self.place_scattered_structure(
+                            spec,
+                            &mut site,
+                            &floor,
+                            &mut placed,
+                        ));
+                    } else {
+                        self.place_template_structures(spec, &mut site, &mut placed);
+                    }
+                    entities.extend(placed.block_entities);
+                    spawned.extend(placed.spawned);
+                    drained.extend(placed.drained);
+                    continue;
+                }
+                let placed = match (short, &bare) {
+                    ("mineshaft" | "mineshaft_mesa", Bare::Overworld(terrain)) if exact_ores => {
+                        self.place_mineshafts(
+                            spec,
+                            x,
+                            z,
+                            min_y,
+                            height_blocks,
+                            &mut raw_blocks,
+                            &terrain.floors,
+                            host,
+                            &mut spiders,
+                            &tile,
+                        )
+                    }
+                    ("stronghold", _) => {
+                        self.place_strongholds(x, z, min_y, height_blocks, &mut raw_blocks, &tile)
+                    }
+                    ("fortress", _) => {
+                        let _timer = stage::enter(Stage::Fortress);
+                        let placed =
+                            self.build_fortress(x, z, &mut raw_blocks, min_y, height_blocks, &tile);
+                        placed
+                            .into_iter()
+                            .map(|(pos, entity)| {
+                                let entity = match entity {
+                                    fortress_blocks::FortressEntity::Chest { seed } => {
+                                        decorate::DecoratedBlockEntity::LootChest {
+                                            loot_table: "minecraft:chests/nether_bridge",
+                                            seed,
+                                        }
+                                    }
+                                    fortress_blocks::FortressEntity::Spawner => {
+                                        decorate::DecoratedBlockEntity::MobSpawner {
+                                            entity_id: "minecraft:blaze",
+                                        }
+                                    }
+                                };
+                                (pos, entity)
+                            })
+                            .collect()
+                    }
+                    _ => continue,
+                };
+                entities.extend(
+                    placed
+                        .into_iter()
+                        .filter_map(|(pos, e)| Some((at(pos), self.block_entity_of(e)?))),
+                );
+            }
+            // Without the vanilla features the chunk gets an approximate decoration.
+            let exact = match dimension {
+                Dimension::Overworld => {
+                    exact_ores
+                        && ow_feats.is_some_and(|f| {
+                            f.lake.is_some()
+                                && f.vegetation.is_some()
+                                && f.underground_structure.is_some()
+                        })
+                }
+                Dimension::Nether => nether_feats.is_some_and(|f| !f.is_empty()),
+                Dimension::End => end_feats.is_some_and(|f| !f.is_empty()),
+            };
+            if step == ore_features::ORE_STEP && !exact {
+                let starts: Vec<_> = starts
+                    .iter()
+                    .filter(|(id, _)| {
+                        let short = id.strip_prefix("minecraft:").unwrap_or(id);
+                        *id != "minecraft:fortress"
+                            && *id != "minecraft:stronghold"
+                            // The real pieces already stand in the terrain (`place_mineshafts`).
+                            && !(exact_ores && short.starts_with("mineshaft"))
+                            && !self.assembly.knows(short)
+                            && !pieces::has_template_pieces(short)
+                            && !scattered::has_scattered_structure(short)
+                    })
+                    .cloned()
+                    .collect();
+                let decorate_timer = stage::enter(Stage::Decorate);
+                let (_, deco_entities) = decorate::decorate_chunk_u16(
+                    decorate::DecorateSpec {
+                        seed: self.seed,
+                        dimension,
+                        chunk_x: x,
+                        chunk_z: z,
+                        min_y,
+                        height_blocks,
+                        pal: &self.deco,
+                        surface_h: &surface_h,
+                        structure_starts: &starts,
+                        assembled_structure: assembled_structure.as_deref(),
+                        center_biome,
+                        exact_ores,
+                        exact_lakes: ow_feats.is_some_and(|f| f.lake.is_some()),
+                        exact_vegetation: ow_feats.is_some_and(|f| f.vegetation.is_some()),
+                        exact_trees: ow_feats.is_some_and(|f| f.vegetation.is_some()),
+                        exact_underground_structures: ow_feats
+                            .is_some_and(|f| f.underground_structure.is_some()),
+                        exact_nether_features: nether_feats.is_some_and(|f| !f.is_empty()),
+                        exact_end_features: end_feats.is_some_and(|f| !f.is_empty()),
+                    },
+                    &mut raw_blocks,
+                );
+                drop(decorate_timer);
+
+                entities.extend(
+                    deco_entities
+                        .into_iter()
+                        .filter_map(|(pos, e)| Some((at(pos), self.block_entity_of(e)?))),
+                );
+            }
+            if let Some(features) = features {
+                let _timer = stage::enter(match step {
+                    _ if dimension != Dimension::Overworld => Stage::DimFeatures,
+                    ore_features::ORE_STEP => Stage::Ores,
+                    ore_features::UNDERGROUND_DECORATION_STEP => Stage::UgDeco,
+                    ore_features::SPRING_STEP => Stage::Springs,
+                    ore_features::VEGETAL_DECORATION_STEP => Stage::Vegetation,
+                    ore_features::TOP_LAYER_MODIFICATION_STEP => Stage::TopLayer,
+                    _ => Stage::LakesGeodes,
+                });
+                run(features, &mut raw_blocks, &mut entities);
+            }
+        }
+
+        let air_layer = [air; 256];
+        let writes = std::array::from_fn(|i| {
+            let mut out = Vec::new();
+            if i == 4 {
+                for (layer, new) in raw_blocks.as_chunks::<256>().0.iter().enumerate() {
+                    let base = layer * 256;
+                    let old = around[4].get(base..base + 256).unwrap_or(&air_layer);
+                    if old != new {
+                        out.extend(
+                            (0..256)
+                                .filter(|&at| old[at] != new[at])
+                                .map(|at| ((base + at) as u32, new[at])),
+                        );
+                    }
+                }
+            } else {
+                tile.changes((i % 3, i / 3), &around[i], air, |at, state| {
+                    out.push((at as u32, state));
+                });
+            }
+            out.into_boxed_slice()
+        });
+        spawned.extend(
+            self.decorated_entities
+                .remove(&(dimension as u8, x, z))
+                .unwrap_or_default(),
+        );
+        let entities = entities
+            .into_iter()
+            .map(|(pos, entity)| {
+                let state = if (pos[0] >> 4, pos[2] >> 4) == (x, z) {
+                    raw_blocks[cell_index(pos, min_y)]
+                } else {
+                    tile.get(pos[0], pos[1], pos[2]).unwrap_or(0)
+                };
+                (pos, state, entity)
+            })
+            .collect();
+        Decoration {
+            writes,
+            entities,
+            spawned,
+            drained,
+            marked: tile.take_marked(),
+            spiders,
+            settled,
+        }
+    }
+
+    /// The block entity a feature or structure left, as the chunk stores it.
+    fn block_entity_of(&self, entity: decorate::DecoratedBlockEntity) -> Option<BlockEntity> {
+        match entity {
+            decorate::DecoratedBlockEntity::LootChest { loot_table, seed } => {
+                if let Some(type_id) = self.registry.entity_id("minecraft:chest") {
+                    let mut data = Compound::new();
+                    data.insert("LootTable".into(), Tag::String(loot_table.into()));
+                    data.insert("LootTableSeed".into(), Tag::Long(seed));
+                    return Some(BlockEntity { type_id, data });
+                }
+            }
+            decorate::DecoratedBlockEntity::Suspicious { loot_table, seed } => {
+                if let Some(type_id) = self.registry.entity_id("minecraft:brushable_block") {
+                    let mut data = Compound::new();
+                    data.insert("LootTable".into(), Tag::String(loot_table));
+                    data.insert("LootTableSeed".into(), Tag::Long(seed));
+                    return Some(BlockEntity { type_id, data });
+                }
+            }
+            decorate::DecoratedBlockEntity::BeeNest { ticks_in_hive } => {
+                if let Some(type_id) = self.registry.entity_id("minecraft:beehive") {
+                    let hive = super::beehive::HiveData {
+                        occupants: ticks_in_hive
+                            .into_iter()
+                            .map(super::beehive::Occupant::new_bee)
+                            .collect(),
+                        flower_pos: None,
+                    };
+                    let mut data = Compound::new();
+                    if let Some(bees) = hive.bees_tag() {
+                        data.insert("bees".into(), bees);
+                    }
+                    return Some(BlockEntity { type_id, data });
+                }
+            }
+            decorate::DecoratedBlockEntity::MobSpawner { entity_id } => {
+                if let Some(type_id) = self.registry.entity_id("minecraft:mob_spawner") {
+                    let mut entity_nbt = Compound::new();
+                    entity_nbt.insert("id".into(), Tag::String(entity_id.into()));
+                    let mut spawn_data = Compound::new();
+                    spawn_data.insert("entity".into(), Tag::Compound(entity_nbt));
+                    let mut data = Compound::new();
+                    data.insert("Delay".into(), Tag::Short(20));
+                    data.insert("MinSpawnDelay".into(), Tag::Short(200));
+                    data.insert("MaxSpawnDelay".into(), Tag::Short(800));
+                    data.insert("SpawnCount".into(), Tag::Short(4));
+                    data.insert("MaxNearbyEntities".into(), Tag::Short(6));
+                    data.insert("RequiredPlayerRange".into(), Tag::Short(16));
+                    data.insert("SpawnRange".into(), Tag::Short(4));
+                    data.insert("SpawnData".into(), Tag::Compound(spawn_data));
+                    return Some(BlockEntity { type_id, data });
+                }
+            }
+        }
+        None
+    }
+
     fn terrain_from(
         &self,
-        blocks: impl Into<Arc<[u16]>>,
+        blocks: Arc<Vec<u16>>,
         floors: [i32; 256],
-        built_floors: [i32; 256],
         min_y: i32,
         biomes: Vec<u32>,
         world_surface_wg: [i32; 256],
+        carved: Box<[CarvedFluid]>,
     ) -> Arc<Terrain> {
-        let blocks: Arc<[u16]> = blocks.into();
         let world_surface = self.world_surface_of(&blocks, min_y);
         let biome_mask = biomes
             .iter()
@@ -3873,12 +4040,12 @@ impl RustGenerator {
         Arc::new(Terrain {
             min_y,
             floors,
-            built_floors,
             world_surface,
             world_surface_wg,
             biomes,
             biome_mask,
             blocks,
+            carved,
         })
     }
 
@@ -4329,7 +4496,9 @@ fn initial_light_from_u16(
                     if op > 0 || col_light[col] == 0 {
                         needs_spread = true;
                     }
-                    col_light[col] = col_light[col].saturating_sub(op);
+                    // Only full sky light falls without getting weaker.
+                    let loss = if col_light[col] == 15 { op } else { op.max(1) };
+                    col_light[col] = col_light[col].saturating_sub(loss);
                     grid_row[col] = col_light[col];
                 }
             }
@@ -4341,7 +4510,7 @@ fn initial_light_from_u16(
         // Propagate sky light horizontally/vertically across transparent blocks (e.g. under
         // tree canopies and shallow cliff overhangs) so sunlit ground doesn't stay at light 0.
         if needs_spread {
-            for _ in 0..8 {
+            for _ in 0..15 {
                 let mut changed = false;
                 for y_off in min_air_y..grid_h {
                     let row = y_off * 256;
@@ -4374,7 +4543,9 @@ fn initial_light_from_u16(
                                 best = best.max(grid[idx - 256].saturating_sub(step));
                             }
                             if y_off + 1 < grid_h {
-                                best = best.max(grid[idx + 256].saturating_sub(op));
+                                let above = grid[idx + 256];
+                                let loss = if above == 15 { op } else { step };
+                                best = best.max(above.saturating_sub(loss));
                             } else {
                                 best = best.max(15u8.saturating_sub(op));
                             }
@@ -4507,634 +4678,138 @@ impl ore_features::Host for super::anvil::AnvilChunkSource {
 
 impl ChunkGenerator for RustGenerator {
     fn generate(&self, dimension: Dimension, x: i32, z: i32) -> anyhow::Result<Generated> {
-        thread_local! {
-            static RAW_BLOCKS: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let _generate_timer = stage::enter(Stage::Generate);
         self.build_unclaimed_terrain(dimension, x, z);
-        let mut raw_blocks = RAW_BLOCKS.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+        self.decorate_around(dimension, x, z);
+        let _generate_timer = stage::enter(Stage::Generate);
         let mut prebuilt = self.prebuilt.remove(&(dimension, x, z));
         if prebuilt.is_none() {
             self.build_terrain(dimension, x, z);
             prebuilt = self.prebuilt.remove(&(dimension, x, z));
         }
-        let mut mineshaft_entities = Vec::new();
-        let mineshafts_placed = prebuilt.as_ref().is_some_and(|b| b.mineshafts_placed);
-        let (mut chunk, active_sections) = if let Some(built) = prebuilt {
-            raw_blocks = built.blocks;
-            mineshaft_entities = built.entities;
-            (built.chunk, built.active)
-        } else {
-            let beardifier = stage::time(Stage::Beardifier, || {
-                self.beardifier_for_chunk(dimension, x, z)
-            });
-            self.generator_for(dimension).generate_chunk_into_u16_with(
-                x,
-                z,
-                &mut raw_blocks,
-                beardifier.as_ref(),
-                true,
-            )
+        let mut chunk = match prebuilt {
+            Some(built) => built.chunk,
+            // Taken by an earlier `generate` of the same chunk.
+            None => {
+                let beardifier = stage::time(Stage::Beardifier, || {
+                    self.beardifier_for_chunk(dimension, x, z)
+                });
+                self.generator_for(dimension)
+                    .generate_chunk_into_u16_with(x, z, &mut Vec::new(), beardifier.as_ref(), true)
+                    .0
+            }
         };
-
         let min_y = chunk.min_y();
-        let height_blocks = chunk.height_blocks();
         let sections = chunk.sections().len();
-        // [PATCH NOTE: AVX2-HEIGHTMAP-SCAN] Runtime-dispatched AVX2 16-lane surface scan.
-        let scan_timer = stage::enter(Stage::HeightScan);
         let air_u16 = self.deco.air as u16;
-        let mut surface_h = [0u16; 256];
-        ferrite_world::simd_heightmap::scan_surface_heights_u16_air2(
-            &raw_blocks[..active_sections * 4096],
-            air_u16,
-            self.cave_air,
-            &mut surface_h,
-        );
-
-        let ow_feats = (dimension == Dimension::Overworld).then(|| self.overworld_features());
-        let exact_ores = ow_feats.is_some_and(|f| f.ore.is_some());
-        let own_biomes = (dimension == Dimension::Overworld).then(|| chunk_biomes(&chunk));
-        let (terrain_floors, terrain_surfaces) = if exact_ores {
-            let (ocean, surface) =
-                self.ocean_and_world_surface_of(&raw_blocks[..active_sections * 4096], min_y);
-            (Some(ocean), Some(surface))
-        } else {
-            (None, None)
-        };
-        drop(scan_timer);
-        if !mineshafts_placed
-            && let (Some(biomes), true) = (&own_biomes, dimension == Dimension::Overworld)
-        {
-            let floors = terrain_floors.unwrap_or_else(|| {
-                self.ocean_floor_of(&raw_blocks[..active_sections * 4096], min_y)
-            });
-            mineshaft_entities =
-                self.place_mineshafts(x, z, min_y, height_blocks, &mut raw_blocks, &floors, biomes);
-        }
-        let terrain_only =
-            exact_ores.then(|| Arc::<[u16]>::from(&raw_blocks[..active_sections * 4096]));
-        // `OCEAN_FLOOR_WG`/`WORLD_SURFACE_WG` are frozen before the `FEATURES` status writes
-        // anything (`ChunkStatus.FEATURES` only tracks `FINAL_HEIGHTMAPS`), so feature heightmap
-        // modifiers must read the terrain heights, never pieces or previous features.
-        let worldgen_heights = match (&terrain_floors, &terrain_surfaces) {
-            (Some(ocean_floor), Some(world_surface)) => Some(ore_features::WorldgenHeights {
-                ocean_floor: *ocean_floor,
-                world_surface: *world_surface,
-            }),
-            _ => None,
-        };
-        // `lakes` (step 1) and `local_modifications` (step 2, geodes). The terrain the neighbours
-        // read is the snapshot before both (`terrain_of` cannot place them without recursing), so
-        // the result does not depend on which chunk was generated first.
-        let mut feature_entities = Vec::new();
-        // Sized from the previous chunk on this thread: the overlay takes one cross-chunk write
-        // at a time across all feature steps, so starting from zero meant repeated rehashes.
-        thread_local! {
-            static CROSS_CHUNK_OVERLAY_HINT: std::cell::Cell<usize> =
-                const { std::cell::Cell::new(0) };
-        }
-        let mut cross_chunk_overlay =
-            ore_features::OverlayMap::with_capacity(CROSS_CHUNK_OVERLAY_HINT.get());
-        let mut feature_tile: Option<ore_features::Tile> = None;
-        let shared_ore_host = exact_ores.then(|| {
-            let mut seen = FxMap::default();
-            if let (Some(blocks_snap), Some(floors), Some(biomes), Some(surface)) = (
-                &terrain_only,
-                &terrain_floors,
-                &own_biomes,
-                &terrain_surfaces,
-            ) {
-                seen.insert(
-                    (x, z),
-                    self.terrain_from(
-                        Arc::clone(blocks_snap),
-                        *floors,
-                        *floors,
-                        min_y,
-                        biomes.clone(),
-                        *surface,
-                    ),
-                );
+        let mut raw_blocks = self.blocks_before(dimension, (x, z), u32::MAX);
+        raw_blocks.resize(sections * 4096, air_u16);
+        let mut spawned = Vec::new();
+        let mut marked: Vec<u32> = Vec::new();
+        for (origin, _) in decorations_around(x, z) {
+            let decoration = self.decoration(dimension, origin);
+            marked.extend(
+                decoration
+                    .marked
+                    .iter()
+                    .filter(|pos| (pos[0] >> 4, pos[2] >> 4) == (x, z))
+                    .map(|&pos| cell_index(pos, min_y) as u32)
+                    .filter(|&at| (at as usize) < raw_blocks.len()),
+            );
+            if origin == (x, z) {
+                spawned.extend(decoration.spawned.iter().cloned());
             }
-            OreHost {
-                generator: self,
-                seen: std::cell::RefCell::new(seen),
-                last: std::cell::Cell::new(None),
-                biome_sets: std::cell::RefCell::new(FxMap::default()),
+            for pos in &decoration.drained {
+                if (pos[0] >> 4, pos[2] >> 4) == (x, z)
+                    && let Some(cell) = raw_blocks.get_mut(cell_index(*pos, min_y))
+                    && *cell == air_u16
+                {
+                    *cell = self.deco.water as u16;
+                }
             }
-        });
-        let lakes_timer = stage::enter(Stage::LakesGeodes);
-        if let (Some(host), Some(ow)) = (&shared_ore_host, ow_feats)
-            && (ow.lake.is_some() || ow.geode.is_some())
-        {
-            if let Some(lakes) = &ow.lake {
-                feature_entities.extend(lakes.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    host,
-                    worldgen_heights.as_ref(),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    true,
-                ));
-            }
-            if let Some(geodes) = &ow.geode {
-                feature_entities.extend(geodes.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    host,
-                    worldgen_heights.as_ref(),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    true,
-                ));
-            }
-        }
-
-        // `applyBiomeDecoration` places the structures of a step before that step's features.
-        // The trial chambers belong to `underground_structures`, so they are written before the
-        // `monster_room` dungeons of the same step: a dungeon that intersects a chamber carves its
-        // cobblestone and cave air into the chamber walls afterwards.
-        drop(lakes_timer);
-        let pool_features =
-            ow_feats.and_then(|ow| ow.vegetation.as_ref().or(ow.surface_structure.as_ref()));
-        let struct_timer = stage::enter(Stage::StructBlocks);
-        let mut structure_entities = self.place_structure_blocks(
-            dimension,
-            x,
-            z,
-            min_y,
-            height_blocks,
-            &mut raw_blocks,
-            &surface_h,
-            shared_ore_host
-                .as_ref()
-                .zip(pool_features)
-                .map(|(host, features)| StructureFeatures {
-                    features,
-                    host,
-                    frozen: worldgen_heights.as_ref(),
-                    overlay: &mut cross_chunk_overlay,
-                    tile: feature_tile.as_ref(),
-                }),
-            StructureSteps::Underground,
-        );
-        drop(struct_timer);
-        let lakes_timer = stage::enter(Stage::LakesGeodes);
-        if let (Some(host), Some(ow)) = (&shared_ore_host, ow_feats)
-            && let Some(ug_structs) = &ow.underground_structure
-        {
-            feature_entities.extend(ug_structs.apply_with_overlay(
-                self.seed,
-                (x, z),
-                min_y,
-                height_blocks as i32,
-                &mut raw_blocks,
-                host,
-                worldgen_heights.as_ref(),
-                &mut cross_chunk_overlay,
-                &mut feature_tile,
-                true,
-            ));
-        }
-        if let (Some(host), Some(ow)) = (&shared_ore_host, ow_feats)
-            && let Some(surf_structs) = &ow.surface_structure
-        {
-            feature_entities.extend(surf_structs.apply_with_overlay(
-                self.seed,
-                (x, z),
-                min_y,
-                height_blocks as i32,
-                &mut raw_blocks,
-                host,
-                worldgen_heights.as_ref(),
-                &mut cross_chunk_overlay,
-                &mut feature_tile,
-                true,
-            ));
-        }
-
-        drop(lakes_timer);
-        let struct_timer = stage::enter(Stage::StructBlocks);
-        let starts = self.structure_starts(dimension, x, z).unwrap_or_default();
-        let assembled_structure: Option<Vec<([i32; 3], u32)>> =
-            starts.first().and_then(|(structure_id, bounds)| {
-                let max_y = min_y + height_blocks as i32 - 1;
-                let surf = Some(surface_h[8 * 16 + 8])
-                    .filter(|&h| h > 0)
-                    .map(|h| min_y + i32::from(h) - 1)
-                    .unwrap_or_else(|| (bounds[1] + bounds[4]) / 2);
-                let anchor_y = if dimension == Dimension::Nether {
-                    48
+            for (pos, state, entity) in &decoration.entities {
+                if (pos[0] >> 4, pos[2] >> 4) != (x, z) {
+                    continue;
+                }
+                let key = ((pos[0] & 15) as u8, pos[1], (pos[2] & 15) as u8);
+                // A later decoration may have replaced the block.
+                let kept = raw_blocks
+                    .get(cell_index(*pos, min_y))
+                    .is_some_and(|&now| ferrite_data::blocks::same_block(now, *state));
+                if kept {
+                    chunk.block_entities.insert(key, entity.clone());
                 } else {
-                    (surf + 1).clamp(min_y + 2, max_y - 24)
-                };
-                let s = self.seed ^ ((x as i64 as u64) << 32) ^ (z as i64 as u64 & 0xFFFF_FFFF);
-                self.jigsaw
-                    .assemble_structure(structure_id, s, [x * 16 + 8, anchor_y, z * 16 + 8], 10)
-                    .map(|blocks| {
-                        blocks
-                            .into_iter()
-                            .map(|(p, st)| (p, u32::from(st)))
-                            .collect()
-                    })
-            });
-        let surf_sy = ((64 - min_y).div_euclid(16) as usize).min(sections.saturating_sub(1));
-        let center_biome_id = chunk
-            .sections()
-            .get(surf_sy)
-            .and_then(|sec| sec.biomes().get(2 * 4 + 2))
-            .unwrap_or(0);
-        let center_biome = self
-            .registry
-            .biome_name(center_biome_id)
-            .unwrap_or("minecraft:plains");
-        // The fortress is built from its pieces, so decorate must not draw its placeholder shape.
-        let mut fortress_entities = Vec::new();
-        let mut fortress_top = min_y - 1;
-        if dimension == Dimension::Nether {
-            let _timer = stage::enter(Stage::Fortress);
-            let (top, entities, fences) =
-                self.build_fortress(x, z, &mut raw_blocks, min_y, height_blocks);
-            fortress_top = top;
-            fortress_entities = entities;
-            self.fix_fortress_fences(x, z, &mut raw_blocks, min_y, height_blocks, &fences);
-        }
-        // Jigsaw structures are built from their real pieces, in every chunk they touch.
-        // The structures of the later steps (villages, ruined portals, ...) are placed after the
-        // `underground_structures` features, as `applyBiomeDecoration` runs step by step.
-        structure_entities.extend(
-            self.place_structure_blocks(
-                dimension,
-                x,
-                z,
-                min_y,
-                height_blocks,
-                &mut raw_blocks,
-                &surface_h,
-                shared_ore_host
-                    .as_ref()
-                    .zip(pool_features)
-                    .map(|(host, features)| StructureFeatures {
-                        features,
-                        host,
-                        frozen: worldgen_heights.as_ref(),
-                        overlay: &mut cross_chunk_overlay,
-                        tile: feature_tile.as_ref(),
-                    }),
-                StructureSteps::Later,
-            ),
-        );
-        structure_entities.extend(self.place_template_structures(
-            dimension,
-            x,
-            z,
-            min_y,
-            height_blocks,
-            &mut raw_blocks,
-            terrain_floors.as_ref(),
-            true,
-        ));
-        for (pos, state) in self.portal_spills_into(dimension, x, z, min_y, height_blocks) {
-            let layer = (pos[1] - min_y) as usize;
-            let idx = layer * 256 + (pos[2].rem_euclid(16) * 16 + pos[0].rem_euclid(16)) as usize;
-            if let Some(slot) = raw_blocks.get_mut(idx) {
-                *slot = state;
+                    chunk.block_entities.remove(&key);
+                }
             }
         }
-        let procedural_entities = self.place_procedural_structures(
-            dimension,
-            x,
-            z,
-            min_y,
-            height_blocks,
-            &mut raw_blocks,
-        );
-        let stronghold_entities =
-            self.place_strongholds(x, z, min_y, height_blocks, &mut raw_blocks);
-        drop(struct_timer);
-        let starts: Vec<_> = starts
+        if !spawned.is_empty() {
+            self.pending_entities
+                .insert((dimension as u8, x, z), spawned);
+        }
+        let mut settling = settle::Settling::new(self, dimension, (x, z), min_y, &mut raw_blocks);
+        marked.splice(0..0, settling.aquifer_marks());
+        // One chunk section after another, each in the order of the marks. Mushrooms wait for the
+        // light.
+        marked.sort_by_key(|&at| at >> 12);
+        let (fungi, marked): (Vec<u32>, Vec<u32>) = marked
             .into_iter()
-            .filter(|(id, _)| {
-                let short = id.strip_prefix("minecraft:").unwrap_or(id);
-                id != "minecraft:fortress"
-                    && id != "minecraft:stronghold"
-                    && !self.assembly.knows(short)
-                    && !pieces::has_template_pieces(short)
-                    && !procedural_structures::has_procedural_structure(short)
-            })
-            .collect();
-        let nether_feats = (dimension == Dimension::Nether).then(|| self.nether_features());
-        let end_feats = (dimension == Dimension::End).then(|| self.end_features());
-        let decorate_timer = stage::enter(Stage::Decorate);
-        let (max_deco_y, mut deco_block_entities) = decorate::decorate_chunk_u16(
-            decorate::DecorateSpec {
-                seed: self.seed,
-                dimension,
-                chunk_x: x,
-                chunk_z: z,
-                min_y,
-                height_blocks,
-                pal: &self.deco,
-                surface_h: &surface_h,
-                structure_starts: &starts,
-                assembled_structure: assembled_structure.as_deref(),
-                center_biome,
-                exact_ores,
-                exact_lakes: ow_feats.is_some_and(|f| f.lake.is_some()),
-                exact_vegetation: ow_feats.is_some_and(|f| f.vegetation.is_some()),
-                exact_trees: ow_feats.is_some_and(|f| f.vegetation.is_some()),
-                exact_underground_structures: ow_feats
-                    .is_some_and(|f| f.underground_structure.is_some()),
-                exact_nether_features: nether_feats.is_some_and(|f| !f.is_empty()),
-                exact_end_features: end_feats.is_some_and(|f| !f.is_empty()),
-            },
-            &mut raw_blocks,
-        );
-        drop(decorate_timer);
-
-        // The underground structures (mineshafts, dungeons) come before the ores in vanilla's
-        // step order, so the ores only fill the stone they left.
-        if let (Some(ow), Some(ores), Some(terrain_only), Some(floors), Some(own_biomes)) = (
-            ow_feats,
-            ow_feats.and_then(|f| f.ore.as_ref()),
-            terrain_only,
-            terrain_floors,
-            own_biomes,
-        ) {
-            // `OCEAN_FLOOR_WG` is frozen before the `FEATURES` status writes anything:
-            // `ChunkStatus.FEATURES.heightmapsAfter()` is `FINAL_HEIGHTMAPS`, which does not
-            // contain the worldgen heightmaps, so `ProtoChunk.setBlockState` never updates them
-            // during structure or feature placement. Feeding the post-structure floors here made
-            // `OreFeature`'s reachability check flip whenever a feature (village tree) raised the
-            // column, which changes how many random draws the count loop consumes and desyncs
-            // the rest of the ore entry.
-            let own_terrain = self.terrain_from(
-                terrain_only,
-                floors,
-                floors,
-                min_y,
-                own_biomes,
-                worldgen_heights
-                    .as_ref()
-                    .map_or(floors, |heights| heights.world_surface),
-            );
-            // The origin's frozen heightmaps live in `own_terrain`; the generator cache keeps
-            // the structured snapshot neighbours read (`terrain_of`), so generating this chunk
-            // must not replace it with the bare terrain-only copy.
-            let host = shared_ore_host.as_ref().unwrap();
-            host.seen.borrow_mut().insert((x, z), own_terrain);
-            let ore_timer = stage::enter(Stage::Ores);
-            ores.apply_with_overlay(
-                self.seed,
-                (x, z),
-                min_y,
-                height_blocks as i32,
-                &mut raw_blocks,
-                host,
-                worldgen_heights.as_ref(),
-                &mut cross_chunk_overlay,
-                &mut feature_tile,
-                true,
-            );
-            drop(ore_timer);
-            let _ug_timer = stage::enter(Stage::UgDeco);
-            if let Some(ug_deco) = &ow.underground_decoration {
-                ug_deco.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    host,
-                    worldgen_heights.as_ref(),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    true,
-                );
-            }
-            // `fluid_springs` runs after `underground_ores`: a spring only fills the stone the
-            // ores left, and it is read back from the blocks already written above.
-            drop(_ug_timer);
-            let _spring_timer = stage::enter(Stage::Springs);
-            if let Some(springs) = &ow.spring {
-                springs.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    host,
-                    worldgen_heights.as_ref(),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    true,
-                );
-            }
-            drop(_spring_timer);
-            let _veg_timer = stage::enter(Stage::Vegetation);
-            if let Some(vegetation) = &ow.vegetation {
-                vegetation.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    host,
-                    worldgen_heights.as_ref(),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    false,
-                );
-            }
-            drop(_veg_timer);
-            let _top_timer = stage::enter(Stage::TopLayer);
-            if let Some(top_layer) = &ow.top_layer {
-                top_layer.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    host,
-                    worldgen_heights.as_ref(),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    false,
-                );
-            }
-        } else if let Some(nf) = nether_feats
-            && !nf.is_empty()
-        {
-            let _timer = stage::enter(Stage::DimFeatures);
-            let host = DimHost {
-                generator: self,
-                dimension,
-                min_y,
-                seen: std::cell::RefCell::new(HashMap::new()),
-            };
-            let frozen = ore_features::WorldgenHeights {
-                ocean_floor: self.ocean_floor_of(&raw_blocks[..active_sections * 4096], min_y),
-                world_surface: self.world_surface_of(&raw_blocks[..active_sections * 4096], min_y),
-            };
-            // Vanilla Nether `noise_settings` has height 128 (0..127); `below_top` anchors are
-            // relative to the 128-block Nether generation depth, not the 256-block chunk container.
-            for step_feats in nf {
-                step_feats.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    128,
-                    &mut raw_blocks,
-                    &host,
-                    Some(&frozen),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    true,
-                );
-            }
-        } else if let Some(ef) = end_feats
-            && !ef.is_empty()
-        {
-            let _timer = stage::enter(Stage::DimFeatures);
-            let host = DimHost {
-                generator: self,
-                dimension,
-                min_y,
-                seen: std::cell::RefCell::new(HashMap::new()),
-            };
-            let frozen = ore_features::WorldgenHeights {
-                ocean_floor: self.ocean_floor_of(&raw_blocks[..active_sections * 4096], min_y),
-                world_surface: self.world_surface_of(&raw_blocks[..active_sections * 4096], min_y),
-            };
-            for step_feats in ef {
-                step_feats.apply_with_overlay(
-                    self.seed,
-                    (x, z),
-                    min_y,
-                    height_blocks as i32,
-                    &mut raw_blocks,
-                    &host,
-                    Some(&frozen),
-                    &mut cross_chunk_overlay,
-                    &mut feature_tile,
-                    true,
-                );
-            }
-        }
-        CROSS_CHUNK_OVERLAY_HINT.set(cross_chunk_overlay.len());
+            .partition(|&at| ore_features::is_fungus(settling.state(at)));
+        settling.visit(&marked, |_| false);
+        settling.flow_in();
         apply_bubble_columns(&mut raw_blocks);
-        for (pos, entity) in fortress_entities {
-            deco_block_entities.push((
-                pos,
-                match entity {
-                    fortress_blocks::FortressEntity::Chest { seed } => {
-                        decorate::DecoratedBlockEntity::LootChest {
-                            loot_table: "minecraft:chests/nether_bridge",
-                            seed,
-                        }
-                    }
-                    fortress_blocks::FortressEntity::Spawner => {
-                        decorate::DecoratedBlockEntity::MobSpawner {
-                            entity_id: "minecraft:blaze",
-                        }
-                    }
-                },
-            ));
-        }
-        let max_deco_y = max_deco_y.max(fortress_top);
-        let deco_sections = if max_deco_y >= min_y {
-            (((max_deco_y - min_y) as usize) / 16 + 1).min(sections)
-        } else {
-            0
+        let pack = |chunk: &mut ferrite_world::Chunk, raw_blocks: &[u16]| {
+            let _timer = stage::enter(Stage::Pack);
+            let filled = (0..sections)
+                .rev()
+                .find(|&sy| {
+                    raw_blocks[sy * 4096..(sy + 1) * 4096]
+                        .iter()
+                        .any(|&b| b != air_u16)
+                })
+                .map_or(0, |sy| sy + 1);
+            for sy in 0..filled {
+                let _ = chunk.sections_mut()[sy].set_blocks_u16(
+                    &raw_blocks[sy * 4096..(sy + 1) * 4096],
+                    self.registry.as_ref(),
+                );
+            }
+            filled
         };
-        let pack_timer = stage::enter(Stage::Pack);
-        let mut final_sections = active_sections.max(deco_sections);
-        for sy in (final_sections..sections).rev() {
-            if raw_blocks[sy * 4096..(sy + 1) * 4096]
-                .iter()
-                .any(|&b| b != air_u16)
-            {
-                final_sections = sy + 1;
-                break;
-            }
-        }
-        for sy in 0..final_sections {
-            let _ = chunk.sections_mut()[sy].set_blocks_u16(
-                &raw_blocks[sy * 4096..(sy + 1) * 4096],
-                self.registry.as_ref(),
-            );
-        }
-        deco_block_entities.extend(
-            feature_entities.into_iter().map(|([wx, wy, wz], e)| {
-                ((wx.rem_euclid(16) as u8, wy, wz.rem_euclid(16) as u8), e)
-            }),
-        );
-        deco_block_entities.extend(procedural_entities);
-        deco_block_entities.extend(stronghold_entities);
-        deco_block_entities.extend(mineshaft_entities);
-        for (pos, entity) in structure_entities {
-            chunk.block_entities.insert(pos, entity);
-        }
-        for (pos, entity) in deco_block_entities {
-            match entity {
-                decorate::DecoratedBlockEntity::LootChest { loot_table, seed } => {
-                    if let Some(type_id) = self.registry.entity_id("minecraft:chest") {
-                        let mut data = Compound::new();
-                        data.insert("LootTable".into(), Tag::String(loot_table.into()));
-                        data.insert("LootTableSeed".into(), Tag::Long(seed));
-                        chunk
-                            .block_entities
-                            .insert(pos, BlockEntity { type_id, data });
-                    }
-                }
-                decorate::DecoratedBlockEntity::MobSpawner { entity_id } => {
-                    if let Some(type_id) = self.registry.entity_id("minecraft:mob_spawner") {
-                        let mut entity_nbt = Compound::new();
-                        entity_nbt.insert("id".into(), Tag::String(entity_id.into()));
-                        let mut spawn_data = Compound::new();
-                        spawn_data.insert("entity".into(), Tag::Compound(entity_nbt));
-                        let mut data = Compound::new();
-                        data.insert("Delay".into(), Tag::Short(20));
-                        data.insert("MinSpawnDelay".into(), Tag::Short(200));
-                        data.insert("MaxSpawnDelay".into(), Tag::Short(800));
-                        data.insert("SpawnCount".into(), Tag::Short(4));
-                        data.insert("MaxNearbyEntities".into(), Tag::Short(6));
-                        data.insert("RequiredPlayerRange".into(), Tag::Short(16));
-                        data.insert("SpawnRange".into(), Tag::Short(4));
-                        data.insert("SpawnData".into(), Tag::Compound(spawn_data));
-                        chunk
-                            .block_entities
-                            .insert(pos, BlockEntity { type_id, data });
-                    }
-                }
-            }
-        }
-        drop(pack_timer);
-        stage::time(Stage::Heightmaps, || {
-            chunk.compute_heightmaps_from_u16(
-                &raw_blocks[..final_sections * 4096],
-                self.registry.as_ref(),
-            )
-        });
+        let heights = |chunk: &mut ferrite_world::Chunk, raw_blocks: &[u16]| {
+            stage::time(Stage::Heightmaps, || {
+                chunk.compute_heightmaps_from_u16(raw_blocks, self.registry.as_ref())
+            });
+        };
+        let filled = pack(&mut chunk, &raw_blocks);
+        heights(&mut chunk, &raw_blocks[..filled * 4096]);
         let light = stage::time(Stage::Light, || {
             initial_light_from_u16(
                 dimension,
                 &chunk,
-                &raw_blocks[..final_sections * 4096],
+                &raw_blocks[..filled * 4096],
                 self.registry.as_ref(),
             )
         });
-        RAW_BLOCKS.with(|cell| {
-            *cell.borrow_mut() = raw_blocks;
-        });
-
+        // Mushrooms only stay where it is dark, which is known once the chunk is lit.
+        if !fungi.is_empty() {
+            let before = raw_blocks.clone();
+            let around = SkyAround::new(self, dimension, (x, z), min_y, &before);
+            let bright = |pos: [i32; 3]| {
+                let [x, y, z] = pos;
+                let section = ((y - min_y) >> 4) as usize + 1;
+                let cell = (((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize;
+                [&light.sky, &light.block].into_iter().any(|sections| {
+                    matches!(&sections[section], LightSection::Data(data)
+                        if (data[cell >> 1] >> ((cell & 1) * 4)) & 15 >= 13)
+                }) || dimension == Dimension::Overworld && around.lights_border(pos)
+            };
+            settle::Settling::new(self, dimension, (x, z), min_y, &mut raw_blocks)
+                .visit(&fungi, bright);
+            if raw_blocks != before {
+                let filled = pack(&mut chunk, &raw_blocks);
+                heights(&mut chunk, &raw_blocks[..filled * 4096]);
+            }
+        }
         Ok(Generated { chunk, light })
     }
 
@@ -5608,8 +5283,8 @@ mod tests {
 
     /// FNV-1a over the network encoding of every chunk of a seed-777 overworld grid, features
     /// included. Pins the decoration step (ore veins, trees, ...) bit for bit across
-    /// performance work; the value was taken from the code before the ore-placement rewrite.
-    const OVERWORLD_FEATURES_HASH: u64 = 1_953_490_932_214_804_893;
+    /// performance work; the value was taken when the decorations matched the 26.3 server.
+    const OVERWORLD_FEATURES_HASH: u64 = 2_032_905_305_461_208_596;
 
     #[test]
     fn overworld_full_generation_checksum_is_stable() {
@@ -5645,8 +5320,8 @@ mod tests {
     }
 
     /// Differential pin for the whole generator (terrain, surface rules, carvers, features) over
-    /// several seeds and far-apart regions, 3x3 chunks each. The values were taken from the code
-    /// before the surface-rule performance work (jitter memo, ore vein gates); `worldgen_hash`
+    /// several seeds and far-apart regions, 3x3 chunks each. The values were taken when
+    /// terrain and decorations matched the 26.3 server; `worldgen_hash`
     /// (`cargo run --release -p ferrite-server --example worldgen_hash`) prints the same table.
     #[test]
     fn overworld_multi_seed_checksums_are_stable() {
@@ -5656,17 +5331,18 @@ mod tests {
         }
         // `(seed, chunk x, chunk z, hash)`
         const EXPECTED: &[(u64, i32, i32, u64)] = &[
-            (1, 0, 0, 17_847_355_155_495_440_620),
-            (4242, 600, -300, 16_164_676_043_063_733_959),
-            (9001, -2000, 1500, 631_495_281_735_894_964),
-            (31337, 40, 4000, 16_678_162_199_943_685_955),
-            (2024, -770, -90, 9_652_374_623_464_672_839),
-            (777, 3000, 3000, 3_782_843_082_229_859_846),
-            (0xDEAD_BEEF, -1500, -2500, 9_727_597_549_285_516_622),
-            (123_456_789, 250, 250, 10_621_029_030_494_033_889),
+            (1, 0, 0, 11_654_293_002_817_638_973),
+            (4242, 600, -300, 7_982_420_410_900_613_577),
+            (9001, -2000, 1500, 14_641_207_703_794_588_891),
+            (31337, 40, 4000, 13_434_728_998_263_234_335),
+            (2024, -770, -90, 2_558_552_072_374_781_711),
+            (777, 3000, 3000, 4_179_460_938_734_197_178),
+            (0xDEAD_BEEF, -1500, -2500, 5_269_647_609_642_016_721),
+            (123_456_789, 250, 250, 12_372_890_618_974_589_609),
         ];
         let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
-        for &(seed, ox, oz, want) in EXPECTED {
+        let mut found = Vec::new();
+        for &(seed, ox, oz, _) in EXPECTED {
             let generator = RustGenerator::with_vanilla_data(seed, Arc::clone(&registry), &base);
             let mut hash = 0xcbf2_9ce4_8422_2325_u64;
             for cz in oz..oz + 3 {
@@ -5681,8 +5357,530 @@ mod tests {
                     );
                 }
             }
-            assert_eq!(hash, want, "seed {seed} at chunk ({ox}, {oz})");
+            found.push((seed, ox, oz, hash));
         }
+        assert_eq!(found, EXPECTED);
+    }
+
+    /// One chunk of every biome, for seed 12345. The first hash is of the terrain, which was the
+    /// same block for block as that of a 26.3 server in the 8x8 chunks around. The second one is
+    /// of the complete chunk: every decoration around it was compared with the server's on the
+    /// blocks the server had, so it only differs from the server in the order of the chunks.
+    #[test]
+    fn every_biome_is_as_compared_with_vanilla() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        if !base.exists() {
+            return;
+        }
+        // `(dimension, chunk x, chunk z, terrain, complete)`
+        const EXPECTED: &[(Dimension, i32, i32, u64, u64)] = &[
+            (
+                Dimension::Overworld,
+                -1344,
+                -248,
+                15_495_312_486_240_349_309,
+                13_236_499_783_346_181_966,
+            ), // badlands
+            (
+                Dimension::Overworld,
+                -1416,
+                -264,
+                1_538_946_191_150_708_167,
+                496_340_670_336_928_460,
+            ), // bamboo_jungle
+            (
+                Dimension::Overworld,
+                -1352,
+                -144,
+                16_786_947_956_797_546_873,
+                2_564_739_741_647_741_015,
+            ), // beach
+            (
+                Dimension::Overworld,
+                -1456,
+                -152,
+                637_970_969_048_319_363,
+                5_289_146_436_221_391_672,
+            ), // birch_forest
+            (
+                Dimension::Overworld,
+                -1264,
+                -1144,
+                447_170_533_752_517_463,
+                6_597_395_478_653_749_184,
+            ), // cherry_grove
+            (
+                Dimension::Overworld,
+                -1424,
+                -1448,
+                17_884_565_593_714_563_900,
+                10_917_629_024_884_697_154,
+            ), // cold_ocean
+            (
+                Dimension::Overworld,
+                -1496,
+                -1032,
+                4_067_969_939_291_188_739,
+                12_295_156_903_515_963_984,
+            ), // dappled_forest
+            (
+                Dimension::Overworld,
+                -1424,
+                -160,
+                1_290_043_607_724_101_876,
+                12_639_915_619_170_402_045,
+            ), // dark_forest
+            (
+                Dimension::Overworld,
+                -1416,
+                -1472,
+                13_287_285_488_482_180_101,
+                17_044_336_402_997_621_308,
+            ), // deep_cold_ocean
+            (
+                Dimension::Overworld,
+                -1496,
+                -1344,
+                1_592_852_117_843_424_155,
+                16_905_027_167_884_429_816,
+            ), // deep_dark
+            (
+                Dimension::Overworld,
+                -1480,
+                -904,
+                15_756_376_662_908_209_650,
+                13_240_443_827_097_490_395,
+            ), // deep_frozen_ocean
+            (
+                Dimension::Overworld,
+                -1496,
+                1336,
+                14_844_595_154_225_686_077,
+                14_170_953_230_583_390_454,
+            ), // deep_lukewarm_ocean
+            (
+                Dimension::Overworld,
+                -1496,
+                -1456,
+                16_527_702_431_578_384_826,
+                11_290_424_184_008_621_286,
+            ), // deep_ocean
+            (
+                Dimension::Overworld,
+                -1488,
+                640,
+                809_857_972_158_101_003,
+                10_728_653_378_366_808_007,
+            ), // desert
+            (
+                Dimension::Overworld,
+                -1464,
+                -1392,
+                11_697_171_073_968_356_797,
+                16_289_802_286_566_637_068,
+            ), // dripstone_caves
+            (
+                Dimension::Overworld,
+                -1312,
+                -256,
+                18_422_387_585_590_492_373,
+                7_057_555_469_658_100_221,
+            ), // eroded_badlands
+            (
+                Dimension::Overworld,
+                -1336,
+                -88,
+                15_683_518_236_184_638_949,
+                10_845_021_397_552_180_275,
+            ), // flower_forest
+            (
+                Dimension::Overworld,
+                -1496,
+                -1400,
+                2_232_666_144_009_320_166,
+                2_139_958_069_784_657_634,
+            ), // forest
+            (
+                Dimension::Overworld,
+                -1416,
+                -1496,
+                369_882_683_121_535_546,
+                12_705_226_358_395_044_267,
+            ), // frozen_ocean
+            (
+                Dimension::Overworld,
+                -1128,
+                -504,
+                1_748_202_719_241_002_727,
+                41_421_259_411_075_051,
+            ), // frozen_peaks
+            (
+                Dimension::Overworld,
+                1104,
+                56,
+                15_752_150_864_996_523_356,
+                10_869_840_104_478_146_793,
+            ), // frozen_river
+            (
+                Dimension::Overworld,
+                -1480,
+                -1312,
+                3_679_677_824_120_920_305,
+                13_048_843_552_570_742_834,
+            ), // grove
+            (
+                Dimension::Overworld,
+                -1424,
+                -432,
+                15_256_356_022_723_660_556,
+                8_869_838_495_794_477_644,
+            ), // ice_spikes
+            (
+                Dimension::Overworld,
+                -1064,
+                -952,
+                11_134_054_895_745_221_840,
+                12_605_163_176_126_032_210,
+            ), // jagged_peaks
+            (
+                Dimension::Overworld,
+                -1424,
+                -272,
+                14_421_943_177_503_680_460,
+                14_928_208_695_521_155_872,
+            ), // jungle
+            (
+                Dimension::Overworld,
+                -1464,
+                -192,
+                11_413_159_586_680_113_630,
+                8_726_841_634_705_846_228,
+            ), // lukewarm_ocean
+            (
+                Dimension::Overworld,
+                -1448,
+                -1496,
+                3_365_240_143_570_258_046,
+                16_552_555_499_100_324_227,
+            ), // lush_caves
+            (
+                Dimension::Overworld,
+                -1424,
+                648,
+                15_113_445_349_834_638_360,
+                10_094_334_957_782_621_433,
+            ), // mangrove_swamp
+            (
+                Dimension::Overworld,
+                -1424,
+                288,
+                1_927_962_291_050_820_285,
+                17_473_639_172_079_333_888,
+            ), // meadow
+            (
+                Dimension::Overworld,
+                -1448,
+                432,
+                8_346_457_377_120_858_901,
+                962_882_021_692_073_631,
+            ), // mushroom_fields
+            (
+                Dimension::Overworld,
+                -1496,
+                -1472,
+                16_729_025_976_354_966_508,
+                3_486_759_837_982_225_188,
+            ), // ocean
+            (
+                Dimension::Overworld,
+                -1496,
+                -752,
+                10_216_337_215_144_156_428,
+                14_160_653_258_149_486_490,
+            ), // old_growth_birch_forest
+            (
+                Dimension::Overworld,
+                -1472,
+                -728,
+                3_895_235_524_664_767_212,
+                11_808_257_311_673_818_462,
+            ), // old_growth_pine_taiga
+            (
+                Dimension::Overworld,
+                -1424,
+                -1352,
+                2_892_554_471_616_943_955,
+                6_263_187_188_626_244_425,
+            ), // old_growth_spruce_taiga
+            (
+                Dimension::Overworld,
+                -1464,
+                1192,
+                9_589_549_986_879_023_930,
+                6_845_493_283_487_760_374,
+            ), // pale_garden
+            (
+                Dimension::Overworld,
+                -1480,
+                -1384,
+                2_442_750_066_398_453_507,
+                7_724_509_432_804_239_906,
+            ), // plains
+            (
+                Dimension::Overworld,
+                -664,
+                176,
+                13_792_765_052_687_090_486,
+                16_175_520_964_171_213_066,
+            ), // river
+            (
+                Dimension::Overworld,
+                -1424,
+                616,
+                619_841_043_704_078_475,
+                17_121_298_294_398_789_521,
+            ), // savanna
+            (
+                Dimension::Overworld,
+                -1104,
+                1256,
+                9_550_117_441_999_105_008,
+                12_888_285_185_575_493_491,
+            ), // savanna_plateau
+            (
+                Dimension::Overworld,
+                680,
+                1344,
+                12_333_862_898_450_202_103,
+                16_854_979_115_782_694_666,
+            ), // snowy_beach
+            (
+                Dimension::Overworld,
+                -1496,
+                -1264,
+                2_749_768_715_310_635_800,
+                15_061_769_472_491_848_828,
+            ), // snowy_plains
+            (
+                Dimension::Overworld,
+                -1496,
+                -1320,
+                9_863_488_908_209_543_675,
+                2_185_606_172_580_071_681,
+            ), // snowy_slopes
+            (
+                Dimension::Overworld,
+                -1456,
+                -1328,
+                8_844_780_938_219_412_149,
+                10_007_126_598_987_619_908,
+            ), // snowy_taiga
+            (
+                Dimension::Overworld,
+                -1488,
+                -176,
+                964_406_487_599_263_233,
+                8_318_419_083_009_714_038,
+            ), // sparse_jungle
+            (
+                Dimension::Overworld,
+                376,
+                1192,
+                9_496_616_407_521_328_985,
+                13_788_924_703_325_326_735,
+            ), // stony_peaks
+            (
+                Dimension::Overworld,
+                -1032,
+                1384,
+                6_966_880_050_368_596_356,
+                15_369_240_233_366_370_348,
+            ), // stony_shore
+            (
+                Dimension::Overworld,
+                -1448,
+                -872,
+                13_654_222_481_173_286_366,
+                15_085_493_578_005_327_076,
+            ), // sulfur_caves
+            (
+                Dimension::Overworld,
+                -1368,
+                -80,
+                14_072_244_715_839_491_662,
+                3_902_045_194_434_678_758,
+            ), // sunflower_plains
+            (
+                Dimension::Overworld,
+                -1496,
+                -1008,
+                14_397_270_289_543_342_935,
+                1_712_924_916_185_934_416,
+            ), // swamp
+            (
+                Dimension::Overworld,
+                -1424,
+                -1336,
+                12_981_956_003_434_942_567,
+                16_696_760_362_918_326_052,
+            ), // taiga
+            (
+                Dimension::Overworld,
+                -1464,
+                672,
+                17_967_905_781_388_797_513,
+                7_661_185_933_079_819_144,
+            ), // warm_ocean
+            (
+                Dimension::Overworld,
+                -1408,
+                -144,
+                18_441_186_357_078_957_248,
+                6_837_007_225_709_542_859,
+            ), // windswept_forest
+            (
+                Dimension::Overworld,
+                -1432,
+                -1040,
+                17_411_051_671_425_593_490,
+                8_270_579_901_641_479_731,
+            ), // windswept_gravelly_hills
+            (
+                Dimension::Overworld,
+                -928,
+                -1120,
+                15_394_597_239_945_101_711,
+                10_566_319_392_674_083_832,
+            ), // windswept_hills
+            (
+                Dimension::Overworld,
+                -1224,
+                1408,
+                4_500_456_063_551_561_614,
+                17_348_843_299_590_921_452,
+            ), // windswept_savanna
+            (
+                Dimension::Overworld,
+                -1160,
+                336,
+                8_992_468_659_859_212_194,
+                18_145_835_597_908_518_556,
+            ), // wooded_badlands
+            (
+                Dimension::Nether,
+                -240,
+                -104,
+                9_013_029_045_468_810_609,
+                14_199_373_533_092_006_174,
+            ), // basalt_deltas
+            (
+                Dimension::Nether,
+                -232,
+                -216,
+                1_964_581_019_532_136_148,
+                5_002_931_461_312_011_407,
+            ), // crimson_forest
+            (
+                Dimension::Nether,
+                -240,
+                -280,
+                1_539_809_415_577_160_173,
+                4_997_037_267_816_868_359,
+            ), // nether_wastes
+            (
+                Dimension::Nether,
+                -240,
+                -184,
+                17_697_312_577_982_780_260,
+                16_774_063_521_365_087_083,
+            ), // soul_sand_valley
+            (
+                Dimension::Nether,
+                -248,
+                -264,
+                12_140_849_380_920_279_905,
+                11_827_587_059_508_955_502,
+            ), // warped_forest
+            (
+                Dimension::End,
+                0,
+                -120,
+                1_581_567_842_512_299_553,
+                7_209_479_914_417_135_757,
+            ), // end_barrens
+            (
+                Dimension::End,
+                200,
+                16,
+                12_372_161_339_379_296_443,
+                18_150_405_972_413_107_070,
+            ), // end_highlands
+            (
+                Dimension::End,
+                -200,
+                112,
+                4_443_951_893_255_890_783,
+                706_758_949_870_247_784,
+            ), // end_midlands
+            (
+                Dimension::End,
+                -344,
+                -400,
+                14_695_981_039_346_656_037,
+                7_486_121_293_086_438_949,
+            ), // small_end_islands
+            (
+                Dimension::End,
+                -64,
+                -8,
+                14_695_981_039_346_656_037,
+                7_486_121_293_086_438_949,
+            ), // the_end
+        ];
+        let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
+        let generator = RustGenerator::with_vanilla_data(12345, registry, &base);
+        let hashes = |&(dimension, x, z, ..): &(Dimension, i32, i32, u64, u64)| {
+            let mut terrain = 0xcbf2_9ce4_8422_2325_u64;
+            let mut blocks = generator.blocks_before(dimension, (x, z), 0);
+            let filled = blocks.iter().rposition(|&state| state != 0);
+            blocks.truncate(filled.map_or(0, |at| at + 1));
+            fnv_bytes(
+                &mut terrain,
+                blocks.iter().flat_map(|state| state.to_le_bytes()),
+            );
+            let mut complete = 0xcbf2_9ce4_8422_2325_u64;
+            for section in generator
+                .generate(dimension, x, z)
+                .unwrap()
+                .chunk
+                .sections()
+            {
+                fnv_bytes(&mut complete, section.encode_network());
+            }
+            [terrain, complete]
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let differ = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(row) = EXPECTED.get(at) else {
+                            return;
+                        };
+                        let [terrain, complete] = hashes(row);
+                        if (terrain, complete) != (row.3, row.4) {
+                            let found = (row.0, row.1, row.2, terrain, complete);
+                            differ.lock().unwrap().push((at, found));
+                        }
+                    }
+                });
+            }
+        });
+        let mut differ = differ.into_inner().unwrap();
+        differ.sort_by_key(|&(at, _)| at);
+        assert!(differ.is_empty(), "{differ:#?}");
     }
 
     /// `(seed, chunk x, chunk z)` of badlands (all three kinds), desert, mangrove swamp, frozen
@@ -5727,8 +5925,8 @@ mod tests {
         }
     }
 
-    /// Differential pin for the surface pass on the rare-biome regions. Taken from the code before
-    /// the surface-rule performance work; `surface_hash` prints the same value as `targets`.
+    /// Differential pin for the surface pass on the rare-biome regions. Taken when the terrain
+    /// matched the 26.3 server; `surface_hash` prints the same value as `targets`.
     #[test]
     fn overworld_surface_rare_biomes_checksum_is_stable() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
@@ -5745,7 +5943,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(hash, 11_552_378_414_217_048_615);
+        assert_eq!(hash, 8_504_893_196_359_753_312);
     }
 
     /// The wide surface sweep: 16 x 16 chunks spaced 8 apart for six seeds (1536 chunks). Run it
@@ -5758,12 +5956,12 @@ mod tests {
             return;
         }
         const EXPECTED: &[(u64, u64)] = &[
-            (1, 1_855_648_052_740_740_408),
-            (2, 11_064_659_554_820_576_904),
-            (3, 9_987_009_868_887_396_764),
-            (4, 12_257_026_719_602_402_676),
-            (5, 11_514_462_642_403_211_194),
-            (6, 13_598_936_315_150_523_407),
+            (1, 6_497_313_905_387_786_368),
+            (2, 10_155_026_280_376_854_259),
+            (3, 13_758_336_065_758_702_826),
+            (4, 992_886_517_071_917_245),
+            (5, 18_119_621_332_532_427_436),
+            (6, 10_318_949_843_652_747_474),
         ];
         let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
         for &(seed, want) in EXPECTED {
@@ -6902,13 +7100,10 @@ mod tests {
         );
     }
 
-    /// The ore host stashes bare terrain for a neighbour; `terrain_of` stashes it with the
-    /// mineshafts already placed. A chunk must generate the same blocks from either stash: the
-    /// mineshaft pass reads what it has written (pillar supports, cobweb sturdiness), so a second
-    /// pass over its own output adds blocks the first pass did not, and the stronghold's brick
-    /// selector then draws for them.
+    /// A neighbour's decoration builds the terrain of a chunk before the chunk itself is asked
+    /// for. The chunk must be the same either way.
     #[test]
-    fn a_warm_terrain_stash_does_not_repeat_the_mineshaft_pass() {
+    fn a_chunk_does_not_depend_on_who_built_its_terrain() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
         if !base.exists() {
             return;
@@ -6916,49 +7111,17 @@ mod tests {
         let registry = Arc::new(RuntimeRegistry::load(&base).unwrap());
         // A chunk with a mineshaft under the stronghold.
         let (cx, cz) = (-30, -105);
-        let bare = RustGenerator::with_vanilla_data(777, Arc::clone(&registry), &base);
-        {
-            let beardifier = bare.beardifier_for_chunk(Dimension::Overworld, cx, cz);
-            let mut blocks = Vec::new();
-            let (chunk, active) = bare.overworld.generate_chunk_into_u16_with(
-                cx,
-                cz,
-                &mut blocks,
-                beardifier.as_ref(),
-                true,
-            );
-            bare.prebuilt.insert(
-                (Dimension::Overworld, cx, cz),
-                Prebuilt {
-                    chunk,
-                    active,
-                    blocks,
-                    entities: Vec::new(),
-                    mineshafts_placed: false,
-                },
-            );
-        }
-        let cold = bare.generate(Dimension::Overworld, cx, cz).unwrap().chunk;
-        let warm_generator = RustGenerator::with_vanilla_data(777, registry, &base);
-        let _ = warm_generator.terrain_of(cx, cz);
-        let warm = warm_generator
-            .generate(Dimension::Overworld, cx, cz)
-            .unwrap()
-            .chunk;
-        let mut differ = 0usize;
-        for z in 0..16u8 {
-            for x in 0..16u8 {
-                for y in -64..320 {
-                    if cold.block(x, y, z) != warm.block(x, y, z) {
-                        differ += 1;
-                    }
-                }
+        let generate = |terrain_first: bool| {
+            let g = RustGenerator::with_vanilla_data(777, Arc::clone(&registry), &base);
+            if terrain_first {
+                let _ = g.terrain_of(cx, cz);
             }
-        }
-        assert_eq!(
-            differ, 0,
-            "chunk {cx},{cz} depends on which terrain stash served it"
-        );
+            let chunk = g.generate(Dimension::Overworld, cx, cz).unwrap().chunk;
+            (0..16 * 16 * 384)
+                .map(|at| chunk.block((at % 16) as u8, at / 256 - 64, (at / 16 % 16) as u8))
+                .collect::<Vec<_>>()
+        };
+        assert!(generate(false) == generate(true));
     }
 
     #[test]
@@ -7382,82 +7545,120 @@ mod tests {
         );
     }
 
-    /// The features of a chunk replay the neighbours' features on the neighbours' terrain, and a
-    /// neighbour that holds a ruined portal has its netherrack in place (fixture world, seed
-    /// -540760265: the portal of chunk (2, 1) and the spread into chunk (1, 1)).
+    /// What a chunk's decoration finds in a neighbour includes the ruined portal placed there
+    /// before and its spread (fixture world, seed -540760265: the portal of chunk (2, 1) and the
+    /// spread into chunk (1, 1)).
     #[test]
-    fn feature_terrain_holds_the_neighbouring_ruined_portal() {
+    fn a_ruined_portal_spreads_into_the_neighbouring_chunk() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
         let Ok(registry) = RuntimeRegistry::load(&base) else {
             return;
         };
         let g = RustGenerator::with_vanilla_data(-540_760_265i64 as u64, Arc::new(registry), &base);
-        let netherrack =
-            ferrite_data::blocks::default_state("minecraft:netherrack").unwrap() as u16;
-        let count = |t: &Terrain| t.blocks.iter().filter(|&&b| b == netherrack).count();
+        let netherrack = ferrite_data::blocks::default_state("minecraft:netherrack").unwrap();
         for chunk in [(2, 1), (1, 1)] {
-            let raw = g.terrain_of(chunk.0, chunk.1);
-            let seen = g.terrain_for_features(chunk.0, chunk.1);
+            let bare = g.terrain_of(chunk.0, chunk.1);
+            assert!(!bare.blocks.contains(&netherrack));
+            let complete = g.blocks_before(Dimension::Overworld, chunk, u32::MAX);
             assert!(
-                count(&seen) > count(&raw),
+                complete.contains(&netherrack),
                 "chunk {chunk:?} lacks the portal netherrack"
             );
         }
-        let far = g.terrain_of(40, 40);
-        assert!(Arc::ptr_eq(&far, &g.terrain_for_features(40, 40)));
     }
 
-    /// `WORLD_SURFACE_WG` stays the bare terrain height after structures and ruined-portal
-    /// spills are laid into the neighbour snapshot; only the live `WORLD_SURFACE` rises.
+    /// `WORLD_SURFACE_WG` stays the height of the bare terrain when houses stand on it.
     #[test]
-    fn world_surface_wg_ignores_structures_and_portals() {
+    fn world_surface_wg_ignores_structures() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
         let Ok(registry) = RuntimeRegistry::load(&base) else {
             return;
         };
-        let g = RustGenerator::with_vanilla_data(-540_760_265i64 as u64, Arc::new(registry), &base);
-        let raw = g.terrain_of(2, 1);
-        let seen = g.terrain_for_features(2, 1);
-        assert_eq!(raw.world_surface_wg, seen.world_surface_wg);
-        // A village chunk whose houses stand above the terrain: the live heightmap follows the
-        // houses, while the frozen worldgen heightmap stays at the bare terrain.
-        let g = RustGenerator::with_vanilla_data(
-            777,
-            Arc::new(RuntimeRegistry::load(&base).unwrap()),
-            &base,
-        );
-        let village = g.terrain_of(38, 22);
+        let g = RustGenerator::with_vanilla_data(777, Arc::new(registry), &base);
+        let bare = g.terrain_of(38, 22);
+        let complete = g.blocks_before(Dimension::Overworld, (38, 22), u32::MAX);
+        let air = g.deco.air as u16;
+        let risen = (0..256).filter(|&column| {
+            let top = bare.world_surface_wg[column];
+            (top + 2..320).any(|y| {
+                let at = (y - bare.min_y) as usize * 256 + column;
+                complete.get(at).is_some_and(|&state| state != air)
+            })
+        });
         assert!(
-            village
-                .world_surface
-                .iter()
-                .zip(village.world_surface_wg.iter())
-                .any(|(live, wg)| live != wg),
-            "village houses must raise the live surface but not WORLD_SURFACE_WG"
+            risen.count() > 20,
+            "the village's houses stand on the terrain"
         );
-        let own = g.generate(Dimension::Overworld, 38, 22).unwrap();
-        let _ = own;
-        // The neighbour snapshot a later chunk's features read must keep the village's
-        // structure pieces: generation must not shrink the cached terrain to the bare copy.
-        let cached = g.terrain_of(38, 22);
-        assert_eq!(
-            cached.blocks, village.blocks,
-            "generation must keep the structured neighbour snapshot"
-        );
-        assert_eq!(cached.world_surface, village.world_surface);
-        // Generating the village must not change its terrain-only worldgen heightmap.
-        assert_eq!(
-            g.terrain_of(38, 22).world_surface_wg,
-            village.world_surface_wg
-        );
-        assert!(
-            g.terrain_of(38, 22)
-                .world_surface_wg
-                .iter()
-                .zip(village.world_surface.iter())
-                .any(|(wg, live)| wg != live),
-            "after generation the heightmap pair must stay separated"
-        );
+        assert_eq!(g.terrain_of(38, 22).world_surface_wg, bare.world_surface_wg);
+    }
+
+    /// Sky light loses a level per block once a leaf has dimmed it, also straight down.
+    #[test]
+    fn sky_light_fades_below_leaves() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(1, Arc::new(registry), &base);
+        let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap();
+        let mut blocks = vec![0u16; 16 * 256];
+        blocks[..256].fill(state("minecraft:stone"));
+        blocks[8 * 256..9 * 256].fill(state("minecraft:oak_leaves"));
+        let mut chunk = ferrite_world::Chunk::new(-64, 384, g.deco.air, 0, 16, 7).unwrap();
+        for (at, &state) in blocks.iter().enumerate() {
+            let (x, y, z) = (at % 16, at / 256, at / 16 % 16);
+            chunk
+                .set_block(x as u8, y as i32 - 64, z as u8, state.into(), &*g.registry)
+                .unwrap();
+        }
+        let light = initial_light_from_u16(Dimension::Overworld, &chunk, &blocks, &g.registry);
+        let LightSection::Data(sky) = &light.sky[1] else {
+            panic!("the section is lit");
+        };
+        let at = |y: usize| sky[y * 128] & 15;
+        assert_eq!([at(9), at(8), at(7), at(6), at(1)], [15, 14, 13, 12, 7]);
+    }
+
+    /// Vanilla reads a chunk without light storage as fully lit, so mushrooms only grow where a
+    /// chunk around them is decorated already.
+    #[test]
+    fn a_chunk_decorated_before_its_neighbours_stores_no_light() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(12345, Arc::new(registry), &base);
+        let host = OreHost {
+            generator: &g,
+            seen: std::cell::RefCell::default(),
+            last: std::cell::Cell::new(None),
+            biome_sets: std::cell::RefCell::default(),
+        };
+        use ore_features::Host as _;
+        for (x, z) in (0..3).flat_map(|x| (0..3).map(move |z| (x, z))) {
+            let stores = |y| host.stores_light((x, z), [x * 16 + 8, y, z * 16 + 8]);
+            assert_eq!(stores(40), decoration_turn(x, z) > 0, "{x} {z}");
+            assert!(!stores(300), "nothing is up there");
+        }
+    }
+
+    /// The sand of a desert well hides what `LootTableSeed` says, which its place decides.
+    #[test]
+    fn the_suspicious_sand_of_a_desert_well_has_loot() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let brushable = registry.entity_id("minecraft:brushable_block").unwrap();
+        let g = RustGenerator::with_vanilla_data(12345, Arc::new(registry), &base);
+        let entity = g
+            .block_entity_of(decorate::DecoratedBlockEntity::Suspicious {
+                loot_table: "minecraft:archaeology/desert_well".into(),
+                seed: 5,
+            })
+            .unwrap();
+        assert_eq!(entity.type_id, brushable);
+        assert_eq!(entity.data.get("LootTableSeed"), Some(&Tag::Long(5)));
     }
 
     /// Only one worker is sent to build a chunk's terrain ahead of time: not a second one, and
@@ -7598,20 +7799,35 @@ mod tests {
             return;
         };
         let g = RustGenerator::with_vanilla_data(0, Arc::new(registry), &base);
-        let c_m2 = g.generate(Dimension::Overworld, -2, 0).unwrap().chunk;
-        let c_m1 = g.generate(Dimension::Overworld, -1, 0).unwrap().chunk;
-        let name_at = |chunk: &Chunk, wx: i32, y: i32, lz: u8| -> &'static str {
-            let lx = wx.rem_euclid(16) as u8;
-            let sid = chunk.block(lx, y, lz).unwrap_or(0) as u16;
-            ferrite_data::blocks::state(sid)
-                .map(|(n, _)| n)
-                .unwrap_or("")
+        let state_at = |chunk: &Chunk, x: u8, y: i32, z: u8| {
+            let state = chunk.block(x, y, z).unwrap_or(0) as u16;
+            ferrite_data::blocks::state(state).unwrap()
         };
-        // Tree trunk at (-17, 65..=71, 10) in chunk (-2, 0) must extend its canopy into (-1, 0).
-        assert_eq!(name_at(&c_m2, -17, 71, 10), "minecraft:oak_log");
-        assert_eq!(name_at(&c_m1, -16, 71, 10), "minecraft:oak_leaves");
-        assert_eq!(name_at(&c_m1, -15, 71, 10), "minecraft:oak_leaves");
-        assert_eq!(name_at(&c_m1, -16, 74, 10), "minecraft:oak_leaves");
+        // A log on the east border of a chunk with leaves of the tree on the other side.
+        let (mut beside, mut nearest, mut near) = (0, 0, 0);
+        for z in 0..4 {
+            let mut west = g.generate(Dimension::Overworld, -4, z).unwrap().chunk;
+            for x in -3..2 {
+                let east = g.generate(Dimension::Overworld, x, z).unwrap().chunk;
+                for (y, lz) in (60..120).flat_map(|y| (0..16).map(move |z| (y, z))) {
+                    let (leaves, props) = state_at(&east, 0, y, lz);
+                    if state_at(&west, 15, y, lz).0.ends_with("_log") && leaves.ends_with("_leaves")
+                    {
+                        // `TreeFeature.updateLeaves` can give a leaf beside a log the distance 2,
+                        // when a leaf next to it came first. Another tree may leave more.
+                        beside += 1;
+                        nearest += usize::from(props.contains(&("distance", "1")));
+                        near += usize::from(props.contains(&("distance", "2")));
+                    }
+                }
+                west = east;
+            }
+        }
+        assert!(nearest > 0, "no tree stands on a chunk border");
+        assert!(
+            (nearest + near) * 10 >= beside * 9,
+            "{nearest} + {near} of {beside}"
+        );
     }
 }
 

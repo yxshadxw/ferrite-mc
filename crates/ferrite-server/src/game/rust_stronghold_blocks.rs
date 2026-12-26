@@ -9,7 +9,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use super::ore_features::WorldgenRandom;
+use super::ore_features::{Tile, WorldgenRandom};
 
 use super::decorate::DecoratedBlockEntity;
 use super::fortress::Dir;
@@ -55,8 +55,50 @@ pub(super) struct Chunk<'a> {
     pub min_y: i32,
     pub chunk_x: i32,
     pub chunk_z: i32,
-    pub max_written_y: i32,
     pub entities: Vec<((u8, i32, u8), DecoratedBlockEntity)>,
+    /// The chunks around it.
+    pub around: Option<&'a Tile>,
+}
+
+/// `StructurePiece.SHAPE_CHECK_BLOCKS`: the blocks that `placeBlock` marks for the post-processing
+/// of their chunk.
+pub fn is_shape_checked(state: u16) -> bool {
+    ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
+        matches!(
+            name,
+            "minecraft:nether_brick_fence"
+                | "minecraft:torch"
+                | "minecraft:wall_torch"
+                | "minecraft:oak_fence"
+                | "minecraft:spruce_fence"
+                | "minecraft:dark_oak_fence"
+                | "minecraft:pale_oak_fence"
+                | "minecraft:acacia_fence"
+                | "minecraft:birch_fence"
+                | "minecraft:jungle_fence"
+                | "minecraft:ladder"
+                | "minecraft:iron_bars"
+        )
+    })
+}
+
+impl Chunk<'_> {
+    /// Marks a block that `StructurePiece.placeBlock` placed, if vanilla does.
+    pub fn mark(&self, state: u16, pos: [i32; 3]) {
+        if let Some(around) = self.around.filter(|_| is_shape_checked(state)) {
+            around.mark(pos);
+        }
+    }
+
+    /// The state at a world position, `None` outside the known chunks and the build height.
+    pub fn block(&self, [x, y, z]: [i32; 3]) -> Option<u16> {
+        if (x >> 4, z >> 4) != (self.chunk_x, self.chunk_z) {
+            return self.around?.get(x, y, z);
+        }
+        let layer = usize::try_from(y - self.min_y).ok()?;
+        let column = ((z & 15) * 16 + (x & 15)) as usize;
+        self.blocks.get(layer * 256 + column).copied()
+    }
 }
 
 struct Placer<'a, 'b> {
@@ -65,34 +107,6 @@ struct Placer<'a, 'b> {
     piece: Piece,
     rotation: Rotation,
     mirror: Mirror,
-}
-
-/// Whether `state` is a block `isSolidRender` is true for among what a stronghold stands in.
-fn solid_render(state: u16) -> bool {
-    let Some((name, _)) = ferrite_data::blocks::state(state) else {
-        return false;
-    };
-    let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    name.ends_with("stone_bricks")
-        || name.ends_with("planks")
-        || matches!(
-            name,
-            "stone"
-                | "cobblestone"
-                | "mossy_cobblestone"
-                | "bookshelf"
-                | "dirt"
-                | "grass_block"
-                | "deepslate"
-                | "tuff"
-                | "granite"
-                | "diorite"
-                | "andesite"
-                | "gravel"
-                | "sand"
-                | "netherrack"
-                | "end_stone"
-        )
 }
 
 impl Placer<'_, '_> {
@@ -126,7 +140,7 @@ impl Placer<'_, '_> {
         let pos = self.world(x, y, z);
         if let Some(index) = self.index(pos) {
             self.chunk.blocks[index] = transform_state(state, self.rotation, self.mirror);
-            self.chunk.max_written_y = self.chunk.max_written_y.max(pos[1]);
+            self.chunk.mark(state, pos);
         }
     }
 
@@ -219,18 +233,6 @@ impl Placer<'_, '_> {
         }
     }
 
-    fn solid_neighbour(&self, pos: [i32; 3], facing: &str) -> bool {
-        let step = match facing {
-            "north" => [0, 0, -1],
-            "east" => [1, 0, 0],
-            "south" => [0, 0, 1],
-            _ => [-1, 0, 0],
-        };
-        let at = [pos[0] + step[0], pos[1], pos[2] + step[2]];
-        self.index(at)
-            .is_some_and(|index| solid_render(self.chunk.blocks[index]))
-    }
-
     /// `createChest` with `StructurePiece.reorient`.
     fn chest(&mut self, x: i32, y: i32, z: i32, table: &'static str) {
         let pos = self.world(x, y, z);
@@ -243,66 +245,12 @@ impl Placer<'_, '_> {
         if chest_id(self.chunk.blocks[index]) {
             return;
         }
-        let opposite = |name: &'static str| match name {
-            "north" => "south",
-            "south" => "north",
-            "east" => "west",
-            _ => "east",
-        };
-        let clockwise = |name: &'static str| match name {
-            "north" => "east",
-            "east" => "south",
-            "south" => "west",
-            _ => "north",
-        };
-        let mut solid: Option<&'static str> = None;
-        let mut next_to_chest = false;
-        for name in ["north", "east", "south", "west"] {
-            let step = match name {
-                "north" => [0, -1],
-                "east" => [1, 0],
-                "south" => [0, 1],
-                _ => [-1, 0],
-            };
-            if let Some(i) = self.index([pos[0] + step[0], pos[1], pos[2] + step[1]])
-                && chest_id(self.chunk.blocks[i])
-            {
-                next_to_chest = true;
-                break;
-            }
-            if self.solid_neighbour(pos, name) {
-                if solid.is_some() {
-                    solid = None;
-                    break;
-                }
-                solid = Some(name);
-            }
-        }
-        let facing = if next_to_chest {
-            "north"
-        } else if let Some(side) = solid {
-            opposite(side)
-        } else {
-            let mut lock = "north";
-            if self.solid_neighbour(pos, lock) {
-                lock = opposite(lock);
-            }
-            if self.solid_neighbour(pos, lock) {
-                lock = clockwise(lock);
-            }
-            if self.solid_neighbour(pos, lock) {
-                lock = opposite(lock);
-            }
-            lock
-        };
-        let state = match facing {
-            "east" => st("minecraft:chest[facing=east]"),
-            "south" => st("minecraft:chest[facing=south]"),
-            "west" => st("minecraft:chest[facing=west]"),
-            _ => st("minecraft:chest[facing=north]"),
-        };
+        let state = crate::game::neighbors::reoriented_chest(
+            st("minecraft:chest[facing=north]"),
+            pos,
+            |pos| self.chunk.block(pos),
+        );
         self.chunk.blocks[index] = state;
-        self.chunk.max_written_y = self.chunk.max_written_y.max(pos[1]);
         let seed = self.random.next_i64();
         let lx = (pos[0] - self.chunk.chunk_x * 16) as u8;
         let lz = (pos[2] - self.chunk.chunk_z * 16) as u8;
@@ -807,7 +755,6 @@ impl Placer<'_, '_> {
             let pos = self.world(5, 3, 6);
             if let Some(index) = self.index(pos) {
                 self.chunk.blocks[index] = st("minecraft:spawner");
-                self.chunk.max_written_y = self.chunk.max_written_y.max(pos[1]);
                 let lx = (pos[0] - self.chunk.chunk_x * 16) as u8;
                 let lz = (pos[2] - self.chunk.chunk_z * 16) as u8;
                 self.chunk.entities.push((
@@ -904,8 +851,8 @@ mod tests {
             min_y: 0,
             chunk_x: 0,
             chunk_z: 0,
-            max_written_y: -1,
             entities: Vec::new(),
+            around: None,
         };
         let mut random = feature_random(777, 0, 0, 37);
         place_chunk(&[piece], &mut chunk, &mut random);

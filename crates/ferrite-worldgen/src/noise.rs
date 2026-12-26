@@ -740,6 +740,19 @@ impl NormalNoise {
         n
     }
 
+    /// `NormalNoise.createParity`: the float noise with the strength the noise of these amplitudes
+    /// had before 26.3.
+    pub fn parity<R: NoiseRandom + Clone>(
+        rng: &mut R,
+        first_octave: i32,
+        amplitudes: &[f64],
+    ) -> Self {
+        let strength = |noise: &Self| noise.value_factor * noise.first.lowest_freq_value_factor;
+        let wanted = strength(&Self::new(&mut rng.clone(), first_octave, amplitudes));
+        let unit = Self::with_base_amplitude(&mut rng.clone(), first_octave, amplitudes, 1.0);
+        Self::with_base_amplitude(rng, first_octave, amplitudes, wanted / strength(&unit))
+    }
+
     /// Conservative upper bound on `|get_value(..)|` for any input position.
     ///
     /// Each interleaved `FloatPerlin` output is a trilinear blend of gradients with two `±1`
@@ -1541,7 +1554,8 @@ impl SimplexNoise {
         let n0 = self.corner_noise(gi0, x0, y0);
         let n1 = self.corner_noise(gi1, x1, y1);
         let n2 = self.corner_noise(gi2, x2, y2);
-        70.0 * (n0 + n1 + n2)
+        // `SimplexNoise.get` returns a `float`.
+        f64::from((70.0 * (n0 + n1 + n2)) as f32)
     }
 
     /// 26.3 `EndIslandFunction`: the outer islands' density in `[-0.84375, 0.5625]`, evaluated in
@@ -1599,6 +1613,25 @@ impl SimplexNoise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The parity noise has other octaves than the plain one, but the same strength.
+    #[test]
+    fn parity_noise_is_as_strong_as_the_old_one() {
+        let rng = || crate::random::XoroshiroRandom::from_seed(5);
+        for amplitudes in [&[1.0][..], &[1.0, 1.0, 1.0]] {
+            let old = NormalNoise::new(&mut rng(), -4, amplitudes);
+            let new = NormalNoise::parity(&mut rng(), -4, amplitudes);
+            let strength =
+                |noise: &NormalNoise| noise.value_factor * noise.first.lowest_freq_value_factor;
+            assert!((strength(&old) - strength(&new)).abs() < 1e-12);
+            let peak = |noise: &NormalNoise| {
+                (0..2000)
+                    .map(|i| noise.get_value(f64::from(i) * 7.3, 0.0, 0.0).abs())
+                    .fold(0.0, f64::max)
+            };
+            assert!((0.5..2.0).contains(&(peak(&old) / peak(&new))));
+        }
+    }
 
     #[test]
     fn normal_noise_is_bounded_and_deterministic() {

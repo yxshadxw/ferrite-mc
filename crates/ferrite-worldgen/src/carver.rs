@@ -72,23 +72,26 @@ impl Lcg {
     }
 }
 
+/// Entries of `Mth.SIN` per radian. The angle is widened to a double before it is scaled.
+const RADIANS_TO_INDEX: f64 = 10430.378350470453;
+
 fn sin_table() -> &'static [f32] {
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
     TABLE.get_or_init(|| {
         (0..65536)
-            .map(|i| (f64::from(i) * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32)
+            .map(|i| (f64::from(i) / RADIANS_TO_INDEX).sin() as f32)
             .collect()
     })
 }
 
 /// `Mth.sin`.
 fn sin(x: f32) -> f32 {
-    sin_table()[((x * 10430.378_f32) as i32 & 65535) as usize]
+    sin_table()[((f64::from(x) * RADIANS_TO_INDEX) as i64 & 65535) as usize]
 }
 
 /// `Mth.cos`.
 fn cos(x: f32) -> f32 {
-    sin_table()[((x * 10430.378_f32 + 16384.0_f32) as i32 & 65535) as usize]
+    sin_table()[((f64::from(x) * RADIANS_TO_INDEX + 16384.0) as i64 & 65535) as usize]
 }
 
 /// A `FloatProvider`.

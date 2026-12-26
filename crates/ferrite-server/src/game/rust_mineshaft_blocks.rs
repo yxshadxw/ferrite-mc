@@ -9,11 +9,9 @@
 //!
 //! The chest minecart of a corridor chest is not spawned (its rail and its random draws are).
 //!
-//! A spider corridor's `hasPlacedSpider` flag lives on the layout, which is cached per structure
-//! start, so it survives across the chunk passes of that start like vanilla's persisted `hps`
-//! field: the first pass that can place the spawner does, and every later pass skips the spider
-//! block and its random draws. As in vanilla, which pass is first follows the chunk generation
-//! order.
+//! A spider corridor places one spawner (`hasPlacedSpider`, which vanilla keeps on the structure
+//! start): the first chunk that can place it does, and every later one skips the spider block and
+//! its random draws. The caller knows what the chunks decorated before this one placed.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -72,6 +70,8 @@ pub(super) struct Surroundings<'a> {
     pub floors: &'a [i32; 256],
     /// Whether the biome at a block is `#minecraft:mineshaft_blocking` (the deep dark).
     pub blocking_biome: &'a dyn Fn(i32, i32, i32) -> bool,
+    /// Whether an earlier chunk placed the spawner of the spider corridor with these bounds.
+    pub spider_placed: &'a dyn Fn(&[i32; 6]) -> bool,
 }
 
 struct Names {
@@ -121,19 +121,23 @@ fn name_of(state: u16) -> &'static str {
 /// `BlockState.isFaceSturdy(.., direction)` for a full face: `direction` is 0 west, 1 east,
 /// 2 down, 3 up, 4 north, 5 south.
 fn face_full(state: u16, direction: usize) -> bool {
-    ferrite_data::block_props::face_occlusion_id(state, direction) == 1
+    use ferrite_math::Direction;
+    const FACES: [Direction; 6] = [
+        Direction::West,
+        Direction::East,
+        Direction::Down,
+        Direction::Up,
+        Direction::North,
+        Direction::South,
+    ];
+    crate::game::neighbors::sturdy(state, FACES[direction])
 }
 
-/// `Block.canSupportCenter(.., Direction.DOWN)`: a full bottom face, or a centre post the
-/// 2x2 centre of the face rests on (fences, walls, bars and panes). `MineShaftCorridor` uses it
-/// to decide whether a pillar can hang a chain below the block above.
+/// `Block.canSupportCenter(.., Direction.DOWN)`: something fills the middle 2x2 pixels of the
+/// bottom face (fences, walls, chains). `MineShaftCorridor` uses it to decide whether a pillar can
+/// hang a chain below the block above.
 fn supports_center_below(state: u16) -> bool {
-    if face_full(state, 2) {
-        return true;
-    }
-    let name = name_of(state);
-    (name.ends_with("_fence") || name.ends_with("_wall") || name.ends_with("_pane"))
-        || name == "minecraft:iron_bars"
+    crate::game::neighbors::supports_center(state, ferrite_math::Direction::Down)
 }
 
 /// `StructurePiece.isReplaceableByStructures`.
@@ -226,7 +230,6 @@ impl Placer<'_, '_, '_> {
         let height = (self.chunk.blocks.len() / 256) as i32;
         if (0..16).contains(&lx) && (0..16).contains(&lz) && layer >= 0 && layer < height {
             self.chunk.blocks[layer as usize * 256 + lz as usize * 16 + lx as usize] = state;
-            self.chunk.max_written_y = self.chunk.max_written_y.max(pos[1]);
         }
     }
 
@@ -249,7 +252,7 @@ impl Placer<'_, '_, '_> {
             return;
         }
         self.chunk.blocks[index] = transform_state(state, self.rotation, self.mirror);
-        self.chunk.max_written_y = self.chunk.max_written_y.max(pos[1]);
+        self.chunk.mark(state, pos);
     }
 
     /// `StructurePiece.isInterior`.
@@ -691,14 +694,16 @@ impl Placer<'_, '_, '_> {
 }
 
 /// `StructureStart.placeInChunk` for one mineshaft: every piece that touches the chunk, in order.
+/// The bounds of the spider corridors that got their spawner go to `spiders`.
 pub(super) fn place_chunk(
     layout: &Layout,
     chunk: &mut Chunk<'_>,
     random: &mut WorldgenRandom,
     around: &Surroundings<'_>,
+    spiders: &mut Vec<[i32; 6]>,
 ) {
     let (x0, z0) = (chunk.chunk_x * 16, chunk.chunk_z * 16);
-    for (index, piece) in layout.pieces.iter().enumerate() {
+    for piece in &layout.pieces {
         let b = piece.bounds;
         if b[3] < x0 || b[0] > x0 + 15 || b[5] < z0 || b[2] > z0 + 15 {
             continue;
@@ -709,12 +714,7 @@ pub(super) fn place_chunk(
         } else {
             (Rotation::None, Mirror::None)
         };
-        let placed_spider = piece.spider
-            && layout
-                .spiders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&index);
+        let placed_spider = piece.spider && (around.spider_placed)(&b);
         let mut placer = Placer {
             chunk,
             random,
@@ -733,19 +733,13 @@ pub(super) fn place_chunk(
             Kind::Stairs => placer.stairs(),
         }
         if placer.has_placed_spider && !placed_spider {
-            layout
-                .spiders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            spiders.push(b);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     fn piece(kind: Kind, bounds: [i32; 6], direction: u8) -> Piece {
@@ -775,16 +769,17 @@ mod tests {
             min_y: 0,
             chunk_x: 0,
             chunk_z: 0,
-            max_written_y: -1,
             entities: Vec::new(),
+            around: None,
         };
         let mut random = feature_random(777, 0, 0, INDEX_NORMAL);
         let floors = [100; 256];
         let around = Surroundings {
             floors: &floors,
             blocking_biome: &|_, _, _| false,
+            spider_placed: &|_| false,
         };
-        place_chunk(layout, &mut chunk, &mut random, &around);
+        place_chunk(layout, &mut chunk, &mut random, &around, &mut Vec::new());
         blocks
     }
 
@@ -794,7 +789,7 @@ mod tests {
             pieces: vec![piece(Kind::Corridor, [4, 40, 2, 6, 42, 11], SOUTH)],
             entrances: Vec::new(),
             mesa: false,
-            spiders: Mutex::new(HashSet::new()),
+            offset: 0,
         };
         let blocks = build(&layout, st("minecraft:stone"));
         let at = |x: usize, y: usize, z: usize| blocks[y * 256 + z * 16 + x];
@@ -816,7 +811,7 @@ mod tests {
             pieces: vec![spider],
             entrances: Vec::new(),
             mesa: false,
-            spiders: Mutex::new(HashSet::new()),
+            offset: 0,
         };
         let mut blocks = vec![st("minecraft:stone"); 256 * 128];
         let mut chunk = Chunk {
@@ -824,18 +819,25 @@ mod tests {
             min_y: 0,
             chunk_x: 0,
             chunk_z: 0,
-            max_written_y: -1,
             entities: Vec::new(),
+            around: None,
         };
         let mut random = feature_random(777, 0, 0, INDEX_NORMAL);
         let floors = [100; 256];
         let around = Surroundings {
             floors: &floors,
             blocking_biome: &|_, _, _| false,
+            spider_placed: &|_| false,
         };
-        place_chunk(&layout, &mut chunk, &mut random, &around);
+        let mut spiders = Vec::new();
+        place_chunk(&layout, &mut chunk, &mut random, &around, &mut spiders);
         assert_eq!(chunk.entities.len(), 1, "the first pass places the spawner");
-        place_chunk(&layout, &mut chunk, &mut random, &around);
+        assert_eq!(spiders, [spider.bounds]);
+        let around = Surroundings {
+            spider_placed: &|bounds| spiders.contains(bounds),
+            ..around
+        };
+        place_chunk(&layout, &mut chunk, &mut random, &around, &mut Vec::new());
         assert_eq!(
             chunk.entities.len(),
             1,
@@ -854,7 +856,7 @@ mod tests {
             pieces: vec![piece(Kind::Corridor, [4, 40, 2, 6, 42, 11], SOUTH)],
             entrances: Vec::new(),
             mesa: false,
-            spiders: Mutex::new(HashSet::new()),
+            offset: 0,
         };
         let mut blocks = vec![st("minecraft:stone"); 256 * 128];
         for y in 30..=39 {
@@ -869,16 +871,17 @@ mod tests {
             min_y: 0,
             chunk_x: 0,
             chunk_z: 0,
-            max_written_y: -1,
             entities: Vec::new(),
+            around: None,
         };
         let mut random = feature_random(777, 0, 0, INDEX_NORMAL);
         let floors = [100; 256];
         let around = Surroundings {
             floors: &floors,
             blocking_biome: &|_, _, _| false,
+            spider_placed: &|_| false,
         };
-        place_chunk(&layout, &mut chunk, &mut random, &around);
+        place_chunk(&layout, &mut chunk, &mut random, &around, &mut Vec::new());
         let at = |x: usize, y: usize, z: usize| blocks[y * 256 + z * 16 + x];
         // The floor plank of the pillar column has a support fence right above it.
         assert_eq!(at(4, 39, 4), st("minecraft:oak_planks"));
@@ -904,7 +907,7 @@ mod tests {
             pieces: vec![piece(Kind::Room, [2, 50, 2, 11, 55, 11], NORTH)],
             entrances: Vec::new(),
             mesa: false,
-            spiders: Mutex::new(HashSet::new()),
+            offset: 0,
         };
         let blocks = build(&layout, st("minecraft:stone"));
         let at = |x: usize, y: usize, z: usize| blocks[y * 256 + z * 16 + x];
@@ -919,7 +922,7 @@ mod tests {
             pieces: vec![piece(Kind::Corridor, [4, 40, 2, 6, 42, 11], SOUTH)],
             entrances: Vec::new(),
             mesa: false,
-            spiders: Mutex::new(HashSet::new()),
+            offset: 0,
         };
         let blocks = build(&layout, st("minecraft:water"));
         assert!(blocks.iter().all(|&s| s == st("minecraft:water")));
@@ -931,7 +934,7 @@ mod tests {
             pieces: vec![piece(Kind::Corridor, [4, 40, 2, 6, 42, 11], SOUTH)],
             entrances: Vec::new(),
             mesa: true,
-            spiders: Mutex::new(HashSet::new()),
+            offset: 0,
         };
         let blocks = build(&layout, st("minecraft:stone"));
         assert_eq!(

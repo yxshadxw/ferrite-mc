@@ -353,42 +353,12 @@ fn sample_block_slow(
     match df {
         DensityFunction::Mapped { op, input } => {
             let v = sample_block(grids, ctx, input, x, y, z);
-            match op {
-                MappedOp::Abs => v.abs(),
-                MappedOp::Square => v * v,
-                MappedOp::Cube => v * v * v,
-                MappedOp::HalfNegative => {
-                    if v > 0.0 {
-                        v
-                    } else {
-                        v * 0.5
-                    }
-                }
-                MappedOp::QuarterNegative => {
-                    if v > 0.0 {
-                        v
-                    } else {
-                        v * 0.25
-                    }
-                }
-                MappedOp::Squeeze => {
-                    let c = v.clamp(-1.0, 1.0);
-                    c / 2.0 - c * c * c / 24.0
-                }
-                MappedOp::Negate => -v,
-            }
+            op.apply(v)
         }
         DensityFunction::Binary { op, arg1, arg2 } => {
             let a = sample_block(grids, ctx, arg1, x, y, z);
             let b = sample_block(grids, ctx, arg2, x, y, z);
-            match op {
-                BinaryOp::Add => a + b,
-                BinaryOp::Sub => a - b,
-                BinaryOp::Mul => a * b,
-                BinaryOp::Div => a / b,
-                BinaryOp::Min => a.min(b),
-                BinaryOp::Max => a.max(b),
-            }
+            op.apply(a, b)
         }
         DensityFunction::Clamp { input, min, max } => {
             sample_block(grids, ctx, input, x, y, z).clamp(*min as f32, *max as f32)
