@@ -269,10 +269,15 @@
     text('label[for="maxConnectionsInput"]', t.lblMax);
     text('label[for="maxConnectionsInput"] + span', t.subMax);
 
-    const kpis = document.querySelectorAll('#viewDashboard .kpi span');
-    [t.kpiTps, t.kpiMspt, t.kpiP95, t.kpiConns, t.kpiNet, t.kpiGen].forEach((label, i) => {
-      if (kpis[i]) kpis[i].textContent = label;
-    });
+    // Labels are found through their value's id: not every card has a translation, so
+    // counting cards would put labels on the wrong ones.
+    for (const [id, label] of [
+      ['kpiTps', t.kpiTps], ['kpiMspt', t.kpiMspt], ['kpiP95', t.kpiP95],
+      ['kpiConns', t.kpiConns], ['kpiNetRate', t.kpiNet], ['kpiChunkRate', t.kpiGen],
+    ]) {
+      const span = document.getElementById(id)?.previousElementSibling;
+      if (span) span.textContent = label;
+    }
     const charts = document.querySelectorAll('#viewDashboard .chart-card h3');
     [t.chartTps, t.chartMspt, t.chartNet, t.chartGen].forEach((label, i) => {
       if (charts[i]) charts[i].textContent = label;
