@@ -8,12 +8,14 @@
 //! other programs use every core, Windows gives such threads next to no time, so a watchdog
 //! raises them to normal priority as soon as a job takes suspiciously long.
 
+#[cfg(any(windows, test))]
+use std::time::Duration;
 use std::{
     sync::{
         OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use crossbeam::channel::{Receiver, Sender, unbounded};
@@ -80,6 +82,8 @@ struct Watch {
 
 /// How long a job may take before its thread counts as starved. Even the first chunks of an area,
 /// which build the terrain around them, take a fraction of this.
+// Only the Windows watchdog asks; elsewhere a lowered thread cannot starve.
+#[cfg(any(windows, test))]
 const STARVED_AFTER: Duration = Duration::from_secs(1);
 
 impl Watch {
@@ -114,12 +118,14 @@ impl Watch {
         self.open.fetch_sub(1, Ordering::Relaxed);
     }
 
+    #[cfg(any(windows, test))]
     fn idle(&self) -> bool {
         self.open.load(Ordering::Relaxed) == 0
     }
 
     /// Whether at `now` some job has been running for [`STARVED_AFTER`], or there are jobs and
     /// none finished for as long.
+    #[cfg(any(windows, test))]
     fn starved(&self, now: Instant) -> bool {
         let now = self.millis(now);
         let long_ago = |at: &AtomicU64| {
