@@ -1,0 +1,1288 @@
+Starting org.bukkit.craftbukkit.Main
+2026-12-26T04:08:45.982862865Z ServerMain WARN Advanced terminal features are not available in this environment
+[04:08:46 INFO]: [bootstrap] Running Java 25 (OpenJDK 64-Bit Server VM 25.0.5.1+2-1-26.04.1-Ubuntu; Ubuntu null) on Linux 7.0.0-1016-oracle (amd64)
+[04:08:46 INFO]: [bootstrap] Loading Paper 26.3-251-main@da964e3 (2026-11-14T13:23:20Z) for Minecraft 26.3
+[04:08:46 INFO]: [PluginInitializerManager] Initializing plugins...
+[04:08:46 INFO]: [PluginInitializerManager] Initialized 0 plugins
+[04:08:49 INFO]: [ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry] Initialising converters for DataConverter...
+[04:08:49 INFO]: [com.destroystokyo.paper.profile.PaperServicesDiscoveryService] Environment: Environment[discoveryUrl=https://discovery.minecraftservices.com/minecraft/client, name=PROD]
+[04:08:50 INFO]: [ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry] Finished initialising converters for DataConverter in 405.5ms
+[04:08:50 INFO]: Found new data pack paper, loading it automatically
+[04:08:50 INFO]: No existing world data, creating new world
+[04:08:51 INFO]: Loaded 1866 advancements
+[04:08:51 INFO]: Starting minecraft server version 26.3
+[04:08:51 INFO]: Loading properties
+[04:08:51 INFO]: This server is running Paper version 26.3-251-main@da964e3 (2026-11-14T13:23:20Z) (Implementing API version 26.3.build.251-stable)
+[04:08:51 INFO]: [spark] This server bundles the spark profiler. For more information please visit https://docs.papermc.io/paper/profiling
+[04:08:51 INFO]: Server Ping Player Sample Count: 12
+[04:08:51 INFO]: Using 4 threads for Netty based IO
+[04:08:52 INFO]: [MoonriseCommon] Paper is using 3 worker threads, 1 I/O threads
+[04:08:52 INFO]: [ca.spottedleaf.moonrise.common.util.FMA] FMA supported: true for Linux platform with feature flag: flags		: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm arch_perfmon pebs bts rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq dtes64 vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves wbnoinvd arat vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid fsrm md_clear flush_l1d arch_capabilities
+[04:08:52 INFO]: Default game type: SURVIVAL
+[04:08:52 INFO]: Generating keypair
+[04:08:52 INFO]: Starting Minecraft server on 127.0.0.1:25650
+[04:08:52 INFO]: Paper: Using libdeflate (Linux x86_64) compression from Velocity.
+[04:08:52 INFO]: Paper: Using OpenSSL 3.x.x (Linux x86_64) cipher from Velocity.
+[04:08:52 WARN]: **** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!
+[04:08:52 WARN]: The server will make no attempt to authenticate usernames. Beware.
+[04:08:52 WARN]: While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.
+[04:08:52 WARN]: To change this, set "online-mode" to "true" in the server.properties file.
+[04:08:52 INFO]: Preparing level "world"
+[04:08:52 INFO]: Selecting spawn point for level 'minecraft:overworld'...
+[04:08:54 INFO]: Selecting spawn point for level 'minecraft:the_nether'...
+[04:08:55 INFO]: Selecting spawn point for level 'minecraft:the_end'...
+[04:08:55 INFO]: Loading 0 persistent chunks for level 'minecraft:overworld'...
+[04:08:55 INFO]: Preparing spawn area: 100%
+[04:08:55 INFO]: Prepared spawn area in 2585 ms
+[04:08:55 INFO]: Loading 0 persistent chunks for level 'minecraft:the_nether'...
+[04:08:55 INFO]: Preparing spawn area: 100%
+[04:08:55 INFO]: Prepared spawn area in 494 ms
+[04:08:55 INFO]: Loading 0 persistent chunks for level 'minecraft:the_end'...
+[04:08:55 INFO]: Preparing spawn area: 100%
+[04:08:55 INFO]: Prepared spawn area in 170 ms
+[04:08:55 INFO]: Done preparing level "world" (2.807s)
+[04:08:55 INFO]: [spark] Starting background profiler...
+[04:08:55 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:overworld
+[04:08:55 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_nether
+[04:08:55 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_end
+[04:08:55 INFO]: Running delayed init tasks
+[04:08:55 INFO]: Done (10.089s)! For help, type "help"
+[04:08:56 INFO]: *** Currently you are 27 builds behind ***
+[04:08:56 INFO]: *** It is highly recommended to download the latest build from https://papermc.io/downloads/paper ***
+[04:08:57 INFO]: UUID of player Bot0 is ee2337bd-ef1b-3585-94ad-53fcd1977dd2
+[04:08:57 INFO]: UUID of player Bot1 is 51a4b33d-8b80-3bde-806f-de4086b03058
+[04:08:57 INFO]: UUID of player Bot3 is 73f370b4-497b-347a-a6bb-50d07eb88947
+[04:08:57 INFO]: UUID of player Bot2 is 16beaa94-ff1b-37a7-8afb-c22dcb8c16d1
+[04:08:57 INFO]: UUID of player Bot4 is c760baae-cdc1-3595-98d0-c7a6e074d851
+[04:08:57 INFO]: UUID of player Bot5 is 957bd75a-2799-3660-aa34-d1833e9c00b3
+[04:08:57 INFO]: UUID of player Bot6 is 88f0f096-1002-3386-8cc0-5371a30bd66f
+[04:08:57 INFO]: UUID of player Bot7 is 9aa06467-c242-3704-9d28-2b9ef52e9d26
+[04:08:57 INFO]: UUID of player Bot8 is a2aded80-15d4-38c5-8a6f-e532eedf9bde
+[04:08:57 INFO]: UUID of player Bot9 is 84789adf-47f8-367c-b639-0544ccf93ad2
+[04:08:57 INFO]: UUID of player Bot10 is dd0e24e4-744e-3f4c-97dc-32ceefa9fdd7
+[04:08:57 INFO]: UUID of player Bot11 is 1197a1e1-1f22-395d-ae93-9836bfcec466
+[04:08:57 INFO]: UUID of player Bot12 is d1b6b006-dda2-300d-82c6-b45b3c57f0d4
+[04:08:57 INFO]: UUID of player Bot13 is 0685a1bc-d22d-3055-b860-88b198c1a2c2
+[04:08:57 INFO]: UUID of player Bot14 is 611d3f14-4877-3dbb-8d40-ab6a074c914d
+[04:08:57 INFO]: UUID of player Bot15 is 8760a068-783d-3a3f-9b76-d3d4e0d6745e
+[04:08:57 INFO]: UUID of player Bot16 is ef73d3ac-37cd-3dd5-8cfc-4dbbd1edd821
+[04:08:57 INFO]: UUID of player Bot17 is 3ef33022-674b-3084-a65c-2c10160c0032
+[04:08:57 INFO]: UUID of player Bot18 is c8c9bfd6-8b01-3923-952e-74536f6e7be2
+[04:08:58 INFO]: UUID of player Bot19 is d2bb8e6b-93cc-3625-a4fd-9447af52a436
+[04:08:58 INFO]: UUID of player Bot20 is 95d3d273-86a4-3189-a5ea-5db62fc595c7
+[04:08:58 INFO]: UUID of player Bot21 is b7ccb05e-738a-32e8-9eb0-8b3b7f3b8024
+[04:08:58 INFO]: UUID of player Bot22 is c191f968-26fc-3ffb-92b3-1ba1749a805d
+[04:08:58 INFO]: UUID of player Bot23 is 4bed3014-3d38-3d24-b552-e7e0414f54a5
+[04:08:58 INFO]: UUID of player Bot25 is e531232d-50da-3758-b66a-f8d7ccea92c2
+[04:08:58 INFO]: UUID of player Bot26 is 49569e3b-2b5f-30a7-9e0a-7f0d26686e86
+[04:08:58 INFO]: UUID of player Bot30 is a3e2f10f-84f1-3a52-b890-4b6fb146dc3b
+[04:08:58 INFO]: UUID of player Bot34 is a919da3c-7eae-3f1e-8cdf-fd6735579788
+[04:08:58 INFO]: UUID of player Bot29 is 2ad22741-6ec0-3ba2-aa1d-14b62fc4daa1
+[04:08:58 INFO]: UUID of player Bot33 is 9af54f45-75e8-3832-9159-c58dda2a086f
+[04:08:58 INFO]: UUID of player Bot27 is 8c8969e2-2f04-313c-9e5d-073809d5ec24
+[04:08:58 INFO]: UUID of player Bot31 is 8eb19bfd-e68e-35a8-801c-c27a82f0b745
+[04:08:58 INFO]: UUID of player Bot35 is 48d28f71-031b-3df7-8c44-8e3d99e68f35
+[04:08:58 INFO]: UUID of player Bot28 is 6d1e9b08-0897-3d82-ba6a-c9e699b3da8d
+[04:08:58 INFO]: UUID of player Bot24 is 213529b1-842e-387b-844b-0ceb4da44fa6
+[04:08:58 INFO]: UUID of player Bot32 is 82621a37-d95f-316b-9d7c-1856fbdfdb69
+[04:08:58 INFO]: UUID of player Bot38 is 06d39180-b01b-3935-92db-6e077d3f23f7
+[04:08:58 INFO]: UUID of player Bot42 is 65144518-66c8-3344-aff9-4c6ab4f183c2
+[04:08:58 INFO]: UUID of player Bot46 is 07248cf9-b0f5-31a5-b4e2-2b6bce1cfe33
+[04:08:58 INFO]: UUID of player Bot50 is f3c57ce0-d710-3b16-ae15-de6580b9477f
+[04:08:58 INFO]: UUID of player Bot54 is 6426de2f-03e4-3d37-b801-2ff0cbb07240
+[04:08:58 INFO]: UUID of player Bot58 is 276481dc-6fc0-3b11-a636-c898ab4fa1e2
+[04:08:58 INFO]: UUID of player Bot36 is 3f91aea2-4986-3101-96ed-1fec5b798cbb
+[04:08:58 INFO]: UUID of player Bot40 is e6433613-18be-3660-add1-1006fe71dd15
+[04:08:58 INFO]: UUID of player Bot44 is a06cb4f4-2263-3936-b61f-600ee5a8ffaf
+[04:08:58 INFO]: UUID of player Bot37 is 46257f64-e88c-3c3f-98f5-ce5bb158fc41
+[04:08:58 INFO]: UUID of player Bot41 is 157b7deb-d01a-3c71-bf23-6aac9f599ee4
+[04:08:58 INFO]: UUID of player Bot48 is 88461141-a850-3588-8b4e-61681c124f5f
+[04:08:58 INFO]: UUID of player Bot45 is 3a874029-86d9-358f-8860-712e1bbc1a0f
+[04:08:58 INFO]: UUID of player Bot49 is cc99f2bb-8c71-3323-8d3d-290e2a2fc8a8
+[04:08:58 INFO]: UUID of player Bot53 is d33bcc6b-0217-39e5-929e-33a5b67be642
+[04:08:58 INFO]: UUID of player Bot52 is b9fd63f9-b648-30c7-9048-00e66f5c8b8c
+[04:08:58 INFO]: UUID of player Bot57 is 8a9142b1-b9a0-321d-b519-48b8306ac759
+[04:08:58 INFO]: UUID of player Bot56 is fc28034d-3802-3dc7-b0d4-87d02b46c9a9
+[04:08:58 INFO]: UUID of player Bot60 is 89485a5f-c947-3cb6-ab6f-3fa6b18acf65
+[04:08:58 INFO]: UUID of player Bot39 is 466315ed-f2e1-30e2-9e4c-797d844d733c
+[04:08:58 INFO]: UUID of player Bot47 is 1ec7eee3-883c-310d-af2a-ed22731121b5
+[04:08:58 INFO]: UUID of player Bot43 is e5ce7fa8-0627-3864-8c4f-aaa03af25094
+[04:08:58 INFO]: UUID of player Bot51 is 95dcc0c1-cd91-3d1a-a510-1fbd285c7f32
+[04:08:58 INFO]: UUID of player Bot55 is 791fa2a4-6d1b-326c-9e19-b81c030915ac
+[04:08:58 INFO]: UUID of player Bot59 is c3266127-5720-347b-b955-e92b734fc805
+[04:08:58 INFO]: UUID of player Bot62 is 965f694b-dd01-3238-b32d-db380e1a2540
+[04:08:58 INFO]: UUID of player Bot66 is f7b2a7ca-0177-3337-bc8b-c1da4dd7b24d
+[04:08:58 INFO]: UUID of player Bot64 is b3e20521-9235-396c-8988-463a63c8a637
+[04:08:58 INFO]: UUID of player Bot68 is 427aedbc-3c47-36d0-9424-9f03c1fb5324
+[04:08:58 INFO]: UUID of player Bot63 is 4a2ec1ed-ba52-3ff3-8b0a-0ac430811ee9
+[04:08:58 INFO]: UUID of player Bot67 is c1704215-d86b-3598-a165-37db547771d3
+[04:08:58 INFO]: UUID of player Bot61 is 0c3758fd-498d-341d-a10f-26d543b642f8
+[04:08:58 INFO]: UUID of player Bot65 is a20d7dda-5128-30de-8c70-834af698d790
+[04:08:58 INFO]: UUID of player Bot69 is f42725c8-db5b-38f2-8ac7-9c99f51a709a
+[04:08:58 INFO]: UUID of player Bot70 is 1fb3078a-de4d-3ee6-b900-354c8365c17a
+[04:08:58 INFO]: UUID of player Bot71 is 62adbc57-eda5-3e5e-b6d2-6f733f087592
+[04:08:58 INFO]: UUID of player Bot73 is dca9bee8-7973-30d6-a91c-099c25680577
+[04:08:58 INFO]: UUID of player Bot72 is 6922d170-22a7-39f7-a8f6-d97250474c02
+[04:08:58 INFO]: UUID of player Bot74 is c7adf7d1-6c4b-354a-b128-dee7e8c3ae02
+[04:08:58 INFO]: UUID of player Bot75 is f4a749dc-1aec-32c0-a84b-88f36d5f5ae2
+[04:08:58 INFO]: UUID of player Bot76 is eafeea39-5257-3d21-a142-1383ae9aac8e
+[04:08:58 INFO]: UUID of player Bot77 is 1f99c37f-59c5-33b6-93bf-a3eda5cae819
+[04:08:58 INFO]: UUID of player Bot78 is 2b2efe30-ea3c-3cc6-b140-283c179e2937
+[04:08:58 INFO]: UUID of player Bot79 is 573a6a59-e87c-3215-85a5-9d3d9f33e686
+[04:08:58 INFO]: UUID of player Bot80 is 1bc4dbb0-ea23-30e4-87f7-8813f279fdf3
+[04:08:58 INFO]: UUID of player Bot81 is 0144ac32-0b17-372e-8d31-9f6343f30b69
+[04:08:58 INFO]: UUID of player Bot82 is 017cd439-7c52-3267-b10f-1857cc851207
+[04:08:58 INFO]: UUID of player Bot84 is 7cefe449-0918-3b44-af80-062ca770f226
+[04:08:58 INFO]: UUID of player Bot83 is 53a55e58-0072-3e34-8e97-5ed77dc08ee1
+[04:08:58 INFO]: UUID of player Bot85 is 4ffacc43-f83d-3d4e-9188-b09b8f575e80
+[04:08:58 INFO]: UUID of player Bot86 is 4e377799-9db3-351e-868a-7ba9e6c36b83
+[04:08:58 INFO]: UUID of player Bot87 is d741d244-713e-3067-8e10-ce9e139abecf
+[04:08:58 INFO]: UUID of player Bot88 is 4112f704-5c9f-3918-be78-12ff271d4953
+[04:08:58 INFO]: UUID of player Bot89 is 7b5b5b5b-e130-3814-930e-686864293ddd
+[04:08:58 INFO]: UUID of player Bot90 is e357d29c-8ffb-356d-a606-8edd58ef4146
+[04:08:58 INFO]: UUID of player Bot91 is 60ca0979-f61c-3d03-beef-4447fd96adf8
+[04:08:58 INFO]: UUID of player Bot92 is c1792362-fbcc-30af-8d27-ed6ad5809dbc
+[04:08:58 INFO]: UUID of player Bot93 is f0531ed4-8ec5-3dd9-b794-2f6d887b3907
+[04:08:58 INFO]: UUID of player Bot94 is cc068fff-4415-34b9-b129-51d26b82270b
+[04:08:58 INFO]: UUID of player Bot95 is f43be5d3-d050-3438-b399-a16a3e5bd4de
+[04:08:58 INFO]: UUID of player Bot97 is 620b3ac8-3e21-3c7a-a28b-64db928023f9
+[04:08:58 INFO]: UUID of player Bot96 is 768d6d90-7c6d-3544-80ce-88e2ccf6c8cd
+[04:08:58 INFO]: UUID of player Bot98 is 9ea716ac-5eae-3381-a2ff-bb08d8efecfe
+[04:08:58 INFO]: UUID of player Bot99 is 53ec36c0-4db9-37fc-a326-e9bc9e3ef20c
+[04:08:59 INFO]: System chat: [38;2;255;255;85mBot95 joined the game[0m
+[04:08:59 INFO]: Bot95[/127.0.0.1:40204] logged in with entity id 35 at ([minecraft:overworld]-25.5, 63.0, -9.5)
+[04:08:59 INFO]: System chat: [38;2;255;255;85mBot97 joined the game[0m
+[04:08:59 INFO]: Bot97[/127.0.0.1:40212] logged in with entity id 36 at ([minecraft:overworld]-32.5, 65.0, 8.5)
+[04:08:59 INFO]: System chat: [38;2;255;255;85mBot96 joined the game[0m
+[04:08:59 INFO]: Bot96[/127.0.0.1:40208] logged in with entity id 37 at ([minecraft:overworld]-24.5, 77.0, -4.5)
+[04:08:59 INFO]: System chat: [38;2;255;255;85mBot98 joined the game[0m
+[04:08:59 INFO]: Bot98[/127.0.0.1:40220] logged in with entity id 38 at ([minecraft:overworld]-33.5, 77.0, 2.5)
+[04:08:59 INFO]: System chat: [38;2;255;255;85mBot99 joined the game[0m
+[04:08:59 INFO]: Bot99[/127.0.0.1:40228] logged in with entity id 39 at ([minecraft:overworld]-31.5, 65.0, 6.5)
+[04:08:59 WARN]: Bot95 moved too quickly! -25.5,63.0,-9.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot95 moved too quickly! -25.5,63.0,-9.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot95 moved too quickly! -25.5,63.0,-9.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot95 moved too quickly! -25.5,63.0,-9.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot95 moved too quickly! -25.5,63.0,-9.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot95 moved too quickly! -25.5,63.0,-9.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot97 moved too quickly! -32.5,65.0,8.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:08:59 WARN]: Bot99 moved too quickly! -31.5,65.0,6.5
+[04:08:59 WARN]: Bot98 moved too quickly! -33.5,77.0,2.5
+[04:08:59 WARN]: Bot96 moved too quickly! -24.5,77.0,-4.5
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot15 joined the game[0m
+[04:09:00 INFO]: Bot15[/127.0.0.1:39404] logged in with entity id 41 at ([minecraft:overworld]-39.5, 63.0, 9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot1 joined the game[0m
+[04:09:00 INFO]: Bot1[/127.0.0.1:39262] logged in with entity id 42 at ([minecraft:overworld]-27.5, 70.0, -0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot0 joined the game[0m
+[04:09:00 INFO]: Bot0[/127.0.0.1:39246] logged in with entity id 43 at ([minecraft:overworld]-41.5, 75.0, -3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot2 joined the game[0m
+[04:09:00 INFO]: Bot2[/127.0.0.1:39274] logged in with entity id 44 at ([minecraft:overworld]-21.5, 65.0, 0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot8 joined the game[0m
+[04:09:00 INFO]: Bot8[/127.0.0.1:39334] logged in with entity id 45 at ([minecraft:overworld]-23.5, 77.0, -5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot9 joined the game[0m
+[04:09:00 INFO]: Bot9[/127.0.0.1:39338] logged in with entity id 46 at ([minecraft:overworld]-36.5, 77.0, 3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot6 joined the game[0m
+[04:09:00 INFO]: Bot6[/127.0.0.1:39314] logged in with entity id 47 at ([minecraft:overworld]-41.5, 63.0, 9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot3 joined the game[0m
+[04:09:00 INFO]: Bot3[/127.0.0.1:39286] logged in with entity id 48 at ([minecraft:overworld]-32.5, 68.0, -8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot10 joined the game[0m
+[04:09:00 INFO]: Bot10[/127.0.0.1:39350] logged in with entity id 49 at ([minecraft:overworld]-41.5, 75.0, -5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot4 joined the game[0m
+[04:09:00 INFO]: Bot4[/127.0.0.1:39292] logged in with entity id 50 at ([minecraft:overworld]-35.5, 78.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot5 joined the game[0m
+[04:09:00 INFO]: Bot5[/127.0.0.1:39308] logged in with entity id 51 at ([minecraft:overworld]-23.5, 69.0, 5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot11 joined the game[0m
+[04:09:00 INFO]: Bot11[/127.0.0.1:39362] logged in with entity id 52 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot14 joined the game[0m
+[04:09:00 INFO]: Bot14[/127.0.0.1:39392] logged in with entity id 53 at ([minecraft:overworld]-26.5, 71.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot22 joined the game[0m
+[04:09:00 INFO]: Bot22[/127.0.0.1:39482] logged in with entity id 54 at ([minecraft:overworld]-31.5, 65.0, 7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot13 joined the game[0m
+[04:09:00 INFO]: Bot13[/127.0.0.1:39376] logged in with entity id 55 at ([minecraft:overworld]-21.5, 77.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot7 joined the game[0m
+[04:09:00 INFO]: Bot7[/127.0.0.1:39326] logged in with entity id 56 at ([minecraft:overworld]-40.5, 76.0, -4.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot12 joined the game[0m
+[04:09:00 INFO]: Bot12[/127.0.0.1:39374] logged in with entity id 57 at ([minecraft:overworld]-33.5, 76.0, 3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot18 joined the game[0m
+[04:09:00 INFO]: Bot18[/127.0.0.1:39434] logged in with entity id 58 at ([minecraft:overworld]-31.5, 68.0, -1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot19 joined the game[0m
+[04:09:00 INFO]: Bot19[/127.0.0.1:39448] logged in with entity id 59 at ([minecraft:overworld]-34.5, 78.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot17 joined the game[0m
+[04:09:00 INFO]: Bot17[/127.0.0.1:39424] logged in with entity id 60 at ([minecraft:overworld]-33.5, 69.0, -9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot30 joined the game[0m
+[04:09:00 INFO]: Bot30[/127.0.0.1:39550] logged in with entity id 61 at ([minecraft:overworld]-25.5, 77.0, -3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot27 joined the game[0m
+[04:09:00 INFO]: Bot27[/127.0.0.1:39522] logged in with entity id 62 at ([minecraft:overworld]-34.5, 63.0, 8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot26 joined the game[0m
+[04:09:00 INFO]: Bot26[/127.0.0.1:39518] logged in with entity id 63 at ([minecraft:overworld]-31.5, 69.0, -9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot16 joined the game[0m
+[04:09:00 INFO]: Bot16[/127.0.0.1:39410] logged in with entity id 64 at ([minecraft:overworld]-29.5, 65.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot21 joined the game[0m
+[04:09:00 INFO]: Bot21[/127.0.0.1:39474] logged in with entity id 65 at ([minecraft:overworld]-37.5, 77.0, 2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot38 joined the game[0m
+[04:09:00 INFO]: Bot38[/127.0.0.1:39642] logged in with entity id 66 at ([minecraft:overworld]-27.5, 64.0, -4.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot23 joined the game[0m
+[04:09:00 INFO]: Bot23[/127.0.0.1:39492] logged in with entity id 67 at ([minecraft:overworld]-33.5, 65.0, 6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot34 joined the game[0m
+[04:09:00 INFO]: Bot34[/127.0.0.1:39594] logged in with entity id 68 at ([minecraft:overworld]-22.5, 65.0, 5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot25 joined the game[0m
+[04:09:00 INFO]: Bot25[/127.0.0.1:39510] logged in with entity id 69 at ([minecraft:overworld]-27.5, 64.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot20 joined the game[0m
+[04:09:00 INFO]: Bot20[/127.0.0.1:39458] logged in with entity id 70 at ([minecraft:overworld]-25.5, 71.0, 0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot42 joined the game[0m
+[04:09:00 INFO]: Bot42[/127.0.0.1:39670] logged in with entity id 71 at ([minecraft:overworld]-22.5, 70.0, 7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot31 joined the game[0m
+[04:09:00 INFO]: Bot31[/127.0.0.1:39566] logged in with entity id 72 at ([minecraft:overworld]-26.5, 64.0, -6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot24 joined the game[0m
+[04:09:00 INFO]: Bot24[/127.0.0.1:39502] logged in with entity id 73 at ([minecraft:overworld]-29.5, 70.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot29 joined the game[0m
+[04:09:00 INFO]: Bot29[/127.0.0.1:39542] logged in with entity id 74 at ([minecraft:overworld]-40.5, 63.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot46 joined the game[0m
+[04:09:00 INFO]: Bot46[/127.0.0.1:39708] logged in with entity id 75 at ([minecraft:overworld]-32.5, 70.0, 4.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot35 joined the game[0m
+[04:09:00 INFO]: Bot35[/127.0.0.1:39610] logged in with entity id 76 at ([minecraft:overworld]-21.5, 70.0, 7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot50 joined the game[0m
+[04:09:00 INFO]: Bot50[/127.0.0.1:39752] logged in with entity id 77 at ([minecraft:overworld]-35.5, 78.0, -6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot28 joined the game[0m
+[04:09:00 INFO]: Bot28[/127.0.0.1:39530] logged in with entity id 78 at ([minecraft:overworld]-33.5, 69.0, -9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot33 joined the game[0m
+[04:09:00 INFO]: Bot33[/127.0.0.1:39578] logged in with entity id 79 at ([minecraft:overworld]-31.5, 69.0, 2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot54 joined the game[0m
+[04:09:00 INFO]: Bot54[/127.0.0.1:39802] logged in with entity id 80 at ([minecraft:overworld]-31.5, 65.0, 7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot39 joined the game[0m
+[04:09:00 INFO]: Bot39[/127.0.0.1:39654] logged in with entity id 81 at ([minecraft:overworld]-40.5, 75.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot32 joined the game[0m
+[04:09:00 INFO]: Bot32[/127.0.0.1:39576] logged in with entity id 82 at ([minecraft:overworld]-33.5, 77.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot58 joined the game[0m
+[04:09:00 INFO]: Bot58[/127.0.0.1:39850] logged in with entity id 83 at ([minecraft:overworld]-36.5, 59.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot37 joined the game[0m
+[04:09:00 INFO]: Bot37[/127.0.0.1:39638] logged in with entity id 84 at ([minecraft:overworld]-37.5, 60.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot62 joined the game[0m
+[04:09:00 INFO]: Bot62[/127.0.0.1:39892] logged in with entity id 85 at ([minecraft:overworld]-39.5, 75.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot43 joined the game[0m
+[04:09:00 INFO]: Bot43[/127.0.0.1:39680] logged in with entity id 86 at ([minecraft:overworld]-31.5, 68.0, -6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot36 joined the game[0m
+[04:09:00 INFO]: Bot36[/127.0.0.1:39624] logged in with entity id 87 at ([minecraft:overworld]-27.5, 64.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot66 joined the game[0m
+[04:09:00 INFO]: Bot66[/127.0.0.1:39934] logged in with entity id 88 at ([minecraft:overworld]-37.5, 77.0, -5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot41 joined the game[0m
+[04:09:00 INFO]: Bot41[/127.0.0.1:39664] logged in with entity id 89 at ([minecraft:overworld]-30.5, 70.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot47 joined the game[0m
+[04:09:00 INFO]: Bot47[/127.0.0.1:39716] logged in with entity id 90 at ([minecraft:overworld]-26.5, 72.0, -4.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot70 joined the game[0m
+[04:09:00 INFO]: Bot70[/127.0.0.1:39974] logged in with entity id 91 at ([minecraft:overworld]-26.5, 71.0, 0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot40 joined the game[0m
+[04:09:00 INFO]: Bot40[/127.0.0.1:39656] logged in with entity id 92 at ([minecraft:overworld]-33.5, 77.0, 0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot45 joined the game[0m
+[04:09:00 INFO]: Bot45[/127.0.0.1:39696] logged in with entity id 93 at ([minecraft:overworld]-30.5, 65.0, 8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot74 joined the game[0m
+[04:09:00 INFO]: Bot74[/127.0.0.1:40024] logged in with entity id 94 at ([minecraft:overworld]-29.5, 70.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot51 joined the game[0m
+[04:09:00 INFO]: Bot51[/127.0.0.1:39764] logged in with entity id 95 at ([minecraft:overworld]-22.5, 72.0, 9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot44 joined the game[0m
+[04:09:00 INFO]: Bot44[/127.0.0.1:39684] logged in with entity id 96 at ([minecraft:overworld]-22.5, 63.0, -9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot49 joined the game[0m
+[04:09:00 INFO]: Bot49[/127.0.0.1:39740] logged in with entity id 97 at ([minecraft:overworld]-41.5, 75.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot78 joined the game[0m
+[04:09:00 INFO]: Bot78[/127.0.0.1:40044] logged in with entity id 98 at ([minecraft:overworld]-27.5, 69.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot55 joined the game[0m
+[04:09:00 INFO]: Bot55[/127.0.0.1:39816] logged in with entity id 99 at ([minecraft:overworld]-24.5, 65.0, 8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot48 joined the game[0m
+[04:09:00 INFO]: Bot48[/127.0.0.1:39730] logged in with entity id 100 at ([minecraft:overworld]-41.5, 63.0, 9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot82 joined the game[0m
+[04:09:00 INFO]: Bot82[/127.0.0.1:40086] logged in with entity id 101 at ([minecraft:overworld]-27.5, 64.0, -8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot53 joined the game[0m
+[04:09:00 INFO]: Bot53[/127.0.0.1:39790] logged in with entity id 102 at ([minecraft:overworld]-33.5, 77.0, -4.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot86 joined the game[0m
+[04:09:00 INFO]: Bot86[/127.0.0.1:40132] logged in with entity id 103 at ([minecraft:overworld]-22.5, 65.0, 5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot52 joined the game[0m
+[04:09:00 INFO]: Bot52[/127.0.0.1:39778] logged in with entity id 104 at ([minecraft:overworld]-24.5, 65.0, 8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot59 joined the game[0m
+[04:09:00 INFO]: Bot59[/127.0.0.1:39856] logged in with entity id 105 at ([minecraft:overworld]-34.5, 57.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot90 joined the game[0m
+[04:09:00 INFO]: Bot90[/127.0.0.1:40162] logged in with entity id 106 at ([minecraft:overworld]-29.5, 65.0, 1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot94 joined the game[0m
+[04:09:00 INFO]: Bot94[/127.0.0.1:40200] logged in with entity id 107 at ([minecraft:overworld]-29.5, 64.0, -4.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot63 joined the game[0m
+[04:09:00 INFO]: Bot63[/127.0.0.1:39896] logged in with entity id 108 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot56 joined the game[0m
+[04:09:00 INFO]: Bot56[/127.0.0.1:39828] logged in with entity id 109 at ([minecraft:overworld]-38.5, 63.0, 9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot57 joined the game[0m
+[04:09:00 INFO]: Bot57[/127.0.0.1:39838] logged in with entity id 110 at ([minecraft:overworld]-33.5, 56.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot60 joined the game[0m
+[04:09:00 INFO]: Bot60[/127.0.0.1:39872] logged in with entity id 111 at ([minecraft:overworld]-40.5, 75.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot67 joined the game[0m
+[04:09:00 INFO]: Bot67[/127.0.0.1:39940] logged in with entity id 112 at ([minecraft:overworld]-36.5, 76.0, -3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot61 joined the game[0m
+[04:09:00 INFO]: Bot61[/127.0.0.1:39888] logged in with entity id 113 at ([minecraft:overworld]-38.5, 75.0, -1.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot64 joined the game[0m
+[04:09:00 INFO]: Bot64[/127.0.0.1:39906] logged in with entity id 114 at ([minecraft:overworld]-32.5, 70.0, 0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot65 joined the game[0m
+[04:09:00 INFO]: Bot65[/127.0.0.1:39922] logged in with entity id 115 at ([minecraft:overworld]-30.5, 65.0, 6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot71 joined the game[0m
+[04:09:00 INFO]: Bot71[/127.0.0.1:39990] logged in with entity id 116 at ([minecraft:overworld]-27.5, 64.0, -8.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot68 joined the game[0m
+[04:09:00 INFO]: Bot68[/127.0.0.1:39952] logged in with entity id 117 at ([minecraft:overworld]-28.5, 65.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot69 joined the game[0m
+[04:09:00 INFO]: Bot69[/127.0.0.1:39964] logged in with entity id 118 at ([minecraft:overworld]-26.5, 75.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot75 joined the game[0m
+[04:09:00 INFO]: Bot75[/127.0.0.1:40036] logged in with entity id 119 at ([minecraft:overworld]-27.5, 69.0, 2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot72 joined the game[0m
+[04:09:00 INFO]: Bot72[/127.0.0.1:40000] logged in with entity id 120 at ([minecraft:overworld]-37.5, 60.0, 10.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot73 joined the game[0m
+[04:09:00 INFO]: Bot73[/127.0.0.1:40016] logged in with entity id 121 at ([minecraft:overworld]-35.5, 74.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot79 joined the game[0m
+[04:09:00 INFO]: Bot79[/127.0.0.1:40060] logged in with entity id 122 at ([minecraft:overworld]-26.5, 64.0, -6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot76 joined the game[0m
+[04:09:00 INFO]: Bot76[/127.0.0.1:40040] logged in with entity id 123 at ([minecraft:overworld]-25.5, 75.0, -0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot83 joined the game[0m
+[04:09:00 INFO]: Bot83[/127.0.0.1:40096] logged in with entity id 124 at ([minecraft:overworld]-39.5, 78.0, -6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot77 joined the game[0m
+[04:09:00 INFO]: Bot77[/127.0.0.1:40042] logged in with entity id 125 at ([minecraft:overworld]-27.5, 64.0, -2.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot80 joined the game[0m
+[04:09:00 INFO]: Bot80[/127.0.0.1:40068] logged in with entity id 126 at ([minecraft:overworld]-31.5, 68.0, -5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot81 joined the game[0m
+[04:09:00 INFO]: Bot81[/127.0.0.1:40080] logged in with entity id 127 at ([minecraft:overworld]-28.5, 67.0, -5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot87 joined the game[0m
+[04:09:00 INFO]: Bot87[/127.0.0.1:40144] logged in with entity id 128 at ([minecraft:overworld]-31.5, 64.0, -3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot84 joined the game[0m
+[04:09:00 INFO]: Bot84[/127.0.0.1:40112] logged in with entity id 129 at ([minecraft:overworld]-26.5, 64.0, -7.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot91 joined the game[0m
+[04:09:00 INFO]: Bot91[/127.0.0.1:40168] logged in with entity id 130 at ([minecraft:overworld]-25.5, 65.0, 9.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot85 joined the game[0m
+[04:09:00 INFO]: Bot85[/127.0.0.1:40120] logged in with entity id 131 at ([minecraft:overworld]-22.5, 65.0, 5.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot88 joined the game[0m
+[04:09:00 INFO]: Bot88[/127.0.0.1:40150] logged in with entity id 132 at ([minecraft:overworld]-35.5, 76.0, -3.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot93 joined the game[0m
+[04:09:00 INFO]: Bot93[/127.0.0.1:40190] logged in with entity id 133 at ([minecraft:overworld]-22.5, 65.0, 6.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot92 joined the game[0m
+[04:09:00 INFO]: Bot92[/127.0.0.1:40178] logged in with entity id 134 at ([minecraft:overworld]-24.5, 75.0, -0.5)
+[04:09:00 INFO]: System chat: [38;2;255;255;85mBot89 joined the game[0m
+[04:09:00 INFO]: Bot89[/127.0.0.1:40156] logged in with entity id 135 at ([minecraft:overworld]-25.5, 65.0, 6.5)
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot2 moved too quickly! -21.5,65.0,0.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot38 moved too quickly! -27.5,64.0,-4.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot34 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot25 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot31 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot36 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot44 moved too quickly! -22.5,63.0,-9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot55 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot86 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot52 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot59 moved too quickly! -34.5,57.0,10.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot57 moved too quickly! -33.5,56.0,10.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot79 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot77 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot84 moved too quickly! -26.5,64.0,-7.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot85 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot93 moved too quickly! -22.5,65.0,6.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot38 moved too quickly! -27.5,64.0,-4.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot2 moved too quickly! -21.5,65.0,0.5
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot34 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot31 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot25 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot36 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot44 moved too quickly! -22.5,63.0,-9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot55 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot86 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot52 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot59 moved too quickly! -34.5,57.0,10.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot57 moved too quickly! -33.5,56.0,10.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot79 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot77 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot84 moved too quickly! -26.5,64.0,-7.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot85 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot93 moved too quickly! -22.5,65.0,6.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot38 moved too quickly! -27.5,64.0,-4.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot2 moved too quickly! -21.5,65.0,0.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot34 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot31 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot25 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot36 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot44 moved too quickly! -22.5,63.0,-9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot55 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot86 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot52 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot59 moved too quickly! -34.5,57.0,10.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot57 moved too quickly! -33.5,56.0,10.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot79 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot77 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot84 moved too quickly! -26.5,64.0,-7.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot85 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot93 moved too quickly! -22.5,65.0,6.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot38 moved too quickly! -27.5,64.0,-4.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot2 moved too quickly! -21.5,65.0,0.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot34 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot31 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot25 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot36 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot44 moved too quickly! -22.5,63.0,-9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot55 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot86 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot52 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot59 moved too quickly! -34.5,57.0,10.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot57 moved too quickly! -33.5,56.0,10.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot79 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot77 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot84 moved too quickly! -26.5,64.0,-7.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot85 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot93 moved too quickly! -22.5,65.0,6.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot38 moved too quickly! -27.5,64.0,-4.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot2 moved too quickly! -21.5,65.0,0.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot34 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot31 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot25 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot36 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot44 moved too quickly! -22.5,63.0,-9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot55 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot86 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot52 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot59 moved too quickly! -34.5,57.0,10.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot57 moved too quickly! -33.5,56.0,10.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot79 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot77 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot84 moved too quickly! -26.5,64.0,-7.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot85 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot93 moved too quickly! -22.5,65.0,6.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot38 moved too quickly! -27.5,64.0,-4.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot2 moved too quickly! -21.5,65.0,0.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot34 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot31 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot25 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot36 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot44 moved too quickly! -22.5,63.0,-9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot55 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot86 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot52 moved too quickly! -24.5,65.0,8.5
+[04:09:00 WARN]: Bot59 moved too quickly! -34.5,57.0,10.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot57 moved too quickly! -33.5,56.0,10.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot79 moved too quickly! -26.5,64.0,-6.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot77 moved too quickly! -27.5,64.0,-2.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot84 moved too quickly! -26.5,64.0,-7.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot85 moved too quickly! -22.5,65.0,5.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot93 moved too quickly! -22.5,65.0,6.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot27 moved too quickly! -34.5,63.0,8.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot18 moved too quickly! -31.5,68.0,-1.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot16 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot23 moved too quickly! -33.5,65.0,6.5
+[04:09:00 WARN]: Bot26 moved too quickly! -31.5,69.0,-9.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot15 moved too quickly! -39.5,63.0,9.5
+[04:09:00 WARN]: Bot1 moved too quickly! -27.5,70.0,-0.5
+[04:09:00 WARN]: Bot11 moved too quickly! -35.5,65.0,5.5
+[04:09:00 WARN]: Bot14 moved too quickly! -26.5,71.0,1.5
+[04:09:00 WARN]: Bot5 moved too quickly! -23.5,69.0,5.5
+[04:09:00 WARN]: Bot6 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot22 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot20 moved too quickly! -25.5,71.0,0.5
+[04:09:00 WARN]: Bot17 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot3 moved too quickly! -32.5,68.0,-8.5
+[04:09:00 WARN]: Bot24 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot13 moved too quickly! -21.5,77.0,-2.5
+[04:09:00 WARN]: Bot28 moved too quickly! -33.5,69.0,-9.5
+[04:09:00 WARN]: Bot35 moved too quickly! -21.5,70.0,7.5
+[04:09:00 WARN]: Bot42 moved too quickly! -22.5,70.0,7.5
+[04:09:00 WARN]: Bot46 moved too quickly! -32.5,70.0,4.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot54 moved too quickly! -31.5,65.0,7.5
+[04:09:00 WARN]: Bot29 moved too quickly! -40.5,63.0,10.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot33 moved too quickly! -31.5,69.0,2.5
+[04:09:00 WARN]: Bot37 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot58 moved too quickly! -36.5,59.0,10.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot43 moved too quickly! -31.5,68.0,-6.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot41 moved too quickly! -30.5,70.0,-7.5
+[04:09:00 WARN]: Bot47 moved too quickly! -26.5,72.0,-4.5
+[04:09:00 WARN]: Bot70 moved too quickly! -26.5,71.0,0.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot45 moved too quickly! -30.5,65.0,8.5
+[04:09:00 WARN]: Bot74 moved too quickly! -29.5,70.0,-7.5
+[04:09:00 WARN]: Bot51 moved too quickly! -22.5,72.0,9.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot78 moved too quickly! -27.5,69.0,1.5
+[04:09:00 WARN]: Bot48 moved too quickly! -41.5,63.0,9.5
+[04:09:00 WARN]: Bot82 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot90 moved too quickly! -29.5,65.0,1.5
+[04:09:00 WARN]: Bot94 moved too quickly! -29.5,64.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot56 moved too quickly! -38.5,63.0,9.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot68 moved too quickly! -28.5,65.0,10.5
+[04:09:00 WARN]: Bot65 moved too quickly! -30.5,65.0,6.5
+[04:09:00 WARN]: Bot64 moved too quickly! -32.5,70.0,0.5
+[04:09:00 WARN]: Bot71 moved too quickly! -27.5,64.0,-8.5
+[04:09:00 WARN]: Bot69 moved too quickly! -26.5,75.0,-2.5
+[04:09:00 WARN]: Bot75 moved too quickly! -27.5,69.0,2.5
+[04:09:00 WARN]: Bot72 moved too quickly! -37.5,60.0,10.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot76 moved too quickly! -25.5,75.0,-0.5
+[04:09:00 WARN]: Bot80 moved too quickly! -31.5,68.0,-5.5
+[04:09:00 WARN]: Bot81 moved too quickly! -28.5,67.0,-5.5
+[04:09:00 WARN]: Bot87 moved too quickly! -31.5,64.0,-3.5
+[04:09:00 WARN]: Bot91 moved too quickly! -25.5,65.0,9.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:00 WARN]: Bot92 moved too quickly! -24.5,75.0,-0.5
+[04:09:00 WARN]: Bot0 moved too quickly! -41.5,75.0,-3.5
+[04:09:00 WARN]: Bot7 moved too quickly! -40.5,76.0,-4.5
+[04:09:00 WARN]: Bot8 moved too quickly! -23.5,77.0,-5.5
+[04:09:00 WARN]: Bot30 moved too quickly! -25.5,77.0,-3.5
+[04:09:00 WARN]: Bot19 moved too quickly! -34.5,78.0,-7.5
+[04:09:00 WARN]: Bot12 moved too quickly! -33.5,76.0,3.5
+[04:09:00 WARN]: Bot89 moved too quickly! -25.5,65.0,6.5
+[04:09:00 WARN]: Bot9 moved too quickly! -36.5,77.0,3.5
+[04:09:00 WARN]: Bot4 moved too quickly! -35.5,78.0,1.5
+[04:09:00 WARN]: Bot10 moved too quickly! -41.5,75.0,-5.5
+[04:09:00 WARN]: Bot50 moved too quickly! -35.5,78.0,-6.5
+[04:09:00 WARN]: Bot21 moved too quickly! -37.5,77.0,2.5
+[04:09:00 WARN]: Bot39 moved too quickly! -40.5,75.0,1.5
+[04:09:00 WARN]: Bot32 moved too quickly! -33.5,77.0,-7.5
+[04:09:00 WARN]: Bot62 moved too quickly! -39.5,75.0,1.5
+[04:09:00 WARN]: Bot66 moved too quickly! -37.5,77.0,-5.5
+[04:09:00 WARN]: Bot40 moved too quickly! -33.5,77.0,0.5
+[04:09:00 WARN]: Bot49 moved too quickly! -41.5,75.0,-7.5
+[04:09:00 WARN]: Bot53 moved too quickly! -33.5,77.0,-4.5
+[04:09:00 WARN]: Bot63 moved too quickly! -39.5,75.0,2.5
+[04:09:00 WARN]: Bot67 moved too quickly! -36.5,76.0,-3.5
+[04:09:00 WARN]: Bot61 moved too quickly! -38.5,75.0,-1.5
+[04:09:00 WARN]: Bot60 moved too quickly! -40.5,75.0,-2.5
+[04:09:00 WARN]: Bot73 moved too quickly! -35.5,74.0,-2.5
+[04:09:00 WARN]: Bot83 moved too quickly! -39.5,78.0,-6.5
+[04:09:00 WARN]: Bot88 moved too quickly! -35.5,76.0,-3.5
+[04:09:40 INFO]: Bot0 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot0 left the game[0m
+[04:09:40 INFO]: Bot1 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot1 left the game[0m
+[04:09:40 INFO]: Bot2 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot2 left the game[0m
+[04:09:40 INFO]: Bot3 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot3 left the game[0m
+[04:09:40 INFO]: Bot4 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot4 left the game[0m
+[04:09:40 INFO]: Bot5 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot5 left the game[0m
+[04:09:40 INFO]: Bot6 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot6 left the game[0m
+[04:09:40 INFO]: Bot7 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot7 left the game[0m
+[04:09:40 INFO]: Bot8 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot8 left the game[0m
+[04:09:40 INFO]: Bot9 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot9 left the game[0m
+[04:09:40 INFO]: Bot10 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot10 left the game[0m
+[04:09:40 INFO]: Bot11 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot11 left the game[0m
+[04:09:40 INFO]: Bot12 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot12 left the game[0m
+[04:09:40 INFO]: Bot13 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot13 left the game[0m
+[04:09:40 INFO]: Bot14 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot14 left the game[0m
+[04:09:40 INFO]: Bot15 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot15 left the game[0m
+[04:09:40 INFO]: Bot16 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot16 left the game[0m
+[04:09:40 INFO]: Bot17 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot17 left the game[0m
+[04:09:40 INFO]: Bot18 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot18 left the game[0m
+[04:09:40 INFO]: Bot19 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot19 left the game[0m
+[04:09:40 INFO]: Bot20 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot20 left the game[0m
+[04:09:40 INFO]: Bot21 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot21 left the game[0m
+[04:09:40 INFO]: Bot22 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot22 left the game[0m
+[04:09:40 INFO]: Bot23 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot23 left the game[0m
+[04:09:40 INFO]: Bot25 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot25 left the game[0m
+[04:09:40 INFO]: Bot26 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot26 left the game[0m
+[04:09:40 INFO]: Bot30 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot30 left the game[0m
+[04:09:40 INFO]: Bot29 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot29 left the game[0m
+[04:09:40 INFO]: Bot34 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot34 left the game[0m
+[04:09:40 INFO]: Bot33 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot33 left the game[0m
+[04:09:40 INFO]: Bot27 lost connection: Disconnected
+[04:09:40 INFO]: System chat: [38;2;255;255;85mBot27 left the game[0m
+[04:09:40 INFO]: Bot31 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot31 left the game[0m
+[04:09:41 INFO]: Bot35 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot35 left the game[0m
+[04:09:41 INFO]: Bot24 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot24 left the game[0m
+[04:09:41 INFO]: Bot28 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot28 left the game[0m
+[04:09:41 INFO]: Bot32 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot32 left the game[0m
+[04:09:41 INFO]: Bot38 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot38 left the game[0m
+[04:09:41 INFO]: Bot39 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot39 left the game[0m
+[04:09:41 INFO]: Bot42 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot42 left the game[0m
+[04:09:41 INFO]: Bot46 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot46 left the game[0m
+[04:09:41 INFO]: Bot50 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot50 left the game[0m
+[04:09:41 INFO]: Bot54 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot54 left the game[0m
+[04:09:41 INFO]: Bot58 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot58 left the game[0m
+[04:09:41 INFO]: Bot36 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot36 left the game[0m
+[04:09:41 INFO]: Bot40 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot40 left the game[0m
+[04:09:41 INFO]: Bot43 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot43 left the game[0m
+[04:09:41 INFO]: Bot44 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot44 left the game[0m
+[04:09:41 INFO]: Bot48 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot48 left the game[0m
+[04:09:41 INFO]: Bot52 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot52 left the game[0m
+[04:09:41 INFO]: Bot56 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot56 left the game[0m
+[04:09:41 INFO]: Bot60 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot60 left the game[0m
+[04:09:41 INFO]: Bot37 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot37 left the game[0m
+[04:09:41 INFO]: Bot41 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot41 left the game[0m
+[04:09:41 INFO]: Bot45 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot45 left the game[0m
+[04:09:41 INFO]: Bot49 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot49 left the game[0m
+[04:09:41 INFO]: Bot53 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot53 left the game[0m
+[04:09:41 INFO]: Bot57 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot57 left the game[0m
+[04:09:41 INFO]: Bot47 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot47 left the game[0m
+[04:09:41 INFO]: Bot51 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot51 left the game[0m
+[04:09:41 INFO]: Bot55 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot55 left the game[0m
+[04:09:41 INFO]: Bot59 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot59 left the game[0m
+[04:09:41 INFO]: Bot62 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot62 left the game[0m
+[04:09:41 INFO]: Bot66 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot66 left the game[0m
+[04:09:41 INFO]: Bot64 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot64 left the game[0m
+[04:09:41 INFO]: Bot63 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot63 left the game[0m
+[04:09:41 INFO]: Bot68 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot68 left the game[0m
+[04:09:41 INFO]: Bot67 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot67 left the game[0m
+[04:09:41 INFO]: Bot61 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot61 left the game[0m
+[04:09:41 INFO]: Bot65 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot65 left the game[0m
+[04:09:41 INFO]: Bot70 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot70 left the game[0m
+[04:09:41 INFO]: Bot69 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot69 left the game[0m
+[04:09:41 INFO]: Bot71 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot71 left the game[0m
+[04:09:41 INFO]: Bot73 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot73 left the game[0m
+[04:09:41 INFO]: Bot72 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot72 left the game[0m
+[04:09:41 INFO]: Bot74 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot74 left the game[0m
+[04:09:41 INFO]: Bot75 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot75 left the game[0m
+[04:09:41 INFO]: Bot76 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot76 left the game[0m
+[04:09:41 INFO]: Bot77 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot77 left the game[0m
+[04:09:41 INFO]: Bot78 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot78 left the game[0m
+[04:09:41 INFO]: Bot79 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot79 left the game[0m
+[04:09:41 INFO]: Bot80 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot80 left the game[0m
+[04:09:41 INFO]: Bot81 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot81 left the game[0m
+[04:09:41 INFO]: Bot82 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot82 left the game[0m
+[04:09:41 INFO]: Bot84 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot84 left the game[0m
+[04:09:41 INFO]: Bot83 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot83 left the game[0m
+[04:09:41 INFO]: Bot85 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot85 left the game[0m
+[04:09:41 INFO]: Bot86 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot86 left the game[0m
+[04:09:41 INFO]: Bot87 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot87 left the game[0m
+[04:09:41 INFO]: Bot88 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot88 left the game[0m
+[04:09:41 INFO]: Bot89 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot89 left the game[0m
+[04:09:41 INFO]: Bot90 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot90 left the game[0m
+[04:09:41 INFO]: Bot91 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot91 left the game[0m
+[04:09:41 INFO]: Bot92 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot92 left the game[0m
+[04:09:41 INFO]: Bot93 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot93 left the game[0m
+[04:09:41 INFO]: Bot94 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot94 left the game[0m
+[04:09:41 INFO]: Bot95 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot95 left the game[0m
+[04:09:41 INFO]: Bot97 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot97 left the game[0m
+[04:09:41 INFO]: Bot96 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot96 left the game[0m
+[04:09:41 INFO]: Bot98 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot98 left the game[0m
+[04:09:41 INFO]: Bot99 lost connection: Disconnected
+[04:09:41 INFO]: System chat: [38;2;255;255;85mBot99 left the game[0m
+[04:09:41 INFO]: Stopping server
+[04:09:41 INFO]: Saving players
+[04:09:41 INFO]: Saving worlds
+[04:09:41 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:overworld
+[04:09:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk system to halt for world 'minecraft:overworld'
+[04:09:41 INFO]: [ChunkHolderManager] Halted chunk system for world 'minecraft:overworld'
+[04:09:41 INFO]: [ChunkHolderManager] Saving all chunkholders for world 'minecraft:overworld'
+[04:09:41 INFO]: [ChunkHolderManager] Saved 1936 block chunks, 484 entity chunks, 7 poi chunks in world 'minecraft:overworld' in 0.39s
+[04:09:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk I/O to halt for world 'minecraft:overworld'
+[04:09:41 INFO]: [ChunkHolderManager] Halted I/O scheduler for world 'minecraft:overworld'
+[04:09:41 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_nether
+[04:09:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk system to halt for world 'minecraft:the_nether'
+[04:09:41 INFO]: [ChunkHolderManager] Halted chunk system for world 'minecraft:the_nether'
+[04:09:41 INFO]: [ChunkHolderManager] Saving all chunkholders for world 'minecraft:the_nether'
+[04:09:41 INFO]: [ChunkHolderManager] Saved 0 block chunks, 0 entity chunks, 0 poi chunks in world 'minecraft:the_nether' in 0.00s
+[04:09:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk I/O to halt for world 'minecraft:the_nether'
+[04:09:41 INFO]: [ChunkHolderManager] Halted I/O scheduler for world 'minecraft:the_nether'
+[04:09:41 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_end
+[04:09:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk system to halt for world 'minecraft:the_end'
+[04:09:41 INFO]: [ChunkHolderManager] Halted chunk system for world 'minecraft:the_end'
+[04:09:41 INFO]: [ChunkHolderManager] Saving all chunkholders for world 'minecraft:the_end'
+[04:09:41 INFO]: [ChunkHolderManager] Saved 0 block chunks, 0 entity chunks, 0 poi chunks in world 'minecraft:the_end' in 0.00s
+[04:09:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk I/O to halt for world 'minecraft:the_end'
+[04:09:41 INFO]: [ChunkHolderManager] Halted I/O scheduler for world 'minecraft:the_end'
+[04:09:41 INFO]: Waiting for all RegionFile I/O tasks to complete...
+[04:09:41 INFO]: All RegionFile I/O tasks to complete
+[04:09:41 INFO]: [MoonriseCommon] Awaiting termination of worker pool for up to 60s...
+[04:09:41 INFO]: [MoonriseCommon] Awaiting termination of I/O pool for up to 60s...

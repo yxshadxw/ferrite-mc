@@ -1,0 +1,2062 @@
+Starting org.bukkit.craftbukkit.Main
+2026-12-26T04:12:30.841777799Z ServerMain WARN Advanced terminal features are not available in this environment
+[04:12:31 INFO]: [bootstrap] Running Java 25 (OpenJDK 64-Bit Server VM 25.0.5.1+2-1-26.04.1-Ubuntu; Ubuntu null) on Linux 7.0.0-1016-oracle (amd64)
+[04:12:31 INFO]: [bootstrap] Loading Folia 26.3-26-ver/26.3.x@eca40f9 (2026-11-19T04:43:55Z) for Minecraft 26.3
+[04:12:31 INFO]: [PluginInitializerManager] Initializing plugins...
+[04:12:31 INFO]: [PluginInitializerManager] Initialized 0 plugins
+[04:12:34 INFO]: [ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry] Initialising converters for DataConverter...
+[04:12:34 INFO]: [com.destroystokyo.paper.profile.PaperServicesDiscoveryService] Environment: Environment[discoveryUrl=https://discovery.minecraftservices.com/minecraft/client, name=PROD]
+[04:12:35 INFO]: [ca.spottedleaf.dataconverter.minecraft.datatypes.MCTypeRegistry] Finished initialising converters for DataConverter in 349.3ms
+[04:12:35 INFO]: Found new data pack paper, loading it automatically
+[04:12:35 INFO]: No existing world data, creating new world
+[04:12:36 INFO]: Loaded 1866 advancements
+[04:12:36 INFO]: Starting minecraft server version 26.3
+[04:12:36 INFO]: Loading properties
+[04:12:36 INFO]: This server is running Folia version 26.3-26-ver/26.3.x@eca40f9 (2026-11-19T04:43:55Z) (Implementing API version 26.3.build.26-stable)
+[04:12:36 INFO]: [spark] This server bundles the spark profiler. For more information please visit https://docs.papermc.io/paper/profiling
+[04:12:36 INFO]: Server Ping Player Sample Count: 12
+[04:12:36 INFO]: Using 4 threads for Netty based IO
+[04:12:36 INFO]: [MoonriseCommon] Paper is using 3 worker threads, 1 I/O threads
+[04:12:36 INFO]: [ca.spottedleaf.moonrise.common.util.FMA] FMA supported: true for Linux platform with feature flag: flags		: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm arch_perfmon pebs bts rep_good nopl xtopology cpuid tsc_known_freq pni pclmulqdq dtes64 vmx ssse3 fma cx16 pdcm pcid sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch cpuid_fault ssbd ibrs ibpb stibp ibrs_enhanced tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid avx512f avx512dq rdseed adx smap avx512ifma clflushopt clwb avx512cd sha_ni avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves wbnoinvd arat vnmi avx512vbmi umip pku ospke avx512_vbmi2 gfni vaes vpclmulqdq avx512_vnni avx512_bitalg avx512_vpopcntdq la57 rdpid fsrm md_clear flush_l1d arch_capabilities
+[04:12:36 INFO]: [io.papermc.paper.threadedregions.TickRegions] Initialised EDF Folia scheduler with initial 1 target thread(s)
+[04:12:37 INFO]: Default game type: SURVIVAL
+[04:12:37 INFO]: Generating keypair
+[04:12:37 INFO]: Starting Minecraft server on 127.0.0.1:25650
+[04:12:37 INFO]: Paper: Using libdeflate (Linux x86_64) compression from Velocity.
+[04:12:37 INFO]: Paper: Using OpenSSL 3.x.x (Linux x86_64) cipher from Velocity.
+[04:12:37 WARN]: **** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!
+[04:12:37 WARN]: The server will make no attempt to authenticate usernames. Beware.
+[04:12:37 WARN]: While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.
+[04:12:37 WARN]: To change this, set "online-mode" to "true" in the server.properties file.
+[04:12:37 INFO]: Preparing level "world"
+[04:12:37 INFO]: Selecting spawn point for level 'minecraft:overworld'...
+[04:12:39 INFO]: Selecting spawn point for level 'minecraft:the_nether'...
+[04:12:39 INFO]: Selecting spawn point for level 'minecraft:the_end'...
+[04:12:39 INFO]: Loading 0 persistent chunks for level 'minecraft:overworld'...
+[04:12:39 INFO]: Preparing spawn area: 100%
+[04:12:39 INFO]: Prepared spawn area in 2277 ms
+[04:12:39 INFO]: Loading 0 persistent chunks for level 'minecraft:the_nether'...
+[04:12:39 INFO]: Preparing spawn area: 100%
+[04:12:39 INFO]: Prepared spawn area in 488 ms
+[04:12:39 INFO]: Loading 0 persistent chunks for level 'minecraft:the_end'...
+[04:12:39 INFO]: Preparing spawn area: 100%
+[04:12:39 INFO]: Prepared spawn area in 127 ms
+[04:12:39 INFO]: Done preparing level "world" (2.497s)
+[04:12:39 INFO]: [spark] The spark plugin has been preferred but was not loaded. The bundled spark profiler will enabled instead.
+[04:12:39 INFO]: [spark] The spark profiler will not be enabled because it is currently disabled in the configuration.
+[04:12:39 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:overworld
+[04:12:39 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_nether
+[04:12:39 INFO]: Saving chunks for level 'ServerLevel[world]'/minecraft:the_end
+[04:12:39 INFO]: Done (9.365s)! For help, type "help"
+[04:12:41 INFO]: UUID of player Bot2 is 16beaa94-ff1b-37a7-8afb-c22dcb8c16d1
+[04:12:41 INFO]: UUID of player Bot4 is c760baae-cdc1-3595-98d0-c7a6e074d851
+[04:12:41 INFO]: UUID of player Bot3 is 73f370b4-497b-347a-a6bb-50d07eb88947
+[04:12:41 INFO]: UUID of player Bot0 is ee2337bd-ef1b-3585-94ad-53fcd1977dd2
+[04:12:41 INFO]: UUID of player Bot1 is 51a4b33d-8b80-3bde-806f-de4086b03058
+[04:12:41 INFO]: UUID of player Bot5 is 957bd75a-2799-3660-aa34-d1833e9c00b3
+[04:12:41 INFO]: UUID of player Bot6 is 88f0f096-1002-3386-8cc0-5371a30bd66f
+[04:12:41 INFO]: UUID of player Bot7 is 9aa06467-c242-3704-9d28-2b9ef52e9d26
+[04:12:41 INFO]: UUID of player Bot8 is a2aded80-15d4-38c5-8a6f-e532eedf9bde
+[04:12:41 INFO]: UUID of player Bot9 is 84789adf-47f8-367c-b639-0544ccf93ad2
+[04:12:41 INFO]: UUID of player Bot10 is dd0e24e4-744e-3f4c-97dc-32ceefa9fdd7
+[04:12:41 INFO]: UUID of player Bot11 is 1197a1e1-1f22-395d-ae93-9836bfcec466
+[04:12:41 INFO]: UUID of player Bot12 is d1b6b006-dda2-300d-82c6-b45b3c57f0d4
+[04:12:41 INFO]: UUID of player Bot13 is 0685a1bc-d22d-3055-b860-88b198c1a2c2
+[04:12:41 INFO]: UUID of player Bot14 is 611d3f14-4877-3dbb-8d40-ab6a074c914d
+[04:12:41 INFO]: UUID of player Bot15 is 8760a068-783d-3a3f-9b76-d3d4e0d6745e
+[04:12:41 INFO]: UUID of player Bot16 is ef73d3ac-37cd-3dd5-8cfc-4dbbd1edd821
+[04:12:41 INFO]: UUID of player Bot17 is 3ef33022-674b-3084-a65c-2c10160c0032
+[04:12:41 INFO]: UUID of player Bot18 is c8c9bfd6-8b01-3923-952e-74536f6e7be2
+[04:12:41 INFO]: UUID of player Bot19 is d2bb8e6b-93cc-3625-a4fd-9447af52a436
+[04:12:41 INFO]: UUID of player Bot20 is 95d3d273-86a4-3189-a5ea-5db62fc595c7
+[04:12:41 INFO]: UUID of player Bot21 is b7ccb05e-738a-32e8-9eb0-8b3b7f3b8024
+[04:12:41 INFO]: UUID of player Bot22 is c191f968-26fc-3ffb-92b3-1ba1749a805d
+[04:12:41 INFO]: UUID of player Bot23 is 4bed3014-3d38-3d24-b552-e7e0414f54a5
+[04:12:41 INFO]: UUID of player Bot24 is 213529b1-842e-387b-844b-0ceb4da44fa6
+[04:12:41 INFO]: UUID of player Bot25 is e531232d-50da-3758-b66a-f8d7ccea92c2
+[04:12:41 INFO]: UUID of player Bot26 is 49569e3b-2b5f-30a7-9e0a-7f0d26686e86
+[04:12:41 INFO]: UUID of player Bot30 is a3e2f10f-84f1-3a52-b890-4b6fb146dc3b
+[04:12:41 INFO]: UUID of player Bot29 is 2ad22741-6ec0-3ba2-aa1d-14b62fc4daa1
+[04:12:41 INFO]: UUID of player Bot33 is 9af54f45-75e8-3832-9159-c58dda2a086f
+[04:12:41 INFO]: UUID of player Bot34 is a919da3c-7eae-3f1e-8cdf-fd6735579788
+[04:12:42 INFO]: UUID of player Bot27 is 8c8969e2-2f04-313c-9e5d-073809d5ec24
+[04:12:42 INFO]: UUID of player Bot31 is 8eb19bfd-e68e-35a8-801c-c27a82f0b745
+[04:12:42 INFO]: UUID of player Bot35 is 48d28f71-031b-3df7-8c44-8e3d99e68f35
+[04:12:42 INFO]: UUID of player Bot28 is 6d1e9b08-0897-3d82-ba6a-c9e699b3da8d
+[04:12:42 INFO]: UUID of player Bot37 is 46257f64-e88c-3c3f-98f5-ce5bb158fc41
+[04:12:42 INFO]: UUID of player Bot32 is 82621a37-d95f-316b-9d7c-1856fbdfdb69
+[04:12:42 INFO]: UUID of player Bot36 is 3f91aea2-4986-3101-96ed-1fec5b798cbb
+[04:12:42 INFO]: UUID of player Bot38 is 06d39180-b01b-3935-92db-6e077d3f23f7
+[04:12:42 INFO]: UUID of player Bot39 is 466315ed-f2e1-30e2-9e4c-797d844d733c
+[04:12:42 INFO]: UUID of player Bot40 is e6433613-18be-3660-add1-1006fe71dd15
+[04:12:42 INFO]: UUID of player Bot41 is 157b7deb-d01a-3c71-bf23-6aac9f599ee4
+[04:12:42 INFO]: UUID of player Bot42 is 65144518-66c8-3344-aff9-4c6ab4f183c2
+[04:12:42 INFO]: UUID of player Bot43 is e5ce7fa8-0627-3864-8c4f-aaa03af25094
+[04:12:42 INFO]: UUID of player Bot44 is a06cb4f4-2263-3936-b61f-600ee5a8ffaf
+[04:12:42 INFO]: UUID of player Bot45 is 3a874029-86d9-358f-8860-712e1bbc1a0f
+[04:12:42 INFO]: UUID of player Bot46 is 07248cf9-b0f5-31a5-b4e2-2b6bce1cfe33
+[04:12:42 INFO]: UUID of player Bot47 is 1ec7eee3-883c-310d-af2a-ed22731121b5
+[04:12:42 INFO]: UUID of player Bot48 is 88461141-a850-3588-8b4e-61681c124f5f
+[04:12:42 INFO]: UUID of player Bot49 is cc99f2bb-8c71-3323-8d3d-290e2a2fc8a8
+[04:12:42 INFO]: UUID of player Bot50 is f3c57ce0-d710-3b16-ae15-de6580b9477f
+[04:12:42 INFO]: UUID of player Bot51 is 95dcc0c1-cd91-3d1a-a510-1fbd285c7f32
+[04:12:42 INFO]: UUID of player Bot52 is b9fd63f9-b648-30c7-9048-00e66f5c8b8c
+[04:12:42 INFO]: UUID of player Bot53 is d33bcc6b-0217-39e5-929e-33a5b67be642
+[04:12:42 INFO]: UUID of player Bot54 is 6426de2f-03e4-3d37-b801-2ff0cbb07240
+[04:12:42 INFO]: UUID of player Bot55 is 791fa2a4-6d1b-326c-9e19-b81c030915ac
+[04:12:42 INFO]: UUID of player Bot56 is fc28034d-3802-3dc7-b0d4-87d02b46c9a9
+[04:12:42 INFO]: UUID of player Bot57 is 8a9142b1-b9a0-321d-b519-48b8306ac759
+[04:12:42 INFO]: UUID of player Bot58 is 276481dc-6fc0-3b11-a636-c898ab4fa1e2
+[04:12:42 INFO]: UUID of player Bot59 is c3266127-5720-347b-b955-e92b734fc805
+[04:12:42 INFO]: UUID of player Bot60 is 89485a5f-c947-3cb6-ab6f-3fa6b18acf65
+[04:12:42 INFO]: UUID of player Bot61 is 0c3758fd-498d-341d-a10f-26d543b642f8
+[04:12:42 INFO]: UUID of player Bot62 is 965f694b-dd01-3238-b32d-db380e1a2540
+[04:12:42 INFO]: UUID of player Bot63 is 4a2ec1ed-ba52-3ff3-8b0a-0ac430811ee9
+[04:12:42 INFO]: UUID of player Bot64 is b3e20521-9235-396c-8988-463a63c8a637
+[04:12:42 INFO]: UUID of player Bot65 is a20d7dda-5128-30de-8c70-834af698d790
+[04:12:42 INFO]: UUID of player Bot66 is f7b2a7ca-0177-3337-bc8b-c1da4dd7b24d
+[04:12:42 INFO]: UUID of player Bot67 is c1704215-d86b-3598-a165-37db547771d3
+[04:12:42 INFO]: UUID of player Bot68 is 427aedbc-3c47-36d0-9424-9f03c1fb5324
+[04:12:42 INFO]: UUID of player Bot69 is f42725c8-db5b-38f2-8ac7-9c99f51a709a
+[04:12:42 INFO]: UUID of player Bot70 is 1fb3078a-de4d-3ee6-b900-354c8365c17a
+[04:12:42 INFO]: UUID of player Bot71 is 62adbc57-eda5-3e5e-b6d2-6f733f087592
+[04:12:42 INFO]: UUID of player Bot72 is 6922d170-22a7-39f7-a8f6-d97250474c02
+[04:12:42 INFO]: UUID of player Bot73 is dca9bee8-7973-30d6-a91c-099c25680577
+[04:12:42 INFO]: UUID of player Bot74 is c7adf7d1-6c4b-354a-b128-dee7e8c3ae02
+[04:12:42 INFO]: UUID of player Bot75 is f4a749dc-1aec-32c0-a84b-88f36d5f5ae2
+[04:12:42 INFO]: UUID of player Bot76 is eafeea39-5257-3d21-a142-1383ae9aac8e
+[04:12:42 INFO]: UUID of player Bot77 is 1f99c37f-59c5-33b6-93bf-a3eda5cae819
+[04:12:42 INFO]: UUID of player Bot78 is 2b2efe30-ea3c-3cc6-b140-283c179e2937
+[04:12:42 INFO]: UUID of player Bot79 is 573a6a59-e87c-3215-85a5-9d3d9f33e686
+[04:12:42 INFO]: UUID of player Bot80 is 1bc4dbb0-ea23-30e4-87f7-8813f279fdf3
+[04:12:42 INFO]: UUID of player Bot81 is 0144ac32-0b17-372e-8d31-9f6343f30b69
+[04:12:42 INFO]: UUID of player Bot82 is 017cd439-7c52-3267-b10f-1857cc851207
+[04:12:42 INFO]: UUID of player Bot83 is 53a55e58-0072-3e34-8e97-5ed77dc08ee1
+[04:12:42 INFO]: UUID of player Bot84 is 7cefe449-0918-3b44-af80-062ca770f226
+[04:12:42 INFO]: UUID of player Bot85 is 4ffacc43-f83d-3d4e-9188-b09b8f575e80
+[04:12:42 INFO]: UUID of player Bot86 is 4e377799-9db3-351e-868a-7ba9e6c36b83
+[04:12:42 INFO]: UUID of player Bot87 is d741d244-713e-3067-8e10-ce9e139abecf
+[04:12:42 INFO]: UUID of player Bot88 is 4112f704-5c9f-3918-be78-12ff271d4953
+[04:12:42 INFO]: UUID of player Bot89 is 7b5b5b5b-e130-3814-930e-686864293ddd
+[04:12:42 INFO]: UUID of player Bot90 is e357d29c-8ffb-356d-a606-8edd58ef4146
+[04:12:42 INFO]: UUID of player Bot91 is 60ca0979-f61c-3d03-beef-4447fd96adf8
+[04:12:42 INFO]: UUID of player Bot92 is c1792362-fbcc-30af-8d27-ed6ad5809dbc
+[04:12:42 INFO]: UUID of player Bot93 is f0531ed4-8ec5-3dd9-b794-2f6d887b3907
+[04:12:42 INFO]: UUID of player Bot94 is cc068fff-4415-34b9-b129-51d26b82270b
+[04:12:42 INFO]: UUID of player Bot95 is f43be5d3-d050-3438-b399-a16a3e5bd4de
+[04:12:42 INFO]: UUID of player Bot96 is 768d6d90-7c6d-3544-80ce-88e2ccf6c8cd
+[04:12:42 INFO]: UUID of player Bot97 is 620b3ac8-3e21-3c7a-a28b-64db928023f9
+[04:12:42 INFO]: UUID of player Bot98 is 9ea716ac-5eae-3381-a2ff-bb08d8efecfe
+[04:12:42 INFO]: UUID of player Bot99 is 53ec36c0-4db9-37fc-a326-e9bc9e3ef20c
+[04:12:42 INFO]: UUID of player Bot100 is 978e039a-6f13-326b-b242-cfe9792ee0c2
+[04:12:42 INFO]: UUID of player Bot101 is db9f25ab-0b7f-3169-b7f9-a5bee3e23ca3
+[04:12:42 INFO]: UUID of player Bot102 is 1638452a-ea53-3b98-8e82-ec74efe84b7e
+[04:12:42 INFO]: UUID of player Bot103 is 89054a70-fc22-3d4a-b925-ef87692253f6
+[04:12:42 INFO]: UUID of player Bot104 is 19f168f7-67d2-38df-a88f-4ffc6837baf7
+[04:12:42 INFO]: UUID of player Bot105 is 5e8cd999-d36a-3697-a678-05b6fe6d1fa5
+[04:12:42 INFO]: UUID of player Bot106 is 947f67f0-d7a6-3928-8501-4aad864c87f9
+[04:12:42 INFO]: UUID of player Bot107 is 5440d951-299f-3317-a7c9-c56ac57fe05d
+[04:12:42 INFO]: UUID of player Bot108 is 0c9a754b-705b-3aaf-a8a7-d48142e30b27
+[04:12:42 INFO]: UUID of player Bot109 is 8c1ecfea-2272-3ffa-8916-0100b4dc2e4e
+[04:12:42 INFO]: UUID of player Bot110 is f53ec406-88f0-384c-b680-8e334098d503
+[04:12:42 INFO]: UUID of player Bot111 is 587fe2ba-2fe7-3acc-8772-b14b40256c1a
+[04:12:42 INFO]: UUID of player Bot112 is 3564e6d3-7586-3b57-9ecb-c35be031c7ef
+[04:12:42 INFO]: UUID of player Bot113 is 254bd880-39f4-3358-8ce2-70c58eb1cec2
+[04:12:42 INFO]: UUID of player Bot114 is aa917787-6123-32f3-a7fb-0e85a6e3a561
+[04:12:42 INFO]: UUID of player Bot115 is 485e1710-8da2-3e03-82fb-ca236b1b14f8
+[04:12:42 INFO]: UUID of player Bot116 is 3d916bb1-4c1a-3476-8df0-d4aae7d31d26
+[04:12:42 INFO]: UUID of player Bot117 is e336ed0a-e928-3109-9458-e4400a9baf0b
+[04:12:42 INFO]: UUID of player Bot118 is 1f4d1ae5-f592-3b51-b892-aed1eaaacae5
+[04:12:42 INFO]: UUID of player Bot119 is ec6611b4-92eb-3c72-b833-4f3fdb17ff91
+[04:12:42 INFO]: UUID of player Bot120 is 9ac58a61-ab38-3d0a-9cbd-438b919fdaa9
+[04:12:42 INFO]: UUID of player Bot121 is 91469875-0e80-305e-8a69-0b483767bbe0
+[04:12:42 INFO]: UUID of player Bot122 is 054564ab-0c60-38d2-b28c-04d1f7fefab3
+[04:12:42 INFO]: UUID of player Bot123 is 10593c3b-5d29-3a69-95fb-526ff19b182b
+[04:12:42 INFO]: UUID of player Bot124 is e77699ea-c020-3618-ac2a-3b698722514b
+[04:12:42 INFO]: UUID of player Bot125 is 9b904ae3-4c3d-3ec0-96de-44ed5c340843
+[04:12:42 INFO]: UUID of player Bot126 is 704a773d-30a4-30b0-981b-a079e3dc2ba1
+[04:12:42 INFO]: UUID of player Bot127 is 77eed902-4cfb-3bc8-9b7c-5f8a0fedfce3
+[04:12:42 INFO]: UUID of player Bot128 is 3f035a73-3fc3-3e66-af45-9153b1e79cec
+[04:12:42 INFO]: UUID of player Bot129 is 6c3b4482-2d38-3ea5-ae41-b409c7208c81
+[04:12:42 INFO]: UUID of player Bot130 is 93e35f06-cd7d-3bb6-8f09-35fbb71f8503
+[04:12:42 INFO]: UUID of player Bot131 is 313746ce-3200-3575-a863-6de223c3f3df
+[04:12:42 INFO]: UUID of player Bot132 is e456d71c-4ebb-3496-a6f2-58c061c9f737
+[04:12:42 INFO]: UUID of player Bot133 is 789dba3b-8fa0-32d2-800b-96ac46f2f3e8
+[04:12:42 INFO]: UUID of player Bot134 is 14d4bb38-03a3-3b6d-a3ec-7bd41a59ae41
+[04:12:42 INFO]: UUID of player Bot135 is 96dc6621-9f18-300a-9111-e579bda00482
+[04:12:42 INFO]: UUID of player Bot136 is 5e8258c9-0781-3eb0-9e98-fb15170f0d6b
+[04:12:42 INFO]: UUID of player Bot137 is ac5bfa11-c634-3f0c-9056-76e9d47000c5
+[04:12:42 INFO]: UUID of player Bot138 is c0bd1c69-c0b3-3af3-9cac-68d542320603
+[04:12:42 INFO]: UUID of player Bot139 is ff5a5883-aa21-356f-a53d-feee586f0f2a
+[04:12:42 INFO]: UUID of player Bot140 is bfa0046b-99ec-358f-ba34-32ea9e3a12f8
+[04:12:42 INFO]: UUID of player Bot141 is f9203084-21fd-3021-9a36-4e4493fc9d28
+[04:12:42 INFO]: UUID of player Bot142 is 607649e7-309d-30b5-b43d-1c77b92879e5
+[04:12:42 INFO]: UUID of player Bot143 is f1b9bd1b-2f4e-3471-8367-fe7439265a8a
+[04:12:42 INFO]: UUID of player Bot144 is a911c92c-3cfe-3758-b545-bf8b710e5544
+[04:12:42 INFO]: UUID of player Bot145 is 784c3a1f-2ed3-3064-8003-7c56a08f14ab
+[04:12:42 INFO]: UUID of player Bot146 is 987f9036-c862-3b20-a70d-da96cf4da630
+[04:12:42 INFO]: UUID of player Bot147 is 402ae13b-2919-3bfe-af21-536b47d39c30
+[04:12:42 INFO]: UUID of player Bot148 is e3b85eaa-f9f9-3baf-96a2-315b20e5d3b7
+[04:12:42 INFO]: UUID of player Bot149 is 444752f3-4f4b-33fa-bea1-6d198bf4ea35
+[04:12:42 INFO]: UUID of player Bot150 is b1163b75-70b3-3ff8-9417-e5005f8d3737
+[04:12:42 INFO]: UUID of player Bot151 is 4c10f7ea-6f85-3d65-85ac-161a27d50aa5
+[04:12:42 INFO]: UUID of player Bot152 is 7ae7f27f-7490-3f3c-8cba-95050bc164a8
+[04:12:42 INFO]: UUID of player Bot153 is 6dae83c0-b174-349c-9c87-18a215d917ae
+[04:12:42 INFO]: UUID of player Bot154 is e2d3f4ff-f556-304b-ad83-1527487f6d61
+[04:12:42 INFO]: UUID of player Bot155 is 084803de-d8d8-32e7-8d82-5189a2ad0f9f
+[04:12:42 INFO]: UUID of player Bot156 is a2131f9d-aad9-3ed7-b375-e9aeb4d51ff3
+[04:12:42 INFO]: UUID of player Bot157 is 2bc564e3-2514-3c17-beff-93a2b10bb61f
+[04:12:42 INFO]: UUID of player Bot158 is 3271acb2-a846-3391-a223-1d0f7284ad85
+[04:12:42 INFO]: UUID of player Bot159 is bba1ca23-a320-32b7-b814-238a06a3fc4d
+[04:12:42 INFO]: UUID of player Bot160 is 70b09220-ac55-37e2-8eb3-bf3c366baffc
+[04:12:42 INFO]: UUID of player Bot161 is 5a8f76eb-c2b2-39d1-a130-43e240713459
+[04:12:42 INFO]: UUID of player Bot162 is fb39063c-287a-3efe-acdf-19840c78a80a
+[04:12:42 INFO]: UUID of player Bot163 is 01f20bd9-839c-3bc2-b0b9-7ed9bca029c3
+[04:12:42 INFO]: UUID of player Bot164 is 2a143e1c-1391-3220-b17f-8e91d68ed730
+[04:12:42 INFO]: UUID of player Bot165 is 30125fae-c919-37d3-baba-595946854193
+[04:12:42 INFO]: UUID of player Bot166 is ae60cce1-0b78-3d18-9bf8-67db9eb5f021
+[04:12:42 INFO]: UUID of player Bot167 is 9d81d436-17fe-307d-8b19-2b7e9d360834
+[04:12:42 INFO]: UUID of player Bot168 is e5ce4155-f5b1-3f55-a948-6e698b74148e
+[04:12:42 INFO]: UUID of player Bot169 is 1ea57fea-18e8-3ed6-b744-79ca738df2f8
+[04:12:42 INFO]: UUID of player Bot170 is e2b30142-e613-393e-a0ad-2399d78c927c
+[04:12:42 INFO]: UUID of player Bot171 is fbeb89f3-6f7b-31e7-aabd-2089d8e39a3f
+[04:12:42 INFO]: UUID of player Bot172 is 6ac87638-5cf3-3ba6-8401-c35671a36e66
+[04:12:42 INFO]: UUID of player Bot173 is 890794f2-9865-318a-bb23-ddc3fa285c2d
+[04:12:42 INFO]: UUID of player Bot174 is d569b35a-9646-37dc-8700-15dfbcec5750
+[04:12:42 INFO]: UUID of player Bot175 is 3050d3d4-73fa-34d9-aad0-210520145a33
+[04:12:42 INFO]: UUID of player Bot176 is 34b0a728-a695-3dae-954e-c673fa4420c4
+[04:12:42 INFO]: UUID of player Bot177 is dcd7846d-3f35-3930-ace6-271300c801de
+[04:12:42 INFO]: UUID of player Bot178 is 639089e7-b6ae-31ee-8d6b-944e5db780fa
+[04:12:42 INFO]: UUID of player Bot179 is 5861f09a-af68-3754-b25b-846bbd9c8b15
+[04:12:42 INFO]: UUID of player Bot180 is f791422f-ce3d-3ead-b2bb-1e62611de9b6
+[04:12:42 INFO]: UUID of player Bot181 is f2b54448-00e9-3eb5-b39d-a212026e02d1
+[04:12:42 INFO]: UUID of player Bot182 is bc497019-fbb2-38ea-9d25-be640b7ab6a6
+[04:12:42 INFO]: UUID of player Bot183 is e7cbc164-4b7e-397c-9b6b-ff5568d9b73d
+[04:12:42 INFO]: UUID of player Bot184 is 0e61e400-fba6-3aac-abfb-3a99ceed63ad
+[04:12:42 INFO]: UUID of player Bot185 is cddf8ae0-bd68-33de-9654-5e18c930df04
+[04:12:42 INFO]: UUID of player Bot186 is c79a29a9-9e41-324f-aca6-d352f81888cd
+[04:12:42 INFO]: UUID of player Bot187 is 38edcbf1-5a93-3e2f-b640-9df94fc3c9ba
+[04:12:42 INFO]: UUID of player Bot188 is 47efb8ac-56cc-3ad7-ba78-4a1542f1fd1e
+[04:12:42 INFO]: UUID of player Bot189 is e18cebda-d33b-3971-9055-f0f0d9373366
+[04:12:42 INFO]: UUID of player Bot190 is eaf67c3c-93ed-3ee3-a25c-948c2d7f7224
+[04:12:42 INFO]: UUID of player Bot191 is 1fea28de-1cdd-39ed-bd52-8a6f352cca59
+[04:12:42 INFO]: UUID of player Bot192 is 5bad2259-5f45-3bf7-8c23-43e5fef65546
+[04:12:42 INFO]: UUID of player Bot193 is a73bddfa-9a72-3b6c-95c0-d55f5ce09abc
+[04:12:42 INFO]: UUID of player Bot194 is 8474f710-e6e8-3e8c-8922-3927c96f4bfe
+[04:12:42 INFO]: UUID of player Bot195 is 576c4f5a-5aef-3e3d-9957-942352fb91db
+[04:12:42 INFO]: UUID of player Bot196 is 62ccbb5f-1dff-3056-b32b-514cc9752dd3
+[04:12:42 INFO]: UUID of player Bot197 is c3fba126-e682-3d35-8c45-bc5368568602
+[04:12:42 INFO]: UUID of player Bot198 is bc13efc8-9c82-37c6-9ed8-47be8268ab73
+[04:12:42 INFO]: UUID of player Bot199 is c4fd5d05-8e71-334c-a212-5ba604ebadff
+[04:12:42 INFO]: UUID of player Bot200 is b7d77897-a0d1-31ea-a55f-d769d95221e0
+[04:12:42 INFO]: UUID of player Bot201 is 7f0a5eed-2b80-3d3c-a4b9-2a30944db853
+[04:12:42 INFO]: UUID of player Bot202 is a6004c72-9349-3544-a587-8aef74b3e903
+[04:12:42 INFO]: UUID of player Bot203 is 9b17b737-61ad-3796-85e5-5f37bb0e0f83
+[04:12:42 INFO]: UUID of player Bot204 is d5747028-7dd1-3291-8c85-c30cfcdf202a
+[04:12:42 INFO]: UUID of player Bot205 is 743dbc7b-be97-34b6-aed9-9a54d12f3b4d
+[04:12:42 INFO]: UUID of player Bot206 is 46673d7d-816b-3745-8371-984f9da66959
+[04:12:42 INFO]: UUID of player Bot207 is 2bf107fa-21d0-3bf8-95f5-02d6b4d206da
+[04:12:42 INFO]: UUID of player Bot208 is bee1d004-fc41-38c3-b688-acc9073b8d23
+[04:12:42 INFO]: UUID of player Bot209 is 8d56be57-a191-3b0e-8599-9b4fb0f69812
+[04:12:42 INFO]: UUID of player Bot210 is 21cdd5ca-2c7a-3a49-8424-7c8be64b127f
+[04:12:42 INFO]: UUID of player Bot211 is 82e36c9b-36ba-35bf-96ef-f018526cb088
+[04:12:42 INFO]: UUID of player Bot212 is 9a8d1f33-0415-317b-a154-15bf7869ad02
+[04:12:42 INFO]: UUID of player Bot213 is 7de9120e-9525-3e47-a0fe-ff949ae88c1d
+[04:12:42 INFO]: UUID of player Bot214 is 7aab776b-57d9-3d6a-975d-391c216c747c
+[04:12:42 INFO]: UUID of player Bot215 is cdae7d43-4655-342c-b3aa-cf91e2dfb9f4
+[04:12:42 INFO]: UUID of player Bot216 is 6912595b-482d-3793-83fa-52b3587049b3
+[04:12:42 INFO]: UUID of player Bot217 is 80ac897e-0c41-31ea-b820-1fe80ff78ba1
+[04:12:42 INFO]: UUID of player Bot218 is d7a8a282-5e30-3905-98bc-4cde640b06f5
+[04:12:42 INFO]: UUID of player Bot219 is 19544e2f-5b2b-35bc-965d-a7691c643ed6
+[04:12:42 INFO]: UUID of player Bot220 is f0ff9480-1a5b-3946-88d9-cd6177e5b0f1
+[04:12:42 INFO]: UUID of player Bot221 is 6bc51ab8-1c9f-36e8-8ebe-62e934b46ced
+[04:12:42 INFO]: UUID of player Bot222 is 98c6a0a1-dc99-383e-893f-10d0399d76fe
+[04:12:42 INFO]: UUID of player Bot223 is a45bd494-4e7f-3594-8252-c31656b20905
+[04:12:42 INFO]: UUID of player Bot224 is cb3f8eb0-f983-35ea-a514-a085da717baf
+[04:12:42 INFO]: UUID of player Bot225 is 05e4cadb-be76-307e-b0f3-591ba6203bde
+[04:12:42 INFO]: UUID of player Bot226 is 28f192a7-51b6-3fcb-bde5-f4a5ba53ae53
+[04:12:42 INFO]: UUID of player Bot227 is efb02f4c-faed-3840-b7d0-a0a0d1ddbb8d
+[04:12:42 INFO]: UUID of player Bot228 is fe6a2704-4469-3e98-b20f-bd542b5c0347
+[04:12:42 INFO]: UUID of player Bot229 is a181614b-eeb3-3bf4-b15d-6c2072d6805a
+[04:12:42 INFO]: UUID of player Bot230 is 606f3ef5-2acb-363e-9f57-0de13f23f0c1
+[04:12:42 INFO]: UUID of player Bot231 is 9d057c21-fe45-3557-88c3-67185a603721
+[04:12:42 INFO]: UUID of player Bot232 is cbe3dc37-cf50-36e1-b7a8-5a3772d18585
+[04:12:42 INFO]: UUID of player Bot233 is 12c668a5-6af5-3ed6-9b2f-9db4ad7c494f
+[04:12:42 INFO]: UUID of player Bot234 is 94361bc6-5149-3560-9293-72c35a35c0bb
+[04:12:42 INFO]: UUID of player Bot235 is e13a786a-c315-3056-8eae-1c5e54742833
+[04:12:43 INFO]: UUID of player Bot236 is 8ff06543-4a29-3e9d-89d7-1685e526ee1f
+[04:12:43 INFO]: UUID of player Bot237 is afd59089-16dd-3cd4-8d2d-bb751f8a2fcc
+[04:12:43 INFO]: UUID of player Bot238 is 9916f103-c808-32c8-9a80-f44576843aae
+[04:12:43 INFO]: UUID of player Bot239 is d2644d07-bb5b-3568-ba9d-2f3e7ab62151
+[04:12:43 INFO]: UUID of player Bot240 is ec90143b-35de-3526-bfaf-9629768bb0ea
+[04:12:43 INFO]: UUID of player Bot241 is 282af5c8-c077-3578-ae58-a0c8d4915765
+[04:12:43 INFO]: UUID of player Bot242 is 54ecb59b-3826-37b5-b660-ed4d7841718e
+[04:12:43 INFO]: UUID of player Bot243 is ecfbc951-fd47-3595-97a0-d64b271c7b97
+[04:12:43 INFO]: UUID of player Bot244 is c5897b24-96b9-325e-ab97-dc9c3794260f
+[04:12:43 INFO]: UUID of player Bot245 is 3620ef50-6e6d-3d4b-89be-c99a8a797013
+[04:12:43 INFO]: UUID of player Bot246 is 66299063-ef5e-3ee2-9c9f-f8396ea2eec9
+[04:12:43 INFO]: UUID of player Bot247 is e58828ee-d0f4-37be-8011-e88b2b57f713
+[04:12:43 INFO]: UUID of player Bot248 is 641c31c6-99f7-397e-805f-aaa0948c50a5
+[04:12:43 INFO]: UUID of player Bot249 is 22dd6808-1ab9-327f-abe4-bdae24b9bc19
+[04:12:43 INFO]: UUID of player Bot250 is ed983958-49d3-3580-b393-e42a45759d4b
+[04:12:43 INFO]: UUID of player Bot251 is 4e6f1d7b-5157-3e7e-9541-d914e2b72679
+[04:12:43 INFO]: UUID of player Bot252 is 103347b1-978d-331e-a1a5-6c2aac1ffca1
+[04:12:43 INFO]: UUID of player Bot253 is 42b227fa-5a1a-3c6e-9fa8-b7cbe849a8cb
+[04:12:43 INFO]: UUID of player Bot254 is 318fd4e4-d987-3337-8815-a77c1a9e5d33
+[04:12:43 INFO]: UUID of player Bot255 is f8ec4997-988e-3dd3-8ccb-0f05b19a89ec
+[04:12:43 INFO]: UUID of player Bot256 is f923be09-2e03-375e-9d21-a8ff319d5bf6
+[04:12:43 INFO]: UUID of player Bot257 is f87158d6-1db2-3f91-9d88-293f6819ff96
+[04:12:43 INFO]: UUID of player Bot258 is 786419e9-c40e-337e-9bea-6171a9a68762
+[04:12:43 INFO]: UUID of player Bot259 is 8449d9f6-7efe-328b-bf30-b5482c7664ec
+[04:12:43 INFO]: UUID of player Bot260 is 4cd51bec-55c8-343e-b50d-f05f8970054d
+[04:12:43 INFO]: UUID of player Bot261 is 2924a4ff-8f36-3b1a-8759-89ba217e22bf
+[04:12:43 INFO]: UUID of player Bot262 is ffee4ed3-9667-3d2a-aa58-bf3837c227c3
+[04:12:43 INFO]: UUID of player Bot263 is be746d3a-ea4f-36a2-bbbf-032d41ccbde1
+[04:12:43 INFO]: UUID of player Bot264 is 212818d9-675c-30a3-8033-5b7526ebd850
+[04:12:43 INFO]: UUID of player Bot265 is 05400484-a415-3134-92bb-a0f51121b5dc
+[04:12:43 INFO]: UUID of player Bot266 is db8a5f16-2037-36e6-977a-b05acb0e7da0
+[04:12:43 INFO]: UUID of player Bot267 is 404ff84c-9a8d-392e-b035-08db8f1ab23d
+[04:12:43 INFO]: UUID of player Bot268 is 49dd6c8d-945f-36fc-8229-cf40016f0f18
+[04:12:43 INFO]: UUID of player Bot269 is 4d9134a1-de37-3142-adf7-578c99f79a14
+[04:12:43 INFO]: UUID of player Bot270 is c84a4358-8086-3f05-a14f-89b47591921e
+[04:12:43 INFO]: UUID of player Bot271 is 24f767a0-8561-3652-a134-d0f80a6d28d1
+[04:12:43 INFO]: UUID of player Bot272 is cc09b35f-e8c7-3ab9-8f03-39cb9e1ee73a
+[04:12:43 INFO]: UUID of player Bot273 is e2c58722-ea2c-37ab-884a-79c978557682
+[04:12:43 INFO]: UUID of player Bot274 is dafa4e70-9c72-3630-8c75-8ef499d27901
+[04:12:43 INFO]: UUID of player Bot275 is da16d220-8b62-3b66-aae4-7b0d4a69abfd
+[04:12:43 INFO]: UUID of player Bot276 is 26028e4d-ebdb-3700-99ff-e22a86b3422c
+[04:12:43 INFO]: UUID of player Bot277 is 3063ec98-3e46-3e47-9503-7115fff4e5af
+[04:12:43 INFO]: UUID of player Bot278 is e4a01be3-5807-35f3-8d05-a27f70ed0492
+[04:12:43 INFO]: UUID of player Bot279 is ca9c199a-c78d-3794-a574-e39cf6afe8e5
+[04:12:43 INFO]: UUID of player Bot280 is 6abdf443-0e19-3549-95af-ab55a6897d57
+[04:12:43 INFO]: UUID of player Bot281 is 7c2cce9c-b90f-355f-986e-284f63d33035
+[04:12:43 INFO]: UUID of player Bot282 is 22560ef4-9cb9-3c23-b0c0-f63fe3030404
+[04:12:43 INFO]: UUID of player Bot283 is ae1e0652-941e-3a5d-a547-d9e89985e227
+[04:12:43 INFO]: UUID of player Bot284 is 63dc6590-57dc-36ed-990a-1ec23a6d4fcb
+[04:12:43 INFO]: UUID of player Bot285 is 2030371e-4bae-3dd8-a32f-a1938034ebb1
+[04:12:43 INFO]: UUID of player Bot286 is 512ab9fc-33b6-3c12-97a8-713e6542770d
+[04:12:43 INFO]: UUID of player Bot287 is 282bec01-8ea5-38d2-8d09-b9184251fde5
+[04:12:43 INFO]: UUID of player Bot288 is 382f994b-505e-376b-a363-1f615b714543
+[04:12:43 INFO]: UUID of player Bot289 is 08f30909-7002-3cc3-8b4a-bbea8a9b1f2d
+[04:12:43 INFO]: UUID of player Bot290 is 6ad0ca72-26f3-3377-9036-2e58ea2c1309
+[04:12:43 INFO]: UUID of player Bot291 is 38d8ea60-1c97-3ff7-9522-980b8138f22b
+[04:12:43 INFO]: UUID of player Bot292 is 3649096e-9dcc-3758-8c63-399ae9ee54a6
+[04:12:43 INFO]: UUID of player Bot293 is 3c7a93e9-9d19-35a6-a9df-7164c5c47981
+[04:12:43 INFO]: UUID of player Bot294 is 306d269f-70d7-31e1-8f68-c52d2c675fd0
+[04:12:43 INFO]: UUID of player Bot295 is f59152f7-9ea2-320b-b540-529abb49536b
+[04:12:43 INFO]: UUID of player Bot296 is 2363fdeb-dbe3-3157-b154-024d5e80ffbf
+[04:12:43 INFO]: UUID of player Bot297 is 71093365-5855-3829-b331-cd21f8f3708c
+[04:12:43 INFO]: UUID of player Bot298 is 64673c3a-1e27-336a-b60c-d7eb56303b51
+[04:12:43 INFO]: UUID of player Bot299 is e8d3f3aa-12eb-3552-b946-3f703ad1a170
+[04:12:43 INFO]: UUID of player Bot300 is 604bc595-6f70-3168-b7a1-5e1fd49714cb
+[04:12:43 INFO]: UUID of player Bot301 is c0a94a7f-2ba2-3c9e-876d-e156a3fd9bc0
+[04:12:43 INFO]: UUID of player Bot302 is e4727575-e964-3ab9-a3c7-6cd708dcbc54
+[04:12:43 INFO]: UUID of player Bot303 is 3e5ce3a5-3919-32d7-b53c-e14829c3953c
+[04:12:43 INFO]: UUID of player Bot304 is fa11821b-8a29-3ffd-a418-4fc180aca8de
+[04:12:43 INFO]: UUID of player Bot305 is 12f33d71-c912-3cef-b5e7-c97f21a059a0
+[04:12:43 INFO]: UUID of player Bot306 is 81de8f9c-a226-3b8f-9f11-8de2dccc944e
+[04:12:43 INFO]: UUID of player Bot307 is 7d020de0-cf8d-3bf6-a903-38decb1ac1b8
+[04:12:43 INFO]: UUID of player Bot308 is abbdf843-e497-34c3-bf27-e62d599d9a6b
+[04:12:43 INFO]: UUID of player Bot309 is 74b1b63d-3c17-31a6-a8d2-46ca3339ab77
+[04:12:43 INFO]: UUID of player Bot310 is 906c2e65-181f-3588-bcf2-6fc9b849da24
+[04:12:43 INFO]: UUID of player Bot311 is b13675af-d7e6-3931-a1b6-f77ea18890ca
+[04:12:43 INFO]: UUID of player Bot312 is 47d42ede-ef8f-36db-9a8e-1614f10dc945
+[04:12:43 INFO]: UUID of player Bot313 is 7e1ee5b7-e9f2-3450-92cb-0d72d465c9e2
+[04:12:43 INFO]: UUID of player Bot314 is 92707646-0428-3920-bda6-18c176130a3c
+[04:12:43 INFO]: UUID of player Bot315 is 4ea89f3c-ac81-3712-854c-6b3d1ba9e71e
+[04:12:43 INFO]: UUID of player Bot316 is 12ea383e-c930-350e-b44c-0bfc79bcf671
+[04:12:43 INFO]: UUID of player Bot317 is 09d4d8bb-23d0-3711-9a4b-3b2c2ee4cbfc
+[04:12:43 INFO]: UUID of player Bot318 is a1865020-d673-30af-a8d8-c8fe05a60abc
+[04:12:43 INFO]: UUID of player Bot319 is e6685fba-e2c7-37b5-a953-83e92c9c2f38
+[04:12:43 INFO]: UUID of player Bot320 is 892f0bc3-4a89-3467-95ca-89e31bb78f84
+[04:12:43 INFO]: UUID of player Bot321 is 5c6ec35b-9336-3638-867e-c8f8e3f91f45
+[04:12:43 INFO]: UUID of player Bot322 is 0bb7975b-2dc5-3d85-9fdb-152701f19535
+[04:12:43 INFO]: UUID of player Bot323 is da782a74-8005-3432-85fc-c4f1fdf7aaf7
+[04:12:43 INFO]: UUID of player Bot324 is a433f748-9e2e-3f4c-8f1b-5619de70ba64
+[04:12:43 INFO]: UUID of player Bot325 is 7a229988-7fff-3e49-9202-784ff9902806
+[04:12:43 INFO]: UUID of player Bot326 is 44c26fc0-7e7c-3934-9d96-0fdc8a21c317
+[04:12:43 INFO]: UUID of player Bot327 is d174934a-74ac-3eb5-a1e2-95e7293be10a
+[04:12:43 INFO]: UUID of player Bot328 is 11101584-12d6-3323-90bd-cd063a9cbc2d
+[04:12:43 INFO]: UUID of player Bot329 is 27e17ff7-d60e-36ba-b2cc-0c12c19d3e95
+[04:12:43 INFO]: UUID of player Bot330 is a2148a4b-4471-306a-a608-cf1e1d8b6dda
+[04:12:43 INFO]: UUID of player Bot331 is 06df0f8c-1f9c-398b-a106-c0ccfcc1104a
+[04:12:43 INFO]: UUID of player Bot332 is 851efbe6-4c39-3a84-a15d-e6d18ff8cecc
+[04:12:43 INFO]: UUID of player Bot333 is c7963481-1e83-357e-89c3-d8f5bd1f8d2d
+[04:12:43 INFO]: UUID of player Bot334 is ad24d5b9-3bd7-3949-9391-b6954b7430a5
+[04:12:43 INFO]: UUID of player Bot335 is 5b5b691a-3672-3199-a81d-16f162ee28b3
+[04:12:43 INFO]: UUID of player Bot336 is 2c13d5ab-3891-3217-8011-4028a1b471a0
+[04:12:43 INFO]: UUID of player Bot337 is a15ac292-a235-3502-8bfa-d1dfae1b9c2f
+[04:12:43 INFO]: UUID of player Bot338 is 7ed44703-f6be-3b18-bc26-5e45af65de80
+[04:12:43 INFO]: UUID of player Bot339 is c92c698a-914c-317a-adb2-113eb63b884f
+[04:12:43 INFO]: UUID of player Bot340 is bbb9bbfa-4f8e-3d31-8c25-240e080428c2
+[04:12:43 INFO]: UUID of player Bot341 is 142ef4df-0fef-31ef-9782-c9f5a12c4ec0
+[04:12:43 INFO]: UUID of player Bot342 is cace4422-19ba-30d4-b23d-b49f71a453c1
+[04:12:43 INFO]: UUID of player Bot343 is 451a6703-d2fc-3f7a-8bf0-248ac8e73dad
+[04:12:43 INFO]: UUID of player Bot344 is c5d6a9a2-5b2a-3b65-9970-294e4d882a7c
+[04:12:43 INFO]: UUID of player Bot345 is 5bd38701-a00a-3521-8377-29bf45c8cb6d
+[04:12:43 INFO]: UUID of player Bot346 is f6271d81-87cd-3d1a-9f87-1bc2fa5ef654
+[04:12:43 INFO]: UUID of player Bot347 is cb1929f4-2cbf-32d8-b6d7-f20ec809d208
+[04:12:43 INFO]: UUID of player Bot348 is 83404c89-f80c-3fe7-82fa-f741ff6d3e9c
+[04:12:43 INFO]: UUID of player Bot349 is c537d1ed-2450-3883-90a9-0c376e4d144e
+[04:12:43 INFO]: UUID of player Bot350 is c12743a8-8709-3308-b2ca-f051d48602c0
+[04:12:43 INFO]: UUID of player Bot351 is 197187c8-c1c8-3187-a28c-d356d235f30f
+[04:12:43 INFO]: UUID of player Bot352 is 21085135-ba46-3c1f-9f0d-1cfe667cb94c
+[04:12:43 INFO]: UUID of player Bot353 is 94dcaf0f-3810-352e-be6a-94368fb2f2f9
+[04:12:43 INFO]: UUID of player Bot354 is ad53ce02-36de-3c0d-a31a-e872bf784407
+[04:12:43 INFO]: UUID of player Bot355 is 4c06f3b4-4945-3e92-9099-791d04c708d5
+[04:12:43 INFO]: UUID of player Bot356 is ae788fe4-8662-33a6-8aeb-f6e671b01fdf
+[04:12:43 INFO]: UUID of player Bot357 is e2490962-a172-33f4-8e3b-6885b0e519c8
+[04:12:43 INFO]: UUID of player Bot358 is d44a3a33-f843-3670-8c33-6df8df219b8b
+[04:12:43 INFO]: UUID of player Bot359 is ccad174a-b9bc-37b4-96a4-8272e7205319
+[04:12:43 INFO]: UUID of player Bot360 is 627a416e-44eb-3f1d-b0dc-015a10eb4c2d
+[04:12:43 INFO]: UUID of player Bot361 is 311e04fb-6f2e-39b5-8e0b-2cb4ede7a292
+[04:12:43 INFO]: UUID of player Bot362 is cdcf6bdc-b6d1-3de2-a9c0-2e578cfe28dd
+[04:12:43 INFO]: UUID of player Bot363 is 7099d172-74f0-3240-b1c6-920004191f64
+[04:12:43 INFO]: UUID of player Bot364 is b3d7d811-1f55-3939-9836-b80affc0fe6d
+[04:12:43 INFO]: UUID of player Bot365 is d97e239e-421e-3bc8-9870-4c0656f7e4e9
+[04:12:43 INFO]: UUID of player Bot366 is f4aa6942-ca58-353b-a1bd-ef655cfe5383
+[04:12:43 INFO]: UUID of player Bot367 is 254602f1-2c69-36f2-a722-79fc58d13f71
+[04:12:43 INFO]: UUID of player Bot368 is 95fd28b4-f1b1-31e0-a7f1-e1c9c54fb2d7
+[04:12:43 INFO]: UUID of player Bot369 is f0dc7f51-8283-3674-bd27-f149490ef1aa
+[04:12:43 INFO]: UUID of player Bot370 is cc240fa1-922d-33f5-ac98-914bd4bf03e7
+[04:12:43 INFO]: UUID of player Bot371 is 699a6751-5683-3ee2-ac49-8e61a39c0436
+[04:12:43 INFO]: UUID of player Bot372 is 5b8cdeeb-22bb-354a-a45c-ad35883a01bb
+[04:12:43 INFO]: UUID of player Bot373 is ca1b3156-861f-3580-8cc5-ebecae83470d
+[04:12:43 INFO]: UUID of player Bot374 is 725930b5-e1ca-38a3-ab73-5bbc04ca115f
+[04:12:43 INFO]: UUID of player Bot375 is ecd2c66f-2375-344e-8521-85aaff1d3afc
+[04:12:43 INFO]: UUID of player Bot376 is 41ba1535-d771-375e-8063-bb2f15876948
+[04:12:43 INFO]: UUID of player Bot377 is eb6c4c61-00be-3ec3-ad1e-ba99dbea5cbc
+[04:12:43 INFO]: UUID of player Bot378 is 35522eeb-07fb-34e2-af8a-b217c0abc9c5
+[04:12:43 INFO]: UUID of player Bot379 is 229f6687-970c-3895-9d97-0dcb7491eb88
+[04:12:43 INFO]: UUID of player Bot380 is 662eeae1-5b4c-31a5-8ca5-fcf80f86f15c
+[04:12:43 INFO]: UUID of player Bot381 is 6b9d57aa-f8d1-3ede-9aaa-d07fff26da6a
+[04:12:43 INFO]: UUID of player Bot382 is a373f58b-8769-31fe-ab6b-0fcbe7d9d770
+[04:12:43 INFO]: UUID of player Bot383 is 715afd79-3e79-3e30-bb16-4eee2460fe1c
+[04:12:43 INFO]: UUID of player Bot384 is 06e8081e-b80b-3de5-9427-360c17f93b46
+[04:12:43 INFO]: UUID of player Bot385 is 113df278-2d61-37e4-9c63-3902e85e43ce
+[04:12:43 INFO]: UUID of player Bot386 is 979d14aa-fc97-3430-9bd2-e19ed4ecd35c
+[04:12:43 INFO]: UUID of player Bot387 is 022a240b-c3d0-3d6a-8b89-cee457ca1e78
+[04:12:43 INFO]: UUID of player Bot388 is 7fb87639-797e-376e-99b3-9646f52d728a
+[04:12:43 INFO]: UUID of player Bot389 is 0b3ca041-839c-355b-ab6c-cc1481dc120b
+[04:12:43 INFO]: UUID of player Bot390 is 2ce543d9-cfd8-38e3-8298-61248163a836
+[04:12:43 INFO]: UUID of player Bot391 is 9d028b47-a7d5-36b7-b73c-bf0bbee8d2a1
+[04:12:43 INFO]: UUID of player Bot392 is 1e44ea90-7baa-35b2-9d03-d186c4efff14
+[04:12:43 INFO]: UUID of player Bot393 is ebe409f2-ba7a-3da7-830d-0dfb5ff71f7c
+[04:12:43 INFO]: UUID of player Bot394 is f6e3bf57-1b3f-3b2a-8480-8924f911d9d5
+[04:12:43 INFO]: UUID of player Bot395 is cd105a6e-fc70-3247-be4f-477b7e13d123
+[04:12:43 INFO]: UUID of player Bot396 is f7f1d92a-f800-3363-96d8-e6812821914d
+[04:12:43 INFO]: UUID of player Bot397 is 3dd17ae8-88f4-3b65-808f-73eb4e9ab9ae
+[04:12:43 INFO]: UUID of player Bot398 is 0455642c-2875-3044-9881-dac381406829
+[04:12:43 INFO]: UUID of player Bot399 is a82e6d5e-0eef-34f9-9fbc-37177712ac77
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot7 joined the game[0m
+[04:12:44 INFO]: Bot7[/127.0.0.1:55570] logged in with entity id 25 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot3 joined the game[0m
+[04:12:44 INFO]: Bot3[/127.0.0.1:55524] logged in with entity id 26 at ([minecraft:overworld]-37.5, 75.0, -0.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot2 joined the game[0m
+[04:12:44 INFO]: Bot2[/127.0.0.1:55518] logged in with entity id 27 at ([minecraft:overworld]-41.5, 76.0, -13.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot0 joined the game[0m
+[04:12:44 INFO]: Bot0[/127.0.0.1:55512] logged in with entity id 28 at ([minecraft:overworld]-35.5, 74.0, -2.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot4 joined the game[0m
+[04:12:44 INFO]: Bot4[/127.0.0.1:55536] logged in with entity id 29 at ([minecraft:overworld]-27.5, 64.0, -8.5)
+[04:12:44 WARN]: Bot7 moved too quickly! -39.5,75.0,-1.5
+[04:12:44 WARN]: Bot3 moved too quickly! -37.5,75.0,-0.5
+[04:12:44 WARN]: Bot2 moved too quickly! -41.5,76.0,-13.5
+[04:12:44 WARN]: Bot0 moved too quickly! -35.5,74.0,-2.5
+[04:12:44 WARN]: Bot4 moved too quickly! -27.5,64.0,-8.5
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot388 joined the game[0m
+[04:12:44 INFO]: Bot388[/127.0.0.1:58918] logged in with entity id 34 at ([minecraft:overworld]-35.5, 77.0, -8.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot223 joined the game[0m
+[04:12:44 INFO]: Bot223[/127.0.0.1:57486] logged in with entity id 35 at ([minecraft:overworld]-35.5, 76.0, -3.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot134 joined the game[0m
+[04:12:44 INFO]: Bot134[/127.0.0.1:56734] logged in with entity id 36 at ([minecraft:overworld]-26.5, 64.0, -9.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot349 joined the game[0m
+[04:12:44 INFO]: Bot349[/127.0.0.1:58578] logged in with entity id 37 at ([minecraft:overworld]-28.5, 63.0, -10.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot288 joined the game[0m
+[04:12:44 INFO]: Bot288[/127.0.0.1:58026] logged in with entity id 38 at ([minecraft:overworld]-37.5, 75.0, -0.5)
+[04:12:44 WARN]: Bot388 moved too quickly! -35.5,77.0,-8.5
+[04:12:44 WARN]: Bot223 moved too quickly! -35.5,76.0,-3.5
+[04:12:44 WARN]: Bot134 moved too quickly! -26.5,64.0,-9.5
+[04:12:44 WARN]: Bot349 moved too quickly! -28.5,63.0,-10.5
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot208 joined the game[0m
+[04:12:44 INFO]: Bot208[/127.0.0.1:57328] logged in with entity id 47 at ([minecraft:overworld]-29.5, 65.0, -0.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot252 joined the game[0m
+[04:12:44 INFO]: Bot252[/127.0.0.1:57754] logged in with entity id 48 at ([minecraft:overworld]-40.5, 75.0, -0.5)
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot183 joined the game[0m
+[04:12:44 INFO]: Bot183[/127.0.0.1:57128] logged in with entity id 49 at ([minecraft:overworld]-40.5, 78.0, -7.5)
+[04:12:44 WARN]: Bot208 moved too quickly! -29.5,65.0,-0.5
+[04:12:44 WARN]: Bot252 moved too quickly! -40.5,75.0,-0.5
+[04:12:44 INFO]: System chat: [38;2;255;255;85mBot367 joined the game[0m
+[04:12:44 INFO]: Bot367[/127.0.0.1:58754] logged in with entity id 59 at ([minecraft:overworld]-46.5, 64.0, 3.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot71 joined the game[0m
+[04:12:45 INFO]: Bot71[/127.0.0.1:56140] logged in with entity id 60 at ([minecraft:overworld]-31.5, 69.0, 2.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot346 joined the game[0m
+[04:12:45 INFO]: Bot346[/127.0.0.1:58546] logged in with entity id 62 at ([minecraft:overworld]-30.5, 64.0, -4.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot351 joined the game[0m
+[04:12:45 INFO]: Bot351[/127.0.0.1:58600] logged in with entity id 63 at ([minecraft:overworld]-45.5, 80.0, -12.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot144 joined the game[0m
+[04:12:45 INFO]: Bot144[/127.0.0.1:56816] logged in with entity id 64 at ([minecraft:overworld]-35.5, 72.0, -10.5)
+[04:12:45 WARN]: Bot346 moved too quickly! -30.5,64.0,-4.5
+[04:12:45 WARN]: Bot351 moved too quickly! -45.5,80.0,-12.5
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot233 joined the game[0m
+[04:12:45 INFO]: Bot233[/127.0.0.1:57578] logged in with entity id 66 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:12:45 WARN]: Bot233 moved too quickly! -39.5,75.0,-1.5
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot229 joined the game[0m
+[04:12:45 INFO]: Bot229[/127.0.0.1:57546] logged in with entity id 68 at ([minecraft:overworld]-34.5, 77.0, -0.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot358 joined the game[0m
+[04:12:45 INFO]: Bot358[/127.0.0.1:58666] logged in with entity id 69 at ([minecraft:overworld]-40.5, 75.0, 0.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot221 joined the game[0m
+[04:12:45 INFO]: Bot221[/127.0.0.1:57462] logged in with entity id 70 at ([minecraft:overworld]-30.5, 68.0, 3.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot285 joined the game[0m
+[04:12:45 INFO]: Bot285[/127.0.0.1:58004] logged in with entity id 71 at ([minecraft:overworld]-31.5, 68.0, -2.5)
+[04:12:45 WARN]: Bot229 moved too quickly! -34.5,77.0,-0.5
+[04:12:45 WARN]: Bot358 moved too quickly! -40.5,75.0,0.5
+[04:12:45 WARN]: Bot221 moved too quickly! -30.5,68.0,3.5
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot24 joined the game[0m
+[04:12:45 INFO]: Bot24[/127.0.0.1:55734] logged in with entity id 76 at ([minecraft:overworld]-42.5, 75.0, -5.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot177 joined the game[0m
+[04:12:45 INFO]: Bot177[/127.0.0.1:57096] logged in with entity id 77 at ([minecraft:overworld]-40.5, 76.0, -13.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot171 joined the game[0m
+[04:12:45 INFO]: Bot171[/127.0.0.1:57028] logged in with entity id 79 at ([minecraft:overworld]-41.5, 75.0, -5.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot293 joined the game[0m
+[04:12:45 INFO]: Bot293[/127.0.0.1:58074] logged in with entity id 83 at ([minecraft:overworld]-26.5, 64.0, -5.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot273 joined the game[0m
+[04:12:45 INFO]: Bot273[/127.0.0.1:57942] logged in with entity id 84 at ([minecraft:overworld]-44.5, 75.0, -6.5)
+[04:12:45 WARN]: Bot24 moved too quickly! -42.5,75.0,-5.5
+[04:12:45 WARN]: Bot177 moved too quickly! -40.5,76.0,-13.5
+[04:12:45 WARN]: Bot171 moved too quickly! -41.5,75.0,-5.5
+[04:12:45 WARN]: Bot293 moved too quickly! -26.5,64.0,-5.5
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot393 joined the game[0m
+[04:12:45 INFO]: Bot393[/127.0.0.1:58960] logged in with entity id 109 at ([minecraft:overworld]-33.5, 71.0, -11.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot97 joined the game[0m
+[04:12:45 INFO]: Bot97[/127.0.0.1:56348] logged in with entity id 110 at ([minecraft:overworld]-41.5, 75.0, -2.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot309 joined the game[0m
+[04:12:45 INFO]: Bot309[/127.0.0.1:58212] logged in with entity id 111 at ([minecraft:overworld]-41.5, 75.0, -2.5)
+[04:12:45 INFO]: System chat: [38;2;255;255;85mBot35 joined the game[0m
+[04:12:46 INFO]: Bot35[/127.0.0.1:55848] logged in with entity id 112 at ([minecraft:overworld]-41.5, 75.0, -6.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot376 joined the game[0m
+[04:12:46 INFO]: Bot376[/127.0.0.1:58828] logged in with entity id 113 at ([minecraft:overworld]-40.5, 75.0, 0.5)
+[04:12:46 WARN]: Bot393 moved too quickly! -33.5,71.0,-11.5
+[04:12:46 WARN]: Bot97 moved too quickly! -41.5,75.0,-2.5
+[04:12:46 WARN]: Bot309 moved too quickly! -41.5,75.0,-2.5
+[04:12:46 WARN]: Bot35 moved too quickly! -41.5,75.0,-6.5
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot107 joined the game[0m
+[04:12:46 INFO]: Bot107[/127.0.0.1:56466] logged in with entity id 137 at ([minecraft:overworld]-35.5, 77.0, -8.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot179 joined the game[0m
+[04:12:46 INFO]: Bot179[/127.0.0.1:57112] logged in with entity id 138 at ([minecraft:overworld]-35.5, 63.0, -14.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot355 joined the game[0m
+[04:12:46 INFO]: Bot355[/127.0.0.1:58646] logged in with entity id 139 at ([minecraft:overworld]-42.5, 68.0, -10.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot342 joined the game[0m
+[04:12:46 INFO]: Bot342[/127.0.0.1:58522] logged in with entity id 140 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot249 joined the game[0m
+[04:12:46 INFO]: Bot249[/127.0.0.1:57744] logged in with entity id 141 at ([minecraft:overworld]-37.5, 78.0, -7.5)
+[04:12:46 WARN]: Bot107 moved too quickly! -35.5,77.0,-8.5
+[04:12:46 WARN]: Bot179 moved too quickly! -35.5,63.0,-14.5
+[04:12:46 WARN]: Bot355 moved too quickly! -42.5,68.0,-10.5
+[04:12:46 WARN]: Bot342 moved too quickly! -39.5,75.0,-1.5
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot102 joined the game[0m
+[04:12:46 INFO]: Bot102[/127.0.0.1:56402] logged in with entity id 146 at ([minecraft:overworld]-40.5, 76.0, -13.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot317 joined the game[0m
+[04:12:46 INFO]: Bot317[/127.0.0.1:58276] logged in with entity id 147 at ([minecraft:overworld]-42.5, 75.0, -4.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot94 joined the game[0m
+[04:12:46 INFO]: Bot94[/127.0.0.1:56320] logged in with entity id 148 at ([minecraft:overworld]-32.5, 68.0, 5.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot365 joined the game[0m
+[04:12:46 INFO]: Bot365[/127.0.0.1:58726] logged in with entity id 149 at ([minecraft:overworld]-31.5, 68.0, 1.5)
+[04:12:46 INFO]: System chat: [38;2;255;255;85mBot295 joined the game[0m
+[04:12:46 INFO]: Bot295[/127.0.0.1:58082] logged in with entity id 150 at ([minecraft:overworld]-32.5, 76.0, 1.5)
+[04:12:46 WARN]: Bot102 moved too quickly! -40.5,76.0,-13.5
+[04:12:46 WARN]: Bot317 moved too quickly! -42.5,75.0,-4.5
+[04:12:46 WARN]: Bot94 moved too quickly! -32.5,68.0,5.5
+[04:12:46 WARN]: Bot365 moved too quickly! -31.5,68.0,1.5
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot206 joined the game[0m
+[04:12:47 INFO]: Bot206[/127.0.0.1:57318] logged in with entity id 185 at ([minecraft:overworld]-27.5, 64.0, -9.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot153 joined the game[0m
+[04:12:47 INFO]: Bot153[/127.0.0.1:56888] logged in with entity id 186 at ([minecraft:overworld]-32.5, 69.0, -9.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot337 joined the game[0m
+[04:12:47 INFO]: Bot337[/127.0.0.1:58476] logged in with entity id 187 at ([minecraft:overworld]-31.5, 69.0, 2.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot203 joined the game[0m
+[04:12:47 INFO]: Bot203[/127.0.0.1:57296] logged in with entity id 188 at ([minecraft:overworld]-40.5, 75.0, -0.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot368 joined the game[0m
+[04:12:47 INFO]: Bot368[/127.0.0.1:58760] logged in with entity id 189 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:12:47 WARN]: Bot206 moved too quickly! -27.5,64.0,-9.5
+[04:12:47 WARN]: Bot153 moved too quickly! -32.5,69.0,-9.5
+[04:12:47 WARN]: Bot337 moved too quickly! -31.5,69.0,2.5
+[04:12:47 WARN]: Bot203 moved too quickly! -40.5,75.0,-0.5
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot325 joined the game[0m
+[04:12:47 INFO]: Bot325[/127.0.0.1:58352] logged in with entity id 216 at ([minecraft:overworld]-38.5, 79.0, -7.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot302 joined the game[0m
+[04:12:47 INFO]: Bot302[/127.0.0.1:58152] logged in with entity id 217 at ([minecraft:overworld]-46.5, 64.0, 5.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot243 joined the game[0m
+[04:12:47 INFO]: Bot243[/127.0.0.1:57696] logged in with entity id 220 at ([minecraft:overworld]-32.5, 69.0, -13.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot331 joined the game[0m
+[04:12:47 INFO]: Bot331[/127.0.0.1:58420] logged in with entity id 221 at ([minecraft:overworld]-37.5, 72.0, -11.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot152 joined the game[0m
+[04:12:47 INFO]: Bot152[/127.0.0.1:56874] logged in with entity id 222 at ([minecraft:overworld]-30.5, 68.0, 0.5)
+[04:12:47 WARN]: Bot325 moved too quickly! -38.5,79.0,-7.5
+[04:12:47 WARN]: Bot302 moved too quickly! -46.5,64.0,5.5
+[04:12:47 WARN]: Bot243 moved too quickly! -32.5,69.0,-13.5
+[04:12:47 WARN]: Bot331 moved too quickly! -37.5,72.0,-11.5
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot90 joined the game[0m
+[04:12:47 INFO]: Bot90[/127.0.0.1:56290] logged in with entity id 259 at ([minecraft:overworld]-33.5, 78.0, -6.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot282 joined the game[0m
+[04:12:47 INFO]: Bot282[/127.0.0.1:57994] logged in with entity id 260 at ([minecraft:overworld]-46.5, 78.0, -14.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot277 joined the game[0m
+[04:12:47 INFO]: Bot277[/127.0.0.1:57980] logged in with entity id 261 at ([minecraft:overworld]-40.5, 76.0, -13.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot55 joined the game[0m
+[04:12:47 INFO]: Bot55[/127.0.0.1:56022] logged in with entity id 262 at ([minecraft:overworld]-29.5, 69.0, -8.5)
+[04:12:47 INFO]: System chat: [38;2;255;255;85mBot311 joined the game[0m
+[04:12:47 INFO]: Bot311[/127.0.0.1:58234] logged in with entity id 263 at ([minecraft:overworld]-34.5, 73.0, -9.5)
+[04:12:47 WARN]: Bot90 moved too quickly! -33.5,78.0,-6.5
+[04:12:47 WARN]: Bot282 moved too quickly! -46.5,78.0,-14.5
+[04:12:47 WARN]: Bot277 moved too quickly! -40.5,76.0,-13.5
+[04:12:47 WARN]: Bot55 moved too quickly! -29.5,69.0,-8.5
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot67 joined the game[0m
+[04:12:48 INFO]: Bot67[/127.0.0.1:56110] logged in with entity id 278 at ([minecraft:overworld]-40.5, 75.0, 0.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot66 joined the game[0m
+[04:12:48 INFO]: Bot66[/127.0.0.1:56108] logged in with entity id 279 at ([minecraft:overworld]-42.5, 75.0, -4.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot241 joined the game[0m
+[04:12:48 INFO]: Bot241[/127.0.0.1:57676] logged in with entity id 280 at ([minecraft:overworld]-26.5, 69.0, 4.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot268 joined the game[0m
+[04:12:48 INFO]: Bot268[/127.0.0.1:57896] logged in with entity id 281 at ([minecraft:overworld]-29.5, 68.0, -5.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot21 joined the game[0m
+[04:12:48 INFO]: Bot21[/127.0.0.1:55720] logged in with entity id 282 at ([minecraft:overworld]-31.5, 64.0, -4.5)
+[04:12:48 WARN]: Bot67 moved too quickly! -40.5,75.0,0.5
+[04:12:48 WARN]: Bot66 moved too quickly! -42.5,75.0,-4.5
+[04:12:48 WARN]: Bot241 moved too quickly! -26.5,69.0,4.5
+[04:12:48 WARN]: Bot268 moved too quickly! -29.5,68.0,-5.5
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot175 joined the game[0m
+[04:12:48 INFO]: Bot175[/127.0.0.1:57074] logged in with entity id 302 at ([minecraft:overworld]-37.5, 65.0, 3.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot49 joined the game[0m
+[04:12:48 INFO]: Bot49[/127.0.0.1:55950] logged in with entity id 303 at ([minecraft:overworld]-32.5, 77.0, -5.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot109 joined the game[0m
+[04:12:48 INFO]: Bot109[/127.0.0.1:56490] logged in with entity id 304 at ([minecraft:overworld]-38.5, 77.0, -4.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot383 joined the game[0m
+[04:12:48 INFO]: Bot383[/127.0.0.1:58892] logged in with entity id 305 at ([minecraft:overworld]-26.5, 72.0, -4.5)
+[04:12:48 INFO]: System chat: [38;2;255;255;85mBot366 joined the game[0m
+[04:12:48 INFO]: Bot366[/127.0.0.1:58738] logged in with entity id 306 at ([minecraft:overworld]-29.5, 65.0, 1.5)
+[04:12:48 WARN]: Bot175 moved too quickly! -37.5,65.0,3.5
+[04:12:48 WARN]: Bot49 moved too quickly! -32.5,77.0,-5.5
+[04:12:48 WARN]: Bot109 moved too quickly! -38.5,77.0,-4.5
+[04:12:48 WARN]: Bot383 moved too quickly! -26.5,72.0,-4.5
+[04:12:49 INFO]: System chat: [38;2;255;255;85mBot39 joined the game[0m
+[04:12:49 INFO]: Bot39[/127.0.0.1:55882] logged in with entity id 320 at ([minecraft:overworld]-35.5, 74.0, -2.5)
+[04:12:49 INFO]: System chat: [38;2;255;255;85mBot227 joined the game[0m
+[04:12:49 INFO]: Bot227[/127.0.0.1:57520] logged in with entity id 321 at ([minecraft:overworld]-28.5, 64.0, -1.5)
+[04:12:49 INFO]: System chat: [38;2;255;255;85mBot10 joined the game[0m
+[04:12:49 INFO]: Bot10[/127.0.0.1:55598] logged in with entity id 322 at ([minecraft:overworld]-38.5, 79.0, -8.5)
+[04:12:49 INFO]: System chat: [38;2;255;255;85mBot266 joined the game[0m
+[04:12:49 INFO]: Bot266[/127.0.0.1:57876] logged in with entity id 323 at ([minecraft:overworld]-40.5, 75.0, 1.5)
+[04:12:49 WARN]: Bot39 moved too quickly! -35.5,74.0,-2.5
+[04:12:49 WARN]: Bot227 moved too quickly! -28.5,64.0,-1.5
+[04:12:49 WARN]: Bot10 moved too quickly! -38.5,79.0,-8.5
+[04:12:49 INFO]: System chat: [38;2;255;255;85mBot69 joined the game[0m
+[04:12:49 INFO]: Bot69[/127.0.0.1:56130] logged in with entity id 332 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:12:49 WARN]: Bot69 moved too quickly! -39.5,75.0,-1.5
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot292 joined the game[0m
+[04:12:50 INFO]: Bot292[/127.0.0.1:58072] logged in with entity id 352 at ([minecraft:overworld]-39.5, 75.0, -0.5)
+[04:12:50 WARN]: Bot292 moved too quickly! -39.5,75.0,-0.5
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot201 joined the game[0m
+[04:12:50 INFO]: Bot201[/127.0.0.1:57276] logged in with entity id 382 at ([minecraft:overworld]-34.5, 69.0, -13.5)
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot381 joined the game[0m
+[04:12:50 INFO]: Bot381[/127.0.0.1:58880] logged in with entity id 383 at ([minecraft:overworld]-35.5, 77.0, 3.5)
+[04:12:50 WARN]: Bot201 moved too quickly! -34.5,69.0,-13.5
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot297 joined the game[0m
+[04:12:50 INFO]: Bot297[/127.0.0.1:58106] logged in with entity id 393 at ([minecraft:overworld]-32.5, 70.0, 4.5)
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot308 joined the game[0m
+[04:12:50 INFO]: Bot308[/127.0.0.1:58206] logged in with entity id 401 at ([minecraft:overworld]-46.5, 63.0, 1.5)
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot284 joined the game[0m
+[04:12:50 INFO]: Bot284[/127.0.0.1:57998] logged in with entity id 407 at ([minecraft:overworld]-26.5, 75.0, -1.5)
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot54 joined the game[0m
+[04:12:50 INFO]: Bot54[/127.0.0.1:56018] logged in with entity id 408 at ([minecraft:overworld]-42.5, 68.0, -10.5)
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot333 joined the game[0m
+[04:12:50 INFO]: Bot333[/127.0.0.1:58442] logged in with entity id 418 at ([minecraft:overworld]-35.5, 72.0, -10.5)
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot1 joined the game[0m
+[04:12:50 INFO]: Bot1[/127.0.0.1:55514] logged in with entity id 419 at ([minecraft:overworld]-33.5, 77.0, 2.5)
+[04:12:50 WARN]: Bot333 moved too quickly! -35.5,72.0,-10.5
+[04:12:50 INFO]: System chat: [38;2;255;255;85mBot306 joined the game[0m
+[04:12:50 INFO]: Bot306[/127.0.0.1:58190] logged in with entity id 420 at ([minecraft:overworld]-29.5, 65.0, 0.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot70 joined the game[0m
+[04:12:51 INFO]: Bot70[/127.0.0.1:56136] logged in with entity id 425 at ([minecraft:overworld]-27.5, 65.0, 6.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot305 joined the game[0m
+[04:12:51 INFO]: Bot305[/127.0.0.1:58186] logged in with entity id 433 at ([minecraft:overworld]-30.5, 63.0, -13.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot182 joined the game[0m
+[04:12:51 INFO]: Bot182[/127.0.0.1:57120] logged in with entity id 441 at ([minecraft:overworld]-35.5, 77.0, 3.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot164 joined the game[0m
+[04:12:51 INFO]: Bot164[/127.0.0.1:56968] logged in with entity id 442 at ([minecraft:overworld]-35.5, 77.0, 3.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot113 joined the game[0m
+[04:12:51 INFO]: Bot113[/127.0.0.1:56510] logged in with entity id 443 at ([minecraft:overworld]-36.5, 65.0, 4.5)
+[04:12:51 WARN]: Bot182 moved too quickly! -35.5,77.0,3.5
+[04:12:51 WARN]: Bot164 moved too quickly! -35.5,77.0,3.5
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot330 joined the game[0m
+[04:12:51 INFO]: Bot330[/127.0.0.1:58404] logged in with entity id 447 at ([minecraft:overworld]-25.5, 70.0, 4.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot121 joined the game[0m
+[04:12:51 INFO]: Bot121[/127.0.0.1:56582] logged in with entity id 456 at ([minecraft:overworld]-45.5, 64.0, 4.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot112 joined the game[0m
+[04:12:51 INFO]: Bot112[/127.0.0.1:56496] logged in with entity id 457 at ([minecraft:overworld]-33.5, 71.0, -10.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot59 joined the game[0m
+[04:12:51 INFO]: Bot59[/127.0.0.1:56056] logged in with entity id 458 at ([minecraft:overworld]-42.5, 70.0, -11.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot390 joined the game[0m
+[04:12:51 INFO]: Bot390[/127.0.0.1:58930] logged in with entity id 459 at ([minecraft:overworld]-39.5, 68.0, -11.5)
+[04:12:51 WARN]: Bot112 moved too quickly! -33.5,71.0,-10.5
+[04:12:51 WARN]: Bot59 moved too quickly! -42.5,70.0,-11.5
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot163 joined the game[0m
+[04:12:51 INFO]: Bot163[/127.0.0.1:56966] logged in with entity id 463 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot318 joined the game[0m
+[04:12:51 INFO]: Bot318[/127.0.0.1:58288] logged in with entity id 469 at ([minecraft:overworld]-42.5, 75.0, -9.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot386 joined the game[0m
+[04:12:51 INFO]: Bot386[/127.0.0.1:58908] logged in with entity id 470 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot399 joined the game[0m
+[04:12:51 INFO]: Bot399[/127.0.0.1:59026] logged in with entity id 471 at ([minecraft:overworld]-25.5, 70.0, 2.5)
+[04:12:51 INFO]: System chat: [38;2;255;255;85mBot133 joined the game[0m
+[04:12:51 INFO]: Bot133[/127.0.0.1:56720] logged in with entity id 472 at ([minecraft:overworld]-40.5, 75.0, 1.5)
+[04:12:51 WARN]: Bot318 moved too quickly! -42.5,75.0,-9.5
+[04:12:51 WARN]: Bot386 moved too quickly! -39.5,75.0,2.5
+[04:12:51 WARN]: Bot399 moved too quickly! -25.5,70.0,2.5
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot369 joined the game[0m
+[04:12:52 INFO]: Bot369[/127.0.0.1:58776] logged in with entity id 482 at ([minecraft:overworld]-26.5, 64.0, -8.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot253 joined the game[0m
+[04:12:52 INFO]: Bot253[/127.0.0.1:57756] logged in with entity id 485 at ([minecraft:overworld]-37.5, 78.0, -10.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot225 joined the game[0m
+[04:12:52 INFO]: Bot225[/127.0.0.1:57504] logged in with entity id 486 at ([minecraft:overworld]-42.5, 75.0, -6.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot37 joined the game[0m
+[04:12:52 INFO]: Bot37[/127.0.0.1:55864] logged in with entity id 487 at ([minecraft:overworld]-36.5, 77.0, -6.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot193 joined the game[0m
+[04:12:52 INFO]: Bot193[/127.0.0.1:57200] logged in with entity id 488 at ([minecraft:overworld]-44.5, 80.0, -11.5)
+[04:12:52 WARN]: Bot253 moved too quickly! -37.5,78.0,-10.5
+[04:12:52 WARN]: Bot225 moved too quickly! -42.5,75.0,-6.5
+[04:12:52 WARN]: Bot37 moved too quickly! -36.5,77.0,-6.5
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot63 joined the game[0m
+[04:12:52 INFO]: Bot63[/127.0.0.1:56080] logged in with entity id 491 at ([minecraft:overworld]-28.5, 65.0, 5.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot347 joined the game[0m
+[04:12:52 INFO]: Bot347[/127.0.0.1:58556] logged in with entity id 493 at ([minecraft:overworld]-40.5, 70.0, -11.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot395 joined the game[0m
+[04:12:52 INFO]: Bot395[/127.0.0.1:58972] logged in with entity id 494 at ([minecraft:overworld]-38.5, 64.0, -12.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot259 joined the game[0m
+[04:12:52 INFO]: Bot259[/127.0.0.1:57800] logged in with entity id 495 at ([minecraft:overworld]-38.5, 78.0, -10.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot130 joined the game[0m
+[04:12:52 INFO]: Bot130[/127.0.0.1:56682] logged in with entity id 496 at ([minecraft:overworld]-39.5, 78.0, -10.5)
+[04:12:52 WARN]: Bot347 moved too quickly! -40.5,70.0,-11.5
+[04:12:52 WARN]: Bot395 moved too quickly! -38.5,64.0,-12.5
+[04:12:52 WARN]: Bot259 moved too quickly! -38.5,78.0,-10.5
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot287 joined the game[0m
+[04:12:52 INFO]: Bot287[/127.0.0.1:58020] logged in with entity id 498 at ([minecraft:overworld]-39.5, 75.0, 1.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot95 joined the game[0m
+[04:12:52 INFO]: Bot95[/127.0.0.1:56330] logged in with entity id 499 at ([minecraft:overworld]-39.5, 76.0, -4.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot135 joined the game[0m
+[04:12:52 INFO]: Bot135[/127.0.0.1:56736] logged in with entity id 500 at ([minecraft:overworld]-39.5, 68.0, -11.5)
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot162 joined the game[0m
+[04:12:52 INFO]: Bot162[/127.0.0.1:56960] logged in with entity id 501 at ([minecraft:overworld]-27.5, 63.0, -12.5)
+[04:12:52 WARN]: Bot95 moved too quickly! -39.5,76.0,-4.5
+[04:12:52 WARN]: Bot135 moved too quickly! -39.5,68.0,-11.5
+[04:12:52 INFO]: System chat: [38;2;255;255;85mBot269 joined the game[0m
+[04:12:52 INFO]: Bot269[/127.0.0.1:57900] logged in with entity id 503 at ([minecraft:overworld]-41.5, 76.0, -4.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot258 joined the game[0m
+[04:12:53 INFO]: Bot258[/127.0.0.1:57792] logged in with entity id 504 at ([minecraft:overworld]-34.5, 77.0, -8.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot226 joined the game[0m
+[04:12:53 INFO]: Bot226[/127.0.0.1:57514] logged in with entity id 508 at ([minecraft:overworld]-42.5, 75.0, -4.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot61 joined the game[0m
+[04:12:53 INFO]: Bot61[/127.0.0.1:56064] logged in with entity id 509 at ([minecraft:overworld]-30.5, 68.0, 1.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot389 joined the game[0m
+[04:12:53 INFO]: Bot389[/127.0.0.1:58928] logged in with entity id 510 at ([minecraft:overworld]-26.5, 72.0, -4.5)
+[04:12:53 WARN]: Bot226 moved too quickly! -42.5,75.0,-4.5
+[04:12:53 WARN]: Bot61 moved too quickly! -30.5,68.0,1.5
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot239 joined the game[0m
+[04:12:53 INFO]: Bot239[/127.0.0.1:57664] logged in with entity id 511 at ([minecraft:overworld]-34.5, 77.0, -4.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot150 joined the game[0m
+[04:12:53 INFO]: Bot150[/127.0.0.1:56860] logged in with entity id 514 at ([minecraft:overworld]-35.5, 65.0, 6.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot216 joined the game[0m
+[04:12:53 INFO]: Bot216[/127.0.0.1:57398] logged in with entity id 515 at ([minecraft:overworld]-29.5, 65.0, 0.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot374 joined the game[0m
+[04:12:53 INFO]: Bot374[/127.0.0.1:58806] logged in with entity id 516 at ([minecraft:overworld]-42.5, 75.0, -4.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot263 joined the game[0m
+[04:12:53 INFO]: Bot263[/127.0.0.1:57834] logged in with entity id 517 at ([minecraft:overworld]-34.5, 77.0, -0.5)
+[04:12:53 WARN]: Bot216 moved too quickly! -29.5,65.0,0.5
+[04:12:53 WARN]: Bot374 moved too quickly! -42.5,75.0,-4.5
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot324 joined the game[0m
+[04:12:53 INFO]: Bot324[/127.0.0.1:58348] logged in with entity id 518 at ([minecraft:overworld]-41.5, 75.0, -2.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot184 joined the game[0m
+[04:12:53 INFO]: Bot184[/127.0.0.1:57130] logged in with entity id 520 at ([minecraft:overworld]-30.5, 68.0, 2.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot88 joined the game[0m
+[04:12:53 INFO]: Bot88[/127.0.0.1:56272] logged in with entity id 521 at ([minecraft:overworld]-45.5, 64.0, 3.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot394 joined the game[0m
+[04:12:53 INFO]: Bot394[/127.0.0.1:58964] logged in with entity id 522 at ([minecraft:overworld]-36.5, 77.0, 0.5)
+[04:12:53 INFO]: System chat: [38;2;255;255;85mBot265 joined the game[0m
+[04:12:53 INFO]: Bot265[/127.0.0.1:57864] logged in with entity id 523 at ([minecraft:overworld]-31.5, 69.0, 2.5)
+[04:12:53 WARN]: Bot184 moved too quickly! -30.5,68.0,2.5
+[04:12:53 WARN]: Bot88 moved too quickly! -45.5,64.0,3.5
+[04:12:53 WARN]: Bot394 moved too quickly! -36.5,77.0,0.5
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot87 joined the game[0m
+[04:12:54 INFO]: Bot87[/127.0.0.1:56262] logged in with entity id 526 at ([minecraft:overworld]-32.5, 70.0, -0.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot307 joined the game[0m
+[04:12:54 INFO]: Bot307[/127.0.0.1:58196] logged in with entity id 527 at ([minecraft:overworld]-40.5, 75.0, 0.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot323 joined the game[0m
+[04:12:54 INFO]: Bot323[/127.0.0.1:58340] logged in with entity id 528 at ([minecraft:overworld]-27.5, 64.0, -4.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot329 joined the game[0m
+[04:12:54 INFO]: Bot329[/127.0.0.1:58390] logged in with entity id 529 at ([minecraft:overworld]-30.5, 70.0, -7.5)
+[04:12:54 WARN]: Bot87 moved too quickly! -32.5,70.0,-0.5
+[04:12:54 WARN]: Bot307 moved too quickly! -40.5,75.0,0.5
+[04:12:54 WARN]: Bot323 moved too quickly! -27.5,64.0,-4.5
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot357 joined the game[0m
+[04:12:54 INFO]: Bot357[/127.0.0.1:58660] logged in with entity id 530 at ([minecraft:overworld]-33.5, 71.0, -10.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot36 joined the game[0m
+[04:12:54 INFO]: Bot36[/127.0.0.1:55862] logged in with entity id 531 at ([minecraft:overworld]-35.5, 64.0, -1.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot42 joined the game[0m
+[04:12:54 INFO]: Bot42[/127.0.0.1:55896] logged in with entity id 533 at ([minecraft:overworld]-29.5, 63.0, -13.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot78 joined the game[0m
+[04:12:54 INFO]: Bot78[/127.0.0.1:56196] logged in with entity id 534 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot185 joined the game[0m
+[04:12:54 INFO]: Bot185[/127.0.0.1:57132] logged in with entity id 535 at ([minecraft:overworld]-34.5, 77.0, -0.5)
+[04:12:54 WARN]: Bot42 moved too quickly! -29.5,63.0,-13.5
+[04:12:54 WARN]: Bot78 moved too quickly! -35.5,65.0,5.5
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot166 joined the game[0m
+[04:12:54 INFO]: Bot166[/127.0.0.1:56984] logged in with entity id 536 at ([minecraft:overworld]-41.5, 70.0, -11.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot242 joined the game[0m
+[04:12:54 INFO]: Bot242[/127.0.0.1:57682] logged in with entity id 537 at ([minecraft:overworld]-27.5, 64.0, -5.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot379 joined the game[0m
+[04:12:54 INFO]: Bot379[/127.0.0.1:58860] logged in with entity id 538 at ([minecraft:overworld]-46.5, 64.0, 5.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot275 joined the game[0m
+[04:12:54 INFO]: Bot275[/127.0.0.1:57960] logged in with entity id 539 at ([minecraft:overworld]-35.5, 65.0, 6.5)
+[04:12:54 INFO]: System chat: [38;2;255;255;85mBot85 joined the game[0m
+[04:12:54 INFO]: Bot85[/127.0.0.1:56254] logged in with entity id 540 at ([minecraft:overworld]-43.5, 76.0, -6.5)
+[04:12:54 WARN]: Bot242 moved too quickly! -27.5,64.0,-5.5
+[04:12:54 WARN]: Bot379 moved too quickly! -46.5,64.0,5.5
+[04:12:54 WARN]: Bot275 moved too quickly! -35.5,65.0,6.5
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot115 joined the game[0m
+[04:12:55 INFO]: Bot115[/127.0.0.1:56522] logged in with entity id 541 at ([minecraft:overworld]-42.5, 75.0, -5.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot211 joined the game[0m
+[04:12:55 INFO]: Bot211[/127.0.0.1:57356] logged in with entity id 542 at ([minecraft:overworld]-39.5, 68.0, -12.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot6 joined the game[0m
+[04:12:55 INFO]: Bot6[/127.0.0.1:55554] logged in with entity id 543 at ([minecraft:overworld]-38.5, 76.0, -5.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot298 joined the game[0m
+[04:12:55 INFO]: Bot298[/127.0.0.1:58120] logged in with entity id 544 at ([minecraft:overworld]-34.5, 77.0, 3.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot65 joined the game[0m
+[04:12:55 INFO]: Bot65[/127.0.0.1:56098] logged in with entity id 545 at ([minecraft:overworld]-40.5, 76.0, -5.5)
+[04:12:55 WARN]: Bot211 moved too quickly! -39.5,68.0,-12.5
+[04:12:55 WARN]: Bot6 moved too quickly! -38.5,76.0,-5.5
+[04:12:55 WARN]: Bot298 moved too quickly! -34.5,77.0,3.5
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot103 joined the game[0m
+[04:12:55 INFO]: Bot103[/127.0.0.1:56408] logged in with entity id 546 at ([minecraft:overworld]-29.5, 64.0, -1.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot124 joined the game[0m
+[04:12:55 INFO]: Bot124[/127.0.0.1:56622] logged in with entity id 548 at ([minecraft:overworld]-39.5, 76.0, -4.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot310 joined the game[0m
+[04:12:55 INFO]: Bot310[/127.0.0.1:58218] logged in with entity id 549 at ([minecraft:overworld]-30.5, 70.0, -6.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot375 joined the game[0m
+[04:12:55 INFO]: Bot375[/127.0.0.1:58818] logged in with entity id 550 at ([minecraft:overworld]-30.5, 70.0, -8.5)
+[04:12:55 WARN]: Bot124 moved too quickly! -39.5,76.0,-4.5
+[04:12:55 WARN]: Bot310 moved too quickly! -30.5,70.0,-6.5
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot341 joined the game[0m
+[04:12:55 INFO]: Bot341[/127.0.0.1:58518] logged in with entity id 551 at ([minecraft:overworld]-31.5, 68.0, -13.5)
+[04:12:55 INFO]: System chat: [38;2;255;255;85mBot230 joined the game[0m
+[04:12:55 INFO]: Bot230[/127.0.0.1:57558] logged in with entity id 553 at ([minecraft:overworld]-26.5, 71.0, -0.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot16 joined the game[0m
+[04:12:56 INFO]: Bot16[/127.0.0.1:55666] logged in with entity id 554 at ([minecraft:overworld]-32.5, 70.0, -12.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot246 joined the game[0m
+[04:12:56 INFO]: Bot246[/127.0.0.1:57730] logged in with entity id 555 at ([minecraft:overworld]-32.5, 70.0, -0.5)
+[04:12:56 WARN]: Bot16 moved too quickly! -32.5,70.0,-12.5
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot327 joined the game[0m
+[04:12:56 INFO]: Bot327[/127.0.0.1:58378] logged in with entity id 556 at ([minecraft:overworld]-35.5, 69.0, -13.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot363 joined the game[0m
+[04:12:56 INFO]: Bot363[/127.0.0.1:58708] logged in with entity id 559 at ([minecraft:overworld]-42.5, 75.0, -4.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot299 joined the game[0m
+[04:12:56 INFO]: Bot299[/127.0.0.1:58128] logged in with entity id 560 at ([minecraft:overworld]-34.5, 72.0, -10.5)
+[04:12:56 WARN]: Bot363 moved too quickly! -42.5,75.0,-4.5
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot137 joined the game[0m
+[04:12:56 INFO]: Bot137[/127.0.0.1:56758] logged in with entity id 561 at ([minecraft:overworld]-27.5, 65.0, 5.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot17 joined the game[0m
+[04:12:56 INFO]: Bot17[/127.0.0.1:55678] logged in with entity id 562 at ([minecraft:overworld]-35.5, 76.0, 4.5)
+[04:12:56 WARN]: Bot137 moved too quickly! -27.5,65.0,5.5
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot344 joined the game[0m
+[04:12:56 INFO]: Bot344[/127.0.0.1:58534] logged in with entity id 563 at ([minecraft:overworld]-41.5, 75.0, -5.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot136 joined the game[0m
+[04:12:56 INFO]: Bot136[/127.0.0.1:56746] logged in with entity id 568 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot26 joined the game[0m
+[04:12:56 INFO]: Bot26[/127.0.0.1:55750] logged in with entity id 569 at ([minecraft:overworld]-38.5, 76.0, -3.5)
+[04:12:56 WARN]: Bot136 moved too quickly! -39.5,75.0,2.5
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot100 joined the game[0m
+[04:12:56 INFO]: Bot100[/127.0.0.1:56376] logged in with entity id 570 at ([minecraft:overworld]-33.5, 77.0, -4.5)
+[04:12:56 INFO]: System chat: [38;2;255;255;85mBot34 joined the game[0m
+[04:12:56 INFO]: Bot34[/127.0.0.1:55838] logged in with entity id 571 at ([minecraft:overworld]-45.5, 75.0, -8.5)
+[04:12:56 WARN]: Bot100 moved too quickly! -33.5,77.0,-4.5
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot315 joined the game[0m
+[04:12:57 INFO]: Bot315[/127.0.0.1:58258] logged in with entity id 577 at ([minecraft:overworld]-28.5, 68.0, -7.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot131 joined the game[0m
+[04:12:57 INFO]: Bot131[/127.0.0.1:56692] logged in with entity id 578 at ([minecraft:overworld]-29.5, 64.0, -3.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot15 joined the game[0m
+[04:12:57 INFO]: Bot15[/127.0.0.1:55656] logged in with entity id 579 at ([minecraft:overworld]-40.5, 75.0, 1.5)
+[04:12:57 WARN]: Bot131 moved too quickly! -29.5,64.0,-3.5
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot41 joined the game[0m
+[04:12:57 INFO]: Bot41[/127.0.0.1:55890] logged in with entity id 580 at ([minecraft:overworld]-44.5, 79.0, -9.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot178 joined the game[0m
+[04:12:57 INFO]: Bot178[/127.0.0.1:57102] logged in with entity id 581 at ([minecraft:overworld]-28.5, 68.0, -6.5)
+[04:12:57 WARN]: Bot41 moved too quickly! -44.5,79.0,-9.5
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot114 joined the game[0m
+[04:12:57 INFO]: Bot114[/127.0.0.1:56514] logged in with entity id 585 at ([minecraft:overworld]-40.5, 76.0, -3.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot56 joined the game[0m
+[04:12:57 INFO]: Bot56[/127.0.0.1:56032] logged in with entity id 586 at ([minecraft:overworld]-39.5, 75.0, -0.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot161 joined the game[0m
+[04:12:57 INFO]: Bot161[/127.0.0.1:56958] logged in with entity id 587 at ([minecraft:overworld]-38.5, 76.0, 1.5)
+[04:12:57 WARN]: Bot56 moved too quickly! -39.5,75.0,-0.5
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot364 joined the game[0m
+[04:12:57 INFO]: Bot364[/127.0.0.1:58712] logged in with entity id 593 at ([minecraft:overworld]-40.5, 75.0, -0.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot262 joined the game[0m
+[04:12:57 INFO]: Bot262[/127.0.0.1:57830] logged in with entity id 594 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:12:57 WARN]: Bot364 moved too quickly! -40.5,75.0,-0.5
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot168 joined the game[0m
+[04:12:57 INFO]: Bot168[/127.0.0.1:57004] logged in with entity id 595 at ([minecraft:overworld]-40.5, 76.0, -5.5)
+[04:12:57 INFO]: System chat: [38;2;255;255;85mBot362 joined the game[0m
+[04:12:57 INFO]: Bot362[/127.0.0.1:58700] logged in with entity id 596 at ([minecraft:overworld]-28.5, 64.0, -2.5)
+[04:12:57 WARN]: Bot168 moved too quickly! -40.5,76.0,-5.5
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot32 joined the game[0m
+[04:12:58 INFO]: Bot32[/127.0.0.1:55822] logged in with entity id 597 at ([minecraft:overworld]-42.5, 68.0, -10.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot359 joined the game[0m
+[04:12:58 INFO]: Bot359[/127.0.0.1:58674] logged in with entity id 598 at ([minecraft:overworld]-34.5, 68.0, 5.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot147 joined the game[0m
+[04:12:58 INFO]: Bot147[/127.0.0.1:56840] logged in with entity id 599 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:12:58 WARN]: Bot359 moved too quickly! -34.5,68.0,5.5
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot72 joined the game[0m
+[04:12:58 INFO]: Bot72[/127.0.0.1:56142] logged in with entity id 600 at ([minecraft:overworld]-42.5, 70.0, -11.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot339 joined the game[0m
+[04:12:58 INFO]: Bot339[/127.0.0.1:58490] logged in with entity id 601 at ([minecraft:overworld]-46.5, 79.0, -10.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot313 joined the game[0m
+[04:12:58 INFO]: Bot313[/127.0.0.1:58250] logged in with entity id 602 at ([minecraft:overworld]-42.5, 75.0, -4.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot356 joined the game[0m
+[04:12:58 INFO]: Bot356[/127.0.0.1:58650] logged in with entity id 603 at ([minecraft:overworld]-29.5, 65.0, 3.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot82 joined the game[0m
+[04:12:58 INFO]: Bot82[/127.0.0.1:56230] logged in with entity id 604 at ([minecraft:overworld]-41.5, 68.0, -9.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot328 joined the game[0m
+[04:12:58 INFO]: Bot328[/127.0.0.1:58382] logged in with entity id 605 at ([minecraft:overworld]-40.5, 75.0, -0.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot316 joined the game[0m
+[04:12:58 INFO]: Bot316[/127.0.0.1:58266] logged in with entity id 606 at ([minecraft:overworld]-30.5, 64.0, -11.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot207 joined the game[0m
+[04:12:58 INFO]: Bot207[/127.0.0.1:57326] logged in with entity id 607 at ([minecraft:overworld]-41.5, 68.0, -9.5)
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot9 joined the game[0m
+[04:12:58 INFO]: Bot9[/127.0.0.1:55594] logged in with entity id 608 at ([minecraft:overworld]-40.5, 78.0, -7.5)
+[04:12:58 WARN]: Bot207 moved too quickly! -41.5,68.0,-9.5
+[04:12:58 INFO]: System chat: [38;2;255;255;85mBot180 joined the game[0m
+[04:12:58 INFO]: Bot180[/127.0.0.1:57116] logged in with entity id 609 at ([minecraft:overworld]-33.5, 69.0, -13.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot322 joined the game[0m
+[04:12:59 INFO]: Bot322[/127.0.0.1:58324] logged in with entity id 610 at ([minecraft:overworld]-39.5, 68.0, -11.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot231 joined the game[0m
+[04:12:59 INFO]: Bot231[/127.0.0.1:57560] logged in with entity id 611 at ([minecraft:overworld]-31.5, 70.0, -0.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot142 joined the game[0m
+[04:12:59 INFO]: Bot142[/127.0.0.1:56800] logged in with entity id 612 at ([minecraft:overworld]-34.5, 69.0, -12.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot155 joined the game[0m
+[04:12:59 INFO]: Bot155[/127.0.0.1:56902] logged in with entity id 613 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:12:59 WARN]: Bot142 moved too quickly! -34.5,69.0,-12.5
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot148 joined the game[0m
+[04:12:59 INFO]: Bot148[/127.0.0.1:56850] logged in with entity id 614 at ([minecraft:overworld]-28.5, 63.0, -10.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot303 joined the game[0m
+[04:12:59 INFO]: Bot303[/127.0.0.1:58160] logged in with entity id 615 at ([minecraft:overworld]-36.5, 78.0, -7.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot101 joined the game[0m
+[04:12:59 INFO]: Bot101[/127.0.0.1:56390] logged in with entity id 616 at ([minecraft:overworld]-38.5, 64.0, -11.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot22 joined the game[0m
+[04:12:59 INFO]: Bot22[/127.0.0.1:55722] logged in with entity id 617 at ([minecraft:overworld]-46.5, 64.0, 5.5)
+[04:12:59 INFO]: System chat: [38;2;255;255;85mBot159 joined the game[0m
+[04:12:59 INFO]: Bot159[/127.0.0.1:56934] logged in with entity id 618 at ([minecraft:overworld]-44.5, 79.0, -13.5)
+[04:12:59 WARN]: Bot101 moved too quickly! -38.5,64.0,-11.5
+[04:12:59 WARN]: Bot22 moved too quickly! -46.5,64.0,5.5
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot187 joined the game[0m
+[04:13:00 INFO]: Bot187[/127.0.0.1:57150] logged in with entity id 619 at ([minecraft:overworld]-27.5, 69.0, 1.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot279 joined the game[0m
+[04:13:00 INFO]: Bot279[/127.0.0.1:57986] logged in with entity id 620 at ([minecraft:overworld]-29.5, 64.0, -3.5)
+[04:13:00 WARN]: Bot187 moved too quickly! -27.5,69.0,1.5
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot45 joined the game[0m
+[04:13:00 INFO]: Bot45[/127.0.0.1:55912] logged in with entity id 621 at ([minecraft:overworld]-26.5, 64.0, -5.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot213 joined the game[0m
+[04:13:00 INFO]: Bot213[/127.0.0.1:57376] logged in with entity id 622 at ([minecraft:overworld]-30.5, 70.0, -7.5)
+[04:13:00 WARN]: Bot45 moved too quickly! -26.5,64.0,-5.5
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot255 joined the game[0m
+[04:13:00 INFO]: Bot255[/127.0.0.1:57778] logged in with entity id 624 at ([minecraft:overworld]-27.5, 63.0, -12.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot247 joined the game[0m
+[04:13:00 INFO]: Bot247[/127.0.0.1:57732] logged in with entity id 626 at ([minecraft:overworld]-28.5, 68.0, -8.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot343 joined the game[0m
+[04:13:00 INFO]: Bot343[/127.0.0.1:58528] logged in with entity id 627 at ([minecraft:overworld]-44.5, 75.0, -8.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot236 joined the game[0m
+[04:13:00 INFO]: Bot236[/127.0.0.1:57620] logged in with entity id 628 at ([minecraft:overworld]-32.5, 68.0, 5.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot377 joined the game[0m
+[04:13:00 INFO]: Bot377[/127.0.0.1:58838] logged in with entity id 629 at ([minecraft:overworld]-45.5, 65.0, 6.5)
+[04:13:00 WARN]: Bot247 moved too quickly! -28.5,68.0,-8.5
+[04:13:00 WARN]: Bot343 moved too quickly! -44.5,75.0,-8.5
+[04:13:00 WARN]: Bot236 moved too quickly! -32.5,68.0,5.5
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot378 joined the game[0m
+[04:13:00 INFO]: Bot378[/127.0.0.1:58850] logged in with entity id 630 at ([minecraft:overworld]-44.5, 75.0, -5.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot392 joined the game[0m
+[04:13:00 INFO]: Bot392[/127.0.0.1:58956] logged in with entity id 631 at ([minecraft:overworld]-39.5, 76.0, -4.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot200 joined the game[0m
+[04:13:00 INFO]: Bot200[/127.0.0.1:57274] logged in with entity id 632 at ([minecraft:overworld]-25.5, 63.0, -9.5)
+[04:13:00 INFO]: System chat: [38;2;255;255;85mBot76 joined the game[0m
+[04:13:00 INFO]: Bot76[/127.0.0.1:56190] logged in with entity id 633 at ([minecraft:overworld]-25.5, 72.0, -5.5)
+[04:13:00 WARN]: Bot392 moved too quickly! -39.5,76.0,-4.5
+[04:13:00 WARN]: Bot200 moved too quickly! -25.5,63.0,-9.5
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot385 joined the game[0m
+[04:13:01 INFO]: Bot385[/127.0.0.1:58900] logged in with entity id 634 at ([minecraft:overworld]-42.5, 75.0, -3.5)
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot352 joined the game[0m
+[04:13:01 INFO]: Bot352[/127.0.0.1:58610] logged in with entity id 635 at ([minecraft:overworld]-38.5, 78.0, -10.5)
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot286 joined the game[0m
+[04:13:01 INFO]: Bot286[/127.0.0.1:58012] logged in with entity id 636 at ([minecraft:overworld]-33.5, 68.0, -1.5)
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot361 joined the game[0m
+[04:13:01 INFO]: Bot361[/127.0.0.1:58686] logged in with entity id 637 at ([minecraft:overworld]-44.5, 75.0, -5.5)
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot254 joined the game[0m
+[04:13:01 INFO]: Bot254[/127.0.0.1:57770] logged in with entity id 638 at ([minecraft:overworld]-30.5, 64.0, -10.5)
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot46 joined the game[0m
+[04:13:01 INFO]: Bot46[/127.0.0.1:55928] logged in with entity id 639 at ([minecraft:overworld]-43.5, 79.0, -11.5)
+[04:13:01 WARN]: Bot254 moved too quickly! -30.5,64.0,-10.5
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot199 joined the game[0m
+[04:13:01 INFO]: Bot199[/127.0.0.1:57264] logged in with entity id 640 at ([minecraft:overworld]-39.5, 76.0, -4.5)
+[04:13:01 INFO]: System chat: [38;2;255;255;85mBot371 joined the game[0m
+[04:13:01 INFO]: Bot371[/127.0.0.1:58786] logged in with entity id 641 at ([minecraft:overworld]-30.5, 64.0, -4.5)
+[04:13:01 WARN]: Bot199 moved too quickly! -39.5,76.0,-4.5
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot264 joined the game[0m
+[04:13:02 INFO]: Bot264[/127.0.0.1:57850] logged in with entity id 642 at ([minecraft:overworld]-34.5, 78.0, -7.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot80 joined the game[0m
+[04:13:02 INFO]: Bot80[/127.0.0.1:56214] logged in with entity id 643 at ([minecraft:overworld]-40.5, 69.0, -10.5)
+[04:13:02 WARN]: Bot264 moved too quickly! -34.5,78.0,-7.5
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot129 joined the game[0m
+[04:13:02 INFO]: Bot129[/127.0.0.1:56668] logged in with entity id 644 at ([minecraft:overworld]-26.5, 64.0, -8.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot191 joined the game[0m
+[04:13:02 INFO]: Bot191[/127.0.0.1:57178] logged in with entity id 645 at ([minecraft:overworld]-28.5, 69.0, 2.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot261 joined the game[0m
+[04:13:02 INFO]: Bot261[/127.0.0.1:57818] logged in with entity id 646 at ([minecraft:overworld]-27.5, 69.0, 2.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot300 joined the game[0m
+[04:13:02 INFO]: Bot300[/127.0.0.1:58138] logged in with entity id 647 at ([minecraft:overworld]-33.5, 69.0, -13.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot195 joined the game[0m
+[04:13:02 INFO]: Bot195[/127.0.0.1:57228] logged in with entity id 648 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:13:02 WARN]: Bot300 moved too quickly! -33.5,69.0,-13.5
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot119 joined the game[0m
+[04:13:02 INFO]: Bot119[/127.0.0.1:56566] logged in with entity id 649 at ([minecraft:overworld]-43.5, 76.0, -8.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot20 joined the game[0m
+[04:13:02 INFO]: Bot20[/127.0.0.1:55706] logged in with entity id 650 at ([minecraft:overworld]-30.5, 68.0, 5.5)
+[04:13:02 INFO]: System chat: [38;2;255;255;85mBot260 joined the game[0m
+[04:13:02 INFO]: Bot260[/127.0.0.1:57810] logged in with entity id 651 at ([minecraft:overworld]-34.5, 78.0, -7.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot98 joined the game[0m
+[04:13:03 INFO]: Bot98[/127.0.0.1:56356] logged in with entity id 652 at ([minecraft:overworld]-30.5, 68.0, 2.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot312 joined the game[0m
+[04:13:03 INFO]: Bot312[/127.0.0.1:58242] logged in with entity id 653 at ([minecraft:overworld]-37.5, 75.0, -1.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot31 joined the game[0m
+[04:13:03 INFO]: Bot31[/127.0.0.1:55806] logged in with entity id 654 at ([minecraft:overworld]-44.5, 75.0, -5.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot167 joined the game[0m
+[04:13:03 INFO]: Bot167[/127.0.0.1:56990] logged in with entity id 655 at ([minecraft:overworld]-36.5, 74.0, -1.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot111 joined the game[0m
+[04:13:03 INFO]: Bot111[/127.0.0.1:56494] logged in with entity id 656 at ([minecraft:overworld]-30.5, 68.0, 2.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot169 joined the game[0m
+[04:13:03 INFO]: Bot169[/127.0.0.1:57018] logged in with entity id 657 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot146 joined the game[0m
+[04:13:03 INFO]: Bot146[/127.0.0.1:56828] logged in with entity id 658 at ([minecraft:overworld]-41.5, 76.0, -4.5)
+[04:13:03 WARN]: Bot167 moved too quickly! -36.5,74.0,-1.5
+[04:13:03 WARN]: Bot111 moved too quickly! -30.5,68.0,2.5
+[04:13:03 WARN]: Bot169 moved too quickly! -39.5,75.0,-1.5
+[04:13:03 INFO]: System chat: [38;2;255;255;85mBot91 joined the game[0m
+[04:13:03 INFO]: Bot91[/127.0.0.1:56292] logged in with entity id 659 at ([minecraft:overworld]-32.5, 68.0, 5.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot28 joined the game[0m
+[04:13:04 INFO]: Bot28[/127.0.0.1:55768] logged in with entity id 660 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot190 joined the game[0m
+[04:13:04 INFO]: Bot190[/127.0.0.1:57162] logged in with entity id 661 at ([minecraft:overworld]-36.5, 65.0, 4.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot214 joined the game[0m
+[04:13:04 INFO]: Bot214[/127.0.0.1:57382] logged in with entity id 662 at ([minecraft:overworld]-28.5, 69.0, -0.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot138 joined the game[0m
+[04:13:04 INFO]: Bot138[/127.0.0.1:56762] logged in with entity id 663 at ([minecraft:overworld]-36.5, 63.0, -13.5)
+[04:13:04 WARN]: Bot190 moved too quickly! -36.5,65.0,4.5
+[04:13:04 WARN]: Bot214 moved too quickly! -28.5,69.0,-0.5
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot128 joined the game[0m
+[04:13:04 INFO]: Bot128[/127.0.0.1:56660] logged in with entity id 664 at ([minecraft:overworld]-44.5, 79.0, -12.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot19 joined the game[0m
+[04:13:04 INFO]: Bot19[/127.0.0.1:55692] logged in with entity id 665 at ([minecraft:overworld]-31.5, 64.0, -3.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot256 joined the game[0m
+[04:13:04 INFO]: Bot256[/127.0.0.1:57786] logged in with entity id 666 at ([minecraft:overworld]-28.5, 69.0, 2.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot283 joined the game[0m
+[04:13:04 INFO]: Bot283[/127.0.0.1:57996] logged in with entity id 667 at ([minecraft:overworld]-26.5, 63.0, -10.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot270 joined the game[0m
+[04:13:04 INFO]: Bot270[/127.0.0.1:57908] logged in with entity id 668 at ([minecraft:overworld]-43.5, 79.0, -11.5)
+[04:13:04 WARN]: Bot256 moved too quickly! -28.5,69.0,2.5
+[04:13:04 WARN]: Bot283 moved too quickly! -26.5,63.0,-10.5
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot272 joined the game[0m
+[04:13:04 INFO]: Bot272[/127.0.0.1:57928] logged in with entity id 669 at ([minecraft:overworld]-30.5, 70.0, -8.5)
+[04:13:04 INFO]: System chat: [38;2;255;255;85mBot73 joined the game[0m
+[04:13:04 INFO]: Bot73[/127.0.0.1:56158] logged in with entity id 670 at ([minecraft:overworld]-33.5, 77.0, -5.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot212 joined the game[0m
+[04:13:05 INFO]: Bot212[/127.0.0.1:57372] logged in with entity id 671 at ([minecraft:overworld]-42.5, 75.0, -5.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot120 joined the game[0m
+[04:13:05 INFO]: Bot120[/127.0.0.1:56574] logged in with entity id 672 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot106 joined the game[0m
+[04:13:05 INFO]: Bot106[/127.0.0.1:56450] logged in with entity id 673 at ([minecraft:overworld]-42.5, 75.0, -8.5)
+[04:13:05 WARN]: Bot212 moved too quickly! -42.5,75.0,-5.5
+[04:13:05 WARN]: Bot120 moved too quickly! -35.5,65.0,5.5
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot222 joined the game[0m
+[04:13:05 INFO]: Bot222[/127.0.0.1:57478] logged in with entity id 674 at ([minecraft:overworld]-36.5, 63.0, -13.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot237 joined the game[0m
+[04:13:05 INFO]: Bot237[/127.0.0.1:57636] logged in with entity id 675 at ([minecraft:overworld]-37.5, 78.0, -9.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot370 joined the game[0m
+[04:13:05 INFO]: Bot370[/127.0.0.1:58782] logged in with entity id 676 at ([minecraft:overworld]-43.5, 75.0, -5.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot314 joined the game[0m
+[04:13:05 INFO]: Bot314[/127.0.0.1:58256] logged in with entity id 677 at ([minecraft:overworld]-29.5, 68.0, -5.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot336 joined the game[0m
+[04:13:05 INFO]: Bot336[/127.0.0.1:58472] logged in with entity id 678 at ([minecraft:overworld]-28.5, 64.0, -2.5)
+[04:13:05 WARN]: Bot370 moved too quickly! -43.5,75.0,-5.5
+[04:13:05 WARN]: Bot314 moved too quickly! -29.5,68.0,-5.5
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot172 joined the game[0m
+[04:13:05 INFO]: Bot172[/127.0.0.1:57036] logged in with entity id 679 at ([minecraft:overworld]-36.5, 73.0, -10.5)
+[04:13:05 INFO]: System chat: [38;2;255;255;85mBot245 joined the game[0m
+[04:13:05 INFO]: Bot245[/127.0.0.1:57722] logged in with entity id 681 at ([minecraft:overworld]-31.5, 68.0, -6.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot149 joined the game[0m
+[04:13:06 INFO]: Bot149[/127.0.0.1:56854] logged in with entity id 682 at ([minecraft:overworld]-31.5, 64.0, -4.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot12 joined the game[0m
+[04:13:06 INFO]: Bot12[/127.0.0.1:55624] logged in with entity id 683 at ([minecraft:overworld]-26.5, 69.0, 2.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot219 joined the game[0m
+[04:13:06 INFO]: Bot219[/127.0.0.1:57432] logged in with entity id 684 at ([minecraft:overworld]-40.5, 75.0, -0.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot338 joined the game[0m
+[04:13:06 INFO]: Bot338[/127.0.0.1:58484] logged in with entity id 685 at ([minecraft:overworld]-30.5, 64.0, -11.5)
+[04:13:06 WARN]: Bot149 moved too quickly! -31.5,64.0,-4.5
+[04:13:06 WARN]: Bot12 moved too quickly! -26.5,69.0,2.5
+[04:13:06 WARN]: Bot219 moved too quickly! -40.5,75.0,-0.5
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot326 joined the game[0m
+[04:13:06 INFO]: Bot326[/127.0.0.1:58364] logged in with entity id 686 at ([minecraft:overworld]-40.5, 75.0, -0.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot79 joined the game[0m
+[04:13:06 INFO]: Bot79[/127.0.0.1:56202] logged in with entity id 687 at ([minecraft:overworld]-33.5, 64.0, -3.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot274 joined the game[0m
+[04:13:06 INFO]: Bot274[/127.0.0.1:57956] logged in with entity id 688 at ([minecraft:overworld]-26.5, 65.0, 5.5)
+[04:13:06 WARN]: Bot79 moved too quickly! -33.5,64.0,-3.5
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot350 joined the game[0m
+[04:13:06 INFO]: Bot350[/127.0.0.1:58594] logged in with entity id 689 at ([minecraft:overworld]-28.5, 64.0, -1.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot197 joined the game[0m
+[04:13:06 INFO]: Bot197[/127.0.0.1:57244] logged in with entity id 690 at ([minecraft:overworld]-27.5, 69.0, 2.5)
+[04:13:06 INFO]: System chat: [38;2;255;255;85mBot205 joined the game[0m
+[04:13:06 INFO]: Bot205[/127.0.0.1:57314] logged in with entity id 691 at ([minecraft:overworld]-31.5, 70.0, -0.5)
+[04:13:06 WARN]: Bot197 moved too quickly! -27.5,69.0,2.5
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot23 joined the game[0m
+[04:13:07 INFO]: Bot23[/127.0.0.1:55726] logged in with entity id 692 at ([minecraft:overworld]-39.5, 79.0, -8.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot44 joined the game[0m
+[04:13:07 INFO]: Bot44[/127.0.0.1:55910] logged in with entity id 694 at ([minecraft:overworld]-26.5, 63.0, -10.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot228 joined the game[0m
+[04:13:07 INFO]: Bot228[/127.0.0.1:57532] logged in with entity id 695 at ([minecraft:overworld]-30.5, 70.0, -7.5)
+[04:13:07 WARN]: Bot44 moved too quickly! -26.5,63.0,-10.5
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot391 joined the game[0m
+[04:13:07 INFO]: Bot391[/127.0.0.1:58940] logged in with entity id 696 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot158 joined the game[0m
+[04:13:07 INFO]: Bot158[/127.0.0.1:56924] logged in with entity id 698 at ([minecraft:overworld]-39.5, 75.0, -1.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot301 joined the game[0m
+[04:13:07 INFO]: Bot301[/127.0.0.1:58148] logged in with entity id 700 at ([minecraft:overworld]-28.5, 64.0, -4.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot53 joined the game[0m
+[04:13:07 INFO]: Bot53[/127.0.0.1:56006] logged in with entity id 701 at ([minecraft:overworld]-41.5, 75.0, -2.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot5 joined the game[0m
+[04:13:07 INFO]: Bot5[/127.0.0.1:55548] logged in with entity id 702 at ([minecraft:overworld]-26.5, 63.0, -12.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot81 joined the game[0m
+[04:13:07 INFO]: Bot81[/127.0.0.1:56216] logged in with entity id 703 at ([minecraft:overworld]-28.5, 65.0, 3.5)
+[04:13:07 INFO]: System chat: [38;2;255;255;85mBot194 joined the game[0m
+[04:13:07 INFO]: Bot194[/127.0.0.1:57214] logged in with entity id 704 at ([minecraft:overworld]-40.5, 76.0, -3.5)
+[04:13:07 WARN]: Bot53 moved too quickly! -41.5,75.0,-2.5
+[04:13:07 WARN]: Bot5 moved too quickly! -26.5,63.0,-12.5
+[04:13:07 WARN]: Bot81 moved too quickly! -28.5,65.0,3.5
+[04:13:08 INFO]: System chat: [38;2;255;255;85mBot210 joined the game[0m
+[04:13:08 INFO]: Bot210[/127.0.0.1:57350] logged in with entity id 705 at ([minecraft:overworld]-26.5, 71.0, 0.5)
+[04:13:08 INFO]: System chat: [38;2;255;255;85mBot291 joined the game[0m
+[04:13:08 INFO]: Bot291[/127.0.0.1:58056] logged in with entity id 706 at ([minecraft:overworld]-45.5, 75.0, -8.5)
+[04:13:08 INFO]: System chat: [38;2;255;255;85mBot8 joined the game[0m
+[04:13:08 INFO]: Bot8[/127.0.0.1:55582] logged in with entity id 707 at ([minecraft:overworld]-41.5, 70.0, -10.5)
+[04:13:08 INFO]: System chat: [38;2;255;255;85mBot74 joined the game[0m
+[04:13:08 INFO]: Bot74[/127.0.0.1:56174] logged in with entity id 708 at ([minecraft:overworld]-32.5, 76.0, 2.5)
+[04:13:08 INFO]: System chat: [38;2;255;255;85mBot25 joined the game[0m
+[04:13:08 INFO]: Bot25[/127.0.0.1:55748] logged in with entity id 709 at ([minecraft:overworld]-33.5, 71.0, -11.5)
+[04:13:08 INFO]: System chat: [38;2;255;255;85mBot108 joined the game[0m
+[04:13:08 INFO]: Bot108[/127.0.0.1:56476] logged in with entity id 710 at ([minecraft:overworld]-42.5, 75.0, -3.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot220 joined the game[0m
+[04:13:09 INFO]: Bot220[/127.0.0.1:57448] logged in with entity id 711 at ([minecraft:overworld]-26.5, 64.0, -7.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot320 joined the game[0m
+[04:13:09 INFO]: Bot320[/127.0.0.1:58308] logged in with entity id 712 at ([minecraft:overworld]-30.5, 68.0, 3.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot196 joined the game[0m
+[04:13:09 INFO]: Bot196[/127.0.0.1:57238] logged in with entity id 713 at ([minecraft:overworld]-28.5, 67.0, -9.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot281 joined the game[0m
+[04:13:09 INFO]: Bot281[/127.0.0.1:57992] logged in with entity id 714 at ([minecraft:overworld]-33.5, 68.0, -2.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot170 joined the game[0m
+[04:13:09 INFO]: Bot170[/127.0.0.1:57024] logged in with entity id 715 at ([minecraft:overworld]-26.5, 64.0, -6.5)
+[04:13:09 WARN]: Bot281 moved too quickly! -33.5,68.0,-2.5
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot156 joined the game[0m
+[04:13:09 INFO]: Bot156[/127.0.0.1:56906] logged in with entity id 716 at ([minecraft:overworld]-29.5, 63.0, -11.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot387 joined the game[0m
+[04:13:09 INFO]: Bot387[/127.0.0.1:58912] logged in with entity id 717 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot165 joined the game[0m
+[04:13:09 INFO]: Bot165[/127.0.0.1:56974] logged in with entity id 718 at ([minecraft:overworld]-32.5, 76.0, 2.5)
+[04:13:09 WARN]: Bot156 moved too quickly! -29.5,63.0,-11.5
+[04:13:09 WARN]: Bot387 moved too quickly! -35.5,65.0,5.5
+[04:13:09 INFO]: System chat: [38;2;255;255;85mBot160 joined the game[0m
+[04:13:09 INFO]: Bot160[/127.0.0.1:56946] logged in with entity id 719 at ([minecraft:overworld]-42.5, 77.0, -13.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot235 joined the game[0m
+[04:13:10 INFO]: Bot235[/127.0.0.1:57606] logged in with entity id 720 at ([minecraft:overworld]-39.5, 64.0, -14.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot224 joined the game[0m
+[04:13:10 INFO]: Bot224[/127.0.0.1:57500] logged in with entity id 721 at ([minecraft:overworld]-39.5, 78.0, -7.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot232 joined the game[0m
+[04:13:10 INFO]: Bot232[/127.0.0.1:57566] logged in with entity id 722 at ([minecraft:overworld]-27.5, 64.0, -9.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot345 joined the game[0m
+[04:13:10 INFO]: Bot345[/127.0.0.1:58544] logged in with entity id 723 at ([minecraft:overworld]-36.5, 78.0, -7.5)
+[04:13:10 WARN]: Bot235 moved too quickly! -39.5,64.0,-14.5
+[04:13:10 WARN]: Bot224 moved too quickly! -39.5,78.0,-7.5
+[04:13:10 WARN]: Bot232 moved too quickly! -27.5,64.0,-9.5
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot290 joined the game[0m
+[04:13:10 INFO]: Bot290[/127.0.0.1:58050] logged in with entity id 724 at ([minecraft:overworld]-36.5, 65.0, 4.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot188 joined the game[0m
+[04:13:10 INFO]: Bot188[/127.0.0.1:57156] logged in with entity id 725 at ([minecraft:overworld]-46.5, 64.0, 5.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot68 joined the game[0m
+[04:13:10 INFO]: Bot68[/127.0.0.1:56122] logged in with entity id 726 at ([minecraft:overworld]-37.5, 78.0, -10.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot280 joined the game[0m
+[04:13:10 INFO]: Bot280[/127.0.0.1:57988] logged in with entity id 727 at ([minecraft:overworld]-37.5, 77.0, 2.5)
+[04:13:10 INFO]: System chat: [38;2;255;255;85mBot29 joined the game[0m
+[04:13:10 INFO]: Bot29[/127.0.0.1:55780] logged in with entity id 728 at ([minecraft:overworld]-40.5, 76.0, -13.5)
+[04:13:10 WARN]: Bot188 moved too quickly! -46.5,64.0,5.5
+[04:13:10 WARN]: Bot68 moved too quickly! -37.5,78.0,-10.5
+[04:13:10 WARN]: Bot280 moved too quickly! -37.5,77.0,2.5
+[04:13:11 INFO]: System chat: [38;2;255;255;85mBot27 joined the game[0m
+[04:13:11 INFO]: Bot27[/127.0.0.1:55762] logged in with entity id 730 at ([minecraft:overworld]-39.5, 76.0, -4.5)
+[04:13:11 INFO]: System chat: [38;2;255;255;85mBot396 joined the game[0m
+[04:13:11 INFO]: Bot396[/127.0.0.1:58988] logged in with entity id 731 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:13:11 INFO]: System chat: [38;2;255;255;85mBot382 joined the game[0m
+[04:13:11 INFO]: Bot382[/127.0.0.1:58884] logged in with entity id 732 at ([minecraft:overworld]-32.5, 77.0, -5.5)
+[04:13:11 INFO]: System chat: [38;2;255;255;85mBot174 joined the game[0m
+[04:13:11 INFO]: Bot174[/127.0.0.1:57062] logged in with entity id 733 at ([minecraft:overworld]-26.5, 71.0, 0.5)
+[04:13:11 WARN]: Bot27 moved too quickly! -39.5,76.0,-4.5
+[04:13:11 WARN]: Bot396 moved too quickly! -35.5,65.0,5.5
+[04:13:11 WARN]: Bot382 moved too quickly! -32.5,77.0,-5.5
+[04:13:11 INFO]: System chat: [38;2;255;255;85mBot353 joined the game[0m
+[04:13:11 INFO]: Bot353[/127.0.0.1:58620] logged in with entity id 734 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:13:11 INFO]: System chat: [38;2;255;255;85mBot40 joined the game[0m
+[04:13:11 INFO]: Bot40[/127.0.0.1:55884] logged in with entity id 735 at ([minecraft:overworld]-37.5, 77.0, 1.5)
+[04:13:11 INFO]: Bot13 (/127.0.0.1:55640) lost connection: Timed out
+[04:13:11 INFO]: Bot11 (/127.0.0.1:55608) lost connection: Timed out
+[04:13:11 INFO]: Bot18 (/127.0.0.1:55690) lost connection: Timed out
+[04:13:11 INFO]: Bot14 (/127.0.0.1:55652) lost connection: Timed out
+[04:13:12 INFO]: Bot30 (/127.0.0.1:55790) lost connection: Timed out
+[04:13:12 INFO]: Bot38 (/127.0.0.1:55866) lost connection: Timed out
+[04:13:12 INFO]: Bot33 (/127.0.0.1:55828) lost connection: Timed out
+[04:13:12 INFO]: Bot43 (/127.0.0.1:55898) lost connection: Timed out
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot398 joined the game[0m
+[04:13:12 INFO]: Bot398[/127.0.0.1:59016] logged in with entity id 737 at ([minecraft:overworld]-30.5, 64.0, -4.5)
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot334 joined the game[0m
+[04:13:12 INFO]: Bot334[/127.0.0.1:58448] logged in with entity id 738 at ([minecraft:overworld]-29.5, 64.0, -1.5)
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot181 joined the game[0m
+[04:13:12 INFO]: Bot181[/127.0.0.1:57118] logged in with entity id 739 at ([minecraft:overworld]-45.5, 80.0, -12.5)
+[04:13:12 WARN]: Bot398 moved too quickly! -30.5,64.0,-4.5
+[04:13:12 INFO]: Bot51 (/127.0.0.1:55978) lost connection: Timed out
+[04:13:12 INFO]: Bot52 (/127.0.0.1:55990) lost connection: Timed out
+[04:13:12 INFO]: Bot48 (/127.0.0.1:55942) lost connection: Timed out
+[04:13:12 INFO]: Bot60 (/127.0.0.1:56058) lost connection: Timed out
+[04:13:12 INFO]: Bot47 (/127.0.0.1:55940) lost connection: Timed out
+[04:13:12 INFO]: Bot50 (/127.0.0.1:55964) lost connection: Timed out
+[04:13:12 INFO]: Bot62 (/127.0.0.1:56076) lost connection: Timed out
+[04:13:12 INFO]: Bot57 (/127.0.0.1:56038) lost connection: Timed out
+[04:13:12 INFO]: Bot58 (/127.0.0.1:56044) lost connection: Timed out
+[04:13:12 INFO]: Bot64 (/127.0.0.1:56090) lost connection: Timed out
+[04:13:12 INFO]: Bot77 (/127.0.0.1:56194) lost connection: Timed out
+[04:13:12 INFO]: Bot84 (/127.0.0.1:56250) lost connection: Timed out
+[04:13:12 INFO]: Bot75 (/127.0.0.1:56178) lost connection: Timed out
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot141 joined the game[0m
+[04:13:12 INFO]: Bot141[/127.0.0.1:56798] logged in with entity id 741 at ([minecraft:overworld]-33.5, 77.0, 0.5)
+[04:13:12 INFO]: Bot99 (/127.0.0.1:56364) lost connection: Timed out
+[04:13:12 INFO]: Bot96 (/127.0.0.1:56338) lost connection: Timed out
+[04:13:12 INFO]: Bot104 (/127.0.0.1:56424) lost connection: Timed out
+[04:13:12 INFO]: Bot105 (/127.0.0.1:56438) lost connection: Timed out
+[04:13:12 INFO]: Bot93 (/127.0.0.1:56312) lost connection: Timed out
+[04:13:12 INFO]: Bot92 (/127.0.0.1:56306) lost connection: Timed out
+[04:13:12 INFO]: Bot89 (/127.0.0.1:56282) lost connection: Timed out
+[04:13:12 INFO]: Bot127 (/127.0.0.1:56648) lost connection: Timed out
+[04:13:12 INFO]: Bot125 (/127.0.0.1:56630) lost connection: Timed out
+[04:13:12 INFO]: Bot116 (/127.0.0.1:56528) lost connection: Timed out
+[04:13:12 INFO]: Bot117 (/127.0.0.1:56536) lost connection: Timed out
+[04:13:12 INFO]: Bot110 (/127.0.0.1:56492) lost connection: Timed out
+[04:13:12 INFO]: Bot123 (/127.0.0.1:56606) lost connection: Timed out
+[04:13:12 INFO]: Bot118 (/127.0.0.1:56552) lost connection: Timed out
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot126 joined the game[0m
+[04:13:12 INFO]: Bot126[/127.0.0.1:56646] logged in with entity id 742 at ([minecraft:overworld]-29.5, 65.0, 1.5)
+[04:13:12 INFO]: Bot145 (/127.0.0.1:56820) lost connection: Timed out
+[04:13:12 INFO]: Bot132 (/127.0.0.1:56706) lost connection: Timed out
+[04:13:12 INFO]: Bot139 (/127.0.0.1:56772) lost connection: Timed out
+[04:13:12 INFO]: Bot140 (/127.0.0.1:56786) lost connection: Timed out
+[04:13:12 INFO]: Bot143 (/127.0.0.1:56802) lost connection: Timed out
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot340 joined the game[0m
+[04:13:12 INFO]: Bot340[/127.0.0.1:58504] logged in with entity id 743 at ([minecraft:overworld]-38.5, 76.0, -0.5)
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot83 joined the game[0m
+[04:13:12 INFO]: Bot83[/127.0.0.1:56238] logged in with entity id 744 at ([minecraft:overworld]-27.5, 65.0, 6.5)
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot86 joined the game[0m
+[04:13:12 INFO]: Bot86[/127.0.0.1:56258] logged in with entity id 745 at ([minecraft:overworld]-44.5, 79.0, -12.5)
+[04:13:12 WARN]: Bot340 moved too quickly! -38.5,76.0,-0.5
+[04:13:12 WARN]: Bot83 moved too quickly! -27.5,65.0,6.5
+[04:13:12 INFO]: Bot157 (/127.0.0.1:56922) lost connection: Timed out
+[04:13:12 INFO]: Bot151 (/127.0.0.1:56864) lost connection: Timed out
+[04:13:12 INFO]: Bot154 (/127.0.0.1:56898) lost connection: Timed out
+[04:13:12 INFO]: Bot173 (/127.0.0.1:57046) lost connection: Timed out
+[04:13:12 INFO]: Bot198 (/127.0.0.1:57252) lost connection: Timed out
+[04:13:12 INFO]: Bot186 (/127.0.0.1:57148) lost connection: Timed out
+[04:13:12 INFO]: Bot192 (/127.0.0.1:57194) lost connection: Timed out
+[04:13:12 INFO]: Bot189 (/127.0.0.1:57158) lost connection: Timed out
+[04:13:12 INFO]: Bot204 (/127.0.0.1:57304) lost connection: Timed out
+[04:13:12 INFO]: Bot209 (/127.0.0.1:57336) lost connection: Timed out
+[04:13:12 INFO]: Bot202 (/127.0.0.1:57292) lost connection: Timed out
+[04:13:12 INFO]: System chat: [38;2;255;255;85mBot122 joined the game[0m
+[04:13:12 INFO]: Bot122[/127.0.0.1:56594] logged in with entity id 746 at ([minecraft:overworld]-28.5, 63.0, -11.5)
+[04:13:12 INFO]: Bot215 (/127.0.0.1:57388) lost connection: Timed out
+[04:13:13 INFO]: Bot251 (/127.0.0.1:57752) lost connection: Timed out
+[04:13:13 INFO]: Bot244 (/127.0.0.1:57708) lost connection: Timed out
+[04:13:13 INFO]: Bot248 (/127.0.0.1:57736) lost connection: Timed out
+[04:13:13 INFO]: Bot267 (/127.0.0.1:57892) lost connection: Timed out
+[04:13:13 INFO]: Bot240 (/127.0.0.1:57672) lost connection: Timed out
+[04:13:13 INFO]: Bot271 (/127.0.0.1:57918) lost connection: Timed out
+[04:13:13 INFO]: Bot234 (/127.0.0.1:57594) lost connection: Timed out
+[04:13:13 INFO]: Bot218 (/127.0.0.1:57418) lost connection: Timed out
+[04:13:13 INFO]: Bot217 (/127.0.0.1:57402) lost connection: Timed out
+[04:13:13 INFO]: Bot250 (/127.0.0.1:57746) lost connection: Timed out
+[04:13:13 INFO]: Bot257 (/127.0.0.1:57788) lost connection: Timed out
+[04:13:13 INFO]: Bot276 (/127.0.0.1:57964) lost connection: Timed out
+[04:13:13 INFO]: Bot238 (/127.0.0.1:57648) lost connection: Timed out
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot176 joined the game[0m
+[04:13:13 INFO]: Bot176[/127.0.0.1:57090] logged in with entity id 747 at ([minecraft:overworld]-30.5, 68.0, 3.5)
+[04:13:13 INFO]: Bot294 (/127.0.0.1:58078) lost connection: Timed out
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot373 joined the game[0m
+[04:13:13 INFO]: Bot373[/127.0.0.1:58794] logged in with entity id 748 at ([minecraft:overworld]-31.5, 70.0, 3.5)
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot289 joined the game[0m
+[04:13:13 INFO]: Bot289[/127.0.0.1:58042] logged in with entity id 749 at ([minecraft:overworld]-35.5, 65.0, 5.5)
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot278 joined the game[0m
+[04:13:13 INFO]: Bot278[/127.0.0.1:57984] logged in with entity id 750 at ([minecraft:overworld]-40.5, 75.0, 1.5)
+[04:13:13 WARN]: Bot373 moved too quickly! -31.5,70.0,3.5
+[04:13:13 WARN]: Bot289 moved too quickly! -35.5,65.0,5.5
+[04:13:13 INFO]: Bot319 (/127.0.0.1:58300) lost connection: Timed out
+[04:13:13 INFO]: Bot296 (/127.0.0.1:58090) lost connection: Timed out
+[04:13:13 INFO]: Bot332 (/127.0.0.1:58428) lost connection: Timed out
+[04:13:13 INFO]: Bot321 (/127.0.0.1:58316) lost connection: Timed out
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot304 joined the game[0m
+[04:13:13 INFO]: Bot304[/127.0.0.1:58174] logged in with entity id 751 at ([minecraft:overworld]-40.5, 75.0, 1.5)
+[04:13:13 INFO]: Bot360 (/127.0.0.1:58680) lost connection: Timed out
+[04:13:13 INFO]: Bot354 (/127.0.0.1:58634) lost connection: Timed out
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot372 joined the game[0m
+[04:13:13 INFO]: Bot372[/127.0.0.1:58790] logged in with entity id 752 at ([minecraft:overworld]-28.5, 68.0, -8.5)
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot384 joined the game[0m
+[04:13:13 INFO]: Bot384[/127.0.0.1:58894] logged in with entity id 753 at ([minecraft:overworld]-33.5, 77.0, -5.5)
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot348 joined the game[0m
+[04:13:13 INFO]: Bot348[/127.0.0.1:58570] logged in with entity id 754 at ([minecraft:overworld]-28.5, 63.0, -12.5)
+[04:13:13 INFO]: System chat: [38;2;255;255;85mBot335 joined the game[0m
+[04:13:13 INFO]: Bot335[/127.0.0.1:58462] logged in with entity id 755 at ([minecraft:overworld]-39.5, 75.0, 2.5)
+[04:13:13 WARN]: Bot384 moved too quickly! -33.5,77.0,-5.5
+[04:13:13 WARN]: Bot348 moved too quickly! -28.5,63.0,-12.5
+[04:13:14 INFO]: System chat: [38;2;255;255;85mBot380 joined the game[0m
+[04:13:14 INFO]: Bot380[/127.0.0.1:58876] logged in with entity id 756 at ([minecraft:overworld]-36.5, 65.0, 4.5)
+[04:13:14 INFO]: System chat: [38;2;255;255;85mBot397 joined the game[0m
+[04:13:14 INFO]: Bot397[/127.0.0.1:59004] logged in with entity id 760 at ([minecraft:overworld]-29.5, 69.0, -6.5)
+[04:13:23 INFO]: Bot7 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot7 left the game[0m
+[04:13:23 INFO]: Bot3 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot3 left the game[0m
+[04:13:23 INFO]: Bot2 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot2 left the game[0m
+[04:13:23 INFO]: Bot4 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot4 left the game[0m
+[04:13:23 INFO]: Bot0 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot0 left the game[0m
+[04:13:23 INFO]: Bot388 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot388 left the game[0m
+[04:13:23 INFO]: Bot223 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot223 left the game[0m
+[04:13:23 INFO]: Bot349 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot349 left the game[0m
+[04:13:23 INFO]: Bot134 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot134 left the game[0m
+[04:13:23 INFO]: Bot288 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot288 left the game[0m
+[04:13:23 INFO]: Bot208 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot208 left the game[0m
+[04:13:23 INFO]: Bot183 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot183 left the game[0m
+[04:13:23 INFO]: Bot252 lost connection: Timed out
+[04:13:23 INFO]: System chat: [38;2;255;255;85mBot252 left the game[0m
+[04:13:24 INFO]: Bot144 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot144 left the game[0m
+[04:13:24 INFO]: Bot351 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot351 left the game[0m
+[04:13:24 INFO]: Bot346 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot346 left the game[0m
+[04:13:24 INFO]: Bot221 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot221 left the game[0m
+[04:13:24 INFO]: Bot358 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot358 left the game[0m
+[04:13:24 INFO]: Bot285 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot285 left the game[0m
+[04:13:24 INFO]: Bot229 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot229 left the game[0m
+[04:13:24 INFO]: Bot233 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot233 left the game[0m
+[04:13:24 INFO]: Bot177 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot177 left the game[0m
+[04:13:24 INFO]: Bot171 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot171 left the game[0m
+[04:13:24 INFO]: Bot293 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot293 left the game[0m
+[04:13:24 INFO]: Bot24 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot24 left the game[0m
+[04:13:24 INFO]: Bot273 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot273 left the game[0m
+[04:13:24 INFO]: Bot367 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot367 left the game[0m
+[04:13:24 INFO]: Bot71 lost connection: Timed out
+[04:13:24 INFO]: System chat: [38;2;255;255;85mBot71 left the game[0m
+[04:13:25 INFO]: Bot376 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot376 left the game[0m
+[04:13:25 INFO]: Bot35 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot35 left the game[0m
+[04:13:25 INFO]: Bot309 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot309 left the game[0m
+[04:13:25 INFO]: Bot393 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot393 left the game[0m
+[04:13:25 INFO]: Bot97 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot97 left the game[0m
+[04:13:25 INFO]: Bot249 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot249 left the game[0m
+[04:13:25 INFO]: Bot355 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot355 left the game[0m
+[04:13:25 INFO]: Bot179 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot179 left the game[0m
+[04:13:25 INFO]: Bot342 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot342 left the game[0m
+[04:13:25 INFO]: Bot107 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot107 left the game[0m
+[04:13:25 INFO]: Bot365 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot365 left the game[0m
+[04:13:25 INFO]: Bot317 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot317 left the game[0m
+[04:13:25 INFO]: Bot295 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot295 left the game[0m
+[04:13:25 INFO]: Bot102 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot102 left the game[0m
+[04:13:25 INFO]: Bot94 lost connection: Timed out
+[04:13:25 INFO]: System chat: [38;2;255;255;85mBot94 left the game[0m
+[04:13:26 INFO]: Bot206 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot206 left the game[0m
+[04:13:26 INFO]: Bot153 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot153 left the game[0m
+[04:13:26 INFO]: Bot368 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot368 left the game[0m
+[04:13:26 INFO]: Bot337 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot337 left the game[0m
+[04:13:26 INFO]: Bot203 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot203 left the game[0m
+[04:13:26 INFO]: Bot302 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot302 left the game[0m
+[04:13:26 INFO]: Bot243 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot243 left the game[0m
+[04:13:26 INFO]: Bot152 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot152 left the game[0m
+[04:13:26 INFO]: Bot331 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot331 left the game[0m
+[04:13:26 INFO]: Bot325 lost connection: Timed out
+[04:13:26 INFO]: System chat: [38;2;255;255;85mBot325 left the game[0m
+[04:13:27 INFO]: Bot268 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot268 left the game[0m
+[04:13:27 INFO]: Bot241 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot241 left the game[0m
+[04:13:27 INFO]: Bot66 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot66 left the game[0m
+[04:13:27 INFO]: Bot21 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot21 left the game[0m
+[04:13:27 INFO]: Bot67 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot67 left the game[0m
+[04:13:27 INFO]: Bot90 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot90 left the game[0m
+[04:13:27 INFO]: Bot55 lost connection: Timed out
+[04:13:27 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot55 left the game[0m
+[04:13:27 INFO]: Bot277 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot277 left the game[0m
+[04:13:27 INFO]: Bot282 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot282 left the game[0m
+[04:13:27 INFO]: Bot311 lost connection: Timed out
+[04:13:27 INFO]: System chat: [38;2;255;255;85mBot311 left the game[0m
+[04:13:28 INFO]: Bot39 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot39 left the game[0m
+[04:13:28 INFO]: Bot266 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot266 left the game[0m
+[04:13:28 INFO]: Bot10 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot10 left the game[0m
+[04:13:28 INFO]: Bot227 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot227 left the game[0m
+[04:13:28 INFO]: Bot383 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot383 left the game[0m
+[04:13:28 INFO]: Bot366 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot366 left the game[0m
+[04:13:28 INFO]: Bot109 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot109 left the game[0m
+[04:13:28 INFO]: Bot49 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot49 left the game[0m
+[04:13:28 INFO]: Bot175 lost connection: Timed out
+[04:13:28 INFO]: System chat: [38;2;255;255;85mBot175 left the game[0m
+[04:13:29 INFO]: Bot69 lost connection: Timed out
+[04:13:29 INFO]: System chat: [38;2;255;255;85mBot69 left the game[0m
+[04:13:29 INFO]: Bot292 lost connection: Timed out
+[04:13:29 INFO]: System chat: [38;2;255;255;85mBot292 left the game[0m
+[04:13:29 INFO]: Bot54 lost connection: Timed out
+[04:13:29 INFO]: System chat: [38;2;255;255;85mBot54 left the game[0m
+[04:13:29 INFO]: Bot381 lost connection: Timed out
+[04:13:29 INFO]: System chat: [38;2;255;255;85mBot381 left the game[0m
+[04:13:29 INFO]: Bot201 lost connection: Timed out
+[04:13:29 INFO]: System chat: [38;2;255;255;85mBot201 left the game[0m
+[04:13:29 INFO]: Bot297 lost connection: Timed out
+[04:13:29 INFO]: System chat: [38;2;255;255;85mBot297 left the game[0m
+[04:13:30 INFO]: Bot306 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot306 left the game[0m
+[04:13:30 INFO]: Bot305 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot305 left the game[0m
+[04:13:30 INFO]: Bot70 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot70 left the game[0m
+[04:13:30 INFO]: Bot113 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot113 left the game[0m
+[04:13:30 INFO]: Bot308 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot308 left the game[0m
+[04:13:30 INFO]: Bot330 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot330 left the game[0m
+[04:13:30 INFO]: Bot121 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot121 left the game[0m
+[04:13:30 INFO]: Bot112 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot112 left the game[0m
+[04:13:30 INFO]: Bot284 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot284 left the game[0m
+[04:13:30 INFO]: Bot390 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot390 left the game[0m
+[04:13:30 INFO]: Bot59 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot59 left the game[0m
+[04:13:30 INFO]: Bot163 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot163 left the game[0m
+[04:13:30 INFO]: Bot318 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot318 left the game[0m
+[04:13:30 INFO]: Bot333 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot333 left the game[0m
+[04:13:30 INFO]: Bot1 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot1 left the game[0m
+[04:13:30 INFO]: Bot399 lost connection: Timed out
+[04:13:30 INFO]: System chat: [38;2;255;255;85mBot399 left the game[0m
+[04:13:31 INFO]: Bot369 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot369 left the game[0m
+[04:13:31 INFO]: Bot164 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot164 left the game[0m
+[04:13:31 INFO]: Bot225 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot225 left the game[0m
+[04:13:31 INFO]: Bot253 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot253 left the game[0m
+[04:13:31 INFO]: Bot37 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot37 left the game[0m
+[04:13:31 INFO]: Bot193 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot193 left the game[0m
+[04:13:31 INFO]: Bot182 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot182 left the game[0m
+[04:13:31 INFO]: Bot130 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot130 left the game[0m
+[04:13:31 INFO]: Bot347 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot347 left the game[0m
+[04:13:31 INFO]: Bot259 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot259 left the game[0m
+[04:13:31 INFO]: Bot287 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot287 left the game[0m
+[04:13:31 INFO]: Bot95 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot95 left the game[0m
+[04:13:31 INFO]: Bot386 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot386 left the game[0m
+[04:13:31 INFO]: Bot135 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot135 left the game[0m
+[04:13:31 INFO]: Bot162 lost connection: Timed out
+[04:13:31 INFO]: System chat: [38;2;255;255;85mBot162 left the game[0m
+[04:13:32 INFO]: Bot269 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot269 left the game[0m
+[04:13:32 INFO]: Bot133 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot133 left the game[0m
+[04:13:32 INFO]: Bot258 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot258 left the game[0m
+[04:13:32 INFO]: Bot226 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot226 left the game[0m
+[04:13:32 INFO]: Bot61 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot61 left the game[0m
+[04:13:32 INFO]: Bot389 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot389 left the game[0m
+[04:13:32 INFO]: Bot63 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot63 left the game[0m
+[04:13:32 INFO]: Bot216 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot216 left the game[0m
+[04:13:32 INFO]: Bot395 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot395 left the game[0m
+[04:13:32 INFO]: Bot150 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot150 left the game[0m
+[04:13:32 INFO]: Bot374 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot374 left the game[0m
+[04:13:32 INFO]: Bot263 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot263 left the game[0m
+[04:13:32 INFO]: Bot324 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot324 left the game[0m
+[04:13:32 INFO]: Bot184 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot184 left the game[0m
+[04:13:32 INFO]: Bot394 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot394 left the game[0m
+[04:13:32 INFO]: Bot88 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot88 left the game[0m
+[04:13:32 INFO]: Bot265 lost connection: Timed out
+[04:13:32 INFO]: System chat: [38;2;255;255;85mBot265 left the game[0m
+[04:13:33 INFO]: Bot239 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot239 left the game[0m
+[04:13:33 INFO]: Bot87 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot87 left the game[0m
+[04:13:33 INFO]: Bot307 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot307 left the game[0m
+[04:13:33 INFO]: Bot323 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot323 left the game[0m
+[04:13:33 INFO]: Bot185 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot185 left the game[0m
+[04:13:33 INFO]: Bot78 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot78 left the game[0m
+[04:13:33 INFO]: Bot42 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot42 left the game[0m
+[04:13:33 INFO]: Bot36 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot36 left the game[0m
+[04:13:33 INFO]: Bot166 lost connection: Timed out
+[04:13:33 INFO]: System chat: [38;2;255;255;85mBot166 left the game[0m
+[04:13:34 INFO]: Bot329 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot329 left the game[0m
+[04:13:34 INFO]: Bot85 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot85 left the game[0m
+[04:13:34 INFO]: Bot242 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot242 left the game[0m
+[04:13:34 INFO]: Bot379 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot379 left the game[0m
+[04:13:34 INFO]: Bot275 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot275 left the game[0m
+[04:13:34 INFO]: Bot357 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot357 left the game[0m
+[04:13:34 INFO]: Bot124 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot124 left the game[0m
+[04:13:34 INFO]: Bot310 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot310 left the game[0m
+[04:13:34 INFO]: Bot375 lost connection: Timed out
+[04:13:34 INFO]: System chat: [38;2;255;255;85mBot375 left the game[0m
+[04:13:35 INFO]: Bot341 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot341 left the game[0m
+[04:13:35 INFO]: Bot115 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot115 left the game[0m
+[04:13:35 INFO]: Bot230 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot230 left the game[0m
+[04:13:35 INFO]: Bot246 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot246 left the game[0m
+[04:13:35 INFO]: Bot211 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot211 left the game[0m
+[04:13:35 INFO]: Bot6 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot6 left the game[0m
+[04:13:35 INFO]: Bot327 lost connection: Timed out
+[04:13:35 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:35 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot327 left the game[0m
+[04:13:35 INFO]: Bot298 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot298 left the game[0m
+[04:13:35 INFO]: Bot16 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot16 left the game[0m
+[04:13:35 INFO]: Bot65 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot65 left the game[0m
+[04:13:35 INFO]: Bot344 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot344 left the game[0m
+[04:13:35 INFO]: Bot17 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot17 left the game[0m
+[04:13:35 INFO]: Bot363 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot363 left the game[0m
+[04:13:35 INFO]: Bot299 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot299 left the game[0m
+[04:13:35 INFO]: Bot103 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot103 left the game[0m
+[04:13:35 INFO]: Bot137 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot137 left the game[0m
+[04:13:35 INFO]: Bot136 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot136 left the game[0m
+[04:13:35 INFO]: Bot26 lost connection: Timed out
+[04:13:35 INFO]: System chat: [38;2;255;255;85mBot26 left the game[0m
+[04:13:36 INFO]: Bot100 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot100 left the game[0m
+[04:13:36 INFO]: Bot34 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot34 left the game[0m
+[04:13:36 INFO]: Bot131 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot131 left the game[0m
+[04:13:36 INFO]: Bot15 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot15 left the game[0m
+[04:13:36 INFO]: Bot178 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot178 left the game[0m
+[04:13:36 INFO]: Bot262 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot262 left the game[0m
+[04:13:36 INFO]: Bot41 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot41 left the game[0m
+[04:13:36 INFO]: Bot161 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot161 left the game[0m
+[04:13:36 INFO]: Bot364 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot364 left the game[0m
+[04:13:36 INFO]: Bot362 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot362 left the game[0m
+[04:13:36 INFO]: Bot56 lost connection: Timed out
+[04:13:36 INFO]: System chat: [38;2;255;255;85mBot56 left the game[0m
+[04:13:37 INFO]: Bot315 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot315 left the game[0m
+[04:13:37 INFO]: Bot32 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot32 left the game[0m
+[04:13:37 INFO]: Bot168 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot168 left the game[0m
+[04:13:37 INFO]: Bot359 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot359 left the game[0m
+[04:13:37 INFO]: Bot147 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot147 left the game[0m
+[04:13:37 INFO]: Bot72 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot72 left the game[0m
+[04:13:37 INFO]: Bot339 lost connection: Timed out
+[04:13:37 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:37 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot339 left the game[0m
+[04:13:37 INFO]: Bot356 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot356 left the game[0m
+[04:13:37 INFO]: Bot313 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot313 left the game[0m
+[04:13:37 INFO]: Bot114 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot114 left the game[0m
+[04:13:37 INFO]: Bot328 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot328 left the game[0m
+[04:13:37 INFO]: Bot82 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot82 left the game[0m
+[04:13:37 INFO]: Bot316 lost connection: Timed out
+[04:13:37 INFO]: System chat: [38;2;255;255;85mBot316 left the game[0m
+[04:13:38 INFO]: Bot9 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot9 left the game[0m
+[04:13:38 INFO]: Bot207 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot207 left the game[0m
+[04:13:38 INFO]: Bot322 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot322 left the game[0m
+[04:13:38 INFO]: Bot155 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot155 left the game[0m
+[04:13:38 INFO]: Bot180 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot180 left the game[0m
+[04:13:38 INFO]: Bot148 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot148 left the game[0m
+[04:13:38 INFO]: Bot303 lost connection: Timed out
+[04:13:38 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot303 left the game[0m
+[04:13:38 WARN]: Failed to deliver packet, sending fallback clientbound/minecraft:system_chat
+io.netty.channel.StacklessClosedChannelException
+	at io.netty.channel.AbstractChannel.close(ChannelPromise)(Unknown Source) ~[netty-transport-4.2.16.Final.jar:4.2.16.Final]
+[04:13:38 INFO]: Bot142 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot142 left the game[0m
+[04:13:38 INFO]: Bot159 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot159 left the game[0m
+[04:13:38 INFO]: Bot22 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot22 left the game[0m
+[04:13:38 INFO]: Bot101 lost connection: Timed out
+[04:13:38 INFO]: System chat: [38;2;255;255;85mBot101 left the game[0m
+[04:13:39 INFO]: Bot231 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot231 left the game[0m
+[04:13:39 INFO]: Bot255 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot255 left the game[0m
+[04:13:39 INFO]: Bot213 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot213 left the game[0m
+[04:13:39 INFO]: Bot45 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot45 left the game[0m
+[04:13:39 INFO]: Bot377 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot377 left the game[0m
+[04:13:39 INFO]: Bot343 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot343 left the game[0m
+[04:13:39 INFO]: Bot236 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot236 left the game[0m
+[04:13:39 INFO]: Bot247 lost connection: Timed out
+[04:13:39 INFO]: System chat: [38;2;255;255;85mBot247 left the game[0m
+[04:13:40 INFO]: Bot200 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot200 left the game[0m
+[04:13:40 INFO]: Bot187 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot187 left the game[0m
+[04:13:40 INFO]: Bot279 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot279 left the game[0m
+[04:13:40 INFO]: Bot76 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot76 left the game[0m
+[04:13:40 INFO]: Bot392 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot392 left the game[0m
+[04:13:40 INFO]: Bot378 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot378 left the game[0m
+[04:13:40 INFO]: Bot352 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot352 left the game[0m
+[04:13:40 INFO]: Bot46 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot46 left the game[0m
+[04:13:40 INFO]: Bot254 lost connection: Timed out
+[04:13:40 INFO]: System chat: [38;2;255;255;85mBot254 left the game[0m
+[04:13:41 INFO]: Bot385 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot385 left the game[0m
+[04:13:41 INFO]: Bot264 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot264 left the game[0m
+[04:13:41 INFO]: Bot80 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot80 left the game[0m
+[04:13:41 INFO]: Bot286 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot286 left the game[0m
+[04:13:41 INFO]: Bot371 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot371 left the game[0m
+[04:13:41 INFO]: Bot199 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot199 left the game[0m
+[04:13:41 INFO]: Bot261 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot261 left the game[0m
+[04:13:41 INFO]: Bot300 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot300 left the game[0m
+[04:13:41 INFO]: Bot195 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot195 left the game[0m
+[04:13:41 INFO]: Bot361 lost connection: Timed out
+[04:13:41 INFO]: System chat: [38;2;255;255;85mBot361 left the game[0m
+[04:13:42 INFO]: Bot129 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot129 left the game[0m
+[04:13:42 INFO]: Bot98 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot98 left the game[0m
+[04:13:42 INFO]: Bot191 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot191 left the game[0m
+[04:13:42 INFO]: Bot312 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot312 left the game[0m
+[04:13:42 INFO]: Bot169 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot169 left the game[0m
+[04:13:42 INFO]: Bot111 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot111 left the game[0m
+[04:13:42 INFO]: Bot119 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot119 left the game[0m
+[04:13:42 INFO]: Bot167 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot167 left the game[0m
+[04:13:42 INFO]: Bot146 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot146 left the game[0m
+[04:13:42 INFO]: Bot91 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot91 left the game[0m
+[04:13:42 INFO]: Bot20 lost connection: Timed out
+[04:13:42 INFO]: System chat: [38;2;255;255;85mBot20 left the game[0m
+[04:13:43 INFO]: Bot31 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot31 left the game[0m
+[04:13:43 INFO]: Bot260 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot260 left the game[0m
+[04:13:43 INFO]: Bot128 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot128 left the game[0m
+[04:13:43 INFO]: Bot19 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot19 left the game[0m
+[04:13:43 INFO]: Bot283 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot283 left the game[0m
+[04:13:43 INFO]: Bot272 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot272 left the game[0m
+[04:13:43 INFO]: Bot256 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot256 left the game[0m
+[04:13:43 INFO]: Bot270 lost connection: Timed out
+[04:13:43 INFO]: System chat: [38;2;255;255;85mBot270 left the game[0m
+[04:13:44 INFO]: Bot28 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot28 left the game[0m
+[04:13:44 INFO]: Bot190 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot190 left the game[0m
+[04:13:44 INFO]: Bot138 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot138 left the game[0m
+[04:13:44 INFO]: Bot214 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot214 left the game[0m
+[04:13:44 INFO]: Bot73 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot73 left the game[0m
+[04:13:44 INFO]: Bot222 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot222 left the game[0m
+[04:13:44 INFO]: Bot106 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot106 left the game[0m
+[04:13:44 INFO]: Bot314 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot314 left the game[0m
+[04:13:44 INFO]: Bot120 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot120 left the game[0m
+[04:13:44 INFO]: Bot212 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot212 left the game[0m
+[04:13:44 INFO]: Bot370 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot370 left the game[0m
+[04:13:44 INFO]: Bot336 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot336 left the game[0m
+[04:13:44 INFO]: Bot172 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot172 left the game[0m
+[04:13:44 INFO]: Bot245 lost connection: Timed out
+[04:13:44 INFO]: System chat: [38;2;255;255;85mBot245 left the game[0m
+[04:13:45 INFO]: Bot149 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot149 left the game[0m
+[04:13:45 INFO]: Bot12 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot12 left the game[0m
+[04:13:45 INFO]: Bot338 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot338 left the game[0m
+[04:13:45 INFO]: Bot219 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot219 left the game[0m
+[04:13:45 INFO]: Bot237 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot237 left the game[0m
+[04:13:45 INFO]: Bot326 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot326 left the game[0m
+[04:13:45 INFO]: Bot274 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot274 left the game[0m
+[04:13:45 INFO]: Bot79 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot79 left the game[0m
+[04:13:45 INFO]: Bot350 lost connection: Timed out
+[04:13:45 INFO]: System chat: [38;2;255;255;85mBot350 left the game[0m
+[04:13:46 INFO]: Bot23 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot23 left the game[0m
+[04:13:46 INFO]: Bot228 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot228 left the game[0m
+[04:13:46 INFO]: Bot44 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot44 left the game[0m
+[04:13:46 INFO]: Bot391 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot391 left the game[0m
+[04:13:46 INFO]: Bot158 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot158 left the game[0m
+[04:13:46 INFO]: Bot205 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot205 left the game[0m
+[04:13:46 INFO]: Bot197 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot197 left the game[0m
+[04:13:46 INFO]: Bot301 lost connection: Timed out
+[04:13:46 INFO]: System chat: [38;2;255;255;85mBot301 left the game[0m
+[04:13:47 INFO]: Bot194 lost connection: Timed out
+[04:13:47 INFO]: System chat: [38;2;255;255;85mBot194 left the game[0m
+[04:13:47 INFO]: Bot81 lost connection: Timed out
+[04:13:47 INFO]: System chat: [38;2;255;255;85mBot81 left the game[0m
+[04:13:47 INFO]: Bot5 lost connection: Timed out
+[04:13:47 INFO]: System chat: [38;2;255;255;85mBot5 left the game[0m
+[04:13:47 INFO]: Bot53 lost connection: Timed out
+[04:13:47 INFO]: System chat: [38;2;255;255;85mBot53 left the game[0m
+[04:13:47 INFO]: Bot210 lost connection: Timed out
+[04:13:47 INFO]: System chat: [38;2;255;255;85mBot210 left the game[0m
+[04:13:47 INFO]: Bot108 lost connection: Timed out
+[04:13:47 INFO]: System chat: [38;2;255;255;85mBot108 left the game[0m
+[04:13:48 INFO]: Bot320 lost connection: Timed out
+[04:13:48 INFO]: System chat: [38;2;255;255;85mBot320 left the game[0m
+[04:13:48 INFO]: Bot74 lost connection: Timed out
+[04:13:48 INFO]: System chat: [38;2;255;255;85mBot74 left the game[0m
+[04:13:48 INFO]: Bot8 lost connection: Timed out
+[04:13:48 INFO]: System chat: [38;2;255;255;85mBot8 left the game[0m
+[04:13:48 INFO]: Bot25 lost connection: Timed out
+[04:13:48 INFO]: System chat: [38;2;255;255;85mBot25 left the game[0m
+[04:13:48 INFO]: Bot291 lost connection: Timed out
+[04:13:48 INFO]: System chat: [38;2;255;255;85mBot291 left the game[0m
+[04:13:48 INFO]: Bot156 lost connection: Timed out
+[04:13:48 INFO]: System chat: [38;2;255;255;85mBot156 left the game[0m
+[04:13:49 INFO]: Bot220 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot220 left the game[0m
+[04:13:49 INFO]: Bot160 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot160 left the game[0m
+[04:13:49 INFO]: Bot170 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot170 left the game[0m
+[04:13:49 INFO]: Bot235 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot235 left the game[0m
+[04:13:49 INFO]: Bot232 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot232 left the game[0m
+[04:13:49 INFO]: Bot196 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot196 left the game[0m
+[04:13:49 INFO]: Bot224 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot224 left the game[0m
+[04:13:49 INFO]: Bot281 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot281 left the game[0m
+[04:13:49 INFO]: Bot387 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot387 left the game[0m
+[04:13:49 INFO]: Bot165 lost connection: Timed out
+[04:13:49 INFO]: System chat: [38;2;255;255;85mBot165 left the game[0m
+[04:13:50 INFO]: Bot68 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot68 left the game[0m
+[04:13:50 INFO]: Bot280 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot280 left the game[0m
+[04:13:50 INFO]: Bot345 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot345 left the game[0m
+[04:13:50 INFO]: Bot188 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot188 left the game[0m
+[04:13:50 INFO]: Bot290 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot290 left the game[0m
+[04:13:50 INFO]: Bot396 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot396 left the game[0m
+[04:13:50 INFO]: Bot382 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot382 left the game[0m
+[04:13:50 INFO]: Bot27 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot27 left the game[0m
+[04:13:50 INFO]: Bot29 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot29 left the game[0m
+[04:13:50 INFO]: Bot174 lost connection: Timed out
+[04:13:50 INFO]: System chat: [38;2;255;255;85mBot174 left the game[0m
+[04:13:51 INFO]: Bot141 lost connection: Timed out
+[04:13:51 INFO]: System chat: [38;2;255;255;85mBot141 left the game[0m
+[04:13:51 INFO]: Bot353 lost connection: Timed out
+[04:13:51 INFO]: System chat: [38;2;255;255;85mBot353 left the game[0m
+[04:13:51 INFO]: Bot40 lost connection: Timed out
+[04:13:51 INFO]: System chat: [38;2;255;255;85mBot40 left the game[0m
+[04:13:51 INFO]: Bot181 lost connection: Timed out
+[04:13:51 INFO]: System chat: [38;2;255;255;85mBot181 left the game[0m
+[04:13:51 INFO]: Bot398 lost connection: Timed out
+[04:13:51 INFO]: System chat: [38;2;255;255;85mBot398 left the game[0m
+[04:13:51 INFO]: Bot334 lost connection: Timed out
+[04:13:51 INFO]: System chat: [38;2;255;255;85mBot334 left the game[0m
+[04:13:52 INFO]: Bot126 lost connection: Timed out
+[04:13:52 INFO]: System chat: [38;2;255;255;85mBot126 left the game[0m
+[04:13:52 INFO]: Bot86 lost connection: Timed out
+[04:13:52 INFO]: System chat: [38;2;255;255;85mBot86 left the game[0m
+[04:13:52 INFO]: Bot83 lost connection: Timed out
+[04:13:52 INFO]: System chat: [38;2;255;255;85mBot83 left the game[0m
+[04:13:52 INFO]: Bot340 lost connection: Timed out
+[04:13:52 INFO]: System chat: [38;2;255;255;85mBot340 left the game[0m
+[04:13:52 INFO]: Bot122 lost connection: Timed out
+[04:13:52 INFO]: System chat: [38;2;255;255;85mBot122 left the game[0m
+[04:13:53 INFO]: Bot176 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot176 left the game[0m
+[04:13:53 INFO]: Bot289 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot289 left the game[0m
+[04:13:53 INFO]: Bot373 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot373 left the game[0m
+[04:13:53 INFO]: Bot278 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot278 left the game[0m
+[04:13:53 INFO]: Bot304 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot304 left the game[0m
+[04:13:53 INFO]: Bot372 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot372 left the game[0m
+[04:13:53 INFO]: Bot348 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot348 left the game[0m
+[04:13:53 INFO]: Bot384 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot384 left the game[0m
+[04:13:53 INFO]: Bot335 lost connection: Timed out
+[04:13:53 INFO]: System chat: [38;2;255;255;85mBot335 left the game[0m
+[04:13:54 INFO]: Bot380 lost connection: Timed out
+[04:13:54 INFO]: System chat: [38;2;255;255;85mBot380 left the game[0m
+[04:13:54 INFO]: Bot397 lost connection: Timed out
+[04:13:54 INFO]: System chat: [38;2;255;255;85mBot397 left the game[0m
+[04:17:41 INFO]: [RegionShutdownThread] Awaiting scheduler termination for 60s...
+[04:17:41 INFO]: [RegionShutdownThread] Scheduler halted
+[04:17:41 INFO]: Stopping server
+[04:17:41 INFO]: [RegionShutdownThread] Halting chunk systems...
+[04:17:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk system to halt for world 'minecraft:overworld'
+[04:17:41 INFO]: [ChunkHolderManager] Halted chunk system for world 'minecraft:overworld'
+[04:17:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk system to halt for world 'minecraft:the_nether'
+[04:17:41 INFO]: [ChunkHolderManager] Halted chunk system for world 'minecraft:the_nether'
+[04:17:41 INFO]: [ChunkHolderManager] Waiting 60s for chunk system to halt for world 'minecraft:the_end'
+[04:17:41 INFO]: [ChunkHolderManager] Halted chunk system for world 'minecraft:the_end'
+[04:17:41 INFO]: [RegionShutdownThread] Halted chunk systems
+[04:17:41 INFO]: [RegionShutdownThread] Finishing pending teleports...
+[04:17:41 INFO]: [RegionShutdownThread] Finished pending teleports
+[04:17:41 INFO]: [RegionShutdownThread] Saving all worlds
+[04:17:41 INFO]: [RegionShutdownThread] Saving world data for world 'minecraft:overworld'
+[04:17:41 INFO]: [RegionShutdownThread] Closing player inventories...
+[04:17:41 INFO]: [RegionShutdownThread] Closed player inventories
+[04:17:41 INFO]: [RegionShutdownThread] Saving chunks...
+[04:17:41 INFO]: [RegionShutdownThread] Saved chunks
+[04:17:41 INFO]: [RegionShutdownThread] Saving level data...
+[04:17:41 INFO]: [RegionShutdownThread] Saved level data
+[04:17:41 INFO]: [RegionShutdownThread] Saved world data for world 'minecraft:overworld'
+[04:17:41 INFO]: [RegionShutdownThread] Saving world data for world 'minecraft:the_nether'
+[04:17:41 INFO]: [RegionShutdownThread] Closing player inventories...
+[04:17:41 INFO]: [RegionShutdownThread] Closed player inventories
+[04:17:41 INFO]: [RegionShutdownThread] Saving chunks...
+[04:17:41 INFO]: [RegionShutdownThread] Saved chunks
+[04:17:41 INFO]: [RegionShutdownThread] Saving level data...
+[04:17:41 INFO]: [RegionShutdownThread] Saved level data
+[04:17:41 INFO]: [RegionShutdownThread] Saved world data for world 'minecraft:the_nether'
+[04:17:41 INFO]: [RegionShutdownThread] Saving world data for world 'minecraft:the_end'
+[04:17:41 INFO]: [RegionShutdownThread] Closing player inventories...
+[04:17:41 INFO]: [RegionShutdownThread] Closed player inventories
+[04:17:41 INFO]: [RegionShutdownThread] Saving chunks...
+[04:17:41 INFO]: [RegionShutdownThread] Saved chunks
+[04:17:41 INFO]: [RegionShutdownThread] Saving level data...
+[04:17:41 INFO]: [RegionShutdownThread] Saved level data
+[04:17:41 INFO]: [RegionShutdownThread] Saved world data for world 'minecraft:the_end'
+[04:17:41 INFO]: [RegionShutdownThread] Saved all worlds
+[04:17:41 INFO]: [RegionShutdownThread] Saving global world data...
+[04:17:41 INFO]: [RegionShutdownThread] Saved global world data.
+[04:17:41 INFO]: [RegionShutdownThread] Saving all player data...
+[04:17:41 INFO]: [RegionShutdownThread] Saved all player data
+[04:17:41 INFO]: Waiting for all RegionFile I/O tasks to complete...
+[04:17:41 INFO]: All RegionFile I/O tasks to complete
+[04:17:41 INFO]: [MoonriseCommon] Awaiting termination of worker pool for up to 60s...
+[04:17:41 INFO]: [MoonriseCommon] Awaiting termination of I/O pool for up to 60s...

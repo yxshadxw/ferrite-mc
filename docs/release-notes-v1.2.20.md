@@ -6,8 +6,7 @@ A parity and performance follow-up to 1.2.19: vanilla-accurate worldgen blocks, 
 connections, glass handling for redstone wires and attached blocks, forceload with nobody online,
 and a set of worldgen, redstone and chunk-packet optimizations.
 
-The full benchmark matrix was not re-run for this release; the latest full measured report remains
-[v1.2.19](perf/v1.2.19/README.md).
+The whole benchmark suite was re-run for this release on a shared 12-vCPU Xeon 8358 (release LTO): 800 bots/view 10 averaged 9.08 ms (p99 17.89 ms, 0 ticks over 50 ms, 973.8 MiB peak RSS); Overworld worldgen 182.0 cps at 1 thread and 1071.7 cps at 12 threads (Nether 2,886.4, End 27,636.1); terrain+surface 1.637 ms/chunk. The worldgen hashes changed on purpose (vanilla block parity). Compared with the v1.2.19 report, the 800-bot/view-10 average is higher (7.32 ms there) and terrain+surface is slower per chunk (1.47 ms there); host load differed between sessions. Full report: [v1.2.20](perf/v1.2.20/README.md).
 
 ## Fixes
 

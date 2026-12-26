@@ -1,0 +1,11 @@
+server=ferrite
+bots=400
+status=ok
+boot_s=1.02
+wall_s=42.03
+ticks_before=16
+ticks_after=2497
+clk_tck=100
+rss_ready_kb=63804
+rss_peak_kb=926188
+exit_code=0

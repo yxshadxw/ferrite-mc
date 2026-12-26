@@ -1,12 +1,8 @@
-> **Latest full report: [`v1.2.19/README.md`](v1.2.19/README.md) (2026-12-21).** All v1.2.19
-> bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix
-> (800/view 10: 7.32 ms avg / 11.73 ms p99, 867.7 MiB peak RSS; 1,000/view 2: 4.33 ms / 8.92 ms / 885 MiB; join p99 9.6 / 7.2 ms),
-> Overworld worldgen 99.9 cps at 1T and 611.7 cps at 12T (Nether 872.5, End 3,920.2 cps),
-> terrain median 1.470 ms/ch (5 runs, hash `7f1092f91dd440a0`), plus same-host external
-> comparison against Paper 26.3, Folia 26.3, Purpur 26.3 and Leaf 26.3 at 100 and 400 bots.
-> Charts, raw logs and `metrics.json` are in this folder.
+> **Latest full report: [`v1.2.20/README.md`](v1.2.20/README.md) (2026-12-26).** All v1.2.20
+> bot, worldgen, terrain and comparison measurements were freshly rerun: 13-scenario matrix (800/view 10: 9.08 ms avg / 17.89 ms p99, 973.8 MiB peak RSS; 1,000/view 2: 4.71 ms / 9.95 ms / 829 MiB; join p99 9.3 ms and 7.5 ms), worldgen 1–12T & dimensions (182.0 → 1071.7 cps; Nether 2,886.4, End 27,636.1), terrain 1.637 ms/ch median (5 runs), same-host external comparison vs Paper/Folia/Purpur/Leaf at 100/400 bots, charts, raw logs and `metrics.json`.
+> Terrain hash `33a9ff429848d85d` and `worldgen_hash` md5 `d6066ba9b363437855e3f96cc4832be3` changed on purpose (vanilla block parity).
 >
-> **Archives (reference links only):** [`v1.2.18`](v1.2.18/README.md),
+> **Archives (reference links only):** [`v1.2.19`](v1.2.19/README.md), [`v1.2.18`](v1.2.18/README.md),
 > [`v1.2.17`](v1.2.17/README.md), [`v1.2.16`](v1.2.16/README.md),
 > [`v1.2.15`](v1.2.15/README.md),
 > [`v1.2.14`](v1.2.14/README.md), [`v1.2.13`](v1.2.13/README.md), [`v1.2.12`](v1.2.12/README.md),
@@ -16,7 +12,7 @@
 > [locator-bar A/B](2026-12-07/README.md), [`2026-12-06`](2026-12-06/README.md),
 > [`2026-12-06-extreme`](2026-12-06-extreme/README.md) and the
 > [2026-12-01 five-way snapshot](2026-12-01/README.md). The old command examples and tables below
-> are kept as historical archive material and are not current v1.2.19 results.
+> are kept as historical archive material and are not current v1.2.20 results.
 
 Machine: Linux 7.0 x86_64, Intel Xeon Platinum 8358 (12 logical CPUs), 62 GiB RAM.
 Server and bots share one process (`examples/bots.rs`), so CPU and RSS include the 800 bot
