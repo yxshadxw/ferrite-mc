@@ -3568,6 +3568,10 @@ pub fn check_despawn_with_nearest_sqr(
     if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
         return false;
     }
+    // `Level.getNearestPlayer` finds nobody in a world without players, and the mob stays.
+    if nearest == f64::INFINITY {
+        return false;
+    }
     let no_despawn = NO_DESPAWN_DISTANCE * NO_DESPAWN_DISTANCE;
     let despawn = crate::natural::category_of(mob.kind)
         .map_or(DESPAWN_DISTANCE, crate::natural::Category::despawn_distance);

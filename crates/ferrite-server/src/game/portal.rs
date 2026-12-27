@@ -209,6 +209,24 @@ fn frame(
     Some((min, size, axis))
 }
 
+/// `PortalShape.isComplete` around the portal block at `pos`: a whole frame, filled with portal.
+pub fn is_complete(world: &impl PortalWorld, pos: [i32; 3], axis: &str) -> bool {
+    let axis = if axis == "z" { Axis::Z } else { Axis::X };
+    let (dx, dz) = match axis {
+        Axis::X => (1, 0),
+        Axis::Z => (0, 1),
+    };
+    frame(world, pos, axis).is_some_and(|(min, size, _)| {
+        (0..size[0]).all(|along| {
+            (0..size[1]).all(|up| {
+                world
+                    .block(min[0] + dx * along, min[1] + up, min[2] + dz * along)
+                    .is_some_and(is_portal)
+            })
+        })
+    })
+}
+
 /// Vanilla `PortalShape.findEmptyPortalShape`: recognises the frame next to `air` and
 /// returns every interior block that should become a portal block.
 pub fn frame_blocks(world: &impl PortalWorld, air: [i32; 3]) -> Option<Vec<([i32; 3], u16)>> {

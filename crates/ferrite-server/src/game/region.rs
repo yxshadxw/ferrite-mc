@@ -10476,23 +10476,47 @@ impl Region {
                     }
                     Some(u32::from(air))
                 }
+                super::block_ticks::BlockTick::CoralDeath => {
+                    let world = super::fluid::RegionFluidWorld::new(
+                        source,
+                        &self.held_chunks,
+                        &ctx.tracking,
+                    );
+                    super::neighbors::dies_dry(state, pos, &world).map(u32::from)
+                }
                 super::block_ticks::BlockTick::Unsupported => {
-                    let falls = super::neighbors::breaks_by_tick(state) && {
+                    let falls = state != 0 && {
                         let world = super::fluid::RegionFluidWorld::new(
                             source,
                             &self.held_chunks,
                             &ctx.tracking,
                         );
-                        !super::neighbors::can_survive(state, pos, &world)
+                        !super::neighbors::survives_where_set(state, pos, &world)
                     };
                     if !falls {
                         continue;
                     }
-                    self.block_break_effect(ctx, pos, state);
-                    self.spawn_block_drops(source, pos, state);
-                    let wet = super::blocks::property(state, "waterlogged") == Some("true");
-                    let left = if wet { "water" } else { "air" };
-                    ferrite_data::blocks::default_state(left).map(u32::from)
+                    match ferrite_data::blocks::state(state).map(|(name, _)| name) {
+                        Some("minecraft:bubble_column") => {}
+                        // `ScaffoldingBlock.tick`: it drops only when it stood before.
+                        Some("minecraft:scaffolding")
+                            if super::blocks::property(state, "distance") == Some("7") =>
+                        {
+                            self.entities.insert(ferrite_entity::falling::new_falling(
+                                ferrite_math::Vec3::new(
+                                    f64::from(pos[0]) + 0.5,
+                                    f64::from(pos[1]),
+                                    f64::from(pos[2]) + 0.5,
+                                ),
+                                state,
+                            ));
+                        }
+                        _ => {
+                            self.block_break_effect(ctx, pos, state);
+                            self.spawn_block_drops(source, pos, state);
+                        }
+                    }
+                    Some(u32::from(super::neighbors::left_behind(state, 0)))
                 }
             };
             let Some(next) = next else {
@@ -11050,7 +11074,7 @@ impl Region {
         for change in changes {
             let pos = ferrite_protocol::types::BlockPos::unpack(change.location);
             let at = [pos.x, pos.y, pos.z];
-            self.updates.block_changed(at);
+            self.updates.block_placed(at);
             if u16::try_from(change.state).is_ok_and(super::golem::is_trigger_state) {
                 self.command_pumpkins.push(at);
             }
@@ -11584,9 +11608,11 @@ impl Region {
         if has_remote_players {
             let tracking = ctx.tracking.lock().unwrap();
             let positions = ctx.positions.lock().unwrap();
+            let spectators = super::targeting::spectators();
             targets.reserve(positions.len());
             for (&uuid, pos) in positions.iter() {
                 if !self.players.contains_key(&uuid)
+                    && !spectators.contains(&uuid)
                     && tracking
                         .get(&uuid)
                         .is_some_and(|(world, _, _)| *world == ctx.world_id)
@@ -11603,7 +11629,8 @@ impl Region {
         for p in self.players.values() {
             has_local_untargetable |= matches!(p.gamemode, 1 | 3);
             any_leads_mob |= p.leads_mob;
-            if p.dimension == ctx.dimension {
+            // Mobs neither look at a spectator nor stay loaded for one (`NO_SPECTATORS`).
+            if p.dimension == ctx.dimension && p.gamemode != 3 {
                 targets.push(ai::Target {
                     uuid: p.uuid,
                     pos: ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]),
@@ -21483,9 +21510,14 @@ impl Region {
                 .with_signals(&ctx.signals);
         let before = removed.len();
         self.updates.apply(&mut world, removed);
-        for pos in self.updates.take_deferred() {
+        for (pos, ticks) in self.updates.take_deferred() {
             self.block_ticks
-                .schedule(pos, super::block_ticks::BlockTick::Unsupported, 1);
+                .schedule(pos, super::block_ticks::BlockTick::Unsupported, ticks);
+        }
+        for pos in self.updates.take_dry() {
+            let delay = 60 + self.rng.next_int(40) as u32;
+            self.block_ticks
+                .schedule(pos, super::block_ticks::BlockTick::CoralDeath, delay);
         }
         // `Block.updateOrDestroy`: a block that lost its support breaks for everyone to see.
         for &(at, state) in &removed[before..] {
@@ -27102,6 +27134,7 @@ impl Region {
                 let delay = match kind {
                     super::block_ticks::BlockTick::ComposterReady => 20,
                     super::block_ticks::BlockTick::Unsupported => 1,
+                    super::block_ticks::BlockTick::CoralDeath => 60 + self.rng.next_int(40) as u32,
                     super::block_ticks::BlockTick::FrogspawnHatch => {
                         // Vanilla `Mth.nextInt(random, 3600, 12000)` is inclusive.
                         3600 + self.rng.next_int(8401) as u32
@@ -31265,6 +31298,10 @@ mod tests {
             region.tick_mobs(&ctx, &blocks);
             assert!(!region.entities.flags(zombie).unwrap().has(Flags::REMOVED));
         }
+        // `Mob.checkDespawn` compares with the nearest player: with nobody in the world it stays.
+        ctx.positions.lock().unwrap().remove(&player);
+        region.tick_mobs(&ctx, &blocks);
+        assert!(!region.entities.flags(zombie).unwrap().has(Flags::REMOVED));
         // Only a player beyond 128 blocks lets it despawn.
         ctx.positions
             .lock()
@@ -40332,6 +40369,7 @@ mod sapling_growth_tests {
         generator::TreeContext,
     };
     use ferrite_protocol::Decode;
+    use ferrite_protocol::packets::play::SectionBlocksUpdate;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn random_options() -> super::super::random_tick::RandomTickOptions {
@@ -41096,6 +41134,13 @@ mod sapling_growth_tests {
                 {
                     let pos = ferrite_protocol::types::BlockPos::unpack(update.location);
                     updated_positions.push([pos.x, pos.y, pos.z]);
+                }
+                let mut slice = bytes;
+                if let Ok(id) = VarInt::decode(&mut slice)
+                    && id.0 == SectionBlocksUpdate::ID
+                    && let Ok(update) = SectionBlocksUpdate::decode(&mut slice)
+                {
+                    updated_positions.extend(update.changes().map(|(at, _)| at));
                 }
             }
         }

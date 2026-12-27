@@ -53,6 +53,8 @@ impl<T: Default + Clone> Table<T> {
 }
 
 static UNTARGETABLE: Table<FxSet<Uuid>> = Table::new();
+/// Spectators, whom no mob notices at all (`EntitySelector.NO_SPECTATORS`).
+static SPECTATORS: Table<FxSet<Uuid>> = Table::new();
 /// Where each player looks, for endermen in other regions (see [`publish_gazes`]).
 static GAZES: Table<FxMap<Uuid, Gaze>> = Table::new();
 /// Per-player health, effect flags, velocity, and golden armor state for cross-region mobs.
@@ -68,15 +70,28 @@ pub fn is_untargetable_mode(gamemode: i32) -> bool {
 }
 
 /// Batches one region's players behind a single lock.
-pub fn publish_many(players: impl IntoIterator<Item = (Uuid, i32)>) {
-    UNTARGETABLE.update(
+pub fn publish_many(players: impl IntoIterator<Item = (Uuid, i32)> + Clone) {
+    publish_set(
+        &UNTARGETABLE,
+        players
+            .clone()
+            .into_iter()
+            .map(|(player, gamemode)| (player, is_untargetable_mode(gamemode))),
+    );
+    publish_set(
+        &SPECTATORS,
+        players
+            .into_iter()
+            .map(|(player, gamemode)| (player, gamemode == 3)),
+    );
+}
+
+/// Puts each player in or out of `table`.
+fn publish_set(table: &Table<FxSet<Uuid>>, players: impl Iterator<Item = (Uuid, bool)>) {
+    table.update(
         |set| {
             let changes: Vec<(Uuid, bool)> = players
-                .into_iter()
-                .filter_map(|(player, gamemode)| {
-                    let want = is_untargetable_mode(gamemode);
-                    (set.contains(&player) != want).then_some((player, want))
-                })
+                .filter(|(player, want)| set.contains(player) != *want)
                 .collect();
             (!changes.is_empty()).then_some(changes)
         },
@@ -99,12 +114,8 @@ pub fn publish(player: Uuid, gamemode: i32) {
 
 /// A player left the server.
 pub fn forget(player: Uuid) {
-    UNTARGETABLE.update(
-        |set| set.contains(&player).then_some(()),
-        |set, ()| {
-            set.remove(&player);
-        },
-    );
+    publish_set(&UNTARGETABLE, [(player, false)].into_iter());
+    publish_set(&SPECTATORS, [(player, false)].into_iter());
     GAZES.update(
         |map| map.contains_key(&player).then_some(()),
         |map, ()| {
@@ -177,6 +188,12 @@ pub fn untargetable() -> Arc<FxSet<Uuid>> {
     UNTARGETABLE.load().unwrap_or_else(|| empty(&EMPTY))
 }
 
+/// The players in spectator mode right now.
+pub fn spectators() -> Arc<FxSet<Uuid>> {
+    static EMPTY: OnceLock<Arc<FxSet<Uuid>>> = OnceLock::new();
+    SPECTATORS.load().unwrap_or_else(|| empty(&EMPTY))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,10 +213,12 @@ mod tests {
         let set = untargetable();
         assert!(!set.contains(&survival) && !set.contains(&adventure));
         assert!(set.contains(&creative) && set.contains(&spectator));
+        assert!(spectators().contains(&spectator) && !spectators().contains(&creative));
         publish(creative, 0);
         forget(spectator);
         let set = untargetable();
         assert!(!set.contains(&creative) && !set.contains(&spectator));
+        assert!(!spectators().contains(&spectator));
         for u in [survival, creative, adventure] {
             forget(u);
         }

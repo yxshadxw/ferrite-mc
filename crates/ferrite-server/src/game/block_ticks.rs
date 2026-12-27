@@ -19,6 +19,8 @@ pub(super) enum BlockTick {
     FrogspawnHatch,
     /// `SugarCaneBlock.tick` and the like: a plant without its support breaks.
     Unsupported,
+    /// `CoralBlock.tick`: a coral without water dies.
+    CoralDeath,
 }
 
 #[derive(Debug, Default)]

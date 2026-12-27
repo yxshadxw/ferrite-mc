@@ -318,6 +318,7 @@ impl Gravity {
 mod tests {
     use super::*;
     use ferrite_entity::EntityStore;
+    use ferrite_protocol::{Decode, Packet, VarInt, packets::play::SectionBlocksUpdate};
     use std::collections::HashMap;
 
     fn state(name: &str) -> u16 {
@@ -395,7 +396,14 @@ mod tests {
         let Some(Outbound::Batch(packets)) = rx.try_recv() else {
             panic!("the viewer gets the three updates as one batch");
         };
-        assert_eq!(packets.len(), 3);
+        assert_eq!(packets.len(), 1, "one section packet");
+        let mut bytes = packets[0].as_ref();
+        assert_eq!(
+            VarInt::decode(&mut bytes).unwrap().0,
+            SectionBlocksUpdate::ID
+        );
+        let update = SectionBlocksUpdate::decode(&mut bytes).unwrap();
+        assert_eq!(update.changes().count(), 3);
         assert!(rx.try_recv().is_none(), "one message per viewer");
     }
 

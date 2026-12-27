@@ -768,6 +768,51 @@ fn held_survives(name: &str, state: u16, pos: [i32; 3], world: &impl BlockWorld)
     }
 }
 
+/// The world for code that looks at a portal frame without lighting it.
+struct Still<'a, W>(&'a W);
+
+impl<W: BlockWorld> super::portal::PortalWorld for Still<'_, W> {
+    fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.0.block(x, y, z)
+    }
+    fn set_block(&self, _x: i32, _y: i32, _z: i32, _state: u16) -> bool {
+        false
+    }
+}
+
+/// The dead block a living coral turns into when no water touches it
+/// (`CoralBlock.scanForWater`, `BaseCoralPlantTypeBlock.scanForWater`).
+pub fn dies_dry(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> Option<u16> {
+    let name = block_name(state)?;
+    if !name.contains("coral") || name.starts_with("dead_") {
+        return None;
+    }
+    let is_block = name.ends_with("_block");
+    let wet = !is_block && property(state, "waterlogged") == Some("true")
+        || SHAPE_ORDER.iter().any(|&side| {
+            neighbor(world, pos, side).is_none_or(|beside| {
+                matches!(
+                    ferrite_data::block_props::get(beside).fluid,
+                    Some((
+                        ferrite_data::block_props::FluidKind::Water
+                            | ferrite_data::block_props::FluidKind::FlowingWater,
+                        ..
+                    ))
+                )
+            })
+        });
+    if wet {
+        return None;
+    }
+    let dead = format!("dead_{name}");
+    if is_block {
+        return ferrite_data::blocks::default_state(&dead);
+    }
+    let mut props = vec![("waterlogged", "false")];
+    props.extend(property(state, "facing").map(|facing| ("facing", facing)));
+    ferrite_data::blocks::state_id(&dead, &props)
+}
+
 /// `ScaffoldingBlock.getDistance`: how far the nearest ground is along the scaffolding.
 fn scaffolding_distance(pos: [i32; 3], world: &impl BlockWorld) -> u8 {
     let reach = |state: u16| {
@@ -815,6 +860,26 @@ fn live_shape(
             .any(|&side| property(state, direction_key(side)) == Some("true"))
     {
         return AIR;
+    }
+    // `FireBlock.updateShape`, `SoulFireBlock.updateShape`.
+    if matches!(name, "fire" | "soul_fire") && !survives_where_set(state, pos, world) {
+        return AIR;
+    }
+    // `NetherPortalBlock.updateShape`: a portal goes out with its frame.
+    if name == "nether_portal" {
+        let axis = property(state, "axis").unwrap_or("x");
+        let across = match toward {
+            Direction::Up | Direction::Down => false,
+            Direction::East | Direction::West => axis != "x",
+            Direction::North | Direction::South => axis != "z",
+        };
+        if !across
+            && block_name(neighbor_state) != Some(name)
+            && !super::portal::is_complete(&Still(world), pos, axis)
+        {
+            return AIR;
+        }
+        return state;
     }
     // Crops keep their light here, mushrooms their shade.
     let bright = tagged("crops", name) || name == "pitcher_crop" || name == "torchflower_crop";
@@ -1684,8 +1749,12 @@ pub struct Updates {
     /// `(origin, remote)`: a remote origin was changed by another region, so its unowned
     /// neighbours are not forwarded again.
     queue: VecDeque<([i32; 3], bool)>,
-    /// Blocks whose `updateShape` only schedules a tick: they break one tick later.
-    deferred: Vec<[i32; 3]>,
+    /// Blocks whose `updateShape` only schedules a tick, and the delay of that tick.
+    deferred: Vec<([i32; 3], u32)>,
+    /// Blocks a command set, which take the shape their neighbours ask for.
+    placed: Vec<[i32; 3]>,
+    /// Living corals that no water touches.
+    dry: Vec<[i32; 3]>,
 }
 
 /// The blocks that lose their support in a scheduled tick (`scheduleTick(pos, this, 1)`), not in
@@ -1711,15 +1780,112 @@ pub fn breaks_by_tick(state: u16) -> bool {
     })
 }
 
+/// `canSurvive` of a freshly set block: [`can_survive`] plus the blocks other systems look after
+/// once they stand.
+pub fn survives_where_set(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
+    let below = neighbor(world, pos, Direction::Down);
+    let below_in =
+        |tag| below.is_none_or(|state| block_name(state).is_some_and(|b| tagged(tag, b)));
+    match block_name(state) {
+        Some("fire") => {
+            below.is_none_or(|below| sturdy(below, Direction::Up))
+                || SHAPE_ORDER.iter().any(|&side| {
+                    neighbor(world, pos, side)
+                        .is_some_and(|beside| super::fire::flammable(beside).is_some())
+                })
+        }
+        Some("soul_fire") => below_in("soul_fire_base_blocks"),
+        Some("bubble_column") => {
+            below.and_then(block_name) == Some("bubble_column")
+                || below_in("enables_bubble_column_push_up")
+                || below_in("enables_bubble_column_drag_down")
+        }
+        _ => can_survive(state, pos, world),
+    }
+}
+
+/// `FluidState.createLegacyBlock`: what is left where `state` broke.
+pub fn left_behind(state: u16, air: u16) -> u16 {
+    let wet = property(state, "waterlogged") == Some("true")
+        || matches!(
+            block_name(state),
+            Some("kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column")
+        );
+    if wet {
+        ferrite_data::blocks::default_state("water").unwrap_or(air)
+    } else {
+        air
+    }
+}
+
+/// What `onPlace` does to a block that was set where it has no support.
+enum Unsupported {
+    /// It stays until something next to it changes.
+    Stays,
+    Breaks,
+    /// It breaks in a scheduled tick.
+    Later(u32),
+}
+
+/// `BaseFireBlock.onPlace`, `BaseRailBlock.onPlace`, `RedstoneWireBlock.onPlace` and the ticks
+/// that `updateFromNeighbourShapes` schedules for a freshly set block.
+fn unsupported_when_placed(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> Unsupported {
+    let Some(name) = block_name(state) else {
+        return Unsupported::Stays;
+    };
+    match name {
+        "fire" | "soul_fire" | "powered_rail" | "detector_rail" | "activator_rail"
+        | "redstone_wire" => Unsupported::Breaks,
+        "bubble_column" => Unsupported::Later(5),
+        "scaffolding" => Unsupported::Later(1),
+        _ if is_speleothem(name) => {
+            Unsupported::Later(if property(state, "vertical_direction") == Some("up") {
+                1
+            } else {
+                2
+            })
+        }
+        _ if breaks_by_tick(state) => Unsupported::Later(1),
+        // The water in it flows out, and that change makes it look for its support.
+        "kelp" | "kelp_plant" => Unsupported::Later(5),
+        _ if name.contains("coral") && property(state, "waterlogged") == Some("true") => {
+            let open = held_side(name, state)
+                .and_then(|side| neighbor(world, pos, side))
+                .is_some_and(|beside| ferrite_data::block_props::get(beside).is_air);
+            if open {
+                Unsupported::Later(5)
+            } else {
+                Unsupported::Stays
+            }
+        }
+        _ => Unsupported::Stays,
+    }
+}
+
 impl Updates {
-    /// The blocks to break in the next tick, if they still lack their support then.
-    pub fn take_deferred(&mut self) -> Vec<[i32; 3]> {
+    /// The blocks to break in a coming tick, if they still lack their support then, and how
+    /// many ticks that is away.
+    pub fn take_deferred(&mut self) -> Vec<([i32; 3], u32)> {
         std::mem::take(&mut self.deferred)
+    }
+
+    /// The corals that begin to die (`tryScheduleDieTick`).
+    pub fn take_dry(&mut self) -> Vec<[i32; 3]> {
+        std::mem::take(&mut self.dry)
+    }
+
+    /// `Block.updateFromNeighbourShapes` for a block that `/setblock` and the like put at `pos`.
+    pub fn block_placed(&mut self, pos: [i32; 3]) {
+        self.placed.push(pos);
+        self.block_changed(pos);
     }
 
     /// Whether any block changes are waiting to be flushed.
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
+            && self.placed.is_empty()
+            && self.deferred.is_empty()
+            && self.dry.is_empty()
     }
 
     /// Queues the block at `pos` as changed (vanilla `Level.markAndNotifyBlock`).
@@ -1739,6 +1905,25 @@ impl Updates {
     pub fn apply(&mut self, world: &mut impl NeighborWorld, removed: &mut Vec<([i32; 3], u16)>) {
         let air = ferrite_data::blocks::default_state("air").expect("vanilla has an air state");
         let mut budget = UPDATE_LIMIT;
+        for pos in std::mem::take(&mut self.placed) {
+            let Some(before) = world
+                .owns(pos[0], pos[2])
+                .then(|| world.block(pos[0], pos[1], pos[2]))
+                .flatten()
+            else {
+                continue;
+            };
+            let mut state = before;
+            for toward in SHAPE_ORDER {
+                if let Some(beside) = neighbor(world, pos, toward) {
+                    state = live_shape(state, toward, beside, pos, world);
+                }
+            }
+            // One that would break stays as it was set.
+            if state != air && state != before {
+                world.set_block(pos[0], pos[1], pos[2], state);
+            }
+        }
         while let Some((pos, remote)) = self.queue.pop_front() {
             if budget == 0 {
                 self.queue.clear();
@@ -1755,13 +1940,26 @@ impl Updates {
             {
                 world.set_block(pos[0], pos[1], pos[2], shaped);
             }
+            if world.owns(pos[0], pos[2])
+                && let Some(state) = world.block(pos[0], pos[1], pos[2])
+                && dies_dry(state, pos, world).is_some()
+            {
+                self.dry.push(pos);
+            }
             // `Block.updateFromNeighbourShapes` asks a freshly set block too.
             if world.owns(pos[0], pos[2])
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
-                && breaks_by_tick(state)
-                && !can_survive(state, pos, world)
+                && state != air
+                && !survives_where_set(state, pos, world)
             {
-                self.deferred.push(pos);
+                match unsupported_when_placed(state, pos, world) {
+                    Unsupported::Stays => {}
+                    Unsupported::Breaks => {
+                        world.set_block(pos[0], pos[1], pos[2], left_behind(state, air));
+                        removed.push((pos, state));
+                    }
+                    Unsupported::Later(ticks) => self.deferred.push((pos, ticks)),
+                }
             }
             for direction in SHAPE_ORDER {
                 let (dx, dy, dz) = direction.step();
@@ -1775,6 +1973,9 @@ impl Updates {
                 let Some(state) = world.block(target[0], target[1], target[2]) else {
                     continue;
                 };
+                if dies_dry(state, target, world).is_some() {
+                    self.dry.push(target);
+                }
                 let neighbor_state = world.block(pos[0], pos[1], pos[2]).unwrap_or(state);
                 let shaped = live_shape(state, direction.opposite(), neighbor_state, target, world);
                 if shaped == state {
@@ -1786,16 +1987,11 @@ impl Updates {
                     continue;
                 }
                 if breaks_by_tick(state) {
-                    self.deferred.push(target);
+                    self.deferred.push((target, 1));
                     continue;
                 }
                 // `Block.updateOrDestroy`: the block breaks and drops, its water stays.
-                let left = if property(state, "waterlogged") == Some("true") {
-                    ferrite_data::blocks::default_state("water").unwrap_or(air)
-                } else {
-                    air
-                };
-                world.set_block(target[0], target[1], target[2], left);
+                world.set_block(target[0], target[1], target[2], left_behind(state, air));
                 removed.push((target, state));
                 self.queue.push_back((target, false));
             }
@@ -2168,7 +2364,7 @@ mod tests {
             updates.block_changed(origin);
             updates.apply(&mut grid, &mut removed);
             assert!(removed.is_empty());
-            assert_eq!(updates.take_deferred(), [[0, 64, 0]]);
+            assert_eq!(updates.take_deferred(), [([0, 64, 0], 1)]);
         }
         // A change beside a wall torch is none of its business.
         let mut grid = Grid::new();
@@ -2178,6 +2374,113 @@ mod tests {
         updates.block_changed([0, 63, 0]);
         updates.apply(&mut grid, &mut removed);
         assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn a_portal_goes_out_when_its_frame_breaks_and_dry_corals_die() {
+        let portal = state_with("nether_portal", &[("axis", "x")]);
+        let mut grid = Grid::new();
+        for x in -1..=2 {
+            for y in 63..=67 {
+                let inside = (0..=1).contains(&x) && (64..=66).contains(&y);
+                let state = if inside { portal } else { state("obsidian") };
+                grid.set_state([x, y, 0], state);
+            }
+        }
+        let (mut updates, mut removed) = (Updates::default(), Vec::new());
+        // Something beside the frame is no reason.
+        grid.set([0, 64, 1], "stone");
+        updates.block_changed([0, 64, 1]);
+        updates.apply(&mut grid, &mut removed);
+        assert!(removed.is_empty());
+        grid.set([0, 63, 0], "air");
+        updates.block_changed([0, 63, 0]);
+        updates.apply(&mut grid, &mut removed);
+        assert_eq!(removed.len(), 6, "every portal block goes");
+
+        let mut grid = Grid::new();
+        let at = [0, 64, 0];
+        for side in SHAPE_ORDER {
+            let (dx, dy, dz) = side.step();
+            grid.set([dx, 64 + dy, dz], "stone");
+        }
+        grid.set(at, "tube_coral_block");
+        let mut updates = Updates::default();
+        updates.block_placed(at);
+        updates.apply(&mut grid, &mut Vec::new());
+        assert_eq!(updates.take_dry(), [at]);
+        assert_eq!(
+            dies_dry(state("tube_coral_block"), at, &grid),
+            Some(state("dead_tube_coral_block"))
+        );
+        grid.set([1, 64, 0], "water");
+        updates.block_changed([1, 64, 0]);
+        updates.apply(&mut grid, &mut Vec::new());
+        assert!(updates.take_dry().is_empty());
+    }
+
+    /// `Block.updateFromNeighbourShapes`: `/setblock` gives the block the shape its place asks.
+    #[test]
+    fn a_block_set_by_a_command_takes_the_shape_of_its_place() {
+        for (placed, below, becomes) in [
+            ("kelp_plant", "stone", "kelp"),
+            ("twisting_vines_plant", "stone", "twisting_vines"),
+            ("torch", "air", "torch"),
+        ] {
+            let at = [0, 64, 0];
+            let mut grid = Grid::new();
+            grid.set(at, placed);
+            grid.set([0, 63, 0], below);
+            grid.set([0, 65, 0], "air");
+            let mut updates = Updates::default();
+            updates.block_placed(at);
+            updates.apply(&mut grid, &mut Vec::new());
+            assert_eq!(block_name(grid.get(at)), Some(becomes));
+        }
+    }
+
+    /// `/setblock` can put a block where it could not stand. Most stay until something changes
+    /// beside them; these look for their support at once.
+    #[test]
+    fn some_blocks_set_without_support_break_at_once_or_in_a_tick() {
+        let wet_coral = state_with("tube_coral", &[("waterlogged", "true")]);
+        let dry_coral = state_with("tube_coral", &[("waterlogged", "false")]);
+        for (placed, breaks, later) in [
+            (state("torch"), false, None),
+            (state("rail"), false, None),
+            (state("powered_rail"), true, None),
+            (state("redstone_wire"), true, None),
+            (state("fire"), true, None),
+            (state("soul_fire"), true, None),
+            (state("scaffolding"), false, Some(1)),
+            (state("pointed_dripstone"), false, Some(1)),
+            (state("sugar_cane"), false, Some(1)),
+            (state("bubble_column"), false, Some(5)),
+            (state("kelp"), false, Some(5)),
+            (wet_coral, false, Some(5)),
+            (dry_coral, false, None),
+        ] {
+            let at = [0, 64, 0];
+            let mut grid = Grid::new();
+            grid.set_state(at, placed);
+            for side in SHAPE_ORDER {
+                let (dx, dy, dz) = side.step();
+                grid.set([dx, 64 + dy, dz], "air");
+            }
+            let (mut updates, mut removed) = (Updates::default(), Vec::new());
+            updates.block_changed(at);
+            updates.apply(&mut grid, &mut removed);
+            let what = block_name(placed);
+            assert_eq!(!removed.is_empty(), breaks, "{what:?}");
+            assert_eq!(
+                updates.take_deferred(),
+                later
+                    .map(|ticks| (at, ticks))
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                "{what:?}"
+            );
+        }
     }
 
     #[test]
