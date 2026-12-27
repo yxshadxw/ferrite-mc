@@ -72,7 +72,7 @@ Both versions ran on the same host with the same bot client. Differences within 
 | 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **279 chunks/s** |
 | 🔥 Nether, 12 threads | 402 chunks/s | **449 chunks/s** |
 | 🌌 End, 12 threads | 3,047 chunks/s | 3,273 chunks/s (noise) |
-| 👥 400 bots, join p50 / p99 | 3.1 / 43 ms | 3.2 / 49 ms (noise) |
+| 👥 400 bots, join p50 / p90 / p99 | 3.1 / 15 / 43 ms | 3.2 / 19 / 49 ms (slightly worse) |
 
 On an idle machine the join takes 0.9 s in both. All other figures on this page are for 1.2.22. [Data and method](docs/perf/unreleased-2026-12-27/README.md).
 
