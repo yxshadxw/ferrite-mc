@@ -50,8 +50,10 @@ mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
 mod rust_gen;
 pub use rust_gen::RustGenerator;
+mod names;
 mod player_xp;
 pub mod playerdata;
+mod text_components;
 pub use brewing::BrewingData;
 pub use campfire::CampfireData;
 pub fn new_anvil_source(
@@ -135,6 +137,7 @@ pub use dimension::{
     Dimension, DimensionRegistry, RuntimeWorldCatalog, RuntimeWorldDescriptor, RuntimeWorldRequest,
 };
 mod block_tags;
+mod commands_chat;
 mod commands_data;
 mod commands_exec;
 mod commands_exec_more;
@@ -3072,6 +3075,8 @@ async fn run(
         persistent_entities: entity_world.is_some(),
         tracking: tracking.clone(),
     };
+    let names = command_state.clone();
+    worlds.schedule_global(move |global| global.read_names_from(names));
     // Raids are per-village state, so they are loaded into the region that owns the village
     // chunk before any player can join. Unloaded villages keep their raid on disk until a
     // region holds them again.
@@ -4133,7 +4138,7 @@ async fn run(
                           }
                           commands::Action::Feedback(feedback) => { if game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("send_command_feedback").unwrap_or(true) { emit(outbound, &SystemChat { content:feedback.to_plain_text(), overlay:false }); } }
                           commands::Action::PlayerFeedback { uuid: target, feedback } => { if let Some((_, _, target_outbound)) = mailboxes.get(&target) { emit(target_outbound, &SystemChat { content:feedback.to_plain_text(), overlay:false }); } },
-                          commands::Action::Broadcast(feedback) => { let text = feedback.text; tracing::info!("{text}"); worlds.schedule_global(move |g| g.broadcast_text(&text)); },
+                          commands::Action::Broadcast(feedback) => { tracing::info!("{}", feedback.text); worlds.schedule_global(move |g| g.broadcast_answer(&feedback)); },
                           commands::Action::Plugin { name, args } => {
                               // Off the loop: a command may call `createWorld`/`unloadWorld`, which wait on this loop.
                               if let Some(plugins) = settings.plugins.clone() {
@@ -4440,7 +4445,7 @@ async fn run(
                               broadcast_world_state_action(&action, &command_state, runtime.online);
                           }
                           commands::Action::Feedback(feedback) => say(&feedback.text),
-                          commands::Action::Broadcast(feedback) => { let text = feedback.text; tracing::info!("{text}"); worlds.schedule_global(move |g| g.broadcast_text(&text)); },
+                          commands::Action::Broadcast(feedback) => { tracing::info!("{}", feedback.text); worlds.schedule_global(move |g| g.broadcast_answer(&feedback)); },
                           commands::Action::GameRuleChanged(name) => {
                               let book = command_state.lock().unwrap_or_else(|e| e.into_inner()).rules.clone();
                               if let Some(book) = book { book.tell_clients(&name, runtime.online); }
@@ -4729,7 +4734,7 @@ async fn run(
                              let Some(name) = online.get(&who).map(|p| p.name.clone()) else { continue };
                              // Loot and function rewards run as console commands aimed at the player.
                              for command in recipe_unlock::reward_commands(&id, &name) { unattended_jobs.push_back(Unattended::Command(command)); let _ = event_tx.send(GameMessage::Unattended); }
-                             if announce_advancements && let Some(comp) = advancement_packets::announcement_component(&name, &id) { let pkt = game::packet(&SystemChat { content: comp, overlay: false }); for player in online.values() { let _ = player.outbound.send(pkt.clone()); } }
+                             if announce_advancements && let Some(comp) = advancement_packets::announcement_component(&name, &id) { let comp = names::in_line(&command_state.lock().unwrap_or_else(|e| e.into_inner()), comp); let pkt = game::packet(&SystemChat { content: comp, overlay: false }); for player in online.values() { let _ = player.outbound.send(pkt.clone()); } }
                          }
                      }
         laps.lap("recipes");
@@ -7003,41 +7008,6 @@ impl CommandRuntime<'_> {
                 pitch,
             } => {
                 self.teleport_selection(&target, pos, yaw, pitch, dimension);
-                false
-            }
-            Action::Message { targets, text } => {
-                let targets = match self.targets(&targets) {
-                    Ok(targets) => targets,
-                    Err(key) => {
-                        self.reply.key(key, &[]);
-                        return false;
-                    }
-                };
-                for target in &targets {
-                    if let Some(player) = self.online.get(&target.uuid) {
-                        chat(
-                            &player.outbound,
-                            &feedback::render(
-                                "commands.message.display.incoming",
-                                &[&self.source_name, &text],
-                            ),
-                        );
-                    }
-                }
-                let names = targets
-                    .iter()
-                    .map(|player| player.name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if self.source_uuid.is_some() {
-                    self.reply
-                        .key("commands.message.display.outgoing", &[&names, &text]);
-                } else {
-                    self.reply.text(&feedback::render(
-                        "commands.message.display.outgoing",
-                        &[&names, &text],
-                    ));
-                }
                 false
             }
             Action::Damage {

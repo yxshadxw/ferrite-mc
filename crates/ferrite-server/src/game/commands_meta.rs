@@ -110,37 +110,18 @@ fn feedback(
     let state = ctx.source().state.lock().unwrap();
     let objective = |id: &str| {
         let shown = state.objectives.get(id).map(|o| o.display_name.as_str());
-        format!("[{}]", shown_text(shown.unwrap_or(id)))
+        super::names::objective(id, shown.unwrap_or(id))
     };
     let team = |id: &str| {
-        let shown = state.teams.get(id).map(|t| t.display_name.as_str());
-        format!("[{}]", shown_text(shown.unwrap_or(id)))
+        (state.teams.get(id)).map_or_else(|| format!("[{id}]"), |team| super::names::team(id, team))
     };
     let bossbar = |id: &str| {
-        let shown = state.bossbars.get(id).map(|b| b.name.as_str());
-        format!("[{}]", shown_text(shown.unwrap_or(id)))
+        (state.bossbars.get(id))
+            .map_or_else(|| format!("[{id}]"), |bar| super::names::bossbar(id, bar))
     };
     let all = |names: &str, show: &dyn Fn(&str) -> String| {
-        names.split(", ").map(show).collect::<Vec<_>>().join(", ")
+        super::names::list(names.split(", ").map(show).collect())
     };
-    // `ScoreHolder.getFeedbackDisplayName`: a loaded entity is shown by its name.
-    if key.starts_with("commands.scoreboard.players.")
-        || key.starts_with("commands.team.join.")
-        || key.starts_with("commands.team.leave.")
-    {
-        let entities = state.entities.lock().unwrap();
-        let holder = |name: &str| {
-            Uuid::parse_str(name)
-                .ok()
-                .and_then(|uuid| entities.get(uuid))
-                .map_or_else(|| name.to_owned(), |entity| entity.display_name())
-        };
-        for arg in &mut args {
-            if arg.len() >= 36 && arg.contains('-') {
-                *arg = all(arg, &holder);
-            }
-        }
-    }
     let last = args.len().saturating_sub(1);
     if let Some(rest) = key.strip_prefix("commands.scoreboard.objectives.") {
         match rest {
@@ -187,8 +168,27 @@ fn feedback(
     } else if key.starts_with("commands.bossbar.") && !args.is_empty() {
         args[0] = bossbar(&args[0]);
     }
+    if key.starts_with("commands.scoreboard.players.")
+        || key.starts_with("commands.team.join.")
+        || key.starts_with("commands.team.leave.")
+    {
+        let entities = state.entities.lock().unwrap();
+        let holder = |name: &str| super::names::holder(&state, &entities, name);
+        for arg in args.iter_mut().filter(|arg| !arg.starts_with('\0')) {
+            *arg = all(arg, &holder);
+        }
+    }
     drop(state);
     super::commands_extras::feedback(ctx, key, args)
+}
+
+/// A component argument as names and prefixes are kept, with what the server fills in.
+fn resolved(ctx: &CommandContext<Source>, raw: &str) -> Result<String, CommandError> {
+    super::text_components::resolve(ctx.source(), raw, None).map(|raw| kept_component(&raw))
+}
+
+fn component_arg(ctx: &CommandContext<Source>, name: &str) -> Result<String, CommandError> {
+    resolved(ctx, ctx.string(name).unwrap_or_default())
 }
 
 /// Like `feedback`, for commands whose result (what `execute store result` reads) isn't 1.
@@ -383,6 +383,14 @@ const TEAM_COLORS: [(&str, i32); 16] = [
     ("yellow", 14),
     ("white", 15),
 ];
+
+/// The name of a team colour; `None` without one (`reset`).
+pub(super) fn color_name(id: i32) -> Option<&'static str> {
+    TEAM_COLORS
+        .iter()
+        .find(|(_, color)| *color == id)
+        .map(|(name, _)| *name)
+}
 
 fn color_id(name: &str) -> Option<i32> {
     TEAM_COLORS
@@ -595,7 +603,8 @@ fn add_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let render_type = i32::from(criteria == "health");
     let display = ctx
         .string("displayName")
-        .map(kept_component)
+        .map(|raw| resolved(ctx, raw))
+        .transpose()?
         .unwrap_or_else(|| name.clone());
     let count = {
         let mut state = ctx.source().state.lock().unwrap();
@@ -704,7 +713,7 @@ fn number_format_nodes(
         .then(
             literal("fixed").then(argument("contents", ArgumentType::Component).executes(
                 move |ctx| {
-                    let text = kept_component(ctx.string("contents").unwrap_or_default());
+                    let text = component_arg(ctx, "contents")?;
                     run(ctx, Some(NumberFormat::Fixed(styled(&text))))
                 },
             )),
@@ -808,7 +817,7 @@ fn set_score_display_name(
 ) -> Result<i32, CommandError> {
     let objective = objective_name(ctx);
     let holders = holders(ctx, "targets")?;
-    let text = with_name.then(|| kept_component(ctx.string("name").unwrap_or_default()));
+    let text = with_name.then(|| component_arg(ctx, "name")).transpose()?;
     {
         let mut state = ctx.source().state.lock().unwrap();
         require_objective(&state, &objective)?;
@@ -912,7 +921,7 @@ fn score_display_feedback(
 
 fn set_objective_display(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = objective_name(ctx);
-    let display = kept_component(ctx.string("displayName").unwrap_or_default());
+    let display = component_arg(ctx, "displayName")?;
     {
         let mut state = ctx.source().state.lock().unwrap();
         let objective = state.objectives.get_mut(&name).ok_or_else(|| {
@@ -1117,10 +1126,7 @@ fn add_score(ctx: &CommandContext<Source>, remove: bool) -> Result<i32, CommandE
 fn shown_holder(ctx: &CommandContext<Source>, holder: &str) -> String {
     let state = ctx.source().state.lock().unwrap();
     let entities = state.entities.lock().unwrap();
-    Uuid::parse_str(holder)
-        .ok()
-        .and_then(|uuid| entities.get(uuid))
-        .map_or_else(|| holder.to_owned(), |entity| entity.display_name())
+    super::names::holder(&state, &entities, holder)
 }
 
 fn get_score(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1514,7 +1520,7 @@ enum BossBarKind {
 
 fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let name = kept_component(ctx.string("name").unwrap_or_default());
+    let name = component_arg(ctx, "name")?;
     let count = {
         let mut state = ctx.source().state.lock().unwrap();
         if state.bossbars.contains_key(&id) {
@@ -1762,7 +1768,7 @@ fn set_bossbar_value(ctx: &CommandContext<Source>) -> Result<i32, CommandError> 
 
 fn set_bossbar_name(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let name = kept_component(ctx.string("name").unwrap_or_default());
+    let name = component_arg(ctx, "name")?;
     let bar = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
@@ -1955,7 +1961,7 @@ fn change_tags(
                     player.tags.remove(name)
                 };
                 if did {
-                    changed.push(target.name.clone());
+                    changed.push(target);
                 }
             } else if state
                 .entities
@@ -1963,7 +1969,7 @@ fn change_tags(
                 .unwrap()
                 .set_tag(target.uuid, name, add)
             {
-                changed.push(target.name.clone());
+                changed.push(target);
                 entities.push((target.uuid, target.pos, target.dimension));
             }
         }
@@ -1981,7 +1987,8 @@ fn change_tags(
             },
         )?;
     }
-    Ok(changed)
+    let shown = |target: &EntityView| super::names::shown(ctx.source(), target);
+    Ok(changed.into_iter().map(shown).collect())
 }
 
 fn add_tag(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -2047,7 +2054,7 @@ fn list_tags(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             };
             if let Some(found) = found.filter(|found| !found.is_empty()) {
                 tags.extend(found.iter().cloned());
-                tagged.push(target.name.clone());
+                tagged.push(super::names::of(&state, &entities, target.uuid).unwrap_or_default());
             }
         }
         (java_order::string_set(tags.into_iter().collect()), tagged)
@@ -2283,7 +2290,8 @@ fn add_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = team_name(ctx);
     let display = ctx
         .string("displayName")
-        .map(kept_component)
+        .map(|raw| resolved(ctx, raw))
+        .transpose()?
         .unwrap_or_else(|| name.clone());
     let (team, count) = {
         let mut state = ctx.source().state.lock().unwrap();
@@ -2531,6 +2539,13 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
             "commands.team.option.deathMessageVisibility.success"
         }
     };
+    // Filling in a component looks at the state, which the change below holds.
+    let shown = match option {
+        TeamModify::DisplayName => component_arg(ctx, "displayName")?,
+        TeamModify::Prefix => component_arg(ctx, "prefix")?,
+        TeamModify::Suffix => component_arg(ctx, "suffix")?,
+        _ => String::new(),
+    };
     let args;
     let team = {
         let mut state = ctx.source().state.lock().unwrap();
@@ -2568,7 +2583,7 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
                 args = vec![name.clone(), raw.to_owned()];
             }
             TeamModify::DisplayName => {
-                let display = kept_component(ctx.string("displayName").unwrap_or_default());
+                let display = shown;
                 if team.display_name == display {
                     return Err(failure("commands.team.option.name.unchanged", Vec::new()));
                 }
@@ -2592,12 +2607,12 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
                 args = vec![name.clone()];
             }
             TeamModify::Prefix => {
-                team.prefix = kept_component(ctx.string("prefix").unwrap_or_default());
-                args = vec![shown_text(&team.prefix)];
+                team.prefix = shown;
+                args = vec![styled(&team.prefix).0];
             }
             TeamModify::Suffix => {
-                team.suffix = kept_component(ctx.string("suffix").unwrap_or_default());
-                args = vec![shown_text(&team.suffix)];
+                team.suffix = shown;
+                args = vec![styled(&team.suffix).0];
             }
             TeamModify::SeeFriendlyInvisibles => {
                 let allowed = ctx

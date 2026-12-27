@@ -296,19 +296,16 @@ pub fn announcement_component(
         let english = super::feedback::render(&key, &[]);
         serde_json::json!({ "translate": key, "fallback": english })
     };
+    let mut tooltip = text("title");
+    tooltip["color"] = color.into();
+    tooltip["extra"] = serde_json::json!([{ "text": "\n" }, text("description")]);
+    let mut name = text("title");
+    name["hover_event"] = serde_json::json!({ "action": "show_text", "value": tooltip });
     let title_arg = ferrite_protocol::types::PlainText::rich(
         &serde_json::json!({
             "translate": "chat.square_brackets",
-            "with": [text("title")],
+            "with": [name],
             "color": color,
-            "hover_event": {
-                "action": "show_text",
-                "value": {
-                    "text": "",
-                    "color": color,
-                    "extra": [text("title"), { "text": "\n" }, text("description")],
-                },
-            },
         })
         .to_string(),
     );

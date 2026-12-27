@@ -106,16 +106,7 @@ fn id_argument(ctx: &CommandContext<Source>, name: &str) -> Result<String, Comma
 }
 
 fn player_names(ctx: &CommandContext<Source>, uuids: &[uuid::Uuid]) -> Vec<String> {
-    let game = ctx.source().state.lock().unwrap();
-    uuids
-        .iter()
-        .map(|uuid| {
-            game.players
-                .iter()
-                .find(|p| p.uuid == *uuid)
-                .map_or_else(|| uuid.to_string(), |p| p.name.clone())
-        })
-        .collect()
+    super::names::players(ctx.source(), uuids)
 }
 
 // ---------------------------------------------------------------------------------------------

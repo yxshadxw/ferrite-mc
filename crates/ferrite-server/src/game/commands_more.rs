@@ -1,5 +1,5 @@
 //! Commands that complete vanilla's list: `/version`, `/random`, `/setidletimeout`,
-//! `/teammsg` (`/tm`), `/transfer`, `/stopwatch`, `/publish` and `/unpublish`.
+//! `/transfer`, `/stopwatch`, `/publish` and `/unpublish`.
 //!
 //! Permission levels and syntax follow the generated `commands.json` of the user's own server
 //! jar. Feedback strings come from the translations extracted from that jar
@@ -622,7 +622,7 @@ fn random_roll(ctx: &CommandContext<Source>, announce: bool) -> Result<i32, Comm
     drop(game);
     let value = low + draw;
     if announce {
-        let who = ctx.source().name.clone().unwrap_or_else(|| "Server".into());
+        let who = super::commands_chat::sender(ctx.source());
         send(
             ctx.source(),
             Action::Broadcast(Feedback::new(
@@ -777,66 +777,6 @@ fn setidletimeout_tree() -> NodeBuilder<Source> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// /teammsg, /tm
-// ---------------------------------------------------------------------------------------------
-
-fn teammsg(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let sender = ctx.source().uuid.ok_or_else(player_only)?;
-    let message = ctx
-        .string("message")
-        .map(str::to_owned)
-        .ok_or_else(|| CommandError::failed("missing message"))?;
-    let (team_name, members, sender_name) = {
-        let game = ctx.source().state.lock().unwrap();
-        let player = game.players.iter().find(|p| p.uuid == sender);
-        let team = player.and_then(|p| p.team.clone());
-        let Some(team) = team else {
-            drop(game);
-            return Err(failure("commands.teammsg.failed.noteam", vec![]));
-        };
-        let state = game.teams.get(&team);
-        (
-            state.map_or(team.clone(), |t| {
-                super::commands_extras::shown_text(&t.display_name)
-            }),
-            (game.players.iter())
-                .filter(|p| p.team.as_ref() == Some(&team))
-                .map(|p| p.uuid)
-                .collect::<Vec<_>>(),
-            player.map(|p| p.name.clone()).unwrap_or_default(),
-        )
-    };
-    let mut delivered = 0;
-    for member in members {
-        let (key, args) = if member == sender {
-            (
-                "chat.type.team.sent",
-                vec![team_name.clone(), sender_name.clone(), message.clone()],
-            )
-        } else {
-            (
-                "chat.type.team.text",
-                vec![team_name.clone(), sender_name.clone(), message.clone()],
-            )
-        };
-        send(
-            ctx.source(),
-            Action::PlayerFeedback {
-                uuid: member,
-                feedback: Feedback::new(key, args),
-            },
-        )?;
-        delivered += 1;
-    }
-    Ok(delivered)
-}
-
-fn teammsg_tree() -> NodeBuilder<Source> {
-    literal::<Source>("teammsg")
-        .then(argument::<Source>("message", ArgumentType::Message).executes(teammsg))
-}
-
-// ---------------------------------------------------------------------------------------------
 // /transfer
 // ---------------------------------------------------------------------------------------------
 
@@ -854,18 +794,7 @@ fn transfer(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     if targets.is_empty() {
         return Err(failure("commands.transfer.error.no_players", vec![]));
     }
-    let names: Vec<String> = {
-        let game = ctx.source().state.lock().unwrap();
-        targets
-            .iter()
-            .map(|uuid| {
-                game.players
-                    .iter()
-                    .find(|p| p.uuid == *uuid)
-                    .map_or_else(|| uuid.to_string(), |p| p.name.clone())
-            })
-            .collect()
-    };
+    let names = super::names::players(ctx.source(), &targets);
     send(
         ctx.source(),
         Action::Packets {
@@ -1398,16 +1327,7 @@ fn dialog_tree() -> NodeBuilder<Source> {
         resolved_targets(ctx, "targets")
     }
     fn names(ctx: &CommandContext<Source>, players: &[uuid::Uuid]) -> Vec<String> {
-        let game = ctx.source().state.lock().unwrap();
-        players
-            .iter()
-            .map(|uuid| {
-                game.players
-                    .iter()
-                    .find(|p| p.uuid == *uuid)
-                    .map_or_else(|| uuid.to_string(), |p| p.name.clone())
-            })
-            .collect()
+        super::names::players(ctx.source(), players)
     }
     fn report(
         ctx: &CommandContext<Source>,
@@ -1532,15 +1452,9 @@ fn posteffect_tree() -> NodeBuilder<Source> {
             None
         };
         let mut changed = Vec::new();
-        let mut names = Vec::new();
         {
             let mut game = ctx.source().state.lock().unwrap();
             for uuid in &players {
-                let name = game
-                    .players
-                    .iter()
-                    .find(|p| p.uuid == *uuid)
-                    .map_or_else(|| uuid.to_string(), |p| p.name.clone());
                 let list = game.more.post_effects.entry(*uuid).or_default();
                 let did = match (&wanted, add) {
                     (Some(id), Some(true)) if !list.contains(id) => {
@@ -1560,10 +1474,11 @@ fn posteffect_tree() -> NodeBuilder<Source> {
                 };
                 if did {
                     changed.push((*uuid, list.clone()));
-                    names.push(name);
                 }
             }
         }
+        let reached: Vec<_> = changed.iter().map(|(uuid, _)| *uuid).collect();
+        let names = super::names::players(ctx.source(), &reached);
         let (action, scope) = match add {
             Some(true) => ("add", "commands.posteffect.add"),
             Some(false) => ("remove", "commands.posteffect.remove"),
@@ -1648,12 +1563,8 @@ fn posteffect_tree() -> NodeBuilder<Source> {
                 let Some(uuid) = players.first() else {
                     return Err(failure("argument.entity.notfound.player", vec![]));
                 };
+                let name = super::names::players(ctx.source(), &[*uuid]).remove(0);
                 let game = ctx.source().state.lock().unwrap();
-                let name = game
-                    .players
-                    .iter()
-                    .find(|p| p.uuid == *uuid)
-                    .map_or_else(|| uuid.to_string(), |p| p.name.clone());
                 let list = game
                     .more
                     .post_effects
@@ -3070,8 +2981,6 @@ pub fn register(tree: &mut CommandDispatcher<Source>) {
     tree.register(version_tree());
     tree.register(random_tree());
     tree.register(setidletimeout_tree());
-    let teammsg = tree.register(teammsg_tree());
-    tree.register(literal::<Source>("tm").redirect(teammsg));
     tree.register(transfer_tree());
     tree.register(stopwatch_tree());
     tree.register(publish_tree());
@@ -3386,15 +3295,22 @@ mod tests {
         let mut seen: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
-                Action::PlayerFeedback { uuid, feedback } => Some((*uuid, feedback.key)),
+                Action::Packets {
+                    targets,
+                    packet: PlayerPacket::Chat(chat),
+                } => Some((targets[0], chat.chat_type.chat_type.0)),
                 _ => None,
             })
             .collect();
         seen.sort();
+        let kinds = ferrite_data::registries::data_entries("chat_type").unwrap();
+        let kind = |id: i32| kinds[id as usize].trim_start_matches("minecraft:");
         assert_eq!(
-            seen,
-            [(alice, "chat.type.team.sent"), (bob, "chat.type.team.text")]
+            seen.iter().map(|(who, _)| *who).collect::<Vec<_>>(),
+            [alice, bob]
         );
+        assert_eq!(kind(seen[0].1), "team_msg_command_outgoing");
+        assert_eq!(kind(seen[1].1), "team_msg_command_incoming");
     }
 
     #[test]

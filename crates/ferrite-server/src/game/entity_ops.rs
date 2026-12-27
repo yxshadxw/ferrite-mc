@@ -36,7 +36,7 @@ fn told(
     args: impl Fn(String) -> Vec<String>,
 ) -> Answer {
     match reached {
-        [only] => answer(source, single, args(only.name.clone()), 1),
+        [only] => answer(source, single, args(super::names::shown(source, &only)), 1),
         many => answer(source, multiple, args(many.len().to_string()), many.len()),
     }
 }
@@ -309,7 +309,7 @@ pub(super) fn teleport_to_entity(ctx: &CommandContext<Source>) -> Answer {
         &all,
         "commands.teleport.success.entity.single",
         "commands.teleport.success.entity.multiple",
-        |who| vec![who, to.name.clone()],
+        |who| vec![who, super::names::shown(source, &to)],
     )
 }
 
@@ -749,11 +749,17 @@ pub(super) fn enchant(ctx: &CommandContext<Source>, enchantment: &str, level: i3
             false => Ok(()),
         };
         if !living(entity) {
-            refused("commands.enchant.failed.entity", entity.name.clone())?;
+            refused(
+                "commands.enchant.failed.entity",
+                super::names::shown(source, &entity),
+            )?;
             continue;
         }
         let Some(stack) = super::slot_ops::main_hand(source, entity) else {
-            refused("commands.enchant.failed.itemless", entity.name.clone())?;
+            refused(
+                "commands.enchant.failed.itemless",
+                super::names::shown(source, &entity),
+            )?;
             continue;
         };
         // An enchanted book keeps its enchantments in a component of its own.
@@ -818,7 +824,7 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
     let shown = super::commands::translate(&format!("attribute.name.{path}"))
         .unwrap_or(attribute)
         .to_owned();
-    let who = target.name.clone();
+    let who = super::names::shown(source, &target);
     if !living(&target) {
         return Err(failure("commands.attribute.failed.entity", vec![who]));
     }
@@ -942,23 +948,21 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
 
 /// How an entity that may not be selected any more is called.
 fn name_of(source: &Source, uuid: Uuid) -> String {
-    let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(player) = state.players.iter().find(|p| p.uuid == uuid) {
-        return player.name.clone();
-    }
-    let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-    (entities.get(uuid)).map_or_else(String::new, |entity| entity.display_name())
+    super::names::by_uuid(source, uuid).unwrap_or_default()
 }
 
 pub(super) fn mount(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
     let rider = single(ctx, "target")?;
     let vehicle = single(ctx, "vehicle")?;
-    let names = vec![rider.name.clone(), vehicle.name.clone()];
+    let names = vec![
+        super::names::shown(source, &rider),
+        super::names::shown(source, &vehicle),
+    ];
     if let Some(current) = ride::vehicle_of(rider.uuid) {
         return Err(failure(
             "commands.ride.already_riding",
-            vec![rider.name, name_of(source, current)],
+            vec![names[0].clone(), name_of(source, current)],
         ));
     }
     if vehicle.player {
@@ -995,9 +999,15 @@ pub(super) fn dismount(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
     let rider = single(ctx, "target")?;
     let Some(vehicle) = ride::dismount(rider.uuid) else {
-        return Err(failure("commands.ride.not_riding", vec![rider.name]));
+        return Err(failure(
+            "commands.ride.not_riding",
+            vec![super::names::shown(source, &rider)],
+        ));
     };
-    let names = vec![rider.name.clone(), name_of(source, vehicle)];
+    let names = vec![
+        super::names::shown(source, &rider),
+        name_of(source, vehicle),
+    ];
     send(
         source,
         Action::Ride {
@@ -1070,7 +1080,9 @@ pub(super) fn spectate(ctx: &CommandContext<Source>, viewer: Uuid, looks: bool) 
         let name = name_of(source, viewer);
         return Err(failure("commands.spectate.not_spectator", vec![name]));
     }
-    let name = target.as_ref().map(|target| target.name.clone());
+    let name = target
+        .as_ref()
+        .map(|target| super::names::shown(source, target));
     let target = target.map(|target| target.uuid);
     send(source, Action::Spectate { viewer, target })?;
     match name {
@@ -1117,7 +1129,7 @@ pub(super) fn damage(
     }
     let args = vec![
         ferrite_command::error::java_float(amount),
-        target.name.clone(),
+        super::names::shown(source, &target),
     ];
     send(
         source,

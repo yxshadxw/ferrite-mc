@@ -26483,7 +26483,7 @@ impl Region {
         let (message, death_component) = match (custom_death_component, custom_death_message) {
             (Some(comp), _) => (comp.0.clone(), comp),
             (None, Some(msg)) => {
-                let comp = ferrite_protocol::types::PlainText(msg.clone());
+                let comp = super::localize::line(&msg);
                 (msg, comp)
             }
             (None, None) => {
@@ -26496,6 +26496,10 @@ impl Region {
                 );
                 (fallback, comp)
             }
+        };
+        let death_component = {
+            let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+            super::names::in_line(&state, death_component)
         };
         let initial = crate::game::plugin_types::PlayerDeath {
             drops: initial_drops,

@@ -439,6 +439,27 @@ impl PlainText {
         }
     }
 
+    /// A [`PlainText::translatable`] component with the arguments `change` gives something for
+    /// replaced; any other component stays as it is.
+    pub fn map_args(self, change: impl Fn(&str) -> Option<String>) -> Self {
+        let Some(mut rest) = self.0.strip_prefix(TRANSLATE_PREFIX) else {
+            return self;
+        };
+        let mut next = || next_spec_field(&mut rest);
+        let (Some(color), Some(key), Some(fallback)) = (next(), next(), next()) else {
+            return self;
+        };
+        let args: Vec<String> = std::iter::from_fn(next)
+            .map(|arg| change(arg).unwrap_or_else(|| arg.to_owned()))
+            .collect();
+        Self::translatable(key, &args, Some(color), Some(fallback))
+    }
+
+    /// The SNBT source of a [`PlainText::rich`] component.
+    pub fn source(&self) -> Option<&str> {
+        self.0.strip_prefix(RICH_PREFIX)
+    }
+
     /// Builds a colored literal NBT text component (`{"text": text, "color": color}`).
     pub fn colored(text: &str, color: &str) -> Self {
         let mut s = String::with_capacity(COLORED_PREFIX.len() + color.len() + 1 + text.len());

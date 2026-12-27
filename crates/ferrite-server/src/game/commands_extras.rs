@@ -14,11 +14,11 @@ use ferrite_command::{
 use ferrite_net::game::{OutboundSender, packet};
 use ferrite_protocol::{
     packets::play::{
-        BossBar, ClearDialog, ClearTitles, DefaultSpawn, LevelParticles, PlayerTeam, PostEffects,
-        ResetScore, SetActionBarText, SetBorderCenter, SetBorderLerpSize, SetBorderSize,
-        SetBorderWarningDelay, SetBorderWarningDistance, SetDisplayObjective, SetObjective,
-        SetScore, SetSubtitleText, SetTitleText, SetTitlesAnimation, ShowDialog, SoundEffect,
-        StopSound, SystemChat, Transfer,
+        BossBar, ClearDialog, ClearTitles, DefaultSpawn, DisguisedChat, LevelParticles, PlayerTeam,
+        PostEffects, ResetScore, SetActionBarText, SetBorderCenter, SetBorderLerpSize,
+        SetBorderSize, SetBorderWarningDelay, SetBorderWarningDistance, SetDisplayObjective,
+        SetObjective, SetScore, SetSubtitleText, SetTitleText, SetTitlesAnimation, ShowDialog,
+        SoundEffect, StopSound, SystemChat, Transfer,
     },
     types::{BlockPos, PlainText},
 };
@@ -38,6 +38,7 @@ pub enum PlayerPacket {
     TitleTimes(SetTitlesAnimation),
     ClearTitles(ClearTitles),
     Tellraw(SystemChat),
+    Chat(DisguisedChat),
     Sound(SoundEffect),
     StopSound(StopSound),
     Particles(LevelParticles),
@@ -80,6 +81,9 @@ impl PlayerPacket {
                 let _ = outbound.send(packet(p));
             }
             Self::Tellraw(p) => {
+                let _ = outbound.send(packet(p));
+            }
+            Self::Chat(p) => {
                 let _ = outbound.send(packet(p));
             }
             Self::Sound(p) => {
@@ -230,20 +234,41 @@ fn effect_display(effect: i32) -> String {
 }
 
 fn target_names(ctx: &CommandContext<Source>, targets: &[Uuid]) -> Vec<String> {
-    let state = ctx.source().state.lock().unwrap();
-    targets
-        .iter()
-        .map(|uuid| {
-            state
-                .players
-                .iter()
-                .find(|player| player.uuid == *uuid)
-                .map(|player| player.name.clone())
-                .unwrap_or_else(|| uuid.to_string())
-        })
-        .collect()
+    super::names::players(ctx.source(), targets)
 }
 
+/// Shows the component argument `name` to every target, filled in for each of them
+/// (`ComponentArgument.getResolvedComponent` with the reader).
+fn to_readers(
+    ctx: &CommandContext<Source>,
+    targets: &[Uuid],
+    name: &str,
+    packet: impl Fn(PlainText) -> PlayerPacket,
+) -> Result<i32, CommandError> {
+    use super::text_components::{differs_by_reader, resolve};
+    let raw = ctx.string(name).unwrap_or_default();
+    if differs_by_reader(raw) {
+        for target in targets {
+            let reader = {
+                let state = ctx.source().state.lock().unwrap();
+                let player = state.players.iter().find(|player| player.uuid == *target);
+                player.map(|player| player.name.clone())
+            };
+            let text = PlainText::rich(&resolve(ctx.source(), raw, reader.as_deref())?);
+            packets(ctx, vec![*target], packet(text))?;
+        }
+    } else {
+        let text = PlainText::rich(&resolve(ctx.source(), raw, None)?);
+        packets(ctx, targets.to_vec(), packet(text))?;
+    }
+    Ok(count(targets))
+}
+
+fn count(targets: &[Uuid]) -> i32 {
+    i32::try_from(targets.len()).unwrap_or(i32::MAX)
+}
+
+/// Answers for the only target or for several; the result is how many there were.
 fn feedback_for_targets(
     ctx: &CommandContext<Source>,
     single: &'static str,
@@ -251,10 +276,11 @@ fn feedback_for_targets(
     targets: &[Uuid],
 ) -> Result<i32, CommandError> {
     if targets.len() == 1 {
-        feedback(ctx, single, target_names(ctx, targets))
+        feedback(ctx, single, target_names(ctx, targets))?;
     } else {
-        feedback(ctx, multiple, vec![targets.len().to_string()])
+        feedback(ctx, multiple, vec![targets.len().to_string()])?;
     }
+    Ok(count(targets))
 }
 
 fn vec3(ctx: &CommandContext<Source>, name: &str) -> Result<[f64; 3], CommandError> {
@@ -568,13 +594,11 @@ fn title_actionbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 
 fn title_show(ctx: &CommandContext<Source>, part: TitlePart) -> Result<i32, CommandError> {
     let targets = resolved_targets(ctx, "targets")?;
-    let text = PlainText::rich(ctx.string("title").unwrap_or_default());
-    let packet = match part {
+    to_readers(ctx, &targets, "title", |text| match part {
         TitlePart::Title => PlayerPacket::Title(SetTitleText { text }),
         TitlePart::Subtitle => PlayerPacket::Subtitle(SetSubtitleText { text }),
         TitlePart::ActionBar => PlayerPacket::ActionBar(SetActionBarText { text }),
-    };
-    packets(ctx, targets.clone(), packet)?;
+    })?;
     let (single, multiple) = match part {
         TitlePart::Title => (
             "commands.title.show.title.single",
@@ -655,15 +679,12 @@ fn tellraw_tree() -> NodeBuilder<Source> {
         .then(argument("targets", ArgumentType::players()).then(
             argument("message", ArgumentType::Component).executes(|ctx| {
                 let targets = resolved_targets(ctx, "targets")?;
-                let text = PlainText::rich(ctx.string("message").unwrap_or_default());
-                packets(
-                    ctx,
-                    targets,
+                to_readers(ctx, &targets, "message", |content| {
                     PlayerPacket::Tellraw(SystemChat {
-                        content: text,
+                        content,
                         overlay: false,
-                    }),
-                )
+                    })
+                })
             }),
         ))
 }

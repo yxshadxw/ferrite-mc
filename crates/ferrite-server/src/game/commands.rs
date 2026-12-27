@@ -683,12 +683,22 @@ impl Default for GameState {
 
 /// A vanilla translation key, its arguments, and the English rendering used by the
 /// current plain-text chat packet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Feedback {
     pub key: &'static str,
+    /// Plain text, or components as `PlainText` writes them ([`super::names`]).
     pub args: Vec<String>,
     pub text: String,
 }
+
+/// Two answers are the same when they read the same, whatever clicking a name in them does.
+impl PartialEq for Feedback {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.text == other.text
+    }
+}
+
+impl Eq for Feedback {}
 
 impl Feedback {
     /// A line that is already rendered.
@@ -701,12 +711,13 @@ impl Feedback {
     }
 
     pub fn new(key: &'static str, args: Vec<String>) -> Self {
+        let read: Vec<String> = args.iter().map(|arg| super::names::plain(arg)).collect();
         let text = match translate(key) {
-            Some(template) => render(template, &args),
+            Some(template) => render(template, &read),
             None if english(key).is_empty() => {
-                super::feedback::render(key, &args.iter().map(String::as_str).collect::<Vec<_>>())
+                super::feedback::render(key, &read.iter().map(String::as_str).collect::<Vec<_>>())
             }
-            None => render(english(key), &args),
+            None => render(english(key), &read),
         };
         Self { key, text, args }
     }
@@ -1033,10 +1044,6 @@ pub enum Action {
         yaw: f32,
         pitch: f32,
     },
-    Message {
-        targets: EntityTarget,
-        text: String,
-    },
     Kill(EntityView),
     Op {
         targets: EntityTarget,
@@ -1291,7 +1298,7 @@ impl Source {
         coordinates.resolve(from, self.yaw, self.pitch)
     }
 
-    fn sender_name(&self) -> String {
+    pub(super) fn sender_name(&self) -> String {
         self.name.clone().unwrap_or_else(|| SERVER_NAME.into())
     }
 }
@@ -1480,20 +1487,6 @@ fn teleport_builder() -> ferrite_command::NodeBuilder<Source> {
                 .then(destination_branch())
                 .then(location_branch(true)),
         )
-}
-
-fn message_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("msg").then(argument("targets", ArgumentType::players()).then(
-        argument("message", ArgumentType::Message).executes(|ctx| {
-            send(
-                ctx.source(),
-                Action::Message {
-                    targets: entity(ctx, "targets")?,
-                    text: message_arg(ctx, "message")?,
-                },
-            )
-        }),
-    ))
 }
 
 fn kill_builder() -> ferrite_command::NodeBuilder<Source> {
@@ -1927,7 +1920,7 @@ fn gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             feedback.push(Action::Feedback(Feedback::new(
                 "commands.gamemode.success.other",
                 vec![
-                    state.players[index].name.clone(),
+                    super::names::player(&state, &state.players[index]),
                     game_mode_display(mode).into(),
                 ],
             )));
@@ -2108,29 +2101,6 @@ fn list_players(ctx: &CommandContext<Source>, uuids: bool) -> Result<i32, Comman
         )),
     )?;
     Ok(count as i32)
-}
-
-fn say(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let message = ctx.string("message").unwrap_or_default().to_owned();
-    let sender = ctx.source().sender_name();
-    emit(
-        ctx.source(),
-        Action::Broadcast(Feedback::new(
-            "chat.type.announcement",
-            vec![sender, message],
-        )),
-    )?;
-    Ok(1)
-}
-
-fn me(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let action = ctx.string("action").unwrap_or_default().to_owned();
-    let sender = ctx.source().sender_name();
-    emit(
-        ctx.source(),
-        Action::Broadcast(Feedback::new("chat.type.emote", vec![sender, action])),
-    )?;
-    Ok(1)
 }
 
 /// Reads or changes a rule and answers with its value, which is also the result.
@@ -2371,9 +2341,7 @@ pub fn dispatcher() -> CommandDispatcher<Source> {
     );
 
     // ---- messaging ----
-    let msg = tree.register(message_builder());
-    tree.register(literal::<Source>("tell").redirect(msg));
-    tree.register(literal::<Source>("w").redirect(msg));
+    super::commands_chat::register(&mut tree);
 
     // ---- entity effects ----
     tree.register(kill_builder());
@@ -2499,14 +2467,6 @@ pub fn dispatcher() -> CommandDispatcher<Source> {
         literal::<Source>("list")
             .executes(|ctx| list_players(ctx, false))
             .then(literal("uuids").executes(|ctx| list_players(ctx, true))),
-    );
-    tree.register(
-        literal::<Source>("say")
-            .requires(|source| source.permission >= 2)
-            .then(argument("message", ArgumentType::Message).executes(say)),
-    );
-    tree.register(
-        literal::<Source>("me").then(argument("action", ArgumentType::Message).executes(me)),
     );
     tree.register(literal::<Source>("tps").executes(|ctx| send(ctx.source(), Action::Tps)));
     tree.register(literal::<Source>("mspt").executes(|ctx| send(ctx.source(), Action::Mspt)));
@@ -2875,10 +2835,10 @@ pub fn parse_ip(target: &str) -> Option<IpAddr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn source(permission: u8) -> Source {
+    pub(in crate::game) fn source(permission: u8) -> Source {
         let (actions, _) = tokio::sync::mpsc::unbounded_channel();
         Source {
             permission,
@@ -3757,29 +3717,53 @@ mod tests {
 
     #[test]
     fn msg_tell_and_w_message_players() {
-        let action = only("msg Alice hello world", 0);
+        use super::super::commands_extras::PlayerPacket;
+        let state = state_with(&[(ALICE, "Alice", 0), (BOB, "Bob", 0)]);
+        let tree = dispatcher();
+        let said = |input: &str, permission, from| {
+            let (source, mut received) = player_source(permission, from, state.clone());
+            let result = tree.execute(input, source);
+            let sent = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+            let lines = (sent.iter())
+                .map(|action| match action {
+                    Action::Packets {
+                        targets,
+                        packet: PlayerPacket::Chat(chat),
+                    } => {
+                        assert!(chat.chat_type.chat_type.0 >= 0);
+                        let name = super::super::names::plain(&chat.chat_type.name.0);
+                        format!("{}: {name}: {}", targets[0].as_u128(), chat.message.0)
+                    }
+                    Action::Feedback(feedback) => feedback.text.clone(),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>();
+            (result.ok(), lines)
+        };
+        let from_alice = Some((ALICE, "Alice"));
+        for alias in ["msg", "tell", "w"] {
+            let (result, lines) = said(&format!("{alias} Bob hello you"), 0, from_alice);
+            assert_eq!(result, Some(1));
+            assert_eq!(
+                lines,
+                [
+                    format!("{ALICE}: Alice: hello you"),
+                    format!("{BOB}: Alice: hello you")
+                ]
+            );
+        }
+        let (result, lines) = said("msg @a hi", 2, None);
+        assert_eq!(result, Some(2), "how many players were told");
         assert_eq!(
-            action,
-            Action::Message {
-                targets: EntityTarget::Name("Alice".into()),
-                text: "hello world".into(),
-            }
+            lines,
+            [
+                "You whisper to Alice: hi".to_owned(),
+                format!("{ALICE}: Server: hi"),
+                "You whisper to Bob: hi".to_owned(),
+                format!("{BOB}: Server: hi"),
+            ]
         );
-        assert_eq!(only("tell Alice hi", 0), {
-            Action::Message {
-                targets: EntityTarget::Name("Alice".into()),
-                text: "hi".into(),
-            }
-        });
-        assert_eq!(only("w @a hi", 2), {
-            Action::Message {
-                targets: EntityTarget::Selector {
-                    kind: SelectorKind::AllPlayers,
-                    options: Vec::new(),
-                },
-                text: "hi".into(),
-            }
-        });
+        assert!(said("msg Nobody hi", 0, from_alice).0.is_none());
         assert!(run("msg", 0).0.is_err());
     }
 
@@ -3804,16 +3788,7 @@ mod tests {
                 "{input}"
             );
             assert!(actions.is_empty(), "{input} produced {actions:?}");
-            assert!(run(input, 2).0.is_ok(), "{input} at level 2");
         }
-        // Plain names are not selectors and stay available to unprivileged sources.
-        assert_eq!(
-            only("msg Alice hi", 0),
-            Action::Message {
-                targets: EntityTarget::Name("Alice".into()),
-                text: "hi".into(),
-            }
-        );
         // Commands that already require gamemasters: unprivileged sources are rejected
         // and op sources are accepted.
         for input in [
@@ -4464,7 +4439,14 @@ mod tests {
             panic!("expected broadcast")
         };
         assert_eq!(feedback.key, "chat.type.announcement");
-        assert_eq!(feedback.args, ["Alice", "hello world"]);
+        assert_eq!(
+            feedback
+                .args
+                .iter()
+                .map(|a| super::super::names::plain(a))
+                .collect::<Vec<_>>(),
+            ["Alice", "hello world"]
+        );
         assert_eq!(feedback.text, "[Alice] hello world");
 
         let (guest, _) = player_source(0, Some((ALICE, "Alice")), state);
@@ -4481,7 +4463,14 @@ mod tests {
             panic!("expected broadcast")
         };
         assert_eq!(feedback.key, "chat.type.emote");
-        assert_eq!(feedback.args, ["Alice", "waves"]);
+        assert_eq!(
+            feedback
+                .args
+                .iter()
+                .map(|a| super::super::names::plain(a))
+                .collect::<Vec<_>>(),
+            ["Alice", "waves"]
+        );
         assert_eq!(feedback.text, "* Alice waves");
 
         let (alice, _) = player_source(0, Some((ALICE, "Alice")), state);
