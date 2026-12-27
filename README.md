@@ -63,6 +63,19 @@ Both versions ran on the same host with the same bot client. Differences within 
 
 **Join p99 at 400 bots** rose from 161 to 207 ms in this run (median of 3 runs each), while join p50 fell from 12.6 to 5.6 ms. Most of that rise came from the bots: 1.2.22 sends chunks sooner, and unpacking them kept the bots' cores busy while others joined. With bots that unpack only what they read, join p99 is 40 ms on 1.2.21 and 48 ms on 1.2.22 (median of 4 short runs each, ranges overlap).
 
+### After 1.2.22 (on `main`, not released yet)
+
+| | 1.2.22 | `main` |
+|---|---:|---:|
+| 🚪 Joining player gets all 169 chunks, every core busy with other programs (Linux) | 5.2 s | **2.5 s** |
+| 🚪 The same with three times as many busy programs | 13.0 s | **5.0 s** |
+| 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **279 chunks/s** |
+| 🔥 Nether, 12 threads | 402 chunks/s | **449 chunks/s** |
+| 🌌 End, 12 threads | 3,047 chunks/s | 3,273 chunks/s (noise) |
+| 👥 400 bots, join p50 / p99 | 3.1 / 43 ms | 3.2 / 49 ms (noise) |
+
+On an idle machine the join takes 0.9 s in both. All other figures on this page are for 1.2.22. [Data and method](docs/perf/unreleased-2026-12-27/README.md).
+
 ## Pros and cons
 
 ### ✅ Pros

@@ -1,0 +1,31 @@
+Ferrite pure-Rust worldgen — detailed measurement
+logical CPUs: 12, seed: 12345, data: vanilla/26.3/generated
+work: full RustGenerator::generate (terrain + structures + decoration), no lighting/serialization
+
+=== Overworld thread scaling (256 chunks x 5 reps) ===
+threads   median cps           min–max   speedup    effic.    p50 ms    p99 ms
+      1         54.1     52.0–54.4         1.00x    100.0%      0.95    256.21
+      2         84.4     83.0–84.5         1.56x     78.0%      1.01    204.41
+      3        116.5    115.4–117.3        2.15x     71.8%      1.14    135.71
+      4        153.1    150.3–155.2        2.83x     70.8%      1.23    270.15
+      5        180.1    177.0–181.4        3.33x     66.6%      1.27    252.51
+      6        201.1    196.4–212.6        3.72x     62.0%      1.59    223.82
+      7        227.8    210.1–229.4        4.21x     60.2%      1.75    242.75
+      8        235.3    227.5–247.9        4.35x     54.4%      1.82    259.87
+      9        246.0    245.0–249.2        4.55x     50.6%      2.74    253.65
+     10        256.6    246.1–260.1        4.74x     47.4%      4.53    260.73
+     11        270.9    260.4–273.4        5.01x     45.5%      6.76    268.41
+     12        278.9    271.8–281.8        5.16x     43.0%      9.93    268.96
+
+=== Dimension throughput (128 chunks x 3 reps) ===
+ dimension threads   median cps           min–max     ms/chunk     p99 ms
+ Overworld       1         35.7     35.3–35.9           27.999     332.46
+ Overworld       4         99.0     98.3–102.6          10.101     280.51
+ Overworld      12        186.3    186.0–188.4           5.369     308.42
+    Nether       1         85.2     76.9–86.0           11.743     143.96
+    Nether       4        271.2    250.9–275.7           3.687     117.22
+    Nether      12        449.3    448.1–452.4           2.226     134.53
+       End       1        697.6    691.3–726.3           1.433      17.63
+       End       4       2015.0   1842.1–2064.2          0.496      18.54
+       End      12       3273.2   3262.1–3290.4          0.306      18.12
+
