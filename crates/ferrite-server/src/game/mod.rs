@@ -137,6 +137,7 @@ pub use dimension::{
     Dimension, DimensionRegistry, RuntimeWorldCatalog, RuntimeWorldDescriptor, RuntimeWorldRequest,
 };
 mod block_tags;
+mod commands_admin;
 mod commands_chat;
 mod commands_data;
 mod commands_exec;
@@ -1793,6 +1794,8 @@ pub struct WorldSettings {
     pub admin: Option<Arc<AdminLists>>,
     /// Whether the whitelist starts enabled.
     pub whitelist: bool,
+    /// Whether players who leave the whitelist are disconnected (`enforce-whitelist`).
+    pub enforce_whitelist: bool,
     /// Where `playerdata/<uuid>.json` lives. `None` keeps no player state, which is what test
     /// worlds use: one process-wide directory made a bot resume the gamemode and position a
     /// same-named bot from another test world had saved.
@@ -1849,6 +1852,7 @@ impl Default for WorldSettings {
             plugin_event_errors: PluginEventPolicy::Allow,
             admin: None,
             whitelist: false,
+            enforce_whitelist: false,
             playerdata: None,
             plugin_commands: None,
             dimensions: None,
@@ -2962,6 +2966,8 @@ async fn run(
             initial_state.more.forced.insert((key, x, z));
         }
     }
+    initial_state.whitelist = settings.whitelist;
+    initial_state.enforce_whitelist = settings.enforce_whitelist;
     initial_state.more.simulation_distance =
         chunk_level::server_simulation(settings.simulation_distance);
     let command_state = Arc::new(Mutex::new(initial_state));
@@ -3240,7 +3246,6 @@ async fn run(
     // Where each player stood in the overworld when they entered the Nether (`nether_travel`).
     let mut entered_nether: fx::FxMap<Uuid, [f64; 3]> = fx::FxMap::default();
     let mut admin = settings.admin.clone();
-    let mut whitelist_enabled = settings.whitelist;
     let mut saving_enabled = true;
     // Keep the live world in memory, but persist the cached Anvil columns often enough that a
     // process crash does not discard several minutes of block changes.
@@ -3690,7 +3695,7 @@ async fn run(
                      let _ = outbound.send(Outbound::Disconnect(format!("Your IP address is banned from this server!\nReason: {}", ban.reason)));
                      continue;
                    }
-                   if whitelist_enabled && let Some(lists) = &admin && !lists.whitelist.contains(uuid) {
+                   if command_state.lock().unwrap_or_else(|e| e.into_inner()).whitelist && let Some(lists) = &admin && !lists.whitelist.contains(uuid) && lists.ops.level_of(uuid).is_none() {
                      let _ = outbound.send(Outbound::Disconnect("You are not white-listed on this server!".into()));
                      continue;
                    }
@@ -3782,7 +3787,7 @@ async fn run(
                            game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
                        }
                        let mode = saved.as_ref().map_or(game.default_gamemode, |s| s.gamemode);
-                       game.join_session(uuid, session, name.clone(), mode, max_players as i32);
+                       game.join_session(uuid, session, name.clone(), mode, max_players as i32); if let Some(player) = game.players.last_mut() { player.address = address; }
                        if mode == 3 && game.more.spectators.insert(uuid) {
                            game.more.waypoints_rev = game.more.waypoints_rev.wrapping_add(1);
                        }
@@ -4062,19 +4067,15 @@ async fn run(
                           }
                       }
                       command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.lock().unwrap_or_else(|e| e.into_inner()).clear_player_slots();
-                      let source_name = online.get(&uuid).map_or_else(|| "Server".to_owned(), |player| player.name.clone());
                       let runtime_dimension = online.get(&uuid).map_or(Dimension::Overworld, |p| p.dimension);
                       let runtime_world = player_worlds.get(&uuid).copied().unwrap_or(WorldId::Vanilla(runtime_dimension));
                       let mut runtime = CommandRuntime {
                           reply: Reply { outbound: Some(outbound), capture: None },
-                          source_uuid: Some(uuid),
-                          source_name,
                           origin,
                           state: &command_state,
                           online: &mut online,
                           permissions: &mut permissions,
                           admin: &mut admin,
-                          whitelist: &mut whitelist_enabled,
                           saving: &mut saving_enabled,
                           mailboxes: &mailboxes,
                           positions: &positions,
@@ -4138,7 +4139,7 @@ async fn run(
                           }
                           commands::Action::Feedback(feedback) => { if game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("send_command_feedback").unwrap_or(true) { emit(outbound, &SystemChat { content:feedback.to_plain_text(), overlay:false }); } }
                           commands::Action::PlayerFeedback { uuid: target, feedback } => { if let Some((_, _, target_outbound)) = mailboxes.get(&target) { emit(target_outbound, &SystemChat { content:feedback.to_plain_text(), overlay:false }); } },
-                          commands::Action::Broadcast(feedback) => { tracing::info!("{}", feedback.text); worlds.schedule_global(move |g| g.broadcast_answer(&feedback)); },
+                          commands::Action::Broadcast(feedback) => { tracing::info!("{}", feedback.text); let line = broadcast_packet(&feedback); for (_, _, outbound) in mailboxes.values() { let _ = outbound.send(line.clone()); } },
                           commands::Action::Plugin { name, args } => {
                               // Off the loop: a command may call `createWorld`/`unloadWorld`, which wait on this loop.
                               if let Some(plugins) = settings.plugins.clone() {
@@ -4332,10 +4333,13 @@ async fn run(
                               None => continue,
                           },
                       };
-                      let capture = Some(console_capture.take_for(&command).unwrap_or_default());
+                      let remote = console_capture.take_for(&command);
+                      // `RconConsoleSource` calls itself "Rcon".
+                      let console_name = if remote.is_some() { "Rcon" } else { "Server" };
+                      let capture = Some(remote.unwrap_or_default());
                       if let Some(capture) = &capture {
                           let show = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("send_command_feedback").unwrap_or(true);
-                          let speaker = op_feed::Speaker { name: "Server".to_owned(), uuid: None, show, log: false };
+                          let speaker = op_feed::Speaker { name: console_name.to_owned(), uuid: None, show, log: false };
                           let admins = command_state.lock().unwrap_or_else(|e| e.into_inner()).admins.clone();
                           admins.set(online_admins(&permissions, &mailboxes));
                           let _ = capture.admins.set((admins, speaker));
@@ -4348,7 +4352,7 @@ async fn run(
                           _ => (command_state.lock().unwrap_or_else(|e| e.into_inner()).world_spawn.map(f64::from), WorldId::Vanilla(Dimension::Overworld)),
                       };
                       let console_dimension = world_source(&dimensions, &runtime_world_catalog, console_world).map_or(Dimension::Overworld, |source| source.dimension());
-                      let command_source = commands::Source { permission: 4, origin: console_origin, yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: Some(Arc::new(world_edit::RegionEditor { regions: worlds.handles(), dimensions: Arc::clone(&dimensions), home: (Dimension::Overworld, WorldId::Vanilla(Dimension::Overworld), Arc::clone(dimensions.source(Dimension::Overworld))), tracking: Arc::clone(&tracking), signals: signal_tx.clone(), state: command_state.clone() })) };
+                      let command_source = commands::Source { permission: 4, origin: console_origin, yaw: 0.0, pitch: 0.0, uuid: None, name: Some(console_name.to_owned()), anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: Some(Arc::new(world_edit::RegionEditor { regions: worlds.handles(), dimensions: Arc::clone(&dimensions), home: (Dimension::Overworld, WorldId::Vanilla(Dimension::Overworld), Arc::clone(dimensions.source(Dimension::Overworld))), tracking: Arc::clone(&tracking), signals: signal_tx.clone(), state: command_state.clone() })) };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       // `Commands.performPrefixedCommand`: one slash may go; every space counts.
                       let typed = command.trim_end_matches(['\r', '\n']);
@@ -4404,14 +4408,11 @@ async fn run(
                       let mut stop = false;
                       let mut runtime = CommandRuntime {
                           reply: Reply { outbound: None, capture: capture.as_ref() },
-                          source_uuid: None,
-                          source_name: "Server".to_owned(),
                           origin: console_origin,
                           state: &command_state,
                           online: &mut online,
                           permissions: &mut permissions,
                           admin: &mut admin,
-                          whitelist: &mut whitelist_enabled,
                           saving: &mut saving_enabled,
                           mailboxes: &mailboxes,
                           positions: &positions,
@@ -4445,7 +4446,7 @@ async fn run(
                               broadcast_world_state_action(&action, &command_state, runtime.online);
                           }
                           commands::Action::Feedback(feedback) => say(&feedback.text),
-                          commands::Action::Broadcast(feedback) => { tracing::info!("{}", feedback.text); worlds.schedule_global(move |g| g.broadcast_answer(&feedback)); },
+                          commands::Action::Broadcast(feedback) => { tracing::info!("{}", feedback.text); let line = broadcast_packet(&feedback); for (_, _, outbound) in mailboxes.values() { let _ = outbound.send(line.clone()); } },
                           commands::Action::GameRuleChanged(name) => {
                               let book = command_state.lock().unwrap_or_else(|e| e.into_inner()).rules.clone();
                               if let Some(book) = book { book.tell_clients(&name, runtime.online); }
@@ -6310,17 +6311,25 @@ impl Reply<'_> {
     }
 }
 
+/// What a command tells everyone, as chat where it has a chat type.
+fn broadcast_packet(line: &commands::Feedback) -> Outbound {
+    match commands_chat::broadcast(line) {
+        Some(chat) => game::packet(&chat),
+        None => game::packet(&SystemChat {
+            content: line.to_plain_text(),
+            overlay: false,
+        }),
+    }
+}
+
 /// Applies command actions against the live game loop state.
 struct CommandRuntime<'a> {
     reply: Reply<'a>,
-    source_uuid: Option<Uuid>,
-    source_name: String,
     origin: [f64; 3],
     state: &'a Arc<Mutex<commands::GameState>>,
     online: &'a mut HashMap<Uuid, commands::OnlinePlayer>,
     permissions: &'a mut HashMap<Uuid, u8>,
     admin: &'a mut Option<Arc<AdminLists>>,
-    whitelist: &'a mut bool,
     saving: &'a mut bool,
     mailboxes: &'a fx::FxMap<Uuid, (u64, Mailbox, OutboundSender)>,
     positions: &'a Arc<Mutex<HashMap<Uuid, [f64; 3]>>>,
@@ -6385,56 +6394,6 @@ fn damage_kind(key: &str) -> survival::DamageKind {
 }
 
 impl CommandRuntime<'_> {
-    fn profiles(
-        &self,
-        target: &ferrite_command::arguments::EntityTarget,
-    ) -> Result<Vec<commands::ResolvedPlayer>, &'static str> {
-        // A selector only ever names online players, with every option applied.
-        if matches!(
-            target,
-            ferrite_command::arguments::EntityTarget::Selector { .. }
-        ) {
-            return self.targets(target).map_err(|_| "argument.player.unknown");
-        }
-        commands::resolve_profiles(
-            target,
-            self.online,
-            self.admin.as_deref(),
-            self.source_uuid,
-            self.origin,
-        )
-    }
-
-    fn targets(
-        &self,
-        target: &ferrite_command::arguments::EntityTarget,
-    ) -> Result<Vec<commands::ResolvedPlayer>, &'static str> {
-        if !matches!(
-            target,
-            ferrite_command::arguments::EntityTarget::Selector { .. }
-        ) {
-            return commands::resolve_online(target, self.online, self.source_uuid, self.origin);
-        }
-        // `resolve_online` knows no `tag`, `team` or `scores`: `/op @a[tag=x]` would have
-        // opped everyone, so selectors go through the full engine.
-        let selected = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            commands::resolve_players(&state, target, self.source_uuid, self.origin)
-        }
-        .map_err(|_| "argument.entity.notfound.player")?;
-        Ok(selected
-            .into_iter()
-            .filter_map(|uuid| {
-                self.online
-                    .get(&uuid)
-                    .map(|player| commands::ResolvedPlayer {
-                        uuid,
-                        name: player.name.clone(),
-                    })
-            })
-            .collect())
-    }
-
     fn teleport_player(&mut self, uuid: Uuid, pos: [f64; 3], yaw: f32, pitch: f32) {
         if let Some(player) = self.online.get_mut(&uuid) {
             player.pos = pos;
@@ -7385,160 +7344,13 @@ impl CommandRuntime<'_> {
                 self.write_entity_nbt(uuid, pos, dimension, nbt);
                 false
             }
-            Action::Op { targets } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let players = match self.profiles(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        self.reply.key(key, &[]);
-                        return false;
-                    }
-                };
-                let mut changed = false;
-                for player in players {
-                    if lists.ops.level_of(player.uuid).is_some() {
-                        self.reply.key("commands.op.failed", &[]);
-                        continue;
-                    }
-                    lists.ops.add_op(player.uuid, &player.name, 4, false);
-                    self.sync_player_permission(player.uuid, 4);
-                    self.reply.key("commands.op.success", &[&player.name]);
-                    changed = true;
-                }
-                if changed {
-                    flush_admin(&lists);
-                }
+            Action::SetPermission { player, level } => {
+                self.sync_player_permission(player, level);
                 false
             }
-            Action::Deop { targets } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let players = match self.profiles(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        self.reply.key(key, &[]);
-                        return false;
-                    }
-                };
-                let mut changed = false;
-                for player in players {
-                    if !lists.ops.remove_op(player.uuid) {
-                        self.reply.key("commands.deop.failed", &[]);
-                        continue;
-                    }
-                    self.sync_player_permission(player.uuid, 0);
-                    self.reply.key("commands.deop.success", &[&player.name]);
-                    changed = true;
-                }
-                if changed {
-                    flush_admin(&lists);
-                }
-                false
-            }
-            Action::WhitelistAdd { targets } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let players = match self.profiles(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        self.reply.key(key, &[]);
-                        return false;
-                    }
-                };
-                let mut changed = false;
-                for player in players {
-                    if lists.whitelist.contains(player.uuid) {
-                        self.reply.key("commands.whitelist.add.failed", &[]);
-                        continue;
-                    }
-                    lists.whitelist.add(player.uuid, &player.name);
-                    self.reply
-                        .key("commands.whitelist.add.success", &[&player.name]);
-                    changed = true;
-                }
-                if changed {
-                    flush_admin(&lists);
-                }
-                false
-            }
-            Action::WhitelistRemove { targets } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let players = match self.profiles(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        let removed = match &targets {
-                            ferrite_command::arguments::EntityTarget::Name(name)
-                                if lists.whitelist.remove_name(name) =>
-                            {
-                                self.reply.key("commands.whitelist.remove.success", &[name]);
-                                true
-                            }
-                            _ => false,
-                        };
-                        if removed {
-                            flush_admin(&lists);
-                        } else {
-                            self.reply.key(key, &[]);
-                        }
-                        return false;
-                    }
-                };
-                let mut changed = false;
-                for player in players {
-                    if lists.whitelist.remove(player.uuid) {
-                        self.reply
-                            .key("commands.whitelist.remove.success", &[&player.name]);
-                        changed = true;
-                    } else {
-                        self.reply.key("commands.whitelist.remove.failed", &[]);
-                    }
-                }
-                if changed {
-                    flush_admin(&lists);
-                }
-                false
-            }
-            Action::WhitelistList => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let names = lists.whitelist.names();
-                if names.is_empty() {
-                    self.reply.key("commands.whitelist.none", &[]);
-                } else {
-                    let count = names.len().to_string();
-                    let joined = names.join(", ");
-                    self.reply
-                        .key("commands.whitelist.list", &[&count, &joined]);
-                }
-                false
-            }
-            Action::WhitelistOn => {
-                if *self.whitelist {
-                    self.reply.key("commands.whitelist.alreadyOn", &[]);
-                } else {
-                    *self.whitelist = true;
-                    self.reply.key("commands.whitelist.enabled", &[]);
-                }
-                false
-            }
-            Action::WhitelistOff => {
-                if !*self.whitelist {
-                    self.reply.key("commands.whitelist.alreadyOff", &[]);
-                } else {
-                    *self.whitelist = false;
-                    self.reply.key("commands.whitelist.disabled", &[]);
+            Action::Disconnect { player, reason } => {
+                if let Some(online) = self.online.get(&player) {
+                    let _ = online.outbound.send(Outbound::Disconnect(reason));
                 }
                 false
             }
@@ -7555,174 +7367,6 @@ impl CommandRuntime<'_> {
                     Err(error) => self
                         .reply
                         .text(&format!("Failed to reload the whitelist: {error}")),
-                }
-                false
-            }
-            Action::Ban { targets, reason } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let players = match self.profiles(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        self.reply.key(key, &[]);
-                        return false;
-                    }
-                };
-                let mut changed = false;
-                for player in players {
-                    if lists.bans.is_banned(player.uuid) {
-                        self.reply.key("commands.ban.failed", &[]);
-                        continue;
-                    }
-                    lists
-                        .bans
-                        .ban(player.uuid, &player.name, &reason, &self.source_name, None);
-                    if let Some(online) = self.online.get(&player.uuid) {
-                        let _ = online.outbound.send(Outbound::Disconnect(reason.clone()));
-                    }
-                    self.reply
-                        .key("commands.ban.success", &[&player.name, &reason]);
-                    changed = true;
-                }
-                if changed {
-                    flush_admin(&lists);
-                }
-                false
-            }
-            Action::BanIp { target, reason } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let Some(ip) = commands::parse_ip(&target) else {
-                    self.reply.key("commands.banip.invalid", &[]);
-                    return false;
-                };
-                if lists.bans.is_ip_banned(&ip.to_string()) {
-                    self.reply.key("commands.banip.failed", &[]);
-                    return false;
-                }
-                lists
-                    .bans
-                    .ban_ip(&ip.to_string(), &reason, &self.source_name, None);
-                flush_admin(&lists);
-                self.reply
-                    .key("commands.banip.success", &[&ip.to_string(), &reason]);
-                false
-            }
-            Action::Pardon { targets } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let players = match self.profiles(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        let name = match &targets {
-                            ferrite_command::arguments::EntityTarget::Name(name) => Some(name),
-                            _ => None,
-                        };
-                        let removed = name.and_then(|name| {
-                            lists
-                                .bans
-                                .player_bans()
-                                .into_iter()
-                                .find(|ban| ban.name.eq_ignore_ascii_case(name))
-                        });
-                        if let Some(ban) = removed {
-                            lists.bans.unban(ban.uuid);
-                            flush_admin(&lists);
-                            self.reply.key("commands.pardon.success", &[name.unwrap()]);
-                        } else {
-                            self.reply.key(key, &[]);
-                        }
-                        return false;
-                    }
-                };
-                let mut changed = false;
-                for player in players {
-                    if lists.bans.unban(player.uuid) {
-                        self.reply.key("commands.pardon.success", &[&player.name]);
-                        changed = true;
-                    } else {
-                        self.reply.key("commands.pardon.failed", &[]);
-                    }
-                }
-                if changed {
-                    flush_admin(&lists);
-                }
-                false
-            }
-            Action::PardonIp { target } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                let Some(ip) = commands::parse_ip(&target) else {
-                    self.reply.key("commands.pardonip.invalid", &[]);
-                    return false;
-                };
-                if lists.bans.unban_ip(&ip.to_string()) {
-                    flush_admin(&lists);
-                    self.reply
-                        .key("commands.pardonip.success", &[&ip.to_string()]);
-                } else {
-                    self.reply.key("commands.pardonip.failed", &[]);
-                }
-                false
-            }
-            Action::BanList { ips } => {
-                let Some(lists) = self.admin.clone() else {
-                    self.reply.text("Administration lists are unavailable");
-                    return false;
-                };
-                if ips {
-                    let bans = lists.bans.ip_bans();
-                    if bans.is_empty() {
-                        self.reply.key("commands.banlist.none", &[]);
-                    } else {
-                        let count = bans.len().to_string();
-                        self.reply.key("commands.banlist.list", &[&count]);
-                        for ban in bans {
-                            self.reply.key(
-                                "commands.banlist.entry",
-                                &[&ban.ip, &ban.source, &ban.reason],
-                            );
-                        }
-                    }
-                } else {
-                    let bans = lists.bans.player_bans();
-                    if bans.is_empty() {
-                        self.reply.key("commands.banlist.none", &[]);
-                    } else {
-                        let count = bans.len().to_string();
-                        self.reply.key("commands.banlist.list", &[&count]);
-                        for ban in bans {
-                            self.reply.key(
-                                "commands.banlist.entry",
-                                &[&ban.name, &ban.source, &ban.reason],
-                            );
-                        }
-                    }
-                }
-                false
-            }
-            Action::Kick { targets, reason } => {
-                let players = match self.targets(&targets) {
-                    Ok(players) => players,
-                    Err(key) => {
-                        self.reply.key(key, &[]);
-                        return false;
-                    }
-                };
-                for player in players {
-                    if let Some(online) = self.online.get(&player.uuid) {
-                        let _ = online.outbound.send(Outbound::Disconnect(reason.clone()));
-                    }
-                    self.reply
-                        .key("commands.kick.success", &[&player.name, &reason]);
                 }
                 false
             }

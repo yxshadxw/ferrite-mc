@@ -651,6 +651,56 @@ fn waypoint_target(ctx: &CommandContext<Source>) -> Result<uuid::Uuid, CommandEr
     Ok(first.uuid)
 }
 
+/// The waypoints of this dimension by the names of who sends them; clicking one goes there.
+fn waypoint_names(ctx: &CommandContext<Source>) -> Vec<String> {
+    let dimension = ctx.source().dimension;
+    let game = ctx.source().state.lock().unwrap();
+    let entities = game.entities.lock().unwrap();
+    let players = game.players.iter().map(|p| (p.uuid, p.pos, p.dimension));
+    let extras =
+        super::waypoints::non_player_transmitters(&game.more.attributes, &entities, |uuid| {
+            game.players.iter().any(|p| p.uuid == *uuid)
+        });
+    let extras = extras
+        .iter()
+        .filter_map(|extra| entities.get(extra.uuid))
+        .map(|entity| (entity.uuid, entity.pos, entity.dimension));
+    players
+        .chain(extras)
+        .filter(|(_, _, at)| *at == dimension)
+        .filter_map(|(uuid, pos, _)| {
+            let field =
+                |key: &str, value: &str| (key.to_owned(), ferrite_nbt::Tag::String(value.into()));
+            let name = super::names::of(&game, &entities, uuid)?;
+            let mut name = super::text_components::of_argument(&name);
+            let [x, y, z] = pos.map(|v| v.floor() as i32);
+            let command = format!("/execute in {} run tp @s {x} {y} {z}", dimension.key());
+            let click = [
+                field("action", "suggest_command"),
+                field("command", &command),
+            ];
+            let tooltip = [field("translate", "chat.coordinates.tooltip")];
+            let hover = [
+                field("action", "show_text"),
+                (
+                    "value".to_owned(),
+                    ferrite_nbt::Tag::Compound(tooltip.into_iter().collect()),
+                ),
+            ];
+            let compound = ferrite_nbt::Tag::Compound;
+            name.insert("click_event".into(), compound(click.into_iter().collect()));
+            name.insert("hover_event".into(), compound(hover.into_iter().collect()));
+            let icon = game.more.waypoints.get(&uuid);
+            let color = icon
+                .and_then(|icon| icon.color.as_deref())
+                .and_then(super::waypoints::color_of)
+                .map_or_else(|| "#FFFFFF".to_owned(), |color| format!("#{color:06X}"));
+            name.insert("color".into(), ferrite_nbt::Tag::String(color.into()));
+            Some(super::text_components::argument(name))
+        })
+        .collect()
+}
+
 fn waypoint_tree() -> NodeBuilder<Source> {
     fn set(
         ctx: &CommandContext<Source>,
@@ -665,7 +715,7 @@ fn waypoint_tree() -> NodeBuilder<Source> {
             game.more.waypoints_rev = game.more.waypoints_rev.wrapping_add(1);
         }
         send(ctx.source(), Action::Feedback(Feedback::new(key, args)))?;
-        Ok(1)
+        Ok(0)
     }
     let color_name = |ctx: &CommandContext<Source>, key: &str| match ctx.argument(key) {
         Some(ArgumentValue::Raw(text) | ArgumentValue::String(text)) => text.clone(),
@@ -674,22 +724,7 @@ fn waypoint_tree() -> NodeBuilder<Source> {
     literal::<Source>("waypoint")
         .requires(|s| s.permission >= 2)
         .then(literal::<Source>("list").executes(|ctx| {
-            let names: Vec<String> = {
-                let game = ctx.source().state.lock().unwrap();
-                let mut names: Vec<String> = game.players.iter().map(|p| p.name.clone()).collect();
-                let entities = game.entities.lock().unwrap();
-                let extras = super::waypoints::non_player_transmitters(
-                    &game.more.attributes,
-                    &entities,
-                    |uuid| game.players.iter().any(|p| p.uuid == *uuid),
-                );
-                for extra in extras {
-                    if let Some(ent) = entities.get(extra.uuid) {
-                        names.push(ent.display_name());
-                    }
-                }
-                names
-            };
+            let names = waypoint_names(ctx);
             let dimension = ctx.source().dimension.key().to_owned();
             let key = if names.is_empty() {
                 "commands.waypoint.list.empty"
@@ -703,7 +738,11 @@ fn waypoint_tree() -> NodeBuilder<Source> {
                     if names.is_empty() {
                         vec![dimension]
                     } else {
-                        vec![names.len().to_string(), dimension, names.join(", ")]
+                        vec![
+                            names.len().to_string(),
+                            dimension,
+                            super::names::list(names.clone()),
+                        ]
                     },
                 )),
             )?;
@@ -1129,7 +1168,7 @@ mod tests {
                 source.clone()
             )
             .unwrap(),
-            1
+            0
         );
         assert_eq!(
             state

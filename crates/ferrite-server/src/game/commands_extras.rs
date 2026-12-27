@@ -14,8 +14,8 @@ use ferrite_command::{
 use ferrite_net::game::{OutboundSender, packet};
 use ferrite_protocol::{
     packets::play::{
-        BossBar, ClearDialog, ClearTitles, DefaultSpawn, DisguisedChat, LevelParticles, PlayerTeam,
-        PostEffects, ResetScore, SetActionBarText, SetBorderCenter, SetBorderLerpSize,
+        BossBar, ClearDialog, ClearTitles, ClientboundDisguisedChat, DefaultSpawn, LevelParticles,
+        PlayerTeam, PostEffects, ResetScore, SetActionBarText, SetBorderCenter, SetBorderLerpSize,
         SetBorderSize, SetBorderWarningDelay, SetBorderWarningDistance, SetDisplayObjective,
         SetObjective, SetScore, SetSubtitleText, SetTitleText, SetTitlesAnimation, ShowDialog,
         SoundEffect, StopSound, SystemChat, Transfer,
@@ -38,7 +38,7 @@ pub enum PlayerPacket {
     TitleTimes(SetTitlesAnimation),
     ClearTitles(ClearTitles),
     Tellraw(SystemChat),
-    Chat(DisguisedChat),
+    Chat(ClientboundDisguisedChat),
     Sound(SoundEffect),
     StopSound(StopSound),
     Particles(LevelParticles),
@@ -327,7 +327,13 @@ pub(crate) fn kept_component(raw: &str) -> String {
     if is_component_source(trimmed) {
         trimmed.to_owned()
     } else {
-        component_text(trimmed)
+        let text = component_text(trimmed);
+        if is_component_source(&text) {
+            // Text such as `[R] ` that reads as a component itself.
+            let whole = super::text_components::text(&text);
+            return ferrite_nbt::snbt::format(&ferrite_nbt::Tag::Compound(whole));
+        }
+        text
     }
 }
 
@@ -381,6 +387,14 @@ fn json_component_text(value: &serde_json::Value) -> String {
                     .unwrap_or_default();
                 let args = args.iter().map(String::as_str).collect::<Vec<_>>();
                 text = super::feedback::render(key, &args);
+            }
+            // `PlayerSprite.defaultFallback`.
+            if let Some(player) = fields.get("player") {
+                let name = player.get("name").and_then(serde_json::Value::as_str);
+                text = name.map_or_else(
+                    || "[unknown player head]".to_owned(),
+                    |name| format!("[{name} head]"),
+                );
             }
             if let Some(extra) = fields.get("extra").and_then(serde_json::Value::as_array) {
                 for part in extra {
@@ -973,7 +987,8 @@ fn stop_sound(
             vec![sound],
         ),
         (None, None) => feedback(ctx, "commands.stopsound.success.sourceless.any", Vec::new()),
-    }
+    }?;
+    Ok(count(&targets))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1209,7 +1224,7 @@ fn particle(
         .argument("speed")
         .and_then(ArgumentValue::as_f32)
         .unwrap_or(0.0);
-    let count = if full {
+    let amount = if full {
         ctx.integer("count").unwrap_or(1)
     } else {
         1
@@ -1242,6 +1257,7 @@ fn particle(
             "The particle was not visible for anybody",
         ));
     }
+    let reached = count(&viewers);
     packets(
         ctx,
         viewers,
@@ -1259,7 +1275,7 @@ fn particle(
             // `sendParticles(.., maxSpeed, count)` repeats the one speed on every axis.
             speed_y: speed,
             speed_z: speed,
-            count: ferrite_protocol::VarInt(count),
+            count: ferrite_protocol::VarInt(amount),
             randomization: ferrite_protocol::VarInt(0),
         }),
     )?;
@@ -1269,7 +1285,8 @@ fn particle(
     } else {
         format!("minecraft:{id}")
     };
-    feedback(ctx, "commands.particle.success", vec![name])
+    feedback(ctx, "commands.particle.success", vec![name])?;
+    Ok(reached)
 }
 
 // ---------------------------------------------------------------------------------------------

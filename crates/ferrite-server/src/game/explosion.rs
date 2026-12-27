@@ -759,7 +759,7 @@ pub(super) mod tests {
         // Vanilla 26.3 `#minecraft:bypasses_armor` does NOT include `explosion` / `player_explosion`.
         assert!(!DamageKind::Explosion.bypasses_armor());
         assert!(DamageKind::Generic.bypasses_armor());
-        assert!(!DamageKind::Explosion.bypasses_invulnerability());
+        assert!(DamageKind::Explosion.ignores_creative());
         let mut survival = Survival::default();
         assert!(survival.damage(DamageKind::Explosion, 4.0));
         assert!(

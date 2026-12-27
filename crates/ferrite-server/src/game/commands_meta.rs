@@ -204,34 +204,34 @@ fn answer(
 
 /// `CommandResponseTracker`: what a command did to each of its targets.
 #[derive(Default)]
-struct Tracker {
+pub(super) struct Tracker {
     values: Vec<(String, i32)>,
 }
 
 impl Tracker {
-    fn of(targets: &[String], value: i32) -> Self {
+    pub(super) fn of(targets: &[String], value: i32) -> Self {
         Self {
             values: targets.iter().map(|t| (t.clone(), value)).collect(),
         }
     }
 
-    fn track(&mut self, target: &str, value: i32) {
+    pub(super) fn track(&mut self, target: &str, value: i32) {
         self.values.push((target.to_owned(), value));
     }
 
-    fn total(&self) -> i32 {
+    pub(super) fn total(&self) -> i32 {
         self.values
             .iter()
             .fold(0, |sum, (_, value)| sum.wrapping_add(*value))
     }
 
     /// The only target, or how many there are, and whether it is the only one.
-    fn any(&self) -> (String, bool) {
+    pub(super) fn any(&self) -> (String, bool) {
         Self::shown(self.values.iter())
     }
 
     /// The same, counting only targets with a value other than 0.
-    fn non_zero(&self) -> (String, bool) {
+    pub(super) fn non_zero(&self) -> (String, bool) {
         Self::shown(self.values.iter().filter(|(_, value)| *value != 0))
     }
 

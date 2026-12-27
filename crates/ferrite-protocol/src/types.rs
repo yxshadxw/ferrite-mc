@@ -455,6 +455,20 @@ impl PlainText {
         Self::translatable(key, &args, Some(color), Some(fallback))
     }
 
+    /// What a [`PlainText::translatable`] or [`PlainText::colored`] component reads as in
+    /// English; `None` for the others.
+    pub fn english(&self) -> Option<&str> {
+        if let Some(mut rest) = self.0.strip_prefix(TRANSLATE_PREFIX) {
+            next_spec_field(&mut rest)?;
+            let key = next_spec_field(&mut rest)?;
+            let fallback = next_spec_field(&mut rest)?;
+            return Some(if fallback.is_empty() { key } else { fallback });
+        }
+        let mut rest = self.0.strip_prefix(COLORED_PREFIX)?;
+        next_spec_field(&mut rest)?;
+        next_spec_field(&mut rest)
+    }
+
     /// The SNBT source of a [`PlainText::rich`] component.
     pub fn source(&self) -> Option<&str> {
         self.0.strip_prefix(RICH_PREFIX)

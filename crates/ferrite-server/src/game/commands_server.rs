@@ -655,7 +655,6 @@ fn trigger_tree() -> NodeBuilder<Source> {
 fn trigger_value(ctx: &CommandContext<Source>, mode: TriggerMode) -> Result<i32, CommandError> {
     let source = ctx.source();
     let uuid = source.uuid.ok_or_else(player_only)?;
-    let holder = source.name.clone().unwrap_or_default();
     // Scoreboard objectives are plain names, not namespaced ids: `trigger foo` is objective `foo`
     // (this used to look up `minecraft:foo` and never found an objective).
     let objective = ctx
@@ -669,6 +668,8 @@ fn trigger_value(ctx: &CommandContext<Source>, mode: TriggerMode) -> Result<i32,
             .ok_or_else(|| CommandError::failed("missing value argument"))?
     };
     let mut state = source.state.lock().unwrap();
+    let player = state.players.iter().find(|player| player.uuid == uuid);
+    let holder = player.ok_or_else(player_only)?.name.clone();
     let Some(entry) = state.objectives.get(&objective) else {
         return Err(CommandError::failed(format!(
             "Unknown scoreboard objective '{objective}'"
@@ -680,6 +681,7 @@ fn trigger_value(ctx: &CommandContext<Source>, mode: TriggerMode) -> Result<i32,
             "You can only trigger objectives that are 'trigger' type",
         ));
     }
+    let shown = super::names::objective(&objective, &entry.display_name);
     if !state
         .trigger_enabled
         .remove(&(objective.clone(), holder.clone()))
@@ -688,7 +690,7 @@ fn trigger_value(ctx: &CommandContext<Source>, mode: TriggerMode) -> Result<i32,
             "You cannot trigger this objective yet",
         ));
     }
-    let key = (holder, objective.clone());
+    let key = (holder.clone(), objective.clone());
     let current = *state.scores.get(&key).unwrap_or(&0);
     let value = if mode == TriggerMode::Set {
         amount
@@ -702,7 +704,7 @@ fn trigger_value(ctx: &CommandContext<Source>, mode: TriggerMode) -> Result<i32,
         Action::Packets {
             targets: vec![uuid],
             packet: super::commands_extras::PlayerPacket::SetScore(SetScore {
-                entity: source.name.clone().unwrap_or_default(),
+                entity: holder,
                 objective: objective.clone(),
                 value: VarInt(value),
                 display_name: None,
@@ -711,18 +713,19 @@ fn trigger_value(ctx: &CommandContext<Source>, mode: TriggerMode) -> Result<i32,
         },
     )?;
     match mode {
-        TriggerMode::Simple => feedback(ctx, "commands.trigger.simple.success", vec![objective]),
+        TriggerMode::Simple => feedback(ctx, "commands.trigger.simple.success", vec![shown]),
         TriggerMode::Add => feedback(
             ctx,
             "commands.trigger.add.success",
-            vec![objective, amount.to_string()],
+            vec![shown, amount.to_string()],
         ),
         TriggerMode::Set => feedback(
             ctx,
             "commands.trigger.set.success",
-            vec![objective, value.to_string()],
+            vec![shown, value.to_string()],
         ),
-    }
+    }?;
+    Ok(value)
 }
 
 /// Adds every command family above to the server tree.

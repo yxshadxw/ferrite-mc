@@ -25,8 +25,8 @@ pub const MAX_FOOD: i32 = 20;
 pub const MAX_SATURATION: f32 = 20.0;
 /// Vanilla `Player.getMaxAirSupply()` (`300` ticks = 15 s underwater).
 pub const MAX_AIR: i32 = 300;
-/// Vanilla `LivingEntity.invulnerableDuration` (1 s).
-pub const INVULNERABLE_TICKS: i32 = 20;
+/// What a full hit sets `LivingEntity.damageCooldownTime` to; the first half holds off repeats.
+pub const DAMAGE_COOLDOWN: i32 = 20;
 /// `Entity.setSecondsOnFire(15)` from `Entity.lavaHurt`.
 pub const LAVA_FIRE_TICKS: i32 = 300;
 /// `Entity.setSecondsOnFire(8)` while standing in a fire block.
@@ -249,11 +249,6 @@ impl DamageKind {
         )
     }
 
-    /// `DamageTypeTags.BYPASSES_INVULNERABILITY`: void damage and `/kill`.
-    pub fn bypasses_invulnerability(self) -> bool {
-        matches!(self, Self::Void | Self::GenericKill)
-    }
-
     /// Whether survival mode should be the only game mode that takes this damage. Creative is
     /// invulnerable to everything except the bypassing sources; spectators take nothing.
     pub fn ignores_creative(self) -> bool {
@@ -461,8 +456,10 @@ pub struct Survival {
     /// `LivingEntity.absorptionAmount`.
     pub absorption: f32,
     pub food: FoodData,
-    /// `invulnerableTime`; damage is ignored while positive unless the source bypasses it.
+    /// `damageCooldownTime`: while over ten only the part of a hit above `last_hurt` counts.
     pub invulnerable: i32,
+    /// `lastHurt`: the last hit before armor and effects.
+    pub last_hurt: f32,
     /// `airSupply`; starts full and drops below zero underwater.
     pub air: i32,
     /// Set by the caller each tick from the player's effects.
@@ -587,6 +584,7 @@ impl Default for Survival {
             absorption: 0.0,
             food: FoodData::default(),
             invulnerable: 0,
+            last_hurt: 0.0,
             air: MAX_AIR,
             underwater_air: UnderwaterAir::Drain,
             fire_ticks: 0,
@@ -742,25 +740,51 @@ impl Survival {
         self.health = self.health.min(self.max_health);
     }
 
-    /// `LivingEntity.hurt` after damage-type filtering: absorption absorbs first, the rest is
-    /// taken from health, and any accepted hit starts the 20-tick invulnerability window.
-    ///
-    /// Returns whether the hit landed (absorption still counts as a landed hit).
+    /// The hit no other hit may repeat right now: `lastHurt` in the first half of the cooldown.
+    /// No damage type is in `#bypasses_cooldown`.
+    pub fn hurt_guard(&self) -> Option<f32> {
+        (self.invulnerable > DAMAGE_COOLDOWN / 2).then_some(self.last_hurt)
+    }
+
+    /// The cooldown of `LivingEntity.hurtServer`: the part of a hit that counts, or `None` for
+    /// one no harder than the last.
+    pub fn uncovered(&self, amount: f32) -> Option<f32> {
+        match self.hurt_guard() {
+            Some(last) if amount <= last => None,
+            Some(last) => Some(amount - last),
+            None => Some(amount),
+        }
+    }
+
+    /// A whole hit without armor or effects. Returns whether it landed.
+    #[cfg(test)]
     pub fn damage(&mut self, kind: DamageKind, amount: f32) -> bool {
         if self.dead || amount <= 0.0 {
             return false;
         }
-        if self.invulnerable > 0 && !kind.bypasses_invulnerability() {
+        let Some(rest) = self.uncovered(amount) else {
             return false;
+        };
+        self.take_hit(kind, amount, rest);
+        true
+    }
+
+    /// `LivingEntity.actuallyHurt`: absorption absorbs first, the rest is taken from health.
+    /// `raw` is the hit before armor and effects, `amount` what they and the cooldown left.
+    /// Returns whether it was a full hit, which starts the cooldown and shows.
+    pub fn take_hit(&mut self, kind: DamageKind, raw: f32, amount: f32) -> bool {
+        let full = self.hurt_guard().is_none();
+        self.last_hurt = raw;
+        if full {
+            self.invulnerable = DAMAGE_COOLDOWN;
+            self.shaken = true;
         }
-        let mut remaining = amount;
+        let mut remaining = amount.max(0.0);
         if self.absorption > 0.0 {
             let absorbed = remaining.min(self.absorption);
             self.absorption -= absorbed;
             remaining -= absorbed;
         }
-        self.invulnerable = INVULNERABLE_TICKS;
-        self.shaken = true;
         if remaining > 0.0 {
             self.health = (self.health - remaining).max(0.0);
         }
@@ -770,7 +794,7 @@ impl Survival {
             self.death_cause = Some(kind);
             self.eating = None;
         }
-        true
+        full
     }
 
     /// Marks the current values as sent (`ClientboundSetHealthPacket`).
@@ -1127,18 +1151,22 @@ mod tests {
         assert_eq!(s.absorption, 2.0);
         assert_eq!(s.health, 20.0);
         // The accepted hit starts invulnerability, even though absorption ate it all.
-        assert_eq!(s.invulnerable, INVULNERABLE_TICKS);
+        assert_eq!(s.invulnerable, DAMAGE_COOLDOWN);
         assert!(!s.damage(DamageKind::Fall, 3.0));
-        // Bypassing sources ignore the window.
-        assert!(s.damage(DamageKind::Void, 1.0));
-        assert_eq!(s.absorption, 1.0);
-        // Twenty environment ticks clear the invulnerability window for the next hit.
-        for _ in 0..INVULNERABLE_TICKS {
+        assert!(!s.damage(DamageKind::Void, 1.0));
+        // A harder hit takes only the difference, and does not start the cooldown again.
+        s.environment_tick([0.0; 3], true, false, false, false, 0, false);
+        assert!(s.damage(DamageKind::Void, 4.0));
+        assert_eq!((s.absorption, s.health), (1.0, 20.0));
+        assert_eq!(s.invulnerable, DAMAGE_COOLDOWN - 1);
+        assert!(!s.damage(DamageKind::Fall, 4.0));
+        // Half the cooldown later the next hit counts in full.
+        for _ in 1..DAMAGE_COOLDOWN / 2 {
             assert!(!s.damage(DamageKind::Magic, 1.0));
             s.environment_tick([0.0; 3], true, false, false, false, 0, false);
         }
-        assert_eq!(s.invulnerable, 0);
         assert!(s.damage(DamageKind::Magic, 3.0));
+        assert_eq!((s.absorption, s.health), (0.0, 18.0));
     }
 
     #[test]

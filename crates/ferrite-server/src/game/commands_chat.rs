@@ -9,7 +9,7 @@ use ferrite_command::{
 };
 use ferrite_nbt::Tag;
 use ferrite_protocol::VarInt;
-use ferrite_protocol::packets::play::{ChatTypeBound, DisguisedChat};
+use ferrite_protocol::packets::play::{ChatTypeBound, ClientboundDisguisedChat};
 use ferrite_protocol::types::PlainText;
 use uuid::Uuid;
 
@@ -29,12 +29,12 @@ fn disguised(
     sender: &str,
     target: Option<&str>,
     message: &str,
-) -> Option<DisguisedChat> {
+) -> Option<ClientboundDisguisedChat> {
     let (kind, _) = TYPES.iter().find(|(_, line)| *line == key)?;
     let id = ferrite_data::registries::data_entries("chat_type")?
         .iter()
         .position(|entry| entry.trim_start_matches("minecraft:") == *kind)?;
-    Some(DisguisedChat {
+    Some(ClientboundDisguisedChat {
         message: PlainText(message.to_owned()),
         chat_type: ChatTypeBound {
             chat_type: VarInt(i32::try_from(id).ok()?),
@@ -45,7 +45,7 @@ fn disguised(
 }
 
 /// `/say` and `/me` as the chat they are; other broadcasts have no chat type.
-pub(super) fn broadcast(line: &Feedback) -> Option<DisguisedChat> {
+pub(super) fn broadcast(line: &Feedback) -> Option<ClientboundDisguisedChat> {
     match (line.key, line.args.as_slice()) {
         ("chat.type.announcement" | "chat.type.emote", [sender, message]) => {
             disguised(line.key, sender, None, message)
@@ -77,7 +77,7 @@ fn to_everyone(
 fn to_player(
     source: &Source,
     player: Uuid,
-    chat: Option<DisguisedChat>,
+    chat: Option<ClientboundDisguisedChat>,
 ) -> Result<i32, CommandError> {
     let Some(chat) = chat else {
         return Ok(0);

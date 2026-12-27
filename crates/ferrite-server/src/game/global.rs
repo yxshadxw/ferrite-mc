@@ -1648,16 +1648,6 @@ impl GlobalRegion {
         let state = state.lock().unwrap_or_else(|e| e.into_inner());
         super::names::online(&state, id, name)
     }
-    /// What a command tells everyone.
-    pub fn broadcast_answer(&self, line: &super::commands::Feedback) {
-        let Some(chat) = super::commands_chat::broadcast(line) else {
-            return self.broadcast(&line.to_plain_text().0);
-        };
-        let chat = encode_for_fanout(self.shared_encoder.as_deref(), &chat);
-        for player in self.players.values() {
-            let _ = player.outbound.send(chat.clone());
-        }
-    }
     /// Registers or replaces a player's chat session and tells every client about it, so they
     /// can verify that player's message signatures (`INITIALIZE_CHAT`).
     pub fn chat_session(&mut self, id: Uuid, data: RemoteChatSessionData) {

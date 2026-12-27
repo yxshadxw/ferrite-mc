@@ -186,7 +186,7 @@ pub(super) fn list(names: Vec<String>) -> String {
 }
 
 /// `ComponentUtils.wrapInSquareBrackets`.
-fn bracketed(inner: Compound) -> Compound {
+pub(super) fn bracketed(inner: Compound) -> Compound {
     let mut whole = translated("chat.square_brackets".to_owned());
     whole.insert("with".into(), Tag::List(List::Compound(vec![inner])));
     whole
@@ -236,6 +236,11 @@ pub(super) fn bossbar(id: &str, bar: &BossBarState) -> String {
     super::text_components::argument(whole)
 }
 
+/// `Advancement.name` as an argument.
+pub(super) fn advancement(id: &str) -> String {
+    super::advancement_packets::name_component(id).map_or_else(|| id.to_owned(), |name| name.0)
+}
+
 /// The display name of a player by the team its name is in, for those who know nothing else.
 pub(super) fn online(state: &GameState, uuid: Uuid, name: &str) -> String {
     let team = (state.teams.iter()).find(|(_, team)| team.members.contains(name));
@@ -253,8 +258,9 @@ pub(super) fn in_line(state: &GameState, line: PlainText) -> PlainText {
 
 /// What an argument of an answer reads as.
 pub(super) fn plain(argument: &str) -> String {
-    match PlainText(argument.to_owned()).source() {
+    let text = PlainText(argument.to_owned());
+    match text.source() {
         Some(source) => super::commands_extras::component_text(source),
-        None => argument.to_owned(),
+        None => text.english().unwrap_or(argument).to_owned(),
     }
 }

@@ -1271,6 +1271,8 @@ async fn console_stop_is_dispatched() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn message_command_reaches_target_and_sender() {
+    use ferrite_protocol::packets::play::ClientboundDisguisedChat;
+
     let world = World::start();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1290,17 +1292,31 @@ async fn message_command_reaches_target_and_sender() {
     bob.until(46).await;
 
     alice.raw(7, "msg Bob hello there").await;
-    assert_eq!(
-        bob.chat_containing("Alice whispers to you: hello there")
-            .await,
-        "Alice whispers to you: hello there"
-    );
-    assert_eq!(
-        alice
-            .chat_containing("You whisper to Bob: hello there")
-            .await,
-        "You whisper to Bob: hello there"
-    );
+    for (bot, chat_type, sender, target) in [
+        (&mut bob, "minecraft:msg_command_incoming", "Alice", None),
+        (
+            &mut alice,
+            "minecraft:msg_command_outgoing",
+            "Alice",
+            Some("Bob"),
+        ),
+    ] {
+        let body = bot.until(ClientboundDisguisedChat::ID).await;
+        let chat = ClientboundDisguisedChat::decode(&mut body.as_slice()).unwrap();
+        assert_eq!(chat.message.0, "hello there");
+        assert_eq!(super::names::plain(&chat.chat_type.name.0), sender);
+        let to = chat
+            .chat_type
+            .target_name
+            .map(|name| super::names::plain(&name.0));
+        assert_eq!(to.as_deref(), target);
+        let id = ferrite_data::registries::data_entries("chat_type")
+            .unwrap()
+            .iter()
+            .position(|entry| *entry == chat_type)
+            .unwrap();
+        assert_eq!(chat.chat_type.chat_type.0, id as i32);
+    }
 
     drop((alice, bob));
     world.shutdown().await.unwrap();
@@ -1436,7 +1452,6 @@ async fn admin_commands_persist_to_the_lists() {
         "save-all",
         "save-off",
         "save-on",
-        "kick Ghost",
         "deop Alice",
         "whitelist reload",
     ] {

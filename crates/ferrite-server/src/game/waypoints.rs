@@ -271,7 +271,7 @@ const NAMED: [(&str, u32); 16] = [
     ("white", 0xFFFFFF),
 ];
 
-fn color_of(text: &str) -> Option<u32> {
+pub(super) fn color_of(text: &str) -> Option<u32> {
     if let Some((_, rgb)) = NAMED.iter().find(|(name, _)| *name == text) {
         return Some(*rgb);
     }

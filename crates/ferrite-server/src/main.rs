@@ -59,6 +59,8 @@ struct Config {
     ops: Vec<OpConfig>,
     /// Enforce `whitelist.json` for new connections.
     whitelist: bool,
+    /// Disconnect players who are taken off the whitelist while it is on.
+    enforce_whitelist: bool,
     /// Settings for pure-Rust world generation (`generator = 'rust'`).
     worldgen: WorldgenSettings,
     /// Fine-grained traffic compression & batching controls (`[network]`).
@@ -380,6 +382,7 @@ impl Default for Config {
             log_language: "auto".into(),
             ops: Vec::new(),
             whitelist: false,
+            enforce_whitelist: false,
             worldgen: WorldgenSettings::default(),
             network: NetworkSettings::default(),
             rate_limits: RateLimitSettings::default(),
@@ -439,6 +442,7 @@ log-language = "auto"
 forwarding = "none"
 forwarding-secret = ""
 whitelist = false
+enforce_whitelist = false
 # Source RCON (remote console). Needs both an address and a password, for example
 # rcon-bind = "127.0.0.1:25575". Commands run as the console.
 # rcon-password = ""
@@ -1410,6 +1414,7 @@ async fn run_server(
         plugin_event_errors: game::PluginEventPolicy::Allow,
         admin: Some(admin),
         whitelist: config.whitelist,
+        enforce_whitelist: config.enforce_whitelist,
         playerdata: Some(startup_dirs.playerdata.clone()),
         plugin_commands: None,
         dimensions: Some(dimensions),

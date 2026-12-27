@@ -7,9 +7,7 @@ use ferrite_admin::AdminLists;
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError,
     CommandSyntaxError, EntityAnchor, argument,
-    arguments::{
-        Coordinates, EntityTarget, GameMode, RegistryParser, SelectorKind, WorldCoordinate,
-    },
+    arguments::{Coordinates, EntityTarget, GameMode, RegistryParser, WorldCoordinate},
     literal,
 };
 use ferrite_entity::mob::MobKind;
@@ -59,6 +57,8 @@ pub struct PlayerVitals {
     /// `Fire`: ticks the player still burns.
     pub fire: i32,
     pub selected_slot: i32,
+    /// [`Survival::hurt_guard`](super::survival::Survival::hurt_guard).
+    pub hurt_guard: Option<f32>,
     /// Vanilla `Inventory` entries (`{Slot, id, count, components}`), non-empty slots only.
     /// `Some` only when the region saw the inventory revision change; `None` keeps the
     /// command state's stored copy so a scalar-only change does not rebuild the NBT.
@@ -71,6 +71,8 @@ pub struct PlayerEntry {
     /// Login session; a reconnect gets a new one, so old leads are not revived.
     pub session: u64,
     pub name: String,
+    /// Where the player connects from; `None` for connections without one.
+    pub address: Option<IpAddr>,
     pub game_mode: i32,
     /// `/spawnpoint`: block position, yaw and pitch; `None` until the player sets one.
     pub spawn: Option<([i32; 3], f32, f32)>,
@@ -108,6 +110,8 @@ pub struct PlayerEntry {
     pub fire: i32,
     /// `SelectedItemSlot`.
     pub selected_slot: i32,
+    /// The last hit while its cooldown holds off weaker ones, as the region last reported it.
+    pub hurt_guard: Option<f32>,
     /// Vanilla `Inventory`: `{Slot, id, count, components}` for each non-empty slot.
     pub inventory: Vec<Tag>,
 }
@@ -182,6 +186,9 @@ pub struct TeamState {
 pub struct GameState {
     /// The online operators, who hear about each other's commands.
     pub admins: super::op_feed::Admins,
+    /// Whether only listed players may join, and whether others already here must leave.
+    pub whitelist: bool,
+    pub enforce_whitelist: bool,
     pub default_gamemode: i32,
     pub difficulty: i32,
     /// Ticks of the overworld clock (`/time set` and `/time add`).
@@ -194,6 +201,8 @@ pub struct GameState {
     pub end_clock: super::commands_time::ClockState,
     /// Total world ticks (`/time query gametime`).
     pub game_time: i64,
+    /// The last `/damage` of each entity and when: its region acts on it only after the command.
+    pub commanded_hurts: HashMap<Uuid, (f32, i64)>,
     pub weather: Weather,
     /// Ticks until precipitation ends; remains active while thunder is active.
     pub rain_duration: i32,
@@ -256,6 +265,8 @@ impl GameState {
     pub fn new(default_gamemode: i32, seed: i64, max_players: i32) -> Self {
         Self {
             admins: Default::default(),
+            whitelist: false,
+            enforce_whitelist: false,
             default_gamemode,
             difficulty: 2,
             clock_time: 0,
@@ -264,6 +275,7 @@ impl GameState {
             clock_frac: 0.0,
             end_clock: super::commands_time::ClockState::default(),
             game_time: 0,
+            commanded_hurts: HashMap::new(),
             weather: Weather::Clear,
             rain_duration: 0,
             thunder_duration: 0,
@@ -331,6 +343,7 @@ impl GameState {
                 .find(|(_, team)| team.members.contains(&name))
                 .map(|(name, _)| name.clone()),
             name,
+            address: None,
             game_mode,
             spawn: None,
             effects: BTreeMap::new(),
@@ -347,6 +360,7 @@ impl GameState {
             xp_progress: 0.0,
             xp_total: 0,
             xp_commands: 0,
+            hurt_guard: None,
             air: 300,
             fire: 0,
             selected_slot: 0,
@@ -419,6 +433,7 @@ impl GameState {
             player.air = vitals.air;
             player.fire = vitals.fire;
             player.selected_slot = vitals.selected_slot;
+            player.hurt_guard = vitals.hurt_guard;
             if let Some(inventory) = &vitals.inventory {
                 player.inventory.clone_from(inventory);
             }
@@ -1045,43 +1060,16 @@ pub enum Action {
         pitch: f32,
     },
     Kill(EntityView),
-    Op {
-        targets: EntityTarget,
+    /// The operator level a player has from now on.
+    SetPermission {
+        player: Uuid,
+        level: u8,
     },
-    Deop {
-        targets: EntityTarget,
+    Disconnect {
+        player: Uuid,
+        reason: String,
     },
-    WhitelistAdd {
-        targets: EntityTarget,
-    },
-    WhitelistRemove {
-        targets: EntityTarget,
-    },
-    WhitelistList,
-    WhitelistOn,
-    WhitelistOff,
     WhitelistReload,
-    Ban {
-        targets: EntityTarget,
-        reason: String,
-    },
-    BanIp {
-        target: String,
-        reason: String,
-    },
-    Pardon {
-        targets: EntityTarget,
-    },
-    PardonIp {
-        target: String,
-    },
-    BanList {
-        ips: bool,
-    },
-    Kick {
-        targets: EntityTarget,
-        reason: String,
-    },
     Stop,
     SaveAll {
         flush: bool,
@@ -1303,13 +1291,6 @@ impl Source {
     }
 }
 
-/// A player resolved from an entity argument.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedPlayer {
-    pub uuid: Uuid,
-    pub name: String,
-}
-
 /// Online player state the command handlers need.
 #[derive(Debug, Clone)]
 pub struct OnlinePlayer {
@@ -1429,12 +1410,6 @@ pub(crate) fn anchor(
     ctx.argument(name)
         .and_then(ArgumentValue::as_entity_anchor)
         .ok_or_else(|| CommandError::failed(format!("missing anchor argument '{name}'")))
-}
-
-fn message_arg(ctx: &CommandContext<Source>, name: &str) -> Result<String, CommandError> {
-    ctx.string(name)
-        .map(str::to_owned)
-        .ok_or_else(|| CommandError::failed(format!("missing text argument '{name}'")))
 }
 
 fn location_branch(targets: bool) -> ferrite_command::NodeBuilder<Source> {
@@ -1648,155 +1623,6 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
             nbt,
         },
     )
-}
-
-fn admin_targets_command(
-    name: &'static str,
-    action: fn(EntityTarget) -> Action,
-) -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>(name)
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .then(
-            argument("targets", ArgumentType::GameProfile)
-                .executes(move |ctx| send(ctx.source(), action(entity(ctx, "targets")?))),
-        )
-}
-
-fn whitelist_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("whitelist")
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .then(literal("add").then(
-            argument("targets", ArgumentType::GameProfile).executes(|ctx| {
-                send(
-                    ctx.source(),
-                    Action::WhitelistAdd {
-                        targets: entity(ctx, "targets")?,
-                    },
-                )
-            }),
-        ))
-        .then(
-            literal("remove").then(argument("targets", ArgumentType::GameProfile).executes(
-                |ctx| {
-                    send(
-                        ctx.source(),
-                        Action::WhitelistRemove {
-                            targets: entity(ctx, "targets")?,
-                        },
-                    )
-                },
-            )),
-        )
-        .then(literal("list").executes(|ctx| send(ctx.source(), Action::WhitelistList)))
-        .then(literal("on").executes(|ctx| send(ctx.source(), Action::WhitelistOn)))
-        .then(literal("off").executes(|ctx| send(ctx.source(), Action::WhitelistOff)))
-        .then(literal("reload").executes(|ctx| send(ctx.source(), Action::WhitelistReload)))
-}
-
-fn ban_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("ban")
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .then(
-            argument("targets", ArgumentType::GameProfile)
-                .executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::Ban {
-                            targets: entity(ctx, "targets")?,
-                            reason: "Banned by an operator.".into(),
-                        },
-                    )
-                })
-                .then(argument("reason", ArgumentType::Message).executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::Ban {
-                            targets: entity(ctx, "targets")?,
-                            reason: message_arg(ctx, "reason")?,
-                        },
-                    )
-                })),
-        )
-}
-
-fn ban_ip_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("ban-ip")
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .then(
-            argument("target", ArgumentType::word())
-                .executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::BanIp {
-                            target: message_arg(ctx, "target")?,
-                            reason: "Banned by an operator.".into(),
-                        },
-                    )
-                })
-                .then(argument("reason", ArgumentType::Message).executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::BanIp {
-                            target: message_arg(ctx, "target")?,
-                            reason: message_arg(ctx, "reason")?,
-                        },
-                    )
-                })),
-        )
-}
-
-fn pardon_ip_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("pardon-ip")
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .then(argument("target", ArgumentType::word()).executes(|ctx| {
-            send(
-                ctx.source(),
-                Action::PardonIp {
-                    target: message_arg(ctx, "target")?,
-                },
-            )
-        }))
-}
-
-fn banlist_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("banlist")
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .executes(|ctx| send(ctx.source(), Action::BanList { ips: false }))
-        .then(literal("ips").executes(|ctx| send(ctx.source(), Action::BanList { ips: true })))
-        .then(literal("players").executes(|ctx| send(ctx.source(), Action::BanList { ips: false })))
-}
-
-fn kick_builder() -> ferrite_command::NodeBuilder<Source> {
-    literal::<Source>("kick")
-        .requires(|source| source.permission >= 3)
-        .restricted(true)
-        .then(
-            argument("targets", ArgumentType::players())
-                .executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::Kick {
-                            targets: entity(ctx, "targets")?,
-                            reason: "Kicked by an operator".into(),
-                        },
-                    )
-                })
-                .then(argument("reason", ArgumentType::Message).executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::Kick {
-                            targets: entity(ctx, "targets")?,
-                            reason: message_arg(ctx, "reason")?,
-                        },
-                    )
-                })),
-        )
 }
 
 fn save_all_builder() -> ferrite_command::NodeBuilder<Source> {
@@ -2349,21 +2175,7 @@ pub fn dispatcher() -> CommandDispatcher<Source> {
     tree.register(summon_builder());
 
     // ---- administration ----
-    tree.register(admin_targets_command("op", |targets| Action::Op {
-        targets,
-    }));
-    tree.register(admin_targets_command("deop", |targets| Action::Deop {
-        targets,
-    }));
-    tree.register(whitelist_builder());
-    tree.register(ban_builder());
-    tree.register(ban_ip_builder());
-    tree.register(admin_targets_command("pardon", |targets| Action::Pardon {
-        targets,
-    }));
-    tree.register(pardon_ip_builder());
-    tree.register(banlist_builder());
-    tree.register(kick_builder());
+    super::commands_admin::register(&mut tree);
 
     // ---- server control ----
     tree.register(
@@ -2578,247 +2390,6 @@ pub fn dispatcher() -> CommandDispatcher<Source> {
     // the rest of the tree must already be in place.
     super::commands_exec::register(&mut tree);
     tree
-}
-
-/// Resolves players from an entity argument against the online players.
-pub fn resolve_online(
-    target: &EntityTarget,
-    online: &HashMap<Uuid, OnlinePlayer>,
-    source: Option<Uuid>,
-    origin: [f64; 3],
-) -> Result<Vec<ResolvedPlayer>, &'static str> {
-    let mut players: Vec<ResolvedPlayer> = match target {
-        EntityTarget::Name(name) => online
-            .iter()
-            .find(|(_, player)| player.name.eq_ignore_ascii_case(name))
-            .map(|(uuid, player)| ResolvedPlayer {
-                uuid: *uuid,
-                name: player.name.clone(),
-            })
-            .into_iter()
-            .collect(),
-        EntityTarget::Uuid(raw) => Uuid::parse_str(raw)
-            .ok()
-            .and_then(|uuid| {
-                online.get(&uuid).map(|player| ResolvedPlayer {
-                    uuid,
-                    name: player.name.clone(),
-                })
-            })
-            .into_iter()
-            .collect(),
-        EntityTarget::Selector { kind, .. } => match kind {
-            SelectorKind::Myself => source
-                .and_then(|uuid| {
-                    online.get(&uuid).map(|player| ResolvedPlayer {
-                        uuid,
-                        name: player.name.clone(),
-                    })
-                })
-                .into_iter()
-                .collect(),
-            SelectorKind::AllPlayers | SelectorKind::AllEntities => online
-                .iter()
-                .map(|(uuid, player)| ResolvedPlayer {
-                    uuid: *uuid,
-                    name: player.name.clone(),
-                })
-                .collect(),
-            SelectorKind::RandomPlayer => {
-                let mut all: Vec<_> = online
-                    .iter()
-                    .map(|(uuid, player)| ResolvedPlayer {
-                        uuid: *uuid,
-                        name: player.name.clone(),
-                    })
-                    .collect();
-                all.sort_by(|a, b| a.name.cmp(&b.name));
-                if all.is_empty() {
-                    Vec::new()
-                } else {
-                    let index = (Uuid::new_v4().as_u128() % all.len() as u128) as usize;
-                    vec![all.swap_remove(index)]
-                }
-            }
-            SelectorKind::NearestPlayer | SelectorKind::NearestEntity => online
-                .iter()
-                .min_by(|(_, a), (_, b)| {
-                    let distance = |player: &OnlinePlayer| {
-                        player
-                            .pos
-                            .iter()
-                            .zip(origin)
-                            .map(|(a, b)| (a - b) * (a - b))
-                            .sum::<f64>()
-                    };
-                    distance(a).total_cmp(&distance(b))
-                })
-                .map(|(uuid, player)| ResolvedPlayer {
-                    uuid: *uuid,
-                    name: player.name.clone(),
-                })
-                .into_iter()
-                .collect(),
-        },
-    };
-    players.sort_by(|a, b| a.name.cmp(&b.name));
-    players.dedup_by_key(|player| player.uuid);
-
-    let empty_key = if matches!(
-        target,
-        EntityTarget::Selector {
-            kind: SelectorKind::Myself,
-            ..
-        }
-    ) {
-        "argument.entity.notfound.entity"
-    } else {
-        "argument.entity.notfound.player"
-    };
-    if players.is_empty() {
-        return Err(empty_key);
-    }
-    apply_options(target, players, online, origin)
-}
-
-fn apply_options(
-    target: &EntityTarget,
-    players: Vec<ResolvedPlayer>,
-    online: &HashMap<Uuid, OnlinePlayer>,
-    origin: [f64; 3],
-) -> Result<Vec<ResolvedPlayer>, &'static str> {
-    let EntityTarget::Selector { options, .. } = target else {
-        return Ok(players);
-    };
-    let mut players = players;
-    for option in options {
-        match option.key.as_str() {
-            "name" => {
-                let expected = option.value.trim_matches('"');
-                players.retain(|player| player.name == expected);
-            }
-            "distance" => {
-                let range = option.value.trim();
-                let (min, max) = range.split_once("..").map_or_else(
-                    || match range.parse::<f64>() {
-                        Ok(value) => (value, value),
-                        Err(_) => (0.0, f64::INFINITY),
-                    },
-                    |(min, max)| {
-                        (
-                            min.parse().unwrap_or(0.0),
-                            max.parse().unwrap_or(f64::INFINITY),
-                        )
-                    },
-                );
-                let distance = |player: &ResolvedPlayer| {
-                    online.get(&player.uuid).map_or(0.0, |p| {
-                        p.pos
-                            .iter()
-                            .zip(origin)
-                            .map(|(a, b)| (a - b) * (a - b))
-                            .sum::<f64>()
-                            .sqrt()
-                    })
-                };
-                players.retain(|player| {
-                    let d = distance(player);
-                    d >= min && d <= max
-                });
-            }
-            "limit" => {
-                if let Ok(limit) = option.value.parse::<usize>() {
-                    players.truncate(limit);
-                }
-            }
-            "sort" => match option.value.as_str() {
-                "nearest" => players.sort_by(|a, b| {
-                    let distance = |player: &ResolvedPlayer| {
-                        online.get(&player.uuid).map_or(0.0, |p| {
-                            p.pos
-                                .iter()
-                                .zip(origin)
-                                .map(|(x, y)| (x - y) * (x - y))
-                                .sum::<f64>()
-                        })
-                    };
-                    distance(a).total_cmp(&distance(b))
-                }),
-                "furthest" => players.sort_by(|a, b| {
-                    let distance = |player: &ResolvedPlayer| {
-                        online.get(&player.uuid).map_or(0.0, |p| {
-                            p.pos
-                                .iter()
-                                .zip(origin)
-                                .map(|(x, y)| (x - y) * (x - y))
-                                .sum::<f64>()
-                        })
-                    };
-                    distance(b).total_cmp(&distance(a))
-                }),
-                "random" => {
-                    let length = players.len();
-                    if length > 0 {
-                        let index = (Uuid::new_v4().as_u128() % length as u128) as usize;
-                        players.swap(0, index);
-                    }
-                }
-                _ => return Err("argument.entity.options.sort.irreversible"),
-            },
-            _ => {}
-        }
-    }
-    Ok(players)
-}
-
-/// Resolves game profiles for admin commands: online players first, then the profile cache.
-///
-/// Names that are neither online nor cached are rejected, matching a server that has never
-/// seen the profile.
-pub fn resolve_profiles(
-    target: &EntityTarget,
-    online: &HashMap<Uuid, OnlinePlayer>,
-    admin: Option<&AdminLists>,
-    source: Option<Uuid>,
-    origin: [f64; 3],
-) -> Result<Vec<ResolvedPlayer>, &'static str> {
-    let online_players = resolve_online(target, online, source, origin).unwrap_or_default();
-    if !online_players.is_empty() || matches!(target, EntityTarget::Selector { .. }) {
-        if online_players.is_empty() {
-            return Err("argument.player.unknown");
-        }
-        return Ok(online_players);
-    }
-    let (raw, uuid) = match target {
-        EntityTarget::Name(raw) => (raw.as_str(), Uuid::parse_str(raw).ok()),
-        EntityTarget::Uuid(raw) => (raw.as_str(), Uuid::parse_str(raw).ok()),
-        EntityTarget::Selector { .. } => unreachable!(),
-    };
-    if let Some(uuid) = uuid {
-        let name = online
-            .get(&uuid)
-            .map(|player| player.name.clone())
-            .or_else(|| admin.and_then(|admin| admin.usercache.name_for(uuid)))
-            .unwrap_or_else(|| uuid.to_string());
-        return Ok(vec![ResolvedPlayer { uuid, name }]);
-    }
-    let cached = admin.and_then(|admin| {
-        admin
-            .usercache
-            .uuid_for(raw)
-            .map(|uuid| (uuid, admin.usercache.name_for(uuid)))
-    });
-    Ok(match cached {
-        Some((uuid, cached_name)) => vec![ResolvedPlayer {
-            uuid,
-            name: cached_name.unwrap_or_else(|| raw.to_owned()),
-        }],
-        // Vanilla's profile cache creates an offline profile for names it has never seen.
-        None => vec![ResolvedPlayer {
-            uuid: offline_uuid(raw),
-            name: raw.to_owned(),
-        }],
-    })
 }
 
 /// Vanilla's offline-mode UUID: a version-3 UUID of `OfflinePlayer:<name>`.
@@ -3808,136 +3379,25 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn op_and_deop_require_admin() {
-        denied("op Alice");
-        denied("deop Alice");
-        assert_eq!(
-            only("op Alice", 3),
-            Action::Op {
-                targets: EntityTarget::Name("Alice".into()),
-            }
-        );
-        assert_eq!(
-            only("deop Alice", 3),
-            Action::Deop {
-                targets: EntityTarget::Name("Alice".into()),
-            }
-        );
-        assert!(run("op", 3).0.is_err());
-    }
-
-    #[test]
-    fn whitelist_requires_admin() {
-        denied("whitelist add Alice");
-        denied("whitelist on");
-        assert_eq!(
-            only("whitelist add Alice", 3),
-            Action::WhitelistAdd {
-                targets: EntityTarget::Name("Alice".into()),
-            }
-        );
-        assert_eq!(
-            only("whitelist remove Alice", 3),
-            Action::WhitelistRemove {
-                targets: EntityTarget::Name("Alice".into()),
-            }
-        );
-        assert_eq!(only("whitelist list", 3), Action::WhitelistList);
-        assert_eq!(only("whitelist on", 3), Action::WhitelistOn);
-        assert_eq!(only("whitelist off", 3), Action::WhitelistOff);
+    fn administration_requires_admin() {
+        for input in [
+            "op Alice",
+            "deop Alice",
+            "whitelist add Alice",
+            "whitelist on",
+            "ban Alice",
+            "ban-ip 127.0.0.1",
+            "pardon Alice",
+            "pardon-ip 127.0.0.1",
+            "banlist",
+            "kick Alice",
+        ] {
+            denied(input);
+        }
+        for input in ["op", "whitelist add", "ban", "ban-ip", "pardon", "kick"] {
+            assert!(run(input, 3).0.is_err(), "{input}");
+        }
         assert_eq!(only("whitelist reload", 3), Action::WhitelistReload);
-        assert!(run("whitelist add", 3).0.is_err());
-    }
-
-    #[test]
-    fn ban_requires_admin_and_defaults_the_reason() {
-        denied("ban Alice");
-        assert_eq!(
-            only("ban Alice", 3),
-            Action::Ban {
-                targets: EntityTarget::Name("Alice".into()),
-                reason: "Banned by an operator.".into(),
-            }
-        );
-        assert_eq!(
-            only("ban Alice griefing", 3),
-            Action::Ban {
-                targets: EntityTarget::Name("Alice".into()),
-                reason: "griefing".into(),
-            }
-        );
-        assert!(run("ban", 3).0.is_err());
-    }
-
-    #[test]
-    fn ban_ip_requires_admin_and_accepts_a_reason() {
-        denied("ban-ip 127.0.0.1");
-        assert_eq!(
-            only("ban-ip 127.0.0.1", 3),
-            Action::BanIp {
-                target: "127.0.0.1".into(),
-                reason: "Banned by an operator.".into(),
-            }
-        );
-        assert_eq!(
-            only("ban-ip 127.0.0.1 griefing", 3),
-            Action::BanIp {
-                target: "127.0.0.1".into(),
-                reason: "griefing".into(),
-            }
-        );
-        assert!(run("ban-ip", 3).0.is_err());
-    }
-
-    #[test]
-    fn pardon_commands_require_admin() {
-        denied("pardon Alice");
-        denied("pardon-ip 127.0.0.1");
-        assert_eq!(
-            only("pardon Alice", 3),
-            Action::Pardon {
-                targets: EntityTarget::Name("Alice".into()),
-            }
-        );
-        assert_eq!(
-            only("pardon-ip 127.0.0.1", 3),
-            Action::PardonIp {
-                target: "127.0.0.1".into(),
-            }
-        );
-        assert!(run("pardon", 3).0.is_err());
-    }
-
-    #[test]
-    fn banlist_requires_admin_and_lists_both_kinds() {
-        denied("banlist");
-        assert_eq!(only("banlist", 3), Action::BanList { ips: false });
-        assert_eq!(only("banlist players", 3), Action::BanList { ips: false });
-        assert_eq!(only("banlist ips", 3), Action::BanList { ips: true });
-        assert!(run("banlist everything", 3).0.is_err());
-    }
-
-    #[test]
-    fn kick_requires_admin_and_defaults_the_reason() {
-        denied("kick Alice");
-        assert_eq!(
-            only("kick Alice", 3),
-            Action::Kick {
-                targets: EntityTarget::Name("Alice".into()),
-                reason: "Kicked by an operator".into(),
-            }
-        );
-        assert_eq!(
-            only("kick @a nice try", 3),
-            Action::Kick {
-                targets: EntityTarget::Selector {
-                    kind: SelectorKind::AllPlayers,
-                    options: Vec::new(),
-                },
-                reason: "nice try".into(),
-            }
-        );
-        assert!(run("kick", 3).0.is_err());
     }
 
     #[test]
@@ -3954,149 +3414,6 @@ pub(super) mod tests {
         assert_eq!(only("save-all", 4), Action::SaveAll { flush: false });
         assert_eq!(only("save-all flush", 4), Action::SaveAll { flush: true });
         assert!(run("save-all slowly", 4).0.is_err());
-    }
-
-    #[test]
-    fn entity_and_profile_resolution_use_online_then_cache() {
-        use ferrite_admin::AdminLists;
-
-        let alice = Uuid::from_u128(1);
-        let bob = Uuid::from_u128(2);
-        let carol = Uuid::from_u128(3);
-        let mut online = HashMap::new();
-        for (uuid, name, pos) in [
-            (alice, "Alice", [0.0, 64.0, 0.0]),
-            (bob, "Bob", [100.0, 64.0, 0.0]),
-            (carol, "Carol", [10.0, 64.0, 0.0]),
-        ] {
-            let (outbound, _) = OutboundSender::channel(1 << 20);
-            online.insert(
-                uuid,
-                OnlinePlayer {
-                    name: name.into(),
-                    entity: 0,
-                    outbound,
-                    pos,
-                    yaw: 0.0,
-                    pitch: 0.0,
-                    dimension: crate::game::Dimension::Overworld,
-                    view: 10,
-                },
-            );
-        }
-
-        let name = |name: &str| EntityTarget::Name(name.into());
-        assert_eq!(
-            resolve_online(&name("alice"), &online, None, [0.0; 3]).unwrap(),
-            [ResolvedPlayer {
-                uuid: alice,
-                name: "Alice".into()
-            }]
-        );
-        assert_eq!(
-            resolve_online(&name("Nobody"), &online, None, [0.0; 3]).unwrap_err(),
-            "argument.entity.notfound.player"
-        );
-        let all = |options| EntityTarget::Selector {
-            kind: SelectorKind::AllPlayers,
-            options,
-        };
-        let names = |players: Vec<ResolvedPlayer>| {
-            players
-                .into_iter()
-                .map(|player| player.name)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            names(resolve_online(&all(Vec::new()), &online, None, [0.0; 3]).unwrap()),
-            ["Alice", "Bob", "Carol"]
-        );
-        assert_eq!(
-            names(
-                resolve_online(
-                    &all(vec![ferrite_command::arguments::SelectorOption {
-                        key: "limit".into(),
-                        value: "1".into()
-                    }]),
-                    &online,
-                    None,
-                    [0.0; 3]
-                )
-                .unwrap()
-            ),
-            ["Alice"]
-        );
-        assert_eq!(
-            names(
-                resolve_online(
-                    &all(vec![ferrite_command::arguments::SelectorOption {
-                        key: "name".into(),
-                        value: "Bob".into()
-                    }]),
-                    &online,
-                    None,
-                    [0.0; 3]
-                )
-                .unwrap()
-            ),
-            ["Bob"]
-        );
-        assert_eq!(
-            names(
-                resolve_online(
-                    &EntityTarget::Selector {
-                        kind: SelectorKind::NearestPlayer,
-                        options: Vec::new()
-                    },
-                    &online,
-                    None,
-                    [100.0, 64.0, 0.0]
-                )
-                .unwrap()
-            ),
-            ["Bob"]
-        );
-        assert_eq!(
-            resolve_online(
-                &EntityTarget::Selector {
-                    kind: SelectorKind::Myself,
-                    options: Vec::new(),
-                },
-                &online,
-                Some(carol),
-                [0.0; 3]
-            )
-            .unwrap(),
-            [ResolvedPlayer {
-                uuid: carol,
-                name: "Carol".into()
-            }]
-        );
-
-        let dir = std::env::temp_dir().join(format!("ferrite-command-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let admin = AdminLists::load(&dir).unwrap();
-        let offline = Uuid::from_u128(4);
-        admin.usercache.cache("Offline", offline);
-        assert_eq!(
-            resolve_profiles(&name("Offline"), &online, Some(&admin), None, [0.0; 3]).unwrap(),
-            [ResolvedPlayer {
-                uuid: offline,
-                name: "Offline".into()
-            }]
-        );
-        assert_eq!(
-            resolve_profiles(&name("Ghost"), &online, Some(&admin), None, [0.0; 3]).unwrap(),
-            [ResolvedPlayer {
-                uuid: offline_uuid("Ghost"),
-                name: "Ghost".into()
-            }]
-        );
-        assert_eq!(
-            offline_uuid("Alice"),
-            Uuid::parse_str("10920508-d5d8-3eed-93d2-92f193afe7d7").unwrap()
-        );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Vanilla levels from `commands.json`: `tp`/`teleport`/`kill` = gamemasters (2),

@@ -2835,8 +2835,103 @@ fn test_stop(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     Ok(1)
 }
 
-fn profile_text(name: &str, id: uuid::Uuid) -> String {
-    format!("{{id:\"{id}\",name:\"{name}\"}}")
+/// `FetchProfileCommand.reportResolvedProfile`: what a click does with the profile.
+fn profile_actions(profile: ferrite_nbt::Compound) -> String {
+    use super::{names::bracketed, text_components};
+    use ferrite_nbt::{Compound, List, Tag, snbt};
+    let field = |key: &str, value: Tag| (key.to_owned(), value);
+    let text = |text: &str| Tag::String(text.into());
+    let source = snbt::format(&Tag::Compound(profile.clone()));
+    let mut head: Compound = [
+        field("object", text("player")),
+        field("player", Tag::Compound(profile)),
+    ]
+    .into_iter()
+    .collect();
+    let head_source = snbt::format(&Tag::Compound(head.clone()));
+    head.insert("color".into(), text("white"));
+    let copy = |value: &str| {
+        [
+            field("action", text("copy_to_clipboard")),
+            field("value", text(value)),
+        ]
+    };
+    let run = |command: String| {
+        [
+            field("action", text("run_command")),
+            field("command", text(&command)),
+        ]
+    };
+    let button = |key: &str, click: [(String, Tag); 2], with: Option<Compound>| {
+        let mut whole: Compound = [
+            field("translate", text(&format!("commands.fetchprofile.{key}"))),
+            field("color", text("green")),
+            field("click_event", Tag::Compound(click.into_iter().collect())),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(with) = with {
+            whole.insert("with".into(), Tag::List(List::Compound(vec![with])));
+        }
+        bracketed(whole)
+    };
+    let give = format!("give @s minecraft:player_head[profile={source}]");
+    let summon = format!("summon minecraft:mannequin ~ ~ ~ {{profile:{source}}}");
+    let mut parts = Vec::new();
+    for part in [
+        button("copy_component", copy(&source), None),
+        button("give_item", run(give), None),
+        button("summon_mannequin", run(summon), None),
+        button("copy_text", copy(&head_source), Some(head)),
+    ] {
+        if !parts.is_empty() {
+            parts.push(text_components::text(" "));
+        }
+        parts.push(part);
+    }
+    let mut whole = text_components::text("");
+    whole.insert("extra".into(), Tag::List(List::Compound(parts)));
+    text_components::argument(whole)
+}
+
+/// `ResolvableProfile` of a name and UUID.
+fn profile(name: &str, id: uuid::Uuid) -> ferrite_nbt::Compound {
+    use ferrite_nbt::Tag;
+    let bits = id.as_u128();
+    let ints = [96, 64, 32, 0].map(|shift| (bits >> shift) as u32 as i32);
+    [
+        ("id".to_owned(), Tag::IntArray(ints.to_vec())),
+        ("name".to_owned(), Tag::String(name.into())),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The profile of a player or mannequin (`FetchProfileCommand.printForEntity`).
+fn fetch_entity_profile(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
+    use ferrite_nbt::Tag;
+    let found = super::commands_exec::resolve_in(ctx, "entity")?;
+    let Some(entity) = found.first() else {
+        return Err(failure("argument.entity.notfound.entity", vec![]));
+    };
+    let shown = super::names::shown(ctx.source(), entity);
+    let mannequin = entity.kind.map(ferrite_data::entity_props::get);
+    let profile = if entity.player {
+        profile(&entity.name, entity.uuid)
+    } else if mannequin.is_some_and(|props| props.key.ends_with("mannequin")) {
+        let data = super::commands_data::entity_data(ctx.source(), entity.uuid);
+        match data {
+            Some(Tag::Compound(mut data)) => match data.shift_remove("profile") {
+                Some(Tag::Compound(profile)) => profile,
+                _ => Default::default(),
+            },
+            _ => Default::default(),
+        }
+    } else {
+        return Err(failure("commands.fetchprofile.no_profile", vec![shown]));
+    };
+    let args = vec![shown, profile_actions(profile)];
+    feedback(ctx, "commands.fetchprofile.entity.success", args)
 }
 
 /// The cached or online name for a game profile.
@@ -2884,19 +2979,7 @@ fn fetchprofile_tree() -> NodeBuilder<Source> {
         .requires(gamemasters())
         .restricted(true)
         .then(literal::<Source>("entity").then(
-            argument::<Source>("entity", ArgumentType::entity()).executes(|ctx| {
-                let ids = resolved_targets(ctx, "entity")?;
-                let Some(id) = ids.first().copied() else {
-                    return Err(failure("argument.entity.notfound.player", vec![]));
-                };
-                let name = profile_name(ctx.source(), id).unwrap_or_default();
-                feedback(
-                    ctx,
-                    "commands.fetchprofile.entity.success",
-                    vec![name.clone(), profile_text(&name, id)],
-                )?;
-                Ok(1)
-            }),
+            argument::<Source>("entity", ArgumentType::entity()).executes(fetch_entity_profile),
         ))
         .then(literal::<Source>("id").then(
             argument::<Source>("id", ArgumentType::opaque("minecraft:uuid")).executes(|ctx| {
@@ -2910,7 +2993,7 @@ fn fetchprofile_tree() -> NodeBuilder<Source> {
                         feedback(
                             ctx,
                             "commands.fetchprofile.id.success",
-                            vec![raw, profile_text(&name, id)],
+                            vec![raw, profile_actions(profile(&name, id))],
                         )?;
                         Ok(1)
                     }
@@ -2927,7 +3010,7 @@ fn fetchprofile_tree() -> NodeBuilder<Source> {
                         feedback(
                             ctx,
                             "commands.fetchprofile.name.success",
-                            vec![exact.clone(), profile_text(&exact, id)],
+                            vec![exact.clone(), profile_actions(profile(&exact, id))],
                         )?;
                         Ok(1)
                     }

@@ -1098,19 +1098,40 @@ pub(super) fn spectate(ctx: &CommandContext<Source>, viewer: Uuid, looks: bool) 
 /// Whether `Entity.hurtServer` would turn the damage away.
 fn shrugs_off(source: &Source, target: &EntityView, amount: f32, damage_type: &str) -> bool {
     let tagged = |tag| ferrite_data::tags::contains("damage_type", tag, damage_type);
-    let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
-    if target.player {
-        let player = state.players.iter().find(|p| p.uuid == target.uuid);
-        let mode = player.map_or(0, |player| player.game_mode);
-        return amount <= 0.0 || (matches!(mode, 1 | 3) && !tagged("bypasses_invulnerability"));
+    let mut state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+    let now = state.game_time;
+    let recent = move |at: i64| (0..10).contains(&(now - at));
+    state.commanded_hurts.retain(|_, (_, at)| recent(*at));
+    let commanded = state.commanded_hurts.get(&target.uuid).copied();
+    let covered = |last: Option<f32>| last.is_some_and(|last| amount <= last);
+    let (refused, living) = if target.player {
+        let Some(player) = state.players.iter().find(|p| p.uuid == target.uuid) else {
+            return true;
+        };
+        let refused = amount <= 0.0
+            || player.health <= 0.0
+            || covered(player.hurt_guard)
+            || (tagged("is_fire") && player.effects.contains_key(&Effect::FireResistance.id()))
+            || (matches!(player.game_mode, 1 | 3) && !tagged("bypasses_invulnerability"));
+        (refused, true)
+    } else {
+        let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+        let props = target.kind.map(ferrite_data::entity_props::get);
+        let nbt = entities.nbt_of(target.uuid);
+        let invulnerable = nbt.is_some_and(|nbt| nbt.get("Invulnerable") == Some(&Tag::Byte(1)));
+        let health = entities.get(target.uuid).and_then(|entity| entity.health);
+        let refused = health == Some(0.0)
+            || (invulnerable && !tagged("bypasses_invulnerability"))
+            || (tagged("is_fire") && props.is_some_and(|props| props.fire_immune));
+        (refused, health.is_some())
+    };
+    if refused || (living && covered(commanded.map(|(amount, _)| amount))) {
+        return true;
     }
-    let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-    let props = target.kind.map(ferrite_data::entity_props::get);
-    let nbt = entities.nbt_of(target.uuid);
-    let invulnerable = nbt.is_some_and(|nbt| nbt.get("Invulnerable") == Some(&Tag::Byte(1)));
-    let dead = (entities.get(target.uuid)).is_some_and(|entity| entity.health == Some(0.0));
-    dead || (invulnerable && !tagged("bypasses_invulnerability"))
-        || (tagged("is_fire") && props.is_some_and(|props| props.fire_immune))
+    // A harder hit within the cooldown does not start it again.
+    let at = commanded.map_or(now, |(_, at)| at);
+    state.commanded_hurts.insert(target.uuid, (amount, at));
+    false
 }
 
 pub(super) fn damage(
@@ -1146,7 +1167,7 @@ pub(super) fn damage(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::commands::{GameState, dispatcher};
     use super::*;
     use ferrite_entity::mob::{MobKind, new_mob};
@@ -1157,10 +1178,10 @@ mod tests {
     const CREEPER: Uuid = Uuid::from_u128(3);
 
     /// Alice, a zombie at 4 64 0 and a creeper at 8 64 0.
-    struct World(Arc<Mutex<GameState>>);
+    pub(in super::super) struct World(pub Arc<Mutex<GameState>>);
 
     impl World {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let mut state = GameState::default();
             state.join(ALICE, "Alice".into(), 0, 20);
             for (kind, uuid, x) in [
@@ -1218,7 +1239,7 @@ mod tests {
             (result, said, sent)
         }
 
-        fn run(&self, line: &str) -> (Option<i32>, String) {
+        pub fn run(&self, line: &str) -> (Option<i32>, String) {
             let (result, said, _) = self.run_as(Some(ALICE), 2, line);
             (result.ok(), said)
         }
@@ -1228,6 +1249,26 @@ mod tests {
                 assert_eq!(self.run(line), (*result, (*said).to_owned()), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn repeated_damage_is_refused_until_it_is_harder() {
+        let world = World::new();
+        let refused = "Target is invulnerable to the given damage type";
+        world.check(&[
+            ("damage Alice 2", Some(1), "Applied 2.0 damage to Alice"),
+            ("damage Alice 2", None, refused),
+            ("damage Alice 3", Some(1), "Applied 3.0 damage to Alice"),
+            ("damage Alice 0", None, refused),
+            (
+                "damage @n[type=zombie] 1",
+                Some(1),
+                "Applied 1.0 damage to Zombie",
+            ),
+            ("damage @n[type=zombie] 1", None, refused),
+        ]);
+        world.0.lock().unwrap().game_time += 10;
+        world.check(&[("damage Alice 2", Some(1), "Applied 2.0 damage to Alice")]);
     }
 
     #[test]

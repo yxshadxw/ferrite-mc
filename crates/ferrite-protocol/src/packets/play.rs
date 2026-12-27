@@ -2025,38 +2025,13 @@ impl Decode for ClientboundPlayerChat {
         })
     }
 }
-/// Chat without a signed message behind it: what commands and the console say.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DisguisedChat {
-    pub message: crate::types::PlainText,
-    pub chat_type: ChatTypeBound,
-}
-impl Encode for DisguisedChat {
-    fn encode(&self, out: &mut Vec<u8>) {
-        self.message.encode(out);
-        self.chat_type.encode(out);
-    }
-}
-impl Decode for DisguisedChat {
-    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
-        Ok(Self {
-            message: crate::types::PlainText::decode(buf)?,
-            chat_type: ChatTypeBound::decode(buf)?,
-        })
-    }
-}
-impl Packet for DisguisedChat {
-    const ID: i32 = 33;
-    const STATE: State = State::Play;
-    const BOUND: Bound = Bound::Clientbound;
-}
-
 impl Packet for ClientboundPlayerChat {
     const ID: i32 = 66;
     const STATE: State = State::Play;
     const BOUND: Bound = Bound::Clientbound;
 }
 
+/// Chat without a signed message behind it: what commands and the console say.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientboundDisguisedChat {
     pub message: crate::types::PlainText,
@@ -2159,14 +2134,6 @@ mod chat_tests {
         roundtrip(PlayerInfoChatSession {
             uuid: Uuid::from_u128(9),
             chat_session: None,
-        });
-        roundtrip(DisguisedChat {
-            message: crate::types::PlainText("hi".into()),
-            chat_type: ChatTypeBound {
-                chat_type: VarInt(3),
-                name: crate::types::PlainText("Server".into()),
-                target_name: Some(crate::types::PlainText("Ann".into())),
-            },
         });
         roundtrip(ClientboundPlayerChat {
             global_index: VarInt(5),
