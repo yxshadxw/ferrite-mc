@@ -1,0 +1,6 @@
+v1222 delay 0.0 median ms: port open / 1st / 9th / last chunk 6 517 565 1074 | 1st: 522 517 538 508 504
+new delay 0.0 median ms: port open / 1st / 9th / last chunk 6 531 542 1022 | 1st: 509 535 551 531 531
+v1222 delay 1.0 median ms: port open / 1st / 9th / last chunk 6 360 405 901 | 1st: 347 383 347 365 360
+new delay 1.0 median ms: port open / 1st / 9th / last chunk 6 55 56 547 | 1st: 55 55 53 55 54
+v1222 delay 4.0 median ms: port open / 1st / 9th / last chunk 6 367 424 920 | 1st: 367 367 405 375 361
+new delay 4.0 median ms: port open / 1st / 9th / last chunk 6 55 57 523 | 1st: 55 55 55 55 55

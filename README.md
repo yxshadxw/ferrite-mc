@@ -67,14 +67,15 @@ Both versions ran on the same host with the same bot client. Differences within 
 
 | | 1.2.22 | `main` |
 |---|---:|---:|
-| 🚪 Joining player gets all 169 chunks, every core busy with other programs (Linux) | 5.2 s | **2.5 s** |
-| 🚪 The same with three times as many busy programs | 13.0 s | **5.0 s** |
-| 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **279 chunks/s** |
-| 🔥 Nether, 12 threads | 402 chunks/s | **449 chunks/s** |
-| 🌌 End, 12 threads | 3,047 chunks/s | 3,273 chunks/s (noise) |
-| 👥 400 bots, join p50 / p90 / p99 | 3.1 / 15 / 43 ms | 3.2 / 19 / 49 ms (slightly worse) |
+| 🚪 First chunk for the first player on a new world, 1 s after start | 360 ms | **55 ms** |
+| 🚪 Joining player gets all 169 chunks, every core busy with other programs (Linux) | 5.0 s | **2.1 s** |
+| 🚪 The same with three times as many busy programs | 12.8 s | **4.2 s** |
+| 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **292 chunks/s** |
+| 🔥 Nether, 12 threads | 402 chunks/s | **486 chunks/s** |
+| 🌌 End, 12 threads | 3,047 chunks/s | **3,679 chunks/s** |
+| 👥 400 bots, join p50 / p90 / p99 | 3.1 / 14 / 40 ms | 3.0 / 17 / 40 ms (p90 slightly worse) |
 
-On an idle machine the join takes 0.9 s in both. All other figures on this page are for 1.2.22. [Data and method](docs/perf/unreleased-2026-12-27/README.md).
+The chunks around the spawn are now prepared when the server starts; a player who joins the moment the port opens still waits about 0.5 s for the first one. In a loaded world on an idle machine joins take the same time as before. All other figures on this page are for 1.2.22. [Data and method](docs/perf/unreleased-2026-12-27/README.md).
 
 ## Pros and cons
 
