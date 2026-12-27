@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferrite_nbt::{Compound, Tag};
 use ferrite_world::{
@@ -1481,6 +1482,8 @@ pub struct RustGenerator {
     claimed_terrain: ClaimedJobs,
     /// Decorations some worker has started (see `decorate_around`).
     claimed_decorations: ClaimedJobs,
+    /// What the chunks being generated wait for (see `decorate_around`).
+    missing_work: parking_lot::Mutex<Vec<Arc<MissingWork>>>,
     /// Terrain built for a neighbour's ore step, kept for the chunk's own `generate`.
     prebuilt: ShardedMap<(Dimension, i32, i32), Prebuilt>,
     /// Which chunks are generated, a bit each by 8×8 chunks (see `forget_finished`).
@@ -1637,6 +1640,36 @@ fn decorations_around(x: i32, z: i32) -> impl Iterator<Item = ((i32, i32), u32)>
     });
     all.sort_unstable_by_key(|&(_, turn)| turn);
     all.into_iter()
+}
+
+/// What a chunk being generated still needs, for every worker with nothing else to do.
+struct MissingWork {
+    dimension: Dimension,
+    /// The earliest turns first, and with each decoration all it builds on.
+    decorations: parking_lot::Mutex<Vec<(i32, i32)>>,
+    /// Whether some of the terrain these decorations read may not be taken yet.
+    unclaimed_terrain: AtomicBool,
+}
+
+/// Keeps work in the shared list until dropped.
+struct SharedWork<'a> {
+    list: &'a parking_lot::Mutex<Vec<Arc<MissingWork>>>,
+    work: Arc<MissingWork>,
+}
+
+impl<'a> SharedWork<'a> {
+    fn new(list: &'a parking_lot::Mutex<Vec<Arc<MissingWork>>>, work: Arc<MissingWork>) -> Self {
+        list.lock().push(Arc::clone(&work));
+        Self { list, work }
+    }
+}
+
+impl Drop for SharedWork<'_> {
+    fn drop(&mut self) {
+        self.list
+            .lock()
+            .retain(|work| !Arc::ptr_eq(work, &self.work));
+    }
 }
 
 /// The 3×3 chunks whose terrain decorating a chunk reads.
@@ -3283,6 +3316,7 @@ impl RustGenerator {
             floors: ShardedOnceCache::new(4096),
             claimed_terrain: ShardedMap::new(4096),
             claimed_decorations: ShardedMap::new(8192),
+            missing_work: parking_lot::Mutex::new(Vec::new()),
             // Entries are tiny; room for the loaded area of a few hundred spread-out players.
             structure_boxes: ShardedMap::new(65536),
             prebuilt: ShardedMap::new(2048),
@@ -3594,41 +3628,72 @@ impl RustGenerator {
                 }
             }
         }
+        let missing: Vec<(i32, i32)> = turns.into_iter().flatten().collect();
+        if missing.is_empty() {
+            return;
+        }
         // Workers on neighbouring chunks need mostly the same decorations: each takes one nobody
         // has started and that is ready to run. When there is none, it builds terrain that the
-        // rest will read, and only waits for another worker when that is taken as well.
-        let mut missing: Vec<(i32, i32)> = turns.into_iter().flatten().collect();
-        let done = |(ox, oz): (i32, i32)| {
-            let slot = self.decorations.slot((dimension, ox, oz));
-            slot.get().is_some()
-        };
-        let mut unclaimed_terrain = true;
-        while !missing.is_empty() {
-            missing.retain(|&origin| !done(origin));
-            let next = missing.iter().position(|&(ox, oz)| {
-                let turn = decoration_turn(ox, oz);
-                let ready = missing.iter().all(|&(mx, mz)| {
-                    (mx - ox).abs() > 2 || (mz - oz).abs() > 2 || decoration_turn(mx, mz) >= turn
-                });
-                ready && self.claim(&self.claimed_decorations, (dimension, ox, oz))
-            });
-            if next.is_none() && unclaimed_terrain {
-                let terrain = missing
-                    .iter()
-                    .flat_map(|&(ox, oz)| terrain_around(ox, oz))
-                    .find(|&(tx, tz)| self.claim_terrain(dimension, tx, tz));
-                if let Some((tx, tz)) = terrain {
-                    self.build_terrain(dimension, tx, tz);
-                    continue;
-                }
-                unclaimed_terrain = false;
+        // rest will read, then does the same for the chunks of the other workers, and only waits
+        // when all of that is taken as well.
+        let work = Arc::new(MissingWork {
+            dimension,
+            decorations: parking_lot::Mutex::new(missing),
+            unclaimed_terrain: AtomicBool::new(true),
+        });
+        let _shared = SharedWork::new(&self.missing_work, Arc::clone(&work));
+        loop {
+            if self.do_missing_work(&work) {
+                continue;
             }
             // The first one left has the earliest turn: whoever runs it is not waiting for us.
-            let Some(&origin) = missing.get(next.unwrap_or(0)) else {
-                break;
+            let Some(first) = work.decorations.lock().first().copied() else {
+                return;
             };
-            self.decoration(dimension, origin);
+            let others = self.missing_work.lock().clone();
+            if !others
+                .iter()
+                .any(|other| !Arc::ptr_eq(other, &work) && self.do_missing_work(other))
+            {
+                self.decoration(dimension, first);
+            }
         }
+    }
+
+    /// Runs one decoration that is ready or builds one terrain, if `work` has any that nobody has
+    /// started. Drops the finished decorations from it.
+    fn do_missing_work(&self, work: &MissingWork) -> bool {
+        let dimension = work.dimension;
+        let mut missing = work.decorations.lock();
+        missing.retain(|&(ox, oz)| {
+            let slot = self.decorations.slot((dimension, ox, oz));
+            slot.get().is_none()
+        });
+        let ready = missing.iter().copied().find(|&(ox, oz)| {
+            let turn = decoration_turn(ox, oz);
+            let ready = missing.iter().all(|&(mx, mz)| {
+                (mx - ox).abs() > 2 || (mz - oz).abs() > 2 || decoration_turn(mx, mz) >= turn
+            });
+            ready && self.claim(&self.claimed_decorations, (dimension, ox, oz))
+        });
+        if let Some(origin) = ready {
+            drop(missing);
+            self.decoration(dimension, origin);
+            return true;
+        }
+        if work.unclaimed_terrain.load(Ordering::Relaxed) {
+            let terrain = missing
+                .iter()
+                .flat_map(|&(ox, oz)| terrain_around(ox, oz))
+                .find(|&(tx, tz)| self.claim_terrain(dimension, tx, tz));
+            drop(missing);
+            if let Some((tx, tz)) = terrain {
+                self.build_terrain(dimension, tx, tz);
+                return true;
+            }
+            work.unclaimed_terrain.store(false, Ordering::Relaxed);
+        }
+        false
     }
 
     /// Marks chunk `(x, z)` as generated and drops the terrain and the decorations that no chunk
