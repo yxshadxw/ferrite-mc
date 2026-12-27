@@ -45,7 +45,9 @@ def main(api, ferrite):
         api_methods = declared_methods(api, interface)
         overrides = declared_methods(ferrite, base + adapter)
         stubs = declared_methods(ferrite, base + stub) if stub else {}
-        for (method, descriptor), default in sorted(api_methods.items()):
+        # Generated stub classes also declare inherited interface methods.
+        candidates = {**stubs, **api_methods}
+        for (method, descriptor), default in sorted(candidates.items()):
             key = method, descriptor
             if key in overrides:
                 status, evidence = "partial", "concrete override; needs behavior test"

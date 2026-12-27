@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import statistics
 import subprocess
 import tempfile
 import time
@@ -37,7 +38,7 @@ def stop(process):
             process.wait()
 
 
-def run(folder, n, scenario, seconds, server_bin, bots_bin):
+def run(folder, n, scenario, seconds, settle, server_bin, bots_bin):
     folder.mkdir(parents=True)
     port, metrics = free_port(), free_port()
     while metrics == port:
@@ -46,7 +47,7 @@ def run(folder, n, scenario, seconds, server_bin, bots_bin):
     for key in list(env):
         if key.startswith("BOTS_"):
             del env[key]
-    env.update(BOTS_ADDR=f"127.0.0.1:{port}", BOTS_VIEW="10", BOTS_WALK_SECS=str(seconds))
+    env.update(BOTS_ADDR=f"127.0.0.1:{port}", BOTS_VIEW="10", BOTS_WALK_SECS=str(seconds), BOTS_SETTLE_SECS=str(settle))
     if scenario == "explore":
         env["BOTS_EXPLORE"] = "6"
     with tempfile.TemporaryDirectory() as scratch, (folder / "server.log").open("w") as log:
@@ -118,13 +119,46 @@ if __name__ == "__main__":
     parser.add_argument("--scenario", choices=["group", "explore"], default="group")
     parser.add_argument("--server", type=Path, default=ROOT / "target/release/ferrite-server")
     parser.add_argument("--bots", type=Path, default=ROOT / "target/release/ferrite-bench")
+    parser.add_argument("--baseline-server", type=Path)
+    parser.add_argument("--reps", type=int)
+    parser.add_argument("--settle", type=int, default=10)
     args = parser.parse_args()
+    reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
+    if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
+        parser.error("loads, seconds and repetitions must be positive, and settle must be nonnegative")
+    if args.baseline_server and reps < 5:
+        parser.error("comparisons need at least five repetitions per server")
     failures = []
     for count in args.loads:
-        try:
-            run(args.output / f"{args.scenario}-{count}", count, args.scenario, args.seconds,
-                args.server.resolve(), args.bots.resolve())
-        except (TimeoutError, RuntimeError, OSError) as error:
-            failures.append((count, str(error)))
+        measurements = {}
+        for rep in range(1, reps + 1):
+            variants = [("candidate", args.server)]
+            if args.baseline_server:
+                variants.insert(0, ("baseline", args.baseline_server))
+                if rep % 2 == 0:
+                    variants.reverse()
+            for name, binary in variants:
+                directory = args.output / f"{args.scenario}-{count}"
+                if args.baseline_server or reps > 1:
+                    directory /= f"{name}-{rep}"
+                try:
+                    run(directory, count, args.scenario, args.seconds, args.settle,
+                        binary.resolve(), args.bots.resolve())
+                    with (directory / "samples.csv").open() as stream:
+                        rows = list(csv.DictReader(stream))
+                    active = [row for row in rows if row["walking"] == "1" and row["p99_10s_ms"]]
+                    if active:
+                        measurements.setdefault(name, []).append((
+                            statistics.median(float(row["avg_10s_ms"]) for row in active),
+                            max(float(row["p99_10s_ms"]) for row in active),
+                            max(int(row["server_peak_kib"]) for row in rows),
+                        ))
+                except (TimeoutError, RuntimeError, OSError) as error:
+                    failures.append((count, name, rep, str(error)))
+        for name, trials in measurements.items():
+            for metric, values in zip(("median avg_10s_ms", "max p99_10s_ms", "peak KiB"), zip(*trials)):
+                print(f"{args.scenario} {count} {name} {metric}: "
+                      f"n={len(values)} median={statistics.median(values):.2f} "
+                      f"range={min(values):.2f}..{max(values):.2f}", flush=True)
     if failures:
         raise SystemExit(str(failures))
