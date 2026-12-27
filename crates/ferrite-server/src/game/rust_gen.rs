@@ -1639,6 +1639,11 @@ fn decorations_around(x: i32, z: i32) -> impl Iterator<Item = ((i32, i32), u32)>
     all.into_iter()
 }
 
+/// The 3×3 chunks whose terrain decorating a chunk reads.
+fn terrain_around(x: i32, z: i32) -> impl Iterator<Item = (i32, i32)> {
+    (0..9).map(move |i| (x + i % 3 - 1, z + i / 3 - 1))
+}
+
 /// The open sky of a chunk and of the chunks around it.
 struct SkyAround<'a> {
     generator: &'a RustGenerator,
@@ -3590,12 +3595,14 @@ impl RustGenerator {
             }
         }
         // Workers on neighbouring chunks need mostly the same decorations: each takes one nobody
-        // has started and that is ready to run, and only waits when there is none.
+        // has started and that is ready to run. When there is none, it builds terrain that the
+        // rest will read, and only waits for another worker when that is taken as well.
         let mut missing: Vec<(i32, i32)> = turns.into_iter().flatten().collect();
         let done = |(ox, oz): (i32, i32)| {
             let slot = self.decorations.slot((dimension, ox, oz));
             slot.get().is_some()
         };
+        let mut unclaimed_terrain = true;
         while !missing.is_empty() {
             missing.retain(|&origin| !done(origin));
             let next = missing.iter().position(|&(ox, oz)| {
@@ -3605,6 +3612,17 @@ impl RustGenerator {
                 });
                 ready && self.claim(&self.claimed_decorations, (dimension, ox, oz))
             });
+            if next.is_none() && unclaimed_terrain {
+                let terrain = missing
+                    .iter()
+                    .flat_map(|&(ox, oz)| terrain_around(ox, oz))
+                    .find(|&(tx, tz)| self.claim_terrain(dimension, tx, tz));
+                if let Some((tx, tz)) = terrain {
+                    self.build_terrain(dimension, tx, tz);
+                    continue;
+                }
+                unclaimed_terrain = false;
+            }
             // The first one left has the earliest turn: whoever runs it is not waiting for us.
             let Some(&origin) = missing.get(next.unwrap_or(0)) else {
                 break;
