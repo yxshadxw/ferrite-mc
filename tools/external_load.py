@@ -12,6 +12,7 @@ import time
 import urllib.request
 
 ROOT = Path.cwd()
+METRICS_WINDOW_SECONDS = 10
 
 
 def free_port():
@@ -128,6 +129,8 @@ if __name__ == "__main__":
     reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
     if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
         parser.error("loads, seconds and repetitions must be positive, and settle must be nonnegative")
+    if args.baseline_server and (args.seconds <= METRICS_WINDOW_SECONDS + 1):
+        parser.error("comparisons need a full tick metrics window after all bots start")
     if args.baseline_server and reps < 5:
         parser.error("comparisons need at least five repetitions per server")
     failures = []
@@ -148,7 +151,16 @@ if __name__ == "__main__":
                         binary.resolve(), args.bots.resolve())
                     with (directory / "samples.csv").open() as stream:
                         rows = list(csv.DictReader(stream))
-                    active = [row for row in rows if row["walking"] == "1" and row["p99_10s_ms"]]
+                    walking = [row for row in rows if row["walking"] == "1"]
+                    active = []
+                    if walking:
+                        first_full_window = float(walking[0]["s"]) + METRICS_WINDOW_SECONDS
+                        active = [
+                            row for row in walking
+                            if float(row["s"]) >= first_full_window and row["p99_10s_ms"]
+                        ]
+                    if args.baseline_server and not active:
+                        raise RuntimeError("no full tick metrics window with all bots active")
                     if active:
                         measurements.setdefault(name, []).append((
                             statistics.median(float(row["avg_10s_ms"]) for row in active),
