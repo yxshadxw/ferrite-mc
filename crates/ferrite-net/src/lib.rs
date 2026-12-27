@@ -2691,6 +2691,9 @@ mod registry_tests {
 }
 mod registry;
 #[cfg(test)]
+#[path = "tests/resource_pack.rs"]
+mod resource_pack_test;
+#[cfg(test)]
 mod configuration_test {
     use super::*;
     use ferrite_protocol::packets::{
