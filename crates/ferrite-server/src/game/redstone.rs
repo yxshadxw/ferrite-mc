@@ -382,6 +382,15 @@ fn is_button(state: u16) -> bool {
 }
 
 #[inline]
+fn is_detector_rail(state: u16) -> bool {
+    name(state) == Some("detector_rail")
+}
+
+/// What an entity standing in it can press: a pressure plate or a detector rail.
+fn is_pressed_by_entities(state: u16) -> bool {
+    is_pressure_plate(state) || is_detector_rail(state)
+}
+
 fn is_pressure_plate(state: u16) -> bool {
     if state == 0 {
         return false;
@@ -438,6 +447,7 @@ fn reacts(name: &str) -> bool {
             | "redstone_wall_torch"
             | "redstone_lamp"
             | "note_block"
+            | "bell"
             | "tnt"
             | "powered_rail"
             | "daylight_detector"
@@ -750,6 +760,14 @@ impl<'a, W: RedstoneWorld> Probe<'a, W> {
 
     /// Strength a block reports to a comparator (`hasAnalogOutputSignal`).
     fn analog_block(&self, pos: [i32; 3], state: u16) -> Option<u8> {
+        if name(state) == Some("detector_rail") {
+            // `DetectorRailBlock.getAnalogOutputSignal`: the cart the region saw on it.
+            return Some(if property_bool(state, "powered") {
+                self.output(pos)
+            } else {
+                0
+            });
+        }
         analog_property_signal(state).or_else(|| self.world.container_signal(pos))
     }
 
@@ -834,6 +852,16 @@ fn power_from(
     analog: &FxMap<[i32; 3], u8>,
 ) -> u8 {
     Probe::new(world, analog).signal(offset(pos, direction), direction)
+}
+
+/// The powered blocks with a `neighborChanged` but no `onPlace`.
+fn ignores_its_own_placement(state: u16) -> bool {
+    name(state).is_some_and(|name| {
+        matches!(name, "bell" | "note_block" | "redstone_lamp")
+            || name.ends_with("_door")
+            || name.ends_with("_trapdoor")
+            || name.ends_with("_fence_gate")
+    })
 }
 
 /// Every direction an adjacent block can power `pos` from (`Level.getBestNeighborSignal`).
@@ -928,6 +956,38 @@ fn wire_shape(world: &impl RedstoneWorld, pos: [i32; 3], old: u16) -> [&'static 
         shape[2] = "side";
     }
     shape
+}
+
+/// `RedstoneWireBlock.useWithoutItem`: a dot becomes a cross and a cross a dot, unless the wires
+/// around it shape it. `None` when the click does nothing.
+pub(super) fn toggle_wire(
+    state: u16,
+    pos: [i32; 3],
+    read: impl Fn([i32; 3]) -> Option<u16>,
+) -> Option<u16> {
+    struct Around<F>(F);
+    impl<F: Fn([i32; 3]) -> Option<u16>> RedstoneWorld for Around<F> {
+        fn block(&self, pos: [i32; 3]) -> Option<u16> {
+            (self.0)(pos)
+        }
+        fn set_block(&mut self, _: [i32; 3], _: u16) {}
+        fn brightness(&self, _: [i32; 3]) -> u8 {
+            0
+        }
+    }
+    let states = WireStates::get();
+    let (power, sides) = states.decode(state)?;
+    let side = SIDES.iter().position(|&side| side == "side")? as u8;
+    let turned = if sides == [0; 4] {
+        [side; 4]
+    } else if sides == [side; 4] {
+        [0; 4]
+    } else {
+        return None;
+    };
+    let turned = states.encoded[WireStates::index(power, turned)];
+    let next = with_wire_shape(turned, power, &Around(read), pos)?;
+    (next != state).then_some(next)
 }
 
 fn with_wire_shape(
@@ -1141,6 +1201,9 @@ pub struct Occupant {
     pub height: f64,
     /// A `LivingEntity` (stone plates ignore everything else).
     pub living: bool,
+    /// A minecart (detector rails ignore everything else) with what a comparator reads from it:
+    /// a command block's success count or how full its container is.
+    pub cart: Option<u8>,
 }
 
 impl Occupant {
@@ -1151,6 +1214,7 @@ impl Occupant {
             half: 0.3,
             height: 1.8,
             living: true,
+            cart: None,
         }
     }
 
@@ -1166,7 +1230,19 @@ impl Occupant {
             half,
             height,
             living: true,
+            cart: None,
         }
+    }
+
+    /// `DetectorRailBlock.getSearchBB`: the rail's cube, 0.2 smaller on every side but the bottom.
+    fn on_rail(&self, rail: [i32; 3]) -> bool {
+        let [x, y, z] = rail.map(f64::from);
+        self.pos[0] + self.half > x + 0.2
+            && self.pos[0] - self.half < x + 0.8
+            && self.pos[2] + self.half > z + 0.2
+            && self.pos[2] - self.half < z + 0.8
+            && self.pos[1] + self.height > y
+            && self.pos[1] < y + 0.8
     }
 
     /// `BasePressurePlateBlock.TOUCH_AABB` (14 px wide, 4 px tall) moved to `plate`.
@@ -1185,8 +1261,18 @@ impl Occupant {
     }
 }
 
+/// A block sound the region plays at the middle of `pos`; doors pitch it between 0.9 and 1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockCue {
+    pub pos: [i32; 3],
+    pub sound: String,
+    pub random_pitch: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Redstone {
+    /// Blocks set by a command since the last pass (see [`Redstone::set_by_command`]).
+    set_by_command: FxSet<[i32; 3]>,
     /// Entities other than players this tick (set by the region before [`Redstone::tick`]).
     occupants: Vec<Occupant>,
     /// When a pressed plate looks again (`getPressedTime` after the last check).
@@ -1221,6 +1307,8 @@ pub struct Redstone {
     /// Note blocks whose signal turned on this tick, with the state they are played in
     /// (`NoteBlock.neighborChanged` -> `NoteBlock.playNote`).
     notes: Vec<([i32; 3], u16)>,
+    /// Doors that moved and plates or buttons that clicked this tick.
+    sounds: Vec<BlockCue>,
     piston_candidates: FxSet<[i32; 3]>,
 }
 
@@ -1270,6 +1358,13 @@ impl Redstone {
         for &pos in positions {
             self.after_change(world, pos, true);
         }
+        self.set_by_command.clear();
+    }
+
+    /// `/setblock` tells the neighbours of a block, not the block: a gate, lamp, bell or note
+    /// block without an `onPlace` keeps the state it was given beside a power source.
+    pub fn set_by_command(&mut self, pos: [i32; 3]) {
+        self.set_by_command.insert(pos);
     }
 
     /// Re-evaluates a change another region made across the boundary. It never wakes back to
@@ -1294,6 +1389,11 @@ impl Redstone {
 
     pub fn take_primed(&mut self) -> Vec<([i32; 3], i32)> {
         std::mem::take(&mut self.primed)
+    }
+
+    /// The sounds of this tick's changes, played by the region.
+    pub fn take_sounds(&mut self) -> Vec<BlockCue> {
+        std::mem::take(&mut self.sounds)
     }
 
     /// Note blocks powered this tick (`[pos, state]`), played by the region.
@@ -1349,7 +1449,7 @@ impl Redstone {
                 continue;
             }
             last_feet = feet;
-            if world.block(feet).is_some_and(is_pressure_plate) {
+            if world.block(feet).is_some_and(is_pressed_by_entities) {
                 plates.insert(feet);
             }
             let below = [bx, by - 1, bz];
@@ -1514,7 +1614,9 @@ impl Redstone {
         }
         if world.block(pos).is_some_and(is_wire) {
             self.wires.insert(pos);
-        } else if let Some(state) = world.block(pos) {
+        } else if let Some(state) = world.block(pos)
+            && !(self.set_by_command.contains(&pos) && ignores_its_own_placement(state))
+        {
             self.update_component(world, pos, state);
         }
         for direction in UPDATE_ORDER {
@@ -1634,6 +1736,25 @@ impl Redstone {
                     self.write(world, pos, next);
                 }
             }
+            "bell" => {
+                // `BellBlock.neighborChanged` rings when the signal rises.
+                let powered = input_power(world, pos, &self.analog) > 0;
+                if powered != property_bool(state, "powered")
+                    && let Some(next) = with_properties(
+                        state,
+                        &[("powered", if powered { "true" } else { "false" })],
+                    )
+                {
+                    if powered {
+                        self.sounds.push(BlockCue {
+                            pos,
+                            sound: "minecraft:block.bell.use".to_owned(),
+                            random_pitch: false,
+                        });
+                    }
+                    self.write(world, pos, next);
+                }
+            }
             "tnt" => {
                 if input_power(world, pos, &self.analog) > 0 {
                     let air = blocks::default_state("air").unwrap_or(0);
@@ -1675,7 +1796,7 @@ impl Redstone {
                     self.schedule(pos, Kind::Button, delay);
                 }
             }
-            _ if name.ends_with("_pressure_plate") => {
+            _ if name.ends_with("_pressure_plate") || name == "detector_rail" => {
                 self.plates.insert(pos);
             }
             _ if name.ends_with("_door") => self.update_door(world, pos, state),
@@ -1693,9 +1814,34 @@ impl Redstone {
         }
         let open = if powered { "true" } else { "false" };
         if let Some(next) = with_properties(state, &[("powered", open), ("open", open)]) {
+            if property_bool(state, "open") != powered {
+                self.open_sound(pos, state, powered);
+            }
             self.write(world, pos, next);
         }
     }
+
+    /// Doors, trapdoors and gates pitch their sound at random.
+    fn open_sound(&mut self, pos: [i32; 3], state: u16, open: bool) {
+        if let Some((name, _)) = ferrite_data::blocks::state(state) {
+            self.sounds.push(BlockCue {
+                pos,
+                sound: super::block_sounds::openable(name, open),
+                random_pitch: true,
+            });
+        }
+    }
+
+    fn click_sound(&mut self, pos: [i32; 3], state: u16, on: bool) {
+        if let Some((name, _)) = ferrite_data::blocks::state(state) {
+            self.sounds.push(BlockCue {
+                pos,
+                sound: super::block_sounds::click(name, on),
+                random_pitch: false,
+            });
+        }
+    }
+
     fn update_door(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], state: u16) {
         // Vanilla `DoorBlock.getInputSignal`: the upper half reads the signal at the lower
         // half, so the two halves never fight over the power state.
@@ -1716,6 +1862,9 @@ impl Redstone {
         }
         let open = if powered { "true" } else { "false" };
         if let Some(next) = with_properties(state, &[("powered", open), ("open", open)]) {
+            if property_bool(state, "open") != powered {
+                self.open_sound(pos, state, powered);
+            }
             self.write(world, pos, next);
         }
         // `DoorBlock.setOpen` updates the other half too.
@@ -1736,6 +1885,7 @@ impl Redstone {
             && property_bool(state, "powered")
             && let Some(next) = with_properties(state, &[("powered", "false")])
         {
+            self.click_sound(pos, state, false);
             self.write(world, pos, next);
         }
     }
@@ -2004,6 +2154,10 @@ impl Redstone {
             let Some(state) = world.block(pos) else {
                 continue;
             };
+            if is_detector_rail(state) {
+                self.tick_detector_rail(world, pos, state, &occupants);
+                continue;
+            }
             if !is_pressure_plate(state) {
                 self.plates.remove(&pos);
                 self.plate_due.remove(&pos);
@@ -2055,6 +2209,9 @@ impl Redstone {
                 };
                 let refs = [(changes[0].0, changes[0].1.as_str())];
                 if let Some(next) = with_properties(state, &refs) {
+                    if (signal > 0) != (current > 0) {
+                        self.click_sound(pos, state, signal > 0);
+                    }
                     self.write(world, pos, next);
                 }
             }
@@ -2064,6 +2221,56 @@ impl Redstone {
             } else {
                 self.plate_due.remove(&pos);
             }
+        }
+    }
+
+    /// `DetectorRailBlock.checkPressed`: a cart presses the rail as soon as it touches it; a
+    /// pressed rail looks again every 20 ticks and is let go when no cart is left.
+    fn tick_detector_rail(
+        &mut self,
+        world: &mut impl RedstoneWorld,
+        pos: [i32; 3],
+        state: u16,
+        occupants: &[Occupant],
+    ) {
+        let powered = property_bool(state, "powered");
+        if powered
+            && self
+                .plate_due
+                .get(&pos)
+                .is_some_and(|due| *due > self.clock)
+        {
+            return;
+        }
+        let carts = || {
+            occupants
+                .iter()
+                .filter(|o| o.cart.is_some() && o.on_rail(pos))
+        };
+        let pressed = carts().next().is_some();
+        if pressed != powered
+            && let Some(next) = with_properties(
+                state,
+                &[("powered", if pressed { "true" } else { "false" })],
+            )
+        {
+            self.write(world, pos, next);
+        }
+        // `updateNeighbourForOutputSignal`.
+        let signal = carts().filter_map(|o| o.cart).find(|&s| s > 0).unwrap_or(0);
+        let before = if pressed {
+            self.analog.insert(pos, signal)
+        } else {
+            self.analog.remove(&pos)
+        };
+        if before.unwrap_or(0) != signal {
+            self.dirty.push_back(pos);
+        }
+        if pressed {
+            self.plate_due.insert(pos, self.clock + 20);
+        } else {
+            self.plate_due.remove(&pos);
+            self.plates.remove(&pos);
         }
     }
 
@@ -2198,7 +2405,7 @@ impl Redstone {
             if !seen.insert(feet) {
                 continue;
             }
-            if read(feet).is_some_and(is_pressure_plate) {
+            if read(feet).is_some_and(is_pressed_by_entities) {
                 self.plates.insert(feet);
             }
             let below = [bx, by - 1, bz];
@@ -2329,6 +2536,7 @@ impl Redstone {
         self.daylights.extend(other.daylights);
         self.primed.extend(other.primed);
         self.notes.extend(other.notes);
+        self.sounds.extend(other.sounds);
         for (pos, mut toggles) in other.toggles {
             for time in &mut toggles {
                 *time = rebase(*time, other.clock, self.clock);
@@ -3137,6 +3345,13 @@ mod tests {
         );
         assert!(property_bool(grid.state([9, 64, 0]), "powered"));
         assert!(property_bool(grid.state([11, 64, 0]), "open"));
+        assert!(
+            redstone
+                .take_sounds()
+                .iter()
+                .any(|cue| cue.pos == [11, 64, 0] && cue.sound.ends_with(".open")),
+            "the powered door is heard"
+        );
         let notes = redstone.take_notes();
         assert_eq!(
             notes.len(),
@@ -3368,6 +3583,7 @@ mod tests {
             half: 0.125,
             height: 0.25,
             living: false,
+            cart: None,
         };
         let mut grid = Grid::new();
         grid.add(

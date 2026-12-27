@@ -53,6 +53,7 @@ import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.FlowingFluid;
@@ -214,6 +215,14 @@ public final class Extractor {
         // `BlockState.instrument()`: the note block sound of the block (`NoteBlock.setInstrument`).
         out.append(",\"instrument\":");
         quote(out, state.instrument().getSerializedName());
+        // `BlockState.getSoundType()`: what walking on and placing the block sound like.
+        SoundType sound = state.getSoundType();
+        out.append(",\"stepSound\":");
+        quote(out, sound.getStepSound().location().toString());
+        out.append(",\"placeSound\":");
+        quote(out, sound.getPlaceSound().location().toString());
+        out.append(",\"soundVolume\":").append(number(sound.getVolume()));
+        out.append(",\"soundPitch\":").append(number(sound.getPitch()));
 
         FluidState fluid = state.getFluidState();
         out.append(",\"fluid\":");

@@ -46,6 +46,12 @@ pub struct Containers {
     pub open_at: Option<OpenAt>,
     /// Contents of broken inventory blocks, spilled as item entities by the region this tick.
     pub spilled: Vec<([i32; 3], ItemStack)>,
+    /// Items that pop out of a used block (`Block.popResource`).
+    pub popped: Vec<([i32; 3], ItemStack)>,
+    /// Boats and minecarts the player placed: kind, position, yaw.
+    pub vehicles: Vec<(String, [f64; 3], f32)>,
+    /// Jukeboxes that started to play, with the length of the song in ticks.
+    pub songs: Vec<([i32; 3], u32)>,
     /// Blocks the player used bone meal on: the region broadcasts the growth particles.
     pub bone_meal_used: Vec<[i32; 3]>,
     /// Item frames and armor stands this player just placed: kind, position, clicked face, yaw.
@@ -106,32 +112,8 @@ pub enum OpenAt {
     Trader(uuid::Uuid),
     /// An ender chest block; its 27 slots live on the player (`Containers::ender_chest`).
     EnderChest([i32; 3]),
-    /// A chest minecart or chest boat/raft; its 27 slots live in `ENTITY_CHESTS` by entity uuid.
+    /// A container minecart or chest boat; its slots live in [`super::entity_chest`] by uuid.
     EntityChest(uuid::Uuid),
-}
-
-static ENTITY_CHESTS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<uuid::Uuid, [ItemStack; 27]>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-pub(crate) fn load_entity_chest(id: uuid::Uuid) -> [ItemStack; 27] {
-    ENTITY_CHESTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&id)
-        .cloned()
-        .unwrap_or_else(|| std::array::from_fn(|_| ItemStack::empty()))
-}
-
-pub(crate) fn store_entity_chest(id: uuid::Uuid, slots: &[ItemStack]) {
-    if slots.len() != 27 {
-        return;
-    }
-    let mut map = ENTITY_CHESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map
-        .entry(id)
-        .or_insert_with(|| std::array::from_fn(|_| ItemStack::empty()));
-    entry.clone_from_slice(slots);
 }
 
 /// Bukkit's `ClickType` and `InventoryAction` names for a vanilla click. The action is the
@@ -188,6 +170,9 @@ impl Default for Containers {
             fishing: Vec::new(),
             open_at: None,
             spilled: Vec::new(),
+            popped: Vec::new(),
+            vehicles: Vec::new(),
+            songs: Vec::new(),
             bone_meal_used: Vec::new(),
             random_teleport: None,
             placed_entities: Vec::new(),
@@ -442,13 +427,39 @@ impl Player {
             return;
         }
         self.load_shared_contents();
-        // Vanilla ticks the furnace block entity even without a viewer; this server advances the
-        // open menu, which owns the same items and timers while it is open.
-        self.menus.current().tick(crafter());
+        // A furnace or brewing stand ticks as a block (`Cookers`), looked at or not; its menu only
+        // shows the block.
+        let block_ticks = matches!(
+            self.menus.open_at,
+            Some(OpenAt::Furnace(_) | OpenAt::BrewingStand(_))
+        );
+        if !block_ticks {
+            self.menus.current().tick(crafter());
+        }
         let out = self.menus.current().broadcast_changes(&self.inventory);
         emit(self, out);
         if !self.container_still_valid() {
             self.close_open_container();
+        }
+    }
+
+    /// The furnace or brewing stand this player looks into.
+    pub fn open_cooker(&self) -> Option<[i32; 3]> {
+        match self.menus.open_at {
+            Some(OpenAt::Furnace(pos) | OpenAt::BrewingStand(pos)) => Some(pos),
+            _ => None,
+        }
+    }
+
+    /// Shows the block's current items and timers in the open menu.
+    pub fn show_cooker(&mut self, items: &[ItemStack], timers: super::cookers::Timers) {
+        let Some(menu) = self.menus.open.as_mut() else {
+            return;
+        };
+        menu.set_station_items(items);
+        match timers {
+            super::cookers::Timers::Furnace(state) => menu.set_furnace_state(state),
+            super::cookers::Timers::Brewing(state) => menu.set_brewing_state(state),
         }
     }
 
@@ -497,7 +508,12 @@ impl Player {
                     && self.within_reach([*x, *y, *z])
             }
             // shortcut: the animal is not checked for reach or for still being there.
-            Some(OpenAt::Animal(_) | OpenAt::Trader(_) | OpenAt::EntityChest(_)) => true,
+            Some(OpenAt::Animal(_) | OpenAt::Trader(_)) => true,
+            Some(OpenAt::EntityChest(id)) => super::entity_chest::still_valid(
+                *id,
+                [self.pos[0], self.pos[1] + 1.62, self.pos[2]],
+                if self.gamemode == 1 { 5.0 } else { 3.0 },
+            ),
             Some(OpenAt::Block([x, y, z], block)) => {
                 block_name(source, [*x, *y, *z]) == Some(*block) && self.within_reach([*x, *y, *z])
             }
@@ -794,7 +810,7 @@ impl Player {
             self.menus.ender_chest.clone_from_slice(menu.container());
         }
         if let Some(OpenAt::EntityChest(entity_id)) = &self.menus.open_at {
-            store_entity_chest(*entity_id, menu.container());
+            super::entity_chest::store_open(*entity_id, menu.container());
         }
         // One `InventoryDragEvent` for the slots whose contents the drag changed. Cancelling
         // restores the menu from the start of the drag and resends its whole state.
@@ -870,6 +886,11 @@ impl Player {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .extend(crafted.into_iter().map(|id| (uuid, id)));
+        }
+        // The block owns the items: write them back at once so a hopper under the furnace and
+        // the player never see two copies.
+        if self.open_cooker().is_some() {
+            self.save_station();
         }
         emit(self, out);
         if xp > 0.0 {
@@ -1214,7 +1235,7 @@ impl Player {
             && let Some(kind) = block_name(source, *pos).and_then(furnace::kind)
         {
             let data = furnace::FurnaceData {
-                items: menu.container().to_vec(),
+                items: menu.station_items(),
                 state: menu.furnace_state().cloned().unwrap_or_default(),
             };
             furnace::store(source, *pos, kind, &data);
@@ -1257,17 +1278,21 @@ impl Player {
             self.menus.ender_chest.clone_from_slice(menu.container());
         }
         if let OpenAt::EntityChest(entity_id) = at {
-            store_entity_chest(entity_id, menu.container());
+            super::entity_chest::store_open(entity_id, menu.container());
         }
     }
 
-    /// Opens a 27-slot chest screen for a `chest_minecart` or `*_chest_boat` / `*_chest_raft`.
-    pub fn open_entity_chest(&mut self, entity_id: uuid::Uuid, title: &str) {
-        let items = load_entity_chest(entity_id);
+    /// Opens the screen of a container minecart or chest boat over `items`: one row of five
+    /// slots for a hopper minecart, a chest otherwise.
+    pub fn open_entity_chest(&mut self, entity_id: uuid::Uuid, title: &str, items: &[ItemStack]) {
         self.open_menu(
             |id| {
-                let mut menu = Menu::generic(id, 3);
-                menu.container_mut().clone_from_slice(&items);
+                let mut menu = if items.len() == super::entity_chest::HOPPER_SLOTS {
+                    Menu::hopper(id)
+                } else {
+                    Menu::generic(id, 3)
+                };
+                menu.container_mut().clone_from_slice(items);
                 menu
             },
             title,
@@ -1283,6 +1308,13 @@ impl Player {
             (Some(OpenAt::Inventory(opened)), Some(source), Some(menu)) => {
                 let items = block_container::load(source, opened);
                 if items.len() == menu.container().len() {
+                    menu.container_mut().clone_from_slice(&items);
+                }
+            }
+            (Some(OpenAt::EntityChest(id)), _, Some(menu)) => {
+                if let Some(items) = super::entity_chest::contents(*id)
+                    && items.len() == menu.container().len()
+                {
                     menu.container_mut().clone_from_slice(&items);
                 }
             }
@@ -1525,7 +1557,7 @@ impl Player {
                     z: ((anchor[2] as f64 + 0.5) * 8.0) as i32,
                     volume: 0.5,
                     pitch: 0.95,
-                    seed: 0,
+                    seed: super::commands_extras::sound_seed(),
                 },
                 &mut buf,
             );
@@ -1739,10 +1771,7 @@ impl Player {
                 &ferrite_protocol::packets::play::ResourcePackPop { id },
             ),
             PluginPacket::Animation { action } => {
-                let update = ferrite_net::game::packet(&ferrite_protocol::packets::play::Animate {
-                    id: VarInt(self.entity),
-                    action,
-                });
+                let update = super::region::animation_packet(self.entity, action);
                 let tracking = self.tracking.lock().unwrap();
                 super::region::broadcast_tracked_chunk(
                     &tracking,
@@ -2090,6 +2119,41 @@ impl Player {
         };
         let table = ferrite_data::blocks::default_state("crafting_table").map(u32::from);
         let state = source.block(pos.x, pos.y, pos.z);
+        if let Some(cur_state) = state.and_then(|s| u16::try_from(s).ok()) {
+            let hand_slot = self.hand_slot(hand);
+            if self.inventory.get(hand_slot).name() == Some("minecraft:bone_meal")
+                && let Some(outcome) = super::special_items::apply_bone_meal(
+                    &source,
+                    [pos.x, pos.y, pos.z],
+                    cur_state,
+                    &mut self.rng,
+                )
+            {
+                // `BoneMealItem.useOn`: the growth particles (level event 1505), then the tree
+                // of a stage-1 sapling, which the region grows.
+                if let Some(stack) = outcome.drop.and_then(ItemStack::from_name) {
+                    self.menus.popped.push(([pos.x, pos.y, pos.z], stack));
+                }
+                self.menus.bone_meal_used.push([pos.x, pos.y, pos.z]);
+                if let Some(tree) = outcome.grow_tree {
+                    self.menus.tree_growth.push(tree);
+                }
+                for (upos, ustate) in outcome.changes {
+                    let uloc =
+                        ferrite_protocol::types::BlockPos::new(upos[0], upos[1], upos[2]).pack();
+                    self.change_block(uloc, None, u32::from(ustate));
+                    self.changed_blocks.push(upos);
+                }
+                if self.gamemode != 1 {
+                    self.inventory.remove(hand_slot, 1);
+                }
+                return true;
+            }
+        }
+        let brushing = self.inventory.get(self.hand_slot(hand)).name() == Some("minecraft:brush");
+        if self.skips_block_use() && !brushing {
+            return false;
+        }
         if state.is_some() && state == table {
             self.open_menu(
                 Menu::crafting,
@@ -2179,7 +2243,7 @@ impl Player {
             self.open_menu(
                 |id| {
                     let mut menu = Menu::furnace(id, kind);
-                    menu.container_mut().clone_from_slice(&items);
+                    menu.set_station_items(&items);
                     menu.set_furnace_state(state);
                     menu
                 },
@@ -2245,13 +2309,36 @@ impl Player {
             let hand_slot = self.hand_slot(hand);
             let held = self.inventory.get(hand_slot).clone();
             let creative = self.gamemode == 1;
+            let facing = super::blocks::property(cur_state, "facing").unwrap_or("north");
+            let Some(slot) = self.look.clicked.and_then(|click| click.slot(facing, 2, 3)) else {
+                return false;
+            };
             if let Some(action) = super::bookshelf::interact(
                 &source,
                 [pos.x, pos.y, pos.z],
                 cur_state,
                 &held,
                 creative,
+                slot,
             ) {
+                let book = action.extracted.as_ref().unwrap_or(&held);
+                let enchanted = if book.name() == Some("minecraft:enchanted_book") {
+                    ".enchanted"
+                } else {
+                    ""
+                };
+                let what = if action.extracted.is_some() {
+                    "pickup"
+                } else {
+                    "insert"
+                };
+                super::blocks::broadcast_block_sound(
+                    self,
+                    [pos.x, pos.y, pos.z],
+                    &format!("minecraft:block.chiseled_bookshelf.{what}{enchanted}"),
+                    1.0,
+                    1.0,
+                );
                 self.change_block(location, state, u32::from(action.new_state));
                 self.changed_blocks.push([pos.x, pos.y, pos.z]);
                 if action.consumed_held {
@@ -2305,6 +2392,15 @@ impl Player {
                     self.change_block(location, state, u32::from(next_state));
                     self.changed_blocks.push([pos.x, pos.y, pos.z]);
                 }
+                if consumed {
+                    super::blocks::broadcast_block_sound(
+                        self,
+                        [pos.x, pos.y, pos.z],
+                        "minecraft:item.book.put",
+                        1.0,
+                        1.0,
+                    );
+                }
                 if consumed && self.gamemode != 1 {
                     self.inventory.remove(hand_slot, 1);
                 }
@@ -2330,39 +2426,44 @@ impl Player {
                 &held,
             ) == Some(true)
             {
+                let at = [pos.x, pos.y, pos.z];
+                let fill = super::block_entities_extra::pot_fill(&source, at);
+                super::blocks::broadcast_block_sound(
+                    self,
+                    at,
+                    "minecraft:block.decorated_pot.insert",
+                    1.0,
+                    0.7 + 0.5 * fill,
+                );
+                super::block_use::particles(
+                    self,
+                    "minecraft:dust_plume",
+                    [
+                        f64::from(pos.x) + 0.5,
+                        f64::from(pos.y) + 1.2,
+                        f64::from(pos.z) + 0.5,
+                    ],
+                    [0.0; 3],
+                    0.0,
+                    7,
+                );
                 if self.gamemode != 1 {
                     self.inventory.remove(hand_slot, 1);
                 }
                 return true;
             }
+            // `DecoratedPotBlock.useWithoutItem`: the pot wobbles.
+            super::blocks::broadcast_block_sound(
+                self,
+                [pos.x, pos.y, pos.z],
+                "minecraft:block.decorated_pot.insert_fail",
+                1.0,
+                1.0,
+            );
+            return true;
         }
         if let Some(cur_state) = state.and_then(|s| u16::try_from(s).ok()) {
             let hand_slot = self.hand_slot(hand);
-            if self.inventory.get(hand_slot).name() == Some("minecraft:bone_meal")
-                && let Some(outcome) = super::special_items::apply_bone_meal(
-                    &source,
-                    [pos.x, pos.y, pos.z],
-                    cur_state,
-                    &mut self.rng,
-                )
-            {
-                // `BoneMealItem.useOn`: the growth particles (level event 1505), then the tree
-                // of a stage-1 sapling, which the region grows.
-                self.menus.bone_meal_used.push([pos.x, pos.y, pos.z]);
-                if let Some(tree) = outcome.grow_tree {
-                    self.menus.tree_growth.push(tree);
-                }
-                for (upos, ustate) in outcome.changes {
-                    let uloc =
-                        ferrite_protocol::types::BlockPos::new(upos[0], upos[1], upos[2]).pack();
-                    self.change_block(uloc, None, u32::from(ustate));
-                    self.changed_blocks.push(upos);
-                }
-                if self.gamemode != 1 {
-                    self.inventory.remove(hand_slot, 1);
-                }
-                return true;
-            }
             if block_name(&source, [pos.x, pos.y, pos.z]) == Some("minecraft:respawn_anchor") {
                 let glowstone = self.inventory.get(hand_slot).name() == Some("minecraft:glowstone");
                 if let Some(outcome) = super::special_items::interact_respawn_anchor(
@@ -2376,6 +2477,13 @@ impl Player {
                         super::special_items::RespawnAnchorOutcome::Charged(next) => {
                             self.change_block(location, state, u32::from(next));
                             self.changed_blocks.push([pos.x, pos.y, pos.z]);
+                            super::blocks::broadcast_block_sound(
+                                self,
+                                [pos.x, pos.y, pos.z],
+                                "minecraft:block.respawn_anchor.charge",
+                                1.0,
+                                1.0,
+                            );
                             if self.gamemode != 1 {
                                 self.inventory.remove(hand_slot, 1);
                             }
@@ -2401,13 +2509,11 @@ impl Player {
                     return true;
                 }
             }
-            if let Some(next_bulb) = super::special_items::toggle_copper_bulb(cur_state) {
-                self.change_block(location, state, u32::from(next_bulb));
-                self.changed_blocks.push([pos.x, pos.y, pos.z]);
-                return true;
-            }
             if block_name(&source, [pos.x, pos.y, pos.z]) == Some("minecraft:bell") {
-                self.survival.rung_bells.push([pos.x, pos.y, pos.z]);
+                let Some(face) = self.look.bell_hit(cur_state) else {
+                    return false;
+                };
+                self.survival.rung_bells.push(([pos.x, pos.y, pos.z], face));
                 return true;
             }
         }
@@ -2431,7 +2537,7 @@ impl Player {
         }
         let items = block_container::load(&source, &opened);
         let (rows, title) = (opened.rows, opened.title);
-        let shulker = block_container::is_shulker_box(opened.block);
+        let block = opened.block;
         if !super::targeting::is_untargetable_mode(self.gamemode)
             && ferrite_data::tags::contains("block", "guarded_by_piglins", opened.block)
         {
@@ -2439,10 +2545,11 @@ impl Player {
         }
         self.open_menu(
             |id| {
-                let mut menu = if shulker {
-                    Menu::shulker_box(id)
-                } else {
-                    Menu::generic(id, rows)
+                let mut menu = match block {
+                    "minecraft:hopper" => Menu::hopper(id),
+                    "minecraft:dispenser" | "minecraft:dropper" => Menu::dispenser(id),
+                    _ if block_container::is_shulker_box(block) => Menu::shulker_box(id),
+                    _ => Menu::generic(id, rows),
                 };
                 menu.container_mut().clone_from_slice(&items);
                 menu

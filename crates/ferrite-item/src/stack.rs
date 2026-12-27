@@ -604,6 +604,19 @@ mod tests {
         assert_eq!(modifiers[0].amount, 6.0);
     }
 
+    /// `PotionContents.CODEC` takes a bare potion id too; brewing stands ignored such bottles.
+    #[test]
+    fn a_bare_potion_id_is_potion_contents() {
+        let tag = ferrite_nbt::Tag::String("minecraft:water".to_owned());
+        assert_eq!(
+            Component::from_nbt(ids::POTION_CONTENTS, &tag),
+            Component::PotionContents(crate::PotionContents {
+                potion: Some("minecraft:water".to_owned()),
+                ..Default::default()
+            })
+        );
+    }
+
     #[test]
     fn potion_contents_components_decode_and_round_trip() {
         let potion = ItemStack::from_name("potion").expect("potion is an item");

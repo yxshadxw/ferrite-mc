@@ -44,6 +44,11 @@ impl Ops {
             .map(|op| op.level)
     }
 
+    /// Whether nobody is an operator.
+    pub fn is_empty(&self) -> bool {
+        read(&self.shared.state).ops.is_empty()
+    }
+
     /// Adds an operator, or updates the existing entry for `uuid`.
     pub fn add_op(&self, uuid: Uuid, name: &str, level: u8, bypasses_player_limit: bool) {
         let record = OpRecord {

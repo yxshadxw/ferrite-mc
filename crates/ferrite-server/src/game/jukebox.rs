@@ -8,6 +8,23 @@ use ferrite_world::BlockEntity;
 const KEY: &str = "RecordItem";
 
 /// Puts a record into the jukebox at `pos`. `false` when the chunk is not loaded.
+/// How long the song of a disc plays, in ticks (`JukeboxSong.lengthInTicks`).
+pub fn ticks(record: &ItemStack) -> u32 {
+    let song = record
+        .name()
+        .and_then(|name| name.strip_prefix("minecraft:music_disc_"));
+    let seconds = song.and_then(|song| {
+        let file = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
+            "CARGO_MANIFEST_DIR"
+        ))))
+        .join(format!("data/minecraft/jukebox_song/{song}.json"));
+        let song: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        song.get("length_in_seconds")?.as_f64()
+    });
+    // Whole seconds, so that a note rises when it starts.
+    seconds.unwrap_or(180.0).ceil() as u32 * 20
+}
+
 pub fn insert(source: &AnvilChunkSource, [x, y, z]: [i32; 3], record: &ItemStack) -> bool {
     let Some(type_id) =
         ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:jukebox")

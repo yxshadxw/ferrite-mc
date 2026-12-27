@@ -451,40 +451,22 @@ fn help(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         .tree
         .clone()
         .ok_or_else(|| CommandError::failed("help needs a running command dispatcher"))?;
-    if let Some(command) = ctx.string("command") {
-        let Some(node) = tree.node(tree.root()).child(command) else {
-            return Err(CommandError::failed(format!(
-                "Unknown command, please try to use /help ({command})"
-            )));
-        };
-        let usage = tree.first_usage(node).unwrap_or_else(|| command.to_owned());
-        return feedback(ctx, "commands.help.usage", vec![format!("/{usage}")]);
+    let usable = |node: ferrite_command::NodeId| tree.node(node).can_use(ctx.source());
+    let (prefix, node) = match ctx.string("command") {
+        None => ("/".to_owned(), tree.root()),
+        Some(command) => {
+            let found = tree.node(tree.root()).child(command).filter(|&n| usable(n));
+            let node = found.ok_or_else(|| {
+                CommandError::failed(Feedback::new("commands.help.failed", vec![]).text)
+            })?;
+            (format!("/{command} "), node)
+        }
+    };
+    let lines = tree.smart_usage(node, ctx.source());
+    for (_, line) in &lines {
+        feedback(ctx, "commands.help.usage", vec![format!("{prefix}{line}")])?;
     }
-    let names: Vec<String> = tree
-        .root_literals()
-        .into_iter()
-        .filter(|(_, node)| tree.node(*node).can_use(ctx.source()))
-        .map(|(name, _)| format!("/{name}"))
-        .collect();
-    if names.is_empty() {
-        return Err(CommandError::failed("No commands are available"));
-    }
-    let count = names.len() as i32;
-    send(
-        ctx.source(),
-        Action::Feedback(Feedback::new(
-            "commands.help.header",
-            vec!["1".into(), "1".into()],
-        )),
-    )?;
-    send(
-        ctx.source(),
-        Action::Feedback(Feedback::new(
-            "commands.help.command",
-            vec![names.join(", ")],
-        )),
-    )?;
-    Ok(count)
+    Ok(lines.len() as i32)
 }
 
 // ---------------------------------------------------------------------------------------------

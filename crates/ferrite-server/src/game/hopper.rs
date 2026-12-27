@@ -1,8 +1,8 @@
 //! Hoppers (vanilla `HopperBlockEntity`).
 //!
 //! A hopper is a five-slot block entity that pulls one item per eight game ticks from the
-//! container above it, pushes one item into the container it faces (or ejects it into the
-//! world), and sucks item entities lying on top of it into its own slots. A hopper that a
+//! container above it, pushes one item into the container it faces, and sucks item entities
+//! lying on top of it into its own slots. A hopper that a
 //! redstone signal disables (`enabled=false`) does nothing while it is powered.
 //!
 //! The items live in the block entity's `Items` list and the transfer cooldown in
@@ -13,7 +13,7 @@ use super::fx::FxMap;
 use ferrite_data::blocks;
 use ferrite_entity::{EntityStore, Flags, Rng};
 use ferrite_item::ItemStack;
-use ferrite_math::{AABB, Vec3};
+use ferrite_math::AABB;
 use ferrite_nbt::{Compound, Tag};
 use ferrite_world::BlockEntity;
 
@@ -39,17 +39,6 @@ pub enum Face {
     Top,
     Side,
     Bottom,
-}
-
-/// What a push did with a hopper's item.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Push {
-    /// The item went into a container.
-    Moved,
-    /// The facing block is air or replaceable: the item must be dropped there.
-    Ejected(ItemStack),
-    /// The facing block is solid: the hopper keeps its item.
-    Blocked,
 }
 
 fn name_at(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<&'static str> {
@@ -184,11 +173,55 @@ impl SlotRange {
 /// The slots a hopper may pull from, given the face of the container it reaches.
 fn extract_slots(name: &str, size: usize) -> SlotRange {
     match name.strip_prefix("minecraft:").unwrap_or(name) {
-        // Vanilla `AbstractFurnaceBlockEntity.getSlotsForFace(DOWN)`: the result slot.
-        "furnace" | "blast_furnace" | "smoker" => SlotRange::Slice(&[2]),
-        // Vanilla `BrewingStandBlockEntity.getSlotsForFace(DOWN)`: the bottle slots.
-        "brewing_stand" => SlotRange::Slice(&[0, 1, 2]),
+        // Vanilla `AbstractFurnaceBlockEntity.SLOTS_FOR_DOWN`.
+        "furnace" | "blast_furnace" | "smoker" => SlotRange::Slice(&[2, 1]),
+        // Vanilla `BrewingStandBlockEntity.SLOTS_FOR_DOWN`.
+        "brewing_stand" => SlotRange::Slice(&[0, 1, 2, 3]),
         _ => SlotRange::Range(size),
+    }
+}
+
+/// `WorldlyContainer.canTakeItemThroughFace(DOWN)`: only an emptied bucket leaves a furnace's
+/// fuel slot, and only an emptied bottle a brewing stand's ingredient slot.
+fn may_take(name: &str, slot: usize, stack: &ItemStack) -> bool {
+    match (name.strip_prefix("minecraft:").unwrap_or(name), slot) {
+        ("furnace" | "blast_furnace" | "smoker", 1) => matches!(
+            stack.name(),
+            Some("minecraft:bucket" | "minecraft:water_bucket")
+        ),
+        ("brewing_stand", 3) => stack.name() == Some("minecraft:glass_bottle"),
+        _ => true,
+    }
+}
+
+/// `Container.canPlaceItem` of the containers that are picky about their slots.
+fn may_place(name: &str, slot: usize, stack: &ItemStack, current: &ItemStack) -> bool {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    match (short, slot) {
+        ("furnace" | "blast_furnace" | "smoker", 1) => {
+            super::furnace::kind(name)
+                .is_some_and(|kind| super::container::crafter().furnace_burn_time(kind, stack) > 0)
+                || (stack.name() == Some("minecraft:bucket")
+                    && current.name() != Some("minecraft:bucket"))
+        }
+        ("furnace" | "blast_furnace" | "smoker", 2) => false,
+        ("brewing_stand", 0..=2) => {
+            current.is_empty()
+                && matches!(
+                    stack.name(),
+                    Some(
+                        "minecraft:potion"
+                            | "minecraft:splash_potion"
+                            | "minecraft:lingering_potion"
+                            | "minecraft:glass_bottle"
+                    )
+                )
+        }
+        ("brewing_stand", 3) => stack
+            .name()
+            .is_some_and(ferrite_recipe::brewing::is_ingredient),
+        ("brewing_stand", 4) => stack.name() == Some("minecraft:blaze_powder"),
+        _ => true,
     }
 }
 
@@ -213,51 +246,20 @@ fn same_stack(a: &ItemStack, b: &ItemStack) -> bool {
     a.item == b.item && a.is_same_item_same_components(b)
 }
 
-/// Vanilla `Container.addItem`/`HopperBlockEntity.addItem`: fills matching stacks first, then
-/// empty slots. Returns the part of `stack` that did not fit.
-pub fn insert(items: &mut [ItemStack], mut stack: ItemStack) -> Option<ItemStack> {
-    if stack.is_empty() {
-        return None;
-    }
-    for existing in items.iter_mut() {
-        if stack.is_empty() {
-            break;
-        }
-        if existing.is_empty() || !same_stack(existing, &stack) {
-            continue;
-        }
-        let room = existing.max_stack_size() - existing.count;
-        let moved = room.min(stack.count);
-        if moved > 0 {
-            existing.count += moved;
-            stack.count -= moved;
-        }
-    }
-    for empty in items.iter_mut() {
-        if stack.is_empty() {
-            break;
-        }
-        if !empty.is_empty() {
-            continue;
-        }
-        let moved = stack.count.min(stack.max_stack_size());
-        let mut placed = stack.clone();
-        placed.count = moved;
-        *empty = placed;
-        stack.count -= moved;
-    }
-    (!stack.is_empty()).then_some(stack)
+/// Vanilla `HopperBlockEntity.addItem`: every slot in turn takes what it can. Returns the part of
+/// `stack` that did not fit.
+pub fn insert(items: &mut [ItemStack], stack: ItemStack) -> Option<ItemStack> {
+    let size = items.len();
+    insert_into_slots(items, SlotRange::Range(size), "", stack)
 }
 
-/// Vanilla `HopperBlockEntity.addItem` restricted to a container's allowed face slots.
+/// [`insert`] restricted to the slots a container opens on one face.
 fn insert_into_slots(
     items: &mut [ItemStack],
     allowed: SlotRange,
+    name: &str,
     mut stack: ItemStack,
 ) -> Option<ItemStack> {
-    if stack.is_empty() {
-        return None;
-    }
     for slot in allowed.iter() {
         if stack.is_empty() {
             break;
@@ -265,33 +267,25 @@ fn insert_into_slots(
         let Some(existing) = items.get_mut(slot) else {
             continue;
         };
-        if existing.is_empty() || !same_stack(existing, &stack) {
+        if !may_place(name, slot, &stack, existing) {
             continue;
         }
-        let room = existing.max_stack_size() - existing.count;
-        let moved = room.min(stack.count);
-        if moved > 0 {
+        if existing.is_empty() {
+            let moved = stack.count.min(stack.max_stack_size());
+            *existing = stack.copy_with_count(moved);
+            stack.count -= moved;
+        } else if same_stack(existing, &stack) {
+            let moved = (existing.max_stack_size() - existing.count).clamp(0, stack.count);
             existing.count += moved;
             stack.count -= moved;
         }
     }
-    for slot in allowed.iter() {
-        if stack.is_empty() {
-            break;
-        }
-        let Some(empty) = items.get_mut(slot) else {
-            continue;
-        };
-        if !empty.is_empty() {
-            continue;
-        }
-        let moved = stack.count.min(stack.max_stack_size());
-        let mut placed = stack.clone();
-        placed.count = moved;
-        *empty = placed;
-        stack.count -= moved;
-    }
     (!stack.is_empty()).then_some(stack)
+}
+
+/// The block entities behind the inventory at `pos`: both halves of a double chest.
+fn parts(source: &AnvilChunkSource, pos: [i32; 3]) -> Vec<[i32; 3]> {
+    block_container::at(source, pos).map_or_else(|| vec![pos], |opened| opened.parts)
 }
 
 /// Vanilla `HopperBlockEntity.tryTakeInItemFromSlot`: one item from the container above.
@@ -304,162 +298,382 @@ pub fn pull(source: &AnvilChunkSource, [x, y, z]: [i32; 3], items: &mut [ItemSta
         return false;
     };
     let allowed = extract_slots(name, size);
-    // Only the slot that gets pulled is decoded, not the whole inventory.
-    let Some((index, mut stack)) =
-        block_container::first_filled_slot(source, above, size, allowed.iter())
-    else {
-        return false;
-    };
-    let mut one = stack.clone();
-    one.count = 1;
-    if insert(items, one).is_some() {
+    for part in parts(source, above) {
+        // The first filled slot is nearly always the one that moves, and only it is decoded.
+        let Some((first, stack)) =
+            block_container::first_filled_slot(source, part, size, allowed.iter())
+        else {
+            continue;
+        };
+        if take_one(source, part, name, first, stack, items) {
+            return true;
+        }
+        let stored = block_container::load_slots(source, part, size);
+        for slot in allowed.iter().skip_while(|&slot| slot != first).skip(1) {
+            if !stored[slot].is_empty()
+                && take_one(source, part, name, slot, stored[slot].clone(), items)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn take_one(
+    source: &AnvilChunkSource,
+    from: [i32; 3],
+    name: &str,
+    slot: usize,
+    mut stack: ItemStack,
+    items: &mut [ItemStack],
+) -> bool {
+    if !may_take(name, slot, &stack) || insert(items, stack.copy_with_count(1)).is_some() {
         return false;
     }
     stack.count -= 1;
     if stack.count <= 0 {
         stack = ItemStack::empty();
     }
-    block_container::set_slot(source, above, index, &stack);
+    block_container::set_slot(source, from, slot, &stack);
     true
 }
 
-/// Vanilla `HopperBlockEntity.tryMoveItems`: one item into the facing container, or out into
-/// the world when the facing block is empty.
-pub fn push(source: &AnvilChunkSource, [x, y, z]: [i32; 3], items: &mut [ItemStack]) -> Push {
-    let Some(offset) = facing(source, [x, y, z]) else {
-        return Push::Blocked;
-    };
-    let Some(index) = items.iter().position(|stack| !stack.is_empty()) else {
-        return Push::Blocked;
-    };
+/// Vanilla `HopperBlockEntity.ejectItems`: one item into the facing container. Without a
+/// container there the hopper keeps its items. Returns the block entity the item went into.
+pub fn push(
+    source: &AnvilChunkSource,
+    [x, y, z]: [i32; 3],
+    items: &mut [ItemStack],
+) -> Option<[i32; 3]> {
+    let offset = facing(source, [x, y, z])?;
+    if items.iter().all(ItemStack::is_empty) {
+        return None;
+    }
     let target = [x + offset[0], y + offset[1], z + offset[2]];
-    if let Some(name) = name_at(source, target)
-        && let Some(size) = block_container::inventory_slots(name)
-    {
-        let face = match offset {
-            [0, -1, 0] => Face::Top,
-            [0, 1, 0] => Face::Bottom,
-            _ => Face::Side,
-        };
-        let mut allowed = insert_slots(name, face, size);
-        // Vanilla `CrafterBlockEntity.canPlaceItem`: a disabled input refuses items, so a
-        // hopper above or beside a crafter skips those slots.
-        if name == "minecraft:crafter" {
-            let disabled = super::dispenser::load(source, target).disabled;
-            allowed = allowed.with_disabled_mask(disabled);
+    let name = name_at(source, target)?;
+    let size = block_container::inventory_slots(name)?;
+    let face = match offset {
+        [0, -1, 0] => Face::Top,
+        [0, 1, 0] => Face::Bottom,
+        _ => Face::Side,
+    };
+    let mut allowed = insert_slots(name, face, size);
+    // Vanilla `CrafterBlockEntity.canPlaceItem`: a disabled input refuses items, so a
+    // hopper above or beside a crafter skips those slots.
+    if name == "minecraft:crafter" {
+        let disabled = super::dispenser::load(source, target).disabled;
+        allowed = allowed.with_disabled_mask(disabled);
+    }
+    let mut halves: Vec<_> = parts(source, target)
+        .into_iter()
+        .map(|part| (part, block_container::load_slots(source, part, size)))
+        .collect();
+    for item in items.iter_mut().filter(|item| !item.is_empty()) {
+        let one = item.copy_with_count(1);
+        if !block_container::accepts(name, &one) {
+            continue;
         }
-        let mut target_items = block_container::load_slots(source, target, size);
-        let mut one = items[index].clone();
-        one.count = 1;
-        if block_container::accepts(name, &one)
-            && insert_into_slots(&mut target_items, allowed, one).is_none()
-        {
-            items[index].count -= 1;
-            if items[index].count <= 0 {
-                items[index] = ItemStack::empty();
+        for (part, stored) in &mut halves {
+            if insert_into_slots(stored, allowed, name, one.clone()).is_some() {
+                continue;
             }
-            block_container::store_slots(source, target, name, &target_items);
-            return Push::Moved;
+            item.count -= 1;
+            if item.count <= 0 {
+                *item = ItemStack::empty();
+            }
+            block_container::store_slots(source, *part, name, stored);
+            return Some(*part);
         }
     }
-    if name_at(source, target).is_none_or(|name| name == "minecraft:air") {
-        let stack = items[index].clone();
-        items[index] = ItemStack::empty();
-        return Push::Ejected(stack);
+    None
+}
+
+/// What a composter did for a hopper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Composted {
+    pub pos: [i32; 3],
+    pub state: u16,
+    /// The layer that filled it schedules the 20-tick ready step.
+    pub ready: bool,
+}
+
+/// Vanilla `ComposterBlock.OutputContainer`: the bone meal of a finished composter above.
+fn pull_composter(
+    source: &AnvilChunkSource,
+    [x, y, z]: [i32; 3],
+    items: &mut [ItemStack],
+) -> Option<Composted> {
+    let pos = [x, y + 1, z];
+    let state = u16::try_from(source.block(x, y + 1, z)?).ok()?;
+    if super::composter::level_of(state)? < super::composter::READY
+        || insert(items, ItemStack::from_name("minecraft:bone_meal")?).is_some()
+    {
+        return None;
     }
-    Push::Blocked
+    let state = super::blocks::with_props(state, &[("level", "0")])?;
+    Some(Composted {
+        pos,
+        state,
+        ready: false,
+    })
+}
+
+/// Vanilla `ComposterBlock.InputContainer`: a composter below takes one compostable item.
+fn push_composter(
+    source: &AnvilChunkSource,
+    [x, y, z]: [i32; 3],
+    items: &mut [ItemStack],
+    rng: &mut Rng,
+) -> Option<Composted> {
+    if facing(source, [x, y, z])? != [0, -1, 0] {
+        return None;
+    }
+    let pos = [x, y - 1, z];
+    let state = u16::try_from(source.block(x, y - 1, z)?).ok()?;
+    if super::composter::level_of(state)? >= super::composter::MAX_LEVEL {
+        return None;
+    }
+    for item in items.iter_mut().filter(|item| !item.is_empty()) {
+        if let Some(super::composter::ComposterUse::Filled { state, ready }) =
+            super::composter::use_on(state, item, rng)
+        {
+            item.count -= 1;
+            if item.count <= 0 {
+                *item = ItemStack::empty();
+            }
+            return Some(Composted { pos, state, ready });
+        }
+    }
+    None
 }
 
 /// The comparator strength of a hopper's contents (vanilla
-/// `AbstractContainerMenu.getRedstoneSignalFromContainer`): one per filled slot scaled to 15.
+/// `AbstractContainerMenu.getRedstoneSignalFromContainer`): how full the slots are, scaled to 15.
 pub fn comparator_signal(items: &[ItemStack]) -> u8 {
     if items.is_empty() {
         return 0;
     }
-    let filled = items.iter().filter(|stack| !stack.is_empty()).count();
-    if filled == 0 {
+    let filled: f32 = items
+        .iter()
+        .filter(|stack| !stack.is_empty())
+        .map(|stack| stack.count as f32 / stack.max_stack_size().max(1) as f32)
+        .sum();
+    if filled <= 0.0 {
         return 0;
     }
-    let strength = 1 + 14 * filled / items.len();
-    u8::try_from(strength).unwrap_or(15).min(15)
+    // `Mth.lerpDiscrete(average, 0, 15)`.
+    1 + (filled / items.len() as f32 * 14.0)
+        .floor()
+        .clamp(0.0, 14.0) as u8
 }
 
-/// Vanilla `HopperBlockEntity.suckInItems`: moves one item from every item entity resting on
-/// the hopper's top into its slots.
-pub fn suck_up(
-    store: &mut EntityStore,
-    [x, y, z]: [i32; 3],
-    items: &mut [ItemStack],
-    rng: &mut Rng,
-) -> bool {
-    let area = AABB::new(
-        f64::from(x),
-        f64::from(y) + 1.0,
-        f64::from(z),
-        f64::from(x) + 1.0,
-        f64::from(y) + 2.0,
-        f64::from(z) + 1.0,
-    );
-    let keys = store.query_vec(area);
-    let mut moved = false;
-    for key in keys {
+/// The pickup box over a hopper (vanilla `Hopper.SUCK_AABB`): from inside its bowl to the top of
+/// the block above.
+fn pickup_box([x, y, z]: [i32; 3]) -> AABB {
+    let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
+    AABB::new(x, y + 0.6875, z, x + 1.0, y + 2.0, z + 1.0)
+}
+
+/// What the item entities over a hopper gave it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sucked {
+    /// The hopper's items changed.
+    pub changed: bool,
+    /// A whole stack went in, which starts the transfer cooldown.
+    pub finished: bool,
+}
+
+/// Vanilla `HopperBlockEntity.suckInItems` for item entities: the first stack that fits whole
+/// ends the search; one that fits in part leaves the rest on the ground.
+pub fn suck_up(store: &mut EntityStore, pos: [i32; 3], items: &mut [ItemStack]) -> Sucked {
+    suck_from(store, pickup_box(pos), items)
+}
+
+fn suck_from(store: &mut EntityStore, area: AABB, items: &mut [ItemStack]) -> Sucked {
+    let mut result = Sucked::default();
+    for key in store.query_vec(area) {
         if store
             .flags(key)
             .is_some_and(|flags| flags.has(Flags::REMOVED))
         {
             continue;
         }
-        // One item of the entity's stack, with its components.
-        let stack = match store.data(key) {
-            Some(data) if data.item.is_some() => {
-                ferrite_entity::item::full_stack(data).copy_with_count(1)
-            }
-            _ => continue,
-        };
-        if stack.item == ferrite_item::AIR {
+        let Some(stack) = store
+            .data(key)
+            .filter(|data| data.item.is_some())
+            .map(ferrite_entity::item::full_stack)
+            .filter(|stack| !stack.is_empty())
+        else {
             continue;
-        }
-        if insert(items, stack).is_some() {
-            continue;
-        }
-        moved = true;
-        let left = {
-            let data = store.data_mut(key).unwrap();
-            let mut left = ferrite_entity::item::stack(data);
-            left.count -= 1;
-            if left.count <= 0 {
-                None
-            } else {
-                ferrite_entity::item::set_stack(data, left);
-                Some(())
-            }
         };
-        if left.is_none() {
+        let count = stack.count;
+        let Some(left) = insert(items, stack) else {
             if let Some(flags) = store.flags_mut(key) {
                 flags.set(Flags::REMOVED, true);
             }
-            continue;
+            return Sucked {
+                changed: true,
+                finished: true,
+            };
+        };
+        if left.count < count
+            && let Some(data) = store.data_mut(key)
+        {
+            let mut rest = ferrite_entity::item::stack(data);
+            rest.count = left.count;
+            ferrite_entity::item::set_stack(data, rest);
+            result.changed = true;
         }
-        // A little jitter so the item visibly slides into the hopper.
-        store.set_vel(
-            key,
-            Vec3::new(rng.range(-0.02, 0.02), -0.03, rng.range(-0.02, 0.02)),
-        );
     }
-    moved
+    result
+}
+
+/// Whether the block above keeps item entities from falling into the hopper.
+fn covered(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> bool {
+    let Some(state) = source
+        .block(x, y + 1, z)
+        .and_then(|state| u16::try_from(state).ok())
+    else {
+        return false;
+    };
+    ferrite_data::block_props::get(state).full_collision
+        && !blocks::state(state).is_some_and(|(name, _)| {
+            ferrite_data::tags::contains("block", "does_not_block_hoppers", name)
+        })
 }
 
 /// Whether any entity overlaps the pickup box above a hopper (the idle cache must not skip then).
-fn entities_near(store: &EntityStore, [x, y, z]: [i32; 3]) -> bool {
-    let area = AABB::new(
-        f64::from(x),
-        f64::from(y) + 1.0,
-        f64::from(z),
-        f64::from(x) + 1.0,
-        f64::from(y) + 2.0,
-        f64::from(z) + 1.0,
+fn entities_near(store: &EntityStore, pos: [i32; 3]) -> bool {
+    !store.query_vec(pickup_box(pos)).is_empty()
+}
+
+/// Whether a minecart or boat stands where the hopper at `pos` pushes or pulls; the idle cache
+/// only knows about blocks.
+fn vehicles_near(source: &AnvilChunkSource, store: &EntityStore, pos: [i32; 3]) -> bool {
+    store.has_vehicles()
+        && [facing(source, pos), Some([0, 1, 0])]
+            .into_iter()
+            .flatten()
+            .any(|offset| !entity_containers(store, centre(pos, offset)).is_empty())
+}
+
+/// The middle of the block `offset` away from `pos`.
+fn centre(pos: [i32; 3], offset: [i32; 3]) -> [f64; 3] {
+    std::array::from_fn(|axis| f64::from(pos[axis] + offset[axis]) + 0.5)
+}
+
+/// Vanilla `HopperBlockEntity.getEntityContainer`: the container entities whose box meets the
+/// unit cube around `at`, with their slot count.
+fn entity_containers(store: &EntityStore, at: [f64; 3]) -> Vec<(uuid::Uuid, usize)> {
+    if !store.has_vehicles() {
+        return Vec::new();
+    }
+    let around = AABB::new(
+        at[0] - 0.5,
+        at[1] - 0.5,
+        at[2] - 0.5,
+        at[0] + 0.5,
+        at[1] + 0.5,
+        at[2] + 0.5,
     );
-    !store.query_vec(area).is_empty()
+    store
+        .query_vec(around)
+        .into_iter()
+        .filter(|&key| {
+            store
+                .flags(key)
+                .is_none_or(|flags| !flags.has(Flags::REMOVED))
+        })
+        .filter_map(|key| {
+            let data = store.data(key)?;
+            let name = ferrite_data::entity_props::get(data.kind).key;
+            Some((data.uuid, super::entity_chest::slots(name)?))
+        })
+        .collect()
+}
+
+/// One of the containers at `at` (`random.nextInt(list.size())`).
+fn pick_entity_container(
+    store: &EntityStore,
+    at: [f64; 3],
+    rng: &mut Rng,
+) -> Option<(uuid::Uuid, usize)> {
+    let found = entity_containers(store, at);
+    match found.len() {
+        0 => None,
+        1 => found.first().copied(),
+        count => found.get(rng.next_int(count as i32) as usize).copied(),
+    }
+}
+
+/// Moves one item out of `from` into `into` (`tryTakeInItemFromSlot` for a container without
+/// faces).
+fn move_one(from: &mut [ItemStack], into: &mut [ItemStack]) -> bool {
+    for stack in from.iter_mut().filter(|stack| !stack.is_empty()) {
+        if insert(into, stack.copy_with_count(1)).is_none() {
+            stack.count -= 1;
+            if stack.count <= 0 {
+                *stack = ItemStack::empty();
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// `MinecartHopper.suckInItems`: one item from the container above the cart, or else the first
+/// dropped stack that fits. The cart is not aligned to the grid, so a full block above it does
+/// not stop it.
+pub fn cart_suck(
+    source: Option<&AnvilChunkSource>,
+    store: &mut EntityStore,
+    cart: ferrite_entity::EntityKey,
+    rng: &mut Rng,
+) {
+    let (Some(data), Some(pos), Some(bbox)) = (store.data(cart), store.pos(cart), store.bbox(cart))
+    else {
+        return;
+    };
+    let id = data.uuid;
+    // `getLevelY() + 1`, with `getLevelY` half a block above the cart.
+    let above = [
+        pos.x.floor() as i32,
+        (pos.y + 1.5).floor() as i32,
+        pos.z.floor() as i32,
+    ];
+    let mut items = super::entity_chest::load(id, SIZE);
+    let block = source.filter(|source| {
+        name_at(source, above).is_some_and(|name| block_container::inventory_slots(name).is_some())
+    });
+    let taken = if let Some(source) = block {
+        Some(pull(source, [above[0], above[1] - 1, above[2]], &mut items))
+    } else {
+        pick_entity_container(store, [pos.x, pos.y + 1.5, pos.z], rng)
+            .filter(|(other, _)| *other != id)
+            .map(|(other, size)| {
+                super::entity_chest::with(other, size, |from| move_one(from, &mut items))
+            })
+    };
+    let changed = match taken {
+        Some(moved) => moved,
+        None => {
+            // `Hopper.SUCK_AABB` moved to the cart, then the cart's own box widened by 0.25.
+            let over = AABB::new(
+                pos.x - 0.5,
+                pos.y + 0.6875,
+                pos.z - 0.5,
+                pos.x + 0.5,
+                pos.y + 2.0,
+                pos.z + 0.5,
+            );
+            let sucked = suck_from(store, over, &mut items);
+            sucked.changed || suck_from(store, bbox.inflate(0.25, 0.0, 0.25), &mut items).changed
+        }
+    };
+    if changed {
+        super::entity_chest::with(id, SIZE, |slots| slots.clone_from_slice(&items));
+    }
 }
 
 /// The in-memory transfer cooldown of a hopper.
@@ -570,9 +784,10 @@ impl Hoppers {
         entities: &mut EntityStore,
         rng: &mut Rng,
         ticking: &super::chunk_level::TickingChunks,
-    ) {
+    ) -> Vec<Composted> {
+        let mut composted = Vec::new();
         if self.known.is_empty() {
-            return;
+            return composted;
         }
         if self.sorted_dirty || self.sorted_positions.len() != self.known.len() {
             self.sorted_positions.clear();
@@ -593,6 +808,7 @@ impl Hoppers {
             // cooldown read and block-state reads; only nearby item entities can still wake it.
             if self.idle.get(&pos) == Some(&scan_epoch(source, pos))
                 && !entities_near(entities, pos)
+                && !vehicles_near(source, entities, pos)
             {
                 continue;
             }
@@ -610,82 +826,126 @@ impl Hoppers {
                 .unwrap_or(0);
             let known = self.known.get(&pos).copied().unwrap_or(Known::UNSYNCED);
             let cooldown = known.current(stored);
-            if cooldown > 0 {
-                let next = cooldown - 1;
-                let persisted = if next == 0 {
-                    store_cooldown(source, pos, 0);
-                    0
-                } else {
-                    stored
-                };
+            // `pushItemsTick`: the cooldown drops first, and the tick it reaches zero acts.
+            if cooldown > 1 {
                 self.known.insert(
                     pos,
                     Known {
-                        cooldown: next,
-                        persisted,
+                        cooldown: cooldown - 1,
+                        persisted: stored,
                     },
                 );
                 continue;
             }
-            let idle_known = Known {
-                cooldown: 0,
-                persisted: stored,
-            };
+            // Zero is written back only when nothing moves below: a move starts a new cooldown.
             if !enabled(source, pos) {
-                self.known.insert(pos, idle_known);
+                self.settle(source, pos, stored);
                 continue;
             }
             let epoch = scan_epoch(source, pos);
             let idle = self.idle.get(&pos) == Some(&epoch);
-            if idle && !entities_near(entities, pos) {
+            if idle && !entities_near(entities, pos) && !vehicles_near(source, entities, pos) {
+                self.settle(source, pos, stored);
                 continue;
             }
             let mut data = load(source, pos);
             if data.items.len() != SIZE {
                 data.items.resize(SIZE, ItemStack::empty());
             }
+            // `tryMoveItems`: push first, then take from above unless the hopper is full.
             let mut moved = false;
-            moved |= pull(source, pos, &mut data.items);
-            match push(source, pos, &mut data.items) {
-                Push::Moved => moved = true,
-                Push::Ejected(stack) => {
-                    let offset = facing(source, pos).unwrap_or([0, 0, 0]);
-                    let [dx, dy, dz] = offset.map(f64::from);
-                    let center = Vec3::new(
-                        f64::from(pos[0]) + 0.5 + dx * 0.6,
-                        f64::from(pos[1]) + 0.5 + dy * 0.6,
-                        f64::from(pos[2]) + 0.5 + dz * 0.6,
-                    );
-                    let velocity = Vec3::new(dx * 0.12, dy * 0.12, dz * 0.12);
-                    entities.insert(ferrite_entity::item::new_item_stack(
-                        center, velocity, &stack, rng,
-                    ));
-                    moved = true;
+            let mut changed = false;
+            if let Some(target) = push(source, pos, &mut data.items) {
+                moved = true;
+                if self.known.contains_key(&target) {
+                    self.delay_receiver(source, target, target < pos);
                 }
-                Push::Blocked => {}
+            } else if let Some(done) = push_composter(source, pos, &mut data.items, rng) {
+                moved = true;
+                composted.push(done);
+            } else if entities.has_vehicles()
+                && let Some(offset) = facing(source, pos)
+                && name_at(source, std::array::from_fn(|i| pos[i] + offset[i]))
+                    .is_some_and(|name| block_container::inventory_slots(name).is_none())
+                && let Some((id, size)) = pick_entity_container(entities, centre(pos, offset), rng)
+            {
+                moved |=
+                    super::entity_chest::with(id, size, |into| move_one(&mut data.items, into));
             }
-            moved |= suck_up(entities, pos, &mut data.items, rng);
-            if moved {
-                data.cooldown = COOLDOWN;
+            let full = data
+                .items
+                .iter()
+                .all(|stack| !stack.is_empty() && stack.count >= stack.max_stack_size());
+            if !full {
+                let above = [pos[0], pos[1] + 1, pos[2]];
+                if let Some(done) = pull_composter(source, pos, &mut data.items) {
+                    moved = true;
+                    composted.push(done);
+                } else if name_at(source, above)
+                    .is_some_and(|name| block_container::inventory_slots(name).is_some())
+                {
+                    moved |= pull(source, pos, &mut data.items);
+                } else if let Some((id, size)) =
+                    pick_entity_container(entities, centre(pos, [0, 1, 0]), rng)
+                {
+                    moved |=
+                        super::entity_chest::with(id, size, |from| move_one(from, &mut data.items));
+                } else if !covered(source, pos) {
+                    let sucked = suck_up(entities, pos, &mut data.items);
+                    moved |= sucked.finished;
+                    changed |= sucked.changed;
+                }
+            }
+            if moved || changed {
+                data.cooldown = if moved { COOLDOWN } else { 0 };
                 store(source, pos, &data);
                 self.idle.remove(&pos);
-            } else {
-                // Taken after the (unchanged) scan; any later write bumps the epoch.
-                self.idle.insert(pos, scan_epoch(source, pos));
-            }
-            self.known.insert(
-                pos,
-                if moved {
+                self.known.insert(
+                    pos,
                     Known {
                         cooldown: data.cooldown,
                         persisted: data.cooldown,
-                    }
-                } else {
-                    idle_known
-                },
-            );
+                    },
+                );
+            } else {
+                self.settle(source, pos, stored);
+                // Taken after the (unchanged) scan; any later write bumps the epoch.
+                self.idle.insert(pos, scan_epoch(source, pos));
+            }
         }
         self.sorted_positions = positions;
+        composted
+    }
+
+    /// Remembers a hopper that is off cooldown, writing the zero its block entity may still miss.
+    fn settle(&mut self, source: &AnvilChunkSource, pos: [i32; 3], stored: i32) {
+        if stored != 0 {
+            store_cooldown(source, pos, 0);
+        }
+        self.known.insert(
+            pos,
+            Known {
+                cooldown: 0,
+                persisted: 0,
+            },
+        );
+    }
+
+    /// Vanilla `tryMoveInItem`: a hopper that was empty waits a whole cooldown before it passes
+    /// the item on, one tick less when it already ticked this game tick.
+    fn delay_receiver(&mut self, source: &AnvilChunkSource, target: [i32; 3], ticked: bool) {
+        let items = block_container::load_slots(source, target, SIZE);
+        if items.iter().map(|stack| stack.count.max(0)).sum::<i32>() != 1 {
+            return;
+        }
+        store_cooldown(source, target, COOLDOWN);
+        self.known.insert(
+            target,
+            Known {
+                cooldown: COOLDOWN - i32::from(ticked),
+                persisted: COOLDOWN,
+            },
+        );
     }
 
     /// Moves hoppers along with the half of a split region that owns them.
@@ -714,6 +974,7 @@ impl Hoppers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrite_math::Vec3;
 
     async fn loaded() -> std::sync::Arc<AnvilChunkSource> {
         let source = AnvilChunkSource::new_memory();
@@ -724,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hopper_takes_one_item_with_its_components_from_an_item_entity() {
+    fn a_hopper_takes_a_whole_stack_with_its_components_from_an_item_entity() {
         let mut rng = Rng::new(4);
         let mut named = ItemStack::from_name("stone").unwrap().copy_with_count(3);
         named.components.insert(
@@ -739,13 +1000,9 @@ mod tests {
             &mut rng,
         ));
         let mut items = vec![ItemStack::empty(); SIZE];
-        assert!(suck_up(&mut store, [0, 64, 0], &mut items, &mut rng));
-        assert_eq!(items[0], named.copy_with_count(1));
-        // The two left on the ground still carry the component.
-        assert_eq!(
-            ferrite_entity::item::full_stack(store.data(key).unwrap()),
-            named.copy_with_count(2)
-        );
+        assert!(suck_up(&mut store, [0, 64, 0], &mut items).finished);
+        assert_eq!(items[0], named);
+        assert!(store.flags(key).unwrap().has(Flags::REMOVED));
     }
 
     fn state(name: &str, props: &[(&str, &str)]) -> u32 {
@@ -796,9 +1053,11 @@ mod tests {
         let mut items = vec![ItemStack::empty(); SIZE];
         assert_eq!(comparator_signal(&items), 0);
         items[0] = ItemStack::from_name("stone").unwrap();
+        assert_eq!(comparator_signal(&items), 1, "one item is not a full slot");
+        items[0].count = 64;
         assert_eq!(comparator_signal(&items), 3);
         for item in &mut items {
-            *item = ItemStack::from_name("stone").unwrap();
+            *item = ItemStack::from_name("stone").unwrap().copy_with_count(64);
         }
         assert_eq!(comparator_signal(&items), 15);
     }
@@ -825,11 +1084,12 @@ mod tests {
         hoppers.blocks_changed(&source, &[[8, 65, 8], [8, 64, 8]]);
         let mut entities = EntityStore::default();
         let mut rng = Rng::default();
-        for _ in 0..8 {
+        // The lower hopper was empty, so it holds the item for a whole cooldown.
+        for _ in 0..17 {
             hoppers.tick(&source, &mut entities, &mut rng);
         }
         let source_items = block_container::load_slots(&source, [8, 66, 8], 27);
-        assert_eq!(source_items[0].count, 63);
+        assert_eq!(source_items[0].count, 61, "one pull every eight ticks");
         assert_eq!(
             block_container::load_slots(&source, [8, 63, 8], 27)[0].count,
             1
@@ -913,14 +1173,17 @@ mod tests {
             "no write while counting"
         );
         assert_eq!(load(&source, [6, 65, 6]).cooldown, COOLDOWN);
-        // The last tick of the cooldown stores zero; the next one moves again.
-        hoppers.tick(&source, &mut entities, &mut rng);
-        assert_eq!(load(&source, [6, 65, 6]).cooldown, 0);
+        // The tick the cooldown runs out on moves again: one move every eight ticks.
         hoppers.tick(&source, &mut entities, &mut rng);
         assert_eq!(load(&source, [6, 65, 6]).cooldown, COOLDOWN);
+        // `tryMoveItems` pushes before it pulls, so the first tick only filled the hopper.
         assert_eq!(
             block_container::load_slots(&source, [6, 64, 6], 27)[0].count,
-            2
+            1
+        );
+        assert_eq!(
+            block_container::load_slots(&source, [6, 66, 6], 27)[0].count,
+            6
         );
     }
 
@@ -953,8 +1216,8 @@ mod tests {
             .unwrap();
         hoppers.tick(&source, &mut entities, &mut rng);
         assert_eq!(
-            block_container::load_slots(&source, [10, 64, 10], 27)[0].count,
-            2,
+            block_container::load_slots(&source, [10, 66, 10], 27)[0].count,
+            6,
             "a fresh hopper moves on its first tick"
         );
     }
@@ -1020,7 +1283,7 @@ mod tests {
             hoppers.tick(&source, &mut entities, &mut rng);
         }
         assert_eq!(
-            block_container::load_slots(&source, [12, 64, 12], 27)[0].count,
+            block_container::load_slots(&source, [12, 66, 12], 27)[0].count,
             1
         );
     }
@@ -1101,6 +1364,68 @@ mod tests {
         assert_eq!(grid[1].count, 1, "the first enabled slot takes the item");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hopper_without_a_container_keeps_its_items() {
+        let source = loaded().await;
+        source
+            .set_block(4, 80, 4, hopper_state("down", "true"))
+            .unwrap();
+        source.set_block(4, 79, 4, 0).unwrap();
+        let mut hopper = load(&source, [4, 80, 4]);
+        hopper.items[0] = ItemStack::from_name("stone").unwrap().copy_with_count(5);
+        store(&source, [4, 80, 4], &hopper);
+        let mut hoppers = Hoppers::default();
+        hoppers.blocks_changed(&source, &[[4, 80, 4]]);
+        let mut entities = EntityStore::default();
+        for _ in 0..20 {
+            hoppers.tick(&source, &mut entities, &mut Rng::default());
+        }
+        assert_eq!(load(&source, [4, 80, 4]).items[0].count, 5);
+        assert!(entities.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hopper_beside_a_furnace_only_gives_it_fuel() {
+        let source = loaded().await;
+        let furnace = u32::from(ferrite_data::blocks::default_state("furnace").unwrap());
+        source.set_block(4, 80, 4, furnace).unwrap();
+        source
+            .set_block(5, 80, 4, hopper_state("west", "true"))
+            .unwrap();
+        let mut hopper = load(&source, [5, 80, 4]);
+        hopper.items[0] = ItemStack::from_name("stone").unwrap();
+        hopper.items[1] = ItemStack::from_name("coal").unwrap();
+        store(&source, [5, 80, 4], &hopper);
+        let mut items = hopper.items.clone();
+        assert!(push(&source, [5, 80, 4], &mut items).is_some());
+        assert_eq!(items[0].count, 1, "stone does not burn");
+        assert!(items[1].is_empty());
+        let stored = block_container::load_slots(&source, [4, 80, 4], 3);
+        assert_eq!(stored[1].name(), Some("minecraft:coal"));
+        assert!(push(&source, [5, 80, 4], &mut items).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hoppers_fill_and_empty_a_composter() {
+        let source = loaded().await;
+        let composter = |level: &str| state("composter", &[("level", level)]);
+        source.set_block(4, 80, 4, composter("0")).unwrap();
+        source
+            .set_block(4, 81, 4, hopper_state("down", "true"))
+            .unwrap();
+        let mut items = vec![ItemStack::from_name("bread").unwrap()];
+        let done = push_composter(&source, [4, 81, 4], &mut items, &mut Rng::default()).unwrap();
+        assert_eq!(super::super::composter::level_of(done.state), Some(1));
+        assert!(items[0].is_empty());
+        source.set_block(4, 80, 4, composter("8")).unwrap();
+        source
+            .set_block(4, 79, 4, hopper_state("down", "true"))
+            .unwrap();
+        let done = pull_composter(&source, [4, 79, 4], &mut items).unwrap();
+        assert_eq!(super::super::composter::level_of(done.state), Some(0));
+        assert_eq!(items[0].name(), Some("minecraft:bone_meal"));
+    }
+
     #[test]
     fn insert_rules_respect_container_faces() {
         assert_eq!(
@@ -1129,7 +1454,7 @@ mod tests {
         );
         assert_eq!(
             extract_slots("furnace", 3).iter().collect::<Vec<_>>(),
-            vec![2]
+            vec![2, 1]
         );
         assert_eq!(
             extract_slots("hopper", SIZE).iter().collect::<Vec<_>>(),

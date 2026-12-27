@@ -29,6 +29,8 @@ pub struct CommandEntity {
     pub tags: BTreeSet<String>,
     /// Custom name from NBT/metadata, when the entity has one.
     pub custom_name: Option<String>,
+    /// A villager's profession (`farmer`), which names it.
+    pub job: Option<&'static str>,
     /// Current health of a mob; players' health lives in their region, not in this view.
     pub health: Option<f32>,
     /// The last entity that hurt this one (vanilla `LivingEntity.getLastHurtByMob`). The region
@@ -43,6 +45,15 @@ pub struct CommandEntity {
     pub target: Option<Uuid>,
 }
 
+/// The profession that names a villager.
+fn job_of(data: &ferrite_entity::EntityData) -> Option<&'static str> {
+    data.mob
+        .as_ref()
+        .filter(|mob| mob.kind == ferrite_entity::mob::MobKind::Villager)?;
+    let name = data.villager.as_ref()?.profession.name();
+    Some(name.trim_start_matches("minecraft:"))
+}
+
 impl CommandEntity {
     /// Vanilla entity type id, e.g. `minecraft:zombie`.
     pub fn type_name(&self) -> &'static str {
@@ -54,12 +65,10 @@ impl CommandEntity {
         if let Some(name) = &self.custom_name {
             return name.clone();
         }
-        let key = self.type_name();
-        let path = key.strip_prefix("minecraft:").unwrap_or(key);
-        let mut chars = path.chars();
-        match chars.next() {
-            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            None => key.to_owned(),
+        // `Villager.getTypeName`: the profession instead of "Villager".
+        match self.job {
+            Some(job) => super::region::entity_type_name(&format!("{}.{job}", self.type_name())),
+            None => super::region::entity_type_name(self.type_name()),
         }
     }
 }
@@ -314,6 +323,7 @@ impl EntityIndex {
             let uuid = data.uuid;
             present.insert(uuid);
             let entity = CommandEntity {
+                job: job_of(data),
                 uuid,
                 network_id: data.id,
                 kind: data.kind,
@@ -519,6 +529,7 @@ impl EntityIndex {
                 continue;
             }
             entry.entity = Some(CommandEntity {
+                job: job_of(data),
                 uuid,
                 network_id: data.id,
                 kind: data.kind,

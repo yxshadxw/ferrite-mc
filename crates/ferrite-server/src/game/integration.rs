@@ -1894,7 +1894,9 @@ async fn profile_start_and_stop_collect_tick_scopes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn water_bucket_spread_reaches_tracking_bot_on_fixture_world() {
     use ferrite_protocol::{
-        packets::play::{BlockUpdate, CreativeSlot, ItemStack, MoveRotation, UseItemOn},
+        packets::play::{
+            BlockUpdate, CreativeSlot, ItemStack, MoveRotation, ServerboundUseItem, UseItemOn,
+        },
         types::BlockPos,
     };
     let Some(root) = super::fixture_version_root() else {
@@ -1966,6 +1968,13 @@ async fn water_bucket_spread_reaches_tracking_bot_on_fixture_world() {
         inside: false,
         world_border_hit: false,
         sequence: VarInt(1),
+    })
+    .await;
+    bot.send(&ServerboundUseItem {
+        hand: VarInt(0),
+        sequence: VarInt(1),
+        yaw: 0.0,
+        pitch: 90.0,
     })
     .await;
     let got = tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -2872,14 +2881,14 @@ async fn survival_break_drops_an_item_that_falls_and_is_picked_up() {
             x: 0.5,
             y: 66.0,
             z: 0.5,
-            flags: 0,
+            flags: 1,
         })
         .await;
     miner
         .send(&MoveRotation {
             yaw: 0.0,
             pitch: 90.0,
-            flags: 0,
+            flags: 1,
         })
         .await;
     let location = BlockPos::new(0, 64, 0).pack();
@@ -4440,7 +4449,8 @@ async fn gamerule_zero_stops_grass_spread_for_bot() {
     let mut bot = Bot::join(addr, "Alice").await;
     bot.until(46).await;
     bot.raw(7, "gamerule random_tick_speed 0").await;
-    bot.chat_containing("random_tick_speed = 0").await;
+    bot.chat_containing("random_tick_speed is already set to 0")
+        .await;
     tokio::time::sleep(std::time::Duration::from_millis(750)).await;
     assert_eq!(source.block(8, y, 8), Some(block("dirt")));
     drop(bot);
@@ -4548,7 +4558,7 @@ async fn redstone_fixture(
     for (pos, state) in states {
         source.set_block(pos[0], pos[1], pos[2], *state).unwrap();
     }
-    let (world, addr, server) = op_world(Some(source), 1, &["RedstoneBot"]).await;
+    let (world, addr, server) = op_world(Some(source), 1, &["RedstoneBot", "TriggerBot"]).await;
     (world, temp, addr, server)
 }
 
@@ -5235,7 +5245,7 @@ async fn clear_give_and_xp_commands_act_on_a_bot_session() {
 
     // `/give` places the items in the live inventory and syncs the slots.
     bot.raw(7, "give @s stone 5").await;
-    bot.chat_containing("Gave 5 Stone to Giver").await;
+    bot.chat_containing("Gave 5 [Stone] to Giver").await;
     let slots = inventory_of(&mut bot).await;
     assert!(
         slots
@@ -5245,7 +5255,8 @@ async fn clear_give_and_xp_commands_act_on_a_bot_session() {
 
     // `/clear` removes matching items again.
     bot.raw(7, "clear @s minecraft:stone").await;
-    bot.chat_containing("Removed 5 items from Giver").await;
+    bot.chat_containing("Removed 5 item(s) from player Giver")
+        .await;
     let slots = inventory_of(&mut bot).await;
     assert!(
         !slots
@@ -5289,7 +5300,8 @@ async fn spawn_egg_from_give_hatches_a_tracked_mob() {
     .await;
     // `/give` puts the egg in the live inventory; move it to the selected hotbar slot.
     bot.raw(7, "give @s cow_spawn_egg 2").await;
-    bot.chat_containing("Gave 2 Cow Spawn Egg to Hatcher").await;
+    bot.chat_containing("Gave 2 [Cow Spawn Egg] to Hatcher")
+        .await;
     let egg = ferrite_data::registries::id("minecraft:item", "minecraft:cow_spawn_egg").unwrap();
     let slot = inventory_of(&mut bot)
         .await
@@ -5462,7 +5474,11 @@ async fn survival_eating_uses_food_component_after_use_duration() {
     let body = bot.until(SetHealth::ID).await;
     let health = SetHealth::decode(&mut body.as_slice()).unwrap();
     assert_eq!(health.food.0, 20);
-    assert_eq!(health.saturation, 20.0, "saturation capped by the food bar");
+    assert!(
+        (health.saturation - 14.6).abs() < 1e-4,
+        "a golden apple gives 9.6, not {}",
+        health.saturation - 5.0
+    );
     drop(bot);
     world.shutdown().await.unwrap();
     server.abort();
@@ -5783,7 +5799,7 @@ async fn milk_bucket_clears_effects_with_bot() {
     bot.raw(7, "effect give @s speed 30").await;
     bot.until(UpdateMobEffect::ID).await;
     bot.raw(7, "give @s milk_bucket 1").await;
-    bot.chat_containing("Gave 1 Milk Bucket").await;
+    bot.chat_containing("Gave 1 [Milk Bucket]").await;
     let started = tokio::time::Instant::now();
     bot.send(&ServerboundUseItem {
         hand: VarInt(0),
@@ -5859,7 +5875,7 @@ async fn milk_bucket_early_release_keeps_effects_and_item_with_bot() {
     bot.raw(7, "effect give @s speed 30").await;
     bot.until(UpdateMobEffect::ID).await;
     bot.raw(7, "give @s milk_bucket 1").await;
-    bot.chat_containing("Gave 1 Milk Bucket").await;
+    bot.chat_containing("Gave 1 [Milk Bucket]").await;
 
     bot.send(&ServerboundUseItem {
         hand: VarInt(0),
@@ -5946,7 +5962,7 @@ async fn milk_bucket_creative_keeps_item_after_use_with_bot() {
     bot.raw(7, "effect give @s speed 30").await;
     bot.until(UpdateMobEffect::ID).await;
     bot.raw(7, "give @s milk_bucket 1").await;
-    bot.chat_containing("Gave 1 Milk Bucket").await;
+    bot.chat_containing("Gave 1 [Milk Bucket]").await;
 
     let started = tokio::time::Instant::now();
     bot.send(&ServerboundUseItem {
@@ -6007,7 +6023,7 @@ async fn potion_drinking_applies_vanilla_effects_with_bot() {
         r#"give @s potion[potion_contents={potion:"minecraft:swiftness"}]"#,
     )
     .await;
-    bot.chat_containing("Gave 1 Potion").await;
+    bot.chat_containing("Gave 1 [Potion]").await;
     bot.send(&ServerboundUseItem {
         hand: VarInt(0),
         sequence: VarInt(1),
@@ -6186,7 +6202,7 @@ async fn furnace_smelts_and_awards_experience_on_fixture_world() {
     let mut data = super::furnace::FurnaceData {
         items: vec![ferrite_item::ItemStack::empty(); super::furnace::SLOTS],
         state: FurnaceState {
-            cook: 199,
+            cook: 140,
             cook_total: 200,
             burn: 400,
             burn_total: 1600,
@@ -6264,8 +6280,9 @@ async fn furnace_smelts_and_awards_experience_on_fixture_world() {
                 }
                 ContainerSetData::ID => {
                     let data = ContainerSetData::decode(&mut body.as_slice()).unwrap();
-                    saw_lit |= data.id == 0 && data.value == 1;
-                    saw_total |= data.id == 2 && data.value == 200;
+                    // 0 is the fire that is left, 3 the time the recipe takes.
+                    saw_lit |= data.id == 0 && data.value > 0;
+                    saw_total |= data.id == 3 && data.value == 200;
                 }
                 _ => {}
             }

@@ -17,6 +17,8 @@ pub(super) enum BlockTick {
     ComposterReady,
     /// Vanilla `FrogspawnBlock.tick`: hatch tadpoles and remove the frogspawn.
     FrogspawnHatch,
+    /// `SugarCaneBlock.tick` and the like: a plant without its support breaks.
+    Unsupported,
 }
 
 #[derive(Debug, Default)]

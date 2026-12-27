@@ -101,6 +101,21 @@ pub fn parse(input: &str) -> Result<Tag, Error> {
     Ok(value)
 }
 
+/// Parses the SNBT value `input` starts with; also returns where it ends.
+pub fn parse_prefix(input: &str) -> Result<(Tag, usize), Error> {
+    let mut parser = Parser { input, pos: 0 };
+    let value = parser.value(0)?;
+    Ok((value, parser.pos))
+}
+
+/// A list of any tags. Tags of different types go under an empty key each, as vanilla saves them.
+pub fn list_of(values: Vec<Tag>) -> Tag {
+    if values.is_empty() {
+        return Tag::List(List::End);
+    }
+    list_from_values(values)
+}
+
 /// Formats a tag as SNBT. The output parses back to an equal tag.
 pub fn format(tag: &Tag) -> String {
     let mut out = String::new();

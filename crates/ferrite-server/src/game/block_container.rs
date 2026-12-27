@@ -21,7 +21,7 @@ pub struct Opened {
     pub parts: Vec<[i32; 3]>,
     /// The block name each part must still be for the menu to stay open.
     pub block: &'static str,
-    /// Chest rows (3, or 6 for a double chest).
+    /// Chest rows (3, or 6 for a double chest); 0 for a hopper, dispenser or dropper.
     pub rows: u8,
     /// Translation key of the screen title.
     pub title: &'static str,
@@ -76,6 +76,7 @@ pub fn inventory_slots(name: &str) -> Option<usize> {
         "hopper" => super::hopper::SIZE,
         "dropper" | "dispenser" | "crafter" => super::dispenser::SIZE,
         "furnace" | "blast_furnace" | "smoker" => super::furnace::SLOTS,
+        "brewing_stand" => super::brewing::SLOTS,
         _ => return None,
     })
 }
@@ -303,6 +304,25 @@ pub fn at(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<Opened> {
             rows: 3,
             title: "container.barrel",
         }),
+        // `DispenserBlock` and `HopperBlock.useWithoutItem`: three by three and one by five slots.
+        "minecraft:dispenser" => Some(Opened {
+            parts: vec![pos],
+            block: name,
+            rows: 0,
+            title: "container.dispenser",
+        }),
+        "minecraft:dropper" => Some(Opened {
+            parts: vec![pos],
+            block: name,
+            rows: 0,
+            title: "container.dropper",
+        }),
+        "minecraft:hopper" => Some(Opened {
+            parts: vec![pos],
+            block: name,
+            rows: 0,
+            title: "container.hopper",
+        }),
         "minecraft:chest" | "minecraft:trapped_chest" => {
             let single = Opened {
                 parts: vec![pos],
@@ -389,8 +409,16 @@ pub(super) fn load_items(entity: Option<&BlockEntity>) -> Vec<ItemStack> {
 
 /// The stored items exactly as saved, including components with no network form.
 fn load_items_raw(entity: Option<&BlockEntity>) -> Vec<ItemStack> {
-    let mut items = vec![ItemStack::empty(); SIZE];
-    let Some(Tag::List(List::Compound(list))) = entity.and_then(|e| e.data.get("Items")) else {
+    entity.map_or_else(
+        || vec![ItemStack::empty(); SIZE],
+        |entity| items_of(&entity.data, SIZE),
+    )
+}
+
+/// Vanilla `ContainerHelper.loadAllItems` for a container of `size` slots.
+pub(super) fn items_of(data: &Compound, size: usize) -> Vec<ItemStack> {
+    let mut items = vec![ItemStack::empty(); size];
+    let Some(Tag::List(List::Compound(list))) = data.get("Items") else {
         return items;
     };
     for entry in list {
@@ -409,7 +437,7 @@ fn load_items_raw(entity: Option<&BlockEntity>) -> Vec<ItemStack> {
 }
 
 /// Vanilla `ContainerHelper.saveAllItems`: non-empty slots with their `Slot` byte.
-fn save_items(items: &[ItemStack]) -> Tag {
+pub(super) fn save_items(items: &[ItemStack]) -> Tag {
     let list = items
         .iter()
         .enumerate()
@@ -447,6 +475,7 @@ pub fn unpack_loot_tables(source: &AnvilChunkSource, opened: &Opened, seed: u64)
                 return (false, ());
             };
             let mut items = load_items_raw(Some(entity));
+            items.truncate(inventory_slots(opened.block).unwrap_or(SIZE));
             fill_free_slots(&mut items, rolled, &mut rng);
             entity.data.insert("Items".into(), save_items(&items));
             entity.data.shift_remove("LootTable");
@@ -464,7 +493,11 @@ pub fn unpack_loot_tables(source: &AnvilChunkSource, opened: &Opened, seed: u64)
 /// Vanilla `RandomizableContainer.fillInventory` over the empty slots: the rolled stacks are
 /// split further while there are more free slots than stacks (`shuffleAndSplitItems`), shuffled,
 /// and laid out from a shuffled list of free slots. A stack that finds no slot is lost.
-fn fill_free_slots(items: &mut [ItemStack], rolled: Vec<ItemStack>, rng: &mut ferrite_entity::Rng) {
+pub(super) fn fill_free_slots(
+    items: &mut [ItemStack],
+    rolled: Vec<ItemStack>,
+    rng: &mut ferrite_entity::Rng,
+) {
     let mut free: Vec<usize> = (0..items.len()).filter(|&i| items[i].is_empty()).collect();
     let mut list: Vec<ItemStack> = Vec::new();
     let mut splittable: Vec<ItemStack> = Vec::new();
@@ -517,10 +550,11 @@ fn shuffle<T>(list: &mut [T], rng: &mut ferrite_entity::Rng) {
 
 /// The items of every part, top half first.
 pub fn load(source: &AnvilChunkSource, opened: &Opened) -> Vec<ItemStack> {
+    let size = inventory_slots(opened.block).unwrap_or(SIZE);
     opened
         .parts
         .iter()
-        .flat_map(|&[x, y, z]| load_items(source.block_entity(x, y, z).as_ref()))
+        .flat_map(|&part| load_slots(source, part, size))
         .collect()
 }
 
@@ -536,7 +570,8 @@ pub fn store(source: &AnvilChunkSource, opened: &Opened, items: &[ItemStack]) {
     for (part, chunk) in opened.parts.iter().zip(items.chunks(SIZE)) {
         let [x, y, z] = *part;
         let result = source.update_block_entity(x, y, z, |entity| {
-            let safe = load_items(entity.as_ref());
+            let mut safe = load_items(entity.as_ref());
+            safe.truncate(chunk.len());
             if safe == chunk {
                 return (false, ());
             }

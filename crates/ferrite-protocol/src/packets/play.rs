@@ -547,6 +547,8 @@ pub enum MetaValue {
     /// Vanilla `PARTICLE` for a particle type with option data other than the entity effect
     /// colour (see [`crate::particle::ParticleData`]).
     ParticleWithOptions(crate::types::ParticleOptions),
+    /// Vanilla `PARTICLES`: the particles a living entity gives off for its effects.
+    Particles(Vec<crate::types::ParticleOptions>),
 }
 /// `minecraft:entity_effect` in the particle type registry (26.3): its option is one ARGB int.
 const PARTICLE_ENTITY_EFFECT: i32 = 28;
@@ -569,6 +571,7 @@ impl MetaValue {
             Self::BlockState(_) => 14,
             Self::OptionalBlockState(_) => 15,
             Self::Particle { .. } | Self::ParticleWithOptions(_) => 16,
+            Self::Particles(_) => 17,
             Self::VillagerData { .. } => 18,
             Self::OptionalUnsignedInt(_) => 19,
             Self::Pose(_) => 20,
@@ -671,6 +674,7 @@ impl Encode for MetaEntry {
                 }
             }
             MetaValue::ParticleWithOptions(particle) => particle.encode(out),
+            MetaValue::Particles(particles) => particles.encode(out),
         }
     }
 }
@@ -729,6 +733,7 @@ impl MetaEntry {
                     MetaValue::Particle { id, argb: None }
                 }
             }
+            17 => MetaValue::Particles(Vec::decode(buf)?),
             18 => MetaValue::VillagerData {
                 kind: VarInt::decode(buf)?.0,
                 profession: VarInt::decode(buf)?.0,
@@ -1038,7 +1043,8 @@ packet!(ServerboundAttack,1,Serverbound,{entity_id:VarInt});
 packet!(ServerboundInteract,26,Serverbound,{entity_id:VarInt,hand:VarInt,location:LpVec3,using_secondary_action:bool});
 // Vanilla `ClientboundHurtAnimationPacket`: `yaw` is the hurt direction in degrees.
 packet!(HurtAnimation,43,Clientbound,{id:VarInt,yaw:f32});
-// Vanilla `ClientboundAnimatePacket`: 4 = critical hit, 5 = magic critical hit.
+// 26.3 `ClientboundAnimatePacket`: 0 = wake up, 1 = critical hit, 2 = magic critical hit.
+// Arm swings have their own packet, [`SwingAnimation`].
 packet!(Animate,2,Clientbound,{id:VarInt,action:u8});
 packet!(EntityEvent,34,Clientbound,{entity_id:i32,status:u8});
 packet!(LevelEvent,47,Clientbound,{event:i32,location:i64,data:i32,global:bool});
@@ -2505,7 +2511,7 @@ mod interaction_tests {
         });
         roundtrip(Animate {
             id: VarInt(9),
-            action: 4,
+            action: 1,
         });
         roundtrip(EntityEvent {
             entity_id: 77,
@@ -2810,6 +2816,24 @@ mod interaction_tests {
             );
             assert!(rest.is_empty());
         }
+        // `PARTICLES`: a count, then each particle with its options.
+        let mut bytes = Vec::new();
+        let particles = MetaValue::Particles(vec![
+            crate::types::ParticleOptions::with_data(28, vec![0xFF, 1, 2, 3]),
+            crate::types::ParticleOptions::with_data(28, vec![0x26, 4, 5, 6]),
+        ]);
+        MetaEntry {
+            index: 10,
+            value: particles.clone(),
+        }
+        .encode(&mut bytes);
+        assert_eq!(bytes[..4], [10, 17, 2, 28]);
+        let mut rest = &bytes[1..];
+        assert_eq!(
+            MetaEntry::decode_at(10, &mut rest).unwrap().value,
+            particles
+        );
+        assert!(rest.is_empty());
         // Additional 26.3 serializers: BlockPos, BlockState, OptionalUnsignedInt, Cat/WolfVariant, HumanoidArm.
         roundtrip(SetEntityData {
             id: VarInt(9),

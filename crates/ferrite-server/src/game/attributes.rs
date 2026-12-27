@@ -5,6 +5,15 @@
 //! the simulation reads these values yet, so they are queryable state, not gameplay changes.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Goes up with every change `/attribute` makes, so that players look their values up again.
+pub static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Records a change of the stored attributes.
+pub fn touch() {
+    REVISION.fetch_add(1, Ordering::Release);
+}
 
 /// Default, minimum and maximum of an attribute.
 #[derive(Clone, Copy, Debug, PartialEq)]

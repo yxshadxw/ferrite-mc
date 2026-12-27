@@ -2858,6 +2858,7 @@ impl RustGenerator {
         floors: &[i32; 256],
         host: &dyn ore_features::Host,
         spiders: &mut Vec<[i32; 6]>,
+        carts: &mut Vec<Compound>,
         tile: &ore_features::Tile,
     ) -> decorate::PlacedBlockEntities {
         type Layouts = ShardedMap<(u64, bool, i32, i32), Option<Arc<mineshaft::Layout>>>;
@@ -2931,7 +2932,14 @@ impl RustGenerator {
         let order: Vec<(i32, i32)> = reaching.iter().map(|&(at, _)| at).collect();
         for at in crate::game::java_set::long_set_order(&order) {
             for (_, layout) in reaching.iter().filter(|(start, _)| *start == at) {
-                mineshaft_blocks::place_chunk(layout, &mut chunk, &mut random, &around, spiders);
+                mineshaft_blocks::place_chunk(
+                    layout,
+                    &mut chunk,
+                    &mut random,
+                    &around,
+                    spiders,
+                    carts,
+                );
             }
         }
         chunk.entities
@@ -3995,6 +4003,7 @@ impl RustGenerator {
                             &terrain.floors,
                             host,
                             &mut spiders,
+                            &mut spawned,
                             &tile,
                         )
                     }
@@ -5019,6 +5028,10 @@ impl ChunkGenerator for RustGenerator {
         self.pending_entities
             .remove(&(dimension as u8, x, z))
             .unwrap_or_default()
+    }
+
+    fn spawn_origin(&self, dimension: Dimension) -> (i32, i32) {
+        self.generator_for(dimension).spawn_origin()
     }
 
     fn spawn_height(&self, dimension: Dimension, x: i32, z: i32) -> anyhow::Result<i32> {

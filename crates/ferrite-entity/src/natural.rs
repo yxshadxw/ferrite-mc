@@ -1085,10 +1085,13 @@ fn pick(table: &[SpawnEntry], rng: &mut Rng) -> Option<SpawnEntry> {
 
 /// Whether a mob's spawn box is free of block collisions (`Level.noCollision(spawnAABB)`).
 fn box_free(env: &impl SpawnEnv, kind: MobKind, x: i32, y: i32, z: i32) -> bool {
+    box_free_at(env, kind, f64::from(x) + 0.5, y, f64::from(z) + 0.5)
+}
+
+/// [`box_free`] around an exact horizontal position (`EntityType.getSpawnAABB(x, y, z)`).
+fn box_free_at(env: &impl SpawnEnv, kind: MobKind, cx: f64, y: i32, cz: f64) -> bool {
     let width = f64::from(kind.props().width);
     let height = f64::from(kind.props().height);
-    let cx = f64::from(x) + 0.5;
-    let cz = f64::from(z) + 0.5;
     let area = AABB {
         min: Vec3::new(cx - width / 2.0, f64::from(y), cz - width / 2.0),
         max: Vec3::new(cx + width / 2.0, f64::from(y) + height, cz + width / 2.0),
@@ -1614,19 +1617,20 @@ pub fn chunk_generation_spawns(
                 };
                 let at = [x, top, z];
                 if placement_ok(env, kind, x, top, z) {
-                    let dx = f64::from(x).clamp(
-                        f64::from(min_x) + width / 2.0,
-                        f64::from(min_x + 16) - width / 2.0,
-                    );
-                    let dz = f64::from(z).clamp(
-                        f64::from(min_z) + width / 2.0,
-                        f64::from(min_z + 16) - width / 2.0,
-                    );
+                    // Vanilla spawns at the block corner, kept a full body width inside the chunk,
+                    // and checks collisions exactly there. A failed check retries the same column.
+                    let dx =
+                        f64::from(x).clamp(f64::from(min_x) + width, f64::from(min_x + 16) - width);
+                    let dz =
+                        f64::from(z).clamp(f64::from(min_z) + width, f64::from(min_z + 16) - width);
                     let (bx, bz) = (dx.floor() as i32, dz.floor() as i32);
-                    if box_free(env, kind, bx, top, bz)
-                        && spawn_rules(env, kind, &params, [bx, top, bz], rng)
-                        && (placement_of(kind) != Placement::OnGround
-                            || !box_in_liquid(env, kind, at[0], at[1], at[2]))
+                    if !box_free_at(env, kind, dx, top, dz)
+                        || !spawn_rules(env, kind, &params, [bx, top, bz], rng)
+                    {
+                        continue;
+                    }
+                    if placement_of(kind) != Placement::OnGround
+                        || !box_in_liquid(env, kind, at[0], at[1], at[2])
                     {
                         let pos = Vec3::new(dx, f64::from(top), dz);
                         let mut record = mob::new_mob_with_difficulty(kind, pos, rng, hard);

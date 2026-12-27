@@ -144,16 +144,12 @@ fn collide_axis(entity_box: AABB, axis: Axis, movement: f64, shapes: &[AABB]) ->
             let shape_max = shape.max.component(axis);
             if movement > 0.0 {
                 let gap = shape_min - max;
-                if gap < -EPSILON {
-                    closest = 0.0;
-                } else if gap < closest {
+                if (-EPSILON..closest).contains(&gap) {
                     closest = gap.max(0.0);
                 }
             } else {
                 let gap = shape_max - min;
-                if gap > EPSILON {
-                    closest = 0.0;
-                } else if gap > closest {
+                if gap <= EPSILON && gap > closest {
                     closest = gap.min(0.0);
                 }
             }
@@ -170,17 +166,14 @@ fn collide_axis(entity_box: AABB, axis: Axis, movement: f64, shapes: &[AABB]) ->
 
         if movement > 0.0 {
             let gap = shape_min - max;
-            if gap < -EPSILON {
-                // The box already overlaps this shape on the moving axis.
-                closest = 0.0;
-            } else if gap < closest {
+            // `VoxelShape.collideX` only looks at faces ahead of the box: a shape it already
+            // overlaps never stops it, so an embedded entity can walk out.
+            if (-EPSILON..closest).contains(&gap) {
                 closest = gap.max(0.0);
             }
         } else {
             let gap = shape_max - min;
-            if gap > EPSILON {
-                closest = 0.0;
-            } else if gap > closest {
+            if gap <= EPSILON && gap > closest {
                 closest = gap.min(0.0);
             }
         }

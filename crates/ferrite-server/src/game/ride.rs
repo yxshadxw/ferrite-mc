@@ -907,6 +907,7 @@ mod tests {
             let mut index = state.entities.lock().unwrap();
             for &(uuid, network_id, pos) in entries {
                 index.insert(super::super::entity_index::CommandEntity {
+                    job: None,
                     uuid,
                     network_id,
                     kind: pig_kind(),
@@ -1132,6 +1133,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(super::super::entity_index::CommandEntity {
+                job: None,
                 uuid: vehicle,
                 network_id: 2,
                 kind: pig_kind(),

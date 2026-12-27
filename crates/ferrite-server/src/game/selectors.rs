@@ -57,6 +57,17 @@ impl Candidate {
             .sum()
     }
 
+    /// The width and height of the entity's bounding box.
+    fn size(&self) -> (f64, f64) {
+        if self.selected.player {
+            return (0.6, 1.8);
+        }
+        ferrite_entity::mob::MobKind::from_name(self.type_name()).map_or((0.25, 0.25), |kind| {
+            let props = kind.props();
+            (f64::from(props.width), f64::from(props.height))
+        })
+    }
+
     /// The subset of entity NBT selectors can match, in vanilla's field names.
     fn nbt(&self) -> Option<Tag> {
         let mut text = format!(
@@ -291,6 +302,18 @@ pub fn resolve_selection(
                 .collect()
         }
         EntityTarget::Selector { kind, options } => {
+            // Vanilla `EntitySelector.position`: `x`, `y` and `z` replace the command's position
+            // for the distance, the volume and the sorting.
+            let mut origin = origin;
+            for (axis, key) in ["x", "y", "z"].into_iter().enumerate() {
+                if let Some(value) = options
+                    .iter()
+                    .find(|option| option.key == key)
+                    .and_then(|option| option.value.trim().parse().ok())
+                {
+                    origin[axis] = value;
+                }
+            }
             let mut chosen: Vec<Candidate> = match kind {
                 SelectorKind::Myself => all
                     .into_iter()
@@ -403,7 +426,8 @@ fn apply_options(
                     candidate.selected.player && (min..=max).contains(&candidate.level)
                 });
             }
-            "x" | "y" | "z" | "dx" | "dy" | "dz" => volume = true,
+            "x" | "y" | "z" => {}
+            "dx" | "dy" | "dz" => volume = true,
             "x_rotation" => {
                 let Some((min, max)) = range_f64(raw) else {
                     return Err(option_error(
@@ -524,24 +548,20 @@ fn apply_options(
                 .find(|option| option.key == key)
                 .and_then(|option| option.value.trim().parse::<f64>().ok())
         };
-        let min = [
-            coordinate("x").unwrap_or(origin[0]),
-            coordinate("y").unwrap_or(origin[1]),
-            coordinate("z").unwrap_or(origin[2]),
-        ];
-        let max = [
-            min[0] + coordinate("dx").unwrap_or(0.0),
-            min[1] + coordinate("dy").unwrap_or(0.0),
-            min[2] + coordinate("dz").unwrap_or(0.0),
-        ];
+        // Vanilla `EntitySelectorParser.createAabb`: a box one block larger than the deltas that
+        // the entity's own box has to touch.
+        let size = ["dx", "dy", "dz"].map(|key| coordinate(key).unwrap_or(0.0));
+        let min: [f64; 3] = std::array::from_fn(|axis| origin[axis] + size[axis].min(0.0));
+        let max: [f64; 3] = std::array::from_fn(|axis| origin[axis] + size[axis].max(0.0) + 1.0);
         chosen.retain(|candidate| {
             let pos = candidate.selected.pos;
-            pos[0] >= min[0]
-                && pos[0] <= max[0]
-                && pos[1] >= min[1]
-                && pos[1] <= max[1]
-                && pos[2] >= min[2]
-                && pos[2] <= max[2]
+            let (width, height) = candidate.size();
+            pos[0] + width / 2.0 > min[0]
+                && pos[0] - width / 2.0 < max[0]
+                && pos[1] + height > min[1]
+                && pos[1] < max[1]
+                && pos[2] + width / 2.0 > min[2]
+                && pos[2] - width / 2.0 < max[2]
         });
     }
 
@@ -600,6 +620,7 @@ mod tests {
         let zombie = Uuid::new_v4();
         let kind = ferrite_data::entity_props::by_name("zombie").unwrap().id;
         state.entities.lock().unwrap().insert(CommandEntity {
+            job: None,
             uuid: zombie,
             network_id: 7,
             kind,
@@ -685,6 +706,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(nearest[0].uuid, zombie);
+    }
+
+    /// Vanilla: `x`, `y` and `z` replace the command's position for the distance, the volume and
+    /// the sorting, and the volume is a box one block larger than its deltas.
+    #[test]
+    fn coordinates_replace_the_origin() {
+        let (state, alice, zombie) = state();
+        let far = [500.0, 64.0, 500.0];
+        let found = |text: &str| {
+            resolve_selection(&state, &target(text), None, far)
+                .map(|all| all.iter().map(|entity| entity.uuid).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            found("@e[x=3.5,y=64,z=4.5,distance=..1]").unwrap(),
+            [zombie]
+        );
+        assert!(found("@e[distance=..1]").is_err());
+        assert_eq!(found("@n[x=3,y=64,z=4]").unwrap(), [zombie]);
+        assert_eq!(found("@n[x=0,y=64,z=0]").unwrap(), [alice]);
+        assert_eq!(found("@e[x=0,y=64,z=0,dx=0]").unwrap(), [alice]);
+        // Negative deltas reach the other way.
+        assert_eq!(
+            found("@e[x=5,y=66,z=5,dx=-2,dy=-2,dz=-1]").unwrap(),
+            [zombie]
+        );
     }
 
     #[test]

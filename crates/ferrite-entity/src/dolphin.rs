@@ -72,20 +72,65 @@ pub fn needing_treasure(store: &EntityStore) -> Vec<(EntityKey, Vec3)> {
         .collect()
 }
 
-/// The point a fed dolphin swims to, ending the goal on arrival.
-pub fn treasure_goal(store: &mut EntityStore, key: EntityKey, start: Vec3) -> Option<Vec3> {
+/// `DolphinSwimWithPlayerGoal` speed.
+pub const ESCORT_SPEED: f64 = 4.0;
+
+/// `DolphinSwimWithPlayerGoal`: the nearest swimmer within 10 blocks is followed until it is 16
+/// away. Returns it, and whether it gets Dolphin's Grace now: at first, then one tick in six.
+pub fn swim_with_player(
+    store: &mut EntityStore,
+    key: EntityKey,
+    start: Vec3,
+    players: &[crate::ai::Target],
+    swimming: impl Fn(uuid::Uuid) -> bool,
+    rng: &mut Rng,
+) -> Option<(crate::ai::Target, bool)> {
+    let following = mob::state(store, key)?.special_cooldown > 0;
+    let range: f64 = if following { 16.0 } else { 10.0 };
+    let swimmer = players
+        .iter()
+        .filter(|p| p.pos.distance_to_sqr(start) < range * range && swimming(p.uuid))
+        .min_by(|a, b| {
+            a.pos
+                .distance_to_sqr(start)
+                .total_cmp(&b.pos.distance_to_sqr(start))
+        })
+        .copied();
+    if let Some(state) = mob::state_mut(store, key) {
+        state.special_cooldown = u16::from(swimmer.is_some());
+    }
+    swimmer.map(|p| (p, !following || rng.next_int(6) == 0))
+}
+
+/// The point a fed dolphin swims to, ending the goal on arrival. On the way it squeals now and
+/// then (entity event 38).
+pub fn treasure_goal(
+    store: &mut EntityStore,
+    key: EntityKey,
+    start: Vec3,
+    rng: &mut Rng,
+) -> Option<Vec3> {
+    // `canContinueToUse`: it breaks off when it runs out of air.
+    if mob::state(store, key)?.air < 100 {
+        return None;
+    }
     let pos = mob::state(store, key)?.treasure_pos?;
     let goal = Vec3::new(
         f64::from(pos[0]) + 0.5,
         f64::from(pos[1]) + 0.5,
         f64::from(pos[2]) + 0.5,
     );
-    if start.distance_to_sqr(goal) <= TREASURE_REACHED * TREASURE_REACHED {
+    // `closerToCenterThan` with the dolphin's own height.
+    let (dx, dz) = (start.x - goal.x, start.z - goal.z);
+    if dx * dx + dz * dz <= TREASURE_REACHED * TREASURE_REACHED {
         if let Some(state) = mob::state_mut(store, key) {
             state.treasure_pos = None;
         }
         set_got_fish(store, key, false);
         return None;
+    }
+    if rng.next_int(80) == 0 {
+        store.push_status(key, 38);
     }
     Some(goal)
 }
@@ -184,9 +229,9 @@ mod treasure_tests {
         assert_eq!(needing_treasure(&store).len(), 1);
         mob::state_mut(&mut store, key).unwrap().treasure_pos = Some([40, 60, 0]);
         assert!(needing_treasure(&store).is_empty());
-        let goal = treasure_goal(&mut store, key, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+        let goal = treasure_goal(&mut store, key, Vec3::new(0.5, 64.0, 0.5), &mut rng).unwrap();
         assert!((goal.x - 40.5).abs() < 0.01);
-        assert!(treasure_goal(&mut store, key, Vec3::new(38.5, 60.0, 0.5)).is_none());
+        assert!(treasure_goal(&mut store, key, Vec3::new(38.5, 60.0, 0.5), &mut rng).is_none());
         assert!(!got_fish(&store, key));
         assert!(mob::state(&store, key).unwrap().treasure_pos.is_none());
     }

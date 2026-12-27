@@ -195,6 +195,8 @@ pub struct NoiseGeneratorSettings {
     pub biome_source: MultiNoiseBiomeSource,
     pub end_biomes: Option<EndBiomeSource>,
     pub surface_biomes: SurfaceBiomeIds,
+    /// Climate the world spawn search looks for; empty outside the overworld.
+    pub spawn_target: Vec<crate::spawn::SpawnTarget>,
     pub palette: TerrainPalette,
 }
 
@@ -1219,6 +1221,7 @@ impl NoiseChunkGenerator {
                 biome_source,
                 end_biomes: None,
                 surface_biomes: SurfaceBiomeIds::default(),
+                spawn_target: Vec::new(),
                 palette,
             },
         }
@@ -1317,6 +1320,7 @@ impl NoiseChunkGenerator {
                 biome_source,
                 end_biomes: None,
                 surface_biomes: SurfaceBiomeIds::default(),
+                spawn_target: Vec::new(),
                 palette,
             },
         }
@@ -1371,6 +1375,7 @@ impl NoiseChunkGenerator {
                 biome_source: MultiNoiseBiomeSource::new(Vec::new()),
                 end_biomes: Some(end_biomes),
                 surface_biomes: SurfaceBiomeIds::default(),
+                spawn_target: Vec::new(),
                 palette,
             },
         }

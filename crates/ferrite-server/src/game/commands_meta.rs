@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use super::commands::{Action, BossBarState, Objective, Source, TeamState, resolved_targets, send};
 use super::commands_exec::EntityView;
-use super::commands_extras::{PlayerPacket, component_text, feedback, packets};
+use super::commands_extras::{PlayerPacket, component_text, packets};
 
 /// Registers `/scoreboard`, `/bossbar`, `/tag` and `/team` once each.
 pub fn register(tree: &mut CommandDispatcher<Source>) {
@@ -88,6 +88,83 @@ pub(super) fn holders(
     }
 }
 
+/// Sends an answer with objectives, teams and bossbars shown the way vanilla shows them
+/// (`getFormattedDisplayName`): their display name in square brackets instead of their id.
+fn feedback(
+    ctx: &CommandContext<Source>,
+    key: &'static str,
+    mut args: Vec<String>,
+) -> Result<i32, CommandError> {
+    let state = ctx.source().state.lock().unwrap();
+    let objective = |id: &str| {
+        let shown = state.objectives.get(id).map(|o| o.display_name.as_str());
+        format!("[{}]", shown.unwrap_or(id))
+    };
+    let team = |id: &str| {
+        let shown = state.teams.get(id).map(|t| t.display_name.as_str());
+        format!("[{}]", shown.unwrap_or(id))
+    };
+    let bossbar = |id: &str| {
+        let shown = state.bossbars.get(id).map(|b| b.name.as_str());
+        format!("[{}]", shown.unwrap_or(id))
+    };
+    let all = |names: &str, show: &dyn Fn(&str) -> String| {
+        names.split(", ").map(show).collect::<Vec<_>>().join(", ")
+    };
+    let last = args.len().saturating_sub(1);
+    if let Some(rest) = key.strip_prefix("commands.scoreboard.objectives.") {
+        match rest {
+            "list.success" => args[1] = all(&args[1], &objective),
+            // The new name is shown plainly in the slot message and bracketed in the rename.
+            "modify.displayname" => args[1] = format!("[{}]", args[1]),
+            "display.set" => {
+                if let Some(shown) = state.objectives.get(&args[1]) {
+                    args[1].clone_from(&shown.display_name);
+                }
+            }
+            "add.success"
+            | "remove.success"
+            | "modify.rendertype"
+            | "modify.displayAutoUpdate.enable"
+            | "modify.displayAutoUpdate.disable" => args[0] = objective(&args[0]),
+            _ => {}
+        }
+    } else if let Some(rest) = key.strip_prefix("commands.scoreboard.players.") {
+        let at = match rest.split('.').next().unwrap_or_default() {
+            "set" | "operation" | "enable" => Some(0),
+            "reset" if rest.starts_with("reset.specific") => Some(0),
+            "list" if rest == "list.entity.entry" => Some(0),
+            "add" | "remove" => Some(1),
+            "get" | "display" => Some(last),
+            _ => None,
+        };
+        if let Some(at) = at {
+            args[at] = objective(&args[at]);
+        }
+    } else if let Some(rest) = key.strip_prefix("commands.team.") {
+        match rest {
+            "list.teams.success" => args[1] = all(&args[1], &team),
+            "join.success.single" | "join.success.multiple" | "empty.success" => {
+                args[1] = team(&args[1]);
+            }
+            "add.success" | "remove.success" => args[0] = team(&args[0]),
+            _ if rest.starts_with("list.members")
+                || (rest.starts_with("option.")
+                    && !matches!(rest, "option.prefix.success" | "option.suffix.success")) =>
+            {
+                args[0] = team(&args[0]);
+            }
+            _ => {}
+        }
+    } else if key == "commands.bossbar.list.bars.some" {
+        args[1] = all(&args[1], &bossbar);
+    } else if key.starts_with("commands.bossbar.") && !args.is_empty() {
+        args[0] = bossbar(&args[0]);
+    }
+    drop(state);
+    super::commands_extras::feedback(ctx, key, args)
+}
+
 fn objective_name(ctx: &CommandContext<Source>) -> String {
     ctx.string("objective").unwrap_or_default().to_owned()
 }
@@ -99,7 +176,7 @@ fn require_objective<'a>(
     state
         .objectives
         .get(name)
-        .ok_or_else(|| CommandError::failed(format!("Unknown objective '{name}'")))
+        .ok_or_else(|| CommandError::failed(format!("Unknown scoreboard objective '{name}'")))
 }
 
 fn send_score(
@@ -473,7 +550,9 @@ fn remove_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     {
         let mut state = ctx.source().state.lock().unwrap();
         if state.objectives.remove(&name).is_none() {
-            return Err(CommandError::failed(format!("Unknown objective '{name}'")));
+            return Err(CommandError::failed(format!(
+                "Unknown scoreboard objective '{name}'"
+            )));
         }
         state.scores.retain(|(_, objective), _| objective != &name);
         state.displays.retain(|_, objective| objective != &name);
@@ -708,10 +787,9 @@ fn set_objective_display(ctx: &CommandContext<Source>) -> Result<i32, CommandErr
     let display = component_text(ctx.string("displayName").unwrap_or_default());
     {
         let mut state = ctx.source().state.lock().unwrap();
-        let objective = state
-            .objectives
-            .get_mut(&name)
-            .ok_or_else(|| CommandError::failed(format!("Unknown objective '{name}'")))?;
+        let objective = state.objectives.get_mut(&name).ok_or_else(|| {
+            CommandError::failed(format!("Unknown scoreboard objective '{name}'"))
+        })?;
         objective.display_name = display.clone();
     }
     resend_objective(ctx, &name)?;
@@ -729,10 +807,9 @@ fn set_objective_render_type(
     let name = objective_name(ctx);
     {
         let mut state = ctx.source().state.lock().unwrap();
-        let objective = state
-            .objectives
-            .get_mut(&name)
-            .ok_or_else(|| CommandError::failed(format!("Unknown objective '{name}'")))?;
+        let objective = state.objectives.get_mut(&name).ok_or_else(|| {
+            CommandError::failed(format!("Unknown scoreboard objective '{name}'"))
+        })?;
         objective.render_type = render_type;
     }
     resend_objective(ctx, &name)?;
@@ -2505,7 +2582,7 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["Created new objective points"]
+            vec!["Created new objective [points]"]
         );
         assert!(actions.iter().any(|action| matches!(
             action,
@@ -2523,7 +2600,7 @@ mod tests {
             &mut received,
             "scoreboard players set @s points 7",
         );
-        assert_eq!(feedback_text(&actions), vec!["Set points for Alice to 7"]);
+        assert_eq!(feedback_text(&actions), vec!["Set [points] for Alice to 7"]);
         assert!(actions.iter().any(|action| matches!(
             action,
             Action::Packets {
@@ -2540,7 +2617,7 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["There are 1 objective(s): points"]
+            vec!["There are 1 objective(s): [points]"]
         );
 
         let error = tree
@@ -2550,7 +2627,7 @@ mod tests {
         let error = tree
             .execute("scoreboard players set @s missing 1", source)
             .unwrap_err();
-        assert!(error.to_string().contains("Unknown objective"));
+        assert!(error.to_string().contains("Unknown scoreboard objective"));
         let (guest, _) = self::source(1);
         assert!(tree.execute("scoreboard objectives list", guest).is_err());
     }
@@ -2567,7 +2644,7 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["Created custom bossbar minecraft:test"]
+            vec!["Created custom bossbar [Boss]"]
         );
         assert!(actions.iter().any(|action| matches!(
             action,
@@ -2584,12 +2661,12 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["Custom bossbar minecraft:test has changed value to 50"]
+            vec!["Custom bossbar [Boss] has changed value to 50"]
         );
         let actions = execute(&tree, source.clone(), &mut received, "bossbar list");
         assert_eq!(
             feedback_text(&actions),
-            vec!["There are 1 custom bossbar(s) active: minecraft:test"]
+            vec!["There are 1 custom bossbar(s) active: [Boss]"]
         );
         let error = tree
             .execute("bossbar remove minecraft:missing", source)
@@ -2610,6 +2687,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(super::super::entity_index::CommandEntity {
+                job: None,
                 uuid: pig,
                 network_id: 7,
                 kind: ferrite_data::entity_props::by_name("minecraft:pig")
@@ -2678,9 +2756,9 @@ mod tests {
         let tree = super::super::commands::dispatcher();
         let (source, mut received) = source(2);
         let actions = execute(&tree, source.clone(), &mut received, "team add red");
-        assert_eq!(feedback_text(&actions), vec!["Created team red"]);
+        assert_eq!(feedback_text(&actions), vec!["Created team [red]"]);
         let actions = execute(&tree, source.clone(), &mut received, "team join red @s");
-        assert_eq!(feedback_text(&actions), vec!["Added Alice to team red"]);
+        assert_eq!(feedback_text(&actions), vec!["Added Alice to team [red]"]);
         let state = source.state.clone();
         assert_eq!(
             state
@@ -2702,7 +2780,7 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["Updated the color for team red to dark_red"]
+            vec!["Updated the color for team [red] to dark_red"]
         );
         let error = tree.execute("team add red", source.clone()).unwrap_err();
         assert!(error.to_string().contains("already exists"));
@@ -2744,7 +2822,7 @@ mod tests {
         );
         // `team join <team>` joins the executing entity.
         let actions = execute(&tree, source.clone(), &mut received, "team join red");
-        assert_eq!(feedback_text(&actions), vec!["Added Alice to team red"]);
+        assert_eq!(feedback_text(&actions), vec!["Added Alice to team [red]"]);
     }
 
     #[test]
@@ -2761,7 +2839,7 @@ mod tests {
         run("scoreboard objectives add points dummy");
         assert_eq!(
             run("scoreboard objectives modify points displayautoupdate true"),
-            vec!["Enabled display auto-update for objective points"]
+            vec!["Enabled display auto-update for objective [points]"]
         );
         assert!(
             source
@@ -2774,7 +2852,7 @@ mod tests {
         );
         assert_eq!(
             run("scoreboard objectives modify points displayautoupdate false"),
-            vec!["Disabled display auto-update for objective points"]
+            vec!["Disabled display auto-update for objective [points]"]
         );
         assert_eq!(
             run("scoreboard objectives modify points numberformat blank"),
@@ -2790,7 +2868,7 @@ mod tests {
         );
         assert_eq!(
             run("scoreboard players display name Alice points \"Boss\""),
-            vec!["Changed display name to Boss for Alice in points"]
+            vec!["Changed display name to Boss for Alice in [points]"]
         );
         assert_eq!(
             source.state.lock().unwrap().more.score_display_name
@@ -2799,15 +2877,15 @@ mod tests {
         );
         assert_eq!(
             run("scoreboard players display name Alice points"),
-            vec!["Cleared display name for Alice in points"]
+            vec!["Cleared display name for Alice in [points]"]
         );
         assert_eq!(
             run("scoreboard players display numberformat Alice points fixed \"x\""),
-            vec!["Changed number format for Alice in points"]
+            vec!["Changed number format for Alice in [points]"]
         );
         assert_eq!(
             run("scoreboard players display numberformat Alice points"),
-            vec!["Cleared number format for Alice in points"]
+            vec!["Cleared number format for Alice in [points]"]
         );
         assert!(
             source
@@ -2876,7 +2954,7 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["Updated the color for team red to dark_red"]
+            vec!["Updated the color for team [red] to dark_red"]
         );
         assert_eq!(source.state.lock().unwrap().teams["red"].color, 4);
         let actions = execute(
@@ -2887,7 +2965,7 @@ mod tests {
         );
         assert_eq!(
             feedback_text(&actions),
-            vec!["Cleared the color for team red"]
+            vec!["Cleared the color for team [red]"]
         );
         assert_eq!(source.state.lock().unwrap().teams["red"].color, -1);
         let error = tree

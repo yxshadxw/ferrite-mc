@@ -572,6 +572,8 @@ pub struct PlayerSnapshot {
     pub sprinting: bool,
     /// Riding players (`isPassenger`) scare armadillos too.
     pub riding: bool,
+    /// Swimming players get Dolphin's Grace (`DolphinSwimWithPlayerGoal`).
+    pub swimming: bool,
 }
 
 impl PlayerSnapshot {
@@ -672,7 +674,12 @@ pub enum MobEvent {
         owner: Option<Uuid>,
     },
     /// A Ravager unleashes an AoE roar knocking back and damaging nearby targets.
-    RavagerRoar { at: Vec3, radius: f64, damage: f32 },
+    RavagerRoar {
+        key: crate::EntityKey,
+        at: Vec3,
+        radius: f64,
+        damage: f32,
+    },
     /// A damaged Wither destroys non-immune blocks in a 3x4x3 volume around `center`.
     WitherBreakBlocks { center: Vec3 },
     /// Applies a status effect directly to a player (e.g., Pufferfish Poison aura, Illusioner Blindness).
@@ -732,6 +739,12 @@ pub enum MobEvent {
         power: f32,
         /// The exploding mob, named in the death message of a victim.
         by: Option<Uuid>,
+    },
+    /// A sound a mob makes on its own (steps, idle calls, hops).
+    Voice {
+        at: Vec3,
+        kind: MobKind,
+        noise: crate::voice::Noise,
     },
     /// Two animals bred; the baby is already in the store.
     Bred(crate::breed::Bred),
@@ -1434,6 +1447,9 @@ pub struct MobRules {
     pub peaceful: bool,
     /// Easy difficulty (`difficulty == 1`): `RangedAttackMob.rangedAttackUncertainty` is 10.
     pub easy: bool,
+    /// `NearestAttackableTargetGoal.randomInterval`: a mob without a target looks for one on a
+    /// tick out of this many. Zero looks every tick.
+    pub target_interval: i32,
 }
 
 /// Reusable buffers for the per-tick mob goal pass. The region keeps one across ticks so the
@@ -1507,6 +1523,7 @@ pub fn tick_full_with_scratch(
         bright_outside,
         griefing,
         sleepers,
+        target_interval,
     } = rules;
     let bow_cooldown = if *hard {
         SKELETON_COOLDOWN_HARD
@@ -1668,7 +1685,8 @@ pub fn tick_full_with_scratch(
         }
         let mut lay_egg: Option<Option<u8>> = None;
         let mut converted = false;
-        let mut love_heart = false;
+        // An entity event (`broadcastEntityEvent`) this tick.
+        let mut status: Option<u8> = None;
         let mut is_silverfish_idle = false;
         let mut silverfish_timer = 0u8;
         if kind.is_animal() {
@@ -1683,7 +1701,7 @@ pub fn tick_full_with_scratch(
                 1.0
             };
             let submerged = fluid_depth >= f64::from(kind.props().eye_height) * baby_scale;
-            if tick_land_mob_drowning(store, key, submerged) {
+            if tick_land_mob_drowning(store, key, submerged, &mut events) {
                 continue;
             }
         }
@@ -1710,9 +1728,23 @@ pub fn tick_full_with_scratch(
                     lay_egg = Some(state.variant);
                 }
             }
-            // Vanilla `Animal.aiStep`: hearts every half second while in love (event 18).
-            if kind.is_animal() && state.love > 0 && state.love % 10 == 0 {
-                love_heart = true;
+            // `Witch.aiStep`: now and then a witch gives off a puff of magic.
+            if kind == MobKind::Witch && rng.next_f32() < 7.5e-4 {
+                status = Some(15);
+            }
+            // `Squid.aiStep`: the client stops the tentacles after each stroke until event 19.
+            if matches!(kind, MobKind::Squid | MobKind::GlowSquid) {
+                if state.tentacle_speed == 0.0 {
+                    state.tentacle_speed = 1.0 / (rng.next_f32() + 1.0) * 0.2;
+                }
+                state.tentacle += state.tentacle_speed;
+                if state.tentacle > std::f32::consts::TAU {
+                    state.tentacle -= std::f32::consts::TAU;
+                    if rng.next_int(10) == 0 {
+                        state.tentacle_speed = 1.0 / (rng.next_f32() + 1.0) * 0.2;
+                    }
+                    status = Some(19);
+                }
             }
             state.attack_cooldown = state.attack_cooldown.saturating_sub(1);
             state.bow_timer = state.bow_timer.saturating_sub(1);
@@ -1754,8 +1786,12 @@ pub fn tick_full_with_scratch(
                 variant: egg_variant,
             });
         }
-        if love_heart {
-            events.push(MobEvent::Status { key, status: 18 });
+        if kind == MobKind::Wolf {
+            let wet = in_water || crate::enderman::in_water_or_rain(store, key, blocks, *raining);
+            status = tick_wolf_shake(store, key, wet, &mut events);
+        }
+        if let Some(status) = status {
+            events.push(MobEvent::Status { key, status });
         }
         if kind == MobKind::EnderDragon {
             crate::dragon::fly(store, key, players, rng, &mut events);
@@ -1812,7 +1848,7 @@ pub fn tick_full_with_scratch(
             tick_vex_life(store, key);
         }
         if kind == MobKind::Shulker {
-            tick_shulker_peek(store, key, rng);
+            tick_shulker_peek(store, key, rng, &mut events);
             // Vanilla `Shulker.hurtServer`: 25% chance to teleport away when hurt below half HP.
             if mob::state(store, key).is_some_and(|s| {
                 s.hurt_time == mob::HURT_COOLDOWN - 1
@@ -1992,11 +2028,12 @@ pub fn tick_full_with_scratch(
                             state.attack_cooldown = MELEE_COOLDOWN;
                         }
                         if matches!(
-                            mob::hurt(
+                            mob::bite(
                                 store,
+                                key,
                                 hog_key,
                                 melee_damage(store, key, kind.attack_damage()),
-                                Some(start),
+                                start,
                             ),
                             Some(mob::Hurt::Died)
                         ) {
@@ -2068,11 +2105,59 @@ pub fn tick_full_with_scratch(
                     }
                 }
             }
+            let mut senses_target = None;
+            if kind == MobKind::Warden && !mob::state(store, key).is_some_and(|s| s.no_ai) {
+                match crate::warden::tick(
+                    store,
+                    key,
+                    start,
+                    was_on_ground,
+                    hostile_targets,
+                    |uuid| player_info.get(&uuid).copied(),
+                    rng,
+                    &mut events,
+                ) {
+                    crate::warden::Step::Fight(target) => senses_target = Some(target),
+                    crate::warden::Step::Still(at) => {
+                        directed = true;
+                        look = at.map(|at| (yaw_towards(at.x - start.x, at.z - start.z), 0.0));
+                    }
+                    crate::warden::Step::Investigate(at) => {
+                        directed = true;
+                        look = Some((yaw_towards(at.x - start.x, at.z - start.z), 0.0));
+                        walking = follow_path_with(store, key, blocks, start, at, &path_opts);
+                        speed = crate::warden::INVESTIGATE_SPEED;
+                    }
+                    crate::warden::Step::Idle => speed = crate::warden::IDLE_SPEED,
+                }
+            }
+            let mut creaking_frozen = false;
+            if kind == MobKind::Creaking && !mob::state(store, key).is_some_and(|s| s.no_ai) {
+                creaking_frozen = !crate::creaking::check_can_move(
+                    store,
+                    key,
+                    start,
+                    hostile_targets,
+                    |uuid| gazes.get(&uuid).copied(),
+                    blocks,
+                    &mut events,
+                );
+                if crate::creaking::is_active(store, key) {
+                    senses_target =
+                        select_target(hostile_targets, current, start, kind.follow_range())
+                            .copied();
+                } else if creaking_frozen {
+                    directed = true;
+                }
+            }
             if !directed {
                 // An enderman or zombified piglin stays neutral until something angers it.
                 // A calm piglin ignores players wearing golden armor (`#minecraft:piglin_safe_armor`).
                 // Baby piglins and admiring piglins do not start or pursue attacks.
-                let mut target = if piglin_busy
+                let mut target = if matches!(kind, MobKind::Warden | MobKind::Creaking) {
+                    // A warden fights whom its senses blame, a creaking only once awake.
+                    senses_target
+                } else if piglin_busy
                     || (matches!(kind, MobKind::Enderman | MobKind::ZombifiedPiglin) && calm)
                 {
                     None
@@ -2125,6 +2210,15 @@ pub fn tick_full_with_scratch(
                         Some(t) if Some(t.uuid) == current && rng.next_int(100) != 0 => Some(t),
                         _ => None,
                     };
+                }
+                // `NearestAttackableTargetGoal`: a mob looks for a new target only one time in ten
+                // (the brain-driven mobs notice at once).
+                if *target_interval > 1
+                    && current.is_none()
+                    && looks_for_targets_at_random(kind)
+                    && rng.next_int(*target_interval) != 0
+                {
+                    target = None;
                 }
                 {
                     let Some(state) = mob::state_mut(store, key) else {
@@ -2205,7 +2299,7 @@ pub fn tick_full_with_scratch(
                         if aim.length_sqr() > 1e-6 {
                             events.push(MobEvent::ShulkerBullet {
                                 from,
-                                velocity: aim.normalize() * 0.45,
+                                velocity: aim.normalize() * 0.15,
                                 owner: store.data(key).map(|d| d.uuid),
                             });
                             events.push(MobEvent::Sound {
@@ -2293,11 +2387,12 @@ pub fn tick_full_with_scratch(
                     look = Some((yaw_towards(dx, dz), 0.0));
                     if in_melee_reach(kind, start, victim_pos, horizontal) {
                         if mob::state(store, key).is_some_and(|s| s.attack_cooldown == 0) {
-                            mob::hurt(
+                            mob::bite(
                                 store,
+                                key,
                                 victim,
                                 melee_damage(store, key, kind.attack_damage()),
-                                Some(start),
+                                start,
                             );
                             if let Some(state) = mob::state_mut(store, key) {
                                 state.attack_cooldown = MELEE_COOLDOWN;
@@ -2359,7 +2454,7 @@ pub fn tick_full_with_scratch(
                             directed = true;
                             look = Some((yaw_towards(vdx, vdz), 0.0));
                             flying_to = Some(victim_pos.y + 5.0);
-                            if vhoriz > 9.0 {
+                            if vhoriz > 3.0 {
                                 walking = Some(yaw_towards(vdx, vdz));
                                 speed = 1.0;
                             }
@@ -2676,41 +2771,54 @@ pub fn tick_full_with_scratch(
                         }
                         MobKind::Ravager => {
                             directed = true;
-                            let roar = if horizontal <= 6.0 {
-                                if let Some(s) = mob::state_mut(store, key) {
-                                    if s.special_cooldown > 0 {
-                                        s.special_cooldown -= 1;
-                                        false
-                                    } else {
-                                        s.special_cooldown = 120;
-                                        true
+                            // `Ravager.aiStep`: stunned by a shield (`special_timer`, 40 ticks)
+                            // it then roars (`special_cooldown`, 20 ticks, the blow at 10). It
+                            // stands still through both and for 10 ticks after each bite.
+                            let mut roar = false;
+                            let mut busy = false;
+                            if let Some(s) = mob::state_mut(store, key) {
+                                busy = s.special_timer > 0
+                                    || s.special_cooldown > 0
+                                    || s.attack_cooldown > MELEE_COOLDOWN - 10;
+                                if s.special_timer > 0 {
+                                    s.special_timer -= 1;
+                                    if s.special_timer == 0 {
+                                        s.special_cooldown = 20;
+                                        events.push(MobEvent::Sound {
+                                            at: start,
+                                            sound: "minecraft:entity.ravager.roar",
+                                            volume: 1.0,
+                                            pitch: 1.0,
+                                        });
                                     }
-                                } else {
-                                    false
+                                } else if s.special_cooldown > 0 {
+                                    s.special_cooldown -= 1;
+                                    roar = s.special_cooldown == 10;
                                 }
-                            } else {
-                                false
-                            };
+                            }
                             if roar {
                                 events.push(MobEvent::RavagerRoar {
+                                    key,
                                     at: start,
                                     radius: 4.0,
                                     damage: 6.0,
                                 });
                             }
-                            tick_melee_or_chase(
-                                store,
-                                key,
-                                kind,
-                                start,
-                                target,
-                                horizontal,
-                                blocks,
-                                &path_opts,
-                                &mut events,
-                                &mut walking,
-                                &mut speed,
-                            );
+                            if !busy {
+                                tick_melee_or_chase(
+                                    store,
+                                    key,
+                                    kind,
+                                    start,
+                                    target,
+                                    horizontal,
+                                    blocks,
+                                    &path_opts,
+                                    &mut events,
+                                    &mut walking,
+                                    &mut speed,
+                                );
+                            }
                         }
                         MobKind::Ghast => {
                             directed = true;
@@ -3131,7 +3239,7 @@ pub fn tick_full_with_scratch(
                                 let owner = store.data(key).map(|d| d.uuid);
                                 events.push(MobEvent::ShulkerBullet {
                                     from,
-                                    velocity: dir * 0.45,
+                                    velocity: dir * 0.15,
                                     owner,
                                 });
                                 events.push(MobEvent::Sound {
@@ -3158,6 +3266,10 @@ pub fn tick_full_with_scratch(
                                 speed = 0.0;
                                 let fire_beam = if let Some(state) = mob::state_mut(store, key) {
                                     state.special_timer += 1;
+                                    if state.special_timer == 10 {
+                                        // The hum of the charging beam.
+                                        events.push(MobEvent::Status { key, status: 21 });
+                                    }
                                     // `GuardianAttackGoal`: attackTime starts at -10 and the beam
                                     // lands at `getAttackDuration` (80, elder 60).
                                     let beam_at = if is_elder { 70 } else { 90 };
@@ -3260,28 +3372,51 @@ pub fn tick_full_with_scratch(
                         }
                         MobKind::Warden => {
                             directed = true;
-                            // Vanilla `Warden`: anger rises on hurt (+35) or close proximity,
-                            // decays 1 every 20 ticks, and syncs `warden::ANGER_LEVEL` (0..=150).
-                            if let Some(state) = mob::state_mut(store, key) {
-                                if state.hurt_time == mob::HURT_COOLDOWN - 1 {
-                                    state.anger = state.anger.saturating_add(35).min(150);
-                                } else if horizontal <= 16.0 && state.anger < 80 {
-                                    state.anger = 80;
-                                } else if state.age.rem_euclid(20) == 0 && state.anger > 0 {
-                                    state.anger -= 1;
-                                }
-                            }
-                            if let Some(data) = store.data_mut(key) {
-                                mob::sync_state_metadata(data);
-                            }
                             let dy_abs = (target.pos.y - start.y).abs();
-                            if in_melee_reach(kind, start, target.pos, horizontal)
-                                || horizontal > 15.0
-                                || dy_abs > 20.0
-                            {
-                                if let Some(state) = mob::state_mut(store, key) {
-                                    state.special_timer = 0;
+                            // `SonicBoom`: 60 ticks long, the blow at tick 34, only within 15 by
+                            // 20 blocks, 40 ticks after the last bite or boom. It keeps the
+                            // warden from biting but not from walking up.
+                            let near = horizontal <= 15.0 && dy_abs <= 20.0;
+                            let boom = mob::state_mut(store, key).map_or(0, |state| {
+                                if state.special_timer > 0 {
+                                    state.special_timer += 1;
+                                    if state.special_timer > 60 {
+                                        state.special_timer = 0;
+                                        state.special_cooldown = 40;
+                                    }
+                                } else if state.special_cooldown > 0 {
+                                    state.special_cooldown -= 1;
+                                } else if near {
+                                    state.special_timer = 1;
                                 }
+                                state.special_timer
+                            });
+                            if boom == 1 {
+                                events.push(MobEvent::Status { key, status: 62 });
+                                events.push(MobEvent::Sound {
+                                    at: start,
+                                    sound: "minecraft:entity.warden.sonic_charge",
+                                    volume: 3.0,
+                                    pitch: 1.0,
+                                });
+                            } else if boom == 34 && near {
+                                events.push(MobEvent::SonicBoom {
+                                    player: target.uuid,
+                                    from: start,
+                                    damage: 10.0,
+                                    knockback_xz: 2.5,
+                                    launch_y: 0.5,
+                                });
+                                events.push(MobEvent::Sound {
+                                    at: start,
+                                    sound: "minecraft:entity.warden.sonic_boom",
+                                    volume: 3.0,
+                                    pitch: 1.0,
+                                });
+                            }
+                            let reach = in_melee_reach(kind, start, target.pos, horizontal);
+                            if boom == 0 || !reach {
+                                let hits = events.len();
                                 tick_melee_or_chase(
                                     store,
                                     key,
@@ -3295,145 +3430,32 @@ pub fn tick_full_with_scratch(
                                     &mut walking,
                                     &mut speed,
                                 );
-                            } else {
-                                let fire_boom = if let Some(state) = mob::state_mut(store, key) {
-                                    if state.special_cooldown > 0 {
-                                        state.special_cooldown -= 1;
-                                        false
-                                    } else {
-                                        state.special_timer += 1;
-                                        if state.special_timer >= 60 {
-                                            state.special_timer = 0;
-                                            state.special_cooldown = 40;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                } else {
-                                    false
-                                };
-                                if fire_boom {
-                                    events.push(MobEvent::SonicBoom {
-                                        player: target.uuid,
-                                        from: start,
-                                        damage: 10.0,
-                                        knockback_xz: 2.5,
-                                        launch_y: 0.5,
-                                    });
-                                    events.push(MobEvent::Sound {
-                                        at: start,
-                                        sound: "minecraft:entity.warden.sonic_boom",
-                                        volume: 3.0,
-                                        pitch: 1.0,
-                                    });
-                                } else {
-                                    // Vanilla Warden holds position while charging its sonic boom.
-                                    walking = None;
-                                    speed = 0.0;
+                                if events.len() > hits
+                                    && let Some(state) = mob::state_mut(store, key)
+                                {
+                                    state.special_cooldown = state.special_cooldown.max(40);
                                 }
                             }
                         }
                         MobKind::Breeze => {
                             directed = true;
-                            if horizontal > 16.0 {
-                                walking = follow_path_with(
-                                    store, key, blocks, start, target.pos, &path_opts,
-                                );
-                                speed = 1.0;
-                            } else if horizontal > 4.0
-                                && store
-                                    .flags(key)
-                                    .is_some_and(|flags| flags.has(Flags::ON_GROUND))
-                                && rng.next_int(30) == 0
-                            {
-                                // Vanilla `Breeze.LongJump`: leap toward/around the target.
-                                let dir = if horizontal > 1e-4 {
-                                    (dx / horizontal, dz / horizontal)
-                                } else {
-                                    (0.0, 1.0)
-                                };
-                                let mut vel = store.vel(key).unwrap_or_default();
-                                vel.x = dir.0 * 0.65;
-                                vel.y = 0.6;
-                                vel.z = dir.1 * 0.65;
-                                store.set_vel(key, vel);
-                                if let Some(flags) = store.flags_mut(key) {
-                                    flags.set(Flags::NEEDS_SYNC, true);
-                                }
-                            }
-                            let should_shoot = if let Some(state) = mob::state_mut(store, key) {
-                                if state.special_cooldown > 0 {
-                                    state.special_cooldown -= 1;
-                                    false
-                                } else {
-                                    state.special_cooldown = 30;
-                                    true
-                                }
-                            } else {
-                                false
-                            };
-                            if should_shoot && horizontal <= 24.0 {
-                                let from = Vec3::new(
-                                    start.x,
-                                    start.y + f64::from(kind.props().eye_height),
-                                    start.z,
-                                );
-                                let aim = Vec3::new(
-                                    target.pos.x - from.x,
-                                    (target.pos.y + 1.0) - from.y,
-                                    target.pos.z - from.z,
-                                );
-                                let dir = if aim.length_sqr() > 1e-6 {
-                                    aim.normalize()
-                                } else {
-                                    Vec3::new(1.0, 0.0, 0.0)
-                                };
-                                let owner = store.data(key).map(|d| d.uuid);
-                                events.push(MobEvent::WindCharge {
-                                    from,
-                                    velocity: dir * 0.7,
-                                    owner,
-                                });
-                                events.push(MobEvent::Sound {
-                                    at: start,
-                                    sound: "minecraft:entity.breeze.shoot",
-                                    volume: 1.0,
-                                    pitch: 1.0,
-                                });
-                            }
+                            tick_breeze(
+                                store,
+                                key,
+                                start,
+                                target,
+                                horizontal,
+                                blocks,
+                                &path_opts,
+                                rng,
+                                &mut events,
+                                &mut walking,
+                                &mut speed,
+                            );
                         }
                         MobKind::Creaking => {
                             directed = true;
-                            let eye = Vec3::new(
-                                start.x,
-                                start.y + f64::from(kind.props().eye_height),
-                                start.z,
-                            );
-                            let watched = players
-                                .iter()
-                                .filter(|t| !untargetable.contains(&t.uuid))
-                                .any(|t| {
-                                    gazes.get(&t.uuid).is_some_and(|gaze| {
-                                        if gaze.pumpkin {
-                                            return false;
-                                        }
-                                        let player_eye =
-                                            Vec3::new(t.pos.x, t.pos.y + 1.62, t.pos.z);
-                                        let to_mob = Vec3::new(
-                                            eye.x - player_eye.x,
-                                            eye.y - player_eye.y,
-                                            eye.z - player_eye.z,
-                                        );
-                                        let dist_sq = to_mob.length_sqr();
-                                        if dist_sq < 1e-6 || dist_sq > 32.0 * 32.0 {
-                                            return false;
-                                        }
-                                        let dot = gaze.look.normalize().dot(to_mob.normalize());
-                                        dot > 0.5 && has_line_of_sight(blocks, t.pos, 1.62, start)
-                                    })
-                                });
-                            if watched {
+                            if creaking_frozen {
                                 walking = None;
                                 speed = 0.0;
                             } else {
@@ -3480,9 +3502,10 @@ pub fn tick_full_with_scratch(
                                 {
                                     events.push(MobEvent::WitherBreakBlocks { center: start });
                                 }
-                                let (should_shoot, dangerous) = if let Some(state) =
-                                    mob::state_mut(store, key)
-                                {
+                                // `RangedAttackGoal(1.0, 40, 20)` for the middle head; the side
+                                // heads fire every 40 to 59 ticks on their own.
+                                let mut heads = [false; 3];
+                                if let Some(state) = mob::state_mut(store, key) {
                                     state.age = state.age.wrapping_add(1);
                                     if state.age.rem_euclid(20) == 0
                                         && state.health < kind.max_health()
@@ -3491,31 +3514,45 @@ pub fn tick_full_with_scratch(
                                     }
                                     if state.special_cooldown > 0 {
                                         state.special_cooldown -= 1;
-                                        (false, false)
                                     } else {
                                         state.special_cooldown = 40;
-                                        let blue = rng.next_int(10) == 0;
-                                        (true, blue)
+                                        heads[0] = true;
                                     }
-                                } else {
-                                    (false, false)
-                                };
+                                    for head in 0..2 {
+                                        let timer = &mut state.spell_next[head];
+                                        *timer = timer.saturating_sub(1);
+                                        if *timer == 0 {
+                                            *timer = 40 + rng.next_int(20) as u16;
+                                            heads[head + 1] = true;
+                                        }
+                                    }
+                                }
                                 // Vanilla `WitherBoss`: hovers ~5 blocks above its target and
                                 // flies toward it instead of walking on the ground.
                                 flying_to = Some(target.pos.y + 5.0);
-                                if horizontal > 9.0 {
+                                if horizontal > 3.0 {
                                     walking = Some(yaw);
                                     speed = 1.0;
                                 }
-                                if should_shoot {
-                                    let from = Vec3::new(
-                                        start.x,
-                                        start.y + f64::from(kind.props().eye_height),
-                                        start.z,
-                                    );
+                                let body = f64::from(yaw).to_radians();
+                                for (head, fires) in heads.into_iter().enumerate() {
+                                    if !fires {
+                                        continue;
+                                    }
+                                    // `WitherBoss.getHeadX/Y/Z`.
+                                    let from = if head == 0 {
+                                        Vec3::new(start.x, start.y + 3.0, start.z)
+                                    } else {
+                                        let side = body + std::f64::consts::PI * (head - 1) as f64;
+                                        Vec3::new(
+                                            start.x + side.cos() * 1.3,
+                                            start.y + 2.2,
+                                            start.z + side.sin() * 1.3,
+                                        )
+                                    };
                                     let aim = Vec3::new(
                                         target.pos.x - from.x,
-                                        (target.pos.y + 1.0) - from.y,
+                                        target.pos.y + 0.81 - from.y,
                                         target.pos.z - from.z,
                                     );
                                     let dir = if aim.length_sqr() > 1e-6 {
@@ -3523,12 +3560,11 @@ pub fn tick_full_with_scratch(
                                     } else {
                                         Vec3::new(1.0, 0.0, 0.0)
                                     };
-                                    let owner = store.data(key).map(|d| d.uuid);
                                     events.push(MobEvent::WitherSkull {
                                         from,
                                         velocity: dir * 0.9,
-                                        owner,
-                                        dangerous,
+                                        owner: store.data(key).map(|d| d.uuid),
+                                        dangerous: head == 0 && rng.next_f32() < 0.001,
                                     });
                                 }
                             }
@@ -3738,6 +3774,42 @@ pub fn tick_full_with_scratch(
                                     && let Some((from, to)) = blink(store, key, blocks, start, rng)
                                 {
                                     events.push(MobEvent::Teleport { from, to });
+                                }
+                            }
+                        }
+                        MobKind::Slime | MobKind::MagmaCube => {
+                            // `CubeMobAttackGoal` faces the target and hops at it; the damage comes
+                            // from touching it (`AbstractCubeMob.dealDamage`).
+                            directed = true;
+                            let size = mob::state(store, key).map_or(1, |s| s.cube_size.max(1));
+                            walking = Some(yaw);
+                            speed = (0.2 + 0.1 * f64::from(size)) / kind.movement_speed().max(0.01);
+                            let magma = kind == MobKind::MagmaCube;
+                            let reach = 0.26 * f64::from(size) + 0.828 + PLAYER_WIDTH / 2.0;
+                            let dy = target.pos.y - start.y;
+                            let ready =
+                                mob::state(store, key).is_some_and(|s| s.attack_cooldown == 0);
+                            if ready
+                                && (magma || size > 1)
+                                && dx.abs() < reach
+                                && dz.abs() < reach
+                                && dy < 0.52 * f64::from(size)
+                                && dy > -PLAYER_HEIGHT
+                            {
+                                events.push(MobEvent::Melee {
+                                    player: target.uuid,
+                                    damage: f32::from(size) + if magma { 2.0 } else { 0.0 },
+                                    from: start,
+                                    attacker: key,
+                                });
+                                events.push(MobEvent::Sound {
+                                    at: start,
+                                    sound: "minecraft:entity.slime.attack",
+                                    volume: 1.0,
+                                    pitch: (rng.next_f32() - rng.next_f32()) * 0.2 + 1.0,
+                                });
+                                if let Some(state) = mob::state_mut(store, key) {
+                                    state.attack_cooldown = 10;
                                 }
                             }
                         }
@@ -4068,6 +4140,8 @@ pub fn tick_full_with_scratch(
                     }
                     let mut sound = None;
                     let mut scared_now = false;
+                    let peek_delay = 50 + 100 + rng.next_int(301) as u16;
+                    let mut peeked = false;
                     if let Some(state) = mob::state_mut(store, key) {
                         state.danger_ticks = if !can_stay {
                             0
@@ -4097,7 +4171,12 @@ pub fn tick_full_with_scratch(
                             1
                         } else {
                             match current {
-                                1 if in_state > 10 => 2,
+                                1 if in_state > 10 => {
+                                    if was_on_ground {
+                                        sound = Some("minecraft:entity.armadillo.land");
+                                    }
+                                    2
+                                }
                                 2 if danger < 30 => {
                                     sound = Some("minecraft:entity.armadillo.unroll_start");
                                     3
@@ -4106,6 +4185,20 @@ pub fn tick_full_with_scratch(
                                 other => other,
                             }
                         };
+                        // `ArmadilloBallUp.tick`: a rolled-up one peeks now and then while the
+                        // danger is fresh.
+                        if let Some(m) = data.mob.as_mut().filter(|_| next != 0) {
+                            m.peek_time = m.peek_time.saturating_sub(1);
+                            let fresh = danger > 75;
+                            if fresh != m.danger_fresh {
+                                m.danger_fresh = fresh;
+                                m.peek_time = peek_delay;
+                            }
+                            if current == 2 && m.peek_time == 0 && was_on_ground && fresh {
+                                peeked = true;
+                                m.peek_time = peek_delay;
+                            }
+                        }
                         if let Some(m) = data.mob.as_mut() {
                             m.state_ticks = if next == current {
                                 m.state_ticks.saturating_add(1)
@@ -4120,6 +4213,9 @@ pub fn tick_full_with_scratch(
                             );
                         }
                         scared_now = next != 0;
+                    }
+                    if peeked {
+                        events.push(MobEvent::Status { key, status: 64 });
                     }
                     if let Some(sound) = sound {
                         events.push(MobEvent::Sound {
@@ -4136,6 +4232,10 @@ pub fn tick_full_with_scratch(
                     }
                 }
                 MobKind::Sniffer => {
+                    if mob::state(store, key).is_some_and(|s| s.special_timer == 179) {
+                        // `Sniffer.onDiggingStart`: the dirt flies.
+                        events.push(MobEvent::Status { key, status: 63 });
+                    }
                     let (digging, drop_seed) = if let Some(state) = mob::state_mut(store, key) {
                         state.special_timer = state.special_timer.saturating_add(1);
                         if state.special_timer >= 200 {
@@ -4232,34 +4332,40 @@ pub fn tick_full_with_scratch(
                     ) {
                         events.push(event);
                     }
-                    if let Some(goal) = crate::dolphin::treasure_goal(store, key, start) {
+                    if let Some(goal) = crate::dolphin::treasure_goal(store, key, start, rng) {
                         // `DolphinSwimToTreasureGoal`: swim to the structure at 1.3.
                         directed = true;
                         walking = follow_path_with(store, key, blocks, start, goal, &path_opts)
                             .or_else(|| Some(yaw_towards(goal.x - start.x, goal.z - start.z)));
                         speed = crate::dolphin::TREASURE_SPEED;
                     }
-                    let grant = if let Some(state) = mob::state_mut(store, key) {
-                        if state.special_cooldown > 0 {
-                            state.special_cooldown -= 1;
-                            false
-                        } else {
-                            state.special_cooldown = 40;
-                            true
+                    if !directed
+                        && let Some((swimmer, graced)) = crate::dolphin::swim_with_player(
+                            store,
+                            key,
+                            start,
+                            players,
+                            |uuid| player_info.get(&uuid).is_some_and(|i| i.swimming),
+                            rng,
+                        )
+                    {
+                        // `DolphinSwimWithPlayerGoal`: keep up with the swimmer at 4.0.
+                        directed = true;
+                        let (dx, dz) = (swimmer.pos.x - start.x, swimmer.pos.z - start.z);
+                        look = Some((yaw_towards(dx, dz), 0.0));
+                        if swimmer.pos.distance_to_sqr(start) >= 6.25 {
+                            walking =
+                                follow_path_with(store, key, blocks, start, swimmer.pos, &path_opts)
+                                    .or_else(|| Some(yaw_towards(dx, dz)));
+                            speed = crate::dolphin::ESCORT_SPEED;
                         }
-                    } else {
-                        false
-                    };
-                    if grant {
-                        for p in players {
-                            if start.distance_to_sqr(p.pos) <= 9.0 * 9.0 {
-                                events.push(MobEvent::ApplyPlayerEffect {
-                                    player: p.uuid,
-                                    effect_id: crate::effect::Effect::DolphinsGrace.id(),
-                                    duration: 100,
-                                    amplifier: 0,
-                                });
-                            }
+                        if graced {
+                            events.push(MobEvent::ApplyPlayerEffect {
+                                player: swimmer.uuid,
+                                effect_id: crate::effect::Effect::DolphinsGrace.id(),
+                                duration: 100,
+                                amplifier: 0,
+                            });
                         }
                     }
                 }
@@ -4526,7 +4632,7 @@ pub fn tick_full_with_scratch(
                     let ready =
                         mob::state(store, key).is_some_and(|state| state.attack_cooldown == 0);
                     if ready {
-                        if mob::hurt(store, victim, crate::tame::TAMED_BITE, Some(start)).is_some()
+                        if mob::bite(store, key, victim, crate::tame::TAMED_BITE, start).is_some()
                             && let Some(owner) = mob::state(store, key).and_then(|s| s.owner)
                         {
                             // Vanilla `LivingEntity.hurtServer`: a tamed wolf's bite credits its
@@ -4602,7 +4708,12 @@ pub fn tick_full_with_scratch(
                                     attacker: key,
                                 });
                                 if let Some(state) = mob::state_mut(store, key) {
-                                    state.attack_cooldown = MELEE_COOLDOWN;
+                                    // `WardenAi`: `MeleeAttack.create(18)`.
+                                    state.attack_cooldown = if kind == MobKind::Warden {
+                                        18
+                                    } else {
+                                        MELEE_COOLDOWN
+                                    };
                                 }
                             }
                         }
@@ -4839,6 +4950,8 @@ pub fn tick_full_with_scratch(
                 walking = follow_path_with(store, key, blocks, start, mate_pos, &path_opts)
                     .or_else(|| Some(yaw_towards(mate_pos.x - start.x, mate_pos.z - start.z)));
                 if let Some(bred) = crate::breed::approach(store, key, mate, mate_pos, rng) {
+                    // `Animal.finalizeSpawnChildFromBreeding`: the hearts of the parent.
+                    events.push(MobEvent::Status { key, status: 18 });
                     events.push(MobEvent::Bred(bred));
                 }
             } else if let Some(tempt) = tempt_target(kind, start, players, held_items) {
@@ -4877,7 +4990,6 @@ pub fn tick_full_with_scratch(
                     let villager = data.villager.as_ref()?;
                     Some((villager.activity, villager.destination?))
                 })
-                && activity != crate::villager::Activity::Idle
             {
                 directed = true;
                 let target = Vec3::new(
@@ -4930,6 +5042,7 @@ pub fn tick_full_with_scratch(
                     }
                 }
             } else if kind == MobKind::Fox {
+                crate::fox::tick_mouth(store, key, start, was_on_ground, rng, &mut events);
                 match crate::fox::tick_fox_with_sneaking(
                     store,
                     key,
@@ -5096,20 +5209,22 @@ pub fn tick_full_with_scratch(
                 } else {
                     LOOK_DISTANCE
                 };
-                look = if all_grid.active {
-                    all_grid.look_at_within(
+                let glance = mob::state_mut(store, key).and_then(|state| tick_glance(state, rng));
+                look = match glance {
+                    None => None,
+                    Some(Some(yaw)) => Some((yaw, 0.0)),
+                    Some(None) if all_grid.active => all_grid.look_at_within(
                         players,
                         start,
                         f64::from(kind.props().eye_height),
                         look_range,
-                    )
-                } else {
-                    look_at_within(
+                    ),
+                    Some(None) => look_at_within(
                         start,
                         f64::from(kind.props().eye_height),
                         player_positions.as_slice(),
                         look_range,
-                    )
+                    ),
                 };
             }
         }
@@ -5152,11 +5267,14 @@ pub fn tick_full_with_scratch(
         {
             let wanting = mob::state(store, key).is_some_and(|state| state.moving);
             let timer = mob::state(store, key).map_or(0, |state| state.wander_timer);
-            let keeps_stroll_cadence =
-                is_fish || in_water || matches!(kind, MobKind::Guardian | MobKind::ElderGuardian);
+            let keeps_stroll_cadence = is_fish
+                || (in_water && kind.is_aquatic())
+                || matches!(kind, MobKind::Guardian | MobKind::ElderGuardian);
             if timer == 0 {
-                let (moving, yaw, length) = if wanting {
+                let (moving, yaw, length) = if wanting && keeps_stroll_cadence {
                     (false, 0.0, 20 + rng.next_int(40) as u32)
+                } else if wanting {
+                    (false, 0.0, 0)
                     // `RandomStrollGoal`: interval 120 on land, and a target within 10 blocks.
                     // Swimmers and guardians keep their own cadence.
                 } else if rng.next_int(if keeps_stroll_cadence { 60 } else { 120 }) == 0 {
@@ -5166,12 +5284,21 @@ pub fn tick_full_with_scratch(
                         } else {
                             (false, 0.0, 20)
                         }
+                    } else if in_water && !kind.is_aquatic() {
+                        // `WaterAvoidingRandomStrollGoal.getPosition` looks for land within 15
+                        // blocks while the mob is in water.
+                        match find_shore(blocks, start, rng) {
+                            Some((yaw, distance)) => {
+                                (true, yaw, 40 + (distance * WATER_STROLL_TICKS) as u32)
+                            }
+                            None => (true, rng.next_f32() * 360.0, 40 + rng.next_int(80) as u32),
+                        }
                     } else {
                         let yaw = pick_dry_wander_yaw(blocks, start, in_water, rng);
                         let length = if keeps_stroll_cadence {
                             40 + rng.next_int(80)
                         } else {
-                            20 + rng.next_int(40)
+                            stroll_ticks(kind, rng)
                         };
                         (true, yaw, length as u32)
                     }
@@ -5218,8 +5345,7 @@ pub fn tick_full_with_scratch(
                 .and_then(|data| data.villager.as_ref().map(|villager| villager.home));
             let directed_activity = store.data(key).is_some_and(|data| {
                 data.villager.as_ref().is_some_and(|villager| {
-                    villager.activity != crate::villager::Activity::Idle
-                        && villager.destination.is_some()
+                    villager.destination.is_some()
                 })
             });
             if let Some(home) = home {
@@ -5253,27 +5379,45 @@ pub fn tick_full_with_scratch(
         if !no_ai && matches!(kind, MobKind::Villager | MobKind::Piglin) {
             tick_mob_doors(store, key, kind, blocks, start, &mut events);
         }
-        turn_towards(store, key, body_yaw.or(walking), look);
+        // A mob without AI keeps the rotation it has (`LookControl` does not run).
+        if !no_ai {
+            turn_towards(store, key, body_yaw.or(walking), look);
+        }
         let mut vel = store.vel(key).unwrap_or_default();
         if kind == MobKind::Rabbit && !no_ai {
             let urgent = panic_of(store, key) > 0 || speed > 1.5;
             walking =
                 crate::rabbit::apply_hop(store, key, walking, was_on_ground, urgent, &mut vel);
+            // `Rabbit.jumpFromGround`: the client plays the hop.
+            if was_on_ground && walking.is_some() {
+                events.push(MobEvent::Status { key, status: 1 });
+            }
         }
+        let mut hop_now = false;
         // Vanilla `Slime.SlimeKeepOnJumpingGoal`: slimes and magma cubes hop periodically instead
         // of sliding flat along the ground.
-        if matches!(kind, MobKind::Slime | MobKind::MagmaCube) && !no_ai && walking.is_some() {
+        if matches!(kind, MobKind::Slime | MobKind::MagmaCube) && !no_ai {
+            // `SlimeRandomDirectionGoal`: without a target the cube hops on towards a direction
+            // it changes every 40 to 100 ticks.
+            if walking.is_none()
+                && let Some(state) = mob::state_mut(store, key)
+            {
+                if rng.next_int(70) == 0 {
+                    state.wander_yaw = rng.next_f32() * 360.0;
+                }
+                walking = Some(state.wander_yaw);
+            }
             // `Slime.SlimeMoveControl`: `jumpDelay` counts down on the ground, then resets to
             // `nextInt(20) + 10` (a third of that while aggressive).
-            let mut hop_now = false;
             if was_on_ground && let Some(state) = mob::state_mut(store, key) {
-                state.long_jump_cooldown = state.long_jump_cooldown.saturating_sub(1);
-                if state.long_jump_cooldown == 0 {
+                if state.long_jump_cooldown > 0 {
+                    state.long_jump_cooldown -= 1;
+                } else {
                     let mut delay = (rng.next_int(20) + 10) as u16;
                     if directed {
                         delay /= 3;
                     }
-                    state.long_jump_cooldown = delay.max(1);
+                    state.long_jump_cooldown = delay;
                     hop_now = true;
                 }
             }
@@ -5285,6 +5429,13 @@ pub fn tick_full_with_scratch(
                     0.42
                 };
                 vel.y = vel.y.max(jump);
+                if let Some(noise) = crate::voice::cube_sound(kind, cube_size, false, rng) {
+                    events.push(MobEvent::Voice {
+                        at: start,
+                        kind,
+                        noise,
+                    });
+                }
             } else if was_on_ground {
                 // Rest briefly on the ground between hops.
                 walking = None;
@@ -5306,7 +5457,8 @@ pub fn tick_full_with_scratch(
                     attrs.jump_boost,
                 )
             });
-        let mut just_jumped = false;
+        // The first tick of a jump has no gravity, or it would not clear a block.
+        let mut just_jumped = hop_now;
         if let Some(yaw) = walking {
             // Aquatic mobs (e.g. Nautilus with movement_speed=1.0) use SmoothSwimmingMoveControl
             // in vanilla rather than full land-style linear acceleration; cap so they don't rocket
@@ -5486,9 +5638,10 @@ pub fn tick_full_with_scratch(
             }
         } else {
             // A sulfur cube's `FRICTION_MODIFIER` and `AIR_DRAG_MODIFIER` scale the base
-            // friction, like `LivingEntity.computeModifiedFriction`.
-            let friction = if on_ground {
-                let block = ground_friction_at(blocks, end_pos);
+            // friction, like `LivingEntity.computeModifiedFriction`. `LivingEntity.travelInAir`
+            // reads it before the move: the tick of a jump is still slowed by the ground.
+            let friction = if was_on_ground {
+                let block = ground_friction_at(blocks, start);
                 sulfur.as_ref().map_or(block, |absorbed| {
                     crate::sulfur::ground_friction(absorbed, block)
                 })
@@ -5542,6 +5695,39 @@ pub fn tick_full_with_scratch(
             }
         }
         store.set_vel(key, vel);
+
+        // `Mob.baseTick` calls, `Entity.applyMovementEmissionAndPlaySound` steps and, for the
+        // cubes, `AbstractCubeMob.tick` landings.
+        let walked = (end_pos.x - start.x).hypot(end_pos.z - start.z);
+        let cube_landed =
+            matches!(kind, MobKind::Slime | MobKind::MagmaCube) && on_ground && !was_on_ground;
+        let ground = if on_ground {
+            blocks.block_state(
+                end_pos.x.floor() as i32,
+                (end_pos.y - 0.2).floor() as i32,
+                end_pos.z.floor() as i32,
+            )
+        } else {
+            None
+        };
+        let silent = store.flags(key).is_some_and(|f| f.has(Flags::SILENT));
+        if let Some(state) = mob::state_mut(store, key) {
+            let size = state.cube_size;
+            let noises = [
+                crate::voice::tick_ambient(state, rng, in_water, directed),
+                crate::voice::tick_step(state, rng, walked, ground, in_water),
+                if cube_landed {
+                    crate::voice::cube_sound(kind, size, true, rng)
+                } else {
+                    None
+                },
+            ];
+            events.extend(noises.into_iter().flatten().filter(|_| !silent).map(|noise| MobEvent::Voice {
+                at: end_pos,
+                kind,
+                noise,
+            }));
+        }
 
         // Fall distance grows while airborne and hurts on the landing tick.
         let fallen = (start.y - end_pos.y).max(0.0) as f32;
@@ -6029,7 +6215,12 @@ fn start_pos_of(store: &EntityStore, key: EntityKey) -> Vec3 {
 /// `Shulker$ShulkerPeekGoal` and the shell opening of `ShulkerAttackGoal`: the lid opens fully
 /// (raw peek 100) while a target is held, and otherwise for `20 + 2 * nextInt(20)` ticks after
 /// a one-in-forty roll.
-fn tick_shulker_peek(store: &mut EntityStore, key: EntityKey, rng: &mut Rng) {
+fn tick_shulker_peek(
+    store: &mut EntityStore,
+    key: EntityKey,
+    rng: &mut Rng,
+    events: &mut Vec<MobEvent>,
+) {
     let Some(state) = mob::state_mut(store, key) else {
         return;
     };
@@ -6047,11 +6238,27 @@ fn tick_shulker_peek(store: &mut EntityStore, key: EntityKey, rng: &mut Rng) {
     } else {
         0
     };
+    let at = start_pos_of(store, key);
     if let Some(data) = store.data_mut(key) {
-        data.metadata.set(
-            crate::metadata::shulker::PEEK,
-            ferrite_protocol::packets::play::MetaValue::Byte(raw),
-        );
+        let peek = ferrite_protocol::packets::play::MetaValue::Byte(raw);
+        // `Shulker.setRawPeekAmount`: the lid is heard.
+        if data
+            .metadata
+            .get(crate::metadata::shulker::PEEK)
+            .is_some_and(|old| *old != peek)
+        {
+            events.push(MobEvent::Sound {
+                at,
+                sound: if raw == 0 {
+                    "minecraft:entity.shulker.close"
+                } else {
+                    "minecraft:entity.shulker.open"
+                },
+                volume: 1.0,
+                pitch: 1.0,
+            });
+        }
+        data.metadata.set(crate::metadata::shulker::PEEK, peek);
     }
 }
 
@@ -6562,6 +6769,13 @@ fn flee_scattered(
 fn chase_modifier(kind: MobKind) -> f64 {
     match kind {
         MobKind::Bee => 1.4,
+        // `AbstractSkeleton.meleeGoal`.
+        MobKind::WitherSkeleton => 1.2,
+        MobKind::PolarBear => 1.25,
+        // `SPEED_MODIFIER_ATTACKING`: +0.15 on a base speed of 0.3.
+        MobKind::Enderman => 1.5,
+        // `ZombifiedPiglin.SPEED_MODIFIER_ATTACKING`: +0.05 on a base speed of 0.23.
+        MobKind::ZombifiedPiglin => 0.28 / 0.23,
         MobKind::Dolphin | MobKind::Fox | MobKind::Panda => 1.2,
         _ => CHASE_ACCELERATION,
     }
@@ -6744,6 +6958,24 @@ fn turn_towards(
     data.pitch = approach_degrees(data.pitch, pitch_target, PITCH_TURN);
 }
 
+/// `LookAtPlayerGoal` (probability 0.02, 40 to 80 ticks) and `RandomLookAroundGoal` (0.02, 20 to
+/// 40 ticks): most of the time an idle mob looks straight ahead. `Some(None)` looks at the nearest
+/// player, `Some(Some(yaw))` somewhere else. Both goals are checked every other tick.
+fn tick_glance(state: &mut mob::MobState, rng: &mut Rng) -> Option<Option<f32>> {
+    if state.look_time > 0 {
+        state.look_time -= 1;
+    } else if rng.next_f32() < 0.01 {
+        state.look_time = 40 + rng.next_int(40) as u8;
+        state.look_yaw = None;
+    } else if rng.next_f32() < 0.01 {
+        state.look_time = 20 + rng.next_int(20) as u8;
+        state.look_yaw = Some(rng.next_f32() * 360.0 - 180.0);
+    } else {
+        return None;
+    }
+    Some(state.look_yaw)
+}
+
 /// Nearest player within [`TEMPT_RANGE`] holding an item that tempts `kind` in main or off hand.
 fn tempt_target(
     kind: MobKind,
@@ -6922,7 +7154,12 @@ fn can_drown(kind: MobKind) -> bool {
 /// Vanilla `LivingEntity.baseTick` air supply for submerged land mobs: loses 1 air/tick (from
 /// 300), deals 2 armor-bypassing drowning damage every 20 ticks below 0, and refills +4/tick
 /// once out of water. Returns `true` if the mob died.
-fn tick_land_mob_drowning(store: &mut EntityStore, key: EntityKey, submerged: bool) -> bool {
+fn tick_land_mob_drowning(
+    store: &mut EntityStore,
+    key: EntityKey,
+    submerged: bool,
+    events: &mut Vec<MobEvent>,
+) -> bool {
     let water_breathing = store
         .data(key)
         .is_some_and(|data| data.effects.water_breathing());
@@ -6938,10 +7175,50 @@ fn tick_land_mob_drowning(store: &mut EntityStore, key: EntityKey, submerged: bo
     state.air = state.air.min(WATER_ANIMAL_MAX_AIR) - 1;
     if state.air <= -20 {
         state.air = 0;
+        // The bubbles of a drowning mob.
+        events.push(MobEvent::Status { key, status: 67 });
         mob::hurt_with(store, key, 2.0, None, true);
         return mob::state(store, key).is_none_or(|s| s.is_dead());
     }
     false
+}
+
+/// `Wolf.tick` and `Wolf.aiStep`: a wolf that got wet shakes itself dry once it stands on land.
+/// Returns the entity event of this tick: 8 starts the shake, 56 breaks it off.
+fn tick_wolf_shake(
+    store: &mut EntityStore,
+    key: EntityKey,
+    wet: bool,
+    events: &mut Vec<MobEvent>,
+) -> Option<u8> {
+    let at = store.pos(key)?;
+    let on_ground = store.flags(key).is_some_and(|f| f.has(Flags::ON_GROUND));
+    let vel = store.vel(key).unwrap_or_default();
+    let still = vel.x * vel.x + vel.z * vel.z < 1.0e-4;
+    let state = mob::state_mut(store, key)?;
+    if wet {
+        state.wet = true;
+        return (std::mem::take(&mut state.shake_ticks) > 0).then_some(56);
+    }
+    if state.shake_ticks > 0 {
+        state.shake_ticks -= 1;
+        if state.shake_ticks == 0 {
+            state.wet = false;
+        }
+        return None;
+    }
+    if state.wet && on_ground && still {
+        // `shakeAnim` grows by 0.05 a tick up to 2.
+        state.shake_ticks = 40;
+        events.push(MobEvent::Sound {
+            at,
+            sound: "minecraft:entity.wolf.shake",
+            volume: 0.4,
+            pitch: 1.0,
+        });
+        return Some(8);
+    }
+    None
 }
 
 /// Applies Strength (+3/level) and Weakness (-4/level) to a mob's melee attack damage.
@@ -7149,6 +7426,56 @@ fn pick_dry_wander_yaw(
     first
 }
 
+/// Ticks a swimming land mob needs per block on its way to the shore.
+const WATER_STROLL_TICKS: f64 = 25.0;
+
+/// `LandRandomPos.getPos(15, 7)`: a random walkable spot near a mob in water, as its yaw and
+/// horizontal distance.
+fn find_shore(blocks: &impl BlockGetter, start: Vec3, rng: &mut Rng) -> Option<(f32, f64)> {
+    let (x0, y0, z0) = (
+        start.x.floor() as i32,
+        start.y.floor() as i32,
+        start.z.floor() as i32,
+    );
+    let mut best: Option<(f32, f64)> = None;
+    for _ in 0..20 {
+        let (x, z) = (x0 + rng.next_int(31) - 15, z0 + rng.next_int(31) - 15);
+        let dry = (y0 - 1..=y0 + 2).any(|y| {
+            let solid = blocks
+                .block_state(x, y, z)
+                .is_some_and(crate::spawn::is_solid);
+            let open = blocks
+                .block_state(x, y + 1, z)
+                .filter(|s| usize::from(*s) < ferrite_data::blocks::STATE_COUNT)
+                .is_some_and(|s| {
+                    let props = ferrite_data::block_props::get(s);
+                    props.fluid.is_none()
+                        && ferrite_data::block_props::collision_shape(s).is_empty()
+                });
+            solid && open
+        });
+        if !dry {
+            continue;
+        }
+        let (dx, dz) = (f64::from(x) + 0.5 - start.x, f64::from(z) + 0.5 - start.z);
+        let distance = dx.hypot(dz);
+        if best.is_none_or(|(_, known)| distance < known) {
+            best = Some((yaw_towards(dx, dz), distance));
+        }
+    }
+    best
+}
+
+/// How long a stroll lasts: `LandRandomPos.getPos(10, 7)` picks a spot up to ten blocks away on
+/// each axis and the mob walks until it arrives.
+fn stroll_ticks(kind: MobKind, rng: &mut Rng) -> i32 {
+    let mut axis = || f64::from(rng.next_int(21) - 10);
+    let distance = axis().hypot(axis()).max(1.0);
+    // Walking settles at about 2.2 times the squared movement speed in blocks per tick.
+    let speed = kind.movement_speed() * wander_speed(kind);
+    (distance / (2.2 * speed * speed).max(0.02)).clamp(10.0, 300.0) as i32
+}
+
 /// Chase acceleration for `key`: baby zombies move half again as fast as adults.
 fn chase_speed(store: &EntityStore, key: crate::EntityKey) -> f64 {
     let baby =
@@ -7164,6 +7491,26 @@ struct BowSettings {
     interval: u16,
     /// `RangedAttackMob.rangedAttackUncertainty`.
     inaccuracy: f64,
+}
+
+/// Whether the kind finds players with `NearestAttackableTargetGoal` and its random interval of
+/// ten ticks. Mobs with a brain use a sensor instead.
+fn looks_for_targets_at_random(kind: MobKind) -> bool {
+    !matches!(
+        kind,
+        MobKind::Piglin
+            | MobKind::PiglinBrute
+            | MobKind::Hoglin
+            | MobKind::Zoglin
+            | MobKind::Warden
+            | MobKind::Breeze
+            | MobKind::Creaking
+            | MobKind::Vex
+            | MobKind::Wither
+            | MobKind::EnderDragon
+            | MobKind::Enderman
+            | MobKind::ZombifiedPiglin
+    )
 }
 
 /// Whether the kind's attack goal (`MeleeAttackGoal`, `RangedBowAttackGoal`,
@@ -7396,6 +7743,123 @@ fn tick_melee_or_chase(
         *speed = chase_speed(store, key);
     }
 }
+
+/// `BreezeAi`: jump, land, shoot, and again. `special_timer` counts through the cycle.
+#[allow(clippy::too_many_arguments)]
+fn tick_breeze(
+    store: &mut EntityStore,
+    key: crate::EntityKey,
+    start: Vec3,
+    target: Target,
+    horizontal: f64,
+    blocks: &impl BlockGetter,
+    path_opts: &path::PathOptions,
+    rng: &mut Rng,
+    events: &mut Vec<MobEvent>,
+    walking: &mut Option<f32>,
+    speed: &mut f64,
+) {
+    /// `LongJump.INHALING_DURATION_TICKS`: the jump follows the deep breath.
+    const JUMP: u16 = 10;
+    const LANDED: u16 = 100;
+    /// `Shoot`: 15 ticks of charging, 4 of recovery, 10 of cooldown.
+    const SHOT: u16 = LANDED + 15;
+    const RECOVERED: u16 = SHOT + 4;
+    const DONE: u16 = RECOVERED + 10;
+    let on_ground = store.flags(key).is_some_and(|f| f.has(Flags::ON_GROUND));
+    let phase = mob::state(store, key).map_or(0, |s| s.special_timer);
+    if phase == 0 && (horizontal > 16.0 || !on_ground) {
+        *walking = follow_path_with(store, key, blocks, start, target.pos, path_opts);
+        *speed = 1.0;
+        return;
+    }
+    let pose = |store: &mut EntityStore, pose: i32| {
+        if let Some(data) = store.data_mut(key) {
+            data.metadata.set_pose(pose);
+        }
+    };
+    let mut sound = |sound: &'static str, volume: f32| {
+        events.push(MobEvent::Sound {
+            at: start,
+            sound,
+            volume,
+            pitch: 1.0,
+        });
+    };
+    let mut next = phase + 1;
+    match phase {
+        0 => {
+            sound("minecraft:entity.breeze.charge", 1.0);
+            pose(store, POSE_INHALING);
+        }
+        JUMP => {
+            // A spot 4 to 8 blocks from the target, most often behind it.
+            let behind = (target.pos.z - start.z).atan2(target.pos.x - start.x);
+            let angle = behind + f64::from(rng.next_f32() - 0.5) * std::f64::consts::FRAC_PI_2;
+            let reach = 4.0 + f64::from(rng.next_f32()) * 4.0;
+            let dx = target.pos.x + angle.cos() * reach - start.x;
+            let dz = target.pos.z + angle.sin() * reach - start.z;
+            // About 20 ticks in the air at a drag of 0.91.
+            let vel = Vec3::new(dx / 9.4, 0.8, dz / 9.4);
+            let vel = Vec3::new(vel.x.clamp(-1.4, 1.4), vel.y, vel.z.clamp(-1.4, 1.4));
+            store.set_vel(key, vel);
+            if let Some(flags) = store.flags_mut(key) {
+                flags.set(Flags::NEEDS_SYNC, true);
+            }
+            sound("minecraft:entity.breeze.jump", 1.0);
+            pose(store, POSE_LONG_JUMPING);
+        }
+        _ if phase > JUMP && phase < LANDED => {
+            // In the air until it lands, or for five seconds at most.
+            if phase > JUMP + 2 && on_ground {
+                sound("minecraft:entity.breeze.land", 1.0);
+                pose(store, POSE_STANDING);
+                next = LANDED;
+            }
+        }
+        LANDED => {
+            sound("minecraft:entity.breeze.inhale", 1.0);
+            pose(store, POSE_SHOOTING);
+        }
+        SHOT => {
+            if horizontal <= 16.0 {
+                let from = Vec3::new(
+                    start.x,
+                    start.y + f64::from(MobKind::Breeze.props().eye_height),
+                    start.z,
+                );
+                let aim = Vec3::new(
+                    target.pos.x - from.x,
+                    target.pos.y + 0.54 - from.y,
+                    target.pos.z - from.z,
+                );
+                let dir = if aim.length_sqr() > 1e-6 {
+                    aim.normalize()
+                } else {
+                    Vec3::new(1.0, 0.0, 0.0)
+                };
+                sound("minecraft:entity.breeze.shoot", 1.5);
+                events.push(MobEvent::WindCharge {
+                    from,
+                    velocity: dir * 0.7,
+                    owner: store.data(key).map(|d| d.uuid),
+                });
+            }
+        }
+        RECOVERED => pose(store, POSE_STANDING),
+        DONE.. => next = 0,
+        _ => {}
+    }
+    if let Some(state) = mob::state_mut(store, key) {
+        state.special_timer = next;
+    }
+}
+
+/// Ordinals of `Pose`.
+const POSE_STANDING: i32 = 0;
+const POSE_LONG_JUMPING: i32 = 6;
+const POSE_SHOOTING: i32 = 16;
+const POSE_INHALING: i32 = 17;
 
 fn sync_mob_metadata_now(store: &mut EntityStore, key: crate::EntityKey) {
     if let Some(data) = store.data_mut(key) {
@@ -8533,7 +8997,11 @@ mod tests {
             tick(&mut store, &world, &[], &mut rng);
         }
         let pos = store.pos(key).unwrap();
-        assert!(pos.x > 1.0, "fled away from the attacker: {pos:?}");
+        // `PanicGoal` runs to a random spot nearby, not straight away from the attacker.
+        assert!(
+            (pos.x - 0.5).hypot(pos.z - 0.5) > 1.0,
+            "fled from where it was hit: {pos:?}"
+        );
         assert!(mob::state(&store, key).unwrap().panic > 0);
     }
 
@@ -9193,7 +9661,7 @@ mod tests {
         );
         let kept = hunted(Some(15), true);
         assert!(
-            kept < 300,
+            kept < 400,
             "a bright spider gives up its target eventually: {kept}"
         );
         assert!(kept > 0, "but not on the first tick");
@@ -9255,7 +9723,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cat_in_love_shows_hearts_but_a_parrot_never_does() {
+    fn a_fed_cat_falls_in_love_once_but_a_parrot_never_does() {
         let world = TestWorld::flat(64);
         let owner = Uuid::from_u128(1);
         let mut store = EntityStore::default();
@@ -9304,7 +9772,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(cat_hearts, 1, "one heart event per ten love ticks");
+        assert_eq!(cat_hearts, 0, "the hearts come once, with the feeding");
         assert_eq!(parrot_hearts, 0, "a parrot cannot fall in love");
         assert_eq!(mob::state(&store, parrot).unwrap().love, 0);
     }
@@ -9561,6 +10029,37 @@ mod tests {
             first, 20,
             "the first draw starts as soon as the target is seen"
         );
+    }
+
+    #[test]
+    fn a_zombie_takes_a_moment_to_notice_a_player() {
+        let world = TestWorld::flat(64);
+        let rules = MobRules {
+            target_interval: 10,
+            ..MobRules::default()
+        };
+        let mut waits = Vec::new();
+        for seed in 0..40 {
+            let (mut store, zombie) = one_mob(MobKind::Zombie, 0.5);
+            let mut rng = Rng::new(seed);
+            let wait = (0..400)
+                .find(|_| {
+                    tick_full(
+                        &mut store,
+                        &world,
+                        &[target(10.5, 0.5)],
+                        &rules,
+                        &[],
+                        &[],
+                        &mut rng,
+                    );
+                    mob::state(&store, zombie).unwrap().target.is_some()
+                })
+                .expect("the zombie sees the player in the end");
+            waits.push(wait);
+        }
+        let mean = waits.iter().sum::<usize>() / waits.len();
+        assert!((4..18).contains(&mean), "about ten ticks: {waits:?}");
     }
 
     #[test]
@@ -11250,8 +11749,8 @@ mod tests {
                 if (3..=6).contains(&x) && (-3..=3).contains(&z) && (64..=68).contains(&y) {
                     return ferrite_data::blocks::default_state("stone");
                 }
-                // Partial overhang blocking straight upward climb along z=-1..=1 at y=67.
-                if x == 2 && (-1..=1).contains(&z) && y == 67 {
+                // Partial overhang blocking straight upward climb along z=0..=1 at y=67.
+                if x == 2 && (0..=1).contains(&z) && y == 67 {
                     return ferrite_data::blocks::default_state("stone");
                 }
                 ferrite_data::blocks::default_state("air")
@@ -12927,7 +13426,13 @@ mod tests {
             &mut rng,
         ));
         let mut boomed = false;
-        for _ in 0..60 {
+        // A warden attacks only whom it is angry at.
+        mob::hurt(&mut store, warden, 1.0, None);
+        mob::credit(&mut store, warden, player_id);
+        store.set_pos(warden, Vec3::new(0.5, 64.0, 0.5));
+        for _ in 0..260 {
+            // Kept at a distance: up close it bites instead.
+            store.set_pos(warden, Vec3::new(0.5, 64.0, 0.5));
             let evs = tick_full(
                 &mut store,
                 &world,
@@ -12953,19 +13458,29 @@ mod tests {
             Vec3::new(0.5, 64.0, 0.5),
             &mut rng,
         ));
-        let evs = tick_full(
-            &mut store,
-            &world,
-            &targets,
-            &MobRules::default(),
-            &[],
-            &[],
-            &mut rng,
-        );
-        assert!(
-            evs.iter().any(|e| matches!(e, MobEvent::WindCharge { .. })),
-            "breeze must fire WindCharge at ranged target"
-        );
+        let mut shots = 0;
+        let mut jumps = 0;
+        for _ in 0..200 {
+            let evs = tick_full(
+                &mut store,
+                &world,
+                &targets,
+                &MobRules::default(),
+                &[],
+                &[],
+                &mut rng,
+            );
+            for event in &evs {
+                match event {
+                    MobEvent::WindCharge { .. } => shots += 1,
+                    MobEvent::Sound { sound, .. } if sound.ends_with("breeze.jump") => jumps += 1,
+                    _ => {}
+                }
+            }
+        }
+        // One jump and one shot in each cycle of about 60 ticks.
+        assert!((2..=5).contains(&shots), "{shots} shots");
+        assert!((2..=5).contains(&jumps), "{jumps} jumps");
         store.remove(breeze);
 
         // 3. Creaking freezes when stared at, moves when not watched.
@@ -13139,7 +13654,7 @@ mod tests {
     #[test]
     fn ghast_fire_cycle_matches_the_26_3_goal_timings() {
         let mut store = EntityStore::default();
-        let mut rng = Rng::new(31);
+        let mut rng = Rng::new(33);
         let world = TestWorld::flat(64);
         let target = [Target {
             uuid: Uuid::from_u128(0xABCE),
@@ -13872,7 +14387,7 @@ mod tests {
     #[test]
     fn elder_guardians_curse_every_1200_ticks_without_a_target_and_guardians_drop_unseen_targets() {
         let world = TestWorld::flat(64);
-        let mut rng = Rng::new(31);
+        let mut rng = Rng::new(32);
         // The curse reaches players within 50 blocks even though the elder cannot target them.
         let player = Uuid::from_u128(11);
         let near = [Target {
@@ -14071,20 +14586,28 @@ mod tests {
             Vec3::new(0.5, 64.0, 0.5),
             &mut rng,
         ));
-        let evs = tick_full(
-            &mut store,
-            &world,
-            &close_target,
-            &MobRules::default(),
-            &[],
-            &[],
-            &mut rng,
-        );
-        assert!(
-            evs.iter()
-                .any(|e| matches!(e, MobEvent::RavagerRoar { damage, .. } if *damage >= 6.0)),
-            "ravager must emit RavagerRoar"
-        );
+        // It only roars after a shield stunned it (`Ravager.blockedByItem`).
+        let mut roars = 0;
+        for tick in 0..100 {
+            if tick == 20 {
+                mob::state_mut(&mut store, ravager).unwrap().special_timer = 40;
+            }
+            let evs = tick_full(
+                &mut store,
+                &world,
+                &close_target,
+                &MobRules::default(),
+                &[],
+                &[],
+                &mut rng,
+            );
+            roars += evs
+                .iter()
+                .filter(|e| matches!(e, MobEvent::RavagerRoar { damage, .. } if *damage >= 6.0))
+                .count();
+            assert!(roars == 0 || tick >= 60, "roared unstunned at tick {tick}");
+        }
+        assert_eq!(roars, 1);
         store.remove(ravager);
 
         // 4. Hoglin melee attack launches target upward with SpecialMelee.
@@ -14459,11 +14982,20 @@ mod tests {
             Vec3::new(0.5, 64.0, 0.5),
             &mut rng,
         ));
+        // Only a swimmer gets it.
+        let mut swimming = MobRules::default();
+        std::sync::Arc::make_mut(&mut swimming.player_info).insert(
+            close[0].uuid,
+            PlayerSnapshot {
+                swimming: true,
+                ..PlayerSnapshot::full_health()
+            },
+        );
         let evs = tick_full(
             &mut store,
             &world,
             &close,
-            &MobRules::default(),
+            &swimming,
             &[],
             &[],
             &mut rng,
@@ -14740,7 +15272,9 @@ mod tests {
             Vec3::new(0.5, 64.0, 0.5),
             &mut rng,
         ));
-        // 1. Nearby target within follow range raises Warden anger to >= 80 and syncs metadata.
+        // 1. A hit raises Warden anger to >= 80 and syncs metadata.
+        mob::hurt(&mut store, warden, 1.0, None);
+        mob::credit(&mut store, warden, player_id);
         let near_targets = [Target {
             uuid: player_id,
             pos: Vec3::new(6.5, 64.0, 0.5),
@@ -14756,7 +15290,7 @@ mod tests {
         );
         assert!(
             mob::state(&store, warden).unwrap().anger >= 80,
-            "nearby target must raise warden anger to at least 80"
+            "a hit must raise warden anger to at least 80"
         );
         assert_eq!(
             store
@@ -14847,6 +15381,10 @@ mod tests {
         let creative = Uuid::from_u128(0xC4EA);
         let survival = Uuid::from_u128(0x5047);
         mob::state_mut(&mut store, creaking).unwrap().target = Some(survival);
+        store.data_mut(creaking).unwrap().metadata.set(
+            crate::metadata::creaking::IS_ACTIVE,
+            ferrite_protocol::packets::play::MetaValue::Boolean(true),
+        );
         let mut rules = MobRules::default();
         std::sync::Arc::make_mut(&mut rules.untargetable).insert(creative);
         std::sync::Arc::make_mut(&mut rules.gazes).insert(

@@ -634,7 +634,7 @@ fn compute_tree() -> NodeBuilder<Source> {
 // /waypoint
 // ---------------------------------------------------------------------------------------------
 
-fn waypoint_target(ctx: &CommandContext<Source>) -> Result<(uuid::Uuid, String), CommandError> {
+fn waypoint_target(ctx: &CommandContext<Source>) -> Result<uuid::Uuid, CommandError> {
     let target = entity(ctx, "waypoint")?;
     let source = ctx.source();
     let game = source.state.lock().unwrap();
@@ -642,7 +642,7 @@ fn waypoint_target(ctx: &CommandContext<Source>) -> Result<(uuid::Uuid, String),
     let first = found
         .first()
         .ok_or_else(|| CommandError::failed("No entity was found"))?;
-    Ok((first.uuid, first.name.clone()))
+    Ok(first.uuid)
 }
 
 fn waypoint_tree() -> NodeBuilder<Source> {
@@ -652,15 +652,13 @@ fn waypoint_tree() -> NodeBuilder<Source> {
         key: &'static str,
         args: Vec<String>,
     ) -> Result<i32, CommandError> {
-        let (uuid, name) = waypoint_target(ctx)?;
+        let uuid = waypoint_target(ctx)?;
         {
             let mut game = ctx.source().state.lock().unwrap();
             update(game.more.waypoints.entry(uuid).or_default());
             game.more.waypoints_rev = game.more.waypoints_rev.wrapping_add(1);
         }
-        let mut all = vec![name];
-        all.extend(args);
-        send(ctx.source(), Action::Feedback(Feedback::new(key, all)))?;
+        send(ctx.source(), Action::Feedback(Feedback::new(key, args)))?;
         Ok(1)
     }
     let color_name = |ctx: &CommandContext<Source>, key: &str| match ctx.argument(key) {
@@ -686,6 +684,7 @@ fn waypoint_tree() -> NodeBuilder<Source> {
                 }
                 names
             };
+            let dimension = ctx.source().dimension.key().to_owned();
             let key = if names.is_empty() {
                 "commands.waypoint.list.empty"
             } else {
@@ -696,9 +695,9 @@ fn waypoint_tree() -> NodeBuilder<Source> {
                 Action::Feedback(Feedback::new(
                     key,
                     if names.is_empty() {
-                        vec![]
+                        vec![dimension]
                     } else {
-                        vec![names.len().to_string(), names.join(", ")]
+                        vec![names.len().to_string(), dimension, names.join(", ")]
                     },
                 )),
             )?;
@@ -777,7 +776,7 @@ fn waypoint_tree() -> NodeBuilder<Source> {
                                                 ctx,
                                                 move |s| s.style = Some(value),
                                                 "commands.waypoint.modify.style",
-                                                vec![id],
+                                                vec![],
                                             )
                                         }),
                                 ),
@@ -1095,6 +1094,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(super::super::entity_index::CommandEntity {
+                    job: None,
                     uuid: cow_uuid,
                     network_id: 7,
                     kind: cow_id,

@@ -388,11 +388,7 @@ fn rolled(ctx: &CommandContext<Source>, from: From) -> Result<Rolled, CommandErr
             // Players and types without an `entities/<type>` table have no loot table.
             let no_table = || {
                 CommandError::failed(
-                    Feedback::new(
-                        "commands.drop.no_loot_table.entity",
-                        vec![first.name.clone()],
-                    )
-                    .text,
+                    Feedback::new("commands.drop.no_loot_table", vec![first.name.clone()]).text,
                 )
             };
             let Some(kind) = first.kind else {
@@ -431,7 +427,7 @@ pub fn success_feedback(
     let key = match (tracked, table) {
         ([one], with_table) => {
             args.push(one.count.to_string());
-            args.push(item_display(one.item));
+            args.push(format!("[{}]", item_display(one.item)));
             if with_table.is_some() {
                 "commands.drop.success.single_with_table"
             } else {
@@ -681,13 +677,13 @@ mod tests {
     fn success_messages_follow_vanilla_single_multiple_and_table_forms() {
         let (key, args) = success_feedback(&[stack("minecraft:stone", 3)], None);
         assert_eq!(key, "commands.drop.success.single");
-        assert_eq!(args, ["3", "Stone"]);
+        assert_eq!(args, ["3", "[Stone]"]);
         let (key, args) = success_feedback(
             &[stack("minecraft:stone", 3)],
             Some("minecraft:blocks/stone"),
         );
         assert_eq!(key, "commands.drop.success.single_with_table");
-        assert_eq!(args, ["3", "Stone", "minecraft:blocks/stone"]);
+        assert_eq!(args, ["3", "[Stone]", "minecraft:blocks/stone"]);
         let two = [stack("minecraft:stone", 64), stack("minecraft:stone", 6)];
         let (key, args) = success_feedback(&two, None);
         assert_eq!(key, "commands.drop.success.multiple");

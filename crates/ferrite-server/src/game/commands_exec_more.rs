@@ -15,7 +15,7 @@ use ferrite_command::{
 use ferrite_world::HeightmapKind;
 
 use super::commands::{Source, send};
-use super::commands_exec::{Gate, passed, resolve_in_optional};
+use super::commands_exec::{Gate, Passed, passed, passed_count, resolve_in_optional};
 
 fn block_position(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], CommandError> {
     match ctx.argument(name) {
@@ -126,7 +126,7 @@ pub(super) fn conditions(execute: NodeId, unless: bool) -> Vec<NodeBuilder<Sourc
     vec![biome, loaded, function, stopwatch, items, slots]
 }
 
-fn condition_biome(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_biome(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
@@ -150,7 +150,7 @@ fn condition_biome(ctx: &CommandContext<Source>, unless: bool) -> Result<Source,
     passed(ctx, unless, matches)
 }
 
-fn condition_loaded(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_loaded(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let pos = block_position(ctx, "pos")?;
     let loaded = ctx
         .source()
@@ -162,7 +162,7 @@ fn condition_loaded(ctx: &CommandContext<Source>, unless: bool) -> Result<Source
 
 /// `if function <name>`: runs the function (or tag) for the current source; the test passes
 /// when it returns a non-zero value, and a function that fails does not pass.
-fn condition_function(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_function(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let name = ctx
         .string("name")
         .ok_or_else(|| CommandError::failed("Missing function name"))?;
@@ -191,7 +191,7 @@ fn float_range(raw: &str) -> Option<(f64, f64)> {
     (min <= max).then_some((min, max))
 }
 
-fn condition_stopwatch(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_stopwatch(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let id = normalized(ctx.string("id").unwrap_or_default());
     let raw = ctx.string("range").unwrap_or_default();
     let (min, max) =
@@ -269,7 +269,7 @@ fn condition_container(
     ctx: &CommandContext<Source>,
     unless: bool,
     with_items: bool,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
@@ -295,10 +295,11 @@ fn condition_container(
             || (!stack.is_empty()
                 && item_matches(ctx.string("item_predicate").unwrap_or("*"), stack)?);
         if counts {
-            count += 1;
+            // `countItems` adds the stacks up, `countSlots` the slots.
+            count += if with_items { stack.count } else { 1 };
         }
     }
-    passed(ctx, unless, count > 0)
+    passed_count(ctx, unless, count)
 }
 
 /// Whether a requested slot name covers a published slot (`armor.*` includes `armor.body`).
@@ -371,7 +372,7 @@ fn condition_entity_inventory(
     ctx: &CommandContext<Source>,
     unless: bool,
     with_items: bool,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     let entities = resolve_in_optional(ctx, "source")?;
     let requested: Vec<&str> = ctx
         .string("slots")
@@ -380,7 +381,7 @@ fn condition_entity_inventory(
         .filter(|name| !name.is_empty())
         .collect();
     let predicate = ctx.string("item_predicate").unwrap_or("*");
-    let mut matched = false;
+    let mut matched = 0;
     let mut players = false;
     {
         let source = ctx.source();
@@ -400,12 +401,12 @@ fn condition_entity_inventory(
                     let Ok(indexes) = super::slot_ops::player_slots(name) else {
                         continue;
                     };
-                    if !with_items && !indexes.is_empty() {
-                        matched = true;
+                    if !with_items {
+                        matched += indexes.len() as i32;
                     }
                     for (slot, stack) in held {
                         if indexes.contains(slot) && with_items && item_matches(predicate, stack)? {
-                            matched = true;
+                            matched += stack.count;
                         }
                     }
                 }
@@ -417,25 +418,25 @@ fn condition_entity_inventory(
                     continue;
                 }
                 if !with_items || item_matches(predicate, stack)? {
-                    matched = true;
+                    matched += if with_items { stack.count } else { 1 };
                 }
             }
             // `slots` asks only whether the slot exists, empty or not.
             if !with_items
-                && !matched
+                && matched == 0
                 && let Some(kind) = index.get(entity.uuid).map(|found| found.kind)
                 && requested.iter().any(|name| entity_has_slot(kind, name))
             {
-                matched = true;
+                matched += 1;
             }
         }
     }
-    if !matched && players {
+    if matched == 0 && players {
         return Err(CommandError::failed(
             "execute if items|slots entity can read a player's inventory only for a command typed by a player or the console: it is owned by the player's region and was not read for this execution",
         ));
     }
-    passed(ctx, unless, matched)
+    passed_count(ctx, unless, matched)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -595,6 +596,7 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
                         .lock()
                         .unwrap()
                         .insert(super::entity_index::CommandEntity {
+                            job: None,
                             uuid,
                             network_id: 0,
                             kind: kind.entity_type(),
@@ -635,6 +637,7 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
                 && let Some(props) = ferrite_data::entity_props::by_name(name)
             {
                 let entry = super::entity_index::CommandEntity {
+                    job: None,
                     uuid,
                     network_id: 0,
                     kind: props.id,
@@ -868,6 +871,7 @@ mod tests {
                     .unwrap()
                     .id;
                 index.insert(CommandEntity {
+                    job: None,
                     uuid,
                     network_id: 1,
                     kind,
@@ -949,6 +953,7 @@ mod tests {
             let state = source.state.lock().unwrap();
             let mut index = state.entities.lock().unwrap();
             index.insert(CommandEntity {
+                job: None,
                 uuid: horse,
                 network_id: 1,
                 kind: 0,
@@ -1140,6 +1145,7 @@ mod tests {
         let mob = Uuid::from_u128(0x31);
         let related = Uuid::from_u128(0x32);
         let entry = |uuid, tags: &[&str]| CommandEntity {
+            job: None,
             uuid,
             network_id: uuid.as_u128() as i32,
             kind: 0,
@@ -1299,6 +1305,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(CommandEntity {
+                job: None,
                 uuid: Uuid::from_u128(9),
                 network_id: 9,
                 kind: 0,

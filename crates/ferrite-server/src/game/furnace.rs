@@ -1,9 +1,8 @@
 //! Furnace-family block entities (vanilla `AbstractFurnaceBlockEntity`).
 //!
 //! The three input/fuel/result stacks and the burn and cook timers live in the block entity's
-//! NBT, like vanilla's `Items`, `BurnTime`, `CookTime`, `CookTimeTotal` and the accumulated
-//! experience. Opening a furnace copies that state into its menu; closing writes it back.
-//! Like vanilla, a menu only ticks while a player has it open in this implementation.
+//! NBT, like vanilla's `Items`, `lit_time_remaining` and `cooking_time_spent`, with the
+//! accumulated experience. `cookers.rs` ticks the block; an open menu shows it.
 
 use ferrite_inventory::{FurnaceKind, FurnaceState};
 use ferrite_item::ItemStack;
@@ -37,6 +36,14 @@ fn number(entity: Option<&BlockEntity>, key: &str) -> i32 {
         Some(Tag::Short(value)) => i32::from(*value),
         Some(Tag::Int(value)) => *value,
         _ => 0,
+    }
+}
+
+/// A timer under its vanilla name, or under the name older Ferrite versions wrote.
+fn timer(entity: Option<&BlockEntity>, key: &str, old: &str) -> i32 {
+    match number(entity, key) {
+        0 => number(entity, old),
+        value => value,
     }
 }
 
@@ -83,10 +90,10 @@ pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> FurnaceData {
     FurnaceData {
         items: load_items(entity),
         state: FurnaceState {
-            cook: number(entity, "CookTime"),
-            cook_total: number(entity, "CookTimeTotal"),
-            burn: number(entity, "BurnTime"),
-            burn_total: number(entity, "BurnTimeTotal"),
+            cook: timer(entity, "cooking_time_spent", "CookTime"),
+            cook_total: timer(entity, "cooking_total_time", "CookTimeTotal"),
+            burn: timer(entity, "lit_time_remaining", "BurnTime"),
+            burn_total: timer(entity, "lit_total_time", "BurnTimeTotal"),
             pending_experience: match entity.and_then(|e| e.data.get("Experience")) {
                 Some(Tag::Float(value)) => *value,
                 Some(Tag::Double(value)) => *value as f32,
@@ -112,10 +119,10 @@ pub fn store(
         let current = entity.as_ref().map(|entity| FurnaceData {
             items: load_items(Some(entity)),
             state: FurnaceState {
-                cook: number(Some(entity), "CookTime"),
-                cook_total: number(Some(entity), "CookTimeTotal"),
-                burn: number(Some(entity), "BurnTime"),
-                burn_total: number(Some(entity), "BurnTimeTotal"),
+                cook: timer(Some(entity), "cooking_time_spent", "CookTime"),
+                cook_total: timer(Some(entity), "cooking_total_time", "CookTimeTotal"),
+                burn: timer(Some(entity), "lit_time_remaining", "BurnTime"),
+                burn_total: timer(Some(entity), "lit_total_time", "BurnTimeTotal"),
                 pending_experience: match entity.data.get("Experience") {
                     Some(Tag::Float(value)) => *value,
                     _ => 0.0,
@@ -134,20 +141,15 @@ pub fn store(
             BlockEntity { type_id, data: nbt }
         });
         entity.data.insert("Items".into(), save_items(&data.items));
-        entity
-            .data
-            .insert("BurnTime".into(), Tag::Short(data.state.burn as i16));
-        entity.data.insert(
-            "BurnTimeTotal".into(),
-            Tag::Short(data.state.burn_total as i16),
-        );
-        entity
-            .data
-            .insert("CookTime".into(), Tag::Short(data.state.cook as i16));
-        entity.data.insert(
-            "CookTimeTotal".into(),
-            Tag::Short(data.state.cook_total as i16),
-        );
+        for (key, old, value) in [
+            ("lit_time_remaining", "BurnTime", data.state.burn),
+            ("lit_total_time", "BurnTimeTotal", data.state.burn_total),
+            ("cooking_time_spent", "CookTime", data.state.cook),
+            ("cooking_total_time", "CookTimeTotal", data.state.cook_total),
+        ] {
+            entity.data.shift_remove(old);
+            entity.data.insert(key.into(), Tag::Int(value));
+        }
         entity.data.insert(
             "Experience".into(),
             Tag::Float(data.state.pending_experience),

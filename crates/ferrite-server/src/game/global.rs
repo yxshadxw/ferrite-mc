@@ -83,6 +83,19 @@ impl SeenSet {
     }
 }
 
+/// The viewer that stands for everyone in the hidden pairs: a body that has turned to dust.
+const EVERYONE: Uuid = Uuid::nil();
+/// The viewer that stands for everyone but spectators.
+const NOT_SPECTATORS: Uuid = Uuid::max();
+
+/// Whether `target` is not shown to `viewer`.
+fn is_hidden(hidden: &super::fx::FxSet<(Uuid, Uuid)>, viewer: Uuid, target: Uuid) -> bool {
+    hidden.contains(&(viewer, target))
+        || hidden.contains(&(EVERYONE, target))
+        || (hidden.contains(&(NOT_SPECTATORS, target))
+            && !hidden.contains(&(NOT_SPECTATORS, viewer)))
+}
+
 /// Minimal per-player snapshot copied for parallel entity tracking ticks.
 #[derive(Clone, Copy)]
 struct TickPlayer {
@@ -172,6 +185,8 @@ pub struct GlobalPlayer {
     pub properties: Vec<Property>,
     pub game_mode: i32,
     pub outbound: OutboundSender,
+    /// What a player who starts to see this one is told after the entity itself.
+    pub look: super::region::look::SharedLook,
     pub pos: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
@@ -208,6 +223,7 @@ impl GlobalPlayer {
             properties,
             game_mode: 0,
             outbound,
+            look: Default::default(),
             pos: [0.5, 65.0, 0.5],
             yaw: 0.0,
             pitch: 0.0,
@@ -265,6 +281,8 @@ struct TickInput {
     /// Outbound queues indexed by stable player `slot`. Kept out of [`TickPlayer`] so
     /// [`TickPlayer`] is `Copy` and `Vec::clone` / slot churn avoids cloning `OutboundSender`.
     senders: Vec<Option<OutboundSender>>,
+    /// How each player looks, by slot like `senders`.
+    looks: Vec<Option<super::region::look::SharedLook>>,
     /// Per-occupied-cell metadata (contiguous `ti_start..ti_end` in `players`, AABB, byte span
     /// in `framed_moves_buf`, and dense slot bitmask for O(1) bulk-seen checks).
     cells: Vec<CellInfo>,
@@ -366,7 +384,7 @@ fn emit_framed_span(
 
 struct WorkerScratch {
     /// Cached `AddEntity` spawn packets indexed by `ti` (cleared each chunk).
-    spawns: Vec<Option<Outbound>>,
+    spawns: Vec<Option<Vec<Outbound>>>,
     /// Reused per-observer buffer for entities that left tracking range this tick.
     removed_ids: Vec<VarInt>,
     /// Cached 7x7 spatial-cell neighbor indices for the last observer cell, avoiding 49
@@ -581,7 +599,7 @@ fn emit_move(
 #[allow(clippy::too_many_arguments)]
 fn emit_spawn(
     input: &TickInput,
-    spawns: &mut [Option<Outbound>],
+    spawns: &mut [Option<Vec<Outbound>>],
     shared_encoder: Option<&FrameEncoder>,
     ti: usize,
     target: &TickPlayer,
@@ -593,8 +611,8 @@ fn emit_spawn(
     observer_outbound: &OutboundSender,
 ) {
     flush_framed_run(input, run_start, run_end, reserve_hint, framed_buf);
-    let spawn_pkt = spawns[ti].get_or_insert_with(|| {
-        encode_for_fanout(
+    let packets = spawns[ti].get_or_insert_with(|| {
+        let mut packets = vec![encode_for_fanout(
             shared_encoder,
             &AddEntity {
                 id: VarInt(target.entity),
@@ -609,20 +627,38 @@ fn emit_spawn(
                 head_yaw: angle(target.yaw),
                 data: VarInt(0),
             },
-        )
-    });
-    match spawn_pkt {
-        Outbound::SharedFrame(frame) => {
-            if framed_buf.is_empty() && reserve_hint > 0 {
-                framed_buf.reserve(reserve_hint);
+        )];
+        // `ServerEntity.sendPairingData`: how the player looks right now.
+        if let Some(look) = input
+            .looks
+            .get(target.slot as usize)
+            .and_then(Option::as_ref)
+        {
+            for shown in look.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                packets.push(match (shared_encoder, shown) {
+                    (Some(encoder), Outbound::Packet(raw)) => {
+                        ferrite_net::game::shared_frame(encoder, Arc::clone(raw))
+                    }
+                    _ => shown.clone(),
+                });
             }
-            framed_buf.extend_from_slice(&frame.framed);
         }
-        Outbound::Packet(bytes) => {
-            raw_batch.push(Arc::clone(bytes));
-        }
-        other => {
-            let _ = observer_outbound.send(other.clone());
+        packets
+    });
+    for shown in packets.iter() {
+        match shown {
+            Outbound::SharedFrame(frame) => {
+                if framed_buf.is_empty() && reserve_hint > 0 {
+                    framed_buf.reserve(reserve_hint);
+                }
+                framed_buf.extend_from_slice(&frame.framed);
+            }
+            Outbound::Packet(bytes) => {
+                raw_batch.push(Arc::clone(bytes));
+            }
+            other => {
+                let _ = observer_outbound.send(other.clone());
+            }
         }
     }
 }
@@ -735,7 +771,7 @@ fn run_tracking_chunk(
                         continue;
                     }
                     let target = &input.players[ti];
-                    let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
+                    let hidden = has_hidden && is_hidden(&input.hidden, obs_uuid, target.uuid);
                     let inside = !hidden && obs_world == target.world_id && {
                         let dx = obs_x - target.pos[0];
                         let dy = obs_y - target.pos[1];
@@ -833,7 +869,7 @@ fn run_tracking_chunk(
                         }
                         stamps[ti] = epoch;
                         let target = &input.players[ti];
-                        let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
+                        let hidden = has_hidden && is_hidden(&input.hidden, obs_uuid, target.uuid);
                         let inside = !hidden && obs_world == target.world_id && {
                             let dx = obs_x - target.pos[0];
                             let dy = obs_y - target.pos[1];
@@ -894,7 +930,7 @@ fn run_tracking_chunk(
                         }
                         stamps[ti] = epoch;
                         let target = &input.players[ti];
-                        let hidden = has_hidden && input.hidden.contains(&(obs_uuid, target.uuid));
+                        let hidden = has_hidden && is_hidden(&input.hidden, obs_uuid, target.uuid);
                         let inside = !hidden && obs_world == target.world_id && {
                             let dx = obs_x - target.pos[0];
                             let dy = obs_y - target.pos[1];
@@ -1048,7 +1084,7 @@ fn run_tracking_chunk(
                             let dz = obs_z - pz[ti];
                             dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
                         } && !(has_hidden
-                            && input.hidden.contains(&(obs_uuid, input.players[ti].uuid))));
+                            && is_hidden(&input.hidden, obs_uuid, input.players[ti].uuid)));
                     if !inside {
                         continue;
                     }
@@ -1485,6 +1521,10 @@ impl GlobalRegion {
                 input.senders.resize(slot_idx + 1, None);
             }
             input.senders[slot_idx] = Some(p.outbound.clone());
+            if slot_idx >= input.looks.len() {
+                input.looks.resize(slot_idx + 1, None);
+            }
+            input.looks[slot_idx] = Some(Arc::clone(&p.look));
         }
         self.players.insert(p.uuid, p);
     }
@@ -1573,6 +1613,7 @@ impl GlobalRegion {
         if let Some(player) = self.players.get_mut(&id) {
             player.game_mode = mode;
         }
+        self.set_mark(NOT_SPECTATORS, id, mode == 3);
         let update = packet(&PlayerGameMode {
             uuid: id,
             game_mode: VarInt(mode),
@@ -1580,6 +1621,19 @@ impl GlobalRegion {
         for player in self.players.values() {
             let _ = player.outbound.send(update.clone());
         }
+    }
+    /// `ServerPlayer.broadcastToPlayer`: spectators are only shown to spectators.
+    fn set_mark(&mut self, viewer: Uuid, target: Uuid, on: bool) {
+        let changed = if on {
+            self.hidden.insert((viewer, target))
+        } else {
+            self.hidden.remove(&(viewer, target))
+        };
+        self.hidden_dirty |= changed;
+    }
+    /// A dead player's body is gone, or the player is back (`LivingEntity.tickDeath`).
+    pub fn set_gone(&mut self, id: Uuid, gone: bool) {
+        self.set_mark(EVERYONE, id, gone);
     }
     pub fn broadcast_text(&self, message: &str) {
         self.broadcast(message);
@@ -1826,7 +1880,7 @@ impl GlobalRegion {
                             z: (center[2] * 8.0) as i32,
                             volume,
                             pitch,
-                            seed: 0,
+                            seed: super::commands_extras::sound_seed(),
                         },
                     );
                 }

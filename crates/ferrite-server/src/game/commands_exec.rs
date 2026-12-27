@@ -7,7 +7,7 @@
 //! ([`NodeBuilder::stores`]) that writes the inner command's result.
 
 use super::commands::{Action, Source, send};
-use super::commands_data::{BlockData, ModifyOp, apply_player_tag, namespaced, player_tag};
+use super::commands_data::{BlockData, apply_player_tag, namespaced, player_tag};
 use super::nbt_path::NbtPath;
 use ferrite_command::arguments::EntityTarget;
 use ferrite_command::{
@@ -380,7 +380,7 @@ fn in_branch(execute: NodeId) -> NodeBuilder<Source> {
             let dimension = ctx.string("dimension").unwrap_or_default();
             if !DIMENSIONS.contains(&dimension) {
                 return Err(CommandError::failed(format!(
-                    "No such dimension: {dimension}"
+                    "Unknown dimension '{dimension}'"
                 )));
             }
             let mut source = ctx.source().clone();
@@ -390,16 +390,41 @@ fn in_branch(execute: NodeId) -> NodeBuilder<Source> {
     )
 }
 
+/// A condition that passed: the source that continues, and what it counted (if it counts).
+pub(super) struct Passed {
+    source: Source,
+    count: Option<i32>,
+}
+
 pub(super) fn passed(
     ctx: &CommandContext<Source>,
     unless: bool,
     result: bool,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     if result != unless {
-        Ok(ctx.source().clone())
+        Ok(Passed {
+            source: ctx.source().clone(),
+            count: None,
+        })
     } else {
         Err(CommandError::failed(TEST_FAILED))
     }
+}
+
+/// Vanilla `ExecuteCommand.createNumericConditionalHandler`: passes when something was counted.
+pub(super) fn passed_count(
+    ctx: &CommandContext<Source>,
+    unless: bool,
+    count: i32,
+) -> Result<Passed, CommandError> {
+    if unless && count > 0 {
+        return Err(CommandError::failed(format!(
+            "{TEST_FAILED}, count: {count}"
+        )));
+    }
+    let mut test = passed(ctx, unless, count > 0)?;
+    test.count = (!unless).then_some(count);
+    Ok(test)
 }
 
 /// Message of the failed-test error; `gate` turns it into "no source continues".
@@ -413,7 +438,7 @@ pub(super) trait Gate {
         self,
         execute: NodeId,
         unless: bool,
-        test: impl Fn(&CommandContext<Source>, bool) -> Result<Source, CommandError>
+        test: impl Fn(&CommandContext<Source>, bool) -> Result<Passed, CommandError>
         + Copy
         + Send
         + Sync
@@ -425,7 +450,7 @@ pub(super) trait Gate {
         self,
         execute: NodeId,
         unless: bool,
-        test: impl Fn(&CommandContext<Source>, bool) -> Result<Source, CommandError>
+        test: impl Fn(&CommandContext<Source>, bool) -> Result<Passed, CommandError>
         + Copy
         + Send
         + Sync
@@ -438,29 +463,44 @@ impl Gate for NodeBuilder<Source> {
         self,
         execute: NodeId,
         unless: bool,
-        test: impl Fn(&CommandContext<Source>, bool) -> Result<Source, CommandError>
+        test: impl Fn(&CommandContext<Source>, bool) -> Result<Passed, CommandError>
         + Copy
         + Send
         + Sync
         + 'static,
     ) -> Self {
-        self.gate_fork(execute, unless, test)
-            .executes(move |ctx| test(ctx, unless).map(|_| 1))
+        self.gate_fork(execute, unless, test).executes(move |ctx| {
+            let count = test(ctx, unless)?.count;
+            let (key, args) = match count {
+                Some(count) => (
+                    "commands.execute.conditional.pass_count",
+                    vec![count.to_string()],
+                ),
+                None => ("commands.execute.conditional.pass", Vec::new()),
+            };
+            send(
+                ctx.source(),
+                Action::Feedback(super::commands::Feedback::new(key, args)),
+            )?;
+            Ok(count.unwrap_or(1))
+        })
     }
 
     fn gate_fork(
         self,
         execute: NodeId,
         unless: bool,
-        test: impl Fn(&CommandContext<Source>, bool) -> Result<Source, CommandError>
+        test: impl Fn(&CommandContext<Source>, bool) -> Result<Passed, CommandError>
         + Copy
         + Send
         + Sync
         + 'static,
     ) -> Self {
         self.fork(execute, move |ctx| match test(ctx, unless) {
-            Ok(source) => Ok(vec![source]),
-            Err(CommandError::Failed(message)) if message == TEST_FAILED => Ok(Vec::new()),
+            Ok(test) => Ok(vec![test.source]),
+            Err(CommandError::Failed(message)) if message.starts_with(TEST_FAILED) => {
+                Ok(Vec::new())
+            }
             Err(error) => Err(error),
         })
     }
@@ -585,7 +625,7 @@ fn conditions(execute: NodeId, unless: bool) -> Vec<NodeBuilder<Source>> {
     all
 }
 
-fn condition_block(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_block(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
@@ -614,7 +654,7 @@ fn condition_blocks(
     ctx: &CommandContext<Source>,
     unless: bool,
     masked: bool,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     let Some(world) = ctx.source().block_world() else {
         return passed(ctx, unless, false);
     };
@@ -629,6 +669,7 @@ fn condition_blocks(
             "Too many blocks in the specified area (maximum 32768, but specified {volume})"
         )));
     }
+    let mut count = 0;
     let mut matches = true;
     for x in 0..=(end[0] - start[0]).abs() {
         for y in 0..=(end[1] - start[1]).abs() {
@@ -649,18 +690,24 @@ fn condition_blocks(
                 if source_block != target_block {
                     matches = false;
                 }
+                count += 1;
             }
         }
     }
-    passed(ctx, unless, matches)
+    let mut test = if matches && unless {
+        return Err(CommandError::failed(format!(
+            "{TEST_FAILED}, count: {count}"
+        )));
+    } else {
+        passed(ctx, unless, matches)?
+    };
+    test.count = (!unless).then_some(count);
+    Ok(test)
 }
 
-fn condition_entity(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
-    passed(
-        ctx,
-        unless,
-        !resolve_in_optional(ctx, "entities")?.is_empty(),
-    )
+fn condition_entity(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
+    let found = resolve_in_optional(ctx, "entities")?.len();
+    passed_count(ctx, unless, i32::try_from(found).unwrap_or(i32::MAX))
 }
 
 /// The single score holder `name` resolves to: a literal name, or the one player a selector
@@ -680,7 +727,7 @@ fn condition_score(
     ctx: &CommandContext<Source>,
     unless: bool,
     operation: &str,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     let holder = score_holder(ctx, "target")?;
     let objective = ctx.string("targetObjective").unwrap_or_default().to_owned();
     let source_holder = score_holder(ctx, "source")?;
@@ -709,7 +756,7 @@ fn condition_score(
 fn condition_score_matches(
     ctx: &CommandContext<Source>,
     unless: bool,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     let holder = score_holder(ctx, "target")?;
     let objective = ctx.string("targetObjective").unwrap_or_default().to_owned();
     let raw = ctx.string("range").unwrap_or_default();
@@ -731,10 +778,12 @@ fn condition_score_matches(
     )
 }
 
-fn condition_dimension(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_dimension(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let wanted = ctx.string("dimension").unwrap_or_default();
     if !DIMENSIONS.contains(&wanted) {
-        return Err(CommandError::failed(format!("No such dimension: {wanted}")));
+        return Err(CommandError::failed(format!(
+            "Unknown dimension '{wanted}'"
+        )));
     }
     passed(
         ctx,
@@ -743,7 +792,7 @@ fn condition_dimension(ctx: &CommandContext<Source>, unless: bool) -> Result<Sou
     )
 }
 
-fn condition_predicate(ctx: &CommandContext<Source>, unless: bool) -> Result<Source, CommandError> {
+fn condition_predicate(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let id = ctx.string("predicate").unwrap_or_default().to_owned();
     let store = ctx.source().state.lock().unwrap().functions.clone();
     let context = super::commands_late::default_context(ctx)?;
@@ -772,7 +821,7 @@ fn condition_data(
     ctx: &CommandContext<Source>,
     unless: bool,
     kind: DataKind,
-) -> Result<Source, CommandError> {
+) -> Result<Passed, CommandError> {
     let path = NbtPath::parse(ctx.string("path").unwrap_or("")).map_err(CommandError::failed)?;
     let exists = match kind {
         DataKind::Storage => {
@@ -781,7 +830,7 @@ fn condition_data(
             state
                 .storage
                 .get(&id)
-                .is_some_and(|root| path.is_root() || path.get(root).is_some())
+                .is_some_and(|root| path.count(root) > 0)
         }
         DataKind::Entity => {
             let target = match ctx.argument("source") {
@@ -807,7 +856,7 @@ fn condition_data(
                         })
                         .map(Tag::Compound)
                 })
-                .is_some_and(|root| path.is_root() || path.get(&root).is_some())
+                .is_some_and(|root| path.count(&root) > 0)
         }
         DataKind::Block => {
             let Some(world) = ctx.source().block_world() else {
@@ -817,10 +866,10 @@ fn condition_data(
             world
                 .block_entity(pos[0], pos[1], pos[2])
                 .map(|entity| Tag::Compound(entity.data))
-                .is_some_and(|root| path.is_root() || path.get(&root).is_some())
+                .is_some_and(|root| path.count(&root) > 0)
         }
     };
-    passed(ctx, unless, exists)
+    passed_count(ctx, unless, i32::from(exists))
 }
 
 fn store_targets(execute: NodeId, success: bool) -> Vec<NodeBuilder<Source>> {
@@ -940,10 +989,10 @@ fn write_store(
             let pos = block_pos(ctx, "target")?;
             send(
                 ctx.source(),
-                Action::Data(BlockData::Modify {
+                Action::Data(BlockData::Store {
                     pos,
                     path: path.text().to_owned(),
-                    op: ModifyOp::Set(value),
+                    value,
                 }),
             )?;
         }
@@ -964,7 +1013,7 @@ fn write_store(
                     return Err(CommandError::failed("No player was found"));
                 };
                 let mut root = player_tag(&state.players[index]);
-                path.set(&mut root, value).map_err(CommandError::failed)?;
+                path.set(&mut root, &value).map_err(CommandError::failed)?;
                 apply_player_tag(&mut state.players[index], &root);
             } else {
                 let state = source.state.lock().unwrap();
@@ -976,7 +1025,7 @@ fn write_store(
                     .nbt_of(target.uuid)
                     .unwrap_or_else(|| super::commands_data::fallback_entity_nbt(&cmd_entity));
                 let mut root = Tag::Compound(base);
-                path.set(&mut root, value).map_err(CommandError::failed)?;
+                path.set(&mut root, &value).map_err(CommandError::failed)?;
                 let Tag::Compound(updated) = root else {
                     return Err(CommandError::failed(
                         "Entity root NBT must remain a compound",
@@ -1008,7 +1057,7 @@ fn write_store(
                 .storage
                 .entry(id)
                 .or_insert_with(|| Tag::Compound(Default::default()));
-            path.set(root, value).map_err(CommandError::failed)?;
+            path.set(root, &value).map_err(CommandError::failed)?;
         }
     }
     Ok(())
@@ -1085,7 +1134,7 @@ mod tests {
                 source,
             )
             .unwrap_err();
-        assert!(error.to_string().contains("No such dimension"));
+        assert!(error.to_string().contains("Unknown dimension"));
     }
 
     #[test]
@@ -1539,6 +1588,7 @@ mod tests {
             let state = source.state.lock().unwrap();
             let mut index = state.entities.lock().unwrap();
             index.insert(super::super::entity_index::CommandEntity {
+                job: None,
                 uuid: mob_uuid,
                 network_id: 11,
                 kind: pig_id,

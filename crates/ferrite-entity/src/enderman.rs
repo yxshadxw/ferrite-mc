@@ -64,12 +64,17 @@ pub fn define_metadata(metadata: &mut Metadata) {
 }
 
 /// Writes the flags from the mob state: creepy while it has a target, stared-at once a stare
-/// started (`setBeingStaredAt`, which vanilla never clears).
+/// started (`setBeingStaredAt`) until the enderman gives up.
 pub fn sync(store: &mut EntityStore, key: EntityKey) {
     if let Some(data) = store.data_mut(key)
-        && let Some(state) = data.mob
+        && let Some(state) = data.mob.as_mut()
         && state.kind == MobKind::Enderman
     {
+        // `Enderman.setTarget(null)` clears both flags.
+        if state.target.is_none() && state.stare_time == 0 {
+            state.stared_at = false;
+        }
+        let state = *state;
         data.metadata.set(
             CARRIED_BLOCK_INDEX,
             MetaValue::OptionalBlockState(state.carried),

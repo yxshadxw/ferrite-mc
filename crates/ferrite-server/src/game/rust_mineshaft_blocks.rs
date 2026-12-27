@@ -13,6 +13,7 @@
 //! start): the first chunk that can place it does, and every later one skips the spider block and
 //! its random draws. The caller knows what the chunks decorated before this one placed.
 
+use ferrite_nbt::{Compound, List, Tag};
 use std::sync::{Mutex, OnceLock};
 
 use super::decorate::DecoratedBlockEntity;
@@ -170,6 +171,7 @@ struct Placer<'a, 'b, 'c> {
     rotation: Rotation,
     mirror: Mirror,
     has_placed_spider: bool,
+    carts: &'a mut Vec<Compound>,
 }
 
 impl Placer<'_, '_, '_> {
@@ -589,8 +591,7 @@ impl Placer<'_, '_, '_> {
         false
     }
 
-    /// `MineShaftCorridor.createChest`: the rail under the chest minecart; the minecart itself is
-    /// not spawned.
+    /// `MineShaftCorridor.createChest`: a chest minecart with the mineshaft loot on its rail.
     fn chest_rail(&mut self, x: i32, y: i32, z: i32) {
         let pos = self.world(x, y, z);
         if self.index(pos).is_none() {
@@ -605,7 +606,21 @@ impl Placer<'_, '_, '_> {
             };
             self.put(shape, x, y, z);
             // `chest.setLootTable(lootTable, random.nextLong())`.
-            self.random.next_i64();
+            let seed = self.random.next_i64();
+            let mut cart = Compound::new();
+            cart.insert("id".into(), Tag::String("minecraft:chest_minecart".into()));
+            cart.insert(
+                "Pos".into(),
+                Tag::List(List::Double(
+                    pos.iter().map(|&axis| f64::from(axis) + 0.5).collect(),
+                )),
+            );
+            cart.insert(
+                "LootTable".into(),
+                Tag::String("minecraft:chests/abandoned_mineshaft".into()),
+            );
+            cart.insert("LootTableSeed".into(), Tag::Long(seed));
+            self.carts.push(cart);
         }
     }
 
@@ -694,13 +709,15 @@ impl Placer<'_, '_, '_> {
 }
 
 /// `StructureStart.placeInChunk` for one mineshaft: every piece that touches the chunk, in order.
-/// The bounds of the spider corridors that got their spawner go to `spiders`.
+/// The bounds of the spider corridors that got their spawner go to `spiders`, the chest
+/// minecarts to `carts` as entity NBT.
 pub(super) fn place_chunk(
     layout: &Layout,
     chunk: &mut Chunk<'_>,
     random: &mut WorldgenRandom,
     around: &Surroundings<'_>,
     spiders: &mut Vec<[i32; 6]>,
+    carts: &mut Vec<Compound>,
 ) {
     let (x0, z0) = (chunk.chunk_x * 16, chunk.chunk_z * 16);
     for piece in &layout.pieces {
@@ -725,6 +742,7 @@ pub(super) fn place_chunk(
             rotation,
             mirror,
             has_placed_spider: placed_spider,
+            carts,
         };
         match piece.kind {
             Kind::Room => placer.room(&layout.entrances),
@@ -779,7 +797,14 @@ mod tests {
             blocking_biome: &|_, _, _| false,
             spider_placed: &|_| false,
         };
-        place_chunk(layout, &mut chunk, &mut random, &around, &mut Vec::new());
+        place_chunk(
+            layout,
+            &mut chunk,
+            &mut random,
+            &around,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         blocks
     }
 
@@ -830,14 +855,28 @@ mod tests {
             spider_placed: &|_| false,
         };
         let mut spiders = Vec::new();
-        place_chunk(&layout, &mut chunk, &mut random, &around, &mut spiders);
+        place_chunk(
+            &layout,
+            &mut chunk,
+            &mut random,
+            &around,
+            &mut spiders,
+            &mut Vec::new(),
+        );
         assert_eq!(chunk.entities.len(), 1, "the first pass places the spawner");
         assert_eq!(spiders, [spider.bounds]);
         let around = Surroundings {
             spider_placed: &|bounds| spiders.contains(bounds),
             ..around
         };
-        place_chunk(&layout, &mut chunk, &mut random, &around, &mut Vec::new());
+        place_chunk(
+            &layout,
+            &mut chunk,
+            &mut random,
+            &around,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         assert_eq!(
             chunk.entities.len(),
             1,
@@ -881,7 +920,14 @@ mod tests {
             blocking_biome: &|_, _, _| false,
             spider_placed: &|_| false,
         };
-        place_chunk(&layout, &mut chunk, &mut random, &around, &mut Vec::new());
+        place_chunk(
+            &layout,
+            &mut chunk,
+            &mut random,
+            &around,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
         let at = |x: usize, y: usize, z: usize| blocks[y * 256 + z * 16 + x];
         // The floor plank of the pillar column has a support fence right above it.
         assert_eq!(at(4, 39, 4), st("minecraft:oak_planks"));

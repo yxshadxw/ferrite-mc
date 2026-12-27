@@ -328,6 +328,12 @@ pub mod block_props {
     /// Physical properties of one block state.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct BlockProps {
+        /// `SoundType.getStepSound` of the block, a `minecraft:sound_event` name.
+        pub step_sound: &'static str,
+        /// `SoundType.getPlaceSound` of the block, a `minecraft:sound_event` name.
+        pub place_sound: &'static str,
+        pub sound_volume: f32,
+        pub sound_pitch: f32,
         /// Light level the state emits (0..=15).
         pub light_emission: u8,
         /// Light level the state dampens by (vanilla's `getLightDampening`, 0..=15).

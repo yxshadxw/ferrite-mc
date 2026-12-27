@@ -464,7 +464,7 @@ pub fn iron_golem_hit_mob(
     events: &mut Vec<MobEvent>,
 ) {
     let damage = iron_golem_damage(rng);
-    let hurt = mob::hurt(store, victim, damage, Some(start));
+    let hurt = mob::bite(store, key, victim, damage, start);
     if matches!(hurt, Some(mob::Hurt::Survived { .. })) {
         // Apply vanilla `IronGolem.doHurtTarget` +0.4 vertical fling on top of knockback.
         mob::knockback_with(store, victim, start, 0.4, IRON_GOLEM_LAUNCH_Y);

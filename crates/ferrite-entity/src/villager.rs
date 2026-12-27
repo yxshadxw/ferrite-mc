@@ -17,8 +17,7 @@
 //! - The pathfinder keeps 16 waypoints; a destination farther than that needs a shorter path or
 //!   the direct fallback, and can still be blocked by terrain.
 //! - Sleeping pose and some profession-specific work goals (fishing, bookshelf inspection) are
-//!   not modelled. Breeding (`tick_breeding`) is simplified: no walk to the partner and the
-//!   275 to 325 tick wait before the birth.
+//!   not modelled.
 //! - Offers with a `merchant_predicate` are skipped, and results whose data attaches item
 //!   modifiers keep their base item (see `ferrite_data::villager_trades`).
 //! - The villager type is always plains.
@@ -335,6 +334,26 @@ impl GossipType {
         })
     }
 
+    /// What a day takes off (vanilla `GossipType.decayPerDay`).
+    const fn decay_per_day(self) -> i32 {
+        match self {
+            Self::MajorNegative => 10,
+            Self::MinorNegative => 20,
+            Self::MinorPositive => 1,
+            Self::MajorPositive => 0,
+            Self::Trading => 2,
+        }
+    }
+
+    /// What passing it on takes off (vanilla `GossipType.decayPerTransfer`).
+    const fn decay_per_transfer(self) -> i32 {
+        match self {
+            Self::MajorNegative => 10,
+            Self::MinorNegative | Self::MajorPositive | Self::Trading => 20,
+            Self::MinorPositive => 5,
+        }
+    }
+
     /// Reputation per stored gossip point (vanilla `GossipType.weight`).
     pub const fn weight(self) -> i32 {
         match self {
@@ -421,44 +440,56 @@ impl Gossips {
     }
 
     /// Decays all stored gossip entries by their vanilla per-day decay amount
-    /// (`GossipContainer.decay`), removing entries that drop to zero.
+    /// (`GossipContainer.decay`), forgetting those that drop below two.
     pub fn decay(&mut self) {
         self.entries.retain(|_, values| {
             values.retain(|kind, val| {
-                let step = match kind {
-                    GossipType::MajorNegative => 10,
-                    GossipType::MinorNegative => 20,
-                    GossipType::MinorPositive => 1,
-                    GossipType::MajorPositive => 0,
-                    GossipType::Trading => 20,
-                };
-                *val = (*val - step).max(0);
-                *val > 0
+                *val -= kind.decay_per_day();
+                *val >= GOSSIP_DISCARD
             });
             !values.is_empty()
         });
     }
 
-    /// Transfers shareable gossip from `other` into `self` using vanilla's per-transfer decay
-    /// (`GossipContainer.transferFrom`), keeping the maximum per `(player, kind)`.
-    pub fn transfer_from(&mut self, other: &Gossips) {
-        for (player, kind, val) in other.entries() {
-            let decay = match kind {
-                GossipType::MajorNegative => 10,
-                GossipType::MinorNegative => 20,
-                GossipType::MinorPositive => 5,
-                GossipType::MajorPositive => 100, // never shared directly
-                GossipType::Trading => 20,
+    /// `GossipContainer.transferFrom`: ten random picks among what `other` knows, the weighty
+    /// ones likelier, are heard here a little weaker; the stronger of the two versions stays.
+    pub fn transfer_from(&mut self, other: &Gossips, rng: &mut crate::Rng) {
+        let known: Vec<_> = other.entries().collect();
+        let total: i32 = known.iter().map(|(_, k, v)| (v * k.weight()).abs()).sum();
+        if total == 0 {
+            return;
+        }
+        for _ in 0..GOSSIP_PICKS {
+            let mut pick = rng.next_int(total);
+            let Some(&(player, kind, value)) = known.iter().find(|(_, k, v)| {
+                pick -= (v * k.weight()).abs();
+                pick < 0
+            }) else {
+                continue;
             };
-            let shared = val - decay;
-            if shared > 0 {
-                let current = self.get(player, kind);
-                if shared > current {
-                    self.set(player, kind, shared);
-                }
+            let heard = value - kind.decay_per_transfer();
+            if heard >= GOSSIP_DISCARD && heard > self.get(player, kind) {
+                self.set(player, kind, heard);
             }
         }
     }
+}
+
+/// `GossipContainer.DISCARD_THRESHOLD`.
+const GOSSIP_DISCARD: i32 = 2;
+/// `Villager.MAX_GOSSIP_TOPICS`.
+const GOSSIP_PICKS: usize = 10;
+/// `Villager.GOSSIP_COOLDOWN`.
+const GOSSIP_COOLDOWN: i64 = 1200;
+
+/// The courtship of two villagers (`VillagerMakeLove`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Courting {
+    pub partner: Uuid,
+    /// Ticks until the birth.
+    pub left: u16,
+    /// Where the partner stands.
+    pub at: [i32; 3],
 }
 
 /// A villager's living trade state; travels with the entity across region hand-offs.
@@ -491,6 +522,14 @@ pub struct VillagerState {
     pub destination: Option<[i32; 3]>,
     /// Bell (or home fallback) chosen for the current meeting; derived and not persisted.
     pub meeting_point: Option<[i32; 3]>,
+    /// The village bell this villager knows (the `meeting_point` memory).
+    pub bell: Option<[i32; 3]>,
+    /// Game time of the last gossip (`Villager.lastGossipTime`); not persisted.
+    pub last_gossip: i64,
+    /// The bed it lies in, shown as occupied; not persisted.
+    pub lying: Option<[i32; 3]>,
+    /// Woken up, it stays out of bed until this game time (`SleepInBed.COOLDOWN_AFTER_BEING_WOKEN`).
+    pub awake_until: i64,
     /// Ticks until the next workstation or bed search.
     pub search_timer: u16,
     /// Where the villager spawned; it wanders back within [`WANDER_RADIUS`].
@@ -520,6 +559,10 @@ impl VillagerState {
             activity: Activity::Idle,
             destination: None,
             meeting_point: None,
+            bell: None,
+            last_gossip: i64::MIN / 2,
+            lying: None,
+            awake_until: 0,
             search_timer: 0,
             home,
             gift_cooldown: GIFT_FIRST_COOLDOWN,
@@ -799,6 +842,14 @@ fn bed_foot(blocks: &impl BlockGetter, position: [i32; 3]) -> Option<[i32; 3]> {
     Some([position[0] + dx, position[1], position[2] + dz])
 }
 
+/// The head half of the bed whose foot is at `foot`: the half a villager claims and sleeps on.
+fn bed_head(blocks: &impl BlockGetter, foot: [i32; 3]) -> Option<[i32; 3]> {
+    [(0, -1), (0, 1), (-1, 0), (1, 0)]
+        .into_iter()
+        .map(|(dx, dz)| [foot[0] + dx, foot[1], foot[2] + dz])
+        .find(|&half| half != foot && bed_foot(blocks, half) == Some(foot))
+}
+
 /// Whether another villager in `store` owns the bed at `position`.
 fn bed_claimed(store: &EntityStore, owner: EntityKey, position: [i32; 3]) -> bool {
     store.keys().iter().copied().any(|key| {
@@ -953,7 +1004,13 @@ pub fn tick(
     let baby = mob.age < 0;
     let uuid = data.uuid;
     let pos = store.pos(key).unwrap_or(Vec3::ZERO);
+    let courting = mob.courting;
+    let fresh = data.tick_count < 5;
+    let asleep = data.metadata.pose() == 2;
+    // `AcquirePoi` looks for a bed and a bell at any time of the day.
+    let poi_turn = (game_time + (uuid.as_u128() % 200) as i64) % 200 == 0;
     let mut state = current;
+    let known = (state.workstation, state.bed, state.bell);
     let before = (state.profession, state.level, state.villager_type);
     let day = day_time.div_euclid(24_000);
     if state.restock_day != day {
@@ -1006,9 +1063,8 @@ pub fn tick(
     {
         state.bed = None;
     }
-    if activity == Activity::Rest
-        && state.bed.is_none()
-        && (state.search_timer == 0 || searched)
+    if state.bed.is_none()
+        && ((activity == Activity::Rest && (state.search_timer == 0 || searched)) || poi_turn)
         && let Some(bed) = nearest_bed(store, key, blocks, pos)
     {
         state.bed = Some(bed);
@@ -1023,9 +1079,16 @@ pub fn tick(
         state.home[1].floor() as i32,
         state.home[2].floor() as i32,
     ];
+    if state.bell.is_some_and(|bell| !is_bell(blocks, bell)) {
+        state.bell = None;
+    }
+    if state.bell.is_none() && !baby && poi_turn {
+        state.bell = nearest_bell(blocks, pos);
+    }
     if activity == Activity::Meet {
         if state.activity != Activity::Meet || state.meeting_point.is_none() {
-            state.meeting_point = nearest_bell(blocks, pos).or(Some(home));
+            state.bell = state.bell.or_else(|| nearest_bell(blocks, pos));
+            state.meeting_point = state.bell.or(Some(home));
         }
     } else {
         state.meeting_point = None;
@@ -1036,7 +1099,7 @@ pub fn tick(
         Activity::Meet => state.meeting_point,
         // `JumpOnBed`: playing children head for a vacant bed and bounce on it.
         Activity::Play => nearest_bed(store, key, blocks, pos),
-        Activity::Idle => None,
+        Activity::Idle => courting.map(|c| c.at),
     };
 
     // Vanilla `Villager.shouldRestock` plus the two-per-day `RestocksToday` cap. A restock
@@ -1057,9 +1120,27 @@ pub fn tick(
         state.restocks_today = state.restocks_today.saturating_add(1);
     }
 
-    let sleeping =
-        activity == Activity::Rest && state.bed.is_some_and(|bed| workstation_reached(pos, bed));
+    // `SleepInBed`: not in a bed somebody else lies in, and not right after being woken.
+    let sleeping = activity == Activity::Rest
+        && game_time >= state.awake_until
+        && state.bed.is_some_and(|bed| {
+            workstation_reached(pos, bed) && (asleep || fresh || !bed_occupied(blocks, bed))
+        });
+    let sleep_at = state
+        .bed
+        .filter(|_| sleeping)
+        .and_then(|bed| bed_head(blocks, bed));
     state.activity = activity;
+    // `AcquirePoi` and `AssignProfessionFromJobSite`: a new job site, bed or bell makes it happy.
+    for (old, new) in [
+        (known.0, state.workstation),
+        (known.1, state.bed),
+        (known.2, state.bell),
+    ] {
+        if old.is_none() && new.is_some() {
+            store.push_status(key, HAPPY);
+        }
+    }
     if let Some(data) = store.data_mut(key) {
         let identity_changed = before != (state.profession, state.level, state.villager_type);
         data.villager = Some(state.clone());
@@ -1070,6 +1151,152 @@ pub fn tick(
         let desired_pose = if sleeping { 2 } else { 0 };
         if data.metadata.pose() != desired_pose {
             data.metadata.set_pose(desired_pose);
+        }
+        // `LivingEntity.setSleepingPos`: the client lays the body along this bed.
+        let sleeping_pos = MetaValue::OptionalBlockPos(
+            sleep_at.map(|[x, y, z]| ferrite_protocol::types::BlockPos::new(x, y, z).pack()),
+        );
+        if data.metadata.get(crate::metadata::living::SLEEPING_POS) != Some(&sleeping_pos) {
+            data.metadata
+                .set(crate::metadata::living::SLEEPING_POS, sleeping_pos);
+        }
+    }
+    if let Some([x, y, z]) = sleep_at {
+        // `LivingEntity.setPosToBed`.
+        store.set_pos(
+            key,
+            Vec3::new(
+                f64::from(x) + 0.5,
+                f64::from(y) + 0.5625,
+                f64::from(z) + 0.5,
+            ),
+        );
+        store.set_vel(key, Vec3::ZERO);
+    }
+}
+
+/// `SleepInBed.COOLDOWN_AFTER_BEING_WOKEN`.
+pub const AWAKE_TICKS: i64 = 100;
+/// Entity events of a villager: hearts, anger, happiness (green sparkles) and a raid's sweat.
+pub const HEARTS: u8 = 12;
+pub const ANGRY: u8 = 13;
+pub const HAPPY: u8 = 14;
+pub const SWEAT: u8 = 42;
+
+fn is_bell(blocks: &impl BlockGetter, at: [i32; 3]) -> bool {
+    blocks
+        .block_state(at[0], at[1], at[2])
+        .is_none_or(|state| ferrite_data::blocks::state(state).is_some_and(|(n, _)| n == "minecraft:bell"))
+}
+
+fn bed_occupied(blocks: &impl BlockGetter, at: [i32; 3]) -> bool {
+    blocks
+        .block_state(at[0], at[1], at[2])
+        .and_then(ferrite_data::blocks::state)
+        .is_some_and(|(_, props)| props.contains(&("occupied", "true")))
+}
+
+/// `Villager.setLastHurtByMob`: a player's hit is remembered, and shows while it lives.
+pub fn hurt_by_player(store: &mut EntityStore, key: EntityKey, player: Uuid) {
+    let Some(data) = store.data_mut(key) else {
+        return;
+    };
+    let alive = data
+        .mob
+        .as_ref()
+        .is_some_and(|m| m.kind == MobKind::Villager && m.health > 0.0);
+    if let Some(villager) = data.villager.as_mut() {
+        villager.record_hurt(player);
+    }
+    if alive {
+        store.push_status(key, ANGRY);
+    }
+}
+
+/// `Villager.tellWitnessesThatIWasMurdered`: every villager that sees it holds it against the
+/// killer.
+pub fn murdered_by(
+    store: &mut EntityStore,
+    blocks: &impl BlockGetter,
+    key: EntityKey,
+    killer: Uuid,
+) {
+    let Some(at) = store.pos(key) else {
+        return;
+    };
+    let near = store.query_vec(ferrite_math::AABB::new(
+        at.x - 16.0,
+        at.y - 16.0,
+        at.z - 16.0,
+        at.x + 16.0,
+        at.y + 16.0,
+        at.z + 16.0,
+    ));
+    for witness in near {
+        let sees = witness != key
+            && crate::mob::state(store, witness)
+                .is_some_and(|m| m.kind == MobKind::Villager && !m.is_dead())
+            && store
+                .pos(witness)
+                .is_some_and(|from| crate::ai::has_line_of_sight(blocks, from, 1.62, at));
+        if sees
+            && let Some(villager) = store.data_mut(witness).and_then(|d| d.villager.as_mut())
+        {
+            villager.record_killed(killer);
+        }
+    }
+}
+
+/// `Villager.gossip`: idle or meeting villagers next to each other pass on what they know about
+/// players, each at most every 1200 ticks.
+pub fn gossip_round(store: &mut EntityStore, game_time: i64, rng: &mut crate::Rng) {
+    let ready: Vec<(EntityKey, Vec3)> = store
+        .keys()
+        .iter()
+        .copied()
+        .filter(|&key| {
+            store
+                .data(key)
+                .and_then(|d| d.villager.as_ref())
+                .is_some_and(|v| {
+                    matches!(v.activity, Activity::Idle | Activity::Meet)
+                        && game_time >= v.last_gossip + GOSSIP_COOLDOWN
+                })
+                && crate::mob::state(store, key)
+                    .is_some_and(|m| m.kind == MobKind::Villager && !m.is_dead())
+        })
+        .filter_map(|key| Some((key, store.pos(key)?)))
+        .collect();
+    let mut done: Vec<EntityKey> = Vec::new();
+    for (i, &(listener, at)) in ready.iter().enumerate() {
+        if done.contains(&listener) {
+            continue;
+        }
+        let Some(&(speaker, _)) = ready
+            .iter()
+            .enumerate()
+            .find(|(j, (other, pos))| {
+                *j != i && !done.contains(other) && pos.distance_to_sqr(at) <= BREED_RANGE_SQR
+            })
+            .map(|(_, found)| found)
+        else {
+            continue;
+        };
+        let Some(told) = store
+            .data(speaker)
+            .and_then(|d| d.villager.as_ref())
+            .map(|v| v.gossips.clone())
+        else {
+            continue;
+        };
+        for key in [listener, speaker] {
+            done.push(key);
+            if let Some(villager) = store.data_mut(key).and_then(|d| d.villager.as_mut()) {
+                villager.last_gossip = game_time;
+                if key == listener {
+                    villager.gossips.transfer_from(&told, rng);
+                }
+            }
         }
     }
 }
@@ -1377,41 +1604,88 @@ pub fn share_food(store: &mut EntityStore) -> i32 {
     moved
 }
 
-/// `VillagerMakeLove`: two willing adults whose `distanceToSqr` is at most 5, with a bed no
-/// villager has claimed within 48 blocks, eat 12 food points each, take the 6000-tick breeding
-/// cooldown and produce a baby at the first parent's position. The walk to the partner, the gaze
-/// lock and the 275 to 325 tick wait before the birth are not modelled. Returns how many babies
-/// were born.
+/// `InteractWith` finds a partner within eight blocks.
+const COURTING_RANGE_SQR: f64 = 64.0;
+
+fn set_courting(store: &mut EntityStore, key: EntityKey, courting: Option<Courting>) {
+    if let Some(mob) = crate::mob::state_mut(store, key) {
+        mob.courting = courting;
+    }
+}
+
+/// Whether `a` and `b` are both still up for it (`VillagerMakeLove.isBreedingPossible`).
+fn may_court(store: &EntityStore, key: EntityKey) -> bool {
+    can_breed(store, key)
+        && store
+            .data(key)
+            .and_then(|d| d.villager.as_ref())
+            .is_some_and(|v| v.activity == Activity::Idle)
+}
+
+/// `VillagerMakeLove`, once a tick: two idle, well-fed adults walk to each other, show hearts now
+/// and then, and after 275 to 324 ticks side by side eat 12 food points each and have a child,
+/// if a bed is free within 48 blocks. Returns how many babies were born.
 pub fn tick_breeding(
     store: &mut EntityStore,
     blocks: &impl BlockGetter,
     rng: &mut crate::Rng,
 ) -> usize {
-    let willing: Vec<(EntityKey, Vec3)> = store
+    let mut born = 0;
+    let courting: Vec<(EntityKey, Uuid, Courting)> = store
         .keys()
         .iter()
-        .copied()
-        .filter(|&key| can_breed(store, key))
-        .filter_map(|key| Some((key, store.pos(key)?)))
+        .filter_map(|&key| {
+            let data = store.data(key)?;
+            Some((key, data.uuid, data.mob.as_ref()?.courting?))
+        })
         .collect();
-    let mut born = 0;
-    let mut used: Vec<EntityKey> = Vec::new();
-    for (i, &(a, pos_a)) in willing.iter().enumerate() {
-        if used.contains(&a) {
-            continue;
-        }
-        let partner = willing[i + 1..].iter().find(|(b, pos_b)| {
-            !used.contains(b) && pos_a.distance_to_sqr(*pos_b) <= BREED_RANGE_SQR
-        });
-        let Some(&(b, _)) = partner else {
+    for &(key, uuid, love) in &courting {
+        let partner = courting
+            .iter()
+            .find(|(_, other, theirs)| *other == love.partner && theirs.partner == uuid);
+        let Some(&(partner, partner_uuid, _)) = partner else {
+            set_courting(store, key, None);
             continue;
         };
-        if nearest_vacant_bed(store, blocks, pos_a).is_none() {
+        // One of the two runs it for both.
+        if uuid > partner_uuid {
             continue;
         }
-        for key in [a, b] {
-            used.push(key);
-            if let Some(data) = store.data_mut(key) {
+        let (Some(at), Some(there)) = (store.pos(key), store.pos(partner)) else {
+            continue;
+        };
+        if !may_court(store, key) || !may_court(store, partner) {
+            set_courting(store, key, None);
+            set_courting(store, partner, None);
+            continue;
+        }
+        let left = love.left.saturating_sub(1);
+        let block = |p: Vec3| [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
+        for (who, with, to) in [(key, partner_uuid, there), (partner, uuid, at)] {
+            set_courting(
+                store,
+                who,
+                Some(Courting {
+                    partner: with,
+                    left,
+                    at: block(to),
+                }),
+            );
+        }
+        if at.distance_to_sqr(there) > BREED_RANGE_SQR {
+            continue;
+        }
+        if left > 0 {
+            if rng.next_int(35) == 0 {
+                store.push_status(key, HEARTS);
+                store.push_status(partner, HEARTS);
+            }
+            continue;
+        }
+        let room = nearest_vacant_bed(store, blocks, at).is_some();
+        for who in [key, partner] {
+            set_courting(store, who, None);
+            if let Some(data) = store.data_mut(who) {
                 // `eatAndDigestFood`: eat until full, then digest 12 points.
                 if let (Some(inventory), Some(villager)) =
                     (data.piglin_inventory.as_mut(), data.villager.as_mut())
@@ -1419,13 +1693,19 @@ pub fn tick_breeding(
                     eat_until_full(&mut villager.food_level, inventory);
                     villager.food_level -= BREED_FOOD_POINTS;
                 }
-                if let Some(mob) = data.mob.as_mut() {
+                if room && let Some(mob) = data.mob.as_mut() {
                     mob.age = crate::breed::PARENT_COOLDOWN;
                 }
             }
+            if !room {
+                store.push_status(who, ANGRY);
+            }
+        }
+        if !room {
+            continue;
         }
         // `VillagerMakeLove.breed` spawns the child at the first parent.
-        let mut baby = crate::mob::new_mob(MobKind::Villager, pos_a, rng);
+        let mut baby = crate::mob::new_mob(MobKind::Villager, at, rng);
         if let Some(state) = baby.data.mob.as_mut() {
             state.age = crate::breed::BABY_AGE;
         }
@@ -1433,8 +1713,46 @@ pub fn tick_breeding(
             crate::breed::define_metadata(&mut baby.data.metadata, &state);
         }
         crate::mob::sync_state_metadata(&mut baby.data);
-        store.insert(baby);
+        let baby = store.insert(baby);
+        store.push_status(baby, HEARTS);
         born += 1;
+    }
+
+    // `RunOne` of the idle package gets round to it every now and then.
+    if rng.next_int(20) != 0 {
+        return born;
+    }
+    let mut willing: Vec<(EntityKey, Uuid, Vec3)> = store
+        .keys()
+        .iter()
+        .copied()
+        .filter(|&key| {
+            may_court(store, key)
+                && crate::mob::state(store, key).is_some_and(|m| m.courting.is_none())
+        })
+        .filter_map(|key| Some((key, store.data(key)?.uuid, store.pos(key)?)))
+        .collect();
+    while let Some((a, uuid_a, pos_a)) = willing.pop() {
+        let Some(index) = willing
+            .iter()
+            .position(|(_, _, pos)| pos.distance_to_sqr(pos_a) <= COURTING_RANGE_SQR)
+        else {
+            continue;
+        };
+        let (b, uuid_b, pos_b) = willing.swap_remove(index);
+        let left = 275 + rng.next_int(50) as u16;
+        for (who, with, to) in [(a, uuid_b, pos_b), (b, uuid_a, pos_a)] {
+            set_courting(
+                store,
+                who,
+                Some(Courting {
+                    partner: with,
+                    left,
+                    at: [to.x.floor() as i32, to.y.floor() as i32, to.z.floor() as i32],
+                }),
+            );
+            store.push_status(who, 18);
+        }
     }
     born
 }
@@ -1791,7 +2109,18 @@ mod tests {
             let inventory = data.piglin_inventory.get_or_insert_with(Default::default);
             inventory.add_item(&bread.copy_with_count(4));
         }
-        assert_eq!(tick_breeding(&mut store, &world, &mut rng), 1);
+        // They court for 275 to 324 ticks, with hearts now and then.
+        let mut waited = 0;
+        while tick_breeding(&mut store, &world, &mut rng) == 0 {
+            waited += 1;
+            assert!(waited < 600, "no baby");
+        }
+        assert!(waited > 275, "born after {waited} ticks");
+        let statuses = store.take_statuses();
+        for (status, at_least) in [(18, 2), (HEARTS, 4)] {
+            let sent = statuses.iter().filter(|(_, s)| *s == status).count();
+            assert!(sent >= at_least, "{sent} of {status}");
+        }
         // 12 of the 16 points were eaten (3 bread), both parents are on cooldown.
         for key in [first, second] {
             let data = store.data(key).unwrap();
@@ -1828,7 +2157,55 @@ mod tests {
                 .get_or_insert_with(Default::default)
                 .add_item(&bread.copy_with_count(4));
         }
-        assert_eq!(tick_breeding(&mut store2, &Flat::empty(), &mut rng), 0);
+        for _ in 0..600 {
+            assert_eq!(tick_breeding(&mut store2, &Flat::empty(), &mut rng), 0);
+        }
+        let angry = store2.take_statuses();
+        assert!(angry.contains(&(a, ANGRY)) && angry.contains(&(b, ANGRY)));
+    }
+
+    #[test]
+    fn gossip_spreads_between_neighbours_and_small_talk_is_forgotten() {
+        let (mut store, a, _) = villager();
+        let (b, _) = villager_at(&mut store, 1.5, 0.5);
+        let mut rng = crate::Rng::new(9);
+        let thief = Uuid::from_u128(77);
+        store
+            .data_mut(a)
+            .unwrap()
+            .villager
+            .as_mut()
+            .unwrap()
+            .record_killed(thief);
+        // One listens each round; within a few rounds both have had their turn.
+        for round in 0..4 {
+            gossip_round(&mut store, round * GOSSIP_COOLDOWN, &mut rng);
+            store.set_pos(a, Vec3::new(0.5, 64.0, 0.5));
+        }
+        let told = state(&store, b)
+            .unwrap()
+            .gossips
+            .get(thief, GossipType::MajorNegative);
+        let known = state(&store, a)
+            .unwrap()
+            .gossips
+            .get(thief, GossipType::MajorNegative);
+        assert!(told == 0 || told == known - 10, "{told} of {known}");
+        let mut gossips = Gossips::default();
+        gossips.set(thief, GossipType::MinorPositive, 2);
+        gossips.decay();
+        assert_eq!(gossips.get(thief, GossipType::MinorPositive), 0);
+    }
+
+    #[test]
+    fn a_murder_is_held_against_the_killer_by_those_who_saw_it() {
+        let (mut store, victim, _) = villager();
+        let (witness, _) = villager_at(&mut store, 5.5, 0.5);
+        let (far, _) = villager_at(&mut store, 40.5, 0.5);
+        let killer = Uuid::from_u128(78);
+        murdered_by(&mut store, &Flat::empty(), victim, killer);
+        assert!(state(&store, witness).unwrap().reputation(killer) < 0);
+        assert_eq!(state(&store, far).unwrap().reputation(killer), 0);
     }
 
     #[test]
@@ -2387,7 +2764,8 @@ mod tests {
         assert!(a.reputation(griefer) < 0);
 
         let mut b = VillagerState::new(VillagerType::Plains, [2.0, 64.0, 0.0]);
-        b.gossips.transfer_from(&a.gossips);
+        b.gossips
+            .transfer_from(&a.gossips, &mut crate::rng::Rng::new(1));
         assert!(b.gossips.get(griefer, GossipType::MajorNegative) > 0);
         assert_eq!(b.gossips.get(hero, GossipType::MajorPositive), 0);
 

@@ -11,6 +11,7 @@ use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use ferrite_data::entity_props::{self, EntityProps};
 use ferrite_math::Vec3;
+use ferrite_protocol::packets::play::MetaValue;
 
 /// Ticks a mob ignores further hits after being hurt (vanilla `invulnerableTime / 2`).
 pub const HURT_COOLDOWN: u16 = 10;
@@ -1096,6 +1097,22 @@ pub struct MobState {
     pub danger_ticks: u8,
     /// Armadillo: ticks since its `ArmadilloState` last changed (`inStateTicks`).
     pub state_ticks: u16,
+    /// Armadillo: ticks until a rolled-up one may peek (`ArmadilloBallUp.nextPeekTimer`) and
+    /// whether the danger was fresh when that was rolled (`dangerWasAround`).
+    pub peek_time: u16,
+    pub danger_fresh: bool,
+    /// Fox: ticks since the food in its mouth was picked up (`Fox.ticksSinceEaten`).
+    pub since_eaten: u16,
+    /// Creaking: ticks left of shrugging off a hit (`invulnerabilityAnimationRemainingTicks`).
+    pub shrug_ticks: u8,
+    /// Warden: its anger, senses and what it is doing.
+    pub warden: crate::warden::Mind,
+    /// Villager: the courtship before a birth.
+    pub courting: Option<crate::villager::Courting>,
+    /// Ticks until the next arrow and the next stinger fall out of the body
+    /// (`LivingEntity.removeArrowTime`, `removeStingerTime`).
+    pub arrow_time: u16,
+    pub stinger_time: u16,
     /// Armadillo: ticks until the next shed scute (`Armadillo.scuteTime`); 0 until first rolled.
     pub scute_time: i32,
     /// Spear charge/retreat state (vanilla `SpearUseGoal`).
@@ -1212,6 +1229,13 @@ pub struct MobState {
     pub special_cooldown: u16,
     /// Active phase tick counter for multi-tick special goals (goat ram, fox crouch, frog tongue).
     pub special_timer: u16,
+    /// Squids: how far through the stroke the tentacles are (`Squid.tentacleMovement`).
+    pub tentacle: f32,
+    /// Squids: radians a tick (`Squid.tentacleSpeed`); zero until the first tick.
+    pub tentacle_speed: f32,
+    /// Wolves: wet since the last shake (`Wolf.isWet`), and ticks left of the running shake.
+    pub wet: bool,
+    pub shake_ticks: u8,
     /// Evoker next-cast countdowns, indexed summon / fangs / wololo (`nextAttackTickCount`).
     pub spell_next: [u16; 3],
     /// Evoker cast warm-up left before the spell fires (`SpellcasterUseSpellGoal.attackWarmupDelay`).
@@ -1333,6 +1357,15 @@ pub struct MobState {
     pub time_in_overworld: u16,
     /// Whether this piglin is immune to Overworld zombification (`AbstractPiglin.DATA_IMMUNE_TO_ZOMBIFICATION`).
     pub immune_to_zombification: bool,
+    /// Ticks since the last idle call (`Mob.ambientSoundTime`); negative right after one.
+    pub ambient_time: i32,
+    /// `Entity.moveDist` and `Entity.nextStep`: the distance walked and where the next step sounds.
+    pub step_distance: f32,
+    pub next_step: f32,
+    /// An idle look: ticks left and the yaw looked at, `None` for the nearest player
+    /// (`RandomLookAroundGoal`, `LookAtPlayerGoal`).
+    pub look_time: u8,
+    pub look_yaw: Option<f32>,
 }
 
 impl MobState {
@@ -1389,9 +1422,21 @@ impl MobState {
             ticks_without_nectar: 0,
             special_cooldown: 0,
             special_timer: 0,
+            tentacle: 0.0,
+            tentacle_speed: 0.0,
+            wet: false,
+            shake_ticks: 0,
             scute_time: 0,
             danger_ticks: 0,
             state_ticks: 0,
+            peek_time: 0,
+            danger_fresh: false,
+            since_eaten: 0,
+            shrug_ticks: 0,
+            warden: crate::warden::Mind::default(),
+            courting: None,
+            arrow_time: 0,
+            stinger_time: 0,
             spell_next: [0; 3],
             spell_warmup: 0,
             spell_hold: 0,
@@ -1528,6 +1573,11 @@ impl MobState {
             dancing: false,
             sound_variant: None,
             time_in_overworld: 0,
+            ambient_time: 0,
+            step_distance: 0.0,
+            next_step: 1.0,
+            look_time: 0,
+            look_yaw: None,
             immune_to_zombification: false,
         }
     }
@@ -2508,6 +2558,12 @@ pub fn hurt_with(
     if state.is_dead() {
         return None;
     }
+    if store
+        .flags(key)
+        .is_some_and(|f| f.has(Flags::INVULNERABLE))
+    {
+        return Some(Hurt::Immune);
+    }
     // `Armadillo.hurtServer`: a scared (rolled-up) armadillo takes `(amount - 1) / 2` of a hit
     // before the usual hurt rules run.
     let amount = if state.kind == MobKind::Armadillo && rolled_up(store, key) {
@@ -2521,9 +2577,20 @@ pub fn hurt_with(
     if state.kind == MobKind::Wither && state.special_timer > 0 {
         return Some(Hurt::Immune);
     }
-    // Vanilla `Creaking.hurtServer`: a Creaking is invulnerable to normal melee/projectile hits;
-    // only armor-bypassing damage (void, `/kill`, Creaking Heart destruction) can damage it.
-    if state.kind == MobKind::Creaking && !bypass_armor {
+    // `Creaking.hurtServer`: one that a creaking heart keeps shrugs everything off but `/kill`.
+    // An attack makes it flinch; one without a heart is hurt like any other mob.
+    if state.kind == MobKind::Creaking && state.home_heart.is_some() && amount < f32::MAX {
+        if state.shrug_ticks == 0 && source.is_some() {
+            if let Some(mob) = state_mut(store, key) {
+                mob.shrug_ticks = crate::creaking::SHRUG_TICKS;
+            }
+            store.push_status(key, 66);
+            push_cry(store, key, &state, false);
+        }
+        return Some(Hurt::Immune);
+    }
+    // `Warden.isInvulnerableTo`.
+    if state.kind == MobKind::Warden && state.warden.underground() && amount < f32::MAX {
         return Some(Hurt::Immune);
     }
     // `LivingEntity.hurtServer`: while the invulnerability window is still above half
@@ -2676,16 +2743,11 @@ pub fn hurt_with(
         mob.panic_target = None;
     }
     // `LivingEntity.hurtServer`: a lethal hit plays the death sound, a full hit the hurt sound.
-    if (full_hit || health <= 0.0)
-        && let Some(pos) = store.pos(key)
-    {
-        let baby = state.age < 0;
-        store.push_mob_sound(crate::store::MobSound {
-            pos,
-            kind: state.kind,
-            baby,
-            death: health <= 0.0,
-        });
+    if full_hit {
+        store.push_hurt(key);
+    }
+    if full_hit || health <= 0.0 {
+        push_cry(store, key, &state, health <= 0.0);
     }
     if health <= 0.0 {
         // Vanilla `LivingEntity.die`: the mob stays in the world so the client can play its
@@ -2695,6 +2757,39 @@ pub fn hurt_with(
     } else {
         Some(Hurt::Survived { health })
     }
+}
+
+/// Queues `getHurtSound` or `getDeathSound` unless the mob is silent.
+fn push_cry(store: &mut EntityStore, key: EntityKey, state: &MobState, death: bool) {
+    if store.flags(key).is_some_and(|f| f.has(Flags::SILENT)) {
+        return;
+    }
+    let Some(pos) = store.pos(key) else {
+        return;
+    };
+    store.push_mob_sound(crate::store::MobSound {
+        own: crate::voice::own(state, if death { "death" } else { "hurt" }),
+        pos,
+        kind: state.kind,
+        baby: state.age < 0,
+        death,
+        cube_size: state.cube_size,
+    });
+}
+
+/// `Mob.doHurtTarget` on another mob: the hit, the arm swing and the attack sound.
+pub fn bite(
+    store: &mut EntityStore,
+    attacker: EntityKey,
+    victim: EntityKey,
+    amount: f32,
+    from: Vec3,
+) -> Option<Hurt> {
+    let hurt = hurt(store, victim, amount, Some(from));
+    if hurt.is_some() {
+        store.push_bite(attacker, victim);
+    }
+    hurt
 }
 
 /// Vanilla `Armadillo.isScared`: the synched armadillo state is anything but idle.
@@ -2806,7 +2901,9 @@ pub fn add_effect(
         return None;
     }
     let effective = invert_instant_for_undead(mob_kind, instance);
-    let events = store.data_mut(key)?.effects.add(effective);
+    let data = store.data_mut(key)?;
+    let events = data.effects.add(effective);
+    data.effects.show(&mut data.metadata);
     apply_effect_events(store, key, events);
     if kind.is_instant() {
         return None;
@@ -2849,6 +2946,9 @@ pub fn tick_effects(
         return Vec::new();
     }
     let ticks = data.effects.tick();
+    if !ticks.expired.is_empty() {
+        data.effects.show(&mut data.metadata);
+    }
     apply_effect_events(store, key, ticks.events);
     ticks.expired
 }
@@ -3131,6 +3231,7 @@ pub fn convert_submerged_zombie(store: &mut EntityStore, key: EntityKey) -> Opti
 pub fn credit(store: &mut EntityStore, key: EntityKey, player: uuid::Uuid) {
     if let Some(mob) = state_mut(store, key) {
         mob.last_killer = Some(player);
+        store.push_credit(key, player);
     }
 }
 
@@ -3180,7 +3281,18 @@ pub fn tick_death(store: &mut EntityStore, key: EntityKey) -> bool {
         return false;
     };
     mob.death_time = mob.death_time.saturating_add(1);
-    mob.death_time >= DEATH_TICKS
+    let time = mob.death_time;
+    let bound = mob.kind == MobKind::Creaking && mob.home_heart.is_some();
+    // `Creaking.tickDeath`: one whose heart was broken twitches longer; the region then lets it
+    // crumble (`tearDown`).
+    if bound
+        && let Some(MetaValue::Boolean(true)) = store
+            .data(key)
+            .and_then(|d| d.metadata.get(crate::metadata::creaking::IS_TEARING_DOWN))
+    {
+        return time > crate::creaking::TEAR_DOWN_TICKS + 1;
+    }
+    time >= DEATH_TICKS
 }
 
 /// Vanilla `LivingEntity.knockback`: 0.4 blocks/tick away from the attacker, plus 0.4 upward
@@ -3310,6 +3422,19 @@ pub fn apply_fall_damage_scaled(
     hurt(store, key, damage, None)
 }
 
+/// One tick of `LivingEntity.removeArrowTime`: returns how many are left when one falls out.
+pub fn shed_stuck(stuck: Option<&MetaValue>, time: &mut u16) -> Option<i32> {
+    let count = match stuck {
+        Some(MetaValue::Int(count)) if *count > 0 => *count,
+        _ => return None,
+    };
+    if *time == 0 {
+        *time = (20 * (30 - count)).max(1) as u16;
+    }
+    *time -= 1;
+    (*time == 0).then_some(count - 1)
+}
+
 /// Advances the per-mob clocks: `tickCount`, the hurt cooldown and the no-action timer.
 pub fn tick_clock(store: &mut EntityStore, key: EntityKey) {
     let Some(data) = store.data_mut(key) else {
@@ -3320,6 +3445,17 @@ pub fn tick_clock(store: &mut EntityStore, key: EntityKey) {
     if let Some(mob) = &mut data.mob {
         mob.hurt_time = mob.hurt_time.saturating_sub(1);
         mob.no_action_time = mob.no_action_time.saturating_add(1);
+        mob.shrug_ticks = mob.shrug_ticks.saturating_sub(1);
+        // `LivingEntity.tick`: arrows and stingers fall out one by one, the more the sooner.
+        use crate::metadata::living::{ARROW_COUNT, STINGER_COUNT};
+        for (index, time) in [
+            (ARROW_COUNT, &mut mob.arrow_time),
+            (STINGER_COUNT, &mut mob.stinger_time),
+        ] {
+            if let Some(left) = shed_stuck(data.metadata.get(index), time) {
+                data.metadata.set(index, MetaValue::Int(left));
+            }
+        }
         if mob.fire > 0 {
             mob.fire -= 1;
             burn = mob.fire % 20 == 0;

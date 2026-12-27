@@ -177,6 +177,8 @@ impl Default for WorldBorderState {
 /// leaves, and each other.
 #[derive(Debug, Clone)]
 pub struct GameState {
+    /// The online operators, who hear about each other's commands.
+    pub admins: super::op_feed::Admins,
     pub default_gamemode: i32,
     pub difficulty: i32,
     /// Ticks of the overworld clock (`/time set` and `/time add`).
@@ -197,7 +199,11 @@ pub struct GameState {
     /// Remaining clear-weather ticks, or the active weather timer exposed to callers.
     pub weather_duration: i32,
     /// The weather the clients were last told about.
-    pub weather_sent: Option<Weather>,
+    /// How hard it rains and thunders (`Level.rainLevel`), moving by 0.01 a tick, and the levels
+    /// and rain state clients were last told.
+    pub rain_level: f32,
+    pub thunder_level: f32,
+    pub weather_sent: (f32, f32, bool),
     /// The `advance_weather` game rule, set by the world loop each tick.
     pub advance_weather: bool,
     /// State of the weather's random sequence.
@@ -242,6 +248,7 @@ pub struct GameState {
 impl GameState {
     pub fn new(default_gamemode: i32, seed: i64, max_players: i32) -> Self {
         Self {
+            admins: Default::default(),
             default_gamemode,
             difficulty: 2,
             clock_time: 0,
@@ -254,7 +261,9 @@ impl GameState {
             rain_duration: 0,
             thunder_duration: 0,
             weather_duration: 6_000,
-            weather_sent: None,
+            rain_level: 0.0,
+            thunder_level: 0.0,
+            weather_sent: (0.0, 0.0, false),
             advance_weather: true,
             weather_rng: (seed as u64) ^ 0x5DEE_CE66_D1CE_4E5B | 1,
             seed,
@@ -456,15 +465,28 @@ impl GameState {
         idle
     }
 
-    /// Starts the next weather phase in the ordinary weather cycle.
-    fn advance_weather(&mut self) {
-        // xorshift64: a seeded random sequence, so each world gets its own weather.
+    fn draw_weather_duration(&mut self, kind: Weather) -> i32 {
+        let r = self.next_weather_random();
+        match kind {
+            Weather::Clear => 12_000 + r % 168_001,
+            Weather::Rain => 12_000 + r % 12_001,
+            Weather::Thunder => 3_600 + r % 12_001,
+        }
+    }
+
+    /// xorshift64: a seeded random sequence, so each world gets its own weather.
+    fn next_weather_random(&mut self) -> i32 {
         let mut x = self.weather_rng;
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
         self.weather_rng = x;
-        let r = ((x >> 33) & 0x7fff_ffff) as i32;
+        ((x >> 33) & 0x7fff_ffff) as i32
+    }
+
+    /// Starts the next weather phase in the ordinary weather cycle.
+    fn advance_weather(&mut self) {
+        let r = self.next_weather_random();
         match self.weather {
             Weather::Clear => {
                 self.weather = Weather::Rain;
@@ -485,6 +507,12 @@ impl GameState {
                 self.weather_duration = 12_000 + r % 168_000;
             }
         }
+    }
+
+    /// `ServerLevel.resetWeatherCycle`: clear skies for a new random while.
+    pub fn reset_weather(&mut self) {
+        self.weather = Weather::Thunder;
+        self.advance_weather();
     }
 
     /// The time and weather as vanilla's `level.dat` stores them.
@@ -519,21 +547,49 @@ impl GameState {
             self.thunder_duration = 0;
             self.weather_duration = clock.clear_weather_time.max(0);
         }
-        self.weather_sent = None;
+        // `ServerLevel.prepareWeather`: a world saved in the rain starts at full strength.
+        self.rain_level = if self.weather == Weather::Clear {
+            0.0
+        } else {
+            1.0
+        };
+        self.thunder_level = if self.weather == Weather::Thunder {
+            1.0
+        } else {
+            0.0
+        };
+        self.weather_sent = (self.rain_level, self.thunder_level, self.rain_level > 0.2);
     }
 
-    /// The `game_event` packets (event, value) that tell clients the weather, when it changed
-    /// since the last call or `force` asks for a refresh (joiners and new dimensions).
-    pub fn weather_events(&mut self, force: bool) -> Vec<(u8, f32)> {
-        if self.weather_sent == Some(self.weather) && !force {
-            return Vec::new();
+    /// The `game_event` packets (event, value) for what changed in the weather since the last
+    /// call (`ServerLevel.advanceWeatherCycle`): 1 and 2 begin and end the rain, 7 is the rain
+    /// level, 8 the thunder level.
+    pub fn weather_events(&mut self) -> Vec<(u8, f32)> {
+        let (rain, thunder, raining) = self.weather_sent;
+        let mut events = Vec::new();
+        if rain != self.rain_level {
+            events.push((7, self.rain_level));
         }
-        self.weather_sent = Some(self.weather);
-        // Events 1/2 begin/end raining, 7 the rain level, 8 the thunder level.
-        match self.weather {
-            Weather::Clear => vec![(2, 0.0), (7, 0.0), (8, 0.0)],
-            Weather::Rain => vec![(1, 0.0), (7, 1.0), (8, 0.0)],
-            Weather::Thunder => vec![(1, 0.0), (7, 1.0), (8, 1.0)],
+        if thunder != self.thunder_level {
+            events.push((8, self.thunder_level));
+        }
+        // `Level.isRaining`.
+        let rains = self.rain_level > 0.2;
+        if rains != raining {
+            events.push((if rains { 1 } else { 2 }, 0.0));
+            events.push((7, self.rain_level));
+            events.push((8, self.thunder_level));
+        }
+        self.weather_sent = (self.rain_level, self.thunder_level, rains);
+        events
+    }
+
+    /// `PlayerList.sendLevelInfo`: the weather for a player who just came to the overworld.
+    pub fn join_weather(&self) -> Vec<(u8, f32)> {
+        if self.rain_level > 0.2 {
+            vec![(1, 0.0), (7, self.rain_level), (8, self.thunder_level)]
+        } else {
+            Vec::new()
         }
     }
 
@@ -542,6 +598,7 @@ impl GameState {
     /// that are due this tick, once per function.
     pub fn tick(&mut self, advance_time: bool) -> Vec<String> {
         self.game_time += 1;
+        let step = |level: f32, on: bool| (level + if on { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
         if self.advance_weather {
             match self.weather {
                 Weather::Clear => {
@@ -574,6 +631,8 @@ impl GameState {
                 }
             }
         }
+        self.rain_level = step(self.rain_level, self.weather != Weather::Clear);
+        self.thunder_level = step(self.thunder_level, self.weather == Weather::Thunder);
         if advance_time {
             if !self.clock_paused {
                 self.clock_frac += f64::from(self.clock_rate);
@@ -628,12 +687,7 @@ impl Feedback {
     /// (preserving the English string as fallback when `key` is non-empty).
     pub fn to_plain_text(&self) -> ferrite_protocol::types::PlainText {
         if !self.key.is_empty() {
-            ferrite_protocol::types::PlainText::translatable(
-                self.key,
-                &self.args,
-                None,
-                Some(&self.text),
-            )
+            super::localize::component(self.key, &self.args, &self.text)
         } else {
             ferrite_protocol::types::PlainText(self.text.clone())
         }
@@ -656,7 +710,8 @@ pub fn load_lang(reports: &std::path::Path) {
     let _ = LANG.set(table);
 }
 
-fn translate(key: &str) -> Option<&'static str> {
+/// The English language file, when the vanilla reports are there.
+pub(super) fn lang() -> Option<&'static HashMap<String, String>> {
     #[cfg(test)]
     if LANG.get().is_none() {
         // Unit tests see the same vanilla strings the server installs at startup.
@@ -665,7 +720,11 @@ fn translate(key: &str) -> Option<&'static str> {
                 .join("../../vanilla/26.3/generated/reports"),
         );
     }
-    LANG.get()?.get(key).map(String::as_str)
+    LANG.get()
+}
+
+pub(super) fn translate(key: &str) -> Option<&'static str> {
+    lang()?.get(key).map(String::as_str)
 }
 
 fn english(key: &str) -> &'static str {
@@ -684,34 +743,34 @@ fn english(key: &str) -> &'static str {
         "commands.weather.set.thunder" => "Set the weather to rain and thunder",
         "commands.seed.success" => "Seed: %s",
         "commands.list.players" => "There are %s of a max of %s players online: %s",
-        "commands.locate.biome.success" => "The nearest %s is at [%s, %s, %s]",
-        "commands.locate.biome.not_found" => "Could not find a valid biome in the vicinity",
-        "commands.locate.poi.not_found" => {
-            "Could not find a valid point of interest in the vicinity"
+        "commands.locate.biome.success" => "The nearest %s is at %s (%s blocks away)",
+        "commands.locate.biome.not_found" => {
+            "Could not find a biome of type \"%s\" within a reasonable distance"
         }
-        "commands.locate.structure.not_found" => "Could not find a valid structure in the vicinity",
+        "commands.locate.poi.not_found" => {
+            "Could not find a point of interest of type \"%s\" within a reasonable distance"
+        }
+        "commands.locate.structure.not_found" => "Could not find a structure of type \"%s\" nearby",
         "commands.reload.success" => "Reloading!",
-        "commands.reload.failure" => "Failed to reload: %s",
+        "commands.reload.failure" => "Reload failed; keeping old data",
         "commands.datapack.unknown" => "Unknown data pack '%s'",
-        "commands.datapack.list.enabled.success" => "There are %s data packs enabled: %s",
+        "commands.datapack.list.enabled.success" => "There are %s data pack(s) enabled: %s",
         "commands.datapack.list.enabled.none" => "There are no data packs enabled",
-        "commands.datapack.list.available.success" => "There are %s data packs available: %s",
+        "commands.datapack.list.available.success" => "There are %s data pack(s) available: %s",
         "commands.datapack.enable.success" => "Enabled data pack '%s'",
         "commands.datapack.disable.success" => "Disabled data pack '%s'",
-        "commands.datapack.enable.failed" => "Data pack '%s' is already enabled",
-        "commands.datapack.disable.failed" => "Data pack '%s' is already disabled",
-        "commands.help.header" => "--- Showing help page %s of %s (/help <page>) ---",
-        "commands.help.command" => "%s",
-        "commands.help.usage" => "Usage: %s",
+        "commands.datapack.enable.failed" => "Pack '%s' is already enabled!",
+        "commands.datapack.disable.failed" => "Pack '%s' is not enabled!",
+        "commands.help.usage" => "%s",
         "commands.failed.help" => "Unknown command, please try to use /help",
         "commands.schedule.created.function" => {
-            "%s has been scheduled to run in %s tick(s) at gametime %s"
+            "Scheduled function '%s' in %s tick(s) at gametime %s"
         }
-        "commands.schedule.cleared.success" => "Removed %s scheduled function(s) for %s",
-        "commands.schedule.cleared.failure" => "There were no schedules for %s",
-        "commands.schedule.same_tick" => "Can't schedule for the current tick",
-        "commands.trigger.add.success" => "Added %s to %s",
-        "commands.trigger.set.success" => "Set %s to %s",
+        "commands.schedule.cleared.success" => "Removed %s schedule(s) with ID %s",
+        "commands.schedule.cleared.failure" => "No schedules with ID %s",
+        "commands.schedule.same_tick" => "Can't schedule for current tick",
+        "commands.trigger.add.success" => "Triggered %s (added %s to value)",
+        "commands.trigger.set.success" => "Triggered %s (set value to %s)",
         "commands.trigger.disabled" => "Trigger %s is not enabled",
         "commands.trigger.invalid_objective" => "Objective %s not found",
         "chat.type.announcement" => "[%s] %s",
@@ -720,7 +779,7 @@ fn english(key: &str) -> &'static str {
     }
 }
 
-fn render(template: &str, args: &[String]) -> String {
+pub(super) fn render(template: &str, args: &[String]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut next = 0;
     let mut chars = template.chars().peekable();
@@ -1686,7 +1745,7 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
     if let Some(kind) = MobKind::from_name(name) {
         let only_no_ai_or_silent = parsed_nbt
             .as_ref()
-            .is_none_or(|c| c.keys().all(|k| matches!(k.as_str(), "NoAI" | "Silent")));
+            .is_none_or(|c| c.keys().all(|k| k == "NoAI"));
         if only_no_ai_or_silent && ctx.source().dimension == super::Dimension::Overworld {
             let no_ai = parsed_nbt
                 .as_ref()
@@ -2080,17 +2139,20 @@ fn set_weather(ctx: &CommandContext<Source>, kind: Weather) -> Result<i32, Comma
     {
         let mut state = source.state.lock().unwrap();
         state.weather = kind;
+        // Without a duration vanilla draws one: `RAIN_DELAY`, `RAIN_DURATION`, `THUNDER_DURATION`.
+        let drawn = state.draw_weather_duration(kind);
         match kind {
             Weather::Clear => {
                 state.rain_duration = 0;
                 state.thunder_duration = 0;
+                state.weather_duration = drawn;
             }
             Weather::Rain => {
-                state.rain_duration = duration.unwrap_or(state.weather_duration).max(1);
+                state.rain_duration = duration.unwrap_or(drawn).max(1);
                 state.thunder_duration = 0;
             }
             Weather::Thunder => {
-                let duration = duration.unwrap_or(state.weather_duration).max(1);
+                let duration = duration.unwrap_or(drawn).max(1);
                 state.rain_duration = duration;
                 state.thunder_duration = duration;
             }
@@ -2114,7 +2176,7 @@ fn seed(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         source,
         Action::Feedback(Feedback::new(
             "commands.seed.success",
-            vec![seed.to_string()],
+            vec![format!("[{seed}]")],
         )),
     )?;
     Ok(seed as i32)
@@ -2380,9 +2442,11 @@ fn give_action(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let components = parse_item_components(raw)?;
     let count = ctx.integer("count").unwrap_or(1);
     let max = ferrite_item::item_defaults(item).map_or(64, |defaults| defaults.max_stack_size);
-    if count > max {
+    // Vanilla `GiveCommand.MAX_ALLOWED_ITEMSTACKS`: a hundred full stacks.
+    let limit = max.saturating_mul(100);
+    if count > limit {
         return Err(CommandError::failed(format!(
-            "Can't give more than {max} of {}",
+            "Can't give more than {limit} of [{}]",
             item_display(item)
         )));
     }
@@ -3387,7 +3451,12 @@ mod tests {
             );
         }
         let (result, _) = run("item replace entity @s hotbar.0 with minecraft:stone 99", 2);
-        assert!(result.unwrap_err().to_string().contains("Can't give"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("can only stack up to 64")
+        );
     }
 
     #[test]
@@ -3518,7 +3587,7 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
         assert!(actions.iter().any(|action| matches!(
             action,
-            Action::Feedback(feedback) if feedback.key == "commands.help.command"
+            Action::Feedback(feedback) if feedback.key == "commands.help.usage"
         )));
 
         let (result, actions) = run("help list", 0);
@@ -4571,7 +4640,7 @@ mod tests {
         assert_eq!(tree.execute("seed", console).unwrap(), 12345);
         let feedback = next_feedback(&mut received);
         assert_eq!(feedback.key, "commands.seed.success");
-        assert_eq!(feedback.text, "Seed: 12345");
+        assert_eq!(feedback.text, "Seed: [12345]");
 
         let (guest, _) = player_source(0, None, state);
         assert!(tree.execute("seed", guest).is_err());
@@ -4787,7 +4856,7 @@ mod tests {
             }
         );
         assert_eq!(
-            only("summon minecraft:cow 1 64 1 {Silent:1b}", 2),
+            only("summon minecraft:cow 1 64 1 {}", 2),
             Action::Summon {
                 kind: MobKind::Cow,
                 pos: [1.5, 64.0, 1.5],
@@ -4966,12 +5035,12 @@ mod tests {
             Action::Give { targets, count: 1, .. } if targets == vec![Uuid::from_u128(1)]
         ));
         assert!(
-            tree.execute("give @s diamond_sword 2", source.clone())
+            tree.execute("give @s diamond_sword 101", source.clone())
                 .unwrap_err()
                 .to_string()
-                .contains("Can't give more than 1 of Diamond Sword")
+                .contains("Can't give more than 100 of [Diamond Sword]")
         );
-        assert!(tree.execute("give @s stone 65", source.clone()).is_err());
+        assert!(tree.execute("give @s stone 6401", source.clone()).is_err());
         assert_eq!(
             tree.execute("give @s not_an_item", source.clone())
                 .unwrap_err()
@@ -5065,11 +5134,7 @@ mod tests {
     #[test]
     fn the_weather_cycle_moves_on_and_clients_are_told_once() {
         let mut state = GameState::new(0, 0, 10);
-        assert_eq!(
-            state.weather_events(false),
-            vec![(2, 0.0), (7, 0.0), (8, 0.0)]
-        );
-        assert!(state.weather_events(false).is_empty());
+        assert!(state.weather_events().is_empty());
         state.weather_duration = 2;
         state.advance_weather = false;
         state.tick(false);
@@ -5081,12 +5146,24 @@ mod tests {
         state.tick(false);
         assert_eq!(state.weather, Weather::Rain, "clear weather turns to rain");
         assert!(state.weather_duration >= 12_000);
-        assert_eq!(
-            state.weather_events(false),
-            vec![(1, 0.0), (7, 1.0), (8, 0.0)]
-        );
-        assert!(state.weather_events(false).is_empty());
-        assert_eq!(state.weather_events(true).len(), 3, "a refresh repeats it");
+        // The rain builds up over 100 ticks and counts as rain above a fifth.
+        assert_eq!(state.weather_events(), vec![(7, 0.01)]);
+        assert!(state.weather_events().is_empty());
+        assert!(state.join_weather().is_empty());
+        for _ in 0..18 {
+            state.tick(false);
+            assert_eq!(state.weather_events().len(), 1);
+        }
+        for _ in 0..2 {
+            state.tick(false);
+        }
+        assert!(state.join_weather().contains(&(1, 0.0)));
+        state.weather_events();
+        for _ in 0..100 {
+            state.tick(false);
+        }
+        assert_eq!(state.weather_events(), vec![(7, 1.0)]);
+        assert_eq!(state.join_weather(), vec![(1, 0.0), (7, 1.0), (8, 0.0)]);
     }
 
     #[test]
@@ -5101,10 +5178,8 @@ mod tests {
         assert_eq!(state.weather, Weather::Rain);
         assert_eq!(state.rain_duration, 2);
         assert_eq!(state.thunder_duration, 0);
-        assert_eq!(
-            state.weather_events(false),
-            vec![(1, 0.0), (7, 1.0), (8, 0.0)]
-        );
+        assert_eq!(state.thunder_level, 0.0);
+        assert!(state.rain_level > 0.0);
     }
 }
 

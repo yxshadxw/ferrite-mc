@@ -155,18 +155,23 @@ pub fn interact(
     current_state: u16,
     held: &ItemStack,
     creative: bool,
+    slot: usize,
 ) -> Option<BookshelfAction> {
     let mut data = load(source, pos);
     let (extracted, consumed_held) =
         if !held.is_empty() && held.name().is_some_and(is_bookshelf_book) {
-            let slot = data.items.iter().position(ItemStack::is_empty)?;
+            if !data.items.get(slot)?.is_empty() {
+                return None;
+            }
             let mut single = held.clone();
             single.count = 1;
             data.items[slot] = single;
             data.last_interacted_slot = slot as i32;
             (None, !creative)
         } else if held.is_empty() {
-            let slot = data.items.iter().rposition(|s| !s.is_empty())?;
+            if data.items.get(slot)?.is_empty() {
+                return None;
+            }
             let book = std::mem::replace(&mut data.items[slot], ItemStack::empty());
             data.last_interacted_slot = slot as i32;
             (Some(book), false)
@@ -212,7 +217,8 @@ mod tests {
         assert_eq!(load(&source, pos).comparator_signal(), 0);
 
         let book = ItemStack::from_name("minecraft:book").unwrap();
-        let insert = interact(&source, pos, base, &book, false).expect("book inserts into slot 0");
+        let insert =
+            interact(&source, pos, base, &book, false, 0).expect("book inserts into slot 0");
         assert!(insert.consumed_held);
         assert!(insert.extracted.is_none());
         assert_eq!(
@@ -226,7 +232,7 @@ mod tests {
         assert_eq!(load(&source, pos).comparator_signal(), 1);
 
         let enchanted = ItemStack::from_name("minecraft:enchanted_book").unwrap();
-        let insert2 = interact(&source, pos, insert.new_state, &enchanted, true)
+        let insert2 = interact(&source, pos, insert.new_state, &enchanted, true, 1)
             .expect("second book inserts into slot 1");
         assert!(!insert2.consumed_held, "creative does not consume book");
         assert_eq!(
@@ -235,8 +241,15 @@ mod tests {
         );
         assert_eq!(load(&source, pos).comparator_signal(), 2);
 
-        let take = interact(&source, pos, insert2.new_state, &ItemStack::empty(), false)
-            .expect("empty hand extracts last book");
+        let take = interact(
+            &source,
+            pos,
+            insert2.new_state,
+            &ItemStack::empty(),
+            false,
+            1,
+        )
+        .expect("empty hand extracts last book");
         assert_eq!(
             take.extracted.as_ref().and_then(ItemStack::name),
             Some("minecraft:enchanted_book")

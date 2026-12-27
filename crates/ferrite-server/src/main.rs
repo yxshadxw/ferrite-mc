@@ -1304,34 +1304,11 @@ async fn run_server(
             }
         }
     };
-    // Vanilla terrain chooses a dry spawn above the generated surface; the flat world keeps the
-    // fixed `[0, 65, 0]` the existing tests rely on.
-    fn find_overworld_spawn(source: &game::AnvilChunkSource) -> [i32; 3] {
-        let sea_level = game::Dimension::Overworld.sea_level();
-        let origin_y = source.spawn_height(0, 0).unwrap_or(100);
-        if origin_y >= sea_level {
-            return [0, origin_y, 0];
-        }
-        for radius in (4..=64).step_by(4) {
-            for dx in [-radius, 0, radius] {
-                for dz in [-radius, 0, radius] {
-                    if dx == 0 && dz == 0 {
-                        continue;
-                    }
-                    if let Some(y) = source.spawn_height(dx, dz)
-                        && y >= sea_level
-                    {
-                        return [dx, y, dz];
-                    }
-                }
-            }
-        }
-        [0, origin_y, 0]
-    }
+    // A new world looks for dry land like vanilla; the flat world keeps its fixed spawn.
     let spawn = if source.is_flat() || has_saved_spawn {
         spawn
     } else {
-        find_overworld_spawn(&source)
+        source.initial_spawn().unwrap_or(spawn)
     };
     if let Some(path) = &startup_dirs.world {
         // The vanilla save format puts the world spawn in `level.dat`. Write it once for a new

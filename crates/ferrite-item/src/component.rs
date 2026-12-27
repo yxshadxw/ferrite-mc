@@ -543,6 +543,13 @@ impl PotionContents {
     }
 
     fn from_tag(tag: &Tag) -> Option<Self> {
+        // `PotionContents.CODEC` also takes the bare potion id.
+        if let Tag::String(potion) = tag {
+            return Some(Self {
+                potion: Some(potion.clone()),
+                ..Self::default()
+            });
+        }
         let Tag::Compound(fields) = tag else {
             return None;
         };

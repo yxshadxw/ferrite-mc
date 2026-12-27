@@ -567,7 +567,367 @@ pub fn can_survive(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
     if name == "frogspawn" {
         return frogspawn_survives(world, pos);
     }
-    true
+    if drops_with_support(name) || name == "lever" {
+        // Daylight is not known here: a mushroom counts as shaded.
+        return generated_survives(name, state, pos, world, false);
+    }
+    held_survives(name, state, pos, world)
+}
+
+/// `canSurvive` of the blocks nothing but a player, a command or a neighbour can cut loose.
+fn held_survives(name: &str, state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
+    let at = |side| neighbor(world, pos, side);
+    let below = || at(Direction::Down);
+    let below_in = |tag: &str| {
+        below().is_none_or(|state| block_name(state).is_some_and(|below| tagged(tag, below)))
+    };
+    let named = |side, wanted: &[&str]| {
+        at(side)
+            .and_then(block_name)
+            .is_some_and(|found| wanted.contains(&found))
+    };
+    match name {
+        "cake" => below().is_none_or(is_solid),
+        _ if name.ends_with("candle_cake") => below().is_none_or(is_solid),
+        "repeater" | "comparator" => below().is_none_or(supports_rigid),
+        "amethyst_cluster"
+        | "large_amethyst_bud"
+        | "medium_amethyst_bud"
+        | "small_amethyst_bud" => property(state, "facing")
+            .and_then(direction_of)
+            .is_none_or(|facing| face_sturdy(world, pos, facing.opposite())),
+        _ if name.contains("coral") && !name.ends_with("_block") => {
+            if name.ends_with("wall_fan") {
+                wall_support(world, pos, state)
+            } else {
+                face_sturdy(world, pos, Direction::Down)
+            }
+        }
+        // `SeaPickleBlock.mayPlaceOn`: anything with a top.
+        "sea_pickle" => below().is_none_or(|below| {
+            sturdy(below, Direction::Up)
+                || collision_covers(below, Direction::Up, |x, z| inner(x) && inner(z))
+        }),
+        "shelf_mushroom" | "tripwire_hook" => wall_support(world, pos, state),
+        "nether_wart" => below_in("supports_nether_wart"),
+        "red_shrub" => vegetation_ground(world, pos),
+        "attached_melon_stem" | "melon_stem" => below_in("supports_melon_stem"),
+        "attached_pumpkin_stem" | "pumpkin_stem" => below_in("supports_pumpkin_stem"),
+        "bamboo" | "bamboo_sapling" => below_in("supports_bamboo"),
+        "cactus" => {
+            let crowded = SIDES.into_iter().any(|side| {
+                at(side).is_some_and(|state| {
+                    is_solid(state)
+                        || block_props::get(state).fluid.is_some_and(|(kind, ..)| {
+                            matches!(
+                                kind,
+                                block_props::FluidKind::Lava | block_props::FluidKind::FlowingLava
+                            )
+                        })
+                })
+            });
+            !crowded
+                && (named(Direction::Down, &["cactus"]) || below_in("supports_cactus"))
+                && !named(Direction::Up, &["water", "lava"])
+        }
+        "cactus_flower" => {
+            below_in("support_override_cactus_flower")
+                || centre_support(world, pos, Direction::Down)
+        }
+        "sugar_cane" => {
+            named(Direction::Down, &["sugar_cane"])
+                || below_in("supports_sugar_cane")
+                    && below().is_none_or(|_| {
+                        let ground = [pos[0], pos[1] - 1, pos[2]];
+                        SIDES.into_iter().any(|side| {
+                            neighbor(world, ground, side).is_none_or(|state| {
+                                block_props::get(state).fluid.is_some_and(|(kind, ..)| {
+                                    matches!(
+                                        kind,
+                                        block_props::FluidKind::Water
+                                            | block_props::FluidKind::FlowingWater
+                                    )
+                                }) || block_name(state).is_some_and(|name| {
+                                    tagged("supports_sugar_cane_adjacently", name)
+                                })
+                            })
+                        })
+                    })
+        }
+        "big_dripleaf" => {
+            named(Direction::Down, &["big_dripleaf", "big_dripleaf_stem"])
+                || below_in("supports_big_dripleaf")
+        }
+        "big_dripleaf_stem" => {
+            (named(Direction::Down, &["big_dripleaf_stem"]) || below_in("supports_big_dripleaf"))
+                && at(Direction::Up).is_none_or(|above| {
+                    matches!(
+                        block_name(above),
+                        Some("big_dripleaf" | "big_dripleaf_stem")
+                    )
+                })
+        }
+        "small_dripleaf" => {
+            if property(state, "half") == Some("upper") {
+                below().is_none_or(|below| {
+                    block_name(below) == Some(name) && property(below, "half") == Some("lower")
+                })
+            } else {
+                below_in("supports_small_dripleaf")
+                    || property(state, "waterlogged") == Some("true")
+                        && vegetation_ground(world, pos)
+            }
+        }
+        "chorus_flower" => {
+            if named(Direction::Down, &["chorus_plant"]) || below_in("supports_chorus_flower") {
+                return true;
+            }
+            if !below().is_none_or(|state| block_props::get(state).is_air) {
+                return false;
+            }
+            let sides: Vec<u16> = SIDES.into_iter().filter_map(at).collect();
+            let plants = sides
+                .iter()
+                .filter(|&&state| block_name(state) == Some("chorus_plant"))
+                .count();
+            let open = sides
+                .iter()
+                .filter(|&&state| block_props::get(state).is_air)
+                .count();
+            plants == 1 && plants + open == sides.len()
+        }
+        "chorus_plant" => {
+            let grows_on = |state: Option<u16>| {
+                state.is_none_or(|state| {
+                    block_name(state)
+                        .is_some_and(|n| n == "chorus_plant" || tagged("supports_chorus_plant", n))
+                })
+            };
+            let solid =
+                |state: Option<u16>| state.is_some_and(|state| !block_props::get(state).is_air);
+            let enclosed = solid(at(Direction::Up)) && solid(below());
+            for side in SIDES {
+                if named(side, &["chorus_plant"]) {
+                    if enclosed {
+                        return false;
+                    }
+                    let (dx, _, dz) = side.step();
+                    if grows_on(world.block(pos[0] + dx, pos[1] - 1, pos[2] + dz)) {
+                        return true;
+                    }
+                }
+            }
+            grows_on(below())
+        }
+        "bell" => match property(state, "attachment") {
+            Some("floor") => face_sturdy(world, pos, Direction::Down),
+            Some("ceiling") => centre_support(world, pos, Direction::Up),
+            _ => property(state, "facing")
+                .and_then(direction_of)
+                .is_none_or(|facing| face_sturdy(world, pos, facing)),
+        },
+        "pale_hanging_moss" => at(Direction::Up).is_none_or(|above| {
+            block_name(above) == Some(name) || full_face(above, Direction::Down)
+        }),
+        "hanging_roots" => face_sturdy(world, pos, Direction::Up),
+        "spore_blossom" => centre_support(world, pos, Direction::Up),
+        "twisting_vines" | "twisting_vines_plant" => {
+            named(Direction::Down, &["twisting_vines", "twisting_vines_plant"])
+                || face_sturdy(world, pos, Direction::Down)
+        }
+        "weeping_vines" | "weeping_vines_plant" => {
+            named(Direction::Up, &["weeping_vines", "weeping_vines_plant"])
+                || face_sturdy(world, pos, Direction::Up)
+        }
+        "cave_vines" | "cave_vines_plant" => {
+            named(Direction::Up, &["cave_vines", "cave_vines_plant"])
+                || face_sturdy(world, pos, Direction::Up)
+        }
+        "kelp" | "kelp_plant" => {
+            named(Direction::Down, &["kelp", "kelp_plant"])
+                || face_sturdy(world, pos, Direction::Down)
+                    && !below()
+                        .and_then(block_name)
+                        .is_some_and(|n| tagged("cannot_support_kelp", n))
+        }
+        _ if name.ends_with("_hanging_sign") && !name.contains("_wall_") => {
+            at(Direction::Up).is_none_or(|above| supports_center(above, Direction::Down))
+        }
+        _ if is_speleothem(name) => property(state, "vertical_direction")
+            .and_then(direction_of)
+            .is_none_or(|tip| {
+                at(tip.opposite()).is_none_or(|behind| {
+                    sturdy(behind, tip)
+                        || ferrite_data::blocks::same_block(behind, state)
+                            && property(behind, "vertical_direction")
+                                == property(state, "vertical_direction")
+                })
+            }),
+        "scaffolding" => scaffolding_distance(pos, world) < 7,
+        _ => true,
+    }
+}
+
+/// `ScaffoldingBlock.getDistance`: how far the nearest ground is along the scaffolding.
+fn scaffolding_distance(pos: [i32; 3], world: &impl BlockWorld) -> u8 {
+    let reach = |state: u16| {
+        (block_name(state) == Some("scaffolding"))
+            .then(|| property(state, "distance")?.parse::<u8>().ok())
+            .flatten()
+    };
+    let Some(below) = neighbor(world, pos, Direction::Down) else {
+        return 0;
+    };
+    let mut distance = match reach(below) {
+        Some(distance) => distance,
+        None if sturdy(below, Direction::Up) => return 0,
+        None => 7,
+    };
+    for side in SIDES {
+        if let Some(beside) = neighbor(world, pos, side).and_then(reach) {
+            distance = distance.min(beside + 1);
+        }
+    }
+    distance
+}
+
+/// `BlockState.updateShape` in a running world: [`generated_shape`] plus the blocks that only
+/// a change around them cuts loose. The result is air when the block breaks.
+fn live_shape(
+    state: u16,
+    toward: Direction,
+    neighbor_state: u16,
+    pos: [i32; 3],
+    world: &impl BlockWorld,
+) -> u16 {
+    const AIR: u16 = 0;
+    let Some(name) = block_name(state) else {
+        return state;
+    };
+    // `RedStoneWireBlock.neighborChanged` asks on every change around it.
+    if name == "redstone_wire" && !can_survive(state, pos, world) {
+        return AIR;
+    }
+    // `MultifaceBlock.updateShape`: one without faces is gone.
+    if is_multiface(name)
+        && !SHAPE_ORDER
+            .iter()
+            .any(|&side| property(state, direction_key(side)) == Some("true"))
+    {
+        return AIR;
+    }
+    // Crops keep their light here, mushrooms their shade.
+    let bright = tagged("crops", name) || name == "pitcher_crop" || name == "torchflower_crop";
+    let shaped = if shape_reacts(state) {
+        generated_shape(state, toward, neighbor_state, pos, world, bright)
+    } else {
+        update_shape(state, toward, neighbor_state, pos, world).unwrap_or(state)
+    };
+    if shaped == AIR || drops_when_updated(name) || tagged("doors", name) {
+        return shaped;
+    }
+    let state = match name {
+        "attached_melon_stem" | "attached_pumpkin_stem" => {
+            // The fruit is gone: the stem stands up again.
+            let (fruit, stem) = if name == "attached_melon_stem" {
+                ("melon", "melon_stem")
+            } else {
+                ("pumpkin", "pumpkin_stem")
+            };
+            if property(state, "facing") == Some(direction_key(toward))
+                && block_name(neighbor_state) != Some(fruit)
+            {
+                ferrite_data::blocks::default_state(stem)
+                    .and_then(|stem| with_property(stem, "age", "7"))
+                    .unwrap_or(state)
+            } else {
+                state
+            }
+        }
+        "big_dripleaf"
+            if toward == Direction::Up && block_name(neighbor_state) == Some("big_dripleaf") =>
+        {
+            ferrite_data::blocks::default_state("big_dripleaf_stem")
+                .and_then(|stem| with_property(stem, "facing", property(state, "facing")?))
+                .and_then(|stem| {
+                    with_property(stem, "waterlogged", property(state, "waterlogged")?)
+                })
+                .unwrap_or(state)
+        }
+        "chorus_plant" => {
+            let joined = block_name(neighbor_state).is_some_and(|n| {
+                matches!(n, "chorus_plant" | "chorus_flower")
+                    || toward == Direction::Down && tagged("supports_chorus_plant", n)
+            });
+            with_property(
+                state,
+                direction_key(toward),
+                if joined { "true" } else { "false" },
+            )
+            .unwrap_or(state)
+        }
+        "small_dripleaf"
+            if property(state, "half") == Some("lower")
+                && toward == Direction::Up
+                && block_name(neighbor_state) != Some(name) =>
+        {
+            return AIR;
+        }
+        "scaffolding" => {
+            const FAR: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+            let distance = scaffolding_distance(pos, world);
+            let on_scaffolding =
+                neighbor(world, pos, Direction::Down).and_then(block_name) == Some(name);
+            let bottom = if distance > 0 && !on_scaffolding {
+                "true"
+            } else {
+                "false"
+            };
+            with_property(state, "distance", FAR[usize::from(distance.min(7))])
+                .and_then(|state| with_property(state, "bottom", bottom))
+                .unwrap_or(state)
+        }
+        _ => shaped,
+    };
+    let checked = held_side(name, state).is_none_or(|side| side == toward);
+    if checked && !can_survive(state, pos, world) {
+        return AIR;
+    }
+    state
+}
+
+/// [`support_side`] of the blocks of [`held_survives`] and the lanterns.
+fn held_side(name: &str, state: u16) -> Option<Direction> {
+    match name {
+        "cake" | "big_dripleaf" => Some(Direction::Down),
+        "shelf_mushroom" | "tripwire_hook" => property(state, "facing")
+            .and_then(direction_of)
+            .map(Direction::opposite),
+        _ if name.ends_with("candle_cake") => Some(Direction::Down),
+        "hanging_roots" | "spore_blossom" => Some(Direction::Up),
+        "amethyst_cluster"
+        | "large_amethyst_bud"
+        | "medium_amethyst_bud"
+        | "small_amethyst_bud" => property(state, "facing")
+            .and_then(direction_of)
+            .map(Direction::opposite),
+        "bell" => match property(state, "attachment") {
+            Some("floor") => Some(Direction::Down),
+            Some("ceiling") => Some(Direction::Up),
+            _ => property(state, "facing").and_then(direction_of),
+        },
+        _ if name.ends_with("coral_wall_fan") => property(state, "facing")
+            .and_then(direction_of)
+            .map(Direction::opposite),
+        _ if name.contains("coral") => Some(Direction::Down),
+        _ if name.ends_with("_hanging_sign") => Some(Direction::Up),
+        _ if name.ends_with("lantern") => Some(if property(state, "hanging") == Some("true") {
+            Direction::Up
+        } else {
+            Direction::Down
+        }),
+        _ => None,
+    }
 }
 
 /// Vanilla `FrogspawnBlock.canSurvive`: the block below is water (`#supports_frogspawn`, whose
@@ -1324,9 +1684,39 @@ pub struct Updates {
     /// `(origin, remote)`: a remote origin was changed by another region, so its unowned
     /// neighbours are not forwarded again.
     queue: VecDeque<([i32; 3], bool)>,
+    /// Blocks whose `updateShape` only schedules a tick: they break one tick later.
+    deferred: Vec<[i32; 3]>,
+}
+
+/// The blocks that lose their support in a scheduled tick (`scheduleTick(pos, this, 1)`), not in
+/// `updateShape`: a sugar cane column falls block by block.
+pub fn breaks_by_tick(state: u16) -> bool {
+    block_name(state).is_some_and(|name| {
+        matches!(
+            name,
+            "bamboo"
+                | "cactus"
+                | "sugar_cane"
+                | "chorus_plant"
+                | "chorus_flower"
+                | "big_dripleaf_stem"
+                | "pale_hanging_moss"
+                | "cave_vines"
+                | "cave_vines_plant"
+                | "weeping_vines"
+                | "weeping_vines_plant"
+                | "twisting_vines"
+                | "twisting_vines_plant"
+        )
+    })
 }
 
 impl Updates {
+    /// The blocks to break in the next tick, if they still lack their support then.
+    pub fn take_deferred(&mut self) -> Vec<[i32; 3]> {
+        std::mem::take(&mut self.deferred)
+    }
+
     /// Whether any block changes are waiting to be flushed.
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
@@ -1365,6 +1755,14 @@ impl Updates {
             {
                 world.set_block(pos[0], pos[1], pos[2], shaped);
             }
+            // `Block.updateFromNeighbourShapes` asks a freshly set block too.
+            if world.owns(pos[0], pos[2])
+                && let Some(state) = world.block(pos[0], pos[1], pos[2])
+                && breaks_by_tick(state)
+                && !can_survive(state, pos, world)
+            {
+                self.deferred.push(pos);
+            }
             for direction in SHAPE_ORDER {
                 let (dx, dy, dz) = direction.step();
                 let target = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
@@ -1378,21 +1776,27 @@ impl Updates {
                     continue;
                 };
                 let neighbor_state = world.block(pos[0], pos[1], pos[2]).unwrap_or(state);
-                let shaped =
-                    update_shape(state, direction.opposite(), neighbor_state, target, world)
-                        .filter(|&shaped| shaped != state);
-                let current = shaped.unwrap_or(state);
-                if can_survive(current, target, world) {
-                    if let Some(shaped) = shaped {
-                        world.set_block(target[0], target[1], target[2], shaped);
-                        self.queue.push_back((target, false));
-                    }
+                let shaped = live_shape(state, direction.opposite(), neighbor_state, target, world);
+                if shaped == state {
                     continue;
                 }
-                // Vanilla `Level.neighborShapeChanged` replaces the state with air; the item
-                // drop players observe comes from `Block.dropResources` for that state.
-                world.set_block(target[0], target[1], target[2], air);
-                removed.push((target, current));
+                if shaped != air {
+                    world.set_block(target[0], target[1], target[2], shaped);
+                    self.queue.push_back((target, false));
+                    continue;
+                }
+                if breaks_by_tick(state) {
+                    self.deferred.push(target);
+                    continue;
+                }
+                // `Block.updateOrDestroy`: the block breaks and drops, its water stays.
+                let left = if property(state, "waterlogged") == Some("true") {
+                    ferrite_data::blocks::default_state("water").unwrap_or(air)
+                } else {
+                    air
+                };
+                world.set_block(target[0], target[1], target[2], left);
+                removed.push((target, state));
                 self.queue.push_back((target, false));
             }
         }
@@ -1720,11 +2124,60 @@ mod tests {
                 grid.set_state([0, 64, 0], state_with(name, props));
                 grid.set([-1, 64, 0], "stone");
                 let (mut updates, mut removed) = (Updates::default(), Vec::new());
-                updates.block_changed([-1, 64, 0]);
+                updates.block_changed(support);
                 updates.apply(&mut grid, &mut removed);
                 assert_eq!(removed.is_empty(), stays, "{name} {props:?} on {block}");
             }
         }
+    }
+
+    /// Compared with vanilla 26.3 for every block: these used to float.
+    #[test]
+    fn everything_that_needs_a_floor_falls_with_it() {
+        for name in [
+            "cake",
+            "red_candle_cake",
+            "white_carpet",
+            "repeater",
+            "comparator",
+            "brown_mushroom",
+            "tube_coral",
+            "dead_fire_coral_fan",
+            "snow",
+            "amethyst_cluster",
+            "sea_pickle",
+            "scaffolding",
+            "pointed_dripstone",
+            "bell",
+            "nether_wart",
+        ] {
+            let mut grid = Grid::new();
+            grid.set([0, 63, 0], "air");
+            grid.set_state([0, 64, 0], state(name));
+            let (mut updates, mut removed) = (Updates::default(), Vec::new());
+            updates.block_changed([0, 63, 0]);
+            updates.apply(&mut grid, &mut removed);
+            assert_eq!(removed.len(), 1, "{name}");
+        }
+        // A sugar cane waits for its scheduled tick, also one just set down on nothing.
+        for origin in [[0, 63, 0], [0, 64, 0]] {
+            let mut grid = Grid::new();
+            grid.set([0, 63, 0], "air");
+            grid.set([0, 64, 0], "sugar_cane");
+            let (mut updates, mut removed) = (Updates::default(), Vec::new());
+            updates.block_changed(origin);
+            updates.apply(&mut grid, &mut removed);
+            assert!(removed.is_empty());
+            assert_eq!(updates.take_deferred(), [[0, 64, 0]]);
+        }
+        // A change beside a wall torch is none of its business.
+        let mut grid = Grid::new();
+        grid.set_state([0, 64, 0], state_with("wall_torch", &[("facing", "north")]));
+        grid.set([0, 64, 1], "air");
+        let (mut updates, mut removed) = (Updates::default(), Vec::new());
+        updates.block_changed([0, 63, 0]);
+        updates.apply(&mut grid, &mut removed);
+        assert!(removed.is_empty());
     }
 
     #[test]

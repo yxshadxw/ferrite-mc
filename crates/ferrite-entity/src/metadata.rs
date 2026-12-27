@@ -29,6 +29,7 @@ pub mod base {
 pub mod living {
     pub const LIVING_FLAGS: u8 = 8;
     pub const HEALTH: u8 = 9;
+    pub const EFFECT_PARTICLES: u8 = 10;
     pub const EFFECT_AMBIENCE: u8 = 11;
     pub const ARROW_COUNT: u8 = 12;
     pub const STINGER_COUNT: u8 = 13;
@@ -546,6 +547,7 @@ impl Metadata {
     pub fn define_living(&mut self, max_health: f32) {
         self.define(living::LIVING_FLAGS, MetaValue::Byte(0));
         self.define(living::HEALTH, MetaValue::Float(max_health));
+        self.define(living::EFFECT_PARTICLES, MetaValue::Particles(Vec::new()));
         self.define(living::EFFECT_AMBIENCE, MetaValue::Boolean(false));
         self.define(living::ARROW_COUNT, MetaValue::Int(0));
         self.define(living::STINGER_COUNT, MetaValue::Int(0));

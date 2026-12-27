@@ -1,24 +1,51 @@
-pub fn break_ticks(state: u16) -> Option<u32> {
-    let props = ferrite_data::block_props::get(state);
-    if props.hardness < 0.0 {
-        return None;
-    }
-    if props.hardness == 0.0 {
-        return Some(1);
-    }
-    let divisor = if props.requires_correct_tool {
-        100.0
-    } else {
-        30.0
-    };
-    Some((f64::from(props.hardness) * divisor).ceil().max(1.0) as u32)
+/// What a player's own state adds to mining a block (`Player.getDestroySpeed`).
+#[derive(Clone, Copy, Debug)]
+pub struct Mining {
+    /// `mining_efficiency`: added for a tool that is fast on the block.
+    pub efficiency: f32,
+    /// `block_break_speed`.
+    pub break_speed: f32,
+    /// `submerged_mining_speed`, when the eyes are under water.
+    pub submerged: Option<f32>,
+    /// Amplifier of haste or conduit power, whichever is higher.
+    pub haste: Option<i32>,
+    /// Amplifier of mining fatigue.
+    pub fatigue: Option<i32>,
+    pub on_ground: bool,
 }
 
-/// Mining ticks scaled by the held tool tier and `minecraft:efficiency` enchantment.
-pub fn break_ticks_with_tool(state: u16, tool: &ferrite_item::ItemStack) -> Option<u32> {
-    let base = break_ticks(state)?;
-    let mult = ferrite_entity::combat::mining_speed_multiplier(tool).max(1.0);
-    Some(((f64::from(base) / mult).ceil() as u32).max(1))
+/// `BlockState.getDestroyProgress`: how much of the block one tick of mining takes away. At 1
+/// the block breaks at the first hit.
+pub fn destroy_progress(
+    state: u16,
+    name: &str,
+    tool: &ferrite_item::ItemStack,
+    mining: &Mining,
+) -> f32 {
+    let props = ferrite_data::block_props::get(state);
+    if props.hardness < 0.0 {
+        return 0.0;
+    }
+    let mut speed = super::drops::tool_speed(tool, name);
+    if speed > 1.0 {
+        speed += mining.efficiency;
+    }
+    if let Some(amplifier) = mining.haste {
+        speed *= 1.0 + (amplifier + 1) as f32 * 0.2;
+    }
+    if let Some(amplifier) = mining.fatigue {
+        speed *= 0.3f64.powi(amplifier + 1) as f32;
+    }
+    speed *= mining.break_speed;
+    if let Some(submerged) = mining.submerged {
+        speed *= submerged;
+    }
+    if !mining.on_ground {
+        speed /= 5.0;
+    }
+    let correct = !props.requires_correct_tool
+        || (!tool.is_empty() && super::drops::tool_is_correct(tool, name));
+    speed / props.hardness / if correct { 30.0 } else { 100.0 }
 }
 
 /// Whether a player in `gamemode` (0 survival .. 3 spectator) with command `permission` may break
@@ -211,7 +238,38 @@ mod tests {
     #[test]
     fn tool_less_stone_and_log_axis() {
         let stone = ferrite_data::blocks::default_state("stone").unwrap();
-        assert_eq!(break_ticks(stone), Some(150));
+        // By hand 1.5 * 100 ticks, with a wooden pickaxe 1.5 * 30 / 2, in the air five times that.
+        let mut mining = Mining {
+            efficiency: 0.0,
+            break_speed: 1.0,
+            submerged: None,
+            haste: None,
+            fatigue: None,
+            on_ground: true,
+        };
+        let ticks = |tool: &str, mining: &Mining| {
+            let tool = ferrite_item::ItemStack::from_name(tool).unwrap_or_default();
+            1.0 / destroy_progress(stone, "minecraft:stone", &tool, mining)
+        };
+        assert_eq!(ticks("minecraft:air", &mining).round(), 150.0);
+        assert_eq!(ticks("minecraft:wooden_pickaxe", &mining), 22.5);
+        assert_eq!(ticks("minecraft:wooden_shovel", &mining).round(), 150.0);
+        mining.on_ground = false;
+        assert!((ticks("minecraft:wooden_pickaxe", &mining) - 112.5).abs() < 0.01);
+        mining.on_ground = true;
+        // Efficiency V and haste II break stone with a diamond pickaxe at the first hit.
+        mining.efficiency = 26.0;
+        mining.haste = Some(1);
+        assert!(ticks("minecraft:diamond_pickaxe", &mining) < 1.0);
+        mining.haste = None;
+        mining.fatigue = Some(0);
+        assert!((ticks("minecraft:diamond_pickaxe", &mining) - 45.0 / 34.0 / 0.3).abs() < 0.01);
+        let bedrock = ferrite_data::blocks::default_state("bedrock").unwrap();
+        let hand = ferrite_item::ItemStack::empty();
+        assert_eq!(
+            destroy_progress(bedrock, "minecraft:bedrock", &hand, &mining),
+            0.0
+        );
         let item = ferrite_data::registries::id("minecraft:item", "minecraft:oak_log").unwrap();
         let state = placement_state(item, 5, 0.5, 0.0, 0).unwrap();
         assert_eq!(

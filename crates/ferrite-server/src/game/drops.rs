@@ -168,34 +168,58 @@ impl ferrite_loot::Rng for LootRng<'_> {
 }
 
 /// Vanilla `Tool.isCorrectForDrops`: the first rule that names the block and decides drops.
-fn tool_is_correct(item_id: u16, block: &str) -> bool {
-    let Some(defaults) = ferrite_item::item_defaults(item_id) else {
-        return false;
-    };
-    let tool_id = ferrite_item::component_ids::TOOL;
-    let Some(tag) = defaults.components().remove(&tool_id) else {
-        return false;
-    };
-    let ferrite_item::Component::Tool(tool) = ferrite_item::Component::from_nbt(tool_id, &tag)
+pub(super) fn tool_is_correct(stack: &ferrite_item::ItemStack, block: &str) -> bool {
+    let Some(ferrite_item::Component::Tool(tool)) =
+        stack.effective_component(ferrite_item::component_ids::TOOL)
     else {
         return false;
     };
     tool.rules
         .iter()
         .filter_map(|rule| rule.correct_for_drops.map(|correct| (rule, correct)))
-        .find(|(rule, _)| match rule.blocks.strip_prefix('#') {
-            Some(tag) => ferrite_data::tags::contains("block", tag, block),
-            None => rule.blocks.split(',').any(|b| {
-                b.trim().strip_prefix("minecraft:").unwrap_or(b.trim())
-                    == block.strip_prefix("minecraft:").unwrap_or(block)
-            }),
-        })
+        .find(|(rule, _)| rule_covers(rule, block))
         .is_some_and(|(_, correct)| correct)
+}
+
+fn rule_covers(rule: &ferrite_item::ToolRule, block: &str) -> bool {
+    match rule.blocks.strip_prefix('#') {
+        Some(tag) => ferrite_data::tags::contains("block", tag, block),
+        None => rule.blocks.split(',').any(|b| {
+            b.trim().strip_prefix("minecraft:").unwrap_or(b.trim())
+                == block.strip_prefix("minecraft:").unwrap_or(block)
+        }),
+    }
+}
+
+/// `ItemStack.getDestroySpeed`: how fast the held stack mines `block`.
+pub(super) fn tool_speed(stack: &ferrite_item::ItemStack, block: &str) -> f32 {
+    if stack.is_empty() {
+        return 1.0;
+    }
+    let Some(ferrite_item::Component::Tool(tool)) =
+        stack.effective_component(ferrite_item::component_ids::TOOL)
+    else {
+        return 1.0;
+    };
+    tool.rules
+        .iter()
+        .filter_map(|rule| rule.speed.map(|speed| (rule, speed)))
+        .find(|(rule, _)| rule_covers(rule, block))
+        .map_or(tool.default_mining_speed, |(_, speed)| speed)
 }
 
 /// Rolls the loot table of `state` broken with `tool`; `None` when the block has no table or
 /// the tool is not correct for it. `block_entity` is what the broken block entity writes onto
 /// its item, for `copy_components`.
+/// `Player.hasCorrectToolForDrops`.
+fn harvests(state: u16, tool: &ferrite_item::ItemStack) -> bool {
+    usize::from(state) < ferrite_data::blocks::STATE_COUNT
+        && (!ferrite_data::block_props::get(state).requires_correct_tool
+            || tool.count > 0
+                && ferrite_data::blocks::state(state)
+                    .is_some_and(|(name, _)| tool_is_correct(tool, name)))
+}
+
 fn roll_block(
     state: u16,
     tool: &ferrite_item::ItemStack,
@@ -208,16 +232,15 @@ fn roll_block(
     let Some((name, props)) = ferrite_data::blocks::state(state) else {
         return Vec::new();
     };
-    if ferrite_data::block_props::get(state).requires_correct_tool
-        && (tool.count <= 0 || !tool_is_correct(tool.item, name))
-    {
-        return Vec::new();
-    }
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
     let Some(table) = tables().and_then(|t| {
-        t.get(&format!(
-            "minecraft:blocks/{}",
-            name.strip_prefix("minecraft:").unwrap_or(name)
-        ))
+        // Wall torches, signs, banners, heads and coral fans use the table of the standing form.
+        t.get(&format!("minecraft:blocks/{short}")).or_else(|| {
+            t.get(&format!(
+                "minecraft:blocks/{}",
+                short.replacen("wall_", "", 1)
+            ))
+        })
     }) else {
         return Vec::new();
     };
@@ -262,7 +285,12 @@ pub fn block_drops(
     tool: &ferrite_item::ItemStack,
     rng: &mut ferrite_entity::Rng,
 ) -> Vec<ItemStack> {
-    roll_block(state, tool, rng, &Default::default())
+    let rolled = if harvests(state, tool) {
+        roll_block(state, tool, rng, &Default::default())
+    } else {
+        Vec::new()
+    };
+    rolled
         .into_iter()
         .filter_map(|stack| {
             let item_id = ferrite_data::registries::id("minecraft:item", &stack.item)?;
@@ -298,7 +326,23 @@ pub fn block_drop_stacks(
     rng: &mut ferrite_entity::Rng,
     block_entity: &std::collections::BTreeMap<String, ferrite_nbt::Tag>,
 ) -> Vec<ferrite_item::ItemStack> {
+    if !harvests(state, tool) {
+        return Vec::new();
+    }
     roll_block(state, tool, rng, block_entity)
+        .into_iter()
+        .filter_map(loot_stack_to_item)
+        .collect()
+}
+
+/// `Block.dropResources` without a player: a block that is blown up, loses its support or is
+/// destroyed by a command drops its loot, however hard it is to mine.
+pub fn loose_block_stacks(
+    state: u16,
+    rng: &mut ferrite_entity::Rng,
+    block_entity: &std::collections::BTreeMap<String, ferrite_nbt::Tag>,
+) -> Vec<ferrite_item::ItemStack> {
+    roll_block(state, &ferrite_item::ItemStack::empty(), rng, block_entity)
         .into_iter()
         .filter_map(loot_stack_to_item)
         .collect()
@@ -336,7 +380,7 @@ pub fn block_experience(
         _ => return 0,
     };
     if ferrite_data::block_props::get(state).requires_correct_tool
-        && (tool.count <= 0 || !tool_is_correct(tool.item, name))
+        && (tool.count <= 0 || !tool_is_correct(tool, name))
     {
         return 0;
     }
@@ -382,7 +426,7 @@ pub fn killer_looting(killer: Option<uuid::Uuid>) -> i32 {
 }
 
 /// Whether `stack` carries `minecraft:vanishing_curse` (`EnchantmentEffectComponents.PREVENT_EQUIPMENT_DROP`).
-fn has_vanishing_curse(stack: &ferrite_item::ItemStack) -> bool {
+pub(super) fn has_vanishing_curse(stack: &ferrite_item::ItemStack) -> bool {
     matches!(
         stack.effective_component(ferrite_item::component_ids::ENCHANTMENTS),
         Some(ferrite_item::Component::Enchantments(enchantments))

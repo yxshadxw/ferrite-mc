@@ -27,6 +27,7 @@ pub mod breed;
 pub mod bucket;
 pub mod cat;
 pub mod combat;
+pub mod creaking;
 pub mod creeper;
 pub mod dolphin;
 pub mod dragon;
@@ -80,6 +81,8 @@ pub mod turtle;
 pub mod variant;
 pub mod vehicle;
 pub mod villager;
+pub mod voice;
+pub mod warden;
 
 pub use equipment::{Equipment, EquipmentSlot};
 pub use id::{EntityKey, allocate_id, random_uuid};

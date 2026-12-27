@@ -95,6 +95,8 @@ pub fn handle_sponge(
 pub struct BoneMeal {
     pub changes: Vec<([i32; 3], u16)>,
     pub grow_tree: Option<[i32; 3]>,
+    /// An item that pops out of the block.
+    pub drop: Option<&'static str>,
 }
 
 fn crop_age(state: u16) -> u8 {
@@ -192,9 +194,69 @@ pub fn apply_bone_meal(
                 return Some(BoneMeal {
                     changes: vec![(pos, next_state)],
                     grow_tree: None,
+                    drop: None,
                 });
             }
             return None;
+        }
+        "minecraft:short_grass" => return grow_double(source, pos, "tall_grass"),
+        "minecraft:fern" => return grow_double(source, pos, "large_fern"),
+        "minecraft:sunflower" | "minecraft:lilac" | "minecraft:rose_bush" | "minecraft:peony" => {
+            return Some(BoneMeal {
+                drop: Some(name),
+                ..Default::default()
+            });
+        }
+        "minecraft:pink_petals" | "minecraft:wildflowers" => {
+            // `FlowerBedBlock`: one more flower, or one as an item from a full bed.
+            let amount = property(state, "flower_amount")?.parse::<u8>().ok()?;
+            if amount >= 4 {
+                return Some(BoneMeal {
+                    drop: Some(name),
+                    ..Default::default()
+                });
+            }
+            let next = with_props(
+                state,
+                &[("flower_amount", (amount + 1).to_string().as_str())],
+            )?;
+            return Some(placed(source, pos, next));
+        }
+        "minecraft:bush" | "minecraft:firefly_bush" => {
+            return spread_beside(source, pos, name, rng);
+        }
+        "minecraft:tall_dry_grass" => {
+            return spread_beside(source, pos, "minecraft:short_dry_grass", rng);
+        }
+        "minecraft:short_dry_grass" => {
+            return Some(placed(
+                source,
+                pos,
+                ferrite_data::blocks::default_state("tall_dry_grass")?,
+            ));
+        }
+        "minecraft:rooted_dirt" => {
+            let below = [pos[0], pos[1] - 1, pos[2]];
+            if !is_air(source, below) {
+                return None;
+            }
+            let roots = ferrite_data::blocks::default_state("hanging_roots")?;
+            return Some(placed(source, below, roots));
+        }
+        "minecraft:mangrove_leaves" => {
+            let below = [pos[0], pos[1] - 1, pos[2]];
+            if !is_air(source, below) {
+                return None;
+            }
+            let hanging = ferrite_data::blocks::default_state("mangrove_propagule")
+                .and_then(|state| with_props(state, &[("hanging", "true"), ("age", "0")]))?;
+            return Some(placed(source, below, hanging));
+        }
+        "minecraft:weeping_vines" | "minecraft:weeping_vines_plant" => {
+            return grow_vines(source, pos, "weeping_vines", -1, rng);
+        }
+        "minecraft:twisting_vines" | "minecraft:twisting_vines_plant" => {
+            return grow_vines(source, pos, "twisting_vines", 1, rng);
         }
         "minecraft:azalea" | "minecraft:flowering_azalea" => {
             let mut outcome = BoneMeal::default();
@@ -242,6 +304,96 @@ fn read_state(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<u16> {
         .and_then(|s| u16::try_from(s).ok())
 }
 
+fn is_air(source: &AnvilChunkSource, pos: [i32; 3]) -> bool {
+    read_state(source, pos).is_some_and(|state| ferrite_data::block_props::get(state).is_air)
+}
+
+/// Writes one block and reports it.
+fn placed(source: &AnvilChunkSource, pos: [i32; 3], state: u16) -> BoneMeal {
+    let _ = source.set_block(pos[0], pos[1], pos[2], u32::from(state));
+    BoneMeal {
+        changes: vec![(pos, state)],
+        ..Default::default()
+    }
+}
+
+/// `TallGrassBlock.performBonemeal`: short grass and ferns grow into their two-block form.
+fn grow_double(source: &AnvilChunkSource, pos: [i32; 3], tall: &str) -> Option<BoneMeal> {
+    let above = [pos[0], pos[1] + 1, pos[2]];
+    if !is_air(source, above) || !room_above(source, pos) {
+        return None;
+    }
+    let half = |half| {
+        ferrite_data::blocks::default_state(tall)
+            .and_then(|state| with_props(state, &[("half", half)]))
+    };
+    let mut grown = placed(source, pos, half("lower")?);
+    grown
+        .changes
+        .extend(placed(source, above, half("upper")?).changes);
+    Some(grown)
+}
+
+/// `BonemealableBlock.findSpreadableNeighbourPos`: a copy on a free horizontal neighbour.
+fn spread_beside(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    block: &str,
+    rng: &mut ferrite_entity::Rng,
+) -> Option<BoneMeal> {
+    let state = ferrite_data::blocks::default_state(block)?;
+    let mut sides = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for last in (1..sides.len()).rev() {
+        sides.swap(last, rng.next_int(last as i32 + 1) as usize);
+    }
+    sides
+        .iter()
+        .map(|[x, z]| [pos[0] + x, pos[1], pos[2] + z])
+        .find(|&at| is_air(source, at) && super::neighbors::can_survive(state, at, source))
+        .map(|at| placed(source, at, state))
+}
+
+/// `GrowingPlantHeadBlock.performBonemeal` with `NetherVines.getBlocksToGrowWhenBonemealed`.
+fn grow_vines(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    head: &str,
+    up: i32,
+    rng: &mut ferrite_entity::Rng,
+) -> Option<BoneMeal> {
+    let head_name = format!("minecraft:{head}");
+    let body = ferrite_data::blocks::default_state(&format!("{head}_plant"))?;
+    let mut tip = pos;
+    let named = |at: [i32; 3]| {
+        read_state(source, at)
+            .and_then(ferrite_data::blocks::state)
+            .map(|(name, _)| name)
+    };
+    while named(tip).is_some_and(|name| name != head_name && name.ends_with("vines_plant")) {
+        tip[1] += up;
+    }
+    if named(tip) != Some(head_name.as_str()) || !is_air(source, [tip[0], tip[1] + up, tip[2]]) {
+        return None;
+    }
+    let mut age = crop_age(read_state(source, tip)?);
+    let mut grown = BoneMeal::default();
+    let mut chance = 1.0;
+    while rng.next_f64() < chance {
+        chance *= 0.826;
+        let next = [tip[0], tip[1] + up, tip[2]];
+        if !is_air(source, next) {
+            break;
+        }
+        age = (age + 1).min(25);
+        let state = ferrite_data::blocks::default_state(head)
+            .and_then(|state| with_props(state, &[("age", age.to_string().as_str())]))?;
+        grown.changes.extend(placed(source, tip, body).changes);
+        grown.changes.extend(placed(source, next, state).changes);
+        tip = next;
+    }
+    Some(grown)
+}
+
 fn grow_bamboo(
     source: &AnvilChunkSource,
     pos: [i32; 3],
@@ -285,6 +437,7 @@ fn grow_bamboo(
         Some(BoneMeal {
             changes,
             grow_tree: None,
+            drop: None,
         })
     }
 }
@@ -320,6 +473,7 @@ fn grow_kelp(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<BoneMeal> {
     Some(BoneMeal {
         changes,
         grow_tree: None,
+        drop: None,
     })
 }
 
@@ -336,6 +490,7 @@ fn grow_seagrass(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<BoneMeal> {
     Some(BoneMeal {
         changes: vec![(pos, lower), (above_pos, upper)],
         grow_tree: None,
+        drop: None,
     })
 }
 
@@ -352,6 +507,7 @@ fn grow_sea_pickle(source: &AnvilChunkSource, pos: [i32; 3], state: u16) -> Opti
     Some(BoneMeal {
         changes: vec![(pos, next_state)],
         grow_tree: None,
+        drop: None,
     })
 }
 
@@ -395,6 +551,7 @@ fn grow_netherrack_to_nylium(
     Some(BoneMeal {
         changes: vec![(pos, next_state)],
         grow_tree: None,
+        drop: None,
     })
 }
 
@@ -472,6 +629,7 @@ fn spread_moss(
     Some(BoneMeal {
         changes,
         grow_tree: None,
+        drop: None,
     })
 }
 
@@ -526,6 +684,7 @@ fn spread_nylium(
     Some(BoneMeal {
         changes,
         grow_tree: None,
+        drop: None,
     })
 }
 

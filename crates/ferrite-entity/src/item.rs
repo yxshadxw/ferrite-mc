@@ -265,6 +265,28 @@ pub fn thrown_by_player(
     record
 }
 
+/// A stack a dying player loses (vanilla `LivingEntity.drop(stack, true, false)`): scattered in
+/// a random direction from the eyes, not collectable for two seconds.
+pub fn scattered_by_player(
+    feet: Vec3,
+    eye_height: f64,
+    stack: &ferrite_item::ItemStack,
+    rng: &mut Rng,
+) -> EntityRecord {
+    let speed = f64::from(rng.next_f32() * 0.5);
+    let angle = f64::from(rng.next_f32() * std::f32::consts::TAU);
+    let mut record = new_item(
+        Vec3::new(feet.x, feet.y + eye_height - 0.3, feet.z),
+        Vec3::new(-angle.sin() * speed, 0.2, angle.cos() * speed),
+        plain_stack(stack),
+        rng,
+    );
+    if let Some(item) = &mut record.data.item {
+        item.pickup_delay = THROWN_PICKUP_DELAY;
+    }
+    carry(record, stack)
+}
+
 /// [`thrown_by_player`] for a stack with components.
 pub fn thrown_by_player_stack(
     feet: Vec3,

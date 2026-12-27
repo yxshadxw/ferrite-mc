@@ -69,6 +69,11 @@ pub trait ChunkGenerator: Send + Sync {
     /// The first free block above `dimension`'s generated surface at block `(x, z)`.
     fn spawn_height(&self, dimension: super::Dimension, x: i32, z: i32) -> anyhow::Result<i32>;
 
+    /// The block column where the search for a new world's spawn starts.
+    fn spawn_origin(&self, _dimension: super::Dimension) -> (i32, i32) {
+        (0, 0)
+    }
+
     /// The nearest block position whose biome is `target` (`id` or `#tag`), within `radius` blocks.
     fn locate_biome(
         &self,

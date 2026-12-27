@@ -7,6 +7,7 @@
 /// The vanilla `en_us` format string for a key.
 fn template(key: &str) -> Option<&'static str> {
     Some(match key {
+        "commands.gamerule.not_set" => "Game rule %s is already set to %s",
         "commands.data.get.invalid" => "Can't get %s; only numeric tags are allowed",
         "commands.data.modify.expected_list" => "Expected a list: got %s",
         "commands.data.modify.expected_object" => "Expected an object: got %s",
@@ -64,11 +65,11 @@ fn template(key: &str) -> Option<&'static str> {
         "commands.datapack.unknown" => "Unknown data pack '%s'",
         "commands.rotate.success" => "Rotated %s",
         "commands.fillbiome.success.count" => {
-            "%s biome entries set between %s, %s, %s and %s, %s, %s"
+            "%s biome entry/entries set between %s, %s, %s and %s, %s, %s"
         }
-        "commands.fillbiome.no_changes" => "No biomes were changed",
+        "commands.fillbiome.no_changes" => "No biome entries were changed",
         "commands.fillbiome.toobig" => {
-            "Too many blocks in the specified area (maximum %s, specified %s)"
+            "Too many blocks in the specified volume (maximum %s, but specified %s)"
         }
         "chat.type.advancement.task" => "%s has made the advancement %s",
         "chat.type.advancement.goal" => "%s has reached the goal %s",
@@ -89,28 +90,28 @@ fn template(key: &str) -> Option<&'static str> {
             "Granted %s advancements to %s players"
         }
         "commands.advancement.grant.criterion.to.one.success" => {
-            "Granted the criterion '%s' of advancement %s to %s"
+            "Granted criterion '%s' of advancement %s to %s"
         }
         "commands.advancement.grant.criterion.to.many.success" => {
-            "Granted the criterion '%s' of advancement %s to %s players"
+            "Granted criterion '%s' of advancement %s to %s players"
         }
         "commands.advancement.grant.one.to.one.failure" => {
-            "Couldn't grant advancement %s to %s as nothing changed"
+            "Couldn't grant advancement %s to %s as they already have it"
         }
         "commands.advancement.grant.one.to.many.failure" => {
-            "Couldn't grant advancement %s to %s players as nothing changed"
+            "Couldn't grant advancement %s to %s players as they already have it"
         }
         "commands.advancement.grant.many.to.one.failure" => {
-            "Couldn't grant %s advancements to %s as nothing changed"
+            "Couldn't grant %s advancements to %s as they already have them"
         }
         "commands.advancement.grant.many.to.many.failure" => {
-            "Couldn't grant %s advancements to %s players as nothing changed"
+            "Couldn't grant %s advancements to %s players as they already have them"
         }
         "commands.advancement.grant.criterion.to.one.failure" => {
-            "Couldn't grant criterion '%s' of advancement %s to %s as nothing changed"
+            "Couldn't grant criterion '%s' of advancement %s to %s as they already have it"
         }
         "commands.advancement.grant.criterion.to.many.failure" => {
-            "Couldn't grant criterion '%s' of advancement %s to %s players as nothing changed"
+            "Couldn't grant criterion '%s' of advancement %s to %s players as they already have it"
         }
         "commands.advancement.revoke.one.to.one.success" => "Revoked the advancement %s from %s",
         "commands.advancement.revoke.one.to.many.success" => {
@@ -121,53 +122,50 @@ fn template(key: &str) -> Option<&'static str> {
             "Revoked %s advancements from %s players"
         }
         "commands.advancement.revoke.criterion.to.one.success" => {
-            "Revoked the criterion '%s' of advancement %s from %s"
+            "Revoked criterion '%s' of advancement %s from %s"
         }
         "commands.advancement.revoke.criterion.to.many.success" => {
-            "Revoked the criterion '%s' of advancement %s from %s players"
+            "Revoked criterion '%s' of advancement %s from %s players"
         }
         "commands.advancement.revoke.one.to.one.failure" => {
-            "Couldn't revoke advancement %s from %s as nothing changed"
+            "Couldn't revoke advancement %s from %s as they don't have it"
         }
         "commands.advancement.revoke.one.to.many.failure" => {
-            "Couldn't revoke advancement %s from %s players as nothing changed"
+            "Couldn't revoke advancement %s from %s players as they don't have it"
         }
         "commands.advancement.revoke.many.to.one.failure" => {
-            "Couldn't revoke %s advancements from %s as nothing changed"
+            "Couldn't revoke %s advancements from %s as they don't have them"
         }
         "commands.advancement.revoke.many.to.many.failure" => {
-            "Couldn't revoke %s advancements from %s players as nothing changed"
+            "Couldn't revoke %s advancements from %s players as they don't have them"
         }
         "commands.advancement.revoke.criterion.to.one.failure" => {
-            "Couldn't revoke criterion '%s' of advancement %s from %s as nothing changed"
+            "Couldn't revoke criterion '%s' of advancement %s from %s as they don't have it"
         }
         "commands.advancement.revoke.criterion.to.many.failure" => {
-            "Couldn't revoke criterion '%s' of advancement %s from %s players as nothing changed"
+            "Couldn't revoke criterion '%s' of advancement %s from %s players as they don't have it"
         }
         "advancement.advancementNotFound" => "Unknown advancement: %s",
         "commands.advancement.criterionNotFound" => {
             "The advancement %s does not contain the criterion '%s'"
         }
         "recipe.notFound" => "Unknown recipe: %s",
-        "commands.recipe.give.success.single" => "Successfully gave %s recipes to %s",
-        "commands.recipe.give.success.multiple" => "Successfully gave %s recipes to %s players",
-        "commands.recipe.take.success.single" => "Successfully took %s recipes from %s",
-        "commands.recipe.take.success.multiple" => "Successfully took %s recipes from %s players",
-        "commands.recipe.give.failed" => "Could not learn any new recipes",
-        "commands.recipe.take.failed" => "Could not forget any recipes",
+        "commands.recipe.give.success.single" => "Unlocked %s recipe(s) for %s",
+        "commands.recipe.give.success.multiple" => "Unlocked %s recipe(s) for %s players",
+        "commands.recipe.take.success.single" => "Took %s recipe(s) from %s",
+        "commands.recipe.take.success.multiple" => "Took %s recipe(s) from %s players",
+        "commands.recipe.give.failed" => "No new recipes were learned",
+        "commands.recipe.take.failed" => "No recipes could be forgotten",
         "commands.compute.success" => "Computed %s: %s",
         "commands.compute.failed" => "Could not compute %s",
         "argument.id.unknown" => "Unknown ID: %s",
-        "commands.waypoint.list.empty" => "No waypoints found",
-        "commands.waypoint.list.success" => "%s waypoints: %s",
-        "commands.waypoint.modify.color" => "Changed waypoint color of %s to %s",
-        "commands.waypoint.modify.color.reset" => "Reset waypoint color of %s",
-        "commands.waypoint.modify.style" => "Changed waypoint style of %s",
+        "commands.waypoint.list.empty" => "No waypoints in %s",
+        "commands.waypoint.list.success" => "%s waypoint(s) in %s: %s",
+        "commands.waypoint.modify.color" => "Waypoint color is now %s",
+        "commands.waypoint.modify.color.reset" => "Reset waypoint color",
+        "commands.waypoint.modify.style" => "Waypoint style changed",
         "commands.ride.not_riding" => "%s is not riding any vehicle",
         "commands.drop.no_loot_table" => "Entity %s has no loot table",
-        // The 26.3 server jar throws these two keys; the shipped `lang_en_us.json` only has the
-        // old `commands.drop.no_loot_table` (see docs/COMMANDS-STATUS.md, /loot).
-        "commands.drop.no_loot_table.entity" => "Entity %s has no loot table",
         "commands.drop.no_loot_table.block" => "Block %s has no loot table",
         "commands.drop.no_held_items" => "Entity can't hold any items",
         "commands.drop.success.single_with_table" => "Dropped %s %s from loot table %s",
@@ -179,8 +177,8 @@ fn template(key: &str) -> Option<&'static str> {
         "commands.item.target.not_a_container" => "Target position %s, %s, %s is not a container",
         "commands.item.source.no_such_slot" => "The source does not have slot %s",
         "commands.item.target.no_such_slot" => "The target does not have slot %s",
-        "commands.item.target.no_such_slot.unnamed" => "The target does not have slot %s",
-        "commands.item.source.no_such_slot.unnamed" => "The source does not have slot %s",
+        "commands.item.target.no_such_slot.unnamed" => "The target does not have specified slots",
+        "commands.item.source.no_such_slot.unnamed" => "The source does not have specified slots",
         "commands.item.target.no_changes" => "No targets accepted item into slot %s",
         "commands.item.block.set.success" => "Replaced a slot at %s, %s, %s with %s",
 
@@ -190,31 +188,39 @@ fn template(key: &str) -> Option<&'static str> {
         "commands.ride.dismount.success" => "%s stopped riding %s",
         "commands.ride.mount.success" => "%s started riding %s",
         "commands.ride.already_riding" => "%s is already riding %s",
-        "commands.ride.mount.failure.generic" => "%s could not start riding %s",
+        "commands.ride.mount.failure.generic" => "%s couldn't start riding %s",
         "commands.ride.mount.failure.cant_ride_players" => "Players can't be ridden",
-        "commands.ride.mount.failure.loop" => "Can't mount an entity on itself or its passengers",
+        "commands.ride.mount.failure.loop" => {
+            "Can't mount entity on itself or any of its passengers"
+        }
         "commands.drop.success.single" => "Dropped %s %s",
         "commands.drop.success.multiple" => "Dropped %s items",
         "argument.entity.notfound.entity" => "No entity was found",
         "argument.item_modifier.unknown" => "Unknown item modifier '%s'",
-        "commands.swing.success.single" => "Swung %s's arm",
-        "commands.swing.success.multiple" => "Swung the arms of %s entities",
-        "commands.swing.failed.notliving" => "%s is not a living entity",
-        "commands.tick.query.percentiles" => "P50: %s ms, P95: %s ms, P99: %s ms",
-        "commands.attribute.value.get.success" => "Value of attribute %s for %s is %s",
-        "commands.attribute.base_value.get.success" => "Base value of attribute %s for %s is %s",
+        "commands.swing.success.single" => "Made %s swing an arm",
+        "commands.swing.success.multiple" => "Made %s entities swing their arms",
+        "commands.swing.failed.notliving" => "No living entities were found to swing",
+        "commands.tick.query.percentiles" => {
+            "Percentiles: P50: %sms P95: %sms P99: %sms. Sample: %s"
+        }
+        "commands.attribute.value.get.success" => "The value of attribute %s for entity %s is %s",
+        "commands.attribute.base_value.get.success" => {
+            "The base value of attribute %s for entity %s is %s"
+        }
         "commands.attribute.base_value.set.success" => {
-            "Base value for attribute %s for %s set to %s"
+            "The base value for attribute %s for entity %s set to %s"
         }
         "commands.attribute.base_value.reset.success" => {
-            "Base value for attribute %s for %s reset to default %s"
+            "The base value for attribute %s for entity %s reset to default %s"
         }
-        "commands.attribute.modifier.add.success" => "Added modifier %s to attribute %s for %s",
+        "commands.attribute.modifier.add.success" => {
+            "Added modifier %s to attribute %s for entity %s"
+        }
         "commands.attribute.modifier.remove.success" => {
-            "Removed modifier %s from attribute %s for %s"
+            "Removed modifier %s from attribute %s for entity %s"
         }
         "commands.attribute.modifier.value.get.success" => {
-            "Value of modifier %s on attribute %s for %s is %s"
+            "The value of modifier %s on attribute %s for entity %s is %s"
         }
         "commands.attribute.failed.no_attribute" => "Entity %s has no attribute %s",
         "commands.attribute.failed.modifier_already_present" => {
@@ -223,28 +229,24 @@ fn template(key: &str) -> Option<&'static str> {
         "commands.attribute.failed.no_modifier" => "Attribute %s for entity %s has no modifier %s",
         "commands.dialog.clear.single" => "Cleared dialog for %s",
         "commands.dialog.clear.multiple" => "Cleared dialog for %s players",
-        "commands.dialog.show.single" => "Showed dialog to %s",
-        "commands.dialog.show.multiple" => "Showed dialog to %s players",
+        "commands.dialog.show.single" => "Displayed dialog to %s",
+        "commands.dialog.show.multiple" => "Displayed dialog to %s players",
         "commands.posteffect.add.success.single" => "Added post effect %s to %s",
         "commands.posteffect.add.success.multiple" => "Added post effect %s to %s players",
         "commands.posteffect.remove.success.single" => "Removed post effect %s from %s",
         "commands.posteffect.remove.success.multiple" => "Removed post effect %s from %s players",
-        "commands.posteffect.clear.success.single" => "Cleared post effects for %s",
-        "commands.posteffect.clear.success.multiple" => "Cleared post effects for %s players",
-        "commands.posteffect.list.empty" => "%s has no post effects",
-        "commands.posteffect.list.success" => "%s has %s post effects: %s",
-        "commands.posteffect.add.failed" => {
-            "Nothing changed. The targets already have this post effect"
-        }
-        "commands.posteffect.remove.failed" => {
-            "Nothing changed. The targets do not have this post effect"
-        }
-        "commands.posteffect.clear.failed" => "Nothing changed. The targets have no post effects",
+        "commands.posteffect.clear.success.single" => "Removed all post effects from %s",
+        "commands.posteffect.clear.success.multiple" => "Removed all post effects from %s players",
+        "commands.posteffect.list.empty" => "Player %s does not have any post effects",
+        "commands.posteffect.list.success" => "Player %s has %s post effects: %s",
+        "commands.posteffect.add.failed" => "Player already has the specified post effect",
+        "commands.posteffect.remove.failed" => "Player does not have the specified post effect",
+        "commands.posteffect.clear.failed" => "Player does not have any post effects to remove",
         "commands.spectate.success.started" => "Now spectating %s",
         "commands.spectate.success.stopped" => "No longer spectating an entity",
         "commands.spectate.not_spectator" => "%s is not in spectator mode",
-        "commands.spectate.self" => "You cannot spectate yourself",
-        "commands.spectate.cannot_spectate" => "You cannot spectate %s",
+        "commands.spectate.self" => "Cannot spectate yourself",
+        "commands.spectate.cannot_spectate" => "%s cannot be spectated",
         "argument.entity.toomany" => {
             "Only one entity is allowed, but the provided selector allows more than one"
         }
@@ -417,6 +419,9 @@ fn template(key: &str) -> Option<&'static str> {
         "commands.data.entity.modified" => "Modified entity data of %s",
         "commands.data.entity.query" => "%s has the following entity data: %s",
         "commands.data.get.multiple" => "This argument accepts a single NBT value",
+        "arguments.nbtpath.node.invalid" => "Invalid NBT path element",
+        "arguments.nbtpath.nothing_found" => "Found no elements matching %s",
+        "arguments.nbtpath.too_deep" => "Resulting NBT too deeply nested",
         "commands.data.get.unknown" => "Can't get %s; tag doesn't exist",
         "commands.data.merge.failed" => {
             "Nothing changed. The specified properties already have these values"
@@ -541,6 +546,10 @@ fn template(key: &str) -> Option<&'static str> {
 /// emits is in the table above.
 pub fn render(key: &str, args: &[&str]) -> String {
     let Some(template) = template(key) else {
+        if let Some(text) = super::commands::translate(key) {
+            let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+            return super::commands::render(text, &args);
+        }
         if args.is_empty() {
             return key.to_owned();
         }
@@ -558,6 +567,30 @@ pub fn render(key: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every template here is vanilla's own text; only what vanilla has no key for is ours.
+    #[test]
+    fn templates_match_the_language_file() {
+        let Some(lang) = crate::game::commands::lang() else {
+            return;
+        };
+        let source = include_str!("feedback.rs");
+        let table = &source[..source.find("mod tests").unwrap()];
+        let mut wrong = Vec::new();
+        for line in table.split("\n        \"").skip(1) {
+            let Some((key, _)) = line.split_once('"') else {
+                continue;
+            };
+            let (Some(ours), Some(vanilla)) = (template(key), lang.get(key)) else {
+                continue;
+            };
+            let plain = vanilla.replace("%1$s", "%s").replace("%2$s", "%s");
+            if ours != plain {
+                wrong.push(format!("{key}: ours {ours:?}, vanilla {plain:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     /// `render` prints the raw key for a key without a template, so every key a command passes
     /// to `feedback::render(...)` must have one, and it must be vanilla's 26.3 string.

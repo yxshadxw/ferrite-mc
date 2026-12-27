@@ -1299,14 +1299,31 @@ fn gen_block_props(path: &Path) -> String {
                     path.display()
                 )
             });
+        let sound = |field: &str| {
+            let name = state
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}: block states have no `{field}` field; rerun \
+                         `python tools/fetch_vanilla.py`",
+                        path.display()
+                    )
+                });
+            literal(name)
+        };
         let entry = format!(
-            "BlockProps {{ light_emission: {}, light_opacity: {}, can_occlude: {}, \
+            "BlockProps {{ step_sound: {}, place_sound: {}, sound_volume: {}, sound_pitch: {}, light_emission: {}, light_opacity: {}, can_occlude: {}, \
              use_shape_for_light_occlusion: {}, propagates_skylight_down: {}, is_air: {}, \
              blocks_motion: {}, is_solid_render: {}, is_redstone_conductor: {}, \
              instrument: {}, fluid: {fluid}, \
              hardness: {}, requires_correct_tool: {}, replaceable: {}, full_collision: {}, \
              empty_collision: {}, full_occlusion: {}, empty_occlusion: {}, heightmaps: {}, randomly_ticking: {}, is_signal_source: {}, \
              has_analog_output: {}, friction: {}, speed_factor: {}, jump_factor: {} }},",
+            sound("stepSound"),
+            sound("placeSound"),
+            float(state, "soundVolume", id),
+            float(state, "soundPitch", id),
             integer(state, "lightEmission", id),
             integer(state, "lightOpacity", id),
             boolean(state, "canOcclude", id),

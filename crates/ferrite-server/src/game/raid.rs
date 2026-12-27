@@ -233,6 +233,23 @@ impl RaidManager {
             }
             match raid.status {
                 RaidStatus::Ongoing => {
+                    // `Villager.customServerAiStep`: villagers sweat in a raid.
+                    let center = ferrite_math::Vec3::new(
+                        f64::from(raid.center[0]),
+                        f64::from(raid.center[1]),
+                        f64::from(raid.center[2]),
+                    );
+                    for key in store.keys().to_vec() {
+                        if mob::state(store, key)
+                            .is_some_and(|m| m.kind == MobKind::Villager && !m.is_dead())
+                            && store
+                                .pos(key)
+                                .is_some_and(|at| at.distance_to_sqr(center) < 96.0 * 96.0)
+                            && rng.next_int(100) == 0
+                        {
+                            store.push_status(key, ferrite_entity::villager::SWEAT);
+                        }
+                    }
                     raid.ticks = raid.ticks.saturating_add(1);
                     if raid.ticks >= RAID_TIMEOUT_TICKS {
                         raid.status = RaidStatus::Lost;

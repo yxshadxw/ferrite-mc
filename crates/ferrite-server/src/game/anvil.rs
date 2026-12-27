@@ -51,7 +51,7 @@ fn is_pressure_plate_state(state: u32) -> bool {
         let mut t = vec![false; ferrite_data::blocks::STATE_COUNT];
         for (id, slot) in t.iter_mut().enumerate() {
             if let Some((name, _)) = ferrite_data::blocks::state(id as u16)
-                && name.ends_with("_pressure_plate")
+                && (name.ends_with("_pressure_plate") || name == "minecraft:detector_rail")
             {
                 *slot = true;
             }
@@ -338,6 +338,8 @@ pub struct AnvilChunkSource {
     clock: AtomicU64,
     pending: AtomicUsize,
     biome_hint: AtomicI32,
+    /// `Level.skyDarken`: how much the time of day and the weather dim the sky light.
+    sky_darken: std::sync::atomic::AtomicU8,
     stats: Stats,
     flush_lock: tokio::sync::Mutex<()>,
     pending_done: tokio::sync::Notify,
@@ -456,6 +458,7 @@ impl AnvilChunkSource {
             clock: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             biome_hint: AtomicI32::new(0),
+            sky_darken: std::sync::atomic::AtomicU8::new(0),
             stats: Stats::default(),
             flush_lock: tokio::sync::Mutex::new(()),
             pending_done: tokio::sync::Notify::new(),
@@ -502,6 +505,7 @@ impl AnvilChunkSource {
             clock: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             biome_hint: AtomicI32::new(0),
+            sky_darken: std::sync::atomic::AtomicU8::new(0),
             stats: Stats::default(),
             flush_lock: tokio::sync::Mutex::new(()),
             pending_done: tokio::sync::Notify::new(),
@@ -560,6 +564,7 @@ impl AnvilChunkSource {
             clock: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             biome_hint: AtomicI32::new(0),
+            sky_darken: std::sync::atomic::AtomicU8::new(0),
             stats: Stats::default(),
             flush_lock: tokio::sync::Mutex::new(()),
             pending_done: tokio::sync::Notify::new(),
@@ -722,6 +727,33 @@ impl AnvilChunkSource {
             .as_ref()?
             .spawn_height(self.dimension, x, z)
             .ok()
+    }
+
+    /// Vanilla `MinecraftServer.setInitialSpawn`: from the column whose climate suits a spawn
+    /// best, the first dry block with a full top in the 11x11 chunks around it. `None` without
+    /// vanilla generation.
+    pub fn initial_spawn(self: &Arc<Self>) -> Option<[i32; 3]> {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let (x, z) = self.terrain.as_ref()?.spawn_origin(self.dimension);
+        let (chunk_x, chunk_z) = (x >> 4, z >> 4);
+        let min_y = self.dimension.min_y();
+        for (dx, dz) in super::spawn_finder::chunk_spiral() {
+            let (cx, cz) = (chunk_x + dx, chunk_z + dz);
+            if !self.ensure_chunk_loaded(cx, cz, WAIT) {
+                continue;
+            }
+            let mut get = |x: i32, y: i32, z: i32| self.block(x, y, z);
+            let found = (0..256).find_map(|column| {
+                let (x, z) = (cx * 16 + column / 16, cz * 16 + column % 16);
+                super::spawn_finder::respawn_pos(&mut get, x, z, min_y, 319)
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        // No dry land around: the middle of the chunk, on whatever its surface is.
+        let (x, z) = (chunk_x * 16 + 8, chunk_z * 16 + 8);
+        Some([x, self.spawn_height(x, z)?, z])
     }
 
     /// The nearest position with the given biome (`id` or `#tag`), when vanilla generation is
@@ -1121,6 +1153,20 @@ impl AnvilChunkSource {
             None => 0,
         };
         Some((sky, block.unwrap_or(0)))
+    }
+    pub(super) fn set_sky_darken(&self, darken: u8) {
+        self.sky_darken.store(darken, Ordering::Relaxed);
+    }
+    /// `Level.isDarkOutside`, which is when a bed can be slept in.
+    pub(super) fn dark_outside(&self) -> bool {
+        self.sky_darken.load(Ordering::Relaxed) >= 4
+    }
+    /// `Level.getMaxLocalRawBrightness`: like [`Self::brightness`], with the sky light dimmed by
+    /// night and weather.
+    pub(super) fn local_brightness(&self, x: i32, y: i32, z: i32) -> Option<u8> {
+        let (sky, block) = self.sky_and_block(x, y, z)?;
+        let darken = self.sky_darken.load(Ordering::Relaxed);
+        Some(sky.saturating_sub(darken).max(block))
     }
     pub(super) fn brightness(&self, x: i32, y: i32, z: i32) -> Option<u8> {
         let (sky, block) = self.sky_and_block(x, y, z)?;

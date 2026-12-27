@@ -666,7 +666,7 @@ fn title_actionbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 
 fn title_show(ctx: &CommandContext<Source>, part: TitlePart) -> Result<i32, CommandError> {
     let targets = resolved_targets(ctx, "targets")?;
-    let text = PlainText(component_text(ctx.string("title").unwrap_or_default()));
+    let text = PlainText::rich(ctx.string("title").unwrap_or_default());
     let packet = match part {
         TitlePart::Title => PlayerPacket::Title(SetTitleText { text }),
         TitlePart::Subtitle => PlayerPacket::Subtitle(SetSubtitleText { text }),
@@ -753,12 +753,12 @@ fn tellraw_tree() -> NodeBuilder<Source> {
         .then(argument("targets", ArgumentType::players()).then(
             argument("message", ArgumentType::Component).executes(|ctx| {
                 let targets = resolved_targets(ctx, "targets")?;
-                let text = component_text(ctx.string("message").unwrap_or_default());
+                let text = PlainText::rich(ctx.string("message").unwrap_or_default());
                 packets(
                     ctx,
                     targets,
                     PlayerPacket::Tellraw(SystemChat {
-                        content: PlainText(text),
+                        content: text,
                         overlay: false,
                     }),
                 )
@@ -783,6 +783,12 @@ const SOUND_SOURCES: [(&str, i32); 11] = [
     ("voice", 9),
     ("ui", 10),
 ];
+
+/// The random seed of a sound packet. The client picks the sound's variation and pitch from it,
+/// so a constant seed would replay the same recording every time.
+pub(crate) fn sound_seed() -> i64 {
+    uuid::Uuid::new_v4().as_u128() as i64
+}
 
 /// Vanilla writes a sound as `Holder<SoundEvent>` (`ByteBufCodecs.holder`): a registry entry is
 /// sent as its id plus one, because 0 announces an inline sound event.
@@ -944,7 +950,7 @@ fn play_sound(
                 z: (sound_pos[2] * 8.0) as i32,
                 volume: sound_volume,
                 pitch,
-                seed: 0,
+                seed: sound_seed(),
             }),
         )?;
         heard.push(uuid);
@@ -1331,7 +1337,13 @@ fn particle(
             randomization: ferrite_protocol::VarInt(0),
         }),
     )?;
-    feedback(ctx, "commands.particle.success", vec![raw])
+    let id = raw.split('{').next().unwrap_or_default();
+    let name = if id.contains(':') {
+        id.to_owned()
+    } else {
+        format!("minecraft:{id}")
+    };
+    feedback(ctx, "commands.particle.success", vec![name])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1660,7 +1672,7 @@ fn worldborder_get(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     feedback(
         ctx,
         "commands.worldborder.get",
-        vec![ferrite_command::error::java_double(diameter)],
+        vec![format!("{diameter:.0}")],
     )
 }
 
@@ -1941,7 +1953,7 @@ mod tests {
     fn title_subcommands_send_components_and_times() {
         let actions = success("title @s title {\"text\":\"Hello\"}");
         match only_packet(&actions) {
-            PlayerPacket::Title(packet) => assert_eq!(packet.text.0, "Hello"),
+            PlayerPacket::Title(packet) => assert!(packet.text.0.ends_with("{\"text\":\"Hello\"}")),
             other => panic!("expected title, got {other:?}"),
         }
         assert_eq!(
@@ -1980,7 +1992,10 @@ mod tests {
     fn tellraw_sends_the_component_text() {
         let actions = success("tellraw @s {\"text\":\"Hello\",\"extra\":[\" world\"]}");
         match only_packet(&actions) {
-            PlayerPacket::Tellraw(chat) => assert_eq!(chat.content.0, "Hello world"),
+            PlayerPacket::Tellraw(chat) => assert_eq!(
+                chat.content,
+                PlainText::rich("{\"text\":\"Hello\",\"extra\":[\" world\"]}")
+            ),
             other => panic!("expected tellraw, got {other:?}"),
         }
         denied("tellraw @s hello");
@@ -2269,7 +2284,7 @@ mod tests {
             PlayerPacket::BorderCenter(_)
         ));
         let actions = execute("worldborder get");
-        assert!(only_feedback(&actions).text.contains("120.0"));
+        assert!(only_feedback(&actions).text.contains("120 block"));
         let actions = execute("worldborder damage amount 0.5");
         assert_eq!(
             only_feedback(&actions).key,

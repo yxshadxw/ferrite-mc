@@ -916,11 +916,14 @@ fn execute_with_data(ctx: &CommandContext<Source>, kind: WithSource) -> Result<i
         }
     };
     let root = root.ok_or_else(|| CommandError::failed("That target has no data"))?;
-    let value = if path.is_root() {
-        Some(root)
-    } else {
-        path.get(&root)
-    };
+    let mut values = path.get_all(&root).map_err(CommandError::failed)?;
+    if values.len() > 1 {
+        return Err(CommandError::failed(super::feedback::render(
+            "commands.data.get.multiple",
+            &[],
+        )));
+    }
+    let value = values.pop();
     // `commands.function.error.missing_argument`-style failures: the path must hold a compound.
     match value {
         Some(Tag::Compound(compound)) => run_command(source, name_arg(ctx)?, Some(&compound)),
@@ -1379,6 +1382,7 @@ mod tests {
             let mut index = state.entities.lock().unwrap();
             for i in [1u128, 2u128, 3u128] {
                 index.insert(crate::game::entity_index::CommandEntity {
+                    job: None,
                     uuid: uuid::Uuid::from_u128(i),
                     network_id: i as i32,
                     kind: pig_id,
@@ -1495,6 +1499,7 @@ mod tests {
             let state = source.state.lock().unwrap();
             let mut index = state.entities.lock().unwrap();
             index.insert(crate::game::entity_index::CommandEntity {
+                job: None,
                 uuid: mob_uuid,
                 network_id: 22,
                 kind: cow_id,

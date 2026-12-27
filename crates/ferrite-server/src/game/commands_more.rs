@@ -71,6 +71,8 @@ pub struct MoreState {
     pub spectators: std::collections::BTreeSet<uuid::Uuid>,
     /// The ender dragon fight in the end.
     pub end_fight: super::end_fight::FightState,
+    /// Who sleeps, per world.
+    pub sleep: std::collections::HashMap<super::WorldId, super::bed::SleepStatus>,
     /// Monotonic revision bumped whenever `advancements` is mutated.
     pub advancements_rev: u64,
     /// Monotonic revision bumped whenever `recipes` or `recipe_settings` is mutated.
@@ -279,7 +281,7 @@ impl TickControl {
     }
 
     /// `(p50, p95, p99)` of the last 100 region tick durations in milliseconds.
-    pub fn percentiles(&self) -> Option<(f64, f64, f64)> {
+    pub fn percentiles(&self) -> Option<(f64, f64, f64, usize)> {
         let mut samples: Vec<u32> = self
             .samples
             .lock()
@@ -296,7 +298,12 @@ impl TickControl {
             let index = rank.saturating_sub(1).min(samples.len() - 1);
             f64::from(samples[index]) / 1000.0
         };
-        Some((percentile(0.50), percentile(0.95), percentile(0.99)))
+        Some((
+            percentile(0.50),
+            percentile(0.95),
+            percentile(0.99),
+            samples.len(),
+        ))
     }
 }
 
@@ -1019,7 +1026,7 @@ fn tick_tree() -> NodeBuilder<Source> {
                     format!("{:.1}", 1000.0 / f64::from(target)),
                 ],
             )?;
-            if let Some((p50, p95, p99)) = control.percentiles() {
+            if let Some((p50, p95, p99, samples)) = control.percentiles() {
                 feedback(
                     ctx,
                     "commands.tick.query.percentiles",
@@ -1027,6 +1034,7 @@ fn tick_tree() -> NodeBuilder<Source> {
                         format!("{p50:.1}"),
                         format!("{p95:.1}"),
                         format!("{p99:.1}"),
+                        samples.to_string(),
                     ],
                 )?;
             }
@@ -4035,7 +4043,7 @@ mod tests {
         let Some(Action::Feedback(feedback)) = actions.last() else {
             panic!("expected percentile feedback, got {actions:?}");
         };
-        assert_eq!(feedback.args, ["3.0", "5.0", "5.0"]);
+        assert_eq!(feedback.args, ["3.0", "5.0", "5.0", "5"]);
     }
 
     #[test]

@@ -282,24 +282,40 @@ pub fn announcement_component(
         .replace('/', ".");
     let title = super::feedback::render(&format!("advancements.{path}.title"), &[]);
     let (key, color) = match entry.frame.as_str() {
-        "goal" => ("chat.type.advancement.goal", Some("green")),
-        "challenge" => ("chat.type.advancement.challenge", Some("dark_purple")),
-        _ => ("chat.type.advancement.task", Some("green")),
+        "goal" => ("chat.type.advancement.goal", "green"),
+        "challenge" => ("chat.type.advancement.challenge", "dark_purple"),
+        _ => ("chat.type.advancement.task", "green"),
     };
     let bracketed = format!("[{title}]");
     let fallback = super::feedback::render(key, &[player, &bracketed]);
-    // The title argument is itself translatable, so a localized client renders the advancement
-    // name in its own language instead of the server's English fallback.
-    let title_arg = ferrite_protocol::types::PlainText::translatable(
-        &format!("advancements.{path}.title"),
-        &[],
-        None,
-        Some(&bracketed),
+    // `AdvancementHolder.name`: only the bracketed title is coloured, and hovering it shows the
+    // title with the description. Everything is translatable so that each client sees its own
+    // language.
+    let text = |suffix: &str| {
+        let key = format!("advancements.{path}.{suffix}");
+        let english = super::feedback::render(&key, &[]);
+        serde_json::json!({ "translate": key, "fallback": english })
+    };
+    let title_arg = ferrite_protocol::types::PlainText::rich(
+        &serde_json::json!({
+            "translate": "chat.square_brackets",
+            "with": [text("title")],
+            "color": color,
+            "hover_event": {
+                "action": "show_text",
+                "value": {
+                    "text": "",
+                    "color": color,
+                    "extra": [text("title"), { "text": "\n" }, text("description")],
+                },
+            },
+        })
+        .to_string(),
     );
     Some(ferrite_protocol::types::PlainText::translatable(
         key,
         &[player.to_owned(), title_arg.0],
-        color,
+        None,
         Some(&fallback),
     ))
 }

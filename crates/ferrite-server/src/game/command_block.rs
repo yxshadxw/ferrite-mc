@@ -620,7 +620,11 @@ impl CommandBlocks {
             Err(error) => (false, error),
         };
         if state.track_output {
-            state.last_output = Some(Tag::String(output.clone()));
+            state.last_output = Some(super::op_feed::last_output(
+                &output,
+                success,
+                &super::op_feed::clock(),
+            ));
         }
         if !output.trim().is_empty() {
             self.outputs.push((pos, success, output.clone()));
@@ -672,6 +676,25 @@ mod tests {
     use ferrite_nbt::snbt;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// The answer inside `LastOutput`, after checking the `[HH:mm:ss] ` in front of it.
+    fn tracked_output(state: &State) -> String {
+        let Some(Tag::Compound(output)) = &state.last_output else {
+            panic!("no output: {:?}", state.last_output);
+        };
+        let Some(Tag::String(time)) = output.get("text") else {
+            panic!("no time: {output:?}");
+        };
+        assert!(
+            chrono::NaiveTime::parse_from_str(time, "[%H:%M:%S] ").is_ok(),
+            "{time:?}"
+        );
+        let Some(Tag::List(ferrite_nbt::List::Compound(extra))) = output.get("extra") else {
+            panic!("no answer: {output:?}");
+        };
+        assert_eq!(extra.len(), 1);
+        snbt::format(&Tag::Compound(extra[0].clone()))
+    }
 
     #[derive(Default)]
     struct Recorder {
@@ -879,8 +902,8 @@ mod tests {
         assert!(state.powered);
         assert_eq!(state.success_count, 1);
         assert_eq!(
-            state.last_output,
-            Some(Tag::String("ran 'say hi'".into())),
+            tracked_output(&state),
+            "{text:\"ran 'say hi'\"}",
             "TrackOutput defaults to on"
         );
     }
@@ -1155,8 +1178,8 @@ mod tests {
         assert!(state.disabled);
         assert_eq!(state.failure_count, MAX_FAILURES);
         assert_eq!(
-            state.last_output,
-            Some(Tag::String("unknown command 'fail always'".into()))
+            tracked_output(&state),
+            "{text:\"\",color:\"red\",extra:[{text:\"unknown command 'fail always'\"}]}"
         );
     }
 

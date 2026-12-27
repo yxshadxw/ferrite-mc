@@ -111,6 +111,7 @@ impl DamageKind {
                 | Self::Freeze
                 | Self::InWall
                 | Self::GenericKill
+                | Self::Generic
         )
     }
 
@@ -316,8 +317,13 @@ impl FoodData {
     /// `FoodConstants.saturationByModifier(food, modifier)` (= nutrition * modifier * 2) capped
     /// by the new food level.
     pub fn eat(&mut self, nutrition: i32, saturation_modifier: f32) {
+        self.add(nutrition, nutrition as f32 * saturation_modifier * 2.0);
+    }
+
+    /// `FoodData.eat(FoodProperties)`: the `minecraft:food` component already holds saturation
+    /// points, not the modifier.
+    pub fn add(&mut self, nutrition: i32, saturation: f32) {
         self.food = (self.food + nutrition).min(MAX_FOOD);
-        let saturation = nutrition as f32 * saturation_modifier * 2.0;
         self.saturation = (self.saturation + saturation)
             .min(MAX_SATURATION)
             .min(self.food as f32);
@@ -374,6 +380,27 @@ fn queue_damage(queue: &mut EnvironmentDamage, kind: DamageKind, amount: f32) {
     }
 }
 
+/// Where a player looks up whether the server has operators: without any, vanilla protects no
+/// spawn.
+#[derive(Clone, Default)]
+pub struct Operators {
+    /// The world settings name at least one.
+    pub configured: bool,
+    pub lists: Option<std::sync::Arc<ferrite_admin::AdminLists>>,
+}
+
+impl std::fmt::Debug for Operators {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Operators({})", self.any())
+    }
+}
+
+impl Operators {
+    pub fn any(&self) -> bool {
+        self.configured || self.lists.as_ref().is_some_and(|all| !all.ops.is_empty())
+    }
+}
+
 /// Health, hunger and the per-tick environmental trackers of one player.
 #[derive(Debug, Clone)]
 pub struct Survival {
@@ -382,8 +409,6 @@ pub struct Survival {
     pub max_health: f32,
     /// Base max health before effect modifiers.
     pub base_max_health: f32,
-    /// The `max_health` the client was last told, so it is resent only when it changes.
-    pub sent_max_health: f32,
     /// `LivingEntity.absorptionAmount`.
     pub absorption: f32,
     pub food: FoodData,
@@ -397,12 +422,12 @@ pub struct Survival {
     pub fire_ticks: i32,
     /// `ticksFrozen` (`Entity.getTicksFrozen`, 0..=140 in powder snow).
     pub freeze_ticks: i32,
-    /// Last synced `Entity` shared-flags byte (index 0: fire, sneak, sprint, glide).
-    pub sent_entity_flags: u8,
-    /// Last synced `Entity` frozen ticks (index 7).
-    pub sent_freeze_ticks: i32,
-    /// The absorption the client was last told, which draws its yellow hearts.
-    pub sent_absorption: f32,
+    /// The block and crack stage other players were last shown.
+    pub sent_breaking: Option<(i64, i8)>,
+    /// Blocks this player's `/setblock destroy` or `/fill destroy` broke.
+    pub command_destroyed: Vec<([i32; 3], u16)>,
+    /// Last synced pose (index 6) and item-use flags (index 8).
+    pub sent_pose: i32,
     /// Ticks spent continuously asleep in a bed (vanilla skips night at 100 ticks).
     pub sleep_ticks: u16,
     /// Distance fallen since leaving the ground (`Entity.fallDistance`).
@@ -445,10 +470,6 @@ pub struct Survival {
     pub death_component: Option<ferrite_protocol::types::PlainText>,
     /// The held item currently being eaten (`LivingEntity.useItem`).
     pub eating: Option<Eating>,
-    /// Last `minecraft:water_movement_efficiency` Depth Strider level synced to the client.
-    pub sent_depth_strider: i32,
-    /// Last `minecraft:sneaking_speed` Swift Sneak level synced to the client.
-    pub sent_swift_sneak: i32,
     /// Sculk shrieker warning level (`WardenSpawnTracker`, 0..=4).
     pub shrieker_warning: u8,
     /// Ticks remaining before this player can trigger another sculk shrieker (90 ticks vanilla).
@@ -467,8 +488,9 @@ pub struct Survival {
     pub moved_wrongly_threshold: f64,
     /// `server.properties` `spawn-protection`: radius non-operators cannot modify.
     pub spawn_protection: i32,
+    pub operators: Operators,
     /// Bell blocks rung by this player this tick; drained by the region to illuminate raiders.
-    pub rung_bells: Vec<[i32; 3]>,
+    pub rung_bells: Vec<([i32; 3], u8)>,
     last_synced: (f32, i32, f32),
     /// Cached `(inventory.revision(), effects.revision(), base_max_health.to_bits())` for O(1)
     /// `refresh_attributes` fast-skip on unchanged ticks.
@@ -477,6 +499,12 @@ pub struct Survival {
     pub ride_jump_power: i32,
     /// `creaking_heart` blocks broken this tick; region removes their linked `Creaking`.
     pub broken_hearts: Vec<[i32; 3]>,
+    /// Beds (their head) the player wants to lie down in; the region looks for monsters first.
+    pub bed_requests: Vec<[i32; 3]>,
+    /// Occupied beds the player used, which throws a villager out.
+    pub bed_knocks: Vec<[i32; 3]>,
+    /// Set by a hit, which ends sleep (`LivingEntity.hurtServer`).
+    pub shaken: bool,
 }
 
 /// What the player's effects do to the air supply while the eyes are underwater.
@@ -502,7 +530,6 @@ impl Default for Survival {
             health: MAX_HEALTH,
             max_health: MAX_HEALTH,
             base_max_health: MAX_HEALTH,
-            sent_max_health: MAX_HEALTH,
             absorption: 0.0,
             food: FoodData::default(),
             invulnerable: 0,
@@ -510,9 +537,9 @@ impl Default for Survival {
             underwater_air: UnderwaterAir::Drain,
             fire_ticks: 0,
             freeze_ticks: 0,
-            sent_entity_flags: 0,
-            sent_freeze_ticks: 0,
-            sent_absorption: 0.0,
+            sent_breaking: None,
+            command_destroyed: Vec::new(),
+            sent_pose: 0,
             sleep_ticks: 0,
             fall_distance: 0.0,
             fall_reset: false,
@@ -534,8 +561,6 @@ impl Default for Survival {
             death_message: None,
             death_component: None,
             eating: None,
-            sent_depth_strider: 0,
-            sent_swift_sneak: 0,
             shrieker_warning: 0,
             shrieker_cooldown: 0,
             bundle_selected: -1,
@@ -544,11 +569,15 @@ impl Default for Survival {
             moved_too_quickly_multiplier: crate::game::movement::DEFAULT_MULTIPLIER,
             moved_wrongly_threshold: crate::game::movement::DEFAULT_MOVED_WRONGLY_THRESHOLD,
             spawn_protection: 16,
+            operators: Operators::default(),
             rung_bells: Vec::new(),
             last_synced: (MAX_HEALTH, MAX_FOOD, 5.0),
             attr_cache: (u64::MAX, u64::MAX, 0),
             ride_jump_power: 0,
             broken_hearts: Vec::new(),
+            bed_requests: Vec::new(),
+            bed_knocks: Vec::new(),
+            shaken: false,
         }
     }
 }
@@ -675,6 +704,7 @@ impl Survival {
             remaining -= absorbed;
         }
         self.invulnerable = INVULNERABLE_TICKS;
+        self.shaken = true;
         if remaining > 0.0 {
             self.health = (self.health - remaining).max(0.0);
         }
@@ -746,10 +776,10 @@ impl Survival {
         // A drop larger than any real fall in one tick is a teleport (terminal velocity is
         // ~3.9 blocks/tick); creative players never accumulate a fall.
         let teleported = (self.last_pos[1] - pos[1]).abs() > 8.0;
-        if pos[1] < self.last_pos[1] && !teleported && survival {
+        if pos[1] < self.last_pos[1] && !teleported && gamemode != 3 {
             self.fall_distance += self.last_pos[1] - pos[1];
         }
-        if teleported || !survival || self.fall_reset {
+        if teleported || gamemode == 3 || self.fall_reset {
             self.fall_distance = 0.0;
         }
         if eye_in_water || feet_in_lava {
@@ -1058,15 +1088,18 @@ mod tests {
             saturation: 0.0,
             ..Default::default()
         };
-        food.eat(4, 2.4); // apple: 4 * 2.4 * 2 = 19.2, capped at food 14
-        assert_eq!(food.food, 14);
-        assert!((food.saturation - 14.0).abs() < 1e-6);
+        food.eat(2, 0.1); // a slice of cake: 2 * 0.1 * 2
+        assert_eq!(food.food, 12);
+        assert!((food.saturation - 0.4).abs() < 1e-6);
+        food.add(4, 2.4); // an apple
+        assert_eq!(food.food, 16);
+        assert!((food.saturation - 2.8).abs() < 1e-6);
         let mut food = FoodData {
             food: 20,
             saturation: 0.0,
             ..Default::default()
         };
-        food.eat(8, 12.8); // cooked beef bottoms out at the 20-point cap
+        food.add(8, 25.0); // capped by the food level
         assert_eq!(food.food, 20);
         assert!((food.saturation - 20.0).abs() < 1e-6);
     }
@@ -1155,7 +1188,9 @@ mod tests {
             last_pos: [0.5, 70.0, 0.5],
             ..Default::default()
         };
+        s.fall_reset = true;
         s.environment_tick([0.5, 65.0, 0.5], false, false, false, false, 1, false);
+        s.fall_reset = false;
         let queue = s.environment_tick([0.5, 64.0, 0.5], true, false, false, false, 0, false);
         assert!(damage(queue).is_empty());
         // Sliding down a ladder (fall_reset) lands without damage.

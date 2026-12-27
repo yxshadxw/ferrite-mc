@@ -353,6 +353,7 @@ pub fn load_dimension_generator(
             biome_source,
             end_biomes,
             surface_biomes: SurfaceBiomeIds::default(),
+            spawn_target: crate::spawn::parse_spawn_targets(&ns),
             palette,
         },
     })

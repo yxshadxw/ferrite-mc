@@ -48,6 +48,10 @@ impl Flags {
     /// Moved by a teleport; trackers send a teleport instead of a delta move.
     pub const TELEPORTED: u16 = 1 << 6;
     pub const NO_PHYSICS: u16 = 1 << 7;
+    /// `Entity.isInvulnerable`: only creative players and the void hurt it.
+    pub const INVULNERABLE: u16 = 1 << 8;
+    /// `Entity.isSilent`: it makes no sound.
+    pub const SILENT: u16 = 1 << 9;
 
     pub fn has(self, flag: u16) -> bool {
         self.0 & flag != 0
@@ -351,6 +355,14 @@ pub struct EntityStore {
     index: SectionIndex,
     /// Hurt and death sounds queued by `mob::hurt_with` for the owning region to play.
     mob_sounds: Vec<MobSound>,
+    /// Entity events (`Level.broadcastEntityEvent`) queued outside the AI's event list.
+    statuses: Vec<(EntityKey, u8)>,
+    /// Landed hits, for the damage event every viewer's client animates.
+    hurts: Vec<MobHurt>,
+    /// Mobs that just bit another one, for their arm swing and attack sound.
+    bites: Vec<EntityKey>,
+    /// Hits a player is to blame for, in order.
+    credits: Vec<(EntityKey, Uuid)>,
     categories: CategoryCounts,
 }
 
@@ -361,6 +373,17 @@ pub struct MobSound {
     pub kind: MobKind,
     pub baby: bool,
     pub death: bool,
+    pub cube_size: u8,
+    /// The mob's own cry when it differs from its kind's ([`crate::voice::own`]).
+    pub own: Option<&'static str>,
+}
+
+/// A landed hit that starts the hurt animation (`Level.broadcastDamageEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobHurt {
+    pub key: EntityKey,
+    /// The mob that did it, if one did.
+    pub attacker: Option<EntityKey>,
 }
 
 /// Cap on queued sounds so an unattended store cannot grow without bound.
@@ -389,6 +412,10 @@ impl EntityStore {
             by_id: HashMap::new(),
             index: SectionIndex::default(),
             mob_sounds: Vec::new(),
+            statuses: Vec::new(),
+            hurts: Vec::new(),
+            bites: Vec::new(),
+            credits: Vec::new(),
             categories: CategoryCounts::default(),
         }
     }
@@ -452,6 +479,56 @@ impl EntityStore {
     /// Takes every queued hurt and death sound.
     pub fn take_mob_sounds(&mut self) -> Vec<MobSound> {
         std::mem::take(&mut self.mob_sounds)
+    }
+
+    /// Queues an entity event for the owning region to broadcast.
+    pub fn push_status(&mut self, key: EntityKey, status: u8) {
+        if self.statuses.len() < MOB_SOUND_CAP {
+            self.statuses.push((key, status));
+        }
+    }
+
+    pub fn take_statuses(&mut self) -> Vec<(EntityKey, u8)> {
+        std::mem::take(&mut self.statuses)
+    }
+
+    /// Queues the damage event of a landed hit.
+    pub fn push_hurt(&mut self, key: EntityKey) {
+        if self.hurts.len() < MOB_SOUND_CAP {
+            self.hurts.push(MobHurt {
+                key,
+                attacker: None,
+            });
+        }
+    }
+
+    /// Queues a mob's attack on another mob; the hit it just landed becomes its own.
+    pub fn push_bite(&mut self, attacker: EntityKey, victim: EntityKey) {
+        if let Some(hurt) = self.hurts.last_mut().filter(|h| h.key == victim) {
+            hurt.attacker = Some(attacker);
+        }
+        if self.bites.len() < MOB_SOUND_CAP {
+            self.bites.push(attacker);
+        }
+    }
+
+    pub fn take_hurts(&mut self) -> Vec<MobHurt> {
+        std::mem::take(&mut self.hurts)
+    }
+
+    pub fn take_bites(&mut self) -> Vec<EntityKey> {
+        std::mem::take(&mut self.bites)
+    }
+
+    /// Remembers that `player` is to blame for a hit on this mob.
+    pub fn push_credit(&mut self, key: EntityKey, player: Uuid) {
+        if self.credits.len() < MOB_SOUND_CAP {
+            self.credits.push((key, player));
+        }
+    }
+
+    pub fn take_credits(&mut self) -> Vec<(EntityKey, Uuid)> {
+        std::mem::take(&mut self.credits)
     }
 
     pub fn len(&self) -> usize {

@@ -169,6 +169,7 @@ pub fn tick_goat(
         }
         PHASE_CHARGE => {
             let Some(target) = ram_target else {
+                events.push(MobEvent::Status { key, status: 59 });
                 reset_ram(store, key, rng);
                 return GoatStep::Idle;
             };
@@ -204,11 +205,12 @@ pub fn tick_goat(
                     volume: 1.0,
                     pitch: 1.0,
                 });
+                events.push(MobEvent::Status { key, status: 59 });
                 reset_ram(store, key, rng);
                 return GoatStep::Idle;
             }
             if let Some(victim) = find_ram_mob_impact(store, key, start) {
-                let _ = mob::hurt(store, victim, damage, Some(start));
+                let _ = mob::bite(store, key, victim, damage, start);
                 mob::knockback_with(store, victim, start, knockback, 0.4);
                 events.push(MobEvent::Sound {
                     at: start,
@@ -216,6 +218,7 @@ pub fn tick_goat(
                     volume: 1.0,
                     pitch: 1.0,
                 });
+                events.push(MobEvent::Status { key, status: 59 });
                 reset_ram(store, key, rng);
                 return GoatStep::Idle;
             }
@@ -231,6 +234,7 @@ pub fn tick_goat(
                         is_screaming,
                     });
                 }
+                events.push(MobEvent::Status { key, status: 59 });
                 reset_ram(store, key, rng);
                 return GoatStep::Idle;
             }
@@ -256,6 +260,7 @@ pub fn tick_goat(
                     volume: 1.0,
                     pitch: 1.0,
                 });
+                events.push(MobEvent::Status { key, status: 58 });
                 return GoatStep::Preparing { target };
             }
             // Otherwise try a long jump when cooldown is ready and on ground.

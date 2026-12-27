@@ -217,6 +217,17 @@ pub fn insert_decorated_pot(
     Some(inserted)
 }
 
+/// How full a decorated pot is, 0 to 1.
+pub fn pot_fill(source: &AnvilChunkSource, pos: [i32; 3]) -> f32 {
+    source
+        .block_entity(pos[0], pos[1], pos[2])
+        .and_then(|entity| match entity.data.get("item") {
+            Some(Tag::Compound(item)) => ItemStack::from_nbt(item).ok(),
+            _ => None,
+        })
+        .map_or(0.0, |item| item.count as f32 / item.max_stack_size() as f32)
+}
+
 /// Vanilla `CreakingHeartBlock.hasRequiredLogs`: checks aligned `pale_oak_log` (or wood) on both
 /// sides of `axis` (`x`/`y`/`z`) and computes `uprooted` / `dormant` / `awake` (at night).
 pub fn evaluate_creaking_heart(
@@ -224,6 +235,7 @@ pub fn evaluate_creaking_heart(
     pos: [i32; 3],
     state: u16,
     is_night: bool,
+    has_creaking: bool,
 ) -> Option<(u16, bool)> {
     let (name, _) = ferrite_data::blocks::state(state)?;
     if name != "minecraft:creaking_heart" {
@@ -252,7 +264,8 @@ pub fn evaluate_creaking_heart(
     };
     let aligned = is_pale_log([pos[0] + dx, pos[1] + dy, pos[2] + dz])
         && is_pale_log([pos[0] - dx, pos[1] - dy, pos[2] - dz]);
-    let target_state = if !aligned {
+    // `updateCreakingState`: a heart with a living creaking stays rooted.
+    let target_state = if !aligned && !has_creaking {
         "uprooted"
     } else if is_night {
         "awake"
@@ -264,6 +277,137 @@ pub fn evaluate_creaking_heart(
         let _ = source.set_block(pos[0], pos[1], pos[2], u32::from(next));
     }
     Some((next, target_state == "awake"))
+}
+
+const SIDES: [([i32; 3], &str); 6] = [
+    ([0, -1, 0], "down"),
+    ([0, 1, 0], "up"),
+    ([0, 0, -1], "north"),
+    ([0, 0, 1], "south"),
+    ([-1, 0, 0], "west"),
+    ([1, 0, 0], "east"),
+];
+
+fn shuffled_sides(rng: &mut ferrite_entity::Rng) -> [([i32; 3], &'static str); 6] {
+    let mut sides = SIDES;
+    for i in (1..sides.len()).rev() {
+        sides.swap(i, rng.next_int(i as i32 + 1) as usize);
+    }
+    sides
+}
+
+/// `CreakingHeartBlockEntity.spreadResin`: the free side of a pale oak log up to two logs away
+/// from the heart, and the resin clump that belongs there.
+pub fn spread_resin(
+    source: &AnvilChunkSource,
+    heart: [i32; 3],
+    rng: &mut ferrite_entity::Rng,
+) -> Option<([i32; 3], u16)> {
+    let state_at = |p: [i32; 3]| {
+        source
+            .block(p[0], p[1], p[2])
+            .and_then(|s| u16::try_from(s).ok())
+    };
+    let is_log = |p: [i32; 3]| {
+        state_at(p)
+            .and_then(ferrite_data::blocks::state)
+            .is_some_and(|(name, _)| {
+                ferrite_data::tags::contains(
+                    "block",
+                    "pale_oak_logs",
+                    name.trim_start_matches("minecraft:"),
+                )
+            })
+    };
+    let step = |p: [i32; 3], d: [i32; 3]| [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+    let clump = ferrite_data::blocks::default_state("resin_clump")?;
+    let mut queue = std::collections::VecDeque::from([(heart, 0)]);
+    let mut seen = vec![heart];
+    let mut visited = 0;
+    while let Some((at, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 64 {
+            break;
+        }
+        if is_log(at) {
+            for (offset, side) in shuffled_sides(rng) {
+                let spot = step(at, offset);
+                let face = match side {
+                    "down" => "up",
+                    "up" => "down",
+                    "north" => "south",
+                    "south" => "north",
+                    "west" => "east",
+                    _ => "west",
+                };
+                let Some(state) = state_at(spot) else {
+                    continue;
+                };
+                let name = ferrite_data::blocks::state(state).map(|(name, _)| name);
+                let base = match name {
+                    Some("minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") => {
+                        Some(clump)
+                    }
+                    Some("minecraft:water") if property(state, "level") == Some("0") => {
+                        with_props(clump, &[("waterlogged", "true")])
+                    }
+                    Some("minecraft:resin_clump") => Some(state),
+                    _ => None,
+                };
+                if let Some(base) = base
+                    && property(base, face) != Some("true")
+                {
+                    return Some((spot, with_props(base, &[(face, "true")])?));
+                }
+            }
+        }
+        if depth < 2 {
+            for (offset, _) in shuffled_sides(rng) {
+                let next = step(at, offset);
+                if !seen.contains(&next) && is_log(next) {
+                    seen.push(next);
+                    queue.push_back((next, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `SpawnUtil.trySpawnMob` for a creaking: five tries within 16 blocks, on solid ground that is
+/// no leaves.
+pub fn creaking_spot(
+    source: &AnvilChunkSource,
+    heart: [i32; 3],
+    rng: &mut ferrite_entity::Rng,
+) -> Option<[f64; 3]> {
+    use ferrite_entity::physics::{BlockGetter, no_collision, shape_top};
+    let blocks = super::bed::Blocks(source);
+    (0..5).find_map(|_| {
+        let x = heart[0] + rng.next_int(33) - 16;
+        let z = heart[2] + rng.next_int(33) - 16;
+        let y = (heart[1] - 9..heart[1] + 8).rev().find(|&y| {
+            let ground = blocks.block_state(x, y, z);
+            let above = blocks.block_state(x, y + 1, z);
+            above.is_some()
+                && shape_top(above).is_none()
+                && ground.is_some_and(|state| {
+                    ferrite_data::block_props::get(state).full_collision
+                        && ferrite_data::blocks::state(state)
+                            .is_some_and(|(name, _)| !name.ends_with("_leaves"))
+                })
+        })?;
+        let at = [f64::from(x) + 0.5, f64::from(y) + 1.0, f64::from(z) + 0.5];
+        let body = AABB::new(
+            at[0] - 0.45,
+            at[1],
+            at[2] - 0.45,
+            at[0] + 0.45,
+            at[1] + 2.7,
+            at[2] + 0.45,
+        );
+        no_collision(&blocks, body).then_some(at)
+    })
 }
 
 /// Vanilla `BellBlockEntity.makeRaidersGlow`: highlights every raider within 48 blocks of the
@@ -355,11 +499,11 @@ mod tests {
         source.set_block(8, 64, 8, u32::from(heart)).unwrap();
         source.set_block(8, 65, 8, u32::from(log)).unwrap();
         let (day_st, awake_day) =
-            evaluate_creaking_heart(&source, [8, 64, 8], heart, false).unwrap();
+            evaluate_creaking_heart(&source, [8, 64, 8], heart, false, false).unwrap();
         assert!(!awake_day);
         assert_eq!(property(day_st, "creaking_heart_state"), Some("dormant"));
         let (night_st, awake_night) =
-            evaluate_creaking_heart(&source, [8, 64, 8], day_st, true).unwrap();
+            evaluate_creaking_heart(&source, [8, 64, 8], day_st, true, false).unwrap();
         assert!(awake_night);
         assert_eq!(property(night_st, "creaking_heart_state"), Some("awake"));
 

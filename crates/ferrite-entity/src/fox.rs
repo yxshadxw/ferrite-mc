@@ -163,7 +163,13 @@ pub fn tick_fox_with_sneaking(
         reset_crouch(store, key);
         let ready = mob::state(store, key).is_some_and(|s| s.attack_cooldown == 0);
         if ready {
-            mob::hurt(store, prey_key, MobKind::Fox.attack_damage(), Some(start));
+            mob::bite(
+                store,
+                key,
+                prey_key,
+                MobKind::Fox.attack_damage(),
+                start,
+            );
             if let Some(state) = mob::state_mut(store, key) {
                 state.attack_cooldown = MELEE_COOLDOWN;
             }
@@ -428,6 +434,93 @@ fn take_item(store: &mut EntityStore, fox: EntityKey, item_key: EntityKey) {
     }
     if let Some(state) = mob::state_mut(store, fox) {
         state.equipment[usize::from(mob::MAIN_HAND)] = id;
+        state.since_eaten = 0;
+    }
+}
+
+/// `Fox.isConsumableFood`.
+fn is_food(id: u16) -> bool {
+    use ferrite_item::component_ids as ids;
+    let stack = ferrite_item::ItemStack::new(id);
+    id != 0
+        && stack.effective_component(ids::FOOD).is_some()
+        && stack.effective_component(ids::CONSUMABLE).is_some()
+}
+
+/// `Fox.aiStep`: food in the mouth is chewed from tick 560 on and eaten after 600, and food on
+/// the ground is taken for anything inedible (`Fox.canHoldItem`), which it spits out.
+pub fn tick_mouth(
+    store: &mut EntityStore,
+    key: EntityKey,
+    start: Vec3,
+    on_ground: bool,
+    rng: &mut crate::rng::Rng,
+    events: &mut Vec<crate::ai::MobEvent>,
+) {
+    use crate::ai::MobEvent;
+    let slot = usize::from(mob::MAIN_HAND);
+    let Some(state) = mob::state_mut(store, key) else {
+        return;
+    };
+    let held = state.equipment[slot];
+    if held == 0 {
+        return;
+    }
+    state.since_eaten = state.since_eaten.saturating_add(1);
+    if is_food(held) {
+        if state.target.is_some() || !on_ground {
+            return;
+        }
+        if state.since_eaten > 600 {
+            let left = ferrite_item::ItemStack::new(held)
+                .effective_component(ferrite_item::component_ids::USE_REMAINDER);
+            state.equipment[slot] = match left {
+                Some(ferrite_item::Component::UseRemainder(rest)) => rest.item,
+                _ => 0,
+            };
+            state.since_eaten = 0;
+        } else if state.since_eaten > 560 && rng.next_f32() < 0.1 {
+            events.push(MobEvent::Sound {
+                at: start,
+                sound: "minecraft:entity.fox.eat",
+                volume: 1.0,
+                pitch: 1.0,
+            });
+            events.push(MobEvent::Status { key, status: 45 });
+        }
+        return;
+    }
+    let food = store
+        .keys()
+        .iter()
+        .zip(store.positions())
+        .find(|&(&other, &pos)| {
+            start.distance_to_sqr(pos) <= PICKUP_REACH_SQR
+                && store.data(other).is_some_and(|d| {
+                    d.item
+                        .as_ref()
+                        .is_some_and(|i| i.can_mob_pickup && i.pickup_delay <= 0)
+                        && u16::try_from(crate::item::stack(d).item_id).is_ok_and(is_food)
+                })
+        })
+        .map(|(&other, _)| other);
+    if let Some(food) = food {
+        // `spitOutItem`.
+        let yaw = f64::from(store.data(key).map_or(0.0, |d| d.yaw)).to_radians();
+        events.push(MobEvent::ThrowItem {
+            at: Vec3::new(start.x - yaw.sin(), start.y + 1.0, start.z + yaw.cos()),
+            velocity: Vec3::ZERO,
+            item_id: held,
+            count: 1,
+            pickup_delay: 40,
+        });
+        events.push(MobEvent::Sound {
+            at: start,
+            sound: "minecraft:entity.fox.spit",
+            volume: 1.0,
+            pitch: 1.0,
+        });
+        take_item(store, key, food);
     }
 }
 

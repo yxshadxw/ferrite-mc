@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 /// Vanilla `AbstractArrow` gravity per tick.
 pub const GRAVITY: f64 = 0.05;
+/// Vanilla `LlamaSpit` gravity per tick.
+pub const LLAMA_SPIT_GRAVITY: f64 = 0.06;
 /// Vanilla arrow drag (`0.99`).
 pub const DRAG: f64 = 0.99;
 /// Vanilla `AbstractArrow` despawn age (`1200` ticks).
@@ -538,20 +540,31 @@ pub fn tick_thrown(
                     }
                 }
                 if let Some((_, target)) = best {
+                    // `selectNextMoveDirection`: every 10 to 50 ticks along one axis that
+                    // brings it closer, or straight on when within 2 blocks.
                     let delta = target - pos;
-                    let target_vel =
-                        if delta.x.abs() >= delta.y.abs() && delta.x.abs() >= delta.z.abs() {
-                            Vec3::new(delta.x.signum() * 0.45, 0.0, 0.0)
-                        } else if delta.y.abs() >= delta.z.abs() {
-                            Vec3::new(0.0, delta.y.signum() * 0.45, 0.0)
-                        } else {
-                            Vec3::new(0.0, 0.0, delta.z.signum() * 0.45)
-                        };
-                    vel = Vec3::new(
-                        vel.x + (target_vel.x - vel.x) * 0.25,
-                        vel.y + (target_vel.y - vel.y) * 0.25,
-                        vel.z + (target_vel.z - vel.z) * 0.25,
-                    );
+                    let open = |axis: usize| {
+                        let d = [delta.x, delta.y, delta.z][axis];
+                        let mut cell = [pos.x, pos.y, pos.z].map(|v| v.floor() as i32);
+                        cell[axis] += d.signum() as i32;
+                        d.abs() >= 1.0
+                            && blocks
+                                .block_state(cell[0], cell[1], cell[2])
+                                .is_none_or(|s| {
+                                    ferrite_data::block_props::collision_shape(s).is_empty()
+                                })
+                    };
+                    let turns = (state.age / 20) as usize;
+                    let axes: Vec<usize> = (0..3).filter(|&axis| open(axis)).collect();
+                    let target_vel = if delta.length_sqr() < 4.0 || axes.is_empty() {
+                        delta.normalize() * 0.15
+                    } else {
+                        let axis = axes[(turns + data_uuid.as_u128() as usize) % axes.len()];
+                        let mut v = [0.0; 3];
+                        v[axis] = [delta.x, delta.y, delta.z][axis].signum() * 0.15;
+                        Vec3::new(v[0], v[1], v[2])
+                    };
+                    vel = vel + (target_vel - vel) * 0.2;
                 }
             }
             Kind::WindCharge | Kind::BreezeWindCharge => {
@@ -713,6 +726,10 @@ pub struct PlayerHit {
     pub effect: Option<crate::effect::MobEffectInstance>,
     pub flame: bool,
     pub punch: i32,
+    /// The horizontal flight direction the victim is knocked along.
+    pub push: [f64; 2],
+    /// The projectile's entity id.
+    pub entity: i32,
     /// The shooter (`AbstractArrow.getOwner`), named in the victim's death message.
     pub owner: Option<Uuid>,
 }
@@ -763,9 +780,27 @@ thread_local! {
     /// Mobs a player's arrow killed on this region worker thread since last drained.
     static KILLS: std::cell::RefCell<Vec<(Uuid, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Boats and minecarts a projectile hit on this region worker thread since last drained.
+    static VEHICLE_HITS: std::cell::RefCell<Vec<VehicleHit>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Mobs a player's projectile hurt on this region worker thread since last drained.
     static HURT: std::cell::RefCell<Vec<(Uuid, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A projectile that struck a boat or minecart; the region hurts the vehicle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleHit {
+    pub vehicle: EntityKey,
+    pub damage: f32,
+    /// A burning arrow sets off a TNT minecart, the faster the stronger.
+    pub burning: bool,
+    pub speed_sqr: f64,
+}
+
+/// Drains the vehicle hits recorded on the current region thread.
+pub fn take_vehicle_hits() -> Vec<VehicleHit> {
+    VEHICLE_HITS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
 /// Drains arrow-kill credits recorded on the current region thread (race-free across regions).
@@ -809,6 +844,30 @@ fn collision_block(pos: Vec3, vel: Vec3, bbox: AABB) -> [i32; 3] {
         block[1] = (bbox.min.y - EPSILON).floor() as i32;
     }
     block
+}
+
+/// Where the segment `from..to` first meets a block (`Level.clip` with the collision shapes).
+fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<([i32; 3], Vec3)> {
+    let path = to - from;
+    let hit = ferrite_math::raycast_shapes(from, path, path.length(), |at| {
+        physics::shape(blocks.block_state(at.x, at.y, at.z))
+            .iter()
+            .map(|b| AABB::new(b[0], b[1], b[2], b[3], b[4], b[5]))
+            .collect::<Vec<_>>()
+    })?;
+    Some(([hit.pos.x, hit.pos.y, hit.pos.z], hit.location))
+}
+
+/// What an arrow met on its path.
+enum Struck {
+    Player(Uuid),
+    Mob(EntityKey, Option<crate::dragon::DragonPart>),
+    Vehicle(EntityKey),
+}
+
+/// `Math.signum`: zero stays zero.
+fn signum(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value.signum() }
 }
 
 /// Advances every arrow one tick: gravity, drag, block collision and entity/player hits.
@@ -897,6 +956,28 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             continue;
         }
         if arrow.stuck {
+            // `AbstractArrow.startFalling`: the block it stuck in is gone.
+            let at = store.pos(key).unwrap_or_default();
+            let point = AABB::new(at.x, at.y, at.z, at.x, at.y, at.z).inflate(0.06, 0.06, 0.06);
+            if physics::no_collision(blocks, point) {
+                if let Some(flags) = store.flags_mut(key) {
+                    flags.set(Flags::NO_PHYSICS, false);
+                }
+                if let Some(data) = store.data_mut(key) {
+                    data.arrow = Some(ArrowState {
+                        stuck: false,
+                        age: 0,
+                        ..arrow
+                    });
+                    if kind != Kind::LlamaSpit {
+                        data.metadata.set(
+                            crate::metadata::arrow::IN_GROUND,
+                            ferrite_protocol::packets::play::MetaValue::Boolean(false),
+                        );
+                    }
+                }
+                continue;
+            }
             // A landed arrow no longer moves, but still ages out like vanilla.
             arrow.age += 1;
             if arrow.age > LIFETIME {
@@ -922,32 +1003,87 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 data.arrow = Some(arrow);
             }
         }
-        let drag = if in_water && kind != Kind::Trident {
-            0.6
-        } else {
-            DRAG
-        };
+        // `AbstractArrow.tick`: water slows the arrow before it moves and air after, and gravity
+        // only shows from the next tick on.
+        let scale = |vel: Vec3, drag: f64| Vec3::new(vel.x * drag, vel.y * drag, vel.z * drag);
         let mut vel = store.vel(key).unwrap_or_default();
-        vel.y -= GRAVITY;
-        vel.x *= drag;
-        vel.y *= drag;
-        vel.z *= drag;
+        if in_water {
+            vel = scale(vel, if kind == Kind::Trident { DRAG } else { 0.6 });
+        }
         store.set_vel(key, vel);
-        physics::move_entity(store, key, vel, blocks);
-        // An arrow sticks in the first block it touches (vanilla `AbstractArrow`), keeping its
-        // damage and potion effect for a player to recover.
-        if store.flags(key).is_some_and(|flags| {
-            flags.has(Flags::HORIZONTAL_COLLISION) || flags.has(Flags::VERTICAL_COLLISION)
-        }) {
-            let pos = store.pos(key).unwrap_or_default();
-            let block = store
-                .bbox(key)
-                .map(|bbox| collision_block(pos, vel, bbox))
-                .unwrap_or([
-                    pos.x.floor() as i32,
-                    pos.y.floor() as i32,
-                    pos.z.floor() as i32,
-                ]);
+        // `AbstractArrow.stepMoveAndHit`: the path of this tick is a line; the nearest thing on it
+        // is hit, however fast the arrow flies.
+        let from = store.pos(key).unwrap_or_default();
+        let to = from + vel;
+        let wall = block_on_path(blocks, from, to);
+        let end = wall.map_or(to, |(_, at)| at);
+        // `ProjectileUtil.computeMargin`: targets grow while the arrow flies.
+        let margin = ((f64::from(arrow.age) - 2.0) / 20.0).clamp(0.0, 0.3);
+        let struck = |target: AABB| {
+            let target = target.inflate(margin, margin, margin);
+            if target.contains(from) {
+                return Some(0.0);
+            }
+            target
+                .clip(from, end)
+                .map(|hit| (hit.location - from).length())
+        };
+        // `AbstractArrow.onHitEntity` ignores only its shooter, and only during the first
+        // [`OWNER_GRACE`] ticks.
+        let owner_grace = arrow.age <= OWNER_GRACE;
+        let nearest = |a: &(f64, Struck), b: &(f64, Struck)| a.0.total_cmp(&b.0);
+        let player = players
+            .iter()
+            .filter(|(uuid, _)| !(owner_grace && arrow.owner == Some(*uuid)))
+            .filter_map(|(uuid, box_)| Some((struck(*box_)?, Struck::Player(*uuid))));
+        let part = parts.iter().flat_map(|(target, boxes)| {
+            boxes.iter().filter_map(|(part, part_box)| {
+                Some((struck(*part_box)?, Struck::Mob(*target, Some(*part))))
+            })
+        });
+        let area = AABB::new(from.x, from.y, from.z, from.x, from.y, from.z)
+            .union(AABB::new(end.x, end.y, end.z, end.x, end.y, end.z))
+            .inflate(1.0, 1.0, 1.0);
+        let near = store.query_vec(area);
+        let mobs = near
+            .iter()
+            .copied()
+            .filter(|other| {
+                *other != key
+                    && mob::is_mob(store, *other)
+                    && !parts.iter().any(|(target, _)| target == other)
+                    && !(owner_grace
+                        && store
+                            .data(*other)
+                            .is_some_and(|d| arrow.owner == Some(d.uuid)))
+            })
+            .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Mob(other, None))));
+        // `Entity.canBeHitByProjectile`: boats and minecarts are pickable, so they stop arrows.
+        let vehicles = near
+            .iter()
+            .copied()
+            .filter(|_| !owner_grace)
+            .filter(|&other| {
+                store.data(other).is_some_and(|data| {
+                    crate::vehicle::is_vehicle_name(ferrite_data::entity_props::get(data.kind).key)
+                }) && store
+                    .flags(other)
+                    .is_none_or(|flags| !flags.has(Flags::REMOVED))
+            })
+            .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Vehicle(other))));
+        let struck = player
+            .chain(part)
+            .chain(mobs)
+            .chain(vehicles)
+            .min_by(nearest);
+        if let (None, Some((block, at))) = (&struck, wall) {
+            // `AbstractArrow.onHitBlock` backs out of the block a little.
+            let pos = Vec3::new(
+                at.x - signum(vel.x) * 0.05,
+                at.y - signum(vel.y) * 0.05,
+                at.z - signum(vel.z) * 0.05,
+            );
+            store.set_pos(key, pos);
             block_hits.push(BlockImpact {
                 kind,
                 uuid: data_uuid,
@@ -959,8 +1095,6 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             store.set_vel(key, Vec3::ZERO);
             if let Some(flags) = store.flags_mut(key) {
                 flags.set(Flags::NO_PHYSICS, true);
-                flags.set(Flags::HORIZONTAL_COLLISION, false);
-                flags.set(Flags::VERTICAL_COLLISION, false);
             }
             if let Some(data) = store.data_mut(key) {
                 if matches!(
@@ -979,52 +1113,45 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             }
             continue;
         }
-        let Some(bbox) = store.bbox(key) else {
-            continue;
+        let mut next = if in_water { vel } else { scale(vel, DRAG) };
+        next.y -= if kind == Kind::LlamaSpit {
+            LLAMA_SPIT_GRAVITY
+        } else {
+            GRAVITY
         };
-        // Vanilla `AbstractArrow.onHitEntity` ignores only its shooter, and only during the
-        // first [`OWNER_GRACE`] ticks; every other player in the flight path is hit at once.
-        let owner_grace = arrow.age <= OWNER_GRACE;
-        if let Some((uuid, _)) = players.iter().find(|(uuid, box_)| {
-            box_.intersects(bbox) && !(owner_grace && arrow.owner == Some(*uuid))
-        }) {
+        store.set_vel(key, next);
+        store.set_pos(
+            key,
+            struck
+                .as_ref()
+                .map_or(end, |(distance, _)| from + vel.normalize() * *distance),
+        );
+        if let Some((_, Struck::Player(uuid))) = &struck {
             hits.push(PlayerHit {
                 uuid: *uuid,
                 damage: arrow.damage,
                 effect: arrow.effect,
                 flame: arrow.flame,
                 punch: arrow.punch,
+                push: [vel.x, vel.z],
+                entity: store.data(key).map_or(0, |data| data.id),
                 owner: arrow.owner,
             });
             remove(store, key);
             continue;
         }
-        let part_hit = parts.iter().find_map(|(target, boxes)| {
-            boxes
-                .iter()
-                .find(|(_, part_box)| part_box.intersects(bbox))
-                .map(|(part, _)| (*target, *part))
-        });
-        let target = part_hit.or_else(|| {
-            store
-                .query_vec(bbox)
-                .into_iter()
-                .find(|other| {
-                    *other != key
-                        && mob::is_mob(store, *other)
-                        && !parts.iter().any(|(target, _)| target == other)
-                        && !(owner_grace
-                            && store
-                                .data(*other)
-                                .is_some_and(|d| arrow.owner == Some(d.uuid)))
-                })
-                .map(|target| {
-                    let part = crate::dragon::DragonPart::Body;
-                    (target, part)
-                })
-        });
-        if let Some((target, _part)) = target {
-            let part = part_hit.map(|(_, part)| part);
+        if let Some((_, Struck::Vehicle(vehicle))) = struck {
+            let hit = VehicleHit {
+                vehicle,
+                damage: arrow.damage,
+                burning: arrow.flame,
+                speed_sqr: vel.length_sqr(),
+            };
+            VEHICLE_HITS.with(|cell| cell.borrow_mut().push(hit));
+            remove(store, key);
+            continue;
+        }
+        if let Some((_, Struck::Mob(target, part))) = struck {
             let damage = part.map_or(arrow.damage, |part| {
                 crate::dragon::damage_on_part(part, arrow.damage)
             });
@@ -1069,6 +1196,17 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                         direct: projectile.map(Kind::entity_name),
                     },
                 );
+            }
+            if arrow.pierce_level == 0
+                && hurt.is_some_and(|h| !matches!(h, mob::Hurt::Immune))
+                && matches!(kind, Kind::Arrow | Kind::SpectralArrow)
+                && let Some(data) = store.data_mut(target)
+            {
+                // `LivingEntity.setArrowCount`: the arrow stays in the body.
+                use crate::metadata::living::ARROW_COUNT;
+                if let Some(MetaValue::Int(count)) = data.metadata.get(ARROW_COUNT).cloned() {
+                    data.metadata.set(ARROW_COUNT, MetaValue::Int(count + 1));
+                }
             }
             if store.data(key).and_then(kind_of) == Some(Kind::SpectralArrow) {
                 mob::add_effect(
@@ -1129,7 +1267,8 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 if let Some(data) = store.data_mut(key) {
                     data.arrow = Some(arrow);
                 }
-                physics::move_entity(store, key, vel, blocks);
+                // It flies on behind its victim.
+                store.set_pos(key, end);
                 continue;
             }
             remove(store, key);
@@ -1254,6 +1393,58 @@ mod tests {
         assert_eq!(impacts[0].block, [0, 63, 0]);
         assert_eq!(impacts[0].kind, Kind::Arrow);
         assert_eq!(impacts[0].uuid, store.data(key).unwrap().uuid);
+    }
+
+    /// A full-draw arrow covers three blocks in a tick: it hits what stands between its two
+    /// positions, not only what it ends in.
+    #[test]
+    fn a_fast_arrow_does_not_pass_through_its_target() {
+        let world = TestWorld::flat(64);
+        for start in [0.0, 0.7, 1.4, 2.1] {
+            let mut store = EntityStore::default();
+            let cow = store.insert(new_mob(
+                MobKind::Cow,
+                Vec3::new(0.5, 64.0, 10.0),
+                &mut Rng::new(2),
+            ));
+            spawn_arrow(
+                &mut store,
+                Vec3::new(0.5, 65.0, start),
+                Vec3::new(0.0, 0.0, 3.0),
+            );
+            for _ in 0..5 {
+                tick_arrows(&mut store, &world, &[]);
+            }
+            let health = mob::state(&store, cow).unwrap().health;
+            assert!(health < 10.0, "missed from {start}");
+        }
+        // A wall in front of the target stops it.
+        let mut store = EntityStore::default();
+        let key = spawn_arrow(
+            &mut store,
+            Vec3::new(0.5, 65.0, 0.5),
+            Vec3::new(0.0, -3.0, 0.0),
+        );
+        tick_arrows(&mut store, &world, &[]);
+        let landed = store.pos(key).unwrap();
+        assert!((landed.y - 64.05).abs() < 1.0e-6, "{landed:?}");
+    }
+
+    #[test]
+    fn an_arrow_falls_when_its_block_is_gone() {
+        let mut store = EntityStore::default();
+        let key = spawn_arrow(
+            &mut store,
+            Vec3::new(0.5, 65.0, 0.5),
+            Vec3::new(0.0, -1.5, 0.0),
+        );
+        tick_arrows(&mut store, &TestWorld::flat(64), &[]);
+        assert!(store.data(key).unwrap().arrow.unwrap().stuck);
+        for _ in 0..40 {
+            tick_arrows(&mut store, &TestWorld::flat(60), &[]);
+        }
+        assert!(store.data(key).unwrap().arrow.unwrap().stuck);
+        assert!(store.pos(key).unwrap().y < 60.2);
     }
 
     #[test]
@@ -1777,6 +1968,26 @@ mod tests {
         assert_eq!(landed[0].kind, Kind::Fireball);
     }
 
+    /// The path of `/summon arrow ~ ~1.5 ~ {Motion:[1.5,0.3,0.0]}` on a vanilla 26.3 server.
+    #[test]
+    fn an_arrow_flies_the_vanilla_path() {
+        let world = TestWorld::flat(64);
+        let mut store = EntityStore::default();
+        let key = spawn_arrow(
+            &mut store,
+            Vec3::new(0.5, 101.5, 4.5),
+            Vec3::new(1.5, 0.3, 0.0),
+        );
+        for (x, y) in [(2.0, 1.8), (3.485, 2.047), (4.955, 2.242), (6.411, 2.384)] {
+            tick_arrows(&mut store, &world, &[]);
+            let pos = store.pos(key).unwrap();
+            assert!(
+                (pos.x - x).abs() < 1.0e-3 && (pos.y - 100.0 - y).abs() < 1.0e-3,
+                "{pos:?} instead of {x}, {y}"
+            );
+        }
+    }
+
     #[test]
     fn arrows_fall_with_gravity_and_stick_in_blocks() {
         let world = TestWorld::flat(64);
@@ -1792,7 +2003,7 @@ mod tests {
             store.data(key).unwrap().arrow.unwrap().stuck,
             "an arrow flying into a floor sticks"
         );
-        assert!(store.flags(key).unwrap().has(Flags::ON_GROUND));
+        assert!(store.data(key).unwrap().arrow.unwrap().stuck);
         assert!(!store.flags(key).unwrap().has(Flags::REMOVED));
     }
 
@@ -2002,8 +2213,9 @@ mod tests {
         // The box starts behind the arrow and covers its first step, so the grace must not
         // apply to a player who is not the shooter.
         let box_ = AABB::new(0.2, 66.0, 1.0, 0.8, 70.0, 40.0);
+        let hits = tick_arrows(&mut store, &world, &[(target, box_)]);
         assert_eq!(
-            tick_arrows(&mut store, &world, &[(target, box_)]),
+            hits,
             [PlayerHit {
                 uuid: target,
                 damage: 4.0,
@@ -2011,6 +2223,8 @@ mod tests {
                 flame: false,
                 punch: 0,
                 owner: Some(shooter),
+                push: hits[0].push,
+                entity: hits[0].entity
             }]
         );
         assert!(store.flags(key).unwrap().has(Flags::REMOVED));
@@ -2033,8 +2247,9 @@ mod tests {
             assert!(tick_arrows(&mut store, &world, &[(shooter, box_)]).is_empty());
             assert!(!store.flags(key).unwrap().has(Flags::REMOVED));
         }
+        let hits = tick_arrows(&mut store, &world, &[(shooter, box_)]);
         assert_eq!(
-            tick_arrows(&mut store, &world, &[(shooter, box_)]),
+            hits,
             [PlayerHit {
                 uuid: shooter,
                 damage: 4.0,
@@ -2042,6 +2257,8 @@ mod tests {
                 flame: false,
                 punch: 0,
                 owner: Some(shooter),
+                push: hits[0].push,
+                entity: hits[0].entity
             }]
         );
     }
@@ -2102,6 +2319,8 @@ mod tests {
                 flame: false,
                 punch: 0,
                 owner: None,
+                push: hits[0].push,
+                entity: hits[0].entity,
             }]
         );
     }
@@ -2243,7 +2462,7 @@ mod tests {
 
         let b_vel = store.vel(bullet).unwrap();
         assert!(
-            b_vel.x > 0.05 && b_vel.z.abs() < 1.0e-9,
+            b_vel.x > 0.02 && b_vel.z.abs() < 1.0e-9,
             "shulker bullet must steer along dominant +X axis toward player: {b_vel:?}"
         );
     }

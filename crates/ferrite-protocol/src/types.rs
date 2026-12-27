@@ -260,6 +260,7 @@ impl Decode for NetworkText {
 
 const TRANSLATE_PREFIX: &str = "\0ft";
 const COLORED_PREFIX: &str = "\0fc";
+const RICH_PREFIX: &str = "\0fn";
 
 /// Appends one length-prefixed field (`\x1f<len>:<bytes>`) to a component spec. The length keeps
 /// nested specs (which contain their own separators) unambiguous.
@@ -426,6 +427,18 @@ impl PlainText {
         Self(s)
     }
 
+    /// A full component from its SNBT or JSON source (`{"text":"hi","bold":true}` or a list of
+    /// components). Text that is not a component is kept as a plain literal.
+    pub fn rich(source: &str) -> Self {
+        match ferrite_nbt::snbt::parse(source.trim()) {
+            Ok(ferrite_nbt::Tag::Compound(_) | ferrite_nbt::Tag::List(_)) => {
+                Self(format!("{RICH_PREFIX}{}", source.trim()))
+            }
+            Ok(ferrite_nbt::Tag::String(text)) => Self(text),
+            _ => Self(source.to_owned()),
+        }
+    }
+
     /// Builds a colored literal NBT text component (`{"text": text, "color": color}`).
     pub fn colored(text: &str, color: &str) -> Self {
         let mut s = String::with_capacity(COLORED_PREFIX.len() + color.len() + 1 + text.len());
@@ -448,6 +461,13 @@ fn is_component_spec(spec: &str) -> bool {
 /// client translates them in its own locale (e.g. `death.attack.mob`'s `entity.minecraft.zombie`
 /// argument) instead of receiving pre-rendered English.
 fn encode_component_payload(spec: &str, out: &mut Vec<u8>) -> bool {
+    if let Some(source) = spec.strip_prefix(RICH_PREFIX)
+        && let Ok(tag @ ferrite_nbt::Tag::Compound(_)) = ferrite_nbt::snbt::parse(source)
+        && let Ok(bytes) = ferrite_nbt::binary::write_network(&tag)
+    {
+        out.extend(&bytes[1..]);
+        return true;
+    }
     if let Some(mut rest) = spec.strip_prefix(TRANSLATE_PREFIX) {
         let color = next_spec_field(&mut rest).unwrap_or("");
         let key = next_spec_field(&mut rest).unwrap_or("");
@@ -506,6 +526,13 @@ fn encode_component_payload(spec: &str, out: &mut Vec<u8>) -> bool {
 
 impl Encode for PlainText {
     fn encode(&self, out: &mut Vec<u8>) {
+        if let Some(source) = self.0.strip_prefix(RICH_PREFIX)
+            && let Ok(tag) = ferrite_nbt::snbt::parse(source)
+            && let Ok(bytes) = ferrite_nbt::binary::write_network(&tag)
+        {
+            out.extend(bytes);
+            return;
+        }
         if is_component_spec(&self.0) {
             10u8.encode(out);
             encode_component_payload(&self.0, out);

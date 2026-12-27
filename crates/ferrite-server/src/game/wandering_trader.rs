@@ -334,6 +334,7 @@ pub fn apply_drink(data: &mut EntityData, drink: Drink) -> AppliedDrink {
         }
         Drink::Milk => {
             let (removed, _) = data.effects.clear();
+            data.effects.show(&mut data.metadata);
             AppliedDrink {
                 added: None,
                 removed,

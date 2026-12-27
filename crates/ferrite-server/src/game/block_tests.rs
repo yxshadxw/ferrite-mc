@@ -9,7 +9,7 @@ use ferrite_protocol::{
     Decode, Packet, VarInt,
     packets::play::{
         BlockUpdate, ContainerSlot, CreativeSlot, GameEvent, ItemStack, MovePosition, MoveRotation,
-        SignUpdate, UseItemOn,
+        ServerboundUseItem, SignUpdate, UseItemOn,
     },
     types::BlockPos,
 };
@@ -97,6 +97,18 @@ async fn use_at(bot: &mut Bot, x: i32, y: i32, z: i32, sequence: i32) {
     .await;
 }
 
+/// A click whose block does nothing: the client then uses the held item, which aims by itself.
+async fn use_item_at(bot: &mut Bot, x: i32, y: i32, z: i32, sequence: i32) {
+    use_at(bot, x, y, z, sequence * 10).await;
+    bot.send(&ServerboundUseItem {
+        hand: VarInt(0),
+        sequence: VarInt(sequence * 10 + 1),
+        yaw: 0.0,
+        pitch: 90.0,
+    })
+    .await;
+}
+
 async fn wait_block(bot: &mut Bot, at: (i32, i32, i32)) -> u32 {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
@@ -110,6 +122,17 @@ async fn wait_block(bot: &mut Bot, at: (i32, i32, i32)) -> u32 {
     })
     .await
     .unwrap_or_else(|_| panic!("no block update at {at:?}"))
+}
+
+/// Waits until the block is `state`: the click before it repeats the old state first.
+async fn wait_block_is(bot: &mut Bot, at: (i32, i32, i32), state: u32) {
+    for _ in 0..20 {
+        let got = wait_block(bot, at).await;
+        if got == state {
+            return;
+        }
+    }
+    panic!("block at {at:?} never became {state}");
 }
 
 /// Vanilla `FlintAndSteelItem`, `DoorBlock`, `LeverBlock` and `ButtonBlock`, all through a
@@ -267,8 +290,8 @@ async fn sign_and_bucket_interactions_reach_tracking_bot() {
     })
     .await;
     look_down_at(&mut bot, 9.5, 65.0, 0.5).await;
-    use_at(&mut bot, 9, 64, 0, 2).await;
-    assert_eq!(wait_block(&mut bot, (9, 64, 0)).await, air());
+    use_item_at(&mut bot, 9, 64, 0, 2).await;
+    wait_block_is(&mut bot, (9, 64, 0), air()).await;
     let water_bucket =
         ferrite_data::registries::id("minecraft:item", "minecraft:water_bucket").unwrap();
     bot.send(&CreativeSlot {
@@ -512,7 +535,7 @@ async fn powder_snow_bucket_placement_and_pickup_in_survival() {
     wait_block_and_slot(&mut bot, (1, 64, 0), powder_snow, 36, empty_bucket, 1).await;
 
     // Empty bucket picks up the placed powder snow and returns a powder snow bucket.
-    use_at(&mut bot, 1, 64, 0, 2).await;
+    use_item_at(&mut bot, 1, 64, 0, 2).await;
     wait_block_and_slot(&mut bot, (1, 64, 0), air(), 36, powder_bucket, 1).await;
 
     // Clicking a replaceable block replaces it directly instead of placing above it.
@@ -527,7 +550,7 @@ async fn powder_snow_bucket_placement_and_pickup_in_survival() {
         .await
         .unwrap();
     wait_slot(&mut bot, 36, empty_bucket, 2).await;
-    use_at(&mut bot, 2, 64, 0, 4).await;
+    use_item_at(&mut bot, 2, 64, 0, 4).await;
     wait_block_and_slot(&mut bot, (2, 64, 0), air(), 36, empty_bucket, 1).await;
     wait_slot(&mut bot, 37, powder_bucket, 1).await;
 
@@ -755,9 +778,9 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     })
     .await;
     look_down_at(&mut bot, 1.5, 65.0, 1.5).await;
-    use_at(&mut bot, 1, 64, 1, 1).await;
-    assert_eq!(wait_block(&mut bot, (1, 64, 1)).await, wet_slab);
-    wait_for_block_ack(&mut bot, 1).await;
+    use_item_at(&mut bot, 1, 64, 1, 1).await;
+    wait_block_is(&mut bot, (1, 64, 1), wet_slab).await;
+    wait_for_block_ack(&mut bot, 11).await;
     assert_eq!(source.block(1, 65, 1), Some(air()));
     assert_eq!(inventory_of(&mut bot).await[36], plain("water_bucket", 1));
 
@@ -768,15 +791,15 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     })
     .await;
     set_mode(&mut bot, "survival", 0).await;
-    use_at(&mut bot, 1, 64, 1, 2).await;
-    assert_eq!(wait_block(&mut bot, (1, 64, 1)).await, dry_slab);
-    wait_for_block_ack(&mut bot, 2).await;
+    use_item_at(&mut bot, 1, 64, 1, 2).await;
+    wait_block_is(&mut bot, (1, 64, 1), dry_slab).await;
+    wait_for_block_ack(&mut bot, 21).await;
     assert_eq!(inventory_of(&mut bot).await[36], plain("water_bucket", 1));
 
     // 3. Survival water bucket on dry slab: waterlogs slab, gives empty bucket, no water above.
-    use_at(&mut bot, 1, 64, 1, 3).await;
-    assert_eq!(wait_block(&mut bot, (1, 64, 1)).await, wet_slab);
-    wait_for_block_ack(&mut bot, 3).await;
+    use_item_at(&mut bot, 1, 64, 1, 3).await;
+    wait_block_is(&mut bot, (1, 64, 1), wet_slab).await;
+    wait_for_block_ack(&mut bot, 31).await;
     assert_eq!(source.block(1, 65, 1), Some(air()));
     assert_eq!(inventory_of(&mut bot).await[36], plain("bucket", 1));
 
@@ -788,13 +811,14 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     })
     .await;
     set_mode(&mut bot, "survival", 0).await;
-    use_at(&mut bot, 1, 64, 1, 4).await;
-    let placed_above = wait_block(&mut bot, (1, 65, 1)).await;
-    assert_eq!(
-        placed_above,
-        u32::from(ferrite_data::blocks::default_state("water").unwrap())
-    );
-    wait_for_block_ack(&mut bot, 4).await;
+    use_item_at(&mut bot, 1, 64, 1, 4).await;
+    wait_block_is(
+        &mut bot,
+        (1, 65, 1),
+        u32::from(ferrite_data::blocks::default_state("water").unwrap()),
+    )
+    .await;
+    wait_for_block_ack(&mut bot, 41).await;
     assert_eq!(source.block(1, 64, 1), Some(wet_slab));
     assert_eq!(inventory_of(&mut bot).await[36], plain("bucket", 1));
 
@@ -807,9 +831,9 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     .await;
     set_mode(&mut bot, "survival", 0).await;
     look_down_at(&mut bot, 3.5, 65.5, 1.5).await;
-    use_at(&mut bot, 3, 64, 1, 5).await;
-    assert_eq!(wait_block(&mut bot, (3, 64, 1)).await, wet_fence);
-    wait_for_block_ack(&mut bot, 5).await;
+    use_item_at(&mut bot, 3, 64, 1, 5).await;
+    wait_block_is(&mut bot, (3, 64, 1), wet_fence).await;
+    wait_for_block_ack(&mut bot, 51).await;
     assert_eq!(source.block(3, 65, 1), Some(air()));
     assert_eq!(inventory_of(&mut bot).await[36], plain("bucket", 1));
 
@@ -821,9 +845,9 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     })
     .await;
     set_mode(&mut bot, "survival", 0).await;
-    use_at(&mut bot, 3, 64, 1, 6).await;
-    assert_eq!(wait_block(&mut bot, (3, 64, 1)).await, dry_fence);
-    wait_for_block_ack(&mut bot, 6).await;
+    use_item_at(&mut bot, 3, 64, 1, 6).await;
+    wait_block_is(&mut bot, (3, 64, 1), dry_fence).await;
+    wait_for_block_ack(&mut bot, 61).await;
     let inv = inventory_of(&mut bot).await;
     assert_eq!(inv[36], plain("bucket", 1));
     assert!(inv.iter().any(|s| *s == plain("water_bucket", 1)));
@@ -836,12 +860,14 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     })
     .await;
     look_down_at(&mut bot, 5.5, 65.0, 1.5).await;
-    use_at(&mut bot, 5, 64, 1, 7).await;
-    assert_eq!(
-        wait_block(&mut bot, (5, 65, 1)).await,
-        u32::from(ferrite_data::blocks::default_state("water").unwrap())
-    );
-    wait_for_block_ack(&mut bot, 7).await;
+    use_item_at(&mut bot, 5, 64, 1, 7).await;
+    wait_block_is(
+        &mut bot,
+        (5, 65, 1),
+        u32::from(ferrite_data::blocks::default_state("water").unwrap()),
+    )
+    .await;
+    wait_for_block_ack(&mut bot, 71).await;
     assert_eq!(source.block(5, 64, 1), Some(double_slab));
 
     // 8. Empty bucket on flowing water must not pick it up.
@@ -852,8 +878,8 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     .await;
     set_mode(&mut bot, "survival", 0).await;
     look_down_at(&mut bot, 7.5, 65.0, 1.5).await;
-    use_at(&mut bot, 7, 64, 1, 8).await;
-    wait_for_block_ack(&mut bot, 8).await;
+    use_item_at(&mut bot, 7, 64, 1, 8).await;
+    wait_for_block_ack(&mut bot, 81).await;
     assert_eq!(source.block(7, 64, 1), Some(flowing_water));
     assert_eq!(inventory_of(&mut bot).await[36], plain("bucket", 1));
 
@@ -878,9 +904,9 @@ async fn water_and_empty_buckets_waterlog_slab_and_fence() {
     })
     .await;
     look_down_at(&mut bot, 9.5, 65.0, 1.5).await;
-    use_at(&mut bot, 9, 64, 1, 9).await;
-    assert_eq!(wait_block(&mut bot, (9, 64, 1)).await, dry_slab);
-    wait_for_block_ack(&mut bot, 9).await;
+    use_item_at(&mut bot, 9, 64, 1, 9).await;
+    wait_block_is(&mut bot, (9, 64, 1), dry_slab).await;
+    wait_for_block_ack(&mut bot, 91).await;
     let inv = inventory_of(&mut bot).await;
     assert_eq!(inv[36], plain("bucket", 1));
     assert!(inv.iter().any(|s| *s == plain("water_bucket", 1)));
@@ -896,7 +922,7 @@ async fn the_console_hears_back_from_give_and_xp() {
     let (world, addr, server) = op_world(None, 0, &["Taker"]).await;
     let _bot = join_with_inventory(addr, "Taker").await;
     for (command, expected) in [
-        ("give Taker minecraft:stone 3", "Gave 3 Stone to Taker"),
+        ("give Taker minecraft:stone 3", "Gave 3 [Stone] to Taker"),
         ("xp query Taker levels", "Taker has 0 experience levels"),
     ] {
         let (_, output) = world.console_command_output(command.into()).await.unwrap();

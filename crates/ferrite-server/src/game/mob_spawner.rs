@@ -236,23 +236,30 @@ fn tick_mob_spawners_for_positions(
     }
 
     for pos in spawners {
-        let _ = source.update_block_entity(pos[0], pos[1], pos[2], |slot| {
-            let Some(be) = slot.as_mut() else {
-                return (false, ());
-            };
-            (
-                tick_spawner_nbt(
-                    &mut be.data,
-                    pos,
-                    active_players,
-                    entities,
-                    rng,
-                    blocks,
-                    peaceful,
-                ),
-                (),
-            )
-        });
+        // The spawn checks read blocks of this chunk, so they must not run inside
+        // `update_block_entity`, which holds the chunk's lock: that hangs the whole server.
+        let Some(mut spawner) = source.block_entity(pos[0], pos[1], pos[2]) else {
+            continue;
+        };
+        if tick_spawner_nbt(
+            &mut spawner.data,
+            pos,
+            active_players,
+            entities,
+            rng,
+            blocks,
+            peaceful,
+        ) {
+            let _ = source.update_block_entity(pos[0], pos[1], pos[2], |slot| {
+                match slot.as_mut().filter(|now| now.type_id == spawner_type_id) {
+                    Some(now) => {
+                        *now = spawner;
+                        (true, ())
+                    }
+                    None => (false, ()),
+                }
+            });
+        }
     }
 }
 
@@ -493,5 +500,55 @@ mod tests {
             (200..=400).contains(&reset_delay),
             "Delay must reset into 200..=400, got {reset_delay}"
         );
+    }
+
+    /// Regression: the spawn checks read blocks of the spawner's own chunk while its lock was
+    /// held, so the first spawn attempt of a dungeon spawner hung the server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spawner_that_reads_blocks_of_its_own_chunk_does_not_hang() {
+        struct World(std::sync::Arc<AnvilChunkSource>);
+        impl BlockGetter for World {
+            fn block_state(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+                self.0.block(x, y, z).and_then(|s| u16::try_from(s).ok())
+            }
+        }
+        let source = AnvilChunkSource::new_memory();
+        while source.get(0, 0, 0).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let type_id =
+            ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:mob_spawner")
+                .unwrap() as u32;
+        let mut mob = Compound::new();
+        mob.insert("id".into(), Tag::String("minecraft:zombie".into()));
+        let mut spawn_data = Compound::new();
+        spawn_data.insert("entity".into(), Tag::Compound(mob));
+        let mut data = Compound::new();
+        data.insert("Delay".into(), Tag::Short(0));
+        data.insert("SpawnRange".into(), Tag::Short(1));
+        data.insert("SpawnData".into(), Tag::Compound(spawn_data));
+        source
+            .update_block_entity(8, 100, 8, |slot| {
+                *slot = Some(BlockEntity { type_id, data });
+                (true, ())
+            })
+            .unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut entities = EntityStore::default();
+            tick_mob_spawners_for_positions(
+                &mut entities,
+                &[Vec3::new(8.5, 100.0, 12.5)],
+                &mut Rng::new(1),
+                &World(std::sync::Arc::clone(&source)),
+                Some(&source),
+                false,
+            );
+            let _ = done.send(entities.keys().len());
+        });
+        let spawned = finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the spawner tick must finish");
+        assert!(spawned > 0);
     }
 }

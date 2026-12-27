@@ -5,7 +5,7 @@
 //! as [`Action::Data`] and applied against the chunk source.
 
 use super::commands::{Action, Feedback, GameState, PlayerEntry, Source, send};
-use super::nbt_path::{NbtPath, append, prepend};
+use super::nbt_path::NbtPath;
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, argument, literal,
 };
@@ -15,11 +15,10 @@ use ferrite_nbt::{Compound, List, Tag, snbt};
 /// What to do to a block entity's NBT.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModifyOp {
-    Set(Tag),
-    Merge(Tag),
-    Append(Tag),
-    Prepend(Tag),
-    Insert(usize, Tag),
+    Set(Vec<Tag>),
+    Merge(Vec<Tag>),
+    /// Adds before the element with this index; negative counts from behind the last one.
+    Insert(i32, Vec<Tag>),
 }
 
 /// A block-entity NBT operation, applied by the game loop.
@@ -40,6 +39,12 @@ pub enum BlockData {
         path: String,
         op: ModifyOp,
     },
+    /// `execute store result block`: a write that says nothing.
+    Store {
+        pos: [i32; 3],
+        path: String,
+        value: Tag,
+    },
     Remove {
         pos: [i32; 3],
         path: String,
@@ -51,9 +56,10 @@ impl BlockData {
     pub fn changed_pos(&self) -> Option<[i32; 3]> {
         match self {
             Self::Get { .. } => None,
-            Self::Merge { pos, .. } | Self::Modify { pos, .. } | Self::Remove { pos, .. } => {
-                Some(*pos)
-            }
+            Self::Merge { pos, .. }
+            | Self::Modify { pos, .. }
+            | Self::Store { pos, .. }
+            | Self::Remove { pos, .. } => Some(*pos),
         }
     }
 }
@@ -137,6 +143,24 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
             list.push(effect);
         }
         map.insert("active_effects".to_owned(), Tag::List(List::Compound(list)));
+    }
+    let slot_of = |tag: &Tag| match tag {
+        Tag::Compound(stack) => match stack.get("Slot") {
+            Some(Tag::Byte(slot)) => Some(i64::from(*slot)),
+            Some(Tag::Int(slot)) => Some(i64::from(*slot)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(Tag::Compound(held)) = player
+        .inventory
+        .iter()
+        .find(|tag| slot_of(tag) == Some(i64::from(player.selected_slot)))
+    {
+        // Vanilla `Player.addAdditionalSaveData`: the held stack without its slot.
+        let mut held = held.clone();
+        held.shift_remove("Slot");
+        map.insert("SelectedItem".to_owned(), Tag::Compound(held));
     }
     if !player.inventory.is_empty() {
         map.insert(
@@ -292,13 +316,6 @@ fn player_data_error() -> CommandError {
     CommandError::failed(super::feedback::render("commands.data.entity.invalid", &[]))
 }
 
-fn missing(path: &NbtPath) -> CommandError {
-    CommandError::failed(super::feedback::render(
-        "commands.data.get.unknown",
-        &[path.text()],
-    ))
-}
-
 fn storage_slot<'a>(state: &'a mut GameState, id: &str) -> &'a mut Tag {
     state
         .storage
@@ -389,10 +406,10 @@ fn modify_branch(target: Target) -> ferrite_command::NodeBuilder<Source> {
     )
 }
 
-type MakeOp = fn(&CommandContext<Source>, Tag) -> ModifyOp;
+type MakeOp = fn(&CommandContext<Source>, Vec<Tag>) -> ModifyOp;
 
-fn insert_index(ctx: &CommandContext<Source>) -> usize {
-    ctx.integer("index").unwrap_or(0) as usize
+fn insert_index(ctx: &CommandContext<Source>) -> i32 {
+    ctx.integer("index").unwrap_or(0)
 }
 
 /// The mutation kinds, as siblings under the path node.
@@ -400,15 +417,15 @@ fn operations(target: Target) -> Vec<ferrite_command::NodeBuilder<Source>> {
     fn value_node(target: Target, make: MakeOp) -> ferrite_command::NodeBuilder<Source> {
         literal::<Source>("value").then(
             argument::<Source>("value", ArgumentType::opaque("minecraft:nbt_tag")).executes(
-                move |ctx| modify(ctx, target, move |_| Ok(make(ctx, nbt_arg(ctx, "value")?))),
+                move |ctx| modify(ctx, target, move |_| Ok(make(ctx, vec![nbt_arg(ctx, "value")?]))),
             ),
         )
     }
     let mut out = Vec::new();
     let plain: [(&str, MakeOp); 3] = [
         ("merge", |_, tag| ModifyOp::Merge(tag)),
-        ("append", |_, tag| ModifyOp::Append(tag)),
-        ("prepend", |_, tag| ModifyOp::Prepend(tag)),
+        ("append", |_, tag| ModifyOp::Insert(-1, tag)),
+        ("prepend", |_, tag| ModifyOp::Insert(0, tag)),
     ];
     out.push(
         literal::<Source>("set")
@@ -429,7 +446,7 @@ fn operations(target: Target) -> Vec<ferrite_command::NodeBuilder<Source>> {
     let insert: MakeOp = |ctx, tag| ModifyOp::Insert(insert_index(ctx), tag);
     out.push(
         literal::<Source>("insert").then(
-            argument::<Source>("index", ArgumentType::integer_range(0, i32::MAX))
+            argument::<Source>("index", ArgumentType::integer())
                 .then(value_node(target, insert))
                 .then(from_node(target, insert))
                 .then(string_node(target, insert))
@@ -463,7 +480,7 @@ fn compute_node(target: Target, make: MakeOp) -> ferrite_command::NodeBuilder<So
                 } else {
                     Tag::Int(value as i32)
                 };
-                modify(ctx, target, move |_| Ok(make(ctx, tag.clone())))
+                modify(ctx, target, move |_| Ok(make(ctx, vec![tag.clone()])))
             })
         };
         (
@@ -601,7 +618,7 @@ fn get_feedback(
     }
     let result = match (number, value) {
         (Some(number), _) => number.floor() as i32,
-        (None, Tag::String(text)) => text.chars().count() as i32,
+        (None, Tag::String(text)) => text.encode_utf16().count() as i32,
         (None, Tag::Compound(map)) => map.len() as i32,
         (None, other) => list_len(other).ok_or_else(|| {
             CommandError::failed(super::feedback::render(
@@ -610,9 +627,14 @@ fn get_feedback(
             ))
         })? as i32,
     };
+    let (plain, colored) = super::nbt_text::pretty(value);
     let mut arguments = args(None);
-    arguments.push(snbt::format(value));
-    Ok((Feedback::new(query_key, arguments), result))
+    arguments.push(plain);
+    let mut feedback = Feedback::new(query_key, arguments);
+    if let Some(shown) = feedback.args.last_mut() {
+        *shown = colored;
+    }
+    Ok((feedback, result))
 }
 
 fn list_len(tag: &Tag) -> Option<usize> {
@@ -641,19 +663,13 @@ fn list_len(tag: &Tag) -> Option<usize> {
 
 fn get(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError> {
     let scale = ctx.argument("scale").and_then(|value| value.as_f64());
-    let path = path_arg(ctx, "path").unwrap_or_else(|_| NbtPath::parse("").unwrap());
+    let path = path_arg(ctx, "path")?;
     match target {
         Target::Storage => {
             let id = storage_name(ctx)?;
             let state = ctx.source().state.lock().unwrap();
-            let Some(root) = state.storage.get(&id) else {
-                return Err(missing(&path));
-            };
-            let value = if path.is_root() {
-                root.clone()
-            } else {
-                path.get(root).ok_or_else(|| missing(&path))?
-            };
+            let empty = Tag::Compound(Compound::new());
+            let value = resolve_path(state.storage.get(&id).unwrap_or(&empty), &path)?;
             let (feedback, result) = get_feedback(
                 &value,
                 &path,
@@ -733,10 +749,30 @@ fn get(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError
 }
 
 fn resolve_path(root: &Tag, path: &NbtPath) -> Result<Tag, CommandError> {
-    if path.is_root() {
-        return Ok(root.clone());
+    let mut tags = path.get_all(root).map_err(CommandError::failed)?;
+    if tags.len() > 1 {
+        return Err(CommandError::failed(super::feedback::render(
+            "commands.data.get.multiple",
+            &[],
+        )));
     }
-    path.get(root).ok_or_else(|| missing(path))
+    Ok(tags.swap_remove(0))
+}
+
+/// Vanilla `DataCommands.ERROR_MERGE_UNCHANGED`.
+fn unchanged() -> String {
+    super::feedback::render("commands.data.merge.failed", &[])
+}
+
+/// `/data merge`: whether anything changed.
+fn merge_root(root: &mut Tag, data: &Tag) -> Result<(), CommandError> {
+    let changed = NbtPath::parse("")
+        .and_then(|path| path.merge(root, std::slice::from_ref(data)))
+        .map_err(CommandError::failed)?;
+    if changed == 0 {
+        return Err(CommandError::failed(unchanged()));
+    }
+    Ok(())
 }
 
 fn merge(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError> {
@@ -746,17 +782,8 @@ fn merge(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandErr
             let id = storage_name(ctx)?;
             let mut state = ctx.source().state.lock().unwrap();
             let root = storage_slot(&mut state, &id);
-            let changed = NbtPath::parse("")
-                .unwrap()
-                .merge(root, &data)
-                .map_err(CommandError::failed)?;
+            merge_root(root, &data)?;
             drop(state);
-            if !changed {
-                return Err(CommandError::failed(super::feedback::render(
-                    "commands.data.merge.failed",
-                    &[],
-                )));
-            }
             send(
                 ctx.source(),
                 Action::Feedback(modified(Target::Storage, vec![id])),
@@ -772,16 +799,7 @@ fn merge(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandErr
                     .nbt_of(entity.uuid)
                     .unwrap_or_else(|| fallback_entity_nbt(&entity));
                 let mut root = Tag::Compound(base);
-                let changed = NbtPath::parse("")
-                    .unwrap()
-                    .merge(&mut root, &data)
-                    .map_err(CommandError::failed)?;
-                if !changed {
-                    return Err(CommandError::failed(super::feedback::render(
-                        "commands.data.merge.failed",
-                        &[],
-                    )));
-                }
+                merge_root(&mut root, &data)?;
                 let Tag::Compound(updated) = root else {
                     return Err(CommandError::failed(
                         "Entity root NBT must remain a compound",
@@ -890,13 +908,19 @@ fn modify(
 }
 
 fn apply_op(root: &mut Tag, path: &NbtPath, op: &ModifyOp) -> Result<(), CommandError> {
-    match op {
-        ModifyOp::Set(value) | ModifyOp::Insert(_, value) => path.set(root, value.clone()),
-        ModifyOp::Merge(value) => path.merge(root, value).map(|_| ()),
-        ModifyOp::Append(value) => append(path, root, value.clone()),
-        ModifyOp::Prepend(value) => prepend(path, root, value.clone()),
+    let changed = match op {
+        ModifyOp::Set(values) => match values.last() {
+            Some(value) => path.set(root, value),
+            None => Ok(0),
+        },
+        ModifyOp::Merge(values) => path.merge(root, values),
+        ModifyOp::Insert(index, values) => path.insert(root, *index, values),
     }
-    .map_err(CommandError::failed)
+    .map_err(CommandError::failed)?;
+    if changed == 0 {
+        return Err(CommandError::failed(unchanged()));
+    }
+    Ok(())
 }
 
 fn modify_from(
@@ -906,22 +930,39 @@ fn modify_from(
     kind: SourceKind,
     string: Option<()>,
 ) -> Result<i32, CommandError> {
-    let mut value = read_source(ctx, kind)?;
+    let mut values = read_source(ctx, kind)?;
     if string.is_some() {
-        value = substring(ctx, &value)?;
+        for value in &mut values {
+            *value = substring(ctx, value)?;
+        }
     }
-    modify(ctx, target, move |_| Ok(make(ctx, value.clone())))
+    modify(ctx, target, move |_| Ok(make(ctx, values.clone())))
 }
 
 /// `string`: the source value as text (SNBT for non-strings), cut to `[start, end)`.
 fn substring(ctx: &CommandContext<Source>, value: &Tag) -> Result<Tag, CommandError> {
     let text = match value {
         Tag::String(text) => text.clone(),
-        other => snbt::format(other),
+        Tag::Compound(_)
+        | Tag::List(_)
+        | Tag::ByteArray(_)
+        | Tag::IntArray(_)
+        | Tag::LongArray(_) => {
+            return Err(CommandError::failed(super::feedback::render(
+                "commands.data.modify.expected_value",
+                &[&snbt::format(value)],
+            )));
+        }
+        number => snbt::format(number),
     };
     let chars: Vec<char> = text.chars().collect();
-    let start = ctx.integer("start").unwrap_or(0);
-    let end = ctx.integer("end").unwrap_or(chars.len() as i32);
+    // Negative offsets count from the end.
+    let offset = |name, default| match ctx.integer(name) {
+        Some(offset) if offset < 0 => chars.len() as i32 + offset,
+        offset => offset.unwrap_or(default),
+    };
+    let start = offset("start", 0);
+    let end = offset("end", chars.len() as i32);
     if start < 0 || end < start || end as usize > chars.len() {
         return Err(CommandError::failed(super::feedback::render(
             "commands.data.modify.invalid_substring",
@@ -933,16 +974,16 @@ fn substring(ctx: &CommandContext<Source>, value: &Tag) -> Result<Tag, CommandEr
     ))
 }
 
-fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Tag, CommandError> {
-    let path = path_arg(ctx, "sourcePath").unwrap_or_else(|_| NbtPath::parse("").unwrap());
+fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Vec<Tag>, CommandError> {
+    let resolve_all =
+        |root: &Tag, path: &NbtPath| path.get_all(root).map_err(CommandError::failed);
+    let path = path_arg(ctx, "sourcePath")?;
     match kind {
         SourceKind::Storage => {
             let id = namespaced(ctx.string("source").unwrap_or_default());
             let state = ctx.source().state.lock().unwrap();
-            let Some(root) = state.storage.get(&id) else {
-                return Err(missing(&path));
-            };
-            resolve_path(root, &path)
+            let empty = Tag::Compound(Compound::new());
+            resolve_all(state.storage.get(&id).unwrap_or(&empty), &path)
         }
         SourceKind::Block => {
             let pos = block_position(ctx, "source")?;
@@ -952,7 +993,7 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Tag, Co
             let entity = world
                 .block_entity(pos[0], pos[1], pos[2])
                 .ok_or_else(|| CommandError::failed("The target block is not a block entity"))?;
-            resolve_path(&Tag::Compound(entity.data), &path)
+            resolve_all(&Tag::Compound(entity.data), &path)
         }
         SourceKind::Entity => match resolve_data_entity(ctx, "source")? {
             DataEntityTarget::Player(uuid) => {
@@ -960,7 +1001,7 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Tag, Co
                 let Some(player) = state.players.iter().find(|p| p.uuid == uuid) else {
                     return Err(CommandError::failed("No player was found"));
                 };
-                resolve_path(&player_tag(player), &path)
+                resolve_all(&player_tag(player), &path)
             }
             DataEntityTarget::Entity(entity) => {
                 let state = ctx.source().state.lock().unwrap();
@@ -968,10 +1009,17 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Tag, Co
                 let compound = entities
                     .nbt_of(entity.uuid)
                     .unwrap_or_else(|| fallback_entity_nbt(&entity));
-                resolve_path(&Tag::Compound(compound), &path)
+                resolve_all(&Tag::Compound(compound), &path)
             }
         },
     }
+}
+
+fn remove_at(root: &mut Tag, path: &NbtPath) -> Result<(), String> {
+    if path.remove(root) == 0 {
+        return Err(unchanged());
+    }
+    Ok(())
 }
 
 fn remove(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError> {
@@ -981,7 +1029,7 @@ fn remove(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandEr
             let id = storage_name(ctx)?;
             let mut state = ctx.source().state.lock().unwrap();
             let root = storage_slot(&mut state, &id);
-            path.remove(root).map_err(CommandError::failed)?;
+            remove_at(root, &path).map_err(CommandError::failed)?;
             drop(state);
             send(
                 ctx.source(),
@@ -998,7 +1046,7 @@ fn remove(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandEr
                     .nbt_of(entity.uuid)
                     .unwrap_or_else(|| fallback_entity_nbt(&entity));
                 let mut root = Tag::Compound(base);
-                path.remove(&mut root).map_err(CommandError::failed)?;
+                remove_at(&mut root, &path).map_err(CommandError::failed)?;
                 let Tag::Compound(updated) = root else {
                     return Err(CommandError::failed(
                         "Entity root NBT must remain a compound",
@@ -1049,6 +1097,7 @@ pub fn apply_block(
         BlockData::Get { pos, .. }
         | BlockData::Merge { pos, .. }
         | BlockData::Modify { pos, .. }
+        | BlockData::Store { pos, .. }
         | BlockData::Remove { pos, .. } => *pos,
     };
     let Some(world) = world else {
@@ -1083,33 +1132,28 @@ pub fn apply_block(
             Ok(feedback)
         }
         BlockData::Merge { data, .. } => {
-            let path = NbtPath::parse("")?;
-            if !path.merge(&mut root, data)? {
-                return Err(
-                    "Nothing changed. The specified properties already have these values".into(),
-                );
-            }
+            merge_root(&mut root, data).map_err(|error| error.to_string())?;
             write_block(world, pos, &root)?;
             Ok(Feedback::new("commands.data.block.modified", coords))
         }
         BlockData::Modify { path, op, .. } => {
             let path = NbtPath::parse(path)?;
-            match op {
-                ModifyOp::Set(value) | ModifyOp::Insert(_, value) => {
-                    path.set(&mut root, value.clone())?
-                }
-                ModifyOp::Merge(value) => {
-                    path.merge(&mut root, value)?;
-                }
-                ModifyOp::Append(value) => append(&path, &mut root, value.clone())?,
-                ModifyOp::Prepend(value) => prepend(&path, &mut root, value.clone())?,
-            }
+            apply_op(&mut root, &path, op).map_err(|error| error.to_string())?;
             write_block(world, pos, &root)?;
             Ok(Feedback::new("commands.data.block.modified", coords))
         }
+        BlockData::Store { path, value, .. } => {
+            NbtPath::parse(path)?.set(&mut root, value)?;
+            write_block(world, pos, &root)?;
+            Ok(Feedback {
+                key: "",
+                args: Vec::new(),
+                text: String::new(),
+            })
+        }
         BlockData::Remove { path, .. } => {
             let path = NbtPath::parse(path)?;
-            path.remove(&mut root)?;
+            remove_at(&mut root, &path)?;
             write_block(world, pos, &root)?;
             Ok(Feedback::new("commands.data.block.modified", coords))
         }
@@ -1204,7 +1248,11 @@ mod tests {
         let error = tree
             .execute("data get storage demo missing", source.clone())
             .unwrap_err();
-        assert!(error.to_string().contains("tag doesn't exist"));
+        assert!(
+            error
+                .to_string()
+                .contains("Found no elements matching missing")
+        );
         let error = tree
             .execute("data merge storage demo {a:{}}", source)
             .unwrap_err();
@@ -1240,7 +1288,11 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("Unable to modify player data"));
         let error = tree.execute("data get entity @s Nope", source).unwrap_err();
-        assert!(error.to_string().contains("tag doesn't exist"));
+        assert!(
+            error
+                .to_string()
+                .contains("Found no elements matching Nope")
+        );
     }
 
     /// `/data get entity` on a player answers the fields vanilla exposes: vitals from the

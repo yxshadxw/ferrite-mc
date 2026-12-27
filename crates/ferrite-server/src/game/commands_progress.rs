@@ -83,7 +83,12 @@ fn recipes() -> &'static BTreeSet<String> {
         if let Some(dir) = data_dir() {
             json_ids(&dir.join("recipe"), "", &mut files);
         }
-        files.into_iter().map(|(id, _)| id).collect()
+        // Players do not learn brewing recipes and armor trims.
+        files
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !id.contains("brewing/") && !id.contains("_smithing_trim"))
+            .collect()
     })
 }
 
@@ -269,17 +274,30 @@ fn advancement_run(
         };
         return Err(failure(key, args));
     }
+    // Vanilla `Advancement.name`: the title in square brackets.
+    let title = |id: &str| {
+        let path = id.strip_prefix("minecraft:").unwrap_or(id);
+        let key = format!("advancements.{}.title", path.replace('/', "."));
+        super::commands::translate(&key).map_or_else(|| id.to_owned(), |title| format!("[{title}]"))
+    };
     let (key, args): (String, Vec<String>) = match (&criterion, set.len() == 1) {
         (Some(name), _) => (
-            format!("commands.advancement.{verb}.criterion.{to}"),
-            vec![name.clone(), id.clone().unwrap_or_default(), target_text],
+            format!("commands.advancement.{verb}.criterion.{to}.success"),
+            vec![
+                name.clone(),
+                title(id.as_deref().unwrap_or_default()),
+                target_text,
+            ],
         ),
         (None, true) => (
-            format!("commands.advancement.{verb}.one.{to}"),
-            vec![set.iter().next().cloned().unwrap_or_default(), target_text],
+            format!("commands.advancement.{verb}.one.{to}.success"),
+            vec![
+                title(set.iter().next().map_or("", String::as_str)),
+                target_text,
+            ],
         ),
         (None, false) => (
-            format!("commands.advancement.{verb}.many.{to}"),
+            format!("commands.advancement.{verb}.many.{to}.success"),
             vec![changed_advancements.len().to_string(), target_text],
         ),
     };

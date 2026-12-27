@@ -83,7 +83,7 @@ pub(super) fn stack_for(raw: &str, count: i32) -> Result<ItemStack, CommandError
     let max = ferrite_item::item_defaults(item).map_or(64, |defaults| defaults.max_stack_size);
     if !(1..=max).contains(&count) {
         return Err(CommandError::failed(format!(
-            "Can't give {count} of {}",
+            "{} can only stack up to {max}",
             item_display(item)
         )));
     }

@@ -17,7 +17,7 @@ use ferrite_net::game::packet;
 use ferrite_protocol::{
     VarInt,
     packets::play::{BlockUpdate, SystemChat},
-    types::{BlockPos, PlainText},
+    types::BlockPos,
 };
 use ferrite_region::ChunkPos;
 
@@ -171,6 +171,8 @@ pub struct Change {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub changes: Vec<Change>,
+    /// The blocks a `destroy` mode broke: they show the break effect and drop their items.
+    pub destroyed: Vec<([i32; 3], u16)>,
     pub message: String,
 }
 
@@ -273,8 +275,53 @@ impl WorldBlocks for super::anvil::AnvilChunkSource {
 fn plain_block_entity_id(block: &str) -> Option<String> {
     let name = block.strip_prefix("minecraft:")?;
     let id = match name {
-        "chest" | "trapped_chest" | "furnace" | "blast_furnace" | "smoker" | "campfire"
-        | "beehive" | "beacon" | "conduit" => name,
+        "chest"
+        | "trapped_chest"
+        | "furnace"
+        | "blast_furnace"
+        | "smoker"
+        | "campfire"
+        | "beehive"
+        | "beacon"
+        | "conduit"
+        | "barrel"
+        | "hopper"
+        | "dispenser"
+        | "dropper"
+        | "crafter"
+        | "brewing_stand"
+        | "jukebox"
+        | "lectern"
+        | "decorated_pot"
+        | "comparator"
+        | "daylight_detector"
+        | "enchanting_table"
+        | "ender_chest"
+        | "bell"
+        | "chiseled_bookshelf"
+        | "creaking_heart"
+        | "end_gateway"
+        | "end_portal"
+        | "jigsaw"
+        | "potent_sulfur"
+        | "sculk_catalyst"
+        | "sculk_sensor"
+        | "calibrated_sculk_sensor"
+        | "sculk_shrieker"
+        | "structure_block"
+        | "test_block"
+        | "test_instance_block"
+        | "trial_spawner"
+        | "vault" => name,
+        "spawner" => "mob_spawner",
+        "suspicious_sand" | "suspicious_gravel" => "brushable_block",
+        _ if name.ends_with("shulker_box") => "shulker_box",
+        _ if name.ends_with("_banner") => "banner",
+        _ if name.ends_with("_shelf") => "shelf",
+        _ if name.ends_with("copper_golem_statue") => "copper_golem_statue",
+        _ if (name.ends_with("_head") || name.ends_with("_skull")) && name != "piston_head" => {
+            "skull"
+        }
         "soul_campfire" => "campfire",
         "bee_nest" => "beehive",
         _ if name.ends_with("_hanging_sign") => "hanging_sign",
@@ -657,9 +704,9 @@ fn block_name(state: u32) -> String {
 
 fn validate_block(id: &str, props: &[(String, String)]) -> Result<(), CommandError> {
     let probe = ferrite_data::blocks::default_state(id)
-        .ok_or_else(|| CommandError::failed(format!("Unknown block: {id}")))?;
+        .ok_or_else(|| CommandError::failed(format!("Unknown block type '{id}'")))?;
     let (name, declared) = ferrite_data::blocks::state(probe)
-        .ok_or_else(|| CommandError::failed(format!("Unknown block: {id}")))?;
+        .ok_or_else(|| CommandError::failed(format!("Unknown block type '{id}'")))?;
     for (key, _) in props {
         if !declared.iter().any(|(declared, _)| declared == key) {
             return Err(CommandError::failed(format!(
@@ -670,7 +717,7 @@ fn validate_block(id: &str, props: &[(String, String)]) -> Result<(), CommandErr
     for (key, value) in props {
         if ferrite_data::blocks::state_id(id, &[(key, value)]).is_none() {
             return Err(CommandError::failed(format!(
-                "Block {name} with property '{key}' does not accept value '{value}'"
+                "Block {name} does not accept '{value}' for {key} property"
             )));
         }
     }
@@ -686,7 +733,7 @@ pub fn resolve_block(value: &BlockStateValue) -> Result<u16, CommandError> {
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     ferrite_data::blocks::state_id(&id, &props)
-        .ok_or_else(|| CommandError::failed(format!("Unknown block: {}", value.id)))
+        .ok_or_else(|| CommandError::failed(format!("Unknown block type '{}'", value.id)))
 }
 
 pub fn resolve_filter(value: &BlockStateValue) -> Result<BlockFilter, CommandError> {
@@ -724,6 +771,16 @@ impl WorldCommand {
             Self::Clone { options, .. } => options.strict,
         }
     }
+
+    /// The block `/setblock` gives a block entity tag, which clients must be sent.
+    pub fn tagged_block(&self, origin: &Origin) -> Option<[i32; 3]> {
+        match self {
+            Self::SetBlock {
+                pos, nbt: Some(_), ..
+            } => Some(resolve(pos, origin)),
+            _ => None,
+        }
+    }
 }
 
 /// Runs a world command for a player and sends its feedback as chat.
@@ -734,11 +791,13 @@ pub fn run(player: &mut Player, command: WorldCommand, max_blocks: u128) {
         pitch: player.pitch,
     };
     let Some(source) = &player.source else {
-        feedback(player, "Chunk not loaded");
+        feedback(player, "That position is not loaded");
         return;
     };
+    let source = std::sync::Arc::clone(source);
     let strict = command.is_strict();
-    match execute_with_limit(&command, &origin, &**source, max_blocks) {
+    let tagged = command.tagged_block(&origin);
+    match execute_with_limit(&command, &origin, &*source, max_blocks) {
         Ok(outcome) => {
             for change in outcome.changes {
                 if player.change_block(change.location, None, change.state) && !strict {
@@ -753,6 +812,15 @@ pub fn run(player: &mut Player, command: WorldCommand, max_blocks: u128) {
                     }
                 }
             }
+            player.survival.command_destroyed.extend(outcome.destroyed);
+            if let Some(pos) = tagged {
+                super::region::broadcast_block_entity(
+                    &source,
+                    &player.tracking,
+                    player.dimension,
+                    pos,
+                );
+            }
             feedback(player, &outcome.message);
         }
         Err(message) => feedback(player, &message),
@@ -761,7 +829,7 @@ pub fn run(player: &mut Player, command: WorldCommand, max_blocks: u128) {
 
 fn feedback(player: &Player, text: &str) {
     let _ = player.outbound.send(packet(&SystemChat {
-        content: PlainText(text.into()),
+        content: super::localize::line(text),
         overlay: false,
     }));
 }
@@ -836,7 +904,7 @@ pub fn execute_with_limit(
                     .iter()
                     .any(|([x, y, z], _)| world.block(ox + x, oy + y, oz + z).is_none())
             {
-                return Err("Chunk not loaded".into());
+                return Err("That position is not loaded".into());
             }
             let mut changes = Vec::new();
             let mut placed = std::collections::HashSet::new();
@@ -864,6 +932,7 @@ pub fn execute_with_limit(
             }
             Ok(Outcome {
                 changes,
+                destroyed: Vec::new(),
                 message: if name.starts_with("feature ")
                     || name.starts_with("structure ")
                     || name.starts_with("jigsaw ")
@@ -1090,6 +1159,13 @@ pub(super) fn is_air(state: u32) -> bool {
         })
 }
 
+/// `Level.destroyBlock(pos, true)` of a `destroy` mode: anything but air breaks.
+fn destroyed_block(destroys: bool, pos: [i32; 3], old: u32) -> Option<([i32; 3], u16)> {
+    (destroys && !is_air(old))
+        .then(|| u16::try_from(old).ok().map(|state| (pos, state)))
+        .flatten()
+}
+
 fn set_block(
     pos: [i32; 3],
     block: u16,
@@ -1100,7 +1176,7 @@ fn set_block(
     let [x, y, z] = pos;
     let old = world
         .block(x, y, z)
-        .ok_or_else(|| "Chunk not loaded".to_string())?;
+        .ok_or_else(|| "That position is not loaded".to_string())?;
     if mode == SetMode::Keep
         && u16::try_from(old).is_ok_and(|state| !ferrite_data::block_props::get(state).replaceable)
     {
@@ -1116,7 +1192,11 @@ fn set_block(
         return Err("The target block is not a block entity".into());
     }
     if !world.set_block(x, y, z, u32::from(block)) {
-        return Err("Chunk not loaded".into());
+        return Err("That position is not loaded".into());
+    }
+    let destroyed = destroyed_block(mode == SetMode::Destroy, pos, old);
+    if old == u32::from(block) && nbt.is_none() && destroyed.is_none() {
+        return Err("Could not set the block".into());
     }
     if nbt.is_some() && !world.place_block_entity(pos, u32::from(block), nbt) {
         return Err("The target block is not a block entity".into());
@@ -1126,6 +1206,7 @@ fn set_block(
             location: BlockPos::new(x, y, z).pack(),
             state: u32::from(block),
         }],
+        destroyed: destroyed.into_iter().collect(),
         message: format!("Changed the block at {x}, {y}, {z}"),
     })
 }
@@ -1147,13 +1228,14 @@ fn fill(
         ));
     }
     let mut changes = Vec::new();
+    let mut destroyed = Vec::new();
     let mut count = 0u128;
     for x in min[0]..=max[0] {
         for y in min[1]..=max[1] {
             for z in min[2]..=max[2] {
                 let old = world
                     .block(x, y, z)
-                    .ok_or_else(|| "Chunk not loaded".to_string())?;
+                    .ok_or_else(|| "That position is not loaded".to_string())?;
                 if filter.is_some_and(|filter| !filter.matches(old)) {
                     continue;
                 }
@@ -1172,10 +1254,16 @@ fn fill(
                     FillMode::Outline if shell => block,
                     FillMode::Outline => continue,
                 };
+                let broken = destroyed_block(mode == FillMode::Destroy, [x, y, z], old);
+                // `FillCommand.fillBlocks` counts a cell only when it changed.
+                if old == u32::from(target) && broken.is_none() {
+                    continue;
+                }
+                destroyed.extend(broken);
                 count += 1;
                 if old != u32::from(target) {
                     if !world.set_block(x, y, z, u32::from(target)) {
-                        return Err("Chunk not loaded".into());
+                        return Err("That position is not loaded".into());
                     }
                     changes.push(Change {
                         location: BlockPos::new(x, y, z).pack(),
@@ -1191,6 +1279,7 @@ fn fill(
     }
     Ok(Outcome {
         changes,
+        destroyed,
         // `commands.fill.success`
         message: format!("Successfully filled {count} block(s)"),
     })
@@ -1270,7 +1359,7 @@ pub fn clone_read_with_limit(
             for z in min[2]..=max[2] {
                 let state = world
                     .block(x, y, z)
-                    .ok_or_else(|| "Chunk not loaded".to_string())?;
+                    .ok_or_else(|| "That position is not loaded".to_string())?;
                 let take = match mode {
                     CloneMode::Replace => true,
                     CloneMode::Masked => !is_air(state),
@@ -1308,7 +1397,7 @@ pub fn clone_clear_source(
         let old = world.block(block.at[0], block.at[1], block.at[2]);
         if old != Some(u32::from(air())) {
             if !world.set_block(block.at[0], block.at[1], block.at[2], u32::from(air())) {
-                return Err("Chunk not loaded".into());
+                return Err("That position is not loaded".into());
             }
             note_change(block.at, u32::from(air()), &mut changes);
         }
@@ -1333,11 +1422,11 @@ pub fn clone_write(
         ];
         let old = world
             .block(target[0], target[1], target[2])
-            .ok_or_else(|| "Chunk not loaded".to_string())?;
+            .ok_or_else(|| "That position is not loaded".to_string())?;
         count += 1;
         if old != block.state || block.entity.is_some() {
             if !world.set_block(target[0], target[1], target[2], block.state) {
-                return Err("Chunk not loaded".into());
+                return Err("That position is not loaded".into());
             }
             note_change(target, block.state, changes);
         }
@@ -1404,6 +1493,7 @@ pub fn apply_clone_write(
     broadcast_changes(&changes, world, tracking);
     Ok(Outcome {
         changes,
+        destroyed: Vec::new(),
         message: format!("Successfully cloned {count} block(s)"),
     })
 }
@@ -1456,6 +1546,7 @@ fn clone(
     }
     Ok(Outcome {
         changes,
+        destroyed: Vec::new(),
         // `commands.clone.success`
         message: format!("Successfully cloned {count} block(s)"),
     })
@@ -1660,7 +1751,10 @@ mod tests {
             nbt: None,
         })
         .unwrap_err();
-        assert_eq!(unknown.to_string(), "Unknown block: minecraft:not_a_block");
+        assert_eq!(
+            unknown.to_string(),
+            "Unknown block type 'minecraft:not_a_block'"
+        );
         let property = resolve_block(&BlockStateValue {
             id: "stone".into(),
             properties: vec![("facing".into(), "north".into())],
@@ -1681,7 +1775,7 @@ mod tests {
         assert!(
             value
                 .to_string()
-                .contains("does not accept value 'sideways'"),
+                .contains("does not accept 'sideways' for half property"),
             "{value}"
         );
         // Property values are honoured.
@@ -1757,7 +1851,7 @@ mod tests {
             &WorldCommand::Fill {
                 from: pos(0.0, 64.0, 0.0),
                 to: pos(2.0, 66.0, 2.0),
-                block: block("minecraft:glass"),
+                block: block("minecraft:stone"),
                 mode: FillMode::Outline,
                 filter: None,
                 strict: false,
@@ -2461,6 +2555,7 @@ mod tests {
                     "pitcher_plant\"",
                     "short_dry_grass\"",
                     "tall_dry_grass\"",
+                    "snow\"",
                 ]
                 .iter()
                 .any(|name| key.split(" in ").next().unwrap_or("").ends_with(name))
@@ -2520,7 +2615,7 @@ mod tests {
         let before = source.block(2, 64, 2);
         assert_eq!(
             execute(&spanning, &origin(), &*source).unwrap_err(),
-            "Chunk not loaded"
+            "That position is not loaded"
         );
         assert_eq!(source.block(2, 64, 2), before, "no partial block writes");
 
@@ -2658,9 +2753,9 @@ mod tests {
                     nbt: None,
                     strict: false,
                 };
-                apply_world_result(&command, &origin(), &*source, &tracking).unwrap();
+                apply_world_result(&command, &origin(), &*source, &tracking).is_ok()
             };
-            place("minecraft:smoker");
+            assert!(place("minecraft:smoker"));
             let fresh = source
                 .block_entity(5, 71, 5)
                 .expect("a placed smoker gets its block entity");
@@ -2678,7 +2773,10 @@ mod tests {
                     (true, ())
                 })
                 .unwrap();
-            place("minecraft:smoker");
+            assert!(
+                !place("minecraft:smoker"),
+                "the same block again changes nothing"
+            );
             assert_eq!(
                 source.block_entity(5, 71, 5).unwrap().data.get("BurnTime"),
                 Some(&Tag::Short(99))

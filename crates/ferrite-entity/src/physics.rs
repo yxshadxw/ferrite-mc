@@ -37,11 +37,16 @@ fn state_props(state: Option<u16>) -> Option<&'static block_props::BlockProps> {
 
 const FULL: [[f64; 6]; 1] = [[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
 
-fn shape(state: Option<u16>) -> &'static [[f64; 6]] {
+pub(crate) fn shape(state: Option<u16>) -> &'static [[f64; 6]] {
     match state.filter(|s| usize::from(*s) < ferrite_data::blocks::STATE_COUNT) {
         Some(state) => block_props::collision_shape(state),
         None => &FULL,
     }
+}
+
+/// The top of a block's collision shape, `None` for a block without one.
+pub fn shape_top(state: Option<u16>) -> Option<f64> {
+    shape(state).iter().map(|b| b[4]).reduce(f64::max)
 }
 
 /// World-space collision boxes of the blocks `area` can touch. Like vanilla's

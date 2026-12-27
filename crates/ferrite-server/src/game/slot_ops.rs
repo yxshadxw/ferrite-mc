@@ -330,7 +330,7 @@ impl CommandRuntime<'_> {
                     self.reply.key("commands.item.target.no_changes", &[&slots]);
                     return;
                 }
-                let shown = super::commands::item_display(updates[0].1.item);
+                let shown = format!("[{}]", super::commands::item_display(updates[0].1.item));
                 for (index, stack) in updates {
                     items[indexes[index]] = stack;
                 }
@@ -365,7 +365,7 @@ impl CommandRuntime<'_> {
                     if updates.is_empty() {
                         continue;
                     }
-                    shown = super::commands::item_display(updates[0].1.item);
+                    shown = format!("[{}]", super::commands::item_display(updates[0].1.item));
                     let (slots_changed, stacks): (Vec<i16>, Vec<ItemStack>) = updates
                         .into_iter()
                         .map(|(index, stack)| (indexes[index], stack))
@@ -428,12 +428,8 @@ impl CommandRuntime<'_> {
                         .ok()
                         .and_then(|slots| (slots.len() == 1).then(|| slots[0]))
                     else {
-                        let number = first_slot
-                            .strip_prefix("container.")
-                            .unwrap_or(first_slot)
-                            .to_owned();
                         self.reply
-                            .key("commands.item.target.no_such_slot.unnamed", &[&number]);
+                            .key("commands.item.target.no_such_slot.unnamed", &[]);
                         return;
                     };
                     for offset in 0..usize::try_from(count).unwrap_or(0) {
@@ -508,7 +504,7 @@ impl CommandRuntime<'_> {
         let shown = stacks
             .iter()
             .find(|s| !s.is_empty())
-            .map(|s| super::commands::item_display(s.item))
+            .map(|s| format!("[{}]", super::commands::item_display(s.item)))
             .unwrap_or_default();
         match target {
             SlotTarget::Block(pos) => {
@@ -539,13 +535,22 @@ impl CommandRuntime<'_> {
                         .key("commands.item.target.no_such_slot", &[&slots]);
                     return;
                 };
-                if write_container(&mut items, &indexes, mode, &stacks) == 0 {
+                let set = write_container(&mut items, &indexes, mode, &stacks);
+                if set == 0 {
                     self.reply.key("commands.item.target.no_changes", &[&slots]);
                     return;
                 }
                 block_container::store_slots(&source, pos, &name, &items);
-                self.reply
-                    .key("commands.item.block.set.success", &[&x, &y, &z, &shown]);
+                let set = set.to_string();
+                if stacks.len() == 1 {
+                    self.reply.key(
+                        "commands.item.block.replace.success.known_item",
+                        &[&set, &x, &y, &z, &shown],
+                    );
+                } else {
+                    self.reply
+                        .key("commands.item.block.replace.success", &[&set, &x, &y, &z]);
+                }
             }
             SlotTarget::Entities(target) => {
                 let Ok(selected) = self.selection(&target) else {
@@ -578,14 +583,30 @@ impl CommandRuntime<'_> {
                 if done == 0 {
                     self.reply
                         .key("commands.item.target.no_such_slot", &[&slots]);
-                } else if done == 1 {
-                    self.reply
-                        .key("commands.item.entity.set.success.single", &[&who, &shown]);
                 } else {
-                    self.reply.key(
-                        "commands.item.entity.set.success.multiple",
-                        &[&done.to_string(), &shown],
-                    );
+                    let set = distribute(mode, &stacks, indexes.len())
+                        .iter()
+                        .flatten()
+                        .count()
+                        .to_string();
+                    let done_text = done.to_string();
+                    match (done == 1, stacks.len() == 1) {
+                        (true, true) => self.reply.key(
+                            "commands.item.entity.replace.success.single.known_item",
+                            &[&set, &who, &shown],
+                        ),
+                        (true, false) => self
+                            .reply
+                            .key("commands.item.entity.replace.success.single", &[&set, &who]),
+                        (false, true) => self.reply.key(
+                            "commands.item.entity.replace.success.multiple.known_item",
+                            &[&done_text, &shown],
+                        ),
+                        (false, false) => self.reply.key(
+                            "commands.item.entity.replace.success.multiple",
+                            &[&done_text],
+                        ),
+                    }
                 }
             }
         }

@@ -23,8 +23,10 @@ use ferrite_entity::{
     experience::OrbState, item::ItemState, mob::MobKind, mob::MobState, random_uuid,
     shoulder::Shoulders,
 };
+use ferrite_entity::metadata::base;
 use ferrite_math::Vec3;
 use ferrite_nbt::{Compound, List, Tag, binary};
+use ferrite_protocol::packets::play::MetaValue;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -520,6 +522,9 @@ fn villager_to_nbt(state: &ferrite_entity::villager::VillagerState, c: &mut Comp
     if let Some([x, y, z]) = state.bed {
         c.insert("Bed".into(), Tag::IntArray(vec![x, y, z]));
     }
+    if let Some([x, y, z]) = state.bell {
+        c.insert("Bell".into(), Tag::IntArray(vec![x, y, z]));
+    }
     c.insert("LastRestock".into(), Tag::Long(state.last_restock));
     c.insert(
         "FoodLevel".into(),
@@ -611,6 +616,10 @@ fn villager_from_nbt(
         Some(Tag::IntArray(words)) if words.len() == 3 => Some([words[0], words[1], words[2]]),
         _ => None,
     };
+    state.bell = match c.get("Bell") {
+        Some(Tag::IntArray(words)) if words.len() == 3 => Some([words[0], words[1], words[2]]),
+        _ => None,
+    };
     state.last_restock = long(c, "LastRestock").unwrap_or(-villager::RESTOCK_COOLDOWN_TICKS);
     state.food_level = match c.get("FoodLevel") {
         Some(Tag::Byte(v)) => i32::from(*v),
@@ -675,6 +684,22 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
         "NoPhysics".into(),
         Tag::Byte(record.flags.has(Flags::NO_PHYSICS) as i8),
     );
+    c.insert(
+        "Invulnerable".into(),
+        Tag::Byte(record.flags.has(Flags::INVULNERABLE) as i8),
+    );
+    if record.flags.has(Flags::SILENT) {
+        c.insert("Silent".into(), Tag::Byte(1));
+    }
+    if data.effects.glowing_tag {
+        c.insert("Glowing".into(), Tag::Byte(1));
+    }
+    if matches!(
+        data.metadata.get(base::CUSTOM_NAME_VISIBLE),
+        Some(MetaValue::Boolean(true))
+    ) {
+        c.insert("CustomNameVisible".into(), Tag::Byte(1));
+    }
     if !data.tags.is_empty() {
         c.insert(
             "Tags".into(),
@@ -1141,6 +1166,9 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
     if let Some(state) = data.block_state {
         c.insert("BlockState".into(), Tag::Int(i32::from(state)));
     }
+    if super::entity_chest::slots(props.key).is_some() {
+        super::entity_chest::save(data.uuid, &mut c);
+    }
     if let Some(minecart) = &data.minecart {
         // Vanilla `MinecartFurnace`, `MinecartSpawner` and `MinecartCommandBlock` save keys.
         match props.key {
@@ -1151,6 +1179,18 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
                     "Fuel".into(),
                     Tag::Short(minecart.fuel.clamp(0, i32::from(i16::MAX)) as i16),
                 );
+            }
+            "minecraft:hopper_minecart" => {
+                c.insert("Enabled".into(), Tag::Byte(i8::from(!minecart.hopper_off)));
+            }
+            "minecraft:tnt_minecart" => {
+                c.insert("fuse".into(), Tag::Int(minecart.fuse.unwrap_or(-1)));
+                if let Some(power) = minecart.explosion_power {
+                    c.insert("explosion_power".into(), Tag::Float(power));
+                }
+                if let Some(factor) = minecart.explosion_speed_factor {
+                    c.insert("explosion_speed_factor".into(), Tag::Float(factor));
+                }
             }
             "minecraft:spawner_minecart" => {
                 if let Some(spawner) = &minecart.spawner {
@@ -1197,6 +1237,11 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         ferrite_entity::vehicle::apply_metadata(&mut data);
         if ferrite_entity::vehicle::is_minecart_name(props.key) {
             data.minecart = Some(ferrite_entity::vehicle::MinecartState::default());
+        } else {
+            data.boat = Some(ferrite_entity::vehicle::BoatState::default());
+        }
+        if let Some(size) = super::entity_chest::slots(props.key) {
+            super::entity_chest::read(uuid, size, c);
         }
     }
     let bare_kind = props.key.strip_prefix("minecraft:").unwrap_or(props.key);
@@ -1285,8 +1330,25 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
     let vel = vec3(c, "Motion").unwrap_or(Vec3::ZERO);
     let mut flags = Flags::default();
     flags.set(Flags::ON_GROUND, boolean(c, "OnGround"));
-    flags.set(Flags::NO_GRAVITY, boolean(c, "NoGravity"));
     flags.set(Flags::NO_PHYSICS, boolean(c, "NoPhysics"));
+    flags.set(Flags::INVULNERABLE, boolean(c, "Invulnerable"));
+    for (key, flag, index) in [
+        ("NoGravity", Flags::NO_GRAVITY, base::NO_GRAVITY),
+        ("Silent", Flags::SILENT, base::SILENT),
+    ] {
+        flags.set(flag, boolean(c, key));
+        if boolean(c, key) {
+            data.metadata.set(index, MetaValue::Boolean(true));
+        }
+    }
+    if boolean(c, "CustomNameVisible") {
+        data.metadata
+            .set(base::CUSTOM_NAME_VISIBLE, MetaValue::Boolean(true));
+    }
+    if boolean(c, "Glowing") {
+        data.effects.glowing_tag = true;
+        data.metadata.set_shared_flag(base::FLAG_GLOWING, true);
+    }
     if let Some(Tag::List(List::Float(rotation))) = c.get("Rotation")
         && rotation.len() == 2
     {
@@ -1902,6 +1964,16 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
                     0.0,
                     double(c, "PushZ").unwrap_or(0.0),
                 );
+            }
+            "minecraft:hopper_minecart" => {
+                state.hopper_off = c.contains_key("Enabled") && !boolean(c, "Enabled");
+            }
+            "minecraft:tnt_minecart" => {
+                state.fuse = int(c, "fuse").filter(|&fuse| fuse >= 0);
+                state.explosion_power =
+                    float(c, "explosion_power").map(|power| power.clamp(0.0, 128.0));
+                state.explosion_speed_factor =
+                    float(c, "explosion_speed_factor").map(|factor| factor.clamp(0.0, 128.0));
             }
             "minecraft:spawner_minecart" => {
                 let mut spawner = Compound::new();

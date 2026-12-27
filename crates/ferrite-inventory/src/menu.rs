@@ -11,6 +11,10 @@ use crate::inventory::{
 /// The slot number of a click outside the window, which drops the carried stack.
 pub const SLOT_OUTSIDE: i16 = -999;
 
+/// Slots of a hopper (vanilla `HopperMenu.CONTAINER_SIZE`).
+pub const HOPPER_SLOTS: usize = 5;
+/// Slots of a dispenser or dropper (vanilla `DispenserBlockEntity.CONTAINER_SIZE`).
+pub const DISPENSER_SLOTS: usize = 9;
 /// Slots of a shulker box (vanilla `ShulkerBoxBlockEntity.CONTAINER_SIZE`).
 pub const SHULKER_BOX_SLOTS: usize = 27;
 
@@ -102,25 +106,26 @@ impl FurnaceKind {
     }
 }
 
-/// Vanilla `AbstractFurnaceMenu` container data slots.
-pub const FURNACE_LIT: usize = 0;
-pub const FURNACE_COOK_PROGRESS: usize = 1;
-pub const FURNACE_COOK_TOTAL: usize = 2;
-pub const FURNACE_BURN_LEFT: usize = 3;
-pub const FURNACE_BURN_TOTAL: usize = 4;
+/// Vanilla `AbstractFurnaceBlockEntity.DATA_*`: the container data slots of a furnace menu.
+pub const FURNACE_BURN_LEFT: usize = 0;
+pub const FURNACE_BURN_TOTAL: usize = 1;
+pub const FURNACE_COOK_PROGRESS: usize = 2;
+pub const FURNACE_COOK_TOTAL: usize = 3;
 /// Number of container data slots of a furnace family menu.
-pub const FURNACE_DATA_SLOTS: usize = 5;
+pub const FURNACE_DATA_SLOTS: usize = 4;
 
 /// Vanilla `BrewingStandBlockEntity.BREW_TIME`: ticks one brew takes.
 pub const BREW_TIME: i32 = 400;
 /// Blaze powder charges a brewing stand holds (vanilla `BrewingStandBlockEntity.FUEL_PER_BREWING`).
 pub const FUEL_PER_BLAZE_POWDER: i32 = 20;
 
-/// Vanilla `BrewingStandMenu` container data: brew time left, then fuel left.
+/// Vanilla `BrewingStandBlockEntity.DATA_*`: brew time left, fuel left and what both started at.
 pub const BREWING_BREW_TIME: usize = 0;
 pub const BREWING_FUEL: usize = 1;
+pub const BREWING_BREW_TOTAL: usize = 2;
+pub const BREWING_FUEL_TOTAL: usize = 3;
 /// Number of container data slots of a brewing stand menu.
-pub const BREWING_DATA_SLOTS: usize = 2;
+pub const BREWING_DATA_SLOTS: usize = 4;
 
 /// Vanilla `BeaconMenu` container data: pyramid level, primary effect id + 1, secondary id + 1.
 pub const BEACON_LEVELS: usize = 0;
@@ -193,6 +198,10 @@ pub enum MenuKind {
     /// A shulker box (vanilla `ShulkerBoxMenu`): three rows of nine slots that refuse shulker
     /// boxes, so boxes never nest.
     ShulkerBox,
+    /// A hopper or hopper minecart (vanilla `HopperMenu`): five slots.
+    Hopper,
+    /// A dispenser or dropper (vanilla `DispenserMenu`): three rows of three slots.
+    Dispenser,
     /// A furnace, blast furnace or smoker (vanilla `AbstractFurnaceMenu`).
     Furnace(FurnaceKind),
     /// An anvil (vanilla `AnvilMenu`).
@@ -230,6 +239,8 @@ impl MenuKind {
             Self::Crafter => Some("minecraft:crafter_3x3".into()),
             Self::Generic { rows } => Some(format!("minecraft:generic_9x{rows}")),
             Self::ShulkerBox => Some("minecraft:shulker_box".into()),
+            Self::Hopper => Some("minecraft:hopper".into()),
+            Self::Dispenser => Some("minecraft:generic_3x3".into()),
             Self::Furnace(kind) => Some(kind.menu_type().into()),
             Self::Anvil => Some("minecraft:anvil".into()),
             Self::Enchanting => Some("minecraft:enchantment".into()),
@@ -853,6 +864,8 @@ impl Menu {
             MenuKind::Crafting | MenuKind::Crafter => 3,
             MenuKind::Generic { .. }
             | MenuKind::ShulkerBox
+            | MenuKind::Hopper
+            | MenuKind::Dispenser
             | MenuKind::Furnace(_)
             | MenuKind::Anvil => 0,
             MenuKind::Enchanting
@@ -869,6 +882,8 @@ impl Menu {
         let container = match kind {
             MenuKind::Generic { rows } => vec![ItemStack::empty(); usize::from(rows) * 9],
             MenuKind::ShulkerBox => vec![ItemStack::empty(); SHULKER_BOX_SLOTS],
+            MenuKind::Hopper => vec![ItemStack::empty(); HOPPER_SLOTS],
+            MenuKind::Dispenser => vec![ItemStack::empty(); DISPENSER_SLOTS],
             MenuKind::Furnace(_) => vec![ItemStack::empty(); 3],
             MenuKind::Anvil => vec![ItemStack::empty(); 2],
             MenuKind::Enchanting => vec![ItemStack::empty(); 2],
@@ -1028,6 +1043,28 @@ impl Menu {
             .collect();
         standard_inventory_slots(&mut slots);
         Self::with_slots(container_id, MenuKind::ShulkerBox, slots)
+    }
+
+    /// A hopper menu (vanilla `HopperMenu`): 0..5 the hopper, then the player's inventory.
+    pub fn hopper(container_id: i32) -> Self {
+        Self::plain(container_id, MenuKind::Hopper, HOPPER_SLOTS)
+    }
+
+    /// A dispenser or dropper menu (vanilla `DispenserMenu`): 0..9 the block, then the player's
+    /// inventory.
+    pub fn dispenser(container_id: i32) -> Self {
+        Self::plain(container_id, MenuKind::Dispenser, DISPENSER_SLOTS)
+    }
+
+    fn plain(container_id: i32, kind: MenuKind, size: usize) -> Self {
+        let mut slots: Vec<SlotDef> = (0..size)
+            .map(|i| SlotDef {
+                store: Store::Container(i),
+                rule: Rule::Plain,
+            })
+            .collect();
+        standard_inventory_slots(&mut slots);
+        Self::with_slots(container_id, kind, slots)
     }
 
     /// A mount inventory (vanilla `HorseInventoryMenu`): 0 saddle, 1 body armour, then three rows
@@ -1379,6 +1416,26 @@ impl Menu {
         &mut self.container
     }
 
+    /// The items of a furnace or brewing stand as its block entity keeps them. A furnace menu
+    /// holds its output apart from the other slots.
+    pub fn station_items(&self) -> Vec<ItemStack> {
+        let mut items = self.container.clone();
+        if matches!(self.kind, MenuKind::Furnace(_)) {
+            items[2] = self.result.clone();
+        }
+        items
+    }
+
+    /// Shows the items of a furnace's or brewing stand's block entity.
+    pub fn set_station_items(&mut self, items: &[ItemStack]) {
+        for (slot, item) in self.container.iter_mut().zip(items) {
+            slot.clone_from(item);
+        }
+        if matches!(self.kind, MenuKind::Furnace(_)) {
+            self.result = std::mem::take(&mut self.container[2]);
+        }
+    }
+
     /// The menu's container data (vanilla `AbstractContainerMenu.dataSlots`).
     pub fn data(&self) -> &[i32] {
         &self.data
@@ -1557,7 +1614,6 @@ impl Menu {
                     self.data.resize(FURNACE_DATA_SLOTS, 0);
                     self.remote_data.resize(FURNACE_DATA_SLOTS, i32::MIN);
                 }
-                self.data[FURNACE_LIT] = i32::from(furnace.lit());
                 self.data[FURNACE_COOK_PROGRESS] = furnace.cook;
                 self.data[FURNACE_COOK_TOTAL] = furnace.cook_total;
                 self.data[FURNACE_BURN_LEFT] = furnace.burn;
@@ -1606,6 +1662,8 @@ impl Menu {
                 let state = self.brewing.clone().unwrap_or_default();
                 self.data[BREWING_BREW_TIME] = state.brew_time;
                 self.data[BREWING_FUEL] = state.fuel;
+                self.data[BREWING_BREW_TOTAL] = BREW_TIME;
+                self.data[BREWING_FUEL_TOTAL] = FUEL_PER_BLAZE_POWDER;
             }
             MenuKind::Beacon => {
                 if self.data.len() < BEACON_DATA_SLOTS {
@@ -2024,7 +2082,10 @@ impl Menu {
         if state.burn > 0 {
             state.burn -= 1;
         }
-        if can_cook {
+        if state.burn == 0 && (input.is_empty() || fuel.is_empty()) {
+            // Without fire and fuel the progress runs back twice as fast.
+            state.cook = (state.cook - 2).clamp(0, state.cook_total.max(0));
+        } else if can_cook {
             if state.burn == 0 {
                 let burn = crafter.furnace_burn_time(kind, &fuel);
                 if burn > 0 {
@@ -3025,8 +3086,8 @@ impl Menu {
                     self.move_item_stack_to(p, &mut stack, 0, SHULKER_BOX_SLOTS, false)
                 }
             }
-            MenuKind::Generic { rows } => {
-                let size = usize::from(rows) * 9;
+            MenuKind::Generic { .. } | MenuKind::Hopper | MenuKind::Dispenser => {
+                let size = self.container.len();
                 let len = self.slots.len();
                 if i < size {
                     self.move_item_stack_to(p, &mut stack, size, len, true)

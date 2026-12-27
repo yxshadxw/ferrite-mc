@@ -19,7 +19,12 @@ fn name(state: u16) -> Option<&'static str> {
     blocks::state(state).map(|(name, _)| name)
 }
 
-fn short(name: &str) -> &str {
+/// The namespaced name of a block state.
+pub(super) fn block_name(state: u16) -> Option<&'static str> {
+    name(state)
+}
+
+pub(super) fn short(name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
@@ -44,7 +49,7 @@ pub fn with_props(state: u16, changes: &[(&str, &str)]) -> Option<u16> {
     blocks::state_id(name, &properties)
 }
 
-fn state_at(player: &Player, pos: [i32; 3]) -> Option<u16> {
+pub(super) fn state_at(player: &Player, pos: [i32; 3]) -> Option<u16> {
     player
         .source
         .as_ref()?
@@ -52,7 +57,7 @@ fn state_at(player: &Player, pos: [i32; 3]) -> Option<u16> {
         .and_then(|state| u16::try_from(state).ok())
 }
 
-fn change(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
+pub(super) fn change(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
     let Some(current) = player
         .source
         .as_ref()
@@ -75,14 +80,14 @@ fn is_button(state: u16) -> bool {
     name(state).is_some_and(|name| tags::contains("block", "buttons", name))
 }
 
-fn is_sign(state: u16) -> bool {
+pub(super) fn is_sign(state: u16) -> bool {
     name(state).is_some_and(|name| {
         tags::contains("block", "standing_signs", name)
             || tags::contains("block", "wall_signs", name)
     })
 }
 
-fn is_bed(state: u16) -> bool {
+pub(super) fn is_bed(state: u16) -> bool {
     name(state).is_some_and(|name| tags::contains("block", "beds", name))
 }
 
@@ -124,30 +129,48 @@ fn toggle_open(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
         change(player, other, other_next);
     }
     if changed && let Some(block_name) = name(state) {
-        let short_name = short(block_name);
-        let sound = if short_name.ends_with("_trapdoor") {
-            if open {
-                "minecraft:block.wooden_trapdoor.close"
-            } else {
-                "minecraft:block.wooden_trapdoor.open"
-            }
-        } else if short_name.ends_with("_fence_gate") {
-            if open {
-                "minecraft:block.fence_gate.close"
-            } else {
-                "minecraft:block.fence_gate.open"
-            }
-        } else if open {
-            "minecraft:block.wooden_door.close"
-        } else {
-            "minecraft:block.wooden_door.open"
-        };
-        broadcast_block_sound(player, pos, sound, 1.0, 1.0);
+        // The clicking client plays the sound itself.
+        let pitch = player.rng.next_f32() * 0.1 + 0.9;
+        broadcast_block_sound_to_others(
+            player,
+            pos,
+            &super::block_sounds::openable(block_name, !open),
+            1.0,
+            pitch,
+        );
     }
     true
 }
 
-fn broadcast_block_sound(player: &Player, pos: [i32; 3], name: &str, volume: f32, pitch: f32) {
+pub(super) fn broadcast_block_sound(
+    player: &Player,
+    pos: [i32; 3],
+    name: &str,
+    volume: f32,
+    pitch: f32,
+) {
+    send_block_sound(player, pos, name, volume, pitch, true);
+}
+
+/// `Level.playSound(player, ...)`: everyone but the player, whose client predicted the sound.
+pub(super) fn broadcast_block_sound_to_others(
+    player: &Player,
+    pos: [i32; 3],
+    name: &str,
+    volume: f32,
+    pitch: f32,
+) {
+    send_block_sound(player, pos, name, volume, pitch, false);
+}
+
+fn send_block_sound(
+    player: &Player,
+    pos: [i32; 3],
+    name: &str,
+    volume: f32,
+    pitch: f32,
+    to_self: bool,
+) {
     let Some(sound) = ferrite_data::registries::id("minecraft:sound_event", name) else {
         return;
     };
@@ -159,7 +182,7 @@ fn broadcast_block_sound(player: &Player, pos: [i32; 3], name: &str, volume: f32
         z: ((pos[2] as f64 + 0.5) * 8.0) as i32,
         volume,
         pitch,
-        seed: 0,
+        seed: super::commands_extras::sound_seed(),
     });
     let chunk = (pos[0].div_euclid(16), pos[2].div_euclid(16));
     let mut sent_self = false;
@@ -167,11 +190,14 @@ fn broadcast_block_sound(player: &Player, pos: [i32; 3], name: &str, volume: f32
         if *world == player.world_id && loaded.contains(&chunk) {
             if *viewer == player.uuid {
                 sent_self = true;
+                if !to_self {
+                    continue;
+                }
             }
             let _ = outbound.send(pkt.clone());
         }
     }
-    if !sent_self {
+    if to_self && !sent_self {
         let _ = player.outbound.send(pkt);
     }
 }
@@ -183,17 +209,8 @@ fn toggle_powered(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
         &[("powered", if powered { "false" } else { "true" })],
     ) && change(player, pos, next)
     {
-        let sound = if is_button(state) {
-            if powered {
-                "minecraft:block.stone_button.click_off"
-            } else {
-                "minecraft:block.stone_button.click_on"
-            }
-        } else {
-            "minecraft:block.lever.click"
-        };
         let pitch = if powered { 0.5 } else { 0.6 };
-        broadcast_block_sound(player, pos, sound, 0.3, pitch);
+        broadcast_block_sound(player, pos, "minecraft:block.lever.click", 0.3, pitch);
     }
     true
 }
@@ -221,9 +238,19 @@ fn use_bed(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
     } else {
         pos
     };
+    // `AbstractBedBlock.useWithoutItem`: half a bed does nothing.
+    let other = if head == pos { foot } else { head };
+    if state_at(player, other).is_none_or(|s| name(s) != name(state)) {
+        return true;
+    }
+    let straw = is_straw(state);
     if !player.dimension.bed_works() {
-        // Vanilla `BedBlock.explodeBed`: both halves vanish, then a power-5 fire explosion.
         let air = blocks::default_state("air").unwrap_or(0);
+        if straw {
+            break_straw_bed(player, head, foot);
+            return true;
+        }
+        // Vanilla `BedBlock.destroyOnUse`: both halves vanish, then a power-5 fire explosion.
         change(player, head, air);
         change(player, foot, air);
         player.explosions.push((
@@ -238,32 +265,112 @@ fn use_bed(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
         return true;
     }
     if property(state, "occupied") == Some("true") {
+        player.survival.bed_knocks.push(head);
         return true;
     }
-    lie_in_bed(player, head, foot);
+    // `ServerPlayer.startSleepInBed`.
+    if player.sleeping.is_some() || player.survival.dead {
+        return true;
+    }
+    if !super::bed::in_range(player.pos, [head, foot]) {
+        refuse_sleep(player, "block.minecraft.bed.too_far_away");
+        return true;
+    }
+    let free = |at: [i32; 3]| {
+        state_at(player, [at[0], at[1] + 1, at[2]]).is_none_or(|above| {
+            // `isSuffocating`.
+            let props = ferrite_data::block_props::get(above);
+            !(props.blocks_motion && props.full_collision && props.can_occlude)
+        })
+    };
+    if !(free(head) && free(foot)) {
+        refuse_sleep(player, "block.minecraft.bed.obstructed");
+        return true;
+    }
+    if !straw {
+        if player.spawn != Some((player.dimension, head)) {
+            let message = super::commands::translate("block.minecraft.set_spawn").unwrap_or("");
+            let _ = player.outbound.send(ferrite_net::game::packet(
+                &ferrite_protocol::packets::play::SystemChat {
+                    content: super::localize::component("block.minecraft.set_spawn", &[], message),
+                    overlay: false,
+                },
+            ));
+        }
+        player.spawn = Some((player.dimension, head));
+        player.spawn_forced = false;
+    }
+    if !player.source.as_ref().is_some_and(|s| s.dark_outside()) {
+        refuse_sleep(player, "block.minecraft.bed.no_sleep");
+        return true;
+    }
+    if player.gamemode == 1 {
+        lie_in_bed(player, head, foot);
+    } else {
+        player.survival.bed_requests.push(head);
+    }
     true
 }
 
-/// Both bed halves turn occupied and the player starts sleeping at the foot.
+fn refuse_sleep(player: &Player, key: &str) {
+    let _ = player.outbound.send(super::bed::overlay(key, &[]));
+}
+
+fn is_straw(state: u16) -> bool {
+    name(state) == Some("minecraft:straw_bed")
+}
+
+/// `StrawBedBlock.destroyBed`.
+fn break_straw_bed(player: &mut Player, head: [i32; 3], foot: [i32; 3]) {
+    broadcast_block_sound(
+        player,
+        head,
+        "minecraft:block.straw_bed.break_leave",
+        1.0,
+        1.0,
+    );
+    change(player, head, 0);
+    change(player, foot, 0);
+}
+
+/// Lies down in the bed with its head at `head`, once the region found no monsters around.
+pub(super) fn sleep_at(player: &mut Player, head: [i32; 3]) {
+    if let Some(state) = state_at(player, head).filter(|state| is_bed(*state)) {
+        let (head, foot) = bed_halves(head, state);
+        lie_in_bed(player, head, foot);
+    }
+}
+
+/// Both bed halves turn occupied and the player starts sleeping, its head on the pillow.
 fn lie_in_bed(player: &mut Player, head: [i32; 3], foot: [i32; 3]) {
+    let mut height = 0.5625;
     for part in [head, foot] {
         if let Some(part_state) = state_at(player, part)
             && let Some(next) = with_props(part_state, &[("occupied", "true")])
         {
+            height = ferrite_entity::physics::shape_top(Some(part_state)).unwrap_or(height);
             change(player, part, next);
         }
     }
-    player.sleeping = Some(foot);
+    let straw = state_at(player, head).is_some_and(is_straw);
+    player.sleeping = Some(head);
+    player.survival.shaken = false;
+    player.velocity = [0.0; 3];
+    player.pos = [
+        f64::from(head[0]) + 0.5,
+        f64::from(head[1]) + height + 0.125,
+        f64::from(head[2]) + 0.5,
+    ];
     // Vanilla resets `TIME_SINCE_REST` when the player sleeps, which is what clears phantom
     // insomnia (`PhantomSpawner`).
     player.survival.ticks_since_rest = 0;
-    super::recipe_unlock::push_event(player.uuid, super::recipe_unlock::Event::SleptInBed);
-    player.spawn = Some((player.dimension, foot));
-    player.spawn_forced = false;
+    if !straw {
+        super::recipe_unlock::push_event(player.uuid, super::recipe_unlock::Event::SleptInBed);
+    }
 }
 
 /// The two halves of the bed whose block state is `state` at `pos`, as `(head, foot)`.
-fn bed_halves(pos: [i32; 3], state: u16) -> ([i32; 3], [i32; 3]) {
+pub(super) fn bed_halves(pos: [i32; 3], state: u16) -> ([i32; 3], [i32; 3]) {
     let (dx, dz) = match property(state, "facing").unwrap_or("north") {
         "north" => (0, -1),
         "south" => (0, 1),
@@ -297,18 +404,25 @@ pub fn plugin_sleep(player: &mut Player, pos: [i32; 3], force: bool) -> bool {
 
 /// Vanilla `SignBlock.useWithoutItem`: open the sign editor for an empty hand or in creative.
 fn use_sign(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
-    if !is_sign(state) || (player.gamemode != 1 && !player.inventory.selected_item().is_empty()) {
+    if !is_sign(state) {
         return false;
     }
     // `SignBlock.useWithoutItem`: waxed signs stay as they are.
     if is_waxed(player, pos) {
+        let sign = if name(state).is_some_and(|name| name.contains("hanging_sign")) {
+            "hanging_sign"
+        } else {
+            "sign"
+        };
+        let sound = format!("minecraft:block.{sign}.waxed_interact_fail");
+        broadcast_block_sound(player, pos, &sound, 1.0, 1.0);
         return true;
     }
     let front = faces_front(state, pos, player.pos);
     open_sign_editor(player, pos, front)
 }
 
-fn is_waxed(player: &Player, pos: [i32; 3]) -> bool {
+pub(super) fn is_waxed(player: &Player, pos: [i32; 3]) -> bool {
     player
         .source
         .as_ref()
@@ -317,7 +431,7 @@ fn is_waxed(player: &Player, pos: [i32; 3]) -> bool {
 }
 
 /// Vanilla `SignBlock.isFacingFrontText`: whether `viewer` stands on the side the sign faces.
-fn faces_front(state: u16, pos: [i32; 3], viewer: [f64; 3]) -> bool {
+pub(super) fn faces_front(state: u16, pos: [i32; 3], viewer: [f64; 3]) -> bool {
     // A plain wall sign has a block behind it, so only its front can be reached.
     if name(state)
         .is_some_and(|name| name.ends_with("_wall_sign") && !name.ends_with("_wall_hanging_sign"))
@@ -424,7 +538,7 @@ fn give_bucket_result(
 /// Vanilla `ItemUtils.createFilledResult(held, player, filled)`: creative keeps the held item
 /// and adds `filled` once; survival replaces a single held item in-place or consumes one and
 /// adds `filled` to the inventory (spilling on overflow).
-fn exchange_held(player: &mut Player, pos: [i32; 3], slot: usize, item: &str) {
+pub(super) fn exchange_held(player: &mut Player, pos: [i32; 3], slot: usize, item: &str) {
     let Some(mut filled) = ItemStack::from_name(item) else {
         return;
     };
@@ -470,6 +584,13 @@ fn fill_bottle(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
     if !change(player, pos, next) {
         return false;
     }
+    let slot = player.inventory.selected_slot();
+    water_bottle(player, pos, slot);
+    true
+}
+
+/// One held glass bottle becomes a water bottle.
+pub(super) fn water_bottle(player: &mut Player, pos: [i32; 3], slot: usize) {
     let mut bottle = ItemStack::from_name("minecraft:potion").expect("vanilla potion");
     bottle.components.insert(
         ferrite_item::component_ids::POTION_CONTENTS,
@@ -478,27 +599,43 @@ fn fill_bottle(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
             ..Default::default()
         }),
     );
-    let slot = player.inventory.selected_slot();
-    player.inventory.set(slot, bottle);
-    true
+    if player.gamemode != 1 && player.inventory.get(slot).count <= 1 {
+        player.inventory.set(slot, bottle);
+        return;
+    }
+    consume_slot(player, slot);
+    player.inventory.add(&mut bottle, player.gamemode == 1);
+    if !bottle.is_empty() {
+        player.menus.spilled.push((pos, bottle));
+    }
 }
 
 /// Uses up one of the held item outside creative mode.
 fn consume_held(player: &mut Player) {
+    let slot = player.inventory.selected_slot();
+    consume_slot(player, slot);
+}
+
+/// [`consume_held`] for either hand.
+pub(super) fn consume_slot(player: &mut Player, slot: usize) {
     if player.gamemode == 1 {
         return;
     }
-    let slot = player.inventory.selected_slot();
     player.inventory.remove(slot, 1);
 }
 
 /// Wears the held tool by one point outside creative mode; it breaks at its last point.
 fn wear_held(player: &mut Player) {
+    let slot = player.inventory.selected_slot();
+    wear_slot(player, slot);
+}
+
+/// [`wear_held`] for either hand.
+pub(super) fn wear_slot(player: &mut Player, slot: usize) {
     if player.gamemode == 1 {
         return;
     }
-    let slot = player.inventory.selected_slot();
-    let stack = player.inventory.selected_item().clone();
+    let stack = player.inventory.get(slot).clone();
     let item = stack.name().map(str::to_owned);
     let Some(max) = ferrite_item::item_defaults(stack.item).and_then(|d| d.max_damage) else {
         return;
@@ -567,12 +704,70 @@ fn wax_or_scrape(player: &mut Player, pos: [i32; 3], state: u16, block: &str) ->
     if next == state || !change(player, pos, next) {
         return false;
     }
+    let event = match held {
+        Some("minecraft:honeycomb") => Some(3003),
+        _ if short_name.starts_with("waxed_") => Some(3004),
+        _ if scraped(short_name).is_some() => Some(3005),
+        _ => None,
+    };
+    let to = name(next).map(short);
+    for (index, at) in std::iter::once(pos)
+        .chain(other_half(pos, state))
+        .enumerate()
+    {
+        if index > 0 {
+            // The other half of a door or double chest follows.
+            let Some(other) = state_at(player, at).filter(|state| name(*state) == Some(block))
+            else {
+                continue;
+            };
+            if let Some(other) = to.and_then(|to| as_block(other, to)) {
+                change(player, at, other);
+            }
+            if short_name.ends_with("_door") {
+                continue;
+            }
+        }
+        if let Some(event) = event {
+            broadcast_level_event_to_others(player, at, event, 0);
+        }
+    }
     if axe {
         wear_held(player);
     } else {
         consume_held(player);
     }
     true
+}
+
+/// Where the other half of a door or double chest is.
+fn other_half(pos: [i32; 3], state: u16) -> Option<[i32; 3]> {
+    let block = name(state).map(short)?;
+    if block.ends_with("_door") {
+        let up = if property(state, "half") == Some("lower") {
+            1
+        } else {
+            -1
+        };
+        return Some([pos[0], pos[1] + up, pos[2]]);
+    }
+    if !block.ends_with("chest") {
+        return None;
+    }
+    // `ChestBlock.getConnectedDirection`: clockwise of the front for a left half.
+    let sides = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+    let front = match property(state, "facing")? {
+        "north" => 0,
+        "east" => 1,
+        "south" => 2,
+        _ => 3,
+    };
+    let [x, z] = match property(state, "type")? {
+        "left" => sides[(front + 1) % 4],
+        "right" => sides[(front + 3) % 4],
+        _ => return None,
+    };
+    Some([pos[0] + x, pos[1], pos[2] + z])
 }
 
 /// The block one oxidation stage below `short_name` (`weathered_cut_copper` -> `exposed_cut_copper`).
@@ -587,67 +782,6 @@ fn scraped(short_name: &str) -> Option<String> {
         _ => rest.to_owned(),
     };
     blocks::default_state(&previous).map(|_| previous)
-}
-
-/// Vanilla `SignApplicator` for glow ink: the front text starts to glow.
-fn glow_sign(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
-    if !is_sign(state) || player.inventory.selected_item().name() != Some("minecraft:glow_ink_sac")
-    {
-        return false;
-    }
-    let Some(source) = player.source.clone() else {
-        return false;
-    };
-    let Some(type_id) =
-        ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:sign")
-            .and_then(|id| u32::try_from(id).ok())
-    else {
-        return false;
-    };
-    let result = source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
-        let entity = entity.get_or_insert_with(|| {
-            let mut data = ferrite_nbt::Compound::new();
-            data.insert(
-                "id".into(),
-                ferrite_nbt::Tag::String("minecraft:sign".into()),
-            );
-            data.insert("x".into(), ferrite_nbt::Tag::Int(pos[0]));
-            data.insert("y".into(), ferrite_nbt::Tag::Int(pos[1]));
-            data.insert("z".into(), ferrite_nbt::Tag::Int(pos[2]));
-            ferrite_world::BlockEntity { type_id, data }
-        });
-        let mut text = match entity.data.get("front_text") {
-            Some(ferrite_nbt::Tag::Compound(text)) => text.clone(),
-            _ => {
-                let mut text = ferrite_nbt::Compound::new();
-                text.insert(
-                    "messages".into(),
-                    ferrite_nbt::Tag::List(ferrite_nbt::List::String(vec![String::new(); 4])),
-                );
-                text.insert("color".into(), ferrite_nbt::Tag::String("black".into()));
-                text
-            }
-        };
-        if matches!(
-            text.get("has_glowing_text"),
-            Some(ferrite_nbt::Tag::Byte(1))
-        ) {
-            return (false, false);
-        }
-        text.insert("has_glowing_text".into(), ferrite_nbt::Tag::Byte(1));
-        entity
-            .data
-            .insert("front_text".into(), ferrite_nbt::Tag::Compound(text));
-        (true, true)
-    });
-    match result {
-        Ok(true) => {
-            consume_held(player);
-            player.sync_block_entity(pos);
-            true
-        }
-        _ => false,
-    }
 }
 
 /// Vanilla `RespawnAnchorBlock.useItemOn`: glowstone adds a charge, up to four.
@@ -669,6 +803,13 @@ fn charge_anchor(player: &mut Player, pos: [i32; 3], state: u16, block: &str) ->
     if !change(player, pos, next) {
         return false;
     }
+    broadcast_block_sound(
+        player,
+        pos,
+        "minecraft:block.respawn_anchor.charge",
+        1.0,
+        1.0,
+    );
     consume_held(player);
     true
 }
@@ -737,6 +878,7 @@ fn use_jukebox(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> b
     }
     consume_held(player);
     broadcast_level_event(player, pos, 1010, song);
+    player.menus.songs.push((pos, super::jukebox::ticks(&held)));
     true
 }
 
@@ -767,19 +909,38 @@ fn use_vault(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> boo
 }
 
 /// Sends a world event (sounds, particles) to everyone tracking the chunk.
-fn broadcast_level_event(player: &Player, pos: [i32; 3], event: i32, data: i32) {
+pub(super) fn broadcast_level_event(player: &Player, pos: [i32; 3], event: i32, data: i32) {
+    broadcast_level_event_to_others(player, pos, event, data);
+    super::region::send(
+        player,
+        &ferrite_protocol::packets::play::LevelEvent {
+            event,
+            location: BlockPos::new(pos[0], pos[1], pos[2]).pack(),
+            data,
+            global: false,
+        },
+    );
+}
+
+/// `Level.levelEvent(player, ...)`: everyone but the player, whose client shows it by itself.
+pub(super) fn broadcast_level_event_to_others(
+    player: &Player,
+    pos: [i32; 3],
+    event: i32,
+    data: i32,
+) {
     let update = packet(&ferrite_protocol::packets::play::LevelEvent {
         event,
         location: BlockPos::new(pos[0], pos[1], pos[2]).pack(),
         data,
         global: false,
     });
-    super::region::broadcast_tracked_chunk(
-        &player.tracking.lock().unwrap(),
-        player.dimension,
-        (pos[0].div_euclid(16), pos[2].div_euclid(16)),
-        &update,
-    );
+    let chunk = (pos[0].div_euclid(16), pos[2].div_euclid(16));
+    for (viewer, (world, loaded, outbound)) in player.tracking.lock().unwrap().iter() {
+        if *viewer != player.uuid && *world == player.world_id && loaded.contains(&chunk) {
+            let _ = outbound.send(update.clone());
+        }
+    }
 }
 
 /// Whether a lit campfire sits up to five blocks below (`CampfireBlock.isSmokeyPos`).
@@ -853,6 +1014,17 @@ pub fn record_use(player: &Player, location: i64, item: Option<&'static str>) {
 
 /// Vanilla `BucketItem.useOn`, `PowderSnowBlock.pickupBlock`, and `CauldronInteraction` maps.
 fn use_bucket(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bool {
+    name(state).is_some_and(|name| name.ends_with("cauldron"))
+        && bucket_on(player, pos, state, slot)
+}
+
+/// `BucketItem.use` on the block it is aimed at: fills from a source, or waterlogs.
+pub(super) fn use_fluid_block(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bool {
+    !name(state).is_some_and(|name| name.ends_with("cauldron"))
+        && bucket_on(player, pos, state, slot)
+}
+
+fn bucket_on(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bool {
     let held = player.inventory.get(slot).clone();
     let Some(held_name) = held.name() else {
         return false;
@@ -899,7 +1071,7 @@ fn use_bucket(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bo
                 if let Some(next) = blocks::default_state("cauldron") {
                     change(player, pos, next);
                 }
-                set_slot_item(player, slot, "minecraft:water_bucket");
+                exchange_held(player, pos, slot, "minecraft:water_bucket");
             }
             true
         }
@@ -919,12 +1091,20 @@ fn use_bucket(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bo
             }
             true
         }
+        ("minecraft:bucket", "bubble_column") => {
+            if let Some(air) = blocks::default_state("air")
+                && change(player, pos, air)
+            {
+                exchange_held(player, pos, slot, "minecraft:water_bucket");
+            }
+            true
+        }
         ("minecraft:bucket", "water") => {
             if property(state, "level") == Some("0") {
                 if let Some(air) = blocks::default_state("air") {
                     change(player, pos, air);
                 }
-                set_slot_item(player, slot, "minecraft:water_bucket");
+                exchange_held(player, pos, slot, "minecraft:water_bucket");
             }
             true
         }
@@ -933,7 +1113,7 @@ fn use_bucket(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bo
                 if let Some(air) = blocks::default_state("air") {
                     change(player, pos, air);
                 }
-                set_slot_item(player, slot, "minecraft:lava_bucket");
+                exchange_held(player, pos, slot, "minecraft:lava_bucket");
             }
             true
         }
@@ -957,6 +1137,8 @@ fn use_bucket(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bo
             if let Some(air) = blocks::default_state("air")
                 && change(player, pos, air)
             {
+                // `PowderSnowBlock.pickupBlock`: it breaks like a mined block.
+                broadcast_level_event(player, pos, 2001, i32::from(state));
                 exchange_held(player, pos, slot, "minecraft:powder_snow_bucket");
             }
             true
@@ -979,12 +1161,14 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
     // and a full one gives one bone meal.
     let slot = player.hand_slot(hand);
     let held = player.inventory.get(slot).clone();
-    if let Some(outcome) = super::composter::use_on(state, &held, &mut player.rng) {
+    let touches = !player.skips_block_use();
+    if touches && let Some(outcome) = super::composter::use_on(state, &held, &mut player.rng) {
         match outcome {
             super::composter::ComposterUse::Filled { state: next, ready } => {
                 if next != state {
                     change(player, pos, next);
                 }
+                broadcast_level_event(player, pos, 1500, i32::from(next != state));
                 if ready {
                     player
                         .pending_block_ticks
@@ -1001,13 +1185,17 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
                     && change(player, pos, reset)
                     && let Some(bone_meal) = ItemStack::from_name("minecraft:bone_meal")
                 {
-                    player.menus.spilled.push((pos, bone_meal));
+                    player.menus.popped.push((pos, bone_meal));
+                    broadcast_block_sound(player, pos, "minecraft:block.composter.empty", 1.0, 1.0);
                 }
             }
         }
         return true;
     }
-    if hand == 0 {
+    if touches && super::block_use::on_block(player, pos, state, slot, hand == 0) {
+        return true;
+    }
+    if touches && hand == 0 {
         if is_button(state) {
             if property(state, "powered") == Some("true") {
                 return true;
@@ -1016,6 +1204,8 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
                 && change(player, pos, next)
             {
                 player.button_press.push((pos, press_duration(state)));
+                let sound = super::block_sounds::click(name, true);
+                broadcast_block_sound_to_others(player, pos, &sound, 1.0, 1.0);
             }
             return true;
         }
@@ -1040,15 +1230,10 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
         if is_bed(state) {
             return use_bed(player, pos, state);
         }
-        if glow_sign(player, pos, state) {
-            return true;
-        }
         if is_sign(state) {
             return use_sign(player, pos, state);
         }
-        if wax_or_scrape(player, pos, state, name)
-            || charge_anchor(player, pos, state, name)
-            || bind_compass(player, pos, name)
+        if charge_anchor(player, pos, state, name)
             || use_jukebox(player, pos, state, name)
             || use_vault(player, pos, state, name)
             || harvest_honey(player, pos, state, name)
@@ -1062,15 +1247,62 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
             return true;
         }
     }
-    let slot = player.hand_slot(hand);
-    use_bucket(player, pos, state, slot)
+    if touches && use_bucket(player, pos, state, slot) {
+        return true;
+    }
+    // `Item.useOn`, which a sneaking player still does.
+    if hand == 0 && (wax_or_scrape(player, pos, state, name) || bind_compass(player, pos, name)) {
+        return true;
+    }
+    super::block_use::item_on(player, pos, state, slot)
 }
 
 /// Vanilla `CakeBlock.eat`: right-clicking a cake restores 2 hunger + 0.4 saturation and advances
 /// `bites` from 0..=5 (or removes the cake at `bites == 6`).
 fn use_cake(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bool {
-    if block != "minecraft:cake" {
+    // `CandleCakeBlock.useWithoutItem`: a bite takes the candle off.
+    let candle = short(block).strip_suffix("_cake");
+    if block != "minecraft:cake" && candle.is_none() {
         return false;
+    }
+    if let Some(candle) = candle {
+        let high = player
+            .look
+            .clicked
+            .is_some_and(|click| click.cursor[1] > 0.5);
+        if high
+            && player.inventory.selected_item().is_empty()
+            && property(state, "lit") == Some("true")
+        {
+            let out = with_props(state, &[("lit", "false")]);
+            if out.is_some_and(|out| change(player, pos, out)) {
+                broadcast_block_sound(player, pos, "minecraft:block.candle.extinguish", 1.0, 1.0);
+            }
+            return true;
+        }
+        let bitten = blocks::state_id("cake", &[("bites", "1")]);
+        if (player.gamemode != 1 && player.survival.food.food >= 20)
+            || !bitten.is_some_and(|bitten| change(player, pos, bitten))
+        {
+            return false;
+        }
+        player.survival.food.eat(2, 0.1);
+        player.sync_health();
+        if let Some(stack) = ItemStack::from_name(candle) {
+            player.menus.popped.push((pos, stack));
+        }
+        return true;
+    }
+    // `CakeBlock.useItemOn`: a candle goes on a whole cake.
+    let held = player.inventory.selected_item().name().map(short);
+    if property(state, "bites") == Some("0")
+        && let Some(cake) = held
+            .filter(|held| *held == "candle" || held.ends_with("_candle"))
+            .and_then(|held| blocks::default_state(&format!("{held}_cake")))
+        && change(player, pos, cake)
+    {
+        consume_held(player);
+        return true;
     }
     if player.gamemode != 1 && player.survival.food.food >= 20 {
         return false;
@@ -1090,9 +1322,9 @@ fn use_cake(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bool
     if !change(player, pos, next) {
         return false;
     }
-    player.survival.food.eat(2, 0.4);
+    player.survival.food.eat(2, 0.1);
     player.sync_health();
-    broadcast_block_sound(player, pos, "minecraft:entity.generic.eat", 0.5, 1.0);
+
     true
 }
 
@@ -1112,13 +1344,6 @@ fn use_candle(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bo
                     && change(player, pos, next)
                 {
                     wear_held(player);
-                    broadcast_block_sound(
-                        player,
-                        pos,
-                        "minecraft:item.flintandsteel.use",
-                        1.0,
-                        1.0,
-                    );
                     return true;
                 }
             }
@@ -1127,7 +1352,6 @@ fn use_candle(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bo
                     && change(player, pos, next)
                 {
                     consume_held(player);
-                    broadcast_block_sound(player, pos, "minecraft:item.firecharge.use", 1.0, 1.0);
                     return true;
                 }
             }
@@ -1252,32 +1476,51 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
     player.editing_sign = None;
 }
 
-/// Vanilla `ServerPlayer.stopSleeping`: the occupied bed halves turn off.
+/// Vanilla `ServerPlayer.stopSleepInBed`: the bed is free again (a straw bed falls apart) and the
+/// player stands up next to it, facing it.
 pub fn wake(player: &mut Player) {
     player.survival.ticks_since_rest = 0;
     let Some(pos) = player.sleeping.take() else {
         return;
     };
-    let Some(state) = state_at(player, pos) else {
-        return;
-    };
-    if let Some(next) = with_props(state, &[("occupied", "false")]) {
-        change(player, pos, next);
-    }
-    if let Some(facing) = property(state, "facing") {
-        let (dx, dz) = match facing {
-            "north" => (0, -1),
-            "south" => (0, 1),
-            "west" => (-1, 0),
-            _ => (1, 0),
-        };
-        let other = [pos[0] + dx, pos[1], pos[2] + dz];
-        if let Some(state) = state_at(player, other)
-            && let Some(next) = with_props(state, &[("occupied", "false")])
-        {
-            change(player, other, next);
+    player.survival.shaken = false;
+    let up = ferrite_net::game::packet(&ferrite_protocol::packets::play::Animate {
+        id: ferrite_protocol::VarInt(player.entity),
+        action: 0,
+    });
+    let _ = player.outbound.send(up.clone());
+    player.broadcast_chunk_others(up);
+    if let Some(state) = state_at(player, pos).filter(|state| is_bed(*state)) {
+        let (head, foot) = bed_halves(pos, state);
+        for part in [head, foot] {
+            if let Some(state) = state_at(player, part)
+                && let Some(next) = with_props(state, &[("occupied", "false")])
+            {
+                change(player, part, next);
+            }
         }
+        if is_straw(state) {
+            break_straw_bed(player, head, foot);
+        }
+        let facing = property(state, "facing").unwrap_or("north");
+        let spot = player
+            .source
+            .as_deref()
+            .and_then(|source| super::bed::stand_up(source, head, facing, player.yaw))
+            .unwrap_or([
+                f64::from(head[0]) + 0.5,
+                f64::from(head[1]) + 1.1,
+                f64::from(head[2]) + 0.5,
+            ]);
+        let (dx, dz) = (
+            f64::from(head[0]) + 0.5 - spot[0],
+            f64::from(head[2]) + 0.5 - spot[2],
+        );
+        player.pos = spot;
+        player.yaw = (dz.atan2(dx).to_degrees() - 90.0) as f32;
+        player.pitch = 0.0;
     }
+    player.teleport();
 }
 
 /// Vanilla `ButtonBlock`'s scheduled release. Buttons in a region that splits follow their
@@ -1373,9 +1616,7 @@ impl ButtonTicks {
     }
 }
 
-#[cfg(test)]
-/// A sign's `front_text.messages`, for the bot test that reloads the block entity.
-#[cfg(test)]
+/// The lines of a sign's side.
 pub fn sign_messages(entity: &ferrite_world::BlockEntity, front: bool) -> Option<Vec<String>> {
     let side = if front { "front_text" } else { "back_text" };
     let ferrite_nbt::Tag::Compound(text) = entity.data.get(side)? else {

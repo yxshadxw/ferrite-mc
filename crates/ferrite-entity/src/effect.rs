@@ -404,6 +404,8 @@ pub struct AttributeModifiers {
 pub struct ActiveEffects {
     instances: Vec<MobEffectInstance>,
     revision: u64,
+    /// `Entity.hasGlowingTag`: glows without the effect.
+    pub glowing_tag: bool,
 }
 
 impl PartialEq for ActiveEffects {
@@ -415,6 +417,49 @@ impl PartialEq for ActiveEffects {
 impl ActiveEffects {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The particles of the visible effects (`MobEffectInstance.getParticleOptions`).
+    pub fn particles(&self) -> Vec<ferrite_protocol::types::ParticleOptions> {
+        use ferrite_protocol::types::ParticleOptions;
+        let id = |name| ferrite_data::registries::id("minecraft:particle_type", name);
+        self.instances
+            .iter()
+            .filter(|effect| effect.visible)
+            .filter_map(|effect| {
+                Some(match effect.kind() {
+                    Effect::TrialOmen => {
+                        ParticleOptions::with_data(id("minecraft:trial_omen")?, vec![])
+                    }
+                    Effect::RaidOmen => {
+                        ParticleOptions::with_data(id("minecraft:raid_omen")?, vec![])
+                    }
+                    kind => {
+                        let alpha: i32 = if effect.ambient { 38 } else { 255 };
+                        let argb = (alpha << 24) | (kind.color()? & 0x00ff_ffff);
+                        ParticleOptions::with_data(
+                            id("minecraft:entity_effect")?,
+                            argb.to_be_bytes().to_vec(),
+                        )
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// `LivingEntity.updateInvisibilityStatus`, `updateGlowingStatus` and
+    /// `updateSynchronizedMobEffectParticles` of a mob with these effects.
+    pub fn show(&self, metadata: &mut crate::metadata::Metadata) {
+        use crate::metadata::{base, living};
+        use ferrite_protocol::packets::play::MetaValue;
+        metadata.set_shared_flag(base::FLAG_INVISIBLE, self.invisibility());
+        metadata.set_shared_flag(base::FLAG_GLOWING, self.glowing() || self.glowing_tag);
+        metadata.set(
+            living::EFFECT_PARTICLES,
+            MetaValue::Particles(self.particles()),
+        );
+        let ambient = !self.is_empty() && self.instances.iter().all(|effect| effect.ambient);
+        metadata.set(living::EFFECT_AMBIENCE, MetaValue::Boolean(ambient));
     }
 
     #[inline]
@@ -537,6 +582,13 @@ impl ActiveEffects {
                 expired: Vec::new(),
             };
         }
+        // `shouldApplyEffectTickThisTick`: every amplifier level halves the interval.
+        let due = |instance: &MobEffectInstance, base: i32| {
+            let interval = base
+                .checked_shr(u32::from(instance.amplifier as u8))
+                .unwrap_or(0);
+            interval <= 0 || instance.duration % interval == 0
+        };
         let mut events = Vec::new();
         for instance in &self.instances {
             let kind = instance.kind();
@@ -544,17 +596,17 @@ impl ActiveEffects {
                 continue;
             }
             match kind {
-                Effect::Regeneration if instance.duration % 50 == 0 => {
+                Effect::Regeneration if due(instance, 50) => {
                     events.push(EffectEvent::Heal(1.0));
                 }
-                Effect::Poison if instance.duration % 25 == 0 => {
+                Effect::Poison if due(instance, 25) => {
                     events.push(EffectEvent::Damage {
                         amount: 1.0,
                         can_kill: false,
                         wither: false,
                     });
                 }
-                Effect::Wither if instance.duration % 40 == 0 => {
+                Effect::Wither if due(instance, 40) => {
                     events.push(EffectEvent::Damage {
                         amount: 1.0,
                         can_kill: true,
