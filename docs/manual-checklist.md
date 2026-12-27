@@ -64,5 +64,7 @@ Commit under test: ______  Client: 26.3  Date: ______
 - [ ] Corrupt the ZIP or overlay metadata and confirm the previous function remains callable after reload. Check server logs for the rejection.
 - [ ] With a Java plugin, register and unregister listeners, then verify cancellation, modified values and join/quit delivery in game.
 - [ ] Open Statistics after joining, sneaking and dying. Reopen after disconnect, server restart and dimension transfer. Compare the six custom counters and stats JSON to an official server using the same actions.
+- [ ] Copy a 26.3 statistics file containing examples from all nine categories into the test world, then open Statistics and check those entries.
+- [ ] Join with an optional server resource pack and decline it. Repeat with a required pack and confirm declining disconnects. Accept the pack and check its prompt, download and application.
 - [ ] During a separate-process bot run, join at view 10, move across chunk boundaries and check tracking, dropped connections, chunk gaps and position corrections.
-- [ ] Remaining feature gaps require implementation before acceptance checks for custom registries and dimensions, scoreboard criteria, advanced block editors, resource packs and configuration reentry.
+- [ ] Remaining feature gaps require implementation before acceptance checks for custom registries and dimensions, scoreboard criteria, advanced block editors and configuration reentry.

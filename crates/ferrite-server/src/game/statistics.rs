@@ -16,6 +16,19 @@ const TYPES: [(i32, &str); 6] = [
     (32, "minecraft:deaths"),
 ];
 
+// Protocol order in the minecraft:stat_type registry.
+const CATEGORIES: [(&str, &str); 9] = [
+    ("minecraft:mined", "minecraft:block"),
+    ("minecraft:crafted", "minecraft:item"),
+    ("minecraft:used", "minecraft:item"),
+    ("minecraft:broken", "minecraft:item"),
+    ("minecraft:picked_up", "minecraft:item"),
+    ("minecraft:dropped", "minecraft:item"),
+    ("minecraft:killed", "minecraft:entity_type"),
+    ("minecraft:killed_by", "minecraft:entity_type"),
+    ("minecraft:custom", "minecraft:custom_stat"),
+];
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(super) struct Counters {
     values: [i32; 6],
@@ -54,18 +67,31 @@ impl Counters {
         self.add(5)
     }
     pub(super) fn packet(&self) -> AwardStats {
-        AwardStats(
-            TYPES
-                .iter()
-                .zip(self.values)
-                .map(|(&(id, _), value)| StatEntry {
-                    category: 8,
+        let mut entries: Vec<_> = TYPES
+            .iter()
+            .zip(self.values)
+            .map(|(&(id, _), value)| StatEntry {
+                category: 8,
+                id,
+                value,
+            })
+            .collect();
+        for (category, (name, registry)) in CATEGORIES.into_iter().enumerate() {
+            let Some(saved) = self.other.get(name) else {
+                continue;
+            };
+            entries.extend(saved.iter().filter_map(|(key, &value)| {
+                let id = ferrite_data::registries::id(registry, key)?;
+                Some(StatEntry {
+                    category: category as i32,
                     id,
                     value,
                 })
-                .collect(),
-        )
+            }));
+        }
+        AwardStats(entries)
     }
+
     pub(super) fn load(player: &Path) -> Self {
         match Self::read(player) {
             Ok(stats) => stats,
@@ -138,4 +164,46 @@ fn counters_survive_restart() {
     fs::write(path(&player), "{").unwrap();
     Counters::load(&player).write(&player).unwrap();
     assert_eq!(fs::read(path(&player)).unwrap(), b"{");
+}
+
+#[test]
+fn saved_vanilla_statistics_are_sent_for_every_category() {
+    let root = tempfile::tempdir().unwrap();
+    let player = root.path().join("playerdata/user.json");
+    let stats = path(&player);
+    fs::create_dir_all(stats.parent().unwrap()).unwrap();
+    let mut categories = BTreeMap::new();
+    let keys = [
+        "minecraft:stone",
+        "minecraft:stick",
+        "minecraft:stick",
+        "minecraft:wooden_pickaxe",
+        "minecraft:stick",
+        "minecraft:stick",
+        "minecraft:zombie",
+        "minecraft:zombie",
+        "minecraft:jump",
+    ];
+    for ((category, _), key) in CATEGORIES.into_iter().zip(keys) {
+        categories.insert(
+            category,
+            BTreeMap::from([(key, 12), ("minecraft:missing_entry", 20)]),
+        );
+    }
+    fs::write(
+        stats,
+        serde_json::to_vec(&serde_json::json!({"stats": categories})).unwrap(),
+    )
+    .unwrap();
+    let packet = Counters::load(&player).packet();
+    let imported = &packet.0[TYPES.len()..];
+    assert_eq!(imported.len(), CATEGORIES.len());
+    for ((entry, (category, registry)), key) in imported.iter().zip(CATEGORIES).zip(keys) {
+        assert_eq!(
+            Some(entry.category),
+            ferrite_data::registries::id("minecraft:stat_type", category)
+        );
+        assert_eq!(Some(entry.id), ferrite_data::registries::id(registry, key));
+        assert_eq!(entry.value, 12);
+    }
 }
