@@ -5,6 +5,7 @@
 //! function line runs through the server command tree on the calling thread and its actions
 //! join the caller's action channel, exactly like a command typed by that source.
 
+mod archive;
 use super::commands::Source;
 use super::commands_data::SourceKind;
 use ferrite_command::{
@@ -197,6 +198,7 @@ struct TagEntry {
 /// Every function and function tag loaded from one world's `datapacks` folder.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionStore {
+    archive_failed: bool,
     functions: BTreeMap<String, Function>,
     tag_files: BTreeMap<String, Vec<TagEntry>>,
     /// The functions of every tag that loaded.
@@ -231,7 +233,7 @@ impl FunctionStore {
         let mut packs: Vec<PathBuf> = entries
             .flatten()
             .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
+            .filter(|path| archive::is_pack(path))
             .filter(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
@@ -251,7 +253,17 @@ impl FunctionStore {
         };
         packs.sort_by_key(rank);
         for pack in packs {
-            store.load_pack(&pack);
+            if pack.is_dir() {
+                store.load_pack(&pack);
+            } else {
+                match archive::stage(&pack) {
+                    Ok(root) => store.load_pack(root.path()),
+                    Err(error) => {
+                        store.archive_failed = true;
+                        tracing::warn!(%error, path=%pack.display(),"cannot load data pack")
+                    }
+                }
+            }
         }
         store.resolve_tags();
         store
@@ -482,7 +494,7 @@ pub fn datapack_names(world: Option<&Path>) -> Vec<String> {
     };
     let mut names: Vec<String> = entries
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| archive::is_pack(&entry.path()))
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
         // `.ferrite-disabled` is this server's own marker file, not a pack.
         .filter(|name| !name.starts_with('.'))
@@ -746,6 +758,9 @@ pub fn reload(
     tree: &CommandDispatcher<Source>,
 ) {
     let store = load_verified(world, state, tree);
+    if store.archive_failed {
+        return;
+    }
     state.lock().unwrap().functions = Arc::new(store);
 }
 
