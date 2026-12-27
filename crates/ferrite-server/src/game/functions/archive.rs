@@ -64,8 +64,39 @@ fn zip_reload_and_disable() {
     assert!(FunctionStore::load(path).get("test:a").is_none());
 }
 
+#[derive(Default)]
+pub(super) struct Metadata {
+    pub layers: Vec<std::path::PathBuf>,
+    pub filters: Vec<Filter>,
+}
+
+pub(super) struct Filter {
+    namespace: Option<regex::Regex>,
+    path: Option<regex::Regex>,
+}
+
+impl Filter {
+    pub fn excludes(&self, namespace: &str, path: &str) -> bool {
+        self.namespace
+            .as_ref()
+            .is_none_or(|r| r.is_match(namespace))
+            && self.path.as_ref().is_none_or(|r| r.is_match(path))
+    }
+}
+
+fn pattern(value: Option<&serde_json::Value>) -> io::Result<Option<regex::Regex>> {
+    value
+        .map(|value| {
+            let pattern = value
+                .as_str()
+                .ok_or_else(|| io::Error::other("filter must be a string"))?;
+            regex::Regex::new(&format!(r"\A(?:{pattern})\z")).map_err(io::Error::other)
+        })
+        .transpose()
+}
+
 /// Legacy loose function directories can lack metadata.
-pub(super) fn layers(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+pub(super) fn metadata(root: &Path) -> io::Result<Metadata> {
     use serde_json::Value;
     fn bound(v: &Value, minor: u64) -> io::Result<(u64, u64)> {
         if let Some(n) = v.as_u64() {
@@ -86,10 +117,13 @@ pub(super) fn layers(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
         }
         Ok((min..=max).contains(&(121, 0)))
     }
-    let mut layers = vec![root.to_owned()];
+    let mut result = Metadata {
+        layers: vec![root.to_owned()],
+        ..Metadata::default()
+    };
     let file = root.join("pack.mcmeta");
     if !file.try_exists()? {
-        return Ok(layers);
+        return Ok(result);
     }
     let meta: Value = serde_json::from_reader(File::open(file)?.take(1024 * 1024))?;
     let pack = &meta["pack"];
@@ -102,6 +136,20 @@ pub(super) fn layers(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
         }
     } else {
         bound(&pack["pack_format"], 0)?;
+    }
+    if let Some(filter) = meta.get("filter") {
+        for rule in filter["block"]
+            .as_array()
+            .ok_or_else(|| io::Error::other("invalid pack filter"))?
+        {
+            if !rule.is_object() {
+                return Err(io::Error::other("invalid filter rule"));
+            }
+            result.filters.push(Filter {
+                namespace: pattern(rule.get("namespace"))?,
+                path: pattern(rule.get("path"))?,
+            });
+        }
     }
     if let Some(overlays) = meta.get("overlays") {
         for layer in overlays["entries"]
@@ -120,11 +168,11 @@ pub(super) fn layers(root: &Path) -> io::Result<Vec<std::path::PathBuf>> {
                 return Err(io::Error::other("invalid overlay directory"));
             }
             if matches_version(layer)? {
-                layers.push(root.join(name))
+                result.layers.push(root.join(name))
             }
         }
     }
-    Ok(layers)
+    Ok(result)
 }
 
 #[test]
@@ -139,9 +187,28 @@ fn select_overlay() {
     )
     .unwrap();
     assert_eq!(
-        layers(root.path()).unwrap(),
+        metadata(root.path()).unwrap().layers,
         [root.path().to_owned(), root.path().join("current")]
     );
     std::fs::write(file, "{").unwrap();
-    assert!(layers(root.path()).is_err());
+    assert!(metadata(root.path()).is_err());
+}
+
+#[test]
+fn filter_applies_only_to_lower_priority_packs() {
+    let world = tempfile::tempdir().unwrap();
+    let lower = world.path().join("datapacks/a/data/test/function");
+    let upper = world.path().join("datapacks/b");
+    let upper_functions = upper.join("data/test/function");
+    std::fs::create_dir_all(&lower).unwrap();
+    std::fs::create_dir_all(&upper_functions).unwrap();
+    std::fs::write(lower.join("a.mcfunction"), "say lower").unwrap();
+    std::fs::write(lower.join("ab.mcfunction"), "say lower").unwrap();
+    std::fs::write(lower.join("c.mcfunction"), "say lower").unwrap();
+    std::fs::write(upper_functions.join("c.mcfunction"), "say upper").unwrap();
+    std::fs::write(upper.join("pack.mcmeta"), r#"{"pack":{"min_format":121,"max_format":121},"filter":{"block":[{"namespace":"test","path":"function/[ac]\\.mcfunction"}]}}"#).unwrap();
+    let store = super::FunctionStore::load(Some(world.path()));
+    assert!(store.get("test:a").is_none());
+    assert!(store.get("test:ab").is_some());
+    assert_eq!(store.get("test:c").unwrap().lines, ["say upper"]);
 }

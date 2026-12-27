@@ -336,9 +336,31 @@ impl FunctionStore {
     }
 
     fn load_pack(&mut self, pack: &Path) {
-        match archive::layers(pack) {
-            Ok(layers) => {
-                for path in layers {
+        match archive::metadata(pack) {
+            Ok(metadata) => {
+                if !metadata.filters.is_empty() {
+                    let keep = |id: &str, kind: &str, extension: &str| {
+                        let Some((namespace, key)) = id.split_once(':') else {
+                            return true;
+                        };
+                        let path = format!("{kind}/{key}.{extension}");
+                        !metadata
+                            .filters
+                            .iter()
+                            .any(|rule| rule.excludes(namespace, &path))
+                    };
+                    self.functions
+                        .retain(|id, _| keep(id, "function", "mcfunction"));
+                    self.tag_files
+                        .retain(|id, _| keep(id, "tags/function", "json"));
+                    self.item_modifiers
+                        .retain(|id, _| keep(id, "item_modifier", "json"));
+                    self.predicates
+                        .retain(|id, _| keep(id, "predicate", "json"));
+                    self.test_instances
+                        .retain(|id, _| keep(id, "test_instance", "json"));
+                }
+                for path in metadata.layers {
                     self.load_layer(&path);
                 }
             }

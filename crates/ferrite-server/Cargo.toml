@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 tempfile = "3"
+regex = "1"
 ferrite-net.workspace = true
 ferrite-protocol.workspace = true
 tokio.workspace = true
