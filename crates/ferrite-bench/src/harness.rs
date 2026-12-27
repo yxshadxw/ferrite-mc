@@ -962,7 +962,18 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
                     },
                 }
             }
-            barrier.wait().await;
+            // Keep early arrivals responsive while the rest join. A fresh wait future
+            // on each packet would register the same bot at the barrier twice.
+            let ready = barrier.wait();
+            tokio::pin!(ready);
+            loop {
+                tokio::select! {
+                    _ = &mut ready => break,
+                    (id, body) = bot.next_play() => if id == ChunkData::ID {
+                        seen.insert(chunk_pos(&body));
+                    },
+                }
+            }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(walk_secs);
             if let Some(speed) = explore {
                 let angle = i as f64 * std::f64::consts::TAU / n as f64;

@@ -1,0 +1,130 @@
+"""Linux view-10 load probe. Run from the repository root after a release build."""
+import argparse
+import csv
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path.cwd()
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def usage(process):
+    proc = Path("/proc") / str(process.pid)
+    ticks = (proc / "stat").read_text().split()
+    peak = next(line for line in (proc / "status").read_text().splitlines()
+                if line.startswith("VmHWM:"))
+    return (int(ticks[13]) + int(ticks[14])) / os.sysconf("SC_CLK_TCK"), int(peak.split()[1])
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def run(folder, n, scenario, seconds, server_bin, bots_bin):
+    folder.mkdir(parents=True)
+    port, metrics = free_port(), free_port()
+    while metrics == port:
+        metrics = free_port()
+    env = dict(os.environ, FERRITE_VANILLA_ROOT=str(ROOT / "vanilla/26.3/generated"))
+    for key in list(env):
+        if key.startswith("BOTS_"):
+            del env[key]
+    env.update(BOTS_ADDR=f"127.0.0.1:{port}", BOTS_VIEW="10", BOTS_WALK_SECS=str(seconds))
+    if scenario == "explore":
+        env["BOTS_EXPLORE"] = "6"
+    with tempfile.TemporaryDirectory() as scratch, (folder / "server.log").open("w") as log:
+        work = Path(scratch)
+        shutil.copyfile(ROOT / "eula.txt", work / "eula.txt")
+        (work / "ferrite.toml").write_text(f"""bind-address = "127.0.0.1:{port}"
+online-mode = false
+enforce-secure-profile = false
+view-distance = 10
+max-players = {max(n, 2000)}
+metrics-bind = "127.0.0.1:{metrics}"
+""")
+        server = subprocess.Popen([server_bin, "--headless"], cwd=work, env=env,
+                                  stdout=log, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(480):
+                if server.poll() is not None:
+                    raise RuntimeError("server exited")
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    time.sleep(.5)
+            else:
+                raise TimeoutError("server startup")
+            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output:
+                writer = csv.writer(output)
+                writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
+                                 "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking"])
+                bots = subprocess.Popen([bots_bin, "--cli", str(n)], env=env, stdout=client,
+                                        stderr=subprocess.STDOUT)
+                start = time.monotonic()
+                try:
+                    while bots.poll() is None:
+                        elapsed = time.monotonic() - start
+                        if elapsed > 320 + seconds:
+                            raise TimeoutError("bot run")
+                        try:
+                            data = (*usage(server), *usage(bots))
+                        except (OSError, StopIteration):
+                            if bots.poll() is not None:
+                                break
+                            raise
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{metrics}/metrics", timeout=1) as response:
+                                values = dict(line.split()[:2] for line in response.read().decode().splitlines()
+                                              if line.startswith("ferrite_mspt_10s{"))
+                        except OSError:
+                            values = {}
+                        writer.writerow([round(elapsed, 2), *data,
+                                         values.get('ferrite_mspt_10s{stat="avg"}'),
+                                         values.get('ferrite_mspt_10s{stat="p99"}'),
+                                         int("WALKING" in (folder / "bots.log").read_text(errors="replace"))])
+                        output.flush()
+                        time.sleep(1)
+                    if bots.returncode or f"DONE: bots={n}," not in (folder / "bots.log").read_text(errors="replace"):
+                        raise RuntimeError("incomplete bot run")
+                finally:
+                    stop(bots)
+        finally:
+            stop(server)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--loads", nargs="+", type=int, default=[100, 400, 800, 1200, 2000])
+    parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--scenario", choices=["group", "explore"], default="group")
+    parser.add_argument("--server", type=Path, default=ROOT / "target/release/ferrite-server")
+    parser.add_argument("--bots", type=Path, default=ROOT / "target/release/ferrite-bench")
+    args = parser.parse_args()
+    failures = []
+    for count in args.loads:
+        try:
+            run(args.output / f"{args.scenario}-{count}", count, args.scenario, args.seconds,
+                args.server.resolve(), args.bots.resolve())
+        except (TimeoutError, RuntimeError, OSError) as error:
+            failures.append((count, str(error)))
+    if failures:
+        raise SystemExit(str(failures))
