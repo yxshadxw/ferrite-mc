@@ -203,6 +203,21 @@ fn stack_of(tag: Option<&Tag>) -> ItemStack {
     }
 }
 
+/// The stacks of a player's `Inventory` list, by [`player_slot`].
+pub fn in_player_data(inventory: &[Tag]) -> Vec<(i16, ItemStack)> {
+    let slots = inventory.iter().filter_map(|entry| {
+        let Tag::Compound(stack) = entry else {
+            return None;
+        };
+        let Some(Tag::Byte(slot)) = stack.get("Slot") else {
+            return None;
+        };
+        let slot = player_slot(i32::from(*slot))?;
+        Some((slot, stack_of(Some(entry))))
+    });
+    slots.collect()
+}
+
 fn entries<'a>(nbt: &'a Compound, key: &str) -> &'a [Compound] {
     match nbt.get(key) {
         Some(Tag::List(List::Compound(list))) => list,

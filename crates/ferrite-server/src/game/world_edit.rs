@@ -7,10 +7,12 @@ use super::commands_data::{self, BlockData};
 use super::commands_world::{self, Change, Origin, Outcome, WorldBlocks, WorldCommand};
 use super::region::{self, Region, Tracking};
 use super::{Dimension, DimensionRegistry, GlobalRegion, Signal, WorldId, anvil::AnvilChunkSource};
+use ferrite_entity::EntityRecord;
 use ferrite_region::{ChunkPos, Handle};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 /// How long a command waits for the region that owns its blocks.
 const REGION_WAIT: Duration = Duration::from_secs(10);
@@ -32,6 +34,16 @@ pub trait WorldEditor: Send + Sync {
         to: Dimension,
         command: &WorldCommand,
     ) -> Result<(String, i32), String>;
+
+    /// Kills entities in the chunks they stand in: those that were there, and what they dropped.
+    /// The others are left to their region.
+    fn kill(
+        &self,
+        victims: HashMap<(Dimension, ChunkPos), Vec<Uuid>>,
+    ) -> (Vec<Uuid>, Vec<(Dimension, EntityRecord)>) {
+        let _ = victims;
+        Default::default()
+    }
 
     /// Runs a `/data ... block` operation; its feedback and result.
     fn data(&self, dimension: Dimension, command: &BlockData) -> Result<(Feedback, i32), String>;
@@ -145,6 +157,34 @@ impl WorldEditor for RegionEditor {
             }
         }
         answer
+    }
+
+    fn kill(
+        &self,
+        victims: HashMap<(Dimension, ChunkPos), Vec<Uuid>>,
+    ) -> (Vec<Uuid>, Vec<(Dimension, EntityRecord)>) {
+        let mut answers = Vec::new();
+        for ((dimension, chunk), uuids) in victims {
+            let (reply, answer) = mpsc::channel();
+            let world = self.world(dimension).0;
+            if (self.regions.get(&world)).is_some_and(|handle| {
+                handle.run_soon(chunk, move |region| {
+                    let _ = reply.send(region.kill_now(&uuids));
+                })
+            }) {
+                answers.push((dimension, answer));
+            }
+        }
+        let deadline = Instant::now() + REGION_WAIT;
+        let (mut killed, mut dropped) = (Vec::new(), Vec::new());
+        for (dimension, answer) in answers {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if let Ok((uuids, records)) = answer.recv_timeout(left) {
+                killed.extend(uuids);
+                dropped.extend(records.into_iter().map(|record| (dimension, record)));
+            }
+        }
+        (killed, dropped)
     }
 
     fn clone_between(

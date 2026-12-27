@@ -272,6 +272,14 @@ pub(super) fn to_nbt(state: &GameState) -> Compound {
     // does not read the one in `level.dat`.
     if let Some(spawn) = state.more.moved_spawn {
         root.insert("spawn".into(), Tag::IntArray(spawn.to_vec()));
+        let angle = vec![state.world_spawn_yaw, state.world_spawn_pitch];
+        root.insert("spawn_angle".into(), Tag::List(List::Float(angle)));
+    }
+    if let Some(dimension) = state.more.spawn_dimension {
+        root.insert(
+            "spawn_dimension".into(),
+            Tag::String(dimension.key().into()),
+        );
     }
 
     for dimension in Dimension::ALL {
@@ -472,6 +480,14 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
     {
         state.world_spawn = spawn;
         state.more.moved_spawn = Some(spawn);
+        if let Some(Tag::List(List::Float(angle))) = root.get("spawn_angle")
+            && let [yaw, pitch] = angle[..]
+        {
+            (state.world_spawn_yaw, state.world_spawn_pitch) = (yaw, pitch);
+        }
+        if let Some(Tag::String(name)) = root.get("spawn_dimension") {
+            state.more.spawn_dimension = Dimension::from_key(name);
+        }
     }
     for dimension in Dimension::ALL {
         let Some(Tag::Compound(c)) = root.get(border_key(dimension)) else {
@@ -521,7 +537,9 @@ pub(super) fn save(world: &Path, state: &GameState) -> std::io::Result<()> {
 
 /// [`save`], plus the world spawn in `level.dat` when `/setworldspawn` moved it.
 pub(super) fn save_spawn_and_state(world: &Path, state: &GameState) -> anyhow::Result<()> {
-    if let Some(spawn) = state.more.moved_spawn {
+    if let Some(spawn) = state.more.moved_spawn
+        && state.more.spawn_dimension.is_none()
+    {
         super::anvil::write_spawn(world, spawn)?;
     }
     Ok(save(world, state)?)
@@ -661,6 +679,7 @@ mod tests {
         border.center_x = 16.0;
         state.borders.of_mut(Dimension::End).lerp_size(90.0, 60);
         state.more.moved_spawn = Some([7, 70, -9]);
+        state.more.spawn_dimension = Some(Dimension::Nether);
         state
             .more
             .sequences
@@ -705,6 +724,7 @@ mod tests {
         assert_eq!(loaded.more.stopwatches, state.more.stopwatches);
         assert_eq!(loaded.more.attributes, state.more.attributes);
         assert_eq!(loaded.more.moved_spawn, Some([7, 70, -9]));
+        assert_eq!(loaded.more.spawn_dimension, Some(Dimension::Nether));
         assert_eq!(
             loaded.more.score_number_format,
             state.more.score_number_format

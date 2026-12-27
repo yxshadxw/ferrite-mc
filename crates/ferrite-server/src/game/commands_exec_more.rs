@@ -209,7 +209,10 @@ fn condition_stopwatch(ctx: &CommandContext<Source>, unless: bool) -> Result<Pas
 }
 
 /// An item predicate (`*`, item id, or `#item_tag`) with optional `[component=value,...]` filters.
-fn item_matches(raw: &str, stack: &ferrite_item::ItemStack) -> Result<bool, CommandError> {
+pub(super) fn item_matches(
+    raw: &str,
+    stack: &ferrite_item::ItemStack,
+) -> Result<bool, CommandError> {
     let raw = raw.trim();
     let base_end = raw.find('[').unwrap_or(raw.len());
     let base = raw[..base_end].trim();

@@ -167,7 +167,7 @@ pub fn reads_entity_slots(command: &str) -> bool {
     let command = command.trim_start_matches('/');
     let mentions = |words: &[&str]| words.iter().any(|word| command.contains(word));
     (mentions(&["items", "slots", "item ", "loot "]) && mentions(&["entity", "give"]))
-        || mentions(&["enchant "])
+        || mentions(&["enchant ", "clear", "give "])
 }
 
 /// Reads the inventory of every given player through their mailbox and publishes it into
@@ -277,6 +277,11 @@ impl EntityIndex {
             &mut OwnedSet::default(),
             &mut OwnedSet::default(),
         );
+    }
+
+    /// Whether a command changed `uuid` so recently that its region may not know yet.
+    pub fn is_held(&self, uuid: Uuid) -> bool {
+        self.published.get(&uuid).is_none_or(|entry| entry.held > 0)
     }
 
     /// The save-NBT compound for `uuid`, materialized from this tick's snapshot when a command

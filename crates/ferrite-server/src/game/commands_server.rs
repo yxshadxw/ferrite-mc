@@ -337,7 +337,12 @@ fn reload_tree() -> NodeBuilder<Source> {
     literal::<Source>("reload")
         .requires(owners())
         .restricted(true)
-        .executes(|ctx| send(ctx.source(), Action::Reload))
+        .executes(|ctx| {
+            // The answer comes before the reload starts.
+            super::commands_extras::feedback(ctx, "commands.reload.success", vec![])?;
+            send(ctx.source(), Action::Reload)?;
+            Ok(0)
+        })
 }
 
 /// Which packs `/datapack list` reports.
@@ -368,19 +373,15 @@ fn datapack_tree() -> NodeBuilder<Source> {
         .restricted(true)
         .then(
             literal("list")
-                .executes(|ctx| send(ctx.source(), Action::DatapackList(DatapackListKind::Both)))
-                .then(literal("available").executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::DatapackList(DatapackListKind::Available),
-                    )
-                }))
-                .then(literal("enabled").executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::DatapackList(DatapackListKind::Enabled),
-                    )
-                })),
+                .executes(|ctx| datapack_list(ctx, DatapackListKind::Both))
+                .then(
+                    literal("available")
+                        .executes(|ctx| datapack_list(ctx, DatapackListKind::Available)),
+                )
+                .then(
+                    literal("enabled")
+                        .executes(|ctx| datapack_list(ctx, DatapackListKind::Enabled)),
+                ),
         )
         .then(
             literal("enable").then(
@@ -407,14 +408,54 @@ fn datapack_tree() -> NodeBuilder<Source> {
                 .then(pack().executes(|ctx| datapack_set(ctx, false, PackPlacement::Last))),
         )
         .then(
-            literal("create").then(argument("id", ArgumentType::string()).then(
-                argument("description", ArgumentType::Component).executes(|ctx| {
-                    let id = ctx.string("id").unwrap_or_default().to_owned();
-                    let description = ctx.string("description").unwrap_or_default().to_owned();
-                    send(ctx.source(), Action::DatapackCreate { id, description })
-                }),
-            )),
+            literal("create").then(
+                argument("id", ArgumentType::string()).then(
+                    argument("description", ArgumentType::Component).executes(datapack_create),
+                ),
+            ),
         )
+}
+
+/// The folder of the world, which holds its `datapacks`.
+fn world_folder(ctx: &CommandContext<Source>) -> Option<std::path::PathBuf> {
+    let source = ctx.source();
+    let world = match &source.dimensions {
+        Some(all) => all.source(super::Dimension::Overworld).path(),
+        None => source.world.as_ref().and_then(|world| world.path()),
+    };
+    world.map(std::path::Path::to_path_buf)
+}
+
+/// How many packs a line of `/datapack list` counts.
+fn counted(lines: &[super::functions::PackFeedback]) -> i32 {
+    (lines.iter())
+        .filter_map(|(_, args)| args.first()?.parse::<i32>().ok())
+        .sum()
+}
+
+fn datapack_list(
+    ctx: &CommandContext<Source>,
+    kind: DatapackListKind,
+) -> Result<i32, CommandError> {
+    let lines = super::functions::datapack_list(world_folder(ctx).as_deref(), kind);
+    let count = counted(&lines);
+    for (key, args) in lines {
+        super::commands_extras::feedback(ctx, key, args)?;
+    }
+    Ok(count)
+}
+
+fn datapack_create(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
+    let id = ctx.string("id").unwrap_or_default();
+    let description = ctx.string("description").unwrap_or_default();
+    let (key, args) = match world_folder(ctx) {
+        Some(world) => super::functions::datapack_create(&world, id, description),
+        None => ("commands.datapack.create.io_failure", vec![id.to_owned()]),
+    };
+    if key != "commands.datapack.create.success" {
+        return Err(super::commands::failure(key, args));
+    }
+    super::commands_extras::feedback(ctx, key, args)
 }
 
 fn datapack_set(
@@ -425,14 +466,16 @@ fn datapack_set(
     let pack = ctx
         .string("name")
         .ok_or_else(|| CommandError::failed("missing data pack name"))?;
-    send(
-        ctx.source(),
-        Action::DatapackSet {
-            pack: pack.to_owned(),
-            enable,
-            placement,
-        },
-    )
+    let unknown = || super::commands::failure("commands.datapack.unknown", vec![pack.to_owned()]);
+    let world = world_folder(ctx).ok_or_else(unknown)?;
+    let (key, args) = super::functions::datapack_set(&world, pack, enable, &placement)
+        .map_err(|(key, args)| super::commands::failure(key, args))?;
+    super::commands_extras::feedback(ctx, key, args)?;
+    send(ctx.source(), Action::Reload)?;
+    Ok(counted(&super::functions::datapack_list(
+        Some(&world),
+        DatapackListKind::Enabled,
+    )))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -24,6 +24,8 @@ pub struct MoreState {
     pub failed_tests: Vec<String>,
     /// The spawn `/setworldspawn` chose, to be written to `level.dat`.
     pub moved_spawn: Option<[i32; 3]>,
+    /// The dimension it moved to; `None` for the overworld.
+    pub spawn_dimension: Option<super::Dimension>,
     /// `/tag` names of players who are offline, restored when they join.
     pub player_tags: BTreeMap<uuid::Uuid, std::collections::BTreeSet<String>>,
     /// `/random` sequences: id -> generator state.

@@ -51,6 +51,9 @@ pub struct PlayerVitals {
     pub saturation: f32,
     pub xp_progress: f32,
     pub xp_total: i32,
+    /// How many commands changed the experience: the region counts them too, and what it says is
+    /// old until it has caught up.
+    pub xp_commands: u32,
     /// `Air`: ticks of breath left.
     pub air: i32,
     /// `Fire`: ticks the player still burns.
@@ -96,6 +99,9 @@ pub struct PlayerEntry {
     pub xp_progress: f32,
     /// `XpTotal`.
     pub xp_total: i32,
+    /// How many commands changed the experience: the region counts them too, and what it says is
+    /// old until it has caught up.
+    pub xp_commands: u32,
     /// `Air`: ticks of breath left.
     pub air: i32,
     /// `Fire`: ticks the player still burns.
@@ -213,6 +219,8 @@ pub struct GameState {
     /// Position of each player in `players`, so movement updates do not scan the list.
     player_index: HashMap<Uuid, usize>,
     /// World spawn (`/setworldspawn`), its yaw and pitch.
+    /// `/save-off`: nothing is saved on its own.
+    pub save_off: bool,
     pub world_spawn: [i32; 3],
     pub world_spawn_yaw: f32,
     pub world_spawn_pitch: f32,
@@ -270,6 +278,7 @@ impl GameState {
             next_session: 0,
             players: Vec::new(),
             player_index: HashMap::new(),
+            save_off: false,
             world_spawn: [0, 64, 0],
             world_spawn_yaw: 0.0,
             world_spawn_pitch: 0.0,
@@ -337,6 +346,7 @@ impl GameState {
             saturation: 5.0,
             xp_progress: 0.0,
             xp_total: 0,
+            xp_commands: 0,
             air: 300,
             fire: 0,
             selected_slot: 0,
@@ -399,11 +409,13 @@ impl GameState {
         fn apply(player: &mut PlayerEntry, vitals: &PlayerVitals) {
             player.health = vitals.health;
             player.food = vitals.food;
-            player.xp_level = vitals.xp_level;
             player.absorption = vitals.absorption;
             player.saturation = vitals.saturation;
-            player.xp_progress = vitals.xp_progress;
-            player.xp_total = vitals.xp_total;
+            if vitals.xp_commands == player.xp_commands {
+                player.xp_level = vitals.xp_level;
+                player.xp_progress = vitals.xp_progress;
+                player.xp_total = vitals.xp_total;
+            }
             player.air = vitals.air;
             player.fire = vitals.fire;
             player.selected_slot = vitals.selected_slot;
@@ -855,7 +867,19 @@ pub(crate) fn translate_key(key: &str, args: &[String]) -> Option<String> {
 pub enum XpOperation {
     Add,
     Set,
-    Query,
+}
+
+impl XpOperation {
+    /// Changes a player's experience; `false` when the bar cannot hold so many points.
+    pub fn apply(self, unit: XpUnit, amount: i32, bar: &mut super::player_xp::Experience) -> bool {
+        match (self, unit) {
+            (Self::Add, XpUnit::Points) => bar.give_points(amount),
+            (Self::Add, XpUnit::Levels) => bar.give_levels(amount),
+            (Self::Set, XpUnit::Points) => return bar.set_points(amount),
+            (Self::Set, XpUnit::Levels) => bar.level = amount,
+        }
+        true
+    }
 }
 
 /// Whether an `/xp` amount counts experience points or levels.
@@ -950,6 +974,7 @@ pub enum Action {
     /// owning region.
     /// `/setworldspawn`.
     SetWorldSpawn {
+        dimension: super::Dimension,
         pos: [i32; 3],
     },
     /// `/spawnpoint`.
@@ -1083,19 +1108,11 @@ pub enum Action {
     /// `/clear`: remove matching items from the targets' inventories.
     Clear {
         targets: Vec<Uuid>,
-        item: Option<u16>,
+        /// The item predicate.
+        item: String,
         max_count: Option<i32>,
     },
-    /// `/give`: place items in each target's inventory.
-    Give {
-        targets: Vec<Uuid>,
-        item: u16,
-        count: i32,
-        item_name: String,
-        /// Item components from the `item[component={...}]` suffix, as raw NBT.
-        components: Vec<(u16, ferrite_nbt::Tag)>,
-    },
-    /// `/xp` (vanilla `/experience`): add, set or query points or levels.
+    /// `/xp` (vanilla `/experience`): adds or sets points or levels.
     Experience {
         operation: XpOperation,
         targets: Vec<Uuid>,
@@ -1183,19 +1200,6 @@ pub enum Action {
     Reload,
     /// An action whose answers nobody hears.
     Quiet(Box<Action>),
-    /// `/datapack list [available|enabled]`: report enabled and disabled packs.
-    DatapackList(super::commands_server::DatapackListKind),
-    /// `/datapack enable|disable`: persist the choice and reload functions.
-    DatapackSet {
-        pack: String,
-        enable: bool,
-        placement: super::commands_server::PackPlacement,
-    },
-    /// `/datapack create <id> <description>`: write an empty pack folder.
-    DatapackCreate {
-        id: String,
-        description: String,
-    },
 }
 
 impl Action {
@@ -1946,6 +1950,33 @@ fn gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     Ok(changed.len() as i32)
 }
 
+/// `/save-on` and `/save-off`.
+fn set_saving(ctx: &CommandContext<Source>, on: bool) -> Result<i32, CommandError> {
+    let source = ctx.source();
+    {
+        let mut state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.save_off != on {
+            return Err(failure(
+                if on {
+                    "commands.save.alreadyOn"
+                } else {
+                    "commands.save.alreadyOff"
+                },
+                vec![],
+            ));
+        }
+        state.save_off = !on;
+    }
+    let (action, key) = if on {
+        (Action::SaveOn, "commands.save.enabled")
+    } else {
+        (Action::SaveOff, "commands.save.disabled")
+    };
+    emit(source, action)?;
+    emit(source, Action::Feedback(Feedback::new(key, vec![])))?;
+    Ok(1)
+}
+
 fn default_gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let mode = ctx
         .argument("gamemode")
@@ -1961,7 +1992,8 @@ fn default_gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             vec![game_mode_display(mode).into()],
         )),
     )?;
-    Ok(1)
+    // How many players a forced game mode changed, and there is no forcing here.
+    Ok(0)
 }
 
 fn difficulty_query(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -2325,71 +2357,6 @@ pub(crate) fn resolved_targets(
     resolve_players(&state, &target, ctx.source().uuid, ctx.source().origin)
 }
 
-fn clear_action(
-    ctx: &CommandContext<Source>,
-    item: Option<&str>,
-    max_count: Option<i32>,
-) -> Result<i32, CommandError> {
-    let targets = if ctx.argument("targets").is_some() {
-        resolved_targets(ctx, "targets")?
-    } else {
-        vec![ctx.source().uuid.ok_or_else(player_only)?]
-    };
-    let item = item.map(parse_item).transpose()?;
-    send(
-        ctx.source(),
-        Action::Clear {
-            targets,
-            item,
-            max_count,
-        },
-    )
-}
-
-fn give_action(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let raw = ctx
-        .string("item")
-        .ok_or_else(|| CommandError::failed("Missing item"))?;
-    let item = parse_item(raw)?;
-    let components = parse_item_components(raw)?;
-    let count = ctx.integer("count").unwrap_or(1);
-    let max = ferrite_item::item_defaults(item).map_or(64, |defaults| defaults.max_stack_size);
-    // Vanilla `GiveCommand.MAX_ALLOWED_ITEMSTACKS`: a hundred full stacks.
-    let limit = max.saturating_mul(100);
-    if count > limit {
-        return Err(CommandError::failed(format!(
-            "Can't give more than {limit} of [{}]",
-            item_display(item)
-        )));
-    }
-    send(
-        ctx.source(),
-        Action::Give {
-            targets: resolved_targets(ctx, "targets")?,
-            item,
-            count,
-            item_name: item_display(item),
-            components,
-        },
-    )
-}
-
-fn experience_action(
-    ctx: &CommandContext<Source>,
-    operation: XpOperation,
-    unit: XpUnit,
-) -> Result<i32, CommandError> {
-    send(
-        ctx.source(),
-        Action::Experience {
-            operation,
-            targets: resolved_targets(ctx, "target")?,
-            amount: ctx.integer("amount").unwrap_or(0),
-            unit,
-        },
-    )
-}
-
 pub fn dispatcher() -> CommandDispatcher<Source> {
     let mut tree = CommandDispatcher::new();
     tree.set_selector_requirement(|source: &Source| source.permission >= SELECTOR_PERMISSION);
@@ -2442,13 +2409,13 @@ pub fn dispatcher() -> CommandDispatcher<Source> {
         literal::<Source>("save-on")
             .requires(|source| source.permission >= 4)
             .restricted(true)
-            .executes(|ctx| send(ctx.source(), Action::SaveOn)),
+            .executes(|ctx| set_saving(ctx, true)),
     );
     tree.register(
         literal::<Source>("save-off")
             .requires(|source| source.permission >= 4)
             .restricted(true)
-            .executes(|ctx| send(ctx.source(), Action::SaveOff)),
+            .executes(|ctx| set_saving(ctx, false)),
     );
 
     // ---- gamerule: one literal per rule in the generated 26.3 command tree ----
@@ -2468,96 +2435,7 @@ pub fn dispatcher() -> CommandDispatcher<Source> {
     tree.register(gamerule);
 
     // ---- inventory and experience ----
-    tree.register(
-        literal::<Source>("clear")
-            .requires(|source| source.permission >= 2)
-            .executes(|ctx| clear_action(ctx, None, None))
-            .then(
-                argument("targets", ArgumentType::players())
-                    .executes(|ctx| clear_action(ctx, None, None))
-                    .then(
-                        argument("item", ArgumentType::opaque("minecraft:item_predicate"))
-                            .executes(|ctx| clear_action(ctx, ctx.string("item"), None))
-                            .then(
-                                argument("maxCount", ArgumentType::integer_range(0, i32::MAX))
-                                    .executes(|ctx| {
-                                        clear_action(
-                                            ctx,
-                                            ctx.string("item"),
-                                            ctx.integer("maxCount"),
-                                        )
-                                    }),
-                            ),
-                    ),
-            ),
-    );
-    tree.register(
-        literal::<Source>("give")
-            .requires(|source| source.permission >= 2)
-            .then(
-                argument("targets", ArgumentType::players()).then(
-                    argument("item", ArgumentType::opaque("minecraft:item_stack"))
-                        .executes(give_action)
-                        .then(
-                            argument("count", ArgumentType::integer_range(1, i32::MAX))
-                                .executes(give_action),
-                        ),
-                ),
-            ),
-    );
-    let experience = tree.register(
-        literal::<Source>("experience")
-            .requires(|source| source.permission >= 2)
-            .then(
-                literal("add").then(
-                    argument("target", ArgumentType::players()).then(
-                        argument("amount", ArgumentType::integer())
-                            .executes(|ctx| {
-                                experience_action(ctx, XpOperation::Add, XpUnit::Points)
-                            })
-                            .then(literal("points").executes(|ctx| {
-                                experience_action(ctx, XpOperation::Add, XpUnit::Points)
-                            }))
-                            .then(literal("levels").executes(|ctx| {
-                                experience_action(ctx, XpOperation::Add, XpUnit::Levels)
-                            })),
-                    ),
-                ),
-            )
-            .then(
-                literal("set").then(
-                    argument("target", ArgumentType::players()).then(
-                        argument("amount", ArgumentType::integer_range(0, i32::MAX))
-                            .executes(|ctx| {
-                                experience_action(ctx, XpOperation::Set, XpUnit::Points)
-                            })
-                            .then(literal("points").executes(|ctx| {
-                                experience_action(ctx, XpOperation::Set, XpUnit::Points)
-                            }))
-                            .then(literal("levels").executes(|ctx| {
-                                experience_action(ctx, XpOperation::Set, XpUnit::Levels)
-                            })),
-                    ),
-                ),
-            )
-            .then(
-                literal("query").then(
-                    argument("target", ArgumentType::player())
-                        .then(literal("points").executes(|ctx| {
-                            experience_action(ctx, XpOperation::Query, XpUnit::Points)
-                        }))
-                        .then(literal("levels").executes(|ctx| {
-                            experience_action(ctx, XpOperation::Query, XpUnit::Levels)
-                        })),
-                ),
-            ),
-    );
-    // Vanilla registers the tree as `experience` and aliases it as `xp`.
-    tree.register(
-        literal::<Source>("xp")
-            .requires(|source| source.permission >= 2)
-            .redirect(experience),
-    );
+    super::commands_player::register(&mut tree);
 
     // ---- gamemode (owned by the gamemode worker) ----
     tree.register(
@@ -3473,60 +3351,52 @@ mod tests {
     }
 
     #[test]
-    fn reload_and_datapack_commands_produce_actions() {
-        assert_eq!(only("reload", 4), Action::Reload);
+    fn reload_and_datapack_commands_answer_like_vanilla() {
+        let (result, sent) = run("reload", 4);
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(sent[1], Action::Reload);
         denied("reload");
-        use super::super::commands_server::{DatapackListKind, PackPlacement};
-        assert_eq!(
-            only("datapack list", 4),
-            Action::DatapackList(DatapackListKind::Both)
-        );
-        assert_eq!(
-            only("datapack list available", 4),
-            Action::DatapackList(DatapackListKind::Available)
-        );
-        assert_eq!(
-            only("datapack list enabled", 4),
-            Action::DatapackList(DatapackListKind::Enabled)
-        );
-        assert_eq!(
-            only("datapack enable pack", 4),
-            Action::DatapackSet {
-                pack: "pack".into(),
-                enable: true,
-                placement: PackPlacement::Last,
-            }
-        );
-        assert_eq!(
-            only("datapack enable pack first", 4),
-            Action::DatapackSet {
-                pack: "pack".into(),
-                enable: true,
-                placement: PackPlacement::First,
-            }
-        );
-        assert_eq!(
-            only("datapack enable pack after other", 4),
-            Action::DatapackSet {
-                pack: "pack".into(),
-                enable: true,
-                placement: PackPlacement::After("other".into()),
-            }
-        );
-        assert_eq!(
-            only("datapack disable pack", 4),
-            Action::DatapackSet {
-                pack: "pack".into(),
-                enable: false,
-                placement: PackPlacement::Last,
-            }
-        );
-        assert!(matches!(
-            only("datapack create mine {\"text\":\"hi\"}", 4),
-            Action::DatapackCreate { id, .. } if id == "mine"
-        ));
         denied("datapack list");
-        assert!(run("datapack enable", 4).0.is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let registry =
+            ferrite_world::RuntimeRegistry::load(ferrite_protocol::vanilla_generated_dir(Some(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            )))
+            .unwrap();
+        let world = super::super::anvil::AnvilChunkSource::new(dir.path().into(), registry);
+        let run = |input: &str| {
+            let (console, mut sent) = player_source(4, None, state_with(&[]));
+            let console = Source {
+                world: Some(world.clone()),
+                ..console
+            };
+            let result = dispatcher().execute(input, console);
+            let mut keys = Vec::new();
+            while let Ok(action) = sent.try_recv() {
+                if let Action::Feedback(feedback) = action {
+                    keys.push(feedback.key);
+                }
+            }
+            (result.ok(), keys)
+        };
+        let (created, _) = run("datapack create mine {\"text\":\"hi\"}");
+        assert_eq!(created, Some(1));
+        assert_eq!(run("datapack create mine {\"text\":\"hi\"}").0, None);
+        // The built-in pack counts too.
+        assert_eq!(run("datapack list").0, Some(2));
+        assert_eq!(run("datapack list available").0, Some(0));
+        assert_eq!(
+            run("datapack enable \"file/mine\"").0,
+            None,
+            "already enabled"
+        );
+        assert_eq!(
+            run("datapack disable \"file/mine\""),
+            (Some(1), vec!["commands.datapack.modify.disable"])
+        );
+        assert_eq!(run("datapack list available").0, Some(1));
+        assert_eq!(run("datapack enable \"file/mine\" first").0, Some(2));
+        assert_eq!(run("datapack enable nope").0, None);
     }
 
     #[test]
@@ -4328,8 +4198,10 @@ mod tests {
         denied("save-on");
         denied("save-off");
         assert!(run("save-on", 3).0.is_err());
-        assert_eq!(only("save-on", 4), Action::SaveOn);
-        assert_eq!(only("save-off", 4), Action::SaveOff);
+        assert!(run("save-on", 4).0.is_err(), "already on");
+        let (result, sent) = run("save-off", 4);
+        assert_eq!(result.unwrap(), 1);
+        assert_eq!(sent[0], Action::SaveOff);
     }
 
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -4431,7 +4303,7 @@ mod tests {
         let (console, mut received) = player_source(4, None, state.clone());
         assert_eq!(
             tree.execute("defaultgamemode creative", console).unwrap(),
-            1
+            0
         );
         assert!(matches!(
             received.try_recv().unwrap(),
@@ -4887,76 +4759,75 @@ mod tests {
     }
 
     #[test]
-    fn clear_and_give_resolve_targets_items_and_counts() {
+    fn clear_and_give_answer_from_what_the_player_holds() {
         let tree = dispatcher();
         let (source, mut rx) = inventory_source(2);
-        let stone = ferrite_item::item_id("minecraft:stone").unwrap();
-        tree.execute("clear", source.clone()).unwrap();
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            Action::Clear {
-                targets: vec![Uuid::from_u128(1)],
-                item: None,
-                max_count: None
+        let mut run = |input: &str| {
+            let result = tree.execute(input, source.clone());
+            let mut said = String::new();
+            let mut sent = Vec::new();
+            while let Ok(action) = rx.try_recv() {
+                match action {
+                    Action::Feedback(feedback) => said = feedback.text,
+                    other => sent.push(other),
+                }
             }
-        );
-        tree.execute("clear Bob minecraft:stone 5", source.clone())
-            .unwrap();
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            Action::Clear {
-                targets: vec![Uuid::from_u128(2)],
-                item: Some(stone),
-                max_count: Some(5)
+            if let Err(error) = &result {
+                said = error.to_string();
             }
-        );
-        tree.execute("give @s stone 3", source.clone()).unwrap();
+            (result.ok(), said, sent)
+        };
+        let alice = Uuid::from_u128(1);
+        (source.state.lock().unwrap().entities.lock().unwrap()).set_player_slots(alice, Vec::new());
+        let stone = ferrite_item::ItemStack::from_name("minecraft:stone").unwrap();
         assert_eq!(
-            rx.try_recv().unwrap(),
-            Action::Give {
-                targets: vec![Uuid::from_u128(1)],
-                item: stone,
-                count: 3,
-                item_name: "Stone".into(),
-                components: Vec::new(),
-            }
+            run("give @s stone 70"),
+            (
+                Some(1),
+                "Gave 70 [Stone] to Alice".into(),
+                vec![Action::LootGive {
+                    target: alice,
+                    stacks: vec![stone.copy_with_count(70)]
+                }]
+            )
         );
-        tree.execute("give @p apple", source.clone()).unwrap();
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            Action::Give { targets, count: 1, .. } if targets == vec![Uuid::from_u128(1)]
-        ));
-        assert!(
-            tree.execute("give @s diamond_sword 101", source.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("Can't give more than 100 of [Diamond Sword]")
-        );
-        assert!(tree.execute("give @s stone 6401", source.clone()).is_err());
+        // The next command sees the new stacks.
         assert_eq!(
-            tree.execute("give @s not_an_item", source.clone())
-                .unwrap_err()
-                .to_string(),
-            "Unknown item 'not_an_item'"
+            run("clear @s stone 0"),
+            (
+                Some(70),
+                "Found 70 matching item(s) on player Alice".into(),
+                vec![]
+            )
         );
-        tree.execute(
-            r#"give @s potion[potion_contents={potion:"minecraft:swiftness"}]"#,
-            source.clone(),
-        )
-        .unwrap();
-        match rx.try_recv().unwrap() {
-            Action::Give {
-                item, components, ..
-            } => {
-                assert_eq!(item, ferrite_item::item_id("potion").unwrap());
-                assert_eq!(components.len(), 1);
-                assert_eq!(
-                    components[0].0,
-                    ferrite_item::component_ids::POTION_CONTENTS
-                );
-            }
-            other => panic!("expected give, got {other:?}"),
-        }
+        let (count, said, sent) = run("clear @s stone 66");
+        assert_eq!(count, Some(66));
+        assert_eq!(said, "Removed 66 item(s) from player Alice");
+        assert_eq!(
+            sent,
+            [Action::Clear {
+                targets: vec![alice],
+                item: "stone".into(),
+                max_count: Some(66)
+            }]
+        );
+        assert_eq!(run("clear").0, Some(4));
+        let (count, said, sent) = run("clear");
+        assert_eq!((count, sent), (None, vec![]));
+        assert_eq!(said, "No items were found on player Alice");
+        assert_eq!(run("clear @a").1, "No items were found on 2 players");
+        assert_eq!(run("give @a apple").1, "Gave 1 [Apple] to 2 players");
+        assert_eq!(
+            run("give @s diamond_sword 101").1,
+            "Can't give more than 100 of [Diamond Sword]"
+        );
+        assert_eq!(run("give @s not_an_item").1, "Unknown item 'not_an_item'");
+        let (_, _, sent) = run(r#"give @s potion[potion_contents={potion:"minecraft:swiftness"}]"#);
+        let [Action::LootGive { stacks, .. }] = &sent[..] else {
+            panic!("{sent:?}");
+        };
+        let contents = ferrite_item::component_ids::POTION_CONTENTS;
+        assert!(stacks[0].components.get(contents).is_some());
         let (guest, mut guest_rx) = inventory_source(1);
         assert!(tree.execute("clear", guest.clone()).is_err());
         assert!(tree.execute("give @s stone", guest).is_err());
@@ -4964,52 +4835,50 @@ mod tests {
     }
 
     #[test]
-    fn xp_resolves_operations_units_and_permissions() {
+    fn experience_answers_like_vanilla_and_the_next_command_sees_it() {
         let tree = dispatcher();
         let (source, mut rx) = inventory_source(2);
-        tree.execute("xp add @s 5", source.clone()).unwrap();
+        let mut run = |input: &str| {
+            let result = tree.execute(input, source.clone());
+            let mut said = String::new();
+            while let Ok(action) = rx.try_recv() {
+                if let Action::Feedback(feedback) = action {
+                    said = feedback.text;
+                }
+            }
+            (result.map_err(|error| error.to_string()), said)
+        };
+        let ok = |value: i32, said: &str| (Ok(value), said.to_owned());
         assert_eq!(
-            rx.try_recv().unwrap(),
-            Action::Experience {
-                operation: XpOperation::Add,
-                targets: vec![Uuid::from_u128(1)],
-                amount: 5,
-                unit: XpUnit::Points
-            }
+            run("xp add @s 12"),
+            ok(1, "Gave 12 experience points to Alice")
         );
-        tree.execute("experience add Bob -3 levels", source.clone())
-            .unwrap();
         assert_eq!(
-            rx.try_recv().unwrap(),
-            Action::Experience {
-                operation: XpOperation::Add,
-                targets: vec![Uuid::from_u128(2)],
-                amount: -3,
-                unit: XpUnit::Levels
-            }
+            run("xp query @s levels"),
+            ok(1, "Alice has 1 experience levels")
         );
-        tree.execute("xp set @p 7 levels", source.clone()).unwrap();
-        assert!(matches!(
-            rx.try_recv().unwrap(),
-            Action::Experience {
-                operation: XpOperation::Set,
-                amount: 7,
-                unit: XpUnit::Levels,
-                ..
-            }
-        ));
-        tree.execute("xp query Alice points", source.clone())
-            .unwrap();
         assert_eq!(
-            rx.try_recv().unwrap(),
-            Action::Experience {
-                operation: XpOperation::Query,
-                targets: vec![Uuid::from_u128(1)],
-                amount: 0,
-                unit: XpUnit::Points
-            }
+            run("xp query @s points"),
+            ok(5, "Alice has 5 experience points")
         );
-        assert!(tree.execute("xp set @s -1", source.clone()).is_err());
+        assert_eq!(
+            run("experience add @a 3 levels"),
+            ok(2, "Gave 3 experience levels to 2 players")
+        );
+        assert_eq!(
+            run("xp set Bob 7 levels"),
+            ok(1, "Set 7 experience levels on Bob")
+        );
+        // Alice's bar holds 14 points, Bob's 20.
+        assert_eq!(
+            run("xp set @a 15"),
+            ok(1, "Set 15 experience points on Bob")
+        );
+        assert_eq!(
+            run("xp set @s 15").0.unwrap_err(),
+            "Cannot set experience points above the maximum points for the player's current level"
+        );
+        assert!(run("xp set @s -1").0.is_err());
         let (guest, _) = inventory_source(1);
         assert!(tree.execute("xp add @s 1", guest).is_err());
     }
