@@ -83,7 +83,13 @@ pub(super) fn stand_up(
     let [fx, fz] = step(facing);
     // `Direction.getClockWise`, turned around when the player looks that way.
     let [mut sx, mut sz] = [-fz, fx];
-    let (sin, cos) = yaw.to_radians().sin_cos();
+    // `Mth.sin` reads a table: an exact sine of 180 degrees is slightly negative and would
+    // pick the other side.
+    let angle = f64::from(yaw * (std::f32::consts::PI / 180.0));
+    let (sin, cos) = (
+        super::rust_ore_features::sin_table(angle),
+        super::rust_ore_features::cos_table(angle),
+    );
     if sx as f32 * -sin + sz as f32 * cos > 0.0 {
         [sx, sz] = [-sx, -sz];
     }

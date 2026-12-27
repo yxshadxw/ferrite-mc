@@ -3699,12 +3699,12 @@ fn sin_entry(index: f64) -> f32 {
 }
 
 /// `Mth.sin(double)`: the 65536-entry table, not the exact sine.
-fn sin_table(value: f64) -> f32 {
+pub(super) fn sin_table(value: f64) -> f32 {
     sin_entry(value * RADIANS_TO_INDEX)
 }
 
 /// `Mth.cos(double)`.
-fn cos_table(value: f64) -> f32 {
+pub(super) fn cos_table(value: f64) -> f32 {
     sin_entry(value * RADIANS_TO_INDEX + 16384.0)
 }
 
