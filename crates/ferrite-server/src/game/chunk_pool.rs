@@ -3,10 +3,14 @@
 //! chunks around a joining player, and those overtake the rest of the view: a join storm queues
 //! hundreds of chunks, and in one line a finished chunk waited for all of them.
 //!
-//! The threads run below normal priority, so with every core generating the ticks, the network
-//! and the logins still get one at once. On an otherwise idle machine that costs nothing. When
-//! other programs use every core, Windows gives such threads next to no time, so a watchdog
+//! On Windows the threads run below normal priority, so with every core generating the ticks, the
+//! network and the logins still get one at once. On an otherwise idle machine that costs nothing.
+//! When other programs use every core, Windows gives such threads next to no time, so a watchdog
 //! raises them to normal priority as soon as a job takes suspiciously long.
+//!
+//! Elsewhere they keep the normal priority. On Linux ticks were no shorter with the threads at
+//! nice 5, but next to other busy programs a joining player waited more than twice as long for
+//! chunks, and a process without privileges cannot undo a nice value once it starves.
 
 #[cfg(any(windows, test))]
 use std::time::Duration;
@@ -82,7 +86,7 @@ struct Watch {
 
 /// How long a job may take before its thread counts as starved. Even the first chunks of an area,
 /// which build the terrain around them, take a fraction of this.
-// Only the Windows watchdog asks; elsewhere a lowered thread cannot starve.
+// Only the Windows watchdog asks; elsewhere the threads are not lowered.
 #[cfg(any(windows, test))]
 const STARVED_AFTER: Duration = Duration::from_secs(1);
 
@@ -230,19 +234,7 @@ mod priority {
 
 #[cfg(not(windows))]
 mod priority {
-    /// Puts the calling thread behind the threads of normal priority. On Linux a nice thread
-    /// gets a smaller share of a busy core but never none, so there is nothing to watch.
-    pub(super) fn lower_own() {
-        #[cfg(target_os = "linux")]
-        {
-            unsafe extern "C" {
-                fn setpriority(which: i32, who: u32, priority: i32) -> i32;
-            }
-            const PRIO_PROCESS: i32 = 0;
-            // SAFETY: a plain system call. For Linux, process 0 is the calling thread alone.
-            unsafe { setpriority(PRIO_PROCESS, 0, 5) };
-        }
-    }
+    pub(super) fn lower_own() {}
 
     pub(super) fn watch(_: &'static super::Watch, _: Vec<std::thread::JoinHandle<()>>) {}
 }
@@ -287,6 +279,21 @@ mod tests {
         assert!(watch.starved(later(1_500)), "it does not finish");
         watch.finish(1);
         assert!(!watch.starved(later(5_000)));
+    }
+
+    /// Lowered threads made joins next to other busy programs more than twice as slow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chunk_threads_keep_the_priority_of_the_server() {
+        // Field 19 of the thread's stat, counted from the end of the name in parentheses.
+        fn nice() -> i32 {
+            let stat = std::fs::read_to_string("/proc/thread-self/stat").unwrap();
+            let fields = stat.rsplit_once(')').unwrap().1;
+            fields.split_whitespace().nth(16).unwrap().parse().unwrap()
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn(Urgency::Ready, move || tx.send(nice()).unwrap());
+        assert_eq!(rx.recv().unwrap(), nice());
     }
 
     #[test]
