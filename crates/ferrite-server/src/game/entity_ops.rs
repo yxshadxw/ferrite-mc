@@ -859,14 +859,14 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
             operation,
         } => {
             let args = vec![id.clone(), shown.clone(), who.clone()];
-            if stored.modifiers.contains_key(&id) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = stored.modifiers.entry(id) {
+                entry.insert((amount, operation));
+                Ok(("commands.attribute.modifier.add.success", args, 1))
+            } else {
                 Err(failure(
                     "commands.attribute.failed.modifier_already_present",
                     args,
                 ))
-            } else {
-                stored.modifiers.insert(id, (amount, operation));
-                Ok(("commands.attribute.modifier.add.success", args, 1))
             }
         }
         AttributeOp::RemoveModifier { id } => match stored.modifiers.remove(&id) {
