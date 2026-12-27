@@ -30,10 +30,13 @@ struct ChunkBatch {
     updates: Vec<([i32; 3], u32)>,
 }
 
+/// A section and its changed blocks: the place inside it and the new state.
+type SectionChanges = ([i32; 3], Vec<(u16, u32)>);
+
 /// `ChunkHolder.broadcastChanges`: the changes of one tick section by section, the last state of
 /// each block only. A section with a single change sends a plain block update.
 pub(super) fn for_each_update(changes: &[([i32; 3], u32)], mut send: impl FnMut(BlockUpdates)) {
-    let mut sections: Vec<([i32; 3], Vec<(u16, u32)>)> = Vec::new();
+    let mut sections: Vec<SectionChanges> = Vec::new();
     let mut places: FxMap<([i32; 3], u16), usize> = FxMap::default();
     let mut index: FxMap<[i32; 3], usize> = FxMap::default();
     for &(at, state) in changes {

@@ -809,6 +809,58 @@ mod tests {
     }
 
     #[test]
+    fn a_corridor_chest_rides_a_cart_with_the_mineshaft_loot() {
+        let layout = Layout {
+            pieces: vec![piece(Kind::Corridor, [4, 40, 2, 6, 42, 11], SOUTH)],
+            entrances: Vec::new(),
+            mesa: false,
+            offset: 0,
+        };
+        let mut carts = Vec::new();
+        for seed in 0..400 {
+            let mut blocks = vec![st("minecraft:stone"); 256 * 128];
+            let mut chunk = Chunk {
+                blocks: &mut blocks,
+                min_y: 0,
+                chunk_x: 0,
+                chunk_z: 0,
+                entities: Vec::new(),
+                around: None,
+            };
+            let around = Surroundings {
+                floors: &[100; 256],
+                blocking_biome: &|_, _, _| false,
+                spider_placed: &|_| false,
+            };
+            place_chunk(
+                &layout,
+                &mut chunk,
+                &mut feature_random(seed, 0, 0, INDEX_NORMAL),
+                &around,
+                &mut Vec::new(),
+                &mut carts,
+            );
+            if let Some(cart) = carts.first() {
+                let Some(Tag::List(List::Double(at))) = cart.get("Pos") else {
+                    panic!("no position in {cart:?}");
+                };
+                let [x, y, z] = [at[0], at[1], at[2]].map(|axis| axis.floor() as usize);
+                let below = blocks[y * 256 + z * 16 + x];
+                assert!(
+                    ferrite_data::blocks::state(below)
+                        .is_some_and(|(name, _)| name == "minecraft:rail")
+                );
+                assert_eq!(
+                    cart.get("LootTable"),
+                    Some(&Tag::String("minecraft:chests/abandoned_mineshaft".into()))
+                );
+                return;
+            }
+        }
+        panic!("no chest in 400 corridors");
+    }
+
+    #[test]
     fn a_corridor_is_a_cave_air_tunnel_on_a_plank_floor() {
         let layout = Layout {
             pieces: vec![piece(Kind::Corridor, [4, 40, 2, 6, 42, 11], SOUTH)],

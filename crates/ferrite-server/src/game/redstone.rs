@@ -4033,6 +4033,50 @@ mod tests {
     }
 
     #[test]
+    fn a_detector_rail_feels_only_carts_and_tells_a_comparator_how_full_they_are() {
+        let rail = [0, 64, 0];
+        let mut grid = Grid::new();
+        grid.add(
+            rail,
+            make(
+                "detector_rail",
+                &[("powered", "false"), ("shape", "east_west")],
+            ),
+        );
+        let mut redstone = Redstone::default();
+        redstone.blocks_changed(&mut grid, &[rail]);
+        let mob = Occupant {
+            pos: [0.5, 64.0, 0.5],
+            half: 0.49,
+            height: 0.7,
+            living: true,
+            cart: None,
+        };
+        let cart = Occupant {
+            living: false,
+            cart: Some(7),
+            ..mob
+        };
+        let powered = |grid: &Grid| property_bool(grid.state(rail), "powered");
+        redstone.set_occupants(vec![mob]);
+        redstone.tick(&mut grid, &[]);
+        assert!(!powered(&grid), "a mob is no cart");
+        redstone.set_occupants(vec![cart]);
+        redstone.tick(&mut grid, &[]);
+        assert!(powered(&grid));
+        assert_eq!(redstone.analog.get(&rail), Some(&7));
+        // It looks again only after 20 ticks.
+        redstone.set_occupants(Vec::new());
+        for _ in 0..19 {
+            redstone.tick(&mut grid, &[]);
+        }
+        assert!(powered(&grid));
+        redstone.tick(&mut grid, &[]);
+        assert!(!powered(&grid));
+        assert_eq!(redstone.analog.get(&rail), None);
+    }
+
+    #[test]
     fn plates_sense_items_by_material_and_weighted_plates_count_entities() {
         let item = Occupant {
             pos: [0.5, 64.0, 0.5],

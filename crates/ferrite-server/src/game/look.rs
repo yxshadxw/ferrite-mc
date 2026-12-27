@@ -579,9 +579,7 @@ impl Player {
         volume: f32,
         pitch: f32,
     ) -> Option<ferrite_net::game::Outbound> {
-        let Some(sound) = ferrite_data::registries::id("minecraft:sound_event", name) else {
-            return None;
-        };
+        let sound = ferrite_data::registries::id("minecraft:sound_event", name)?;
         Some(packet(&SoundEffect {
             sound: super::super::commands_extras::sound_holder(sound),
             source: VarInt(7),

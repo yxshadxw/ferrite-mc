@@ -35903,6 +35903,78 @@ mod tests {
         assert_eq!(shoot("minecraft:item_frame", false, snowball), (true, 1));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broken_chest_cart_drops_itself_and_what_it_carried() {
+        let source = loaded_source().await;
+        let ctx = bare_context(&source);
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let cart = ferrite_entity::vehicle::new_minecart(
+            "minecraft:chest_minecart",
+            ferrite_math::Vec3::new(4.5, 70.0, 4.5),
+        )
+        .unwrap();
+        let id = cart.data.uuid;
+        let cart = region.entities.insert(cart);
+        super::super::entity_chest::with(id, 27, |slots| {
+            slots[5] = ferrite_item::ItemStack::from_name("minecraft:diamond").unwrap();
+        });
+        region.hurt_vehicle(&ctx, cart, 5.0, false, false);
+        region.tick(&ctx);
+        let mut dropped: Vec<String> = region
+            .entities
+            .keys()
+            .iter()
+            .filter_map(|&key| Some(item::full_stack(region.entities.data(key)?)))
+            .filter_map(|stack| stack.name().map(str::to_owned))
+            .collect();
+        dropped.sort_unstable();
+        assert_eq!(dropped, ["minecraft:chest_minecart", "minecraft:diamond"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_block_without_support_breaks_for_everyone_to_see_and_drops_its_item() {
+        let source = loaded_source().await;
+        let ctx = bare_context(&source);
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let uuid = Uuid::from_u128(0xA2311);
+        let mut player = test_player(uuid, 4005, [4.5, 70.0, 4.5], 0, &ctx);
+        let (tx, mut rx) = OutboundSender::channel(1 << 20);
+        player.outbound = tx.clone();
+        region.players.insert(uuid, player);
+        ctx.tracking.lock().unwrap().insert(
+            uuid,
+            (
+                ctx.dimension.into(),
+                Arc::new([(0, 0)].into_iter().collect()),
+                tx,
+            ),
+        );
+        let stone = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+        let torch = ferrite_data::blocks::state_id("wall_torch", &[("facing", "south")]).unwrap();
+        source.set_block(4, 70, 3, stone).unwrap();
+        source.set_block(4, 70, 4, u32::from(torch)).unwrap();
+        source.set_block(4, 70, 3, 0).unwrap();
+        region.command_changes.push([4, 70, 3]);
+        region.tick(&ctx);
+        assert_eq!(source.block(4, 70, 4), Some(0));
+        let events = drain_packets::<LevelEvent>(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event == 2001 && event.data == i32::from(torch)),
+            "{events:?}"
+        );
+        assert!(region.entities.keys().iter().any(|&key| {
+            region
+                .entities
+                .data(key)
+                .map(item::full_stack)
+                .is_some_and(|stack| stack.name() == Some("minecraft:torch"))
+        }));
+    }
+
     #[test]
     fn a_position_that_is_no_number_ends_the_connection() {
         use ferrite_protocol::packets::play::{MovePosition, MoveRotation};

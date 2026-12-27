@@ -1140,6 +1140,45 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hoppers_and_carts_trade_items_both_ways() {
+        let source = loaded().await;
+        let stones = ItemStack::from_name("stone").unwrap().copy_with_count(5);
+        let mut entities = EntityStore::default();
+        let mut rng = Rng::default();
+        let cart = |entities: &mut EntityStore, name: &str, y: f64| {
+            let record =
+                ferrite_entity::vehicle::new_minecart(name, ferrite_math::Vec3::new(8.5, y, 8.5))
+                    .unwrap();
+            let id = record.data.uuid;
+            (entities.insert(record), id)
+        };
+        // A hopper cart takes from the chest above it.
+        chest(&source, [8, 71, 8]);
+        fill_chest(&source, [8, 71, 8], stones.clone());
+        let (key, id) = cart(&mut entities, "minecraft:hopper_minecart", 70.0);
+        cart_suck(Some(&source), &mut entities, key, &mut rng);
+        assert_eq!(super::super::entity_chest::load(id, SIZE)[0].count, 1);
+        assert_eq!(
+            block_container::load_slots(&source, [8, 71, 8], 27)[0].count,
+            4
+        );
+        // A hopper takes from the chest cart above it and feeds the one below it.
+        source
+            .set_block(8, 65, 8, hopper_state("down", "true"))
+            .unwrap();
+        let (_, above) = cart(&mut entities, "minecraft:chest_minecart", 66.0);
+        let (_, below) = cart(&mut entities, "minecraft:chest_minecart", 64.0);
+        super::super::entity_chest::with(above, 27, |slots| slots[3] = stones);
+        let mut hoppers = Hoppers::default();
+        hoppers.blocks_changed(&source, &[[8, 65, 8]]);
+        for _ in 0..9 {
+            hoppers.tick(&source, &mut entities, &mut rng);
+        }
+        assert!(super::super::entity_chest::load(above, 27)[3].count < 5);
+        assert_eq!(super::super::entity_chest::load(below, 27)[0].count, 1);
+    }
+
     /// A hopper is a block entity: outside the simulation distance it moves nothing and keeps
     /// its state, and it starts moving again when a player comes close.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
