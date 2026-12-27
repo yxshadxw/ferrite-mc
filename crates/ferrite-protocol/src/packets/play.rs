@@ -1,3 +1,5 @@
+mod stats;
+pub use stats::{AwardStats, StatEntry};
 use super::login::Property;
 use crate::{
     Bound, Decode, DecodeError, Encode, Packet, State, VarInt, VarLong,
