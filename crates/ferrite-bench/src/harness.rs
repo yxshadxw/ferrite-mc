@@ -1,5 +1,8 @@
 // Match the real server (`main.rs` uses mimalloc) so bot benchmarks measure what ships. Numbers
 // recorded before 2026-11-29 used glibc malloc and read about 12% higher; do not compare across.
+#[path = "external_combat.rs"]
+mod external_combat;
+
 use ferrite_net::{ServerConfig, serve};
 use ferrite_protocol::{
     Decode, FrameDecoder, FrameEncoder, Packet, VarInt, encode_packet,
@@ -12,8 +15,8 @@ use ferrite_protocol::{
         login::{LoginAcknowledged, LoginStart},
         play::{
             ChunkBatchReceived, ChunkData, ClientKeepAlive, ConfirmTeleport, MovePosition,
-            PlayKeepAlive, PositionSync, ServerboundChatCommand, ServerboundClientTickEnd,
-            SystemChat,
+            PlayKeepAlive, PlayLogin, PlayerLoaded, PositionSync, ServerboundChatCommand,
+            ServerboundClientTickEnd, SetHealth, SystemChat,
         },
     },
 };
@@ -77,6 +80,8 @@ struct Bot {
     recent: std::collections::VecDeque<i32>,
     /// Where the server last placed this bot.
     placed: [f64; 3],
+    entity_id: i32,
+    health: f32,
     /// Fails a read the server never answers. Re-armed only now and then: a timer per read made
     /// the bots contend on the runtime's timer lock and dominate the measured CPU.
     watchdog: std::pin::Pin<Box<tokio::time::Sleep>>,
@@ -139,6 +144,15 @@ impl Bot {
                 Vec::new()
             };
             let reply = match id {
+                PlayLogin::ID => {
+                    // The dimension list may extend beyond the captured packet prefix.
+                    self.entity_id = i32::decode(&mut body).unwrap();
+                    None
+                }
+                SetHealth::ID => {
+                    self.health = SetHealth::decode(&mut body).unwrap().health;
+                    None
+                }
                 73 => {
                     let p = PositionSync::decode(&mut body).unwrap();
                     self.placed = [p.x, p.y, p.z];
@@ -196,6 +210,8 @@ impl Bot {
             decoder: FrameDecoder::default(),
             recent: Default::default(),
             placed: [0.0; 3],
+            entity_id: 0,
+            health: 20.0,
             watchdog: Box::pin(tokio::time::sleep(READ_TIMEOUT + READ_TIMEOUT_SLACK)),
         };
         b.send(&Intention {
@@ -246,7 +262,8 @@ impl Bot {
             }
         }
         b.send(&AcknowledgeFinishConfiguration).await;
-        b.until(73).await;
+        b.until(PositionSync::ID).await;
+        b.send(&PlayerLoaded).await;
         b
     }
 }
@@ -947,16 +964,28 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value > 0.0);
     let explored = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n)));
+    let combat = std::env::var("BOTS_COMBAT").as_deref() == Ok("1");
+    assert!(!combat || n >= 2, "combat needs at least two bots");
+    let combat_ids = combat.then(|| {
+        let ids: Vec<_> = (0..n)
+            .map(|_| std::sync::atomic::AtomicI32::new(0))
+            .collect();
+        std::sync::Arc::new(ids)
+    });
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(n + 1));
     let mut tasks = Vec::new();
     for i in 0..n {
         let barrier = barrier.clone();
         let join_ms = join_ms.clone();
         let explored = explored.clone();
+        let combat_ids = combat_ids.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(i as u64 * stagger_ms)).await;
             let j0 = std::time::Instant::now();
             let mut bot = Bot::join(addr, &format!("Bot{i}")).await;
+            if let Some(ids) = &combat_ids {
+                ids[i].store(bot.entity_id, std::sync::atomic::Ordering::Release);
+            }
             join_ms
                 .lock()
                 .unwrap()
@@ -986,6 +1015,11 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
                 }
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(walk_secs);
+            if let Some(ids) = &combat_ids {
+                let target = ids[(i + 1) % n].load(std::sync::atomic::Ordering::Acquire);
+                assert!(target > 0, "combat target has no network entity id");
+                return external_combat::until(&mut bot, target, deadline).await;
+            }
             if let Some(speed) = explore.or(spread_radius.map(|_| 16.0)) {
                 let angle = i as f64 * std::f64::consts::TAU / n as f64;
                 let radius = spread_radius
@@ -993,7 +1027,7 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
                     .unwrap_or(f64::INFINITY);
                 let run = explore_until(&mut bot, angle, speed, radius, deadline, seen).await;
                 explored.lock().unwrap().push(run);
-                return;
+                return external_combat::CombatSample::default();
             }
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(1000));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1017,6 +1051,7 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
                     _ = bot.next_play() => {},
                 }
             }
+            external_combat::CombatSample::default()
         }));
     }
     let start = std::time::Instant::now();
@@ -1024,8 +1059,22 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
         .await
         .expect("bots did not all join");
     println!("WALKING");
+    let mut combat_sample = external_combat::CombatSample::default();
     for task in tasks {
-        task.await.unwrap();
+        let sample = task.await.unwrap();
+        combat_sample.attacks += sample.attacks;
+        combat_sample.health_drops += sample.health_drops;
+        combat_sample.deaths += sample.deaths;
+    }
+    if combat {
+        println!(
+            "COMBAT: attacks={}, health_drops={}, deaths={}",
+            combat_sample.attacks, combat_sample.health_drops, combat_sample.deaths
+        );
+        assert!(
+            combat_sample.health_drops > 0,
+            "no health drops during combat"
+        );
     }
     let elapsed = start.elapsed().as_secs_f64();
     let received = BYTES_RX.load(std::sync::atomic::Ordering::Relaxed);

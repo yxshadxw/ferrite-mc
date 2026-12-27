@@ -11,6 +11,8 @@ import tempfile
 import time
 import urllib.request
 
+import external_redstone_load
+
 ROOT = Path.cwd()
 METRICS_WINDOW_SECONDS = 10
 
@@ -53,6 +55,8 @@ def run(folder, n, scenario, seconds, settle, server_bin, bots_bin):
         env["BOTS_EXPLORE"] = "6"
     elif scenario == "spread":
         env["BOTS_SPREAD_RADIUS"] = "128"
+    elif scenario == "combat":
+        env["BOTS_COMBAT"] = "1"
     with tempfile.TemporaryDirectory() as scratch, (folder / "server.log").open("w") as log:
         work = Path(scratch)
         shutil.copyfile(ROOT / "eula.txt", work / "eula.txt")
@@ -63,7 +67,10 @@ view-distance = 10
 max-players = {max(n, 2000)}
 metrics-bind = "127.0.0.1:{metrics}"
 """)
+        redstone = scenario == "redstone"
+        combat = scenario == "combat"
         server = subprocess.Popen([server_bin, "--headless"], cwd=work, env=env,
+                                  stdin=subprocess.PIPE if redstone or combat else None, text=True,
                                   stdout=log, stderr=subprocess.STDOUT)
         try:
             for _ in range(480):
@@ -76,6 +83,8 @@ metrics-bind = "127.0.0.1:{metrics}"
                     time.sleep(.5)
             else:
                 raise TimeoutError("server startup")
+            if redstone:
+                external_redstone_load.prepare(server.stdin, folder / "server.log")
             with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output:
                 writer = csv.writer(output)
                 writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
@@ -83,6 +92,8 @@ metrics-bind = "127.0.0.1:{metrics}"
                 bots = subprocess.Popen([bots_bin, "--cli", str(n)], env=env, stdout=client,
                                         stderr=subprocess.STDOUT)
                 start = time.monotonic()
+                powered = False
+                combat_started = False
                 try:
                     while bots.poll() is None:
                         elapsed = time.monotonic() - start
@@ -100,10 +111,19 @@ metrics-bind = "127.0.0.1:{metrics}"
                                               if line.startswith("ferrite_mspt_10s{"))
                         except OSError:
                             values = {}
+                        walking = "WALKING" in (folder / "bots.log").read_text(errors="replace")
+                        if combat and walking and not combat_started:
+                            server.stdin.write("fill -4 249 -4 4 249 4 minecraft:stone\n")
+                            server.stdin.write("tp @a 0.5 250 0.5 0 0\n")
+                            server.stdin.flush()
+                            combat_started = True
+                        if redstone and walking:
+                            powered = not powered
+                            external_redstone_load.set_power(server.stdin, powered)
                         writer.writerow([round(elapsed, 2), *data,
                                          values.get('ferrite_mspt_10s{stat="avg"}'),
                                          values.get('ferrite_mspt_10s{stat="p99"}'),
-                                         int("WALKING" in (folder / "bots.log").read_text(errors="replace"))])
+                                         int(walking)])
                         output.flush()
                         time.sleep(1)
                     if bots.returncode or f"DONE: bots={n}," not in (folder / "bots.log").read_text(errors="replace"):
@@ -112,6 +132,8 @@ metrics-bind = "127.0.0.1:{metrics}"
                     stop(bots)
         finally:
             stop(server)
+            if server.stdin:
+                server.stdin.close()
 
 
 if __name__ == "__main__":
@@ -119,7 +141,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--loads", nargs="+", type=int, default=[100, 400, 800, 1200, 2000])
     parser.add_argument("--seconds", type=int, default=30)
-    parser.add_argument("--scenario", choices=["group", "spread", "explore"], default="group")
+    parser.add_argument("--scenario", choices=["group", "spread", "explore", "combat", "redstone"], default="group")
     parser.add_argument("--server", type=Path, default=ROOT / "target/release/ferrite-server")
     parser.add_argument("--bots", type=Path, default=ROOT / "target/release/ferrite-bench")
     parser.add_argument("--baseline-server", type=Path)
@@ -129,6 +151,8 @@ if __name__ == "__main__":
     reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
     if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
         parser.error("loads, seconds and repetitions must be positive, and settle must be nonnegative")
+    if args.scenario == "combat" and min(args.loads) < 2:
+        parser.error("combat needs at least two bots")
     if args.baseline_server and (args.seconds <= METRICS_WINDOW_SECONDS + 1):
         parser.error("comparisons need a full tick metrics window after all bots start")
     if args.baseline_server and reps < 5:
