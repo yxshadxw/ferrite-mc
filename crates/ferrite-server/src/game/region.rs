@@ -29942,8 +29942,10 @@ mod tests {
     #[test]
     fn a_kill_between_two_ticks_leaves_what_it_drops_at_once() {
         let ctx = tick_context();
-        let mut region = Region::default();
-        region.context = Some(Box::new(ctx));
+        let mut region = Region {
+            context: Some(Box::new(ctx)),
+            ..Region::default()
+        };
         let mut slime = mob::new_mob(
             MobKind::Slime,
             ferrite_math::Vec3::new(1.5, 70.0, 1.5),
