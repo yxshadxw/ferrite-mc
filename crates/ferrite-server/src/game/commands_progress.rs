@@ -99,11 +99,20 @@ fn recipes() -> &'static BTreeSet<String> {
         if let Some(dir) = data_dir() {
             json_ids(&dir.join("recipe"), "", &mut files);
         }
-        // Players do not learn brewing recipes and armor trims.
+        // `Recipe.isSpecial`: players do not learn what the server works out itself.
+        let special = |path: &Path| {
+            let json = std::fs::read_to_string(path).unwrap_or_default();
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            json["type"].as_str().is_none_or(|kind| {
+                kind.contains("crafting_special_")
+                    || kind.ends_with(":crafting_decorated_pot")
+                    || kind.ends_with(":brewing")
+            })
+        };
         files
             .into_iter()
+            .filter(|(_, path)| !special(path))
             .map(|(id, _)| id)
-            .filter(|id| !id.contains("brewing/") && !id.contains("_smithing_trim"))
             .collect()
     })
 }
@@ -372,13 +381,14 @@ fn recipe_run(ctx: &CommandContext<Source>, give: bool, all: bool) -> Result<i32
         let mut game = ctx.source().state.lock().unwrap();
         for (uuid, player) in targets.iter().zip(&names) {
             let known = game.more.recipes.entry(*uuid).or_default();
-            let before = known.len();
-            if give {
-                known.extend(wanted.iter().cloned());
-            } else {
-                known.retain(|id| !wanted.contains(id));
-            }
-            let changed = known.len().abs_diff(before);
+            let changed: usize = wanted
+                .iter()
+                .filter(|id| match give {
+                    true => known.insert((*id).clone()),
+                    false => known.remove(*id),
+                })
+                .map(|id| super::recipe_packets::entries_of(id))
+                .sum();
             tracker.track(player, i32::try_from(changed).unwrap_or(i32::MAX));
         }
         if tracker.total() != 0 {

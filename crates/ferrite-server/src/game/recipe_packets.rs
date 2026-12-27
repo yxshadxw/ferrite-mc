@@ -177,6 +177,17 @@ pub fn ghost_packet(window: i32, index: i32) -> Option<Vec<u8>> {
     }))
 }
 
+/// How many entries of the book a recipe has: what `/recipe` counts. One without its data.
+pub fn entries_of(id: &str) -> usize {
+    let book = book();
+    if book.recipes.is_empty() {
+        return 1;
+    }
+    (book.recipes.get(id))
+        .or_else(|| runtime_trims().by_id.get(id))
+        .map_or(0, |recipe| recipe.displays.len())
+}
+
 /// Whether the recipe a `place_recipe` click names is one the player has unlocked.
 pub fn display_is_unlocked(unlocked: &BTreeSet<String>, index: i32) -> bool {
     recipe_of_display(index).is_some_and(|id| unlocked.contains(&id))
