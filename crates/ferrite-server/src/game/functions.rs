@@ -198,7 +198,7 @@ struct TagEntry {
 /// Every function and function tag loaded from one world's `datapacks` folder.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionStore {
-    archive_failed: bool,
+    pack_failed: bool,
     functions: BTreeMap<String, Function>,
     tag_files: BTreeMap<String, Vec<TagEntry>>,
     /// The functions of every tag that loaded.
@@ -259,7 +259,7 @@ impl FunctionStore {
                 match archive::stage(&pack) {
                     Ok(root) => store.load_pack(root.path()),
                     Err(error) => {
-                        store.archive_failed = true;
+                        store.pack_failed = true;
                         tracing::warn!(%error, path=%pack.display(),"cannot load data pack")
                     }
                 }
@@ -336,6 +336,20 @@ impl FunctionStore {
     }
 
     fn load_pack(&mut self, pack: &Path) {
+        match archive::layers(pack) {
+            Ok(layers) => {
+                for path in layers {
+                    self.load_layer(&path);
+                }
+            }
+            Err(error) => {
+                self.pack_failed = true;
+                tracing::warn!(%error,path=%pack.display(),"invalid pack metadata");
+            }
+        }
+    }
+
+    fn load_layer(&mut self, pack: &Path) {
         let data = pack.join("data");
         let Ok(namespaces) = std::fs::read_dir(&data) else {
             return;
@@ -758,7 +772,7 @@ pub fn reload(
     tree: &CommandDispatcher<Source>,
 ) {
     let store = load_verified(world, state, tree);
-    if store.archive_failed {
+    if store.pack_failed {
         return;
     }
     state.lock().unwrap().functions = Arc::new(store);
