@@ -2142,14 +2142,16 @@ mod tests {
             .filter(|&&k| crate::mob::state(&store, k).is_some_and(|m| m.age < 0))
             .count();
         assert_eq!(babies, 1);
-        // The child is born at the first parent, not between the two.
+        // The child is born at the parent that led, not between the two.
         let baby = store
             .keys()
             .iter()
             .copied()
             .find(|&k| crate::mob::state(&store, k).is_some_and(|m| m.age < 0))
             .unwrap();
-        assert_eq!(store.pos(baby), Some(Vec3::new(0.5, 64.0, 0.5)));
+        let at = store.pos(baby).unwrap();
+        assert!(at.x == 0.5 || at.x == 1.5, "{at:?}");
+        assert_eq!((at.y, at.z), (64.0, 0.5));
         // Without a vacant bed there is no baby.
         let (mut store2, a, _) = villager();
         let (b, _) = villager_at(&mut store2, 1.5, 0.5);

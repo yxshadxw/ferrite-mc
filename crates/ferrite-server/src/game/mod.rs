@@ -4315,7 +4315,10 @@ async fn run(
                       let console_origin = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_spawn.map(f64::from);
                       let command_source = commands::Source { permission: 4, origin: console_origin, yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
-                      let result = match command_tree.execute(command.trim().trim_start_matches('/'), command_source) {
+                      // `Commands.performPrefixedCommand`: one slash may go; every space counts.
+                      let typed = command.trim_end_matches(['\r', '\n']);
+                      let typed = typed.strip_prefix('/').unwrap_or(typed);
+                      let result = match command_tree.execute(typed, command_source) {
                           Ok(v) => Ok(v),
                           Err(error) => {
                               if let Some(plugins) = settings.plugins.clone() {

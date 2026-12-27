@@ -1300,6 +1300,37 @@ mod tests {
         assert!(damage(queue).is_empty());
     }
 
+    /// A client may land and jump again inside one server tick; each landing counts.
+    #[test]
+    fn a_landing_between_two_moves_of_one_tick_hurts() {
+        let step = |from, to, ground| FallStep {
+            from,
+            to,
+            feet: [0, to as i32, 0],
+            ground,
+            reset: false,
+        };
+        let mut s = Survival {
+            last_pos: [0.5, 74.0, 0.5],
+            ..Default::default()
+        };
+        s.fall_steps = vec![step(74.0, 64.0, true), step(64.0, 64.42, false)];
+        let queue = s.environment_tick([0.5, 64.42, 0.5], false, false, false, false, 0, false);
+        assert_eq!(damage(queue), [(DamageKind::Fall, 7.0)]);
+        assert_eq!(s.fall_distance, 0.0);
+        assert!(s.fall_steps.is_empty());
+        // A cobweb on the way stops the fall.
+        let mut s = Survival {
+            last_pos: [0.5, 74.0, 0.5],
+            ..Default::default()
+        };
+        let mut web = step(74.0, 66.0, false);
+        web.reset = true;
+        s.fall_steps = vec![web, step(66.0, 64.0, true)];
+        let queue = s.environment_tick([0.5, 64.0, 0.5], true, false, false, false, 0, false);
+        assert!(damage(queue).is_empty());
+    }
+
     #[test]
     fn water_fire_lava_and_void_follow_vanilla_timings() {
         // Drowning at -20 air, then the bar refills out of water.

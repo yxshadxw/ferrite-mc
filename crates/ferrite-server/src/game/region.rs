@@ -35855,6 +35855,120 @@ mod tests {
         assert_eq!(dropped(&region), 4);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn projectiles_break_what_players_placed() {
+        use ferrite_entity::non_mob::new_non_mob;
+        let source = loaded_source().await;
+        let ctx = bare_context(&source);
+        let flat = |y: i32| ferrite_math::Vec3::new(1.5, f64::from(y), 2.5);
+        // Shoots `kind` along z at a thing and says whether the thing is gone, and what fell.
+        let shoot = |target: &str, marker: bool, thrown: Option<arrow::Kind>| {
+            let mut region = Region::default();
+            let mut thing = new_non_mob(target, flat(65), 0.0).unwrap();
+            if marker {
+                thing.data.metadata.set(15, MetaValue::Byte(16));
+            }
+            let thing = region.entities.insert(thing);
+            let from = ferrite_math::Vec3::new(1.5, 65.3, 0.0);
+            let vel = ferrite_math::Vec3::new(0.0, 0.0, 1.5);
+            region.entities.insert(match thrown {
+                Some(kind) => arrow::new_thrown(kind, from, vel, None),
+                None => arrow::new_arrow(from, vel, 2.0, None, &mut region.rng),
+            });
+            for _ in 0..4 {
+                region.tick_arrows(&ctx);
+            }
+            let gone = region
+                .entities
+                .flags(thing)
+                .is_none_or(|flags| flags.has(Flags::REMOVED));
+            let drops = region
+                .entities
+                .keys()
+                .iter()
+                .filter(|&&key| {
+                    region
+                        .entities
+                        .data(key)
+                        .is_some_and(|data| data.item.is_some())
+                })
+                .count();
+            (gone, drops)
+        };
+        assert_eq!(shoot("minecraft:armor_stand", false, None), (true, 1));
+        assert_eq!(shoot("minecraft:armor_stand", true, None), (false, 0));
+        assert_eq!(shoot("minecraft:item_frame", false, None), (true, 1));
+        let snowball = Some(arrow::Kind::Snowball);
+        assert_eq!(shoot("minecraft:armor_stand", false, snowball), (false, 0));
+        assert_eq!(shoot("minecraft:item_frame", false, snowball), (true, 1));
+    }
+
+    #[test]
+    fn a_position_that_is_no_number_ends_the_connection() {
+        use ferrite_protocol::packets::play::{MovePosition, MoveRotation};
+        let ctx = tick_context();
+        let reason = |packet: ServerboundPlay| {
+            let mut player = test_player(Uuid::from_u128(0xA2309), 4003, [4.5, 65.0, 4.5], 0, &ctx);
+            let (tx, mut rx) = OutboundSender::channel(1 << 20);
+            player.outbound = tx;
+            player
+                .mailbox
+                .lock()
+                .unwrap()
+                .push_back(Command::Input(packet));
+            let mut region = Region::default();
+            region.players.insert(player.uuid, player);
+            region.tick(&ctx);
+            while let Some(message) = rx.try_recv() {
+                if let Outbound::Disconnect(reason) = message {
+                    return Some(reason);
+                }
+            }
+            None
+        };
+        let at = |y| {
+            ServerboundPlay::Position(MovePosition {
+                x: 4.5,
+                y,
+                z: 4.5,
+                flags: 1,
+            })
+        };
+        let kicked = Some("Invalid move player packet received".to_owned());
+        assert_eq!(reason(at(65.0)), None);
+        assert_eq!(reason(at(f64::NAN)), kicked);
+        assert_eq!(
+            reason(ServerboundPlay::Rotation(MoveRotation {
+                yaw: f32::INFINITY,
+                pitch: 0.0,
+                flags: 1,
+            })),
+            kicked
+        );
+    }
+
+    #[test]
+    fn soft_and_sharp_blocks_change_how_a_landing_hurts() {
+        let ctx = tick_context();
+        let player = test_player(Uuid::from_u128(0xA2310), 4004, [4.5, 65.0, 4.5], 0, &ctx);
+        let hurts = |name: &str, props: &[(&str, &str)]| {
+            let state = ferrite_data::blocks::state_id(name, props)
+                .or_else(|| ferrite_data::blocks::default_state(name));
+            let (ground, spike) = player.landing_ground(state);
+            (ground.damage(13.0), spike)
+        };
+        assert_eq!(hurts("minecraft:stone", &[]), (10.0, false));
+        assert_eq!(hurts("minecraft:slime_block", &[]), (0.0, false));
+        assert_eq!(hurts("minecraft:hay_block", &[]), (2.0, false));
+        assert_eq!(hurts("minecraft:red_bed", &[]), (3.0, false));
+        let tip = [
+            ("thickness", "tip"),
+            ("vertical_direction", "up"),
+            ("waterlogged", "false"),
+        ];
+        assert_eq!(hurts("minecraft:pointed_dripstone", &tip), (25.0, true));
+    }
+
     /// `/effect clear` reads the command state, which only knew what `/effect give` had put
     /// there: food and potion effects could not be cleared.
     #[test]

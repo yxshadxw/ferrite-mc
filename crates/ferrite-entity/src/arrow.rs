@@ -722,6 +722,7 @@ pub fn tick_thrown(
             }
         }
         store.set_vel(key, vel);
+        let from = store.pos(key).unwrap_or_default();
         physics::move_entity(store, key, vel, blocks);
         let pos = store.pos(key).unwrap_or_default();
         let block = store.bbox(key).map(|bbox| collision_block(pos, vel, bbox));
@@ -743,9 +744,54 @@ pub fn tick_thrown(
             });
             remove(store, key);
         };
-        if store.flags(key).is_some_and(|flags| {
-            flags.has(Flags::HORIZONTAL_COLLISION) || flags.has(Flags::VERTICAL_COLLISION)
-        }) {
+        // `ProjectileUtil.getHitResultOnMoveVector`: the nearest thing on this tick's path, so a
+        // fast throw does not skip what stands between two ticks.
+        let margin = ((f64::from(state.age) - 2.0) / 20.0).clamp(0.0, 0.3);
+        let struck = |target: AABB| {
+            let target = target.inflate(margin, margin, margin);
+            if target.contains(from) {
+                return Some(0.0);
+            }
+            target
+                .clip(from, pos)
+                .map(|hit| (hit.location - from).length())
+        };
+        let grace = state.age <= OWNER_GRACE;
+        let near = store.query_vec(
+            AABB::new(from.x, from.y, from.z, from.x, from.y, from.z)
+                .union(AABB::new(pos.x, pos.y, pos.z, pos.x, pos.y, pos.z))
+                .inflate(1.0, 1.0, 1.0),
+        );
+        let hit_player = players
+            .iter()
+            .filter(|(uuid, _)| !(grace && state.owner == Some(*uuid)))
+            .filter_map(|(uuid, box_)| Some((struck(*box_)?, HitTarget::Player(*uuid))));
+        let hit_other = near
+            .into_iter()
+            .filter(|&other| other != key)
+            .filter_map(|other| {
+                let data = store.data(other)?;
+                let what = if mob::is_mob(store, other) {
+                    if grace && state.owner == Some(data.uuid) {
+                        return None;
+                    }
+                    HitTarget::Mob(other)
+                } else if stops_projectiles(store, other) && !(grace && is_vehicle(data)) {
+                    HitTarget::Thing(other)
+                } else {
+                    return None;
+                };
+                Some((struck(store.bbox(other)?)?, what))
+            });
+        let hit = hit_player
+            .chain(hit_other)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, what)| what);
+        if hit.is_none()
+            && store.flags(key).is_some_and(|flags| {
+                flags.has(Flags::HORIZONTAL_COLLISION) || flags.has(Flags::VERTICAL_COLLISION)
+            })
+        {
             let adjacent = [
                 pos.x.floor() as i32,
                 pos.y.floor() as i32,
@@ -754,25 +800,14 @@ pub fn tick_thrown(
             land(store, &mut landings, HitTarget::Block { adjacent }, block);
             continue;
         }
-        let Some(bbox) = store.bbox(key) else {
-            continue;
-        };
-        let grace = state.age <= OWNER_GRACE;
-        if let Some((uuid, _)) = players
-            .iter()
-            .find(|(uuid, box_)| box_.intersects(bbox) && !(grace && state.owner == Some(*uuid)))
-        {
-            land(store, &mut landings, HitTarget::Player(*uuid), None);
+        if let Some(HitTarget::Player(uuid)) = hit {
+            land(store, &mut landings, HitTarget::Player(uuid), None);
             continue;
         }
-        let target = store.query_vec(bbox).into_iter().find(|other| {
-            *other != key
-                && mob::is_mob(store, *other)
-                && !(grace
-                    && store
-                        .data(*other)
-                        .is_some_and(|d| state.owner == Some(d.uuid)))
-        });
+        let target = match hit {
+            Some(HitTarget::Mob(target)) => Some(target),
+            _ => None,
+        };
         if let Some(target) = target {
             // Vanilla `Snowball.onHitEntity`: blazes take 3 damage from snowballs.
             if kind == Kind::Snowball
@@ -795,10 +830,7 @@ pub fn tick_thrown(
             land(store, &mut landings, HitTarget::Mob(target), None);
             continue;
         }
-        let thing = store.query_vec(bbox).into_iter().find(|&other| {
-            stops_projectiles(store, other) && !(grace && store.data(other).is_some_and(is_vehicle))
-        });
-        if let Some(thing) = thing {
+        if let Some(HitTarget::Thing(thing)) = hit {
             land(store, &mut landings, HitTarget::Thing(thing), None);
             continue;
         }

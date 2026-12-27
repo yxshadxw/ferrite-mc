@@ -1536,18 +1536,78 @@ mod tests {
     }
 
     #[test]
+    fn lava_fire_and_cacti_hurt_vehicles_and_a_fallen_tnt_cart_blows_up() {
+        let mut world = TestWorld::flat(64);
+        for (at, name) in [
+            ((0, 64, 0), "lava"),
+            ((4, 64, 0), "fire"),
+            ((8, 64, 0), "cactus"),
+            ((12, 64, 0), "air"),
+        ] {
+            let state = ferrite_data::blocks::default_state(name).unwrap();
+            world.blocks.insert(at, state);
+        }
+        let hits = |x: f64, name: &str| {
+            let mut store = EntityStore::default();
+            let boat = store.insert(new_vehicle(name, Vec3::new(x, 64.0, 0.5), 0.0).unwrap());
+            let events = tick_vehicles_full(&mut store, &world, &|_| false);
+            let hits: Vec<(f32, bool)> = events
+                .into_iter()
+                .filter_map(|event| match event {
+                    VehicleEvent::Hurt { damage, fire, .. } => Some((damage, fire)),
+                    _ => None,
+                })
+                .collect();
+            (hits, store.data(boat).unwrap().burning)
+        };
+        assert_eq!(hits(0.5, "minecraft:oak_boat"), (vec![(4.0, true)], 300));
+        assert_eq!(hits(4.5, "minecraft:minecart"), (vec![(1.0, true)], 160));
+        assert_eq!(hits(8.5, "minecraft:minecart"), (vec![(1.0, false)], 0));
+        assert_eq!(hits(12.5, "minecraft:minecart"), (vec![], 0));
+
+        let lands = |height: f64| {
+            let mut store = EntityStore::default();
+            store.insert(
+                new_minecart(
+                    "minecraft:tnt_minecart",
+                    Vec3::new(12.5, 64.0 + height, 0.5),
+                )
+                .unwrap(),
+            );
+            (0..80)
+                .flat_map(|_| tick_vehicles_full(&mut store, &world, &|_| false))
+                .find_map(|event| match event {
+                    VehicleEvent::TntExplode { speed_sqr, .. } => Some(speed_sqr),
+                    _ => None,
+                })
+        };
+        assert_eq!(lands(2.5), None);
+        let speed = lands(10.0).expect("ten blocks set it off");
+        assert!((speed - 1.0).abs() < 0.01, "{speed}");
+    }
+
+    #[test]
     fn a_vehicle_breaks_above_forty_damage_and_recovers_one_a_tick() {
         let world = TestWorld::flat(64);
         let mut store = EntityStore::default();
         let boat = store.insert(new_boat("oak_boat", Vec3::new(0.5, 64.0, 0.5), 0.0).unwrap());
         for _ in 0..4 {
-            assert_eq!(hurt(&mut store, boat, 1.0, false), VehicleHit::Shaken);
+            assert_eq!(
+                hurt(&mut store, boat, 1.0, false, false),
+                VehicleHit::Shaken
+            );
         }
         assert_eq!(damage_taken(store.data(boat).unwrap()), 40.0);
         tick_vehicles(&mut store, &world);
         assert_eq!(damage_taken(store.data(boat).unwrap()), 39.0);
-        assert_eq!(hurt(&mut store, boat, 1.0, false), VehicleHit::Destroyed);
-        assert_eq!(hurt(&mut store, boat, 0.1, true), VehicleHit::Discarded);
+        assert_eq!(
+            hurt(&mut store, boat, 1.0, false, false),
+            VehicleHit::Destroyed
+        );
+        assert_eq!(
+            hurt(&mut store, boat, 0.1, true, false),
+            VehicleHit::Discarded
+        );
         assert_eq!(
             drop_item("minecraft:spawner_minecart").unwrap().name(),
             Some("minecraft:minecart")

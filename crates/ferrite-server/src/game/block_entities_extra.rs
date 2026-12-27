@@ -584,8 +584,15 @@ mod tests {
         assert!(turn_lectern_page(&source, at, 9));
         assert_eq!(lectern_book(&source, at), Some((book.clone(), 2)));
         assert_eq!(lectern_signal(&source, at), 15);
-        assert_eq!(take_lectern_book(&source, at), Some(book));
+        assert_eq!(take_lectern_book(&source, at), Some(book.clone()));
         assert_eq!(lectern_book(&source, at), None);
+
+        // Breaking the lectern spills the book.
+        assert!(place_lectern_book(&source, at, lectern, &book).is_some());
+        assert_eq!(
+            super::super::block_container::take_all_contents(&source, at, u32::from(placed)),
+            vec![book]
+        );
 
         // 3. Decorated pot stores matching stack.
         let pot = ferrite_data::blocks::default_state("decorated_pot").unwrap();
