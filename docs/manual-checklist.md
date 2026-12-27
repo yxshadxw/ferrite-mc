@@ -57,3 +57,12 @@ Commit under test: ______  Client: 26.3  Date: ______
   "Free the End" advancement toast shows. A second trip skips the credits.
 - [ ] Re-summon the dragon with four crystals around the exit portal: beams, roars, spike crystals
   restored one by one, the dragon appears. Restart mid-sequence: it resumes.
+
+## codex/big-work — 26.3 protocol 777 (manual checks pending)
+
+- [ ] Join with a real client. Enable a folder pack and a ZIP defining the same function. Reverse priority, then reload and restart. Check overlay selection for 121.0 and a later minor version.
+- [ ] Corrupt the ZIP or overlay metadata and confirm the previous function remains callable after reload. Check server logs for the rejection.
+- [ ] With a Java plugin, register and unregister listeners, then verify cancellation, modified values and join/quit delivery in game.
+- [ ] Open Statistics after joining, sneaking and dying. Reopen after disconnect, server restart and dimension transfer. Compare the six custom counters and stats JSON to an official server using the same actions.
+- [ ] During a separate-process bot run, join at view 10, move across chunk boundaries and check tracking, dropped connections, chunk gaps and position corrections.
+- [ ] Remaining feature gaps require implementation before acceptance checks for custom registries and dimensions, scoreboard criteria, advanced block editors, resource packs and configuration reentry.
