@@ -31,7 +31,7 @@ const CATEGORIES: [(&str, &str); 9] = [
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(super) struct Counters {
-    values: [i32; 6],
+    values: [Option<i32>; 6],
     other: BTreeMap<String, BTreeMap<String, i32>>,
     read_failed: bool,
 }
@@ -47,7 +47,8 @@ fn path(player: &Path) -> PathBuf {
 }
 impl Counters {
     fn add(&mut self, index: usize) {
-        self.values[index] = self.values[index].saturating_add(1)
+        let value = &mut self.values[index];
+        *value = Some(value.unwrap_or_default().saturating_add(1));
     }
     pub(super) fn tick(&mut self, alive: bool, sneaking: bool) {
         self.add(1);
@@ -63,7 +64,7 @@ impl Counters {
         self.add(0)
     }
     pub(super) fn death(&mut self) {
-        self.values[3] = 0;
+        self.values[3] = Some(0);
         self.add(5)
     }
     pub(super) fn packet(&self) -> AwardStats {
@@ -73,7 +74,7 @@ impl Counters {
             .map(|(&(id, _), value)| StatEntry {
                 category: 8,
                 id,
-                value,
+                value: value.unwrap_or_default(),
             })
             .collect();
         for (category, (name, registry)) in CATEGORIES.into_iter().enumerate() {
@@ -117,7 +118,7 @@ impl Counters {
         };
         if let Some(custom) = result.other.get_mut("minecraft:custom") {
             for (value, (_, name)) in result.values.iter_mut().zip(TYPES) {
-                *value = custom.remove(name).unwrap_or_default()
+                *value = custom.remove(name);
             }
             if custom.is_empty() {
                 result.other.remove("minecraft:custom");
@@ -131,7 +132,7 @@ impl Counters {
         }
         let mut stats = self.other.clone();
         for ((_, name), value) in TYPES.into_iter().zip(self.values) {
-            if value != 0 {
+            if let Some(value) = value {
                 stats
                     .entry("minecraft:custom".into())
                     .or_default()
@@ -159,7 +160,16 @@ fn counters_survive_restart() {
     c.write(&player).unwrap();
     let loaded = Counters::load(&player);
     assert_eq!(loaded, c);
-    assert_eq!(loaded.values, [1, 1, 1, 0, 1, 1]);
+    assert_eq!(
+        loaded.values,
+        [Some(1), Some(1), Some(1), Some(0), Some(1), Some(1)]
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(path(&player)).unwrap()).unwrap();
+    assert_eq!(
+        saved["stats"]["minecraft:custom"]["minecraft:time_since_death"],
+        0
+    );
     assert_eq!(loaded.packet().0[5].id, 32);
     fs::write(path(&player), "{").unwrap();
     Counters::load(&player).write(&player).unwrap();
