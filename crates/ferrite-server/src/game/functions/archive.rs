@@ -212,3 +212,35 @@ fn filter_applies_only_to_lower_priority_packs() {
     assert!(store.get("test:ab").is_some());
     assert_eq!(store.get("test:c").unwrap().lines, ["say upper"]);
 }
+
+#[test]
+fn malformed_resource_preserves_live_generation() {
+    use super::super::commands::{GameState, dispatcher};
+    use std::sync::{Arc, Mutex};
+
+    let world = tempfile::tempdir().unwrap();
+    let data = world.path().join("datapacks/test/data/test");
+    let functions = data.join("function");
+    let predicates = data.join("predicate");
+    std::fs::create_dir_all(&functions).unwrap();
+    std::fs::create_dir_all(&predicates).unwrap();
+    std::fs::write(functions.join("old.mcfunction"), "say old").unwrap();
+    let state = Arc::new(Mutex::new(GameState::default()));
+    let dispatcher = dispatcher();
+    super::reload(Some(world.path()), &state, &dispatcher);
+    let previous = Arc::clone(&state.lock().unwrap().functions);
+    assert!(previous.get("test:old").is_some());
+
+    std::fs::remove_file(functions.join("old.mcfunction")).unwrap();
+    std::fs::write(functions.join("new.mcfunction"), "say new").unwrap();
+    let invalid = predicates.join("bad.json");
+    std::fs::write(&invalid, "{").unwrap();
+    super::reload(Some(world.path()), &state, &dispatcher);
+    assert!(Arc::ptr_eq(&state.lock().unwrap().functions, &previous));
+
+    std::fs::remove_file(invalid).unwrap();
+    super::reload(Some(world.path()), &state, &dispatcher);
+    let current = Arc::clone(&state.lock().unwrap().functions);
+    assert!(current.get("test:new").is_some());
+    assert!(current.get("test:old").is_none());
+}

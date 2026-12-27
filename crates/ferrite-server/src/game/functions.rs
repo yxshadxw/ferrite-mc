@@ -271,14 +271,17 @@ impl FunctionStore {
 
     /// Drops the functions with a line `source` cannot run, and the tags that needed them.
     pub fn verify(&mut self, tree: &CommandDispatcher<Source>, source: &Source) {
+        let mut invalid = false;
         self.functions
             .retain(|id, function| match function.check(tree, source) {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::error!(%error, function = %id, "Failed to load function");
+                    invalid = true;
                     false
                 }
             });
+        self.pack_failed |= invalid;
         self.resolve_tags();
     }
 
@@ -327,9 +330,10 @@ impl FunctionStore {
                 Ok(()) => {
                     tags.insert(id.clone(), out);
                 }
-                Err(missing) => tracing::error!(
-                    "Couldn't load tag {id} as it is missing following references: {missing}"
-                ),
+                Err(missing) => {
+                    self.pack_failed = true;
+                    tracing::error!("Couldn't load tag {id}: missing reference {missing}");
+                }
             }
         }
         self.tags = tags;
@@ -402,6 +406,7 @@ impl FunctionStore {
                     Err(error) => {
                         tracing::error!(%error, function = %id, "Failed to load function");
                         self.functions.remove(&id);
+                        self.pack_failed = true;
                     }
                 }
             }
@@ -413,27 +418,26 @@ impl FunctionStore {
                     .map(std::sync::Arc::new);
                 if let Err(reason) = &loaded {
                     tracing::warn!(%reason, modifier = %id, "item modifier cannot be used");
+                    self.pack_failed = true;
                 }
                 self.item_modifiers.insert(id, loaded);
             }
-            for (relative, path) in files_in(&namespace.join("test_instance"), "json") {
-                if let Ok(text) = std::fs::read_to_string(&path)
-                    && let Ok(value) = serde_json::from_str(&text)
-                {
-                    self.test_instances
-                        .insert(format!("{name}:{relative}"), value);
-                }
-            }
-            for (relative, path) in files_in(&namespace.join("predicate"), "json") {
-                match std::fs::read_to_string(&path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-                {
-                    Ok(value) => {
-                        self.predicates.insert(format!("{name}:{relative}"), value);
-                    }
-                    Err(reason) => {
-                        tracing::warn!(%reason, path = %path.display(), "predicate cannot be read");
+            for (kind, target) in [
+                ("test_instance", &mut self.test_instances),
+                ("predicate", &mut self.predicates),
+            ] {
+                for (relative, path) in files_in(&namespace.join(kind), "json") {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+                    {
+                        Ok(value) => {
+                            target.insert(format!("{name}:{relative}"), value);
+                        }
+                        Err(reason) => {
+                            self.pack_failed = true;
+                            tracing::warn!(%reason, resource = kind, path = %path.display(), "cannot read pack resource");
+                        }
                     }
                 }
             }
@@ -445,13 +449,18 @@ impl FunctionStore {
 
     fn load_tag(&mut self, id: &str, path: &Path) {
         let Ok(text) = std::fs::read_to_string(path) else {
+            self.pack_failed = true;
+            tracing::warn!(path = %path.display(), "cannot read function tag");
             return;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            self.pack_failed = true;
             tracing::warn!(path = %path.display(), "invalid function tag");
             return;
         };
         let Some(values) = value.get("values").and_then(serde_json::Value::as_array) else {
+            self.pack_failed = true;
+            tracing::warn!(path = %path.display(), "function tag has no values array");
             return;
         };
         let replace = value
@@ -481,6 +490,9 @@ impl FunctionStore {
                     },
                     required,
                 });
+            } else {
+                self.pack_failed = true;
+                tracing::warn!(path = %path.display(), "invalid function tag entry");
             }
         }
     }
@@ -795,6 +807,7 @@ pub fn reload(
 ) {
     let store = load_verified(world, state, tree);
     if store.pack_failed {
+        tracing::warn!("data pack validation failed; keeping the live function store");
         return;
     }
     state.lock().unwrap().functions = Arc::new(store);
