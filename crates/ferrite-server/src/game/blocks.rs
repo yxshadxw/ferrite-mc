@@ -482,6 +482,13 @@ pub(super) fn can_waterlog(state: u16) -> bool {
             && property(state, "type") == Some("double"))
 }
 
+/// `BlockState.canBeReplaced(Fluid)`: whether a fluid washes the block away.
+pub(super) fn washes_away(state: u16) -> bool {
+    let props = ferrite_data::block_props::get(state);
+    (props.replaceable || !props.blocks_motion)
+        && !matches!(name(state).map(short), Some("end_portal" | "end_gateway"))
+}
+
 /// Whether `state` is a waterlogged block holding source water.
 fn is_waterlogged_source(state: u16) -> bool {
     let fluid = ferrite_fluid::fluid_state(u32::from(state));

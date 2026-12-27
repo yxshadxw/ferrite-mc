@@ -350,6 +350,43 @@ pub fn push(
     if items.iter().all(ItemStack::is_empty) {
         return None;
     }
+    push_towards(source, [x, y, z], offset, items)
+}
+
+/// `HopperBlockEntity.addItem` for a dropper or crafter at `pos`: one item of the first stack goes
+/// into the container in front. `None` without a container there (`getContainerAt`), else whether
+/// the container took it.
+pub fn give(
+    source: &AnvilChunkSource,
+    entities: &EntityStore,
+    pos: [i32; 3],
+    offset: [i32; 3],
+    items: &mut [ItemStack],
+    rng: &mut Rng,
+) -> Option<bool> {
+    let target = std::array::from_fn(|axis| pos[axis] + offset[axis]);
+    let name = name_at(source, target)?;
+    if name == "minecraft:composter" {
+        // `ComposterBlock.InputContainer` only opens to the top; what it does to the block is
+        // the hopper's code path.
+        return Some(false);
+    }
+    if block_container::inventory_slots(name).is_some() {
+        return Some(push_towards(source, pos, offset, items).is_some());
+    }
+    let (id, size) = pick_entity_container(entities, centre(pos, offset), rng)?;
+    Some(super::entity_chest::with(id, size, |into| {
+        move_one(items, into)
+    }))
+}
+
+/// [`push`] towards `offset`.
+fn push_towards(
+    source: &AnvilChunkSource,
+    [x, y, z]: [i32; 3],
+    offset: [i32; 3],
+    items: &mut [ItemStack],
+) -> Option<[i32; 3]> {
     let target = [x + offset[0], y + offset[1], z + offset[2]];
     let name = name_at(source, target)?;
     let size = block_container::inventory_slots(name)?;
@@ -1342,7 +1379,6 @@ mod tests {
             &crate::game::dispenser::DispenserData {
                 items: vec![ItemStack::empty(); 9],
                 disabled: 1,
-                owner: None,
             },
         );
         source

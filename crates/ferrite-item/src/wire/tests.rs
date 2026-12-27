@@ -1133,3 +1133,47 @@ fn a_creative_stack_has_length_prefixed_components() {
         ItemStack::decode_untrusted_prefix(&[1, 1, 1, 0, ids::DAMAGE as u8, 3, 1, 0, 0]).is_err()
     );
 }
+
+/// Loaded crossbows, projectiles that cost nothing and items with entity data keep a typed value
+/// on both sides of the connection.
+#[test]
+fn projectile_and_entity_data_components_round_trip() {
+    let mut arrow = ItemStack::from_name("minecraft:spectral_arrow").unwrap();
+    arrow.components.insert(
+        ids::INTANGIBLE_PROJECTILE,
+        Component::Opaque(Tag::Compound(Compound::new())),
+    );
+    let mut crossbow = ItemStack::from_name("minecraft:crossbow").unwrap();
+    crossbow.components.insert(
+        ids::CHARGED_PROJECTILES,
+        Component::Opaque(Tag::List(ferrite_nbt::List::Compound(vec![
+            arrow.to_nbt().unwrap(),
+        ]))),
+    );
+    let mut egg = ItemStack::from_name("minecraft:pig_spawn_egg").unwrap();
+    let mut data = Compound::new();
+    data.insert("Silent".into(), Tag::Byte(1));
+    data.insert("id".into(), Tag::String("minecraft:pig".into()));
+    egg.components
+        .insert(ids::ENTITY_DATA, Component::Opaque(Tag::Compound(data)));
+    for stack in [arrow, crossbow, egg] {
+        let wire = stack.encode_network().unwrap();
+        assert_eq!(ItemStack::decode_network(&wire).unwrap(), stack);
+    }
+}
+
+/// One unknown component must not take the whole connection down.
+#[cfg(feature = "protocol")]
+#[test]
+fn a_component_without_a_network_form_is_left_out() {
+    use ferrite_protocol::Encode;
+    let plain = ItemStack::from_name("minecraft:stick").unwrap();
+    let mut odd = plain.clone();
+    odd.components.insert(
+        ids::KINETIC_WEAPON,
+        Component::Opaque(Tag::Compound(Compound::new())),
+    );
+    let mut wire = Vec::new();
+    odd.encode(&mut wire);
+    assert_eq!(wire, plain.encode_network().unwrap());
+}

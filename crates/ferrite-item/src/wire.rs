@@ -241,6 +241,18 @@ impl ItemStack {
         write_patch(added, removed, out)
     }
 
+    /// The stack as a client can see it: without the components that have no network form.
+    #[cfg(feature = "protocol")]
+    fn without_unsendable(&self) -> Self {
+        let mut known = self.clone();
+        for (id, component) in self.components.added() {
+            if encode_component_for(id, component).is_err() {
+                known.components.unset(id);
+            }
+        }
+        known
+    }
+
     /// Appends the form a client sends from the creative inventory: a network slot whose added
     /// component values each carry their byte length.
     pub fn encode_untrusted_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -464,6 +476,33 @@ fn decode_typed(id: u16, payload: &[u8]) -> Option<Component> {
             } else {
                 return None;
             }
+        }
+        // Components without a payload, whose save form is an empty compound.
+        ids::INTANGIBLE_PROJECTILE | ids::CREATIVE_SLOT_LOCK => {
+            Component::Opaque(Tag::Compound(Default::default()))
+        }
+        ids::CHARGED_PROJECTILES => {
+            let count = usize::try_from(reader.varint().ok()?).ok()?;
+            if count > MAX_LIST {
+                return None;
+            }
+            let mut stacks = Vec::new();
+            for _ in 0..count {
+                stacks.push(decode_template(&mut reader).ok()?.to_nbt().ok()?);
+            }
+            Component::Opaque(Tag::List(ferrite_nbt::List::Compound(stacks)))
+        }
+        ids::ENTITY_DATA | ids::BLOCK_ENTITY_DATA => {
+            let kind = u16::try_from(reader.varint().ok()?).ok()?;
+            let name = registry_ids::typed_data_name(id == ids::BLOCK_ENTITY_DATA, kind)?;
+            let Tag::Compound(mut data) = reader.nbt_tag().ok()? else {
+                return None;
+            };
+            if data.contains_key("id") {
+                return None;
+            }
+            data.insert("id".into(), Tag::String(name.to_owned()));
+            Component::Opaque(Tag::Compound(data))
         }
         ids::ENCHANTMENT_GLINT_OVERRIDE => Component::EnchantmentGlintOverride(reader.bool().ok()?),
         ids::ENCHANTMENTS => Component::Enchantments(decode_enchantments(&mut reader)?),
@@ -1178,6 +1217,40 @@ fn encode_component_for(id: u16, component: &Component) -> Result<Vec<u8>, WireE
             ) =>
         {
             out.extend_from_slice(&nbt_bytes(tag)?);
+        }
+        Component::Opaque(_)
+            if matches!(id, ids::INTANGIBLE_PROJECTILE | ids::CREATIVE_SLOT_LOCK) => {}
+        Component::Opaque(tag) if id == ids::CHARGED_PROJECTILES => {
+            use ferrite_nbt::List;
+            let stacks = match tag {
+                Tag::List(List::Compound(stacks)) => stacks.as_slice(),
+                Tag::List(List::End) => &[],
+                _ => return Err(WireError::NotRepresentable("charged_projectiles")),
+            };
+            check_len(stacks.len(), MAX_LIST)?;
+            write_count(stacks.len(), &mut out)?;
+            for stack in stacks {
+                ItemStack::from_nbt(stack)
+                    .map_err(|_| WireError::NotRepresentable("charged_projectiles"))?
+                    .encode_template_into(&mut out)?;
+            }
+        }
+        Component::Opaque(tag) if matches!(id, ids::ENTITY_DATA | ids::BLOCK_ENTITY_DATA) => {
+            // `TypedEntityData`: the type goes first, and out of the data.
+            let Tag::Compound(data) = tag else {
+                return Err(WireError::NotRepresentable("entity_data"));
+            };
+            let kind = match data.get("id") {
+                Some(Tag::String(name)) => {
+                    registry_ids::typed_data_id(id == ids::BLOCK_ENTITY_DATA, name)
+                }
+                _ => None,
+            };
+            let kind = kind.ok_or(WireError::NotRepresentable("entity_data"))?;
+            write_varint(i32::from(kind), &mut out);
+            let mut data = data.clone();
+            data.remove("id");
+            out.extend_from_slice(&nbt_bytes(&Tag::Compound(data))?);
         }
         Component::Opaque(_) => return Err(WireError::NotRepresentable(component.kind())),
         Component::Raw(bytes) => out.extend_from_slice(bytes),
@@ -2020,6 +2093,28 @@ pub mod registry_ids {
     pub fn mob_effect_name(id: u16) -> Option<&'static str> {
         MOB_EFFECT_NAMES.get(usize::from(id)).copied()
     }
+
+    /// Protocol id of an entity type, or with `block` of a block entity type.
+    pub(super) fn typed_data_id(block: bool, name: &str) -> Option<u16> {
+        lookup(
+            if block {
+                BLOCK_ENTITY_TYPES
+            } else {
+                ENTITY_TYPES
+            },
+            name,
+        )
+    }
+
+    /// The type name of [`typed_data_id`].
+    pub(super) fn typed_data_name(block: bool, id: u16) -> Option<&'static str> {
+        let names = if block {
+            BLOCK_ENTITY_TYPE_NAMES
+        } else {
+            ENTITY_TYPE_NAMES
+        };
+        names.get(usize::from(id)).copied()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2438,18 +2533,35 @@ fn nbt_bytes(tag: &Tag) -> Result<Vec<u8>, WireError> {
 ///
 /// The protocol crate cannot depend on this one (packets may hold item stacks, not the other
 /// way around), so the impls live here behind the `protocol` feature. `Encode` is infallible by
-/// design; it panics when the stack holds a component that has no network form (an
-/// [`Component::Opaque`] loaded from the save format, or an unresolvable registry name).
+/// design; a component that has no network form (an [`Component::Opaque`] loaded from the save
+/// format, or an unresolvable registry name) is left out of what the client sees.
 #[cfg(feature = "protocol")]
 mod protocol_impl {
     use ferrite_protocol::{Decode, DecodeError, Encode};
 
     use crate::{HashedSlot, ItemStack};
 
+    /// Encodes `stack`, without the components that cannot be sent if there are any.
+    fn encode_known(
+        stack: &ItemStack,
+        out: &mut Vec<u8>,
+        encode: impl Fn(&ItemStack, &mut Vec<u8>) -> Result<(), super::WireError>,
+    ) {
+        let start = out.len();
+        if encode(stack, out).is_ok() {
+            return;
+        }
+        out.truncate(start);
+        if encode(&stack.without_unsendable(), out).is_err() {
+            out.truncate(start);
+            // An empty stack.
+            out.push(0);
+        }
+    }
+
     impl Encode for ItemStack {
         fn encode(&self, out: &mut Vec<u8>) {
-            self.encode_network_into(out)
-                .expect("item stack cannot be encoded to the network form");
+            encode_known(self, out, ItemStack::encode_network_into);
         }
     }
 
@@ -2464,8 +2576,7 @@ mod protocol_impl {
 
     impl ferrite_protocol::packets::play::UntrustedItem for ItemStack {
         fn encode_untrusted(&self, out: &mut Vec<u8>) {
-            self.encode_untrusted_into(out)
-                .expect("item stack cannot be encoded to the network form");
+            encode_known(self, out, ItemStack::encode_untrusted_into);
         }
         fn decode_untrusted(buf: &mut &[u8]) -> Result<Self, DecodeError> {
             let (stack, consumed) = ItemStack::decode_untrusted_prefix(buf)

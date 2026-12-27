@@ -3376,10 +3376,9 @@ async fn run(
                   },
                   Signal::Transfer{to,player}=>{let world=player.world_id;worlds.add_chunk_world(world,to);let id=player.uuid;worlds.schedule_at_world_chunk(world,to,move |r|{r.players.insert(id,*player);});},
                   Signal::EntityTransfer{world_id,to,entity}=>hand_off(worlds.scheduler_world(world_id), to, entity),
-                  Signal::Summon{world_id,chunk,kind,pos}=>{
+                  Signal::Summon{world_id,chunk,kind,pos,egg,operator}=>{
                     if worlds.scheduler_world(world_id).owner(chunk).is_some(){
-                      let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
-                      worlds.schedule_at_world_chunk(world_id,chunk,move |region|{region.spawn_from_egg(kind,pos,hard);});
+                      worlds.schedule_at_world_chunk(world_id,chunk,move |region|{region.spawn_from_egg(kind,pos,&egg,operator);});
                     }
                   },
                   Signal::GrowSapling{world,dimension,origin,saplings,feature,context}=>{

@@ -755,6 +755,22 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
         if let Some(owner) = arrow.owner {
             c.insert("owner".into(), Tag::IntArray(uuid_words(owner)));
         }
+        if !arrow.by_speed {
+            c.insert("FlatDamage".into(), Tag::Byte(1));
+        }
+        if let Some(item) = data.thrown_potion.as_ref().and_then(|s| s.to_nbt().ok()) {
+            // `AbstractArrow` saves the arrow it gives back, `ThrowableItemProjectile` its item.
+            let arrow = matches!(
+                ferrite_entity::arrow::kind_of(data),
+                Some(
+                    ferrite_entity::arrow::Kind::Arrow | ferrite_entity::arrow::Kind::SpectralArrow
+                )
+            );
+            c.insert(
+                if arrow { "item" } else { "Item" }.into(),
+                Tag::Compound(item),
+            );
+        }
         if let Some(effect) = arrow.effect {
             let mut eff = Compound::new();
             eff.insert("id".into(), Tag::Int(effect.effect));
@@ -1403,6 +1419,7 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         });
     }
 
+    let mut arrow_item = None;
     if c.contains_key("damage") || ferrite_entity::arrow::kind_of(&data).is_some() {
         let default_damage = match ferrite_entity::arrow::kind_of(&data) {
             Some(ferrite_entity::arrow::Kind::Trident) => ferrite_entity::arrow::TRIDENT_DAMAGE,
@@ -1431,7 +1448,20 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             flame: boolean(c, "flame"),
             punch: int(c, "punch").unwrap_or(0).max(0),
             pierce_level: int(c, "PierceLevel").unwrap_or(0).max(0),
+            by_speed: !boolean(c, "FlatDamage")
+                && matches!(
+                    ferrite_entity::arrow::kind_of(&data),
+                    Some(
+                        ferrite_entity::arrow::Kind::Arrow
+                            | ferrite_entity::arrow::Kind::SpectralArrow
+                    )
+                ),
         });
+        if let Some(Tag::Compound(item)) = c.get("item").or_else(|| c.get("Item")) {
+            arrow_item = ferrite_item::ItemStack::from_nbt(item)
+                .ok()
+                .filter(|stack| !stack.is_empty());
+        }
     }
 
     let resolved_mob_kind = match c.get("MobKind") {
@@ -2000,13 +2030,70 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             _ => {}
         }
     }
-    data.metadata.clear_dirty();
-    Some(EntityRecord {
+    let mut record = EntityRecord {
         pos,
         vel,
         flags,
         data,
-    })
+    };
+    if let Some(item) = arrow_item {
+        ferrite_entity::arrow::set_pickup_item(&mut record, &item);
+    }
+    record.data.metadata.clear_dirty();
+    Some(record)
+}
+
+/// `EntityTypes.OP_ONLY_CUSTOM_DATA`: entities whose `minecraft:entity_data` only an operator's
+/// own item may set.
+const OP_ONLY_CUSTOM_DATA: [&str; 3] = [
+    "minecraft:falling_block",
+    "minecraft:command_block_minecart",
+    "minecraft:spawner_minecart",
+];
+
+/// `EntityType.createDefaultStackConfig`: a new entity takes the name of the item it was placed
+/// with and the NBT in the item's `minecraft:entity_data`, if that is for its type.
+pub(super) fn apply_item_data(
+    mut record: EntityRecord,
+    stack: &ferrite_item::ItemStack,
+    operator: bool,
+) -> EntityRecord {
+    use ferrite_item::{Component, component_ids as ids};
+    match stack.components.get(ids::CUSTOM_NAME) {
+        Some(Component::CustomName(text)) => record.data.custom_name = Some(text.to_plain_text()),
+        Some(Component::Opaque(Tag::String(name))) => record.data.custom_name = Some(name.clone()),
+        _ => {}
+    }
+    let Some(Ok(Tag::Compound(extra))) = stack
+        .components
+        .get(ids::ENTITY_DATA)
+        .map(|component| component.to_nbt())
+    else {
+        return record;
+    };
+    let key = ferrite_data::entity_props::get(record.data.kind).key;
+    let of_type = matches!(extra.get("id"), Some(Tag::String(id))
+        if id.strip_prefix("minecraft:").unwrap_or(id) == key.strip_prefix("minecraft:").unwrap_or(key));
+    if !of_type || (OP_ONLY_CUSTOM_DATA.contains(&key) && !operator) {
+        return record;
+    }
+    let Some(mut saved) = entity_to_nbt(&record) else {
+        return record;
+    };
+    merge_compound(&mut saved, &extra);
+    saved.insert("UUID".into(), Tag::IntArray(uuid_words(record.data.uuid)));
+    entity_from_nbt(&saved).unwrap_or(record)
+}
+
+/// `CompoundTag.merge`: nested compounds are merged, everything else is replaced.
+fn merge_compound(into: &mut Compound, from: &Compound) {
+    for (key, value) in from.iter() {
+        if let (Some(Tag::Compound(inner)), Tag::Compound(value)) = (into.get_mut(key), value) {
+            merge_compound(inner, value);
+        } else {
+            into.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 #[cfg(test)]

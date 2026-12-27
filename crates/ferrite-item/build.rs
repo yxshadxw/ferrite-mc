@@ -81,6 +81,8 @@ fn gen_wire_registries(registry: &serde_json::Value, enchantment_dir: &Path) -> 
     let blocks = registry_entries(registry, "minecraft:block");
     let potions = registry_entries(registry, "minecraft:potion");
     let effects = registry_entries(registry, "minecraft:mob_effect");
+    let entity_types = registry_entries(registry, "minecraft:entity_type");
+    let block_entities = registry_entries(registry, "minecraft:block_entity_type");
     let mut enchantments: Vec<String> = fs::read_dir(enchantment_dir)
         .unwrap_or_else(|error| panic!("failed to list {}: {error}", enchantment_dir.display()))
         .map(|entry| entry.expect("the directory is readable").file_name())
@@ -103,6 +105,8 @@ fn gen_wire_registries(registry: &serde_json::Value, enchantment_dir: &Path) -> 
         ("BLOCKS", &blocks),
         ("POTIONS", &potions),
         ("MOB_EFFECTS", &effects),
+        ("ENTITY_TYPES", &entity_types),
+        ("BLOCK_ENTITY_TYPES", &block_entities),
     ] {
         writeln!(
             out,

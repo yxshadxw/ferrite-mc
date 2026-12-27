@@ -37,6 +37,8 @@ pub struct Containers {
     pub launched: Vec<(ferrite_entity::arrow::Kind, Option<ItemStack>)>,
     /// Inventory slots of fishing rods the player used this tick: the region casts or reels.
     pub fishing: Vec<usize>,
+    /// Inventory slots of loaded crossbows the player shot this tick.
+    pub shots: Vec<usize>,
     /// Plugin shoulder changes (`Player#setShoulderEntity*`, `release*ShoulderEntity`) the region applies this tick.
     pub shoulders: Vec<(
         ferrite_entity::shoulder::ShoulderSide,
@@ -49,13 +51,13 @@ pub struct Containers {
     /// Items that pop out of a used block (`Block.popResource`).
     pub popped: Vec<([i32; 3], ItemStack)>,
     /// Boats and minecarts the player placed: kind, position, yaw.
-    pub vehicles: Vec<(String, [f64; 3], f32)>,
+    pub vehicles: Vec<(String, [f64; 3], f32, ItemStack)>,
     /// Jukeboxes that started to play, with the length of the song in ticks.
     pub songs: Vec<([i32; 3], u32)>,
     /// Blocks the player used bone meal on: the region broadcasts the growth particles.
     pub bone_meal_used: Vec<[i32; 3]>,
     /// Item frames and armor stands this player just placed: kind, position, clicked face, yaw.
-    pub placed_entities: Vec<(&'static str, [f64; 3], i32, f32)>,
+    pub placed_entities: Vec<(&'static str, [f64; 3], i32, f32, ItemStack)>,
     /// Diameter of a random teleport a consumed item asked for (chorus fruit).
     pub random_teleport: Option<f64>,
     /// Stage-1 saplings bone meal grew: the region asks the worldgen host for the tree.
@@ -168,6 +170,7 @@ impl Default for Containers {
             tied: Vec::new(),
             shoulders: Vec::new(),
             fishing: Vec::new(),
+            shots: Vec::new(),
             open_at: None,
             spilled: Vec::new(),
             popped: Vec::new(),
@@ -336,7 +339,6 @@ fn store_crafter(source: &AnvilChunkSource, at: [i32; 3], menu: &Menu) {
     let data = dispenser::DispenserData {
         items: menu.grid().to_vec(),
         disabled: menu.crafter_disabled_mask(),
-        owner: None,
     };
     dispenser::store(source, at, dispenser::Kind::Crafter, &data);
 }
@@ -1177,7 +1179,6 @@ impl Player {
             let data = dispenser::DispenserData {
                 items: menu.grid().to_vec(),
                 disabled: menu.crafter_disabled_mask(),
-                owner: None,
             };
             dispenser::store(source, pos, dispenser::Kind::Crafter, &data);
         }
@@ -1253,7 +1254,6 @@ impl Player {
             let data = dispenser::DispenserData {
                 items: menu.grid().to_vec(),
                 disabled: menu.crafter_disabled_mask(),
-                owner: None,
             };
             dispenser::store(source, *pos, dispenser::Kind::Crafter, &data);
         }

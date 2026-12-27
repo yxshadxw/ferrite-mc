@@ -236,6 +236,12 @@ const NEIGHBOURS: [[i32; 3]; 6] = [
     [0, 0, 1],
 ];
 
+/// `FireBlock.canBurn`: a waterlogged block does not.
+fn can_burn(state: u16) -> bool {
+    flammable(state).is_some()
+        && !blocks::state(state).is_some_and(|(_, props)| props.contains(&("waterlogged", "true")))
+}
+
 fn neighbour_fire_or_fuel(world: &impl FireWorld, pos: [i32; 3]) -> bool {
     NEIGHBOURS.iter().any(|offset| {
         let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
@@ -258,13 +264,20 @@ pub fn can_survive(world: &impl FireWorld, pos: [i32; 3], state: u16) -> bool {
         || neighbour_fire_or_fuel(world, pos)
 }
 
-/// Vanilla `BaseFireBlock.canBePlacedAt`: the target is air (or replaceable) over a support.
+/// Vanilla `BaseFireBlock.canBePlacedAt`: an empty block where the fire would survive: over a
+/// sturdy or soul block, or beside something that burns.
 pub fn can_be_placed_at(world: &impl FireWorld, pos: [i32; 3]) -> bool {
     let Some(state) = world.block(pos[0], pos[1], pos[2]) else {
         return false;
     };
-    let props = block_props::get(state);
-    (props.is_air || props.replaceable) && (solid_below(world, pos) || soul_base(world, pos))
+    block_props::get(state).is_air
+        && (soul_base(world, pos)
+            || solid_below(world, pos)
+            || NEIGHBOURS.iter().any(|offset| {
+                world
+                    .block(pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2])
+                    .is_some_and(can_burn)
+            }))
 }
 
 /// Vanilla `BaseFireBlock.getState` / `SoulFireBlock`: soul fire on soul sand or soul soil.
@@ -697,9 +710,10 @@ mod tests {
     fn soul_fire_needs_soul_soil_and_fire_needs_support() {
         let mut grid = Grid::new();
         grid.set([0, 63, 0], state("soul_soil"));
-        grid.set([0, 64, 0], state("soul_fire"));
-        assert!(can_survive(&grid, [0, 64, 0], state("soul_fire")));
         assert_eq!(placement_state(&grid, [0, 64, 0]), Some(state("soul_fire")));
+        grid.set([0, 64, 0], state("soul_fire"));
+        assert_eq!(placement_state(&grid, [0, 64, 0]), None, "not empty");
+        assert!(can_survive(&grid, [0, 64, 0], state("soul_fire")));
         grid.set([0, 63, 0], state("stone"));
         assert!(!can_survive(&grid, [0, 64, 0], state("soul_fire")));
         grid.set([0, 64, 0], state("fire"));
@@ -709,6 +723,10 @@ mod tests {
         // Fire beside planks survives even without a floor.
         grid.set([1, 64, 0], state("oak_planks"));
         assert!(can_survive(&grid, [0, 64, 0], state("fire")));
+        grid.set([0, 64, 0], state("air"));
+        assert_eq!(placement_state(&grid, [0, 64, 0]), Some(state("fire")));
+        grid.set([1, 64, 0], state("stone"));
+        assert_eq!(placement_state(&grid, [0, 64, 0]), None, "nothing burns");
     }
 
     #[test]

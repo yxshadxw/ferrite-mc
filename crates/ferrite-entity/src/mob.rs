@@ -499,6 +499,11 @@ impl MobKind {
         )
     }
 
+    /// `EntityType.isAllowedInPeaceful`: the types built with `notInPeaceful()` are not.
+    pub fn allowed_in_peaceful(self) -> bool {
+        !self.is_hostile() || matches!(self, Self::Piglin | Self::Shulker | Self::SulfurCube)
+    }
+
     /// Whether this kind hunts players (vanilla `Monster`/`Enemy`).
     pub fn is_hostile(self) -> bool {
         matches!(
@@ -3510,7 +3515,7 @@ pub fn check_despawn(
     }
     if peaceful {
         // `Mob.shouldDespawnInPeaceful` is overridden only by monsters.
-        return mob.kind.is_hostile() && remove(store, key);
+        return !mob.kind.allowed_in_peaceful() && remove(store, key);
     }
     // `Mob.checkDespawn` stops at `isPersistenceRequired`: name tags, leashes and the flag.
     if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
@@ -3558,7 +3563,7 @@ pub fn check_despawn_with_nearest_sqr(
         return false;
     }
     if peaceful {
-        return mob.kind.is_hostile() && remove(store, key);
+        return !mob.kind.allowed_in_peaceful() && remove(store, key);
     }
     if !mob.despawns || mob.persistent || data.custom_name.is_some() || mob.leash.is_some() {
         return false;

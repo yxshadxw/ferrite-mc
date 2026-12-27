@@ -244,6 +244,25 @@ pub fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
     Vec3::new(-sy * cp, -sp, cy * cp)
 }
 
+/// [`look_vector`] turned by `angle` degrees about the player's own up axis, as a multishot
+/// crossbow spreads its projectiles.
+pub fn spread_vector(yaw: f32, pitch: f32, angle: f32) -> Vec3 {
+    let view = look_vector(yaw, pitch);
+    let up = look_vector(yaw, pitch - 90.0);
+    let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+    // Rodrigues' rotation of a vector at right angles to its axis.
+    let side = Vec3::new(
+        up.y * view.z - up.z * view.y,
+        up.z * view.x - up.x * view.z,
+        up.x * view.y - up.y * view.x,
+    );
+    Vec3::new(
+        view.x * cos + side.x * sin,
+        view.y * cos + side.y * sin,
+        view.z * cos + side.z * sin,
+    )
+}
+
 /// The eye position of a player standing at `feet`.
 pub fn eye_position(feet: Vec3) -> Vec3 {
     Vec3::new(feet.x, feet.y + 1.62, feet.z)

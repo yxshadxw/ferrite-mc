@@ -63,6 +63,119 @@ pub struct ArrowState {
     pub punch: i32,
     /// `minecraft:piercing` crossbow enchantment level: remaining mobs the arrow can pierce through.
     pub pierce_level: i32,
+    /// `damage` is `AbstractArrow.baseDamage`: the hit is that times the arrow's speed.
+    pub by_speed: bool,
+}
+
+impl ArrowState {
+    /// `AbstractArrow.onHitEntity`: `ceil(speed * baseDamage)`, and a critical arrow adds up to
+    /// half of it again.
+    fn hit_damage(&self, speed: f64, entity: i32) -> f32 {
+        if !self.by_speed {
+            return self.damage;
+        }
+        // `f32` base damage such as 2.5 is exact; the speed is a `float` in vanilla too.
+        let mut damage = (f64::from(speed as f32) * f64::from(self.damage))
+            .clamp(0.0, 2_147_483_647.0)
+            .ceil();
+        if self.critical {
+            let seed = (entity as u64) << 32 | u64::from(self.age);
+            let bonus =
+                Rng::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)).next_int(damage as i32 / 2 + 2);
+            damage += f64::from(bonus);
+        }
+        damage as f32
+    }
+}
+
+/// What a tipped arrow item does to whoever it hits: its potion contents, shortened by
+/// `minecraft:potion_duration_scale` (`Arrow.doPostHurtEffects`).
+pub fn tipped_effects(stack: &ferrite_item::ItemStack) -> Vec<crate::effect::MobEffectInstance> {
+    let Some(ferrite_item::Component::PotionContents(contents)) =
+        stack.effective_component(ferrite_item::component_ids::POTION_CONTENTS)
+    else {
+        return Vec::new();
+    };
+    let scale = match stack
+        .effective_component(ferrite_item::component_ids::POTION_DURATION_SCALE)
+        .and_then(|component| component.to_nbt().ok())
+    {
+        Some(ferrite_nbt::Tag::Float(scale)) => scale,
+        Some(ferrite_nbt::Tag::Double(scale)) => scale as f32,
+        _ => 1.0,
+    };
+    crate::potion::effects_from_component(&contents)
+        .into_iter()
+        .map(|mut effect| {
+            // `MobEffectInstance.withScaledDuration`; an endless effect (-1) stays endless.
+            if effect.duration != -1 {
+                effect.duration = ((effect.duration as f32 * scale).floor() as i32).max(1);
+            }
+            effect
+        })
+        .collect()
+}
+
+/// Puts the arrow item on a flying arrow (`AbstractArrow.setPickupItemStack`): what is picked up
+/// again, the effects of a tipped one and its colour (`Arrow.updateColor`).
+pub fn set_pickup_item(record: &mut EntityRecord, stack: &ferrite_item::ItemStack) {
+    record.data.thrown_potion = Some(stack.copy_with_count(1));
+    if record.data.kind != arrow_type() {
+        return;
+    }
+    let color = match stack.effective_component(ferrite_item::component_ids::POTION_CONTENTS) {
+        Some(ferrite_item::Component::PotionContents(contents)) => {
+            contents.custom_color.unwrap_or_else(|| {
+                let effects = crate::potion::effects_from_component(&contents);
+                crate::potion::PotionCloud::blended_color(&effects)
+                    .unwrap_or(crate::potion::PotionCloud::DEFAULT_COLOR)
+                    | 0xFF00_0000_u32 as i32
+            })
+        }
+        _ => -1,
+    };
+    record
+        .data
+        .metadata
+        .set(crate::metadata::arrow::EFFECT_COLOR, MetaValue::Int(color));
+}
+
+/// The arrow a bow, crossbow or dispenser shoots for an arrow item (`ArrowItem.createArrow`):
+/// plain, spectral or tipped. `base_damage` is multiplied by the speed when it hits.
+pub fn new_arrow_of(
+    stack: &ferrite_item::ItemStack,
+    pos: Vec3,
+    vel: Vec3,
+    base_damage: f32,
+    owner: Option<Uuid>,
+    rng: &mut Rng,
+) -> EntityRecord {
+    let mut record = if stack.name() == Some("minecraft:spectral_arrow") {
+        new_spectral_arrow(pos, vel, base_damage, owner, rng)
+    } else {
+        new_arrow(pos, vel, base_damage, owner, rng)
+    };
+    set_pickup_item(&mut record, stack);
+    if let Some(state) = record.data.arrow.as_mut() {
+        state.by_speed = true;
+    }
+    record
+}
+
+/// Shows whether an arrow is critical and how far it pierces.
+pub fn sync_flight_metadata(record: &mut EntityRecord) {
+    let Some(state) = record.data.arrow else {
+        return;
+    };
+    let metadata = &mut record.data.metadata;
+    metadata.set(
+        crate::metadata::arrow::FLAGS,
+        MetaValue::Byte(i8::from(state.critical)),
+    );
+    metadata.set(
+        crate::metadata::arrow::PIERCE_LEVEL,
+        MetaValue::Byte(state.pierce_level as i8),
+    );
 }
 
 /// Where channeling tridents hit a mob since the region last looked, and who threw them.
@@ -160,6 +273,9 @@ pub fn new_spectral_arrow(
     record
 }
 
+/// `Arrow.EXPOSED_POTION_DECAY_TIME`.
+const EXPOSED_POTION_DECAY_TICKS: u32 = 600;
+
 /// `SpectralArrow.DEFAULT_DURATION`.
 pub const SPECTRAL_GLOW_TICKS: i32 = 200;
 
@@ -197,6 +313,7 @@ pub fn new_arrow(
         flame: false,
         punch: 0,
         pierce_level: 0,
+        by_speed: false,
     });
     // Vanilla arrows do not randomise their start inside the block.
     EntityRecord {
@@ -719,11 +836,11 @@ pub fn wind_burst(store: &mut EntityStore, center: Vec3) -> Vec<PlayerHit> {
 }
 
 /// A player an arrow hit; the region applies the damage.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlayerHit {
     pub uuid: Uuid,
     pub damage: f32,
-    pub effect: Option<crate::effect::MobEffectInstance>,
+    pub effects: Vec<crate::effect::MobEffectInstance>,
     pub flame: bool,
     pub punch: i32,
     /// The horizontal flight direction the victim is knocked along.
@@ -984,6 +1101,19 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 remove(store, key);
             } else if let Some(data) = store.data_mut(key) {
                 data.arrow = Some(arrow);
+                // `Arrow.tick`: a potion on the tip evaporates after half a minute in the ground.
+                if arrow.age >= EXPOSED_POTION_DECAY_TICKS
+                    && data.kind == arrow_type()
+                    && data.thrown_potion.as_ref().is_some_and(|stack| {
+                        stack
+                            .effective_component(ferrite_item::component_ids::POTION_CONTENTS)
+                            .is_some()
+                    })
+                {
+                    data.thrown_potion = ferrite_item::ItemStack::from_name("minecraft:arrow");
+                    data.metadata
+                        .set(crate::metadata::arrow::EFFECT_COLOR, MetaValue::Int(-1));
+                }
             }
             continue;
         }
@@ -1126,11 +1256,23 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 .as_ref()
                 .map_or(end, |(distance, _)| from + vel.normalize() * *distance),
         );
+        let hit_damage = arrow.hit_damage(vel.length(), store.data(key).map_or(0, |data| data.id));
+        // `Arrow.doPostHurtEffects`: the effects a mob's or a tipped arrow carries.
+        let hit_effects = if struck.is_some() {
+            let tipped = store
+                .data(key)
+                .and_then(|data| data.thrown_potion.as_ref())
+                .map(tipped_effects)
+                .unwrap_or_default();
+            arrow.effect.into_iter().chain(tipped).collect()
+        } else {
+            Vec::new()
+        };
         if let Some((_, Struck::Player(uuid))) = &struck {
             hits.push(PlayerHit {
                 uuid: *uuid,
-                damage: arrow.damage,
-                effect: arrow.effect,
+                damage: hit_damage,
+                effects: hit_effects,
                 flame: arrow.flame,
                 punch: arrow.punch,
                 push: [vel.x, vel.z],
@@ -1143,7 +1285,7 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         if let Some((_, Struck::Vehicle(vehicle))) = struck {
             let hit = VehicleHit {
                 vehicle,
-                damage: arrow.damage,
+                damage: hit_damage,
                 burning: arrow.flame,
                 speed_sqr: vel.length_sqr(),
             };
@@ -1152,8 +1294,8 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             continue;
         }
         if let Some((_, Struck::Mob(target, part))) = struck {
-            let damage = part.map_or(arrow.damage, |part| {
-                crate::dragon::damage_on_part(part, arrow.damage)
+            let damage = part.map_or(hit_damage, |part| {
+                crate::dragon::damage_on_part(part, hit_damage)
             });
             // Vanilla `WitherBoss.isPowered()` (immune to arrows at <= 50% HP) and `Breeze`
             // projectile deflection (reverses arrow velocity without taking damage).
@@ -1215,10 +1357,14 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                     crate::effect::MobEffectInstance::new(23, SPECTRAL_GLOW_TICKS, 0),
                 );
             }
-            if let Some(effect) = arrow.effect
-                && hurt.is_some_and(|h| !matches!(h, mob::Hurt::Immune))
-            {
-                mob::add_effect(store, target, effect);
+            if hurt.is_some_and(|h| !matches!(h, mob::Hurt::Immune)) {
+                for effect in hit_effects {
+                    if effect.kind().is_instant() {
+                        mob::apply_instant_scaled(store, target, effect, 1.0);
+                    } else {
+                        mob::add_effect(store, target, effect);
+                    }
+                }
             }
             if hurt.is_some_and(|h| !matches!(h, mob::Hurt::Immune)) {
                 if arrow.flame
@@ -1309,15 +1455,18 @@ pub fn pick_up_arrows(
         if !matches!(kind, Kind::Arrow | Kind::SpectralArrow) {
             continue;
         }
-        let item_name = match kind {
-            Kind::SpectralArrow => "minecraft:spectral_arrow",
-            _ if arrow.effect.is_some() => "minecraft:tipped_arrow",
-            _ => "minecraft:arrow",
-        };
-        let Some(item_id) = ferrite_item::item_id(item_name) else {
+        // `AbstractArrow.Pickup`: a mob's arrow stays where it is, and one that cost nothing is
+        // only for players who need no items.
+        let Some(mut stack) = data.thrown_potion.clone() else {
             continue;
         };
-        let mut stack = ferrite_item::ItemStack::with_count(item_id, 1);
+        let free = stack
+            .components
+            .get(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
+            .is_some();
+        if free && !picker.infinite {
+            continue;
+        }
         if let Some(effect) = arrow.effect {
             let effect_kind = crate::effect::Effect::from_id(effect.effect);
             let Some(component) = ferrite_item::component_id("minecraft:potion_contents") else {
@@ -1341,7 +1490,7 @@ pub fn pick_up_arrows(
             );
         }
         let mut full = stack;
-        if !picker.inventory.add(&mut full, picker.infinite) {
+        if !free && !picker.inventory.add(&mut full, picker.infinite) {
             continue;
         }
         changed = true;
@@ -1447,16 +1596,17 @@ mod tests {
         assert!(store.pos(key).unwrap().y < 60.2);
     }
 
-    #[test]
-    fn a_stuck_arrow_is_picked_up_as_an_item() {
+    /// Drops an arrow made by `arrow` onto the floor and lets a player stand on it.
+    fn picked_up(
+        arrow: impl Fn(Vec3, Vec3, &mut Rng) -> EntityRecord,
+        infinite: bool,
+    ) -> Option<ferrite_item::ItemStack> {
         let world = TestWorld::flat(64);
         let mut store = EntityStore::default();
         let mut rng = Rng::new(3);
-        let key = store.insert(new_arrow(
+        let key = store.insert(arrow(
             Vec3::new(0.5, 65.0, 0.5),
             Vec3::new(0.0, -1.0, 0.0),
-            4.0,
-            None,
             &mut rng,
         ));
         for _ in 0..40 {
@@ -1467,61 +1617,52 @@ mod tests {
             "the arrow is resting in the block"
         );
         let mut inventory = PlayerInventory::new();
-        let mut sent = Vec::new();
-        let mut sink = |_: crate::tracker::ViewerKey, packet: &[u8]| sent.push(packet.to_vec());
+        let mut sink = |_: crate::tracker::ViewerKey, _: &[u8]| ();
         let mut picker = crate::item::Picker {
             uuid: Uuid::from_u128(2),
             entity_id: 9,
             pos: Vec3::new(0.5, 64.0, 0.5),
             inventory: &mut inventory,
-            infinite: false,
+            infinite,
         };
-        assert!(pick_up_arrows(&mut store, &mut picker, &mut sink));
-        assert!(store.flags(key).unwrap().has(Flags::REMOVED));
-        assert_eq!(inventory.get(0).name(), Some("minecraft:arrow"));
+        let taken = pick_up_arrows(&mut store, &mut picker, &mut sink);
+        assert_eq!(taken, store.flags(key).unwrap().has(Flags::REMOVED));
+        taken.then(|| inventory.get(0).clone())
     }
 
     #[test]
-    fn a_tipped_arrow_keeps_its_effect_when_recovered() {
-        let world = TestWorld::flat(64);
-        let mut store = EntityStore::default();
-        let mut rng = Rng::new(4);
-        let mut record = new_arrow(
-            Vec3::new(0.5, 65.0, 0.5),
-            Vec3::new(0.0, -1.0, 0.0),
-            4.0,
-            None,
-            &mut rng,
-        );
-        record.data.arrow.as_mut().unwrap().effect = Some(crate::effect::MobEffectInstance::new(
-            crate::effect::Effect::Poison.id(),
-            100,
-            0,
-        ));
-        let _key = store.insert(record);
-        for _ in 0..40 {
-            tick_arrows(&mut store, &world, &[]);
+    fn a_stuck_arrow_is_picked_up_as_the_item_it_was() {
+        for name in ["minecraft:arrow", "minecraft:spectral_arrow"] {
+            let stack = ferrite_item::ItemStack::from_name(name).unwrap();
+            let shot = |pos, vel, rng: &mut Rng| new_arrow_of(&stack, pos, vel, 2.0, None, rng);
+            assert_eq!(picked_up(shot, false).as_ref(), Some(&stack));
         }
-        let mut inventory = PlayerInventory::new();
-        let mut sent = Vec::new();
-        let mut sink = |_: crate::tracker::ViewerKey, packet: &[u8]| sent.push(packet.to_vec());
-        let mut picker = crate::item::Picker {
-            uuid: Uuid::from_u128(3),
-            entity_id: 10,
-            pos: Vec3::new(0.5, 64.0, 0.5),
-            inventory: &mut inventory,
-            infinite: false,
-        };
-        assert!(pick_up_arrows(&mut store, &mut picker, &mut sink));
-        let stack = inventory.get(0);
-        assert_eq!(stack.name(), Some("minecraft:tipped_arrow"));
-        assert!(
-            stack
-                .components
-                .get(ferrite_item::component_id("minecraft:potion_contents").unwrap())
-                .is_some(),
-            "the potion contents travel with the recovered arrow"
+        let mut tipped = ferrite_item::ItemStack::from_name("minecraft:tipped_arrow").unwrap();
+        tipped.components.insert(
+            ferrite_item::component_ids::POTION_CONTENTS,
+            ferrite_item::Component::PotionContents(ferrite_item::PotionContents {
+                potion: Some("minecraft:poison".into()),
+                ..Default::default()
+            }),
         );
+        let shot = |pos, vel, rng: &mut Rng| new_arrow_of(&tipped, pos, vel, 2.0, None, rng);
+        assert_eq!(picked_up(shot, false).as_ref(), Some(&tipped));
+    }
+
+    /// `AbstractArrow.Pickup`: a skeleton's arrow is nobody's, and one from an infinity bow only
+    /// disappears for creative players.
+    #[test]
+    fn free_and_mob_arrows_give_no_item() {
+        let mob = |pos, vel, rng: &mut Rng| new_arrow(pos, vel, 4.0, None, rng);
+        assert_eq!(picked_up(mob, false), None);
+        let mut free = ferrite_item::ItemStack::from_name("minecraft:arrow").unwrap();
+        free.components.insert(
+            ferrite_item::component_ids::INTANGIBLE_PROJECTILE,
+            ferrite_item::Component::Opaque(ferrite_nbt::Tag::Compound(Default::default())),
+        );
+        let shot = |pos, vel, rng: &mut Rng| new_arrow_of(&free, pos, vel, 2.0, None, rng);
+        assert_eq!(picked_up(shot, false), None);
+        assert!(picked_up(shot, true).is_some_and(|stack| stack.is_empty()));
     }
 
     #[test]
@@ -2219,7 +2360,7 @@ mod tests {
             [PlayerHit {
                 uuid: target,
                 damage: 4.0,
-                effect: None,
+                effects: Vec::new(),
                 flame: false,
                 punch: 0,
                 owner: Some(shooter),
@@ -2253,7 +2394,7 @@ mod tests {
             [PlayerHit {
                 uuid: shooter,
                 damage: 4.0,
-                effect: None,
+                effects: Vec::new(),
                 flame: false,
                 punch: 0,
                 owner: Some(shooter),
@@ -2315,7 +2456,7 @@ mod tests {
             [PlayerHit {
                 uuid: player,
                 damage: 2.0,
-                effect: Some(poison),
+                effects: vec![poison],
                 flame: false,
                 punch: 0,
                 owner: None,

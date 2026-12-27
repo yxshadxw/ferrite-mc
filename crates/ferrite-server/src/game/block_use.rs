@@ -629,6 +629,7 @@ impl Player {
                     boat.to_owned(),
                     [aim.location.x, aim.location.y, aim.location.z],
                     p.yaw,
+                    held,
                 ));
                 consume_slot(self, slot);
                 self.swing_arm(p.hand.0 == 1, None, false);
@@ -638,6 +639,20 @@ impl Player {
         let fills = matches!(item, "minecraft:water_bucket" | "minecraft:lava_bucket")
             || ferrite_entity::bucket::mob_in(item).is_some();
         let floats = matches!(item, "minecraft:lily_pad" | "minecraft:frogspawn");
+        if let Some(kind) = super::region::spawn_egg_kind(Some(item)) {
+            // `SpawnEggItem.use`: only into the liquid the player looks at.
+            if self.gamemode != 2
+                && let Some(aim) = self.aim(p.yaw, p.pitch, Fluids::Sources)
+                && matches!(
+                    state_at(self, aim.pos).and_then(block_name),
+                    Some("minecraft:water" | "minecraft:lava")
+                )
+            {
+                self.use_spawn_egg(kind, aim.pos, f64::from(aim.pos[1]), slot);
+                self.swing_arm(p.hand.0 == 1, None, false);
+            }
+            return true;
+        }
         if !fills && !floats && !matches!(item, "minecraft:bucket" | "minecraft:glass_bottle") {
             return false;
         }

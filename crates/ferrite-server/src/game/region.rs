@@ -1056,6 +1056,137 @@ fn frogspawn_targets_above_water(item: Option<&str>, clicked: u16, above: Option
         && above.is_some_and(|state| ferrite_data::block_props::get(state).is_air)
 }
 
+/// `EntityType.getYOffset`: a mob starts at the top of the block and falls onto the shapes in it,
+/// or, `moved_up` from the block that was clicked, onto those of the block below as well.
+fn spawn_height(
+    source: &super::anvil::AnvilChunkSource,
+    kind: MobKind,
+    at: [i32; 3],
+    moved_up: bool,
+) -> f64 {
+    let half = f64::from(kind.props().width) / 2.0;
+    let mut floor: f64 = if moved_up { -1.0 } else { 0.0 };
+    for below in 0..=i32::from(moved_up) {
+        let shapes = source
+            .block(at[0], at[1] - below, at[2])
+            .and_then(|state| u16::try_from(state).ok())
+            .map(ferrite_data::block_props::collision_shape)
+            .unwrap_or_default();
+        for shape in shapes {
+            let top = shape[4] - f64::from(below);
+            if top <= 1.0
+                && shape[0] < 0.5 + half
+                && shape[3] > 0.5 - half
+                && shape[2] < 0.5 + half
+                && shape[5] > 0.5 - half
+            {
+                floor = floor.max(top);
+            }
+        }
+    }
+    f64::from(at[1]) + floor
+}
+
+/// `CrossbowItem`'s loaded projectiles (`minecraft:charged_projectiles`).
+fn charged_projectiles(crossbow: &ferrite_item::ItemStack) -> Vec<ferrite_item::ItemStack> {
+    use ferrite_nbt::{List, Tag};
+    match crossbow
+        .effective_component(ferrite_item::component_ids::CHARGED_PROJECTILES)
+        .map(|component| component.to_nbt())
+    {
+        Some(Ok(Tag::List(List::Compound(stacks)))) => stacks
+            .iter()
+            .filter_map(|stack| ferrite_item::ItemStack::from_nbt(stack).ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn set_charged_projectiles(
+    crossbow: &mut ferrite_item::ItemStack,
+    loaded: &[ferrite_item::ItemStack],
+) {
+    use ferrite_item::component_ids::CHARGED_PROJECTILES;
+    use ferrite_nbt::{List, Tag};
+    if loaded.is_empty() {
+        crossbow.components.unset(CHARGED_PROJECTILES);
+        return;
+    }
+    let stacks = loaded
+        .iter()
+        .filter_map(|stack| stack.to_nbt().ok())
+        .collect();
+    crossbow.components.insert(
+        CHARGED_PROJECTILES,
+        ferrite_item::Component::Opaque(Tag::List(List::Compound(stacks))),
+    );
+}
+
+/// `ArrowItem.createArrow` with the enchantments of the bow or crossbow that shoots it.
+fn enchanted_arrow(
+    ammo: &ferrite_item::ItemStack,
+    weapon: &ferrite_item::ItemStack,
+    (pos, vel): (ferrite_math::Vec3, ferrite_math::Vec3),
+    owner: Uuid,
+    critical: bool,
+    rng: &mut ferrite_entity::Rng,
+) -> EntityRecord {
+    let level = |name| combat::enchantment_level(weapon, name);
+    let power = level("minecraft:power");
+    let damage = if power > 0 {
+        2.0 + 0.5 * power as f32 + 0.5
+    } else {
+        2.0
+    };
+    let mut record = arrow::new_arrow_of(ammo, pos, vel, damage, Some(owner), rng);
+    let pierce = combat::piercing_level(weapon);
+    if let Some(state) = record.data.arrow.as_mut() {
+        state.critical = critical;
+        state.flame = level("minecraft:flame") > 0;
+        state.punch = level("minecraft:punch");
+        state.pierce_level = pierce;
+    }
+    arrow::sync_flight_metadata(&mut record);
+    record
+}
+
+/// A rocket shot from a crossbow or dispenser, which keeps its direction.
+fn angled_rocket(
+    stack: &ferrite_item::ItemStack,
+    at: ferrite_math::Vec3,
+    vel: ferrite_math::Vec3,
+    rng: &mut ferrite_entity::Rng,
+) -> EntityRecord {
+    let (flight, explosions) = firework_facts(stack);
+    let mut record = ferrite_entity::firework::new_firework(at, flight, explosions, None, rng);
+    record.vel = vel;
+    record.data.metadata.set(
+        ferrite_entity::metadata::firework::SHOT_AT_ANGLE,
+        MetaValue::Boolean(true),
+    );
+    record
+}
+
+/// Flight duration and number of stars of a rocket (`minecraft:fireworks`).
+fn firework_facts(stack: &ferrite_item::ItemStack) -> (u8, u8) {
+    use ferrite_nbt::{List, Tag};
+    let Some(ferrite_item::Component::Opaque(Tag::Compound(fireworks))) =
+        stack.effective_component(ferrite_item::component_ids::FIREWORKS)
+    else {
+        return (1, 0);
+    };
+    let flight = match fireworks.get("flight_duration") {
+        Some(Tag::Int(flight)) => (*flight).clamp(0, 255) as u8,
+        Some(Tag::Byte(flight)) => *flight as u8,
+        _ => 0,
+    };
+    let stars = match fireworks.get("explosions") {
+        Some(Tag::List(List::Compound(list))) => list.len().min(255) as u8,
+        _ => 0,
+    };
+    (flight, stars)
+}
+
 fn block_sound_center(at: [i32; 3]) -> ferrite_math::Vec3 {
     ferrite_math::Vec3::new(
         f64::from(at[0]) + 0.5,
@@ -1246,6 +1377,8 @@ pub enum Signal {
         chunk: ChunkPos,
         kind: MobKind,
         pos: [f64; 3],
+        egg: ferrite_item::ItemStack,
+        operator: bool,
     },
     /// A stage-1 sapling triggered growth and needs the worldgen feature host off the region thread.
     GrowSapling {
@@ -2696,7 +2829,7 @@ pub(super) fn damage_cause(kind: DamageKind) -> &'static str {
     }
 }
 /// The mob a spawn egg places (`SpawnEggItem.getType`), e.g. `minecraft:cow_spawn_egg`.
-fn spawn_egg_kind(item: Option<&str>) -> Option<MobKind> {
+pub(super) fn spawn_egg_kind(item: Option<&str>) -> Option<MobKind> {
     let name = item?;
     MobKind::from_name(name.strip_suffix("_spawn_egg")?)
 }
@@ -4062,9 +4195,13 @@ impl Player {
                         |at: i32, step: i32| f64::from(at) + 0.5 - f64::from(step) * 0.46875;
                     ([against(x, dx), against(y, dy), against(z, dz)], 0.0)
                 };
-                self.menus
-                    .placed_entities
-                    .push((kind, pos, i32::from(p.face.0 as u8), yaw));
+                self.menus.placed_entities.push((
+                    kind,
+                    pos,
+                    i32::from(p.face.0 as u8),
+                    yaw,
+                    held.clone(),
+                ));
                 if self.gamemode != 1 {
                     let slot = self.hand_slot(p.hand.0);
                     self.inventory
@@ -4119,6 +4256,7 @@ impl Player {
                     f64::from(clicked.z) + 0.5,
                 ],
                 0.0,
+                held.clone(),
             ));
             let slot = self.hand_slot(p.hand.0);
             self.inventory
@@ -4128,33 +4266,17 @@ impl Player {
         // Vanilla `SpawnEggItem.useOn`: spawn the egg's mob on the clicked face and, in
         // survival, use the egg up. A replaceable block is spawned inside, like any placement.
         if let Some(kind) = spawn_egg_kind(held.name()) {
-            let face = ferrite_math::Direction::ALL[p.face.0 as usize];
-            let (dx, dy, dz) = if ferrite_data::block_props::get(clicked_state).replaceable {
-                (0, 0, 0)
+            let at = [clicked.x, clicked.y, clicked.z];
+            // A block without collision takes the mob inside itself.
+            let inside = ferrite_data::block_props::collision_shape(clicked_state).is_empty();
+            let step = ferrite_math::Direction::ALL[p.face.0 as usize].step();
+            let at = if inside {
+                at
             } else {
-                face.step()
+                [at[0] + step.0, at[1] + step.1, at[2] + step.2]
             };
-            let pos = [
-                f64::from(clicked.x + dx) + 0.5,
-                f64::from(clicked.y + dy),
-                f64::from(clicked.z + dz) + 0.5,
-            ];
-            let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-            if self
-                .signals
-                .send(Signal::Summon {
-                    world_id: self.world_id,
-                    chunk,
-                    kind,
-                    pos,
-                })
-                .is_ok()
-                && self.gamemode == 0
-            {
-                let slot = self.hand_slot(p.hand.0);
-                self.inventory
-                    .set(slot, held.copy_with_count(held.count - 1));
-            }
+            let y = spawn_height(source.as_ref(), kind, at, !inside && p.face.0 == 1);
+            self.use_spawn_egg(kind, at, y, self.hand_slot(p.hand.0));
             return;
         }
         // Vanilla `FlintAndSteelItem.useOn` / `FireChargeItem.useOn` on TNT: prime it.
@@ -4549,13 +4671,6 @@ impl Player {
                             [target.x, target.y, target.z],
                             other_block,
                         );
-                        if other_block == "minecraft:crafter" {
-                            super::dispenser::set_owner(
-                                source.as_ref(),
-                                [target.x, target.y, target.z],
-                                self.uuid,
-                            );
-                        }
                         if other_block == "minecraft:creaking_heart"
                             && let Some((eval_state, _)) =
                                 super::block_entities_extra::evaluate_creaking_heart(
@@ -4944,7 +5059,19 @@ impl Player {
             let main = self.inventory.selected_item().name() == Some("minecraft:shield");
             return if main { 1 } else { 3 };
         }
-        i8::from(self.using_bow || self.using_kinetic)
+        if self.survival.using_spyglass || self.using_bow || self.using_kinetic {
+            let usable = matches!(
+                self.inventory.selected_item().name(),
+                Some(
+                    "minecraft:spyglass"
+                        | "minecraft:bow"
+                        | "minecraft:crossbow"
+                        | "minecraft:trident"
+                )
+            );
+            return if usable || self.using_kinetic { 1 } else { 3 };
+        }
+        0
     }
 
     /// Broadcasts `pkt` to every other player currently tracking this player's chunk.
@@ -6347,7 +6474,14 @@ impl Player {
                 self.blocking = true;
                 return;
             }
-            Some("minecraft:bow" | "minecraft:crossbow") => {
+            Some(weapon @ ("minecraft:bow" | "minecraft:crossbow")) => {
+                if weapon == "minecraft:crossbow" && !charged_projectiles(&stack).is_empty() {
+                    self.menus.shots.push(slot);
+                    return;
+                }
+                if self.ammo_slot(weapon).is_none() && !self.infinite_materials() {
+                    return;
+                }
                 self.using_bow = true;
                 self.trident_draw = false;
                 self.bow_charge = 0;
@@ -6685,6 +6819,149 @@ impl Player {
             ferrite_math::Vec3::new(self.pos[0], self.pos[1], self.pos[2]),
             ferrite_math::Vec3::new(source[0], source[1], source[2]),
         )
+    }
+
+    /// `SpawnEggItem.spawnMob`: asks for the mob of the egg in `slot` and uses the egg up. Not in
+    /// Peaceful for monsters.
+    pub(super) fn use_spawn_egg(&mut self, kind: MobKind, at: [i32; 3], y: f64, slot: usize) {
+        let peaceful = self
+            .recipe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .difficulty
+            == 0;
+        if peaceful && !kind.allowed_in_peaceful() {
+            return;
+        }
+        let egg = self.inventory.get(slot).clone();
+        let sent = self.signals.send(Signal::Summon {
+            world_id: self.world_id,
+            chunk: ChunkPos(at[0] >> 4, at[2] >> 4),
+            kind,
+            pos: [f64::from(at[0]) + 0.5, y, f64::from(at[2]) + 0.5],
+            egg: egg.copy_with_count(1),
+            operator: self.permission > 0,
+        });
+        if sent.is_ok() && !self.infinite_materials() {
+            self.inventory.set(slot, egg.copy_with_count(egg.count - 1));
+        }
+    }
+
+    /// The inventory slot of the drawn `weapon`: the main hand before the off hand.
+    fn held_bow(&self, weapon: &str) -> Option<usize> {
+        [self.inventory.selected, ferrite_inventory::OFFHAND]
+            .into_iter()
+            .find(|&slot| self.inventory.get(slot).name() == Some(weapon))
+    }
+
+    /// `Player.getProjectile`: the slot of the ammunition for `weapon`. Rockets only count in a
+    /// hand, and only for a crossbow.
+    fn ammo_slot(&self, weapon: &str) -> Option<usize> {
+        let is_arrow = |slot: &usize| {
+            self.inventory
+                .get(*slot)
+                .name()
+                .is_some_and(|name| ferrite_data::tags::contains("item", "arrows", name))
+        };
+        let in_hand = |slot: &usize| {
+            is_arrow(slot)
+                || (weapon == "minecraft:crossbow"
+                    && self.inventory.get(*slot).name() == Some("minecraft:firework_rocket"))
+        };
+        [ferrite_inventory::OFFHAND, self.inventory.selected]
+            .into_iter()
+            .find(in_hand)
+            .or_else(|| (0..ferrite_inventory::SIZE).find(is_arrow))
+    }
+
+    /// `ProjectileWeaponItem.draw`: one projectile from the inventory, and for multishot two
+    /// more that cannot be picked up again.
+    fn draw_ammo(&mut self, weapon: &ferrite_item::ItemStack) -> Vec<ferrite_item::ItemStack> {
+        let Some(name) = weapon.name() else {
+            return Vec::new();
+        };
+        let slot = self.ammo_slot(name);
+        let ammo = match slot {
+            Some(slot) => self.inventory.get(slot).copy_with_count(1),
+            None if self.infinite_materials() => {
+                match ferrite_item::ItemStack::from_name("minecraft:arrow") {
+                    Some(arrow) => arrow,
+                    None => return Vec::new(),
+                }
+            }
+            None => return Vec::new(),
+        };
+        let mut intangible = ammo.clone();
+        intangible.components.insert(
+            ferrite_item::component_ids::INTANGIBLE_PROJECTILE,
+            ferrite_item::Component::Opaque(ferrite_nbt::Tag::Compound(Default::default())),
+        );
+        // `infinity.json`: only plain arrows cost nothing.
+        let free = self.infinite_materials()
+            || (ammo.name() == Some("minecraft:arrow")
+                && combat::enchantment_level(weapon, "minecraft:infinity") > 0);
+        let mut shots = Vec::new();
+        if free {
+            shots.push(intangible.clone());
+        } else if let Some(slot) = slot {
+            self.inventory.remove(slot, 1);
+            shots.push(ammo);
+        }
+        let extra = 2 * combat::enchantment_level(weapon, "minecraft:multishot").max(0);
+        shots.extend((0..extra).map(|_| intangible.clone()));
+        shots
+    }
+
+    /// How far the player moved in the last tick; standing players do not pass on their fall.
+    fn known_movement(&self) -> [f64; 3] {
+        let last = self.survival.last_pos;
+        if last == [0.0; 3] {
+            return [0.0; 3];
+        }
+        let up = if self.ground {
+            0.0
+        } else {
+            self.pos[1] - last[1]
+        };
+        [self.pos[0] - last[0], up, self.pos[2] - last[2]]
+    }
+
+    /// `CrossbowItem.onUseTick`: the loading sounds, and the projectiles once fully drawn.
+    fn load_crossbow(&mut self) {
+        let Some(slot) = self
+            .held_bow("minecraft:crossbow")
+            .filter(|_| self.held_bow("minecraft:bow").is_none())
+        else {
+            return;
+        };
+        let mut crossbow = self.inventory.get(slot).clone();
+        let duration = combat::crossbow_charge_ticks(&crossbow);
+        let reached = |part: f32| {
+            let at = |ticks: i32| ticks as f32 / duration as f32 >= part;
+            at(self.bow_charge) && !at(self.bow_charge - 1)
+        };
+        let quick = combat::enchantment_level(&crossbow, "minecraft:quick_charge").min(3);
+        if reached(0.2) {
+            let sound = if quick > 0 {
+                format!("minecraft:item.crossbow.quick_charge_{quick}")
+            } else {
+                "minecraft:item.crossbow.loading_start".to_owned()
+            };
+            self.play_own_sound(&sound, 0.5, 1.0);
+        }
+        if reached(0.5) && quick <= 0 {
+            self.play_own_sound("minecraft:item.crossbow.loading_middle", 0.5, 1.0);
+        }
+        if reached(1.0) && charged_projectiles(&crossbow).is_empty() {
+            let loaded = self.draw_ammo(&crossbow);
+            if !loaded.is_empty() {
+                set_charged_projectiles(&mut crossbow, &loaded);
+                self.inventory.set(slot, crossbow);
+                let pitch = 1.0 / (self.rng.next_f32() * 0.5 + 1.0) + 0.2;
+                self.play_own_sound("minecraft:item.crossbow.loading_end", 1.0, pitch);
+                self.sync_containers();
+            }
+        }
     }
 
     /// `LivingEntity.releaseUsingItem`: a drawn bow fires and a raised shield drops.
@@ -7300,7 +7577,10 @@ impl Player {
         self.attack_ticks = self.attack_ticks.saturating_add(1).min(40);
         self.shield_disabled = self.shield_disabled.saturating_sub(1);
         if self.using_bow && !self.survival.dead {
-            self.bow_charge = self.bow_charge.saturating_add(1).min(25);
+            self.bow_charge = self.bow_charge.saturating_add(1).min(26);
+            if !self.trident_draw {
+                self.load_crossbow();
+            }
         }
         if self.using_kinetic && !self.survival.dead {
             self.kinetic_ticks = self
@@ -10654,14 +10934,29 @@ impl Region {
         Some(key)
     }
 
-    /// `SpawnEggItem.useOn`: the new mob speaks at once (`Mob.playAmbientSound`).
-    pub fn spawn_from_egg(&mut self, kind: MobKind, pos: [f64; 3], hard: bool) {
-        let state = self
-            .summon_mob(kind, pos, false, hard)
-            .and_then(|key| mob::state_mut(&mut self.entities, key));
-        if let Some(state) = state {
+    /// `EntityType.spawn` with an item: the mob takes the item's name and entity data, looks
+    /// any way and speaks at once (`Mob.playAmbientSound`).
+    pub fn spawn_from_egg(
+        &mut self,
+        kind: MobKind,
+        pos: [f64; 3],
+        egg: &ferrite_item::ItemStack,
+        operator: bool,
+    ) {
+        let at = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
+        let hard = self
+            .summon_env
+            .is_some_and(|(difficulty, _, _)| difficulty == 3);
+        let mut record = mob::new_mob_with_difficulty(kind, at, &mut self.rng, hard);
+        let yaw = self.rng.next_f32() * 360.0 - 180.0;
+        record.data.yaw = yaw;
+        record.data.head_yaw = yaw;
+        self.roll_summoned_doors(&mut record);
+        let mut record = super::entity_save::apply_item_data(record, egg, operator);
+        if let Some(state) = record.data.mob.as_mut() {
             state.ambient_time = 1000;
         }
+        self.entities.insert(record);
     }
 
     /// Creates an end crystal at an absolute position (`/summon minecraft:end_crystal`).
@@ -18872,20 +19167,7 @@ impl Region {
             }
             let trident = released && p.trident_draw;
             let bow = released.then(|| {
-                let held_bow = if matches!(
-                    p.inventory.selected_item().name(),
-                    Some("minecraft:bow" | "minecraft:crossbow")
-                ) {
-                    p.inventory.selected_item()
-                } else {
-                    p.inventory.get(ferrite_inventory::OFFHAND)
-                };
-                let max_ticks = if held_bow.name() == Some("minecraft:crossbow") {
-                    combat::crossbow_charge_ticks(held_bow) as f32
-                } else {
-                    20.0
-                };
-                let charge = (p.bow_charge as f32 / max_ticks.max(1.0)).clamp(0.0, 1.0);
+                let charge = (p.bow_charge as f32 / 20.0).clamp(0.0, 1.0);
                 (charge, p.yaw, p.pitch)
             });
             // Every swing resets the attack-strength ticker, even when nothing is hit.
@@ -18916,7 +19198,7 @@ impl Region {
                             .is_ok_and(|s| s.weather != super::commands::Weather::Clear);
                         self.throw_trident(uuid, yaw, pitch, wet);
                     }
-                } else if charge >= 0.1 {
+                } else {
                     self.fire_bow(uuid, charge, yaw, pitch);
                 }
             }
@@ -19838,89 +20120,121 @@ impl Region {
         }
     }
 
-    /// Fires an arrow from a released bow (vanilla `BowItem.releaseUsing`): speed and damage
-    /// scale with the draw and bow enchantments (`power`, `flame`, `punch`, `infinity`).
+    /// `BowItem.releaseUsing` after `charge` (0 to 1) of a full draw: the arrow picked by
+    /// `Player.getProjectile` leaves at up to three blocks a tick.
     fn fire_bow(&mut self, uuid: Uuid, charge: f32, yaw: f32, pitch: f32) {
         let Some(p) = self.players.get_mut(&uuid) else {
             return;
         };
-        let bow = if matches!(
-            p.inventory.selected_item().name(),
-            Some("minecraft:bow" | "minecraft:crossbow")
-        ) {
-            p.inventory.selected_item().clone()
-        } else {
-            p.inventory.get(ferrite_inventory::OFFHAND).clone()
+        let Some(slot) = p.held_bow("minecraft:bow") else {
+            return;
         };
-        let is_crossbow = bow.name() == Some("minecraft:crossbow");
-        if is_crossbow {
-            super::recipe_unlock::push_plain(
-                uuid,
-                super::recipe_unlock::PlainEvent {
-                    trigger: "minecraft:shot_crossbow",
-                    item: Some("minecraft:crossbow".to_owned()),
-                    ..Default::default()
-                },
-            );
+        let power = (charge * charge + charge * 2.0) / 3.0;
+        if power < 0.1 {
+            return;
         }
-        let power = combat::enchantment_level(&bow, "minecraft:power");
-        let flame = combat::enchantment_level(&bow, "minecraft:flame") > 0;
-        let punch = combat::enchantment_level(&bow, "minecraft:punch");
-        let infinity = combat::enchantment_level(&bow, "minecraft:infinity") > 0;
-        let multishot = is_crossbow && combat::multishot_enabled(&bow);
-        let pierce = if is_crossbow {
-            combat::piercing_level(&bow)
-        } else {
-            0
-        };
-        if p.gamemode != 1
-            && !infinity
-            && let Some(arrow_slot) = (0..ferrite_inventory::SIZE).find(|&s| {
-                matches!(
-                    p.inventory.get(s).name(),
-                    Some("minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:tipped_arrow")
-                )
-            })
-        {
-            p.inventory.remove(arrow_slot, 1);
+        let bow = p.inventory.get(slot).clone();
+        let shots = p.draw_ammo(&bow);
+        if shots.is_empty() {
+            return;
         }
-        let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
-        let eye = combat::eye_position(feet);
-        let angles: &[f32] = if multishot {
-            &[-10.0, 0.0, 10.0]
-        } else {
-            &[0.0]
-        };
-        let damage = if is_crossbow {
-            9.0
-        } else {
-            combat::arrow_damage_with_power(charge, charge >= 1.0, power)
-        };
-        for &dyaw in angles {
-            let direction = combat::look_vector(yaw + dyaw, pitch);
-            let speed = if is_crossbow {
-                3.15
-            } else {
-                f64::from(charge) * arrow::SPEED
-            };
-            let vel = ferrite_math::Vec3::new(
-                direction.x * speed,
-                direction.y * speed,
-                direction.z * speed,
+        let moved = p.known_movement();
+        let start = ferrite_math::Vec3::new(p.pos[0], p.pos[1] + p.eye_height() - 0.1, p.pos[2]);
+        let look = combat::look_vector(yaw, pitch);
+        let direction = [look.x, look.y, look.z];
+        for ammo in shots {
+            let vel = super::dispenser::shoot_velocity(
+                direction,
+                f64::from(power * 3.0),
+                1.0,
+                &mut self.rng,
             );
-            let start = ferrite_math::Vec3::new(
-                eye.x + direction.x * 0.3,
-                eye.y + direction.y * 0.3 - 0.1,
-                eye.z + direction.z * 0.3,
-            );
-            let mut record = arrow::new_arrow(start, vel, damage, Some(uuid), &mut self.rng);
-            if let Some(state) = record.data.arrow.as_mut() {
-                state.flame = flame;
-                state.punch = punch;
-                state.pierce_level = pierce;
-            }
+            let vel =
+                ferrite_math::Vec3::new(vel[0] + moved[0], vel[1] + moved[1], vel[2] + moved[2]);
+            let record =
+                enchanted_arrow(&ammo, &bow, (start, vel), uuid, power >= 1.0, &mut self.rng);
             self.entities.insert(record);
+            super::blocks::wear_slot(p, slot);
+            if p.inventory.get(slot).is_empty() {
+                break;
+            }
         }
+        let at = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
+        let pitch = 1.0 / (self.rng.next_f32() * 0.4 + 1.2) + power * 0.5;
+        self.play_sound_late(at, "minecraft:entity.arrow.shoot", 1.0, pitch, 7);
+    }
+
+    /// `CrossbowItem.performShooting`: everything loaded into the crossbow in `slot` flies out.
+    fn fire_crossbow(&mut self, p: &mut Player, slot: usize) {
+        let crossbow = p.inventory.get(slot).clone();
+        let shots = charged_projectiles(&crossbow);
+        if shots.is_empty() {
+            return;
+        }
+        let mut empty = crossbow.clone();
+        set_charged_projectiles(&mut empty, &[]);
+        p.inventory.set(slot, empty);
+        super::recipe_unlock::push_plain(
+            p.uuid,
+            super::recipe_unlock::PlainEvent {
+                trigger: "minecraft:shot_crossbow",
+                item: Some("minecraft:crossbow".to_owned()),
+                ..Default::default()
+            },
+        );
+        let is_rocket =
+            |stack: &ferrite_item::ItemStack| stack.name() == Some("minecraft:firework_rocket");
+        let power = if shots.iter().any(is_rocket) {
+            1.6
+        } else {
+            3.15
+        };
+        let eye = p.pos[1] + p.eye_height();
+        // `ProjectileWeaponItem.shoot`: straight ahead, then to either side in turn.
+        let step = if shots.len() == 1 {
+            0.0
+        } else {
+            let spread = 10.0 * combat::enchantment_level(&crossbow, "minecraft:multishot") as f32;
+            2.0 * spread / (shots.len() - 1) as f32
+        };
+        let offset = ((shots.len() - 1) % 2) as f32 * step / 2.0;
+        let mut side = 1.0;
+        for (index, ammo) in shots.iter().enumerate() {
+            let angle = offset + side * index.div_ceil(2) as f32 * step;
+            side = -side;
+            let direction = combat::spread_vector(p.yaw, p.pitch, angle);
+            let vel = super::dispenser::shoot_velocity(
+                [direction.x, direction.y, direction.z],
+                power,
+                1.0,
+                &mut self.rng,
+            );
+            let vel = ferrite_math::Vec3::new(vel[0], vel[1], vel[2]);
+            let rocket = is_rocket(ammo);
+            let record = if rocket {
+                let at = ferrite_math::Vec3::new(p.pos[0], eye - 0.15, p.pos[2]);
+                angled_rocket(ammo, at, vel, &mut self.rng)
+            } else {
+                let at = ferrite_math::Vec3::new(p.pos[0], eye - 0.1, p.pos[2]);
+                enchanted_arrow(ammo, &crossbow, (at, vel), p.uuid, true, &mut self.rng)
+            };
+            self.entities.insert(record);
+            let pitch = match index {
+                0 => 1.0,
+                _ => {
+                    let base = if index % 2 == 1 { 0.63 } else { 0.43 };
+                    1.0 / (self.rng.next_f32() * 0.5 + 1.8) + base
+                }
+            };
+            p.play_own_sound("minecraft:item.crossbow.shoot", 1.0, pitch);
+            for _ in 0..if rocket { 3 } else { 1 } {
+                super::blocks::wear_slot(p, slot);
+            }
+            if p.inventory.get(slot).is_empty() {
+                break;
+            }
+        }
+        p.sync_containers();
     }
 
     /// `TridentItem.releaseUsing`: the held trident leaves the hand and flies where the player
@@ -20624,8 +20938,12 @@ impl Region {
                         if hit.flame {
                             p.survival.fire_ticks = p.survival.fire_ticks.max(100);
                         }
-                        if let Some(effect) = hit.effect {
-                            p.apply_effect(effect);
+                        for effect in hit.effects {
+                            if effect.kind().is_instant() {
+                                p.apply_instant_scaled(effect, 1.0);
+                            } else {
+                                p.apply_effect(effect);
+                            }
                         }
                     }
                 }
@@ -23123,7 +23441,8 @@ impl Region {
 
     /// Spawns the end crystals players placed.
     fn spawn_crystals(&mut self, p: &mut Player) {
-        for (kind, pos, face, yaw) in p.menus.placed_entities.drain(..) {
+        let operator = p.permission > 0;
+        for (kind, pos, face, yaw, item) in p.menus.placed_entities.drain(..) {
             let at = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
             let Some(mut record) = ferrite_entity::non_mob::new_non_mob(kind, at, yaw) else {
                 continue;
@@ -23140,6 +23459,13 @@ impl Region {
                 kind.trim_start_matches("minecraft:")
             );
             self.play_sound_late(at, &sound, volume, pitch, source);
+            let mut item = item;
+            if kind != "minecraft:armor_stand" {
+                // `HangingEntityItem.useOn` only looks at the entity data.
+                item.components
+                    .remove(ferrite_item::component_ids::CUSTOM_NAME);
+            }
+            let record = super::entity_save::apply_item_data(record, &item, operator);
             self.entities.insert(record);
         }
         for [x, y, z] in p.crystals.drain(..) {
@@ -23919,70 +24245,41 @@ impl Region {
             .unwrap_or_else(|e| e.into_inner())
             .difficulty
             == 0;
-        let actions = {
+        let fired = {
             let Self {
                 held_chunks,
                 dispensers,
                 redstone,
                 ticking,
+                entities,
+                rng,
                 ..
             } = self;
             let world = super::fluid::RegionFluidWorld::new(source, held_chunks, &ctx.tracking);
-            dispensers.tick_in(source, redstone, &world, ticking, peaceful)
+            dispensers.tick_in(source, entities, redstone, &world, ticking, peaceful, rng)
         };
-        for (dispenser, action) in actions {
-            self.dispense_effects(ctx, source, dispenser, &action);
-            self.apply_dispense(ctx, source, dispenser, action);
+        if !fired.states.is_empty() {
+            self.place_blocks(ctx, &fired.states);
+        }
+        for (dispenser, action) in fired.actions {
+            let success = self.apply_dispense(ctx, source, dispenser, &action);
+            let Some(offset) = super::dispenser::facing(source, dispenser) else {
+                continue;
+            };
+            for (event, data) in super::dispenser::events(&action, success, offset) {
+                self.dispense_event(ctx, event, dispenser, data);
+            }
         }
     }
 
-    /// Vanilla `DispenserBlock.dispenseFrom` events: `1000` click on success, `1001` when
-    /// nothing was dispensed, and `2000` smoke in the facing direction.
-    fn dispense_effects(
-        &self,
-        ctx: &TickContext,
-        source: &super::anvil::AnvilChunkSource,
-        at: [i32; 3],
-        action: &super::dispenser::Action,
-    ) {
-        use super::dispenser::Action;
-        let event = |event: i32, data: i32| {
-            let _ = ctx.signals.send(Signal::LevelEvent {
-                dimension: ctx.dimension,
-                event,
-                at,
-                data,
-                global: false,
-            });
-        };
-        if matches!(action, Action::Shear { .. } | Action::Brush { .. }) {
-            return;
-        }
-        if matches!(action, Action::Failed | Action::Empty) {
-            event(1001, 0);
-            return;
-        }
-        // `DispenseConfig.overrideDispenseEvent`: projectiles have a launch sound of their own.
-        event(
-            match action {
-                Action::Arrow { .. } | Action::Throw { .. } | Action::Splash { .. } => 1002,
-                Action::Firework { .. } => 1004,
-                Action::Fire { .. } => 1018,
-                _ => 1000,
-            },
-            0,
-        );
-        if let Some(d) = super::dispenser::facing(source, at) {
-            let data = match d {
-                [0, -1, 0] => 0,
-                [0, 1, 0] => 1,
-                [0, 0, -1] => 2,
-                [0, 0, 1] => 3,
-                [-1, 0, 0] => 4,
-                _ => 5,
-            };
-            event(2000, data);
-        }
+    fn dispense_event(&self, ctx: &TickContext, event: i32, at: [i32; 3], data: i32) {
+        let _ = ctx.signals.send(Signal::LevelEvent {
+            dimension: ctx.dimension,
+            event,
+            at,
+            data,
+            global: false,
+        });
     }
 
     /// `EquipmentDispenseItemBehavior.dispenseEquipment`: the first living entity standing in
@@ -24005,6 +24302,7 @@ impl Region {
             Slot::Legs => Some(ferrite_inventory::LEGS),
             Slot::Chest => Some(ferrite_inventory::CHEST),
             Slot::Head => Some(ferrite_inventory::HEAD),
+            Slot::OffHand => Some(ferrite_inventory::OFFHAND),
             _ => None,
         };
         if let Some(index) = inventory_slot {
@@ -24075,241 +24373,530 @@ impl Region {
         false
     }
 
+    /// Carries out what a dispenser, dropper or crafter did. `false` when a behaviour that can
+    /// fail (`OptionalDispenseItemBehavior`) found nothing to act on.
     fn apply_dispense(
         &mut self,
         ctx: &TickContext,
         source: &super::anvil::AnvilChunkSource,
         dispenser: [i32; 3],
-        action: super::dispenser::Action,
-    ) {
-        {
-            match action {
-                super::dispenser::Action::Many(list) => {
-                    for each in list {
-                        self.apply_dispense(ctx, source, dispenser, each);
-                    }
+        action: &super::dispenser::Action,
+    ) -> bool {
+        use super::dispenser::{self, Action};
+        let cell = |at: [i32; 3]| {
+            let [x, y, z] = at.map(f64::from);
+            ferrite_math::AABB::new(x, y, z, x + 1.0, y + 1.0, z + 1.0)
+        };
+        match action {
+            Action::Many(list) => {
+                let mut success = true;
+                for each in list {
+                    success &= self.apply_dispense(ctx, source, dispenser, each);
                 }
-                super::dispenser::Action::PrimeTnt { pos } => self.spawn_tnt(pos, 80),
-                super::dispenser::Action::BoneMeal { at, changed, tree } => {
-                    for pos in changed {
-                        self.updates.block_changed(pos);
-                    }
-                    if let Some(tree) = tree {
-                        self.random_ticks.bone_meal.push(tree);
-                    }
-                    let _ = ctx.signals.send(Signal::LevelEvent {
-                        dimension: ctx.dimension,
-                        event: 1505,
-                        at,
-                        data: 15,
-                        global: false,
-                    });
-                }
-                super::dispenser::Action::Failed | super::dispenser::Action::Empty => {}
-                super::dispenser::Action::Brush { at } => {
-                    let cell = ferrite_math::AABB::new(
-                        f64::from(at[0]),
-                        f64::from(at[1]),
-                        f64::from(at[2]),
-                        f64::from(at[0]) + 1.0,
-                        f64::from(at[1]) + 1.0,
-                        f64::from(at[2]) + 1.0,
-                    );
-                    let brushed = self
-                        .entities
-                        .query_vec(cell)
-                        .into_iter()
-                        .any(|key| self.brush_armadillo(key));
-                    let _ = ctx.signals.send(Signal::LevelEvent {
-                        dimension: ctx.dimension,
-                        event: if brushed { 1000 } else { 1001 },
-                        at: dispenser,
-                        data: 0,
-                        global: false,
-                    });
-                    if brushed {
-                        super::dispenser::wear_item(source, dispenser, "minecraft:brush", 16);
-                    }
-                }
-                super::dispenser::Action::Shear { at } => {
-                    let cell = ferrite_math::AABB::new(
-                        f64::from(at[0]),
-                        f64::from(at[1]),
-                        f64::from(at[2]),
-                        f64::from(at[0]) + 1.0,
-                        f64::from(at[1]) + 1.0,
-                        f64::from(at[2]) + 1.0,
-                    );
-                    let mut sheared = false;
-                    for key in self.entities.query_vec(cell) {
-                        if self.shear_sheep(key) == Some(true)
-                            || self.shear_mooshroom(key)
-                            || self.shear_snow_golem(key)
-                        {
-                            sheared = true;
-                            break;
-                        }
-                    }
-                    let event = if sheared { 1000 } else { 1001 };
-                    let _ = ctx.signals.send(Signal::LevelEvent {
-                        dimension: ctx.dimension,
-                        event,
-                        at: dispenser,
-                        data: 0,
-                        global: false,
-                    });
-                    if sheared {
-                        super::dispenser::wear_shears(source, dispenser);
-                    }
-                }
-                super::dispenser::Action::Firework {
-                    pos,
-                    direction,
-                    flight,
-                    explosions,
-                } => {
-                    let velocity =
-                        super::dispenser::shoot_velocity(direction, 0.5, 1.0, &mut self.rng);
-                    let mut record = ferrite_entity::firework::new_firework(
-                        ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                        flight,
-                        explosions,
-                        None,
-                        &mut self.rng,
-                    );
-                    record.vel = ferrite_math::Vec3::new(velocity[0], velocity[1], velocity[2]);
+                return success;
+            }
+            Action::Fallback(inner) | Action::Overflow(inner) => {
+                return self.apply_dispense(ctx, source, dispenser, inner);
+            }
+            Action::Failed | Action::Empty | Action::CraftFailed => return false,
+            Action::Nothing => {}
+            Action::Projectile {
+                stack,
+                pos,
+                direction,
+            } => self.dispense_projectile(stack, *pos, *direction),
+            Action::PlaceBlock { pos, state } => {
+                self.place_blocks(ctx, &[(*pos, *state)]);
+                self.construct_golem(ctx, *pos);
+            }
+            Action::ReplaceBlock { pos, old, state } => {
+                // `Level.destroyBlock(pos, true)`, then the fluid.
+                self.spawn_block_drops(source, *pos, *old);
+                self.block_break_effect(ctx, *pos, *old);
+                self.place_blocks(ctx, &[(*pos, *state)]);
+            }
+            Action::Drop { .. } => {
+                if let Some(record) = dispenser::item_entity(action, &mut self.rng) {
                     self.entities.insert(record);
                 }
-                super::dispenser::Action::HorseChest {
-                    at,
-                    stack,
-                    eject,
-                    velocity,
-                } => {
-                    let cell = ferrite_math::AABB::new(
-                        f64::from(at[0]),
-                        f64::from(at[1]),
-                        f64::from(at[2]),
-                        f64::from(at[0]) + 1.0,
-                        f64::from(at[1]) + 1.0,
-                        f64::from(at[2]) + 1.0,
-                    );
-                    let keys = self.entities.query_vec(cell);
-                    let placed = keys
-                        .into_iter()
-                        .any(|key| ferrite_entity::horse::add_chest(&mut self.entities, key));
-                    if !placed {
-                        let drop = super::dispenser::Action::Drop {
-                            pos: eject,
-                            velocity,
-                            stack,
-                        };
-                        if let Some(record) = super::dispenser::item_entity(&drop, &mut self.rng) {
-                            self.entities.insert(record);
-                        }
-                    }
+            }
+            Action::Swallow { at, slot } => {
+                if !self.dispense_to_cube(source, dispenser, *at, *slot) {
+                    self.eject_from_dispenser(source, dispenser, *slot);
                 }
-                super::dispenser::Action::Equip {
-                    at,
-                    stack,
-                    slot,
-                    eject,
-                    velocity,
-                } => {
-                    if !self.equip_from_dispenser(at, &stack, slot) {
-                        let drop = super::dispenser::Action::Drop {
-                            pos: eject,
-                            velocity,
-                            stack,
-                        };
-                        if let Some(record) = super::dispenser::item_entity(&drop, &mut self.rng) {
-                            self.entities.insert(record);
-                        }
-                    }
+            }
+            Action::Tnt { at, slot } => {
+                if self.dispense_to_cube(source, dispenser, *at, *slot) {
+                    return true;
                 }
-                super::dispenser::Action::Vehicle { name, pos, yaw } => {
-                    let at = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
-                    let record = if ferrite_entity::vehicle::is_boat_name(&name) {
-                        ferrite_entity::vehicle::new_boat(&name, at, yaw)
-                    } else {
-                        ferrite_entity::vehicle::new_minecart(&name, at)
-                    };
-                    if let Some(record) = record {
-                        self.entities.insert(record);
-                    }
+                if !Self::tnt_explodes(ctx) {
+                    return false;
                 }
-                super::dispenser::Action::SpawnMob { kind, pos } => {
-                    let record = mob::new_mob(
+                dispenser::take_slot(source, dispenser, *slot);
+                self.spawn_tnt(*at, 80);
+            }
+            Action::Ignite {
+                at,
+                slot,
+                place,
+                tnt,
+            } => {
+                let frame = self
+                    .dimension_lights_portals(ctx)
+                    .then(|| super::portal::frame_blocks(source, *at))
+                    .flatten();
+                if let Some(frame) = frame {
+                    self.place_blocks(ctx, &frame);
+                } else if let Some(state) = place {
+                    self.place_blocks(ctx, &[(*at, *state)]);
+                    if super::fire::is_fire(*state) {
+                        let delay = super::fire::tick_delay(&mut self.rng);
+                        self.fire.schedule(*at, delay);
+                    }
+                } else if *tnt {
+                    if !Self::tnt_explodes(ctx) {
+                        return false;
+                    }
+                    self.spawn_tnt(*at, 80);
+                    self.place_blocks(ctx, &[(*at, 0)]);
+                } else {
+                    return false;
+                }
+                dispenser::wear_slot(source, dispenser, *slot, 1);
+            }
+            Action::BoneMeal { at, changed, tree } => {
+                for pos in changed {
+                    self.updates.block_changed(*pos);
+                }
+                if let Some(tree) = tree {
+                    self.random_ticks.bone_meal.push(*tree);
+                }
+                self.dispense_event(ctx, 1505, *at, 15);
+            }
+            Action::Vehicle {
+                stack,
+                name,
+                pos,
+                yaw,
+            } => {
+                let at = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
+                if let Some(record) = ferrite_entity::vehicle::new_vehicle(name, at, *yaw) {
+                    let record = super::entity_save::apply_item_data(record, stack, false);
+                    self.entities.insert(record);
+                }
+            }
+            Action::SpawnMob {
+                kind,
+                at,
+                slot,
+                settle,
+            } => {
+                let stack = dispenser::take_slot(source, dispenser, *slot);
+                self.spawn_mob_from_item(source, *kind, *at, *settle, &stack);
+            }
+            Action::ArmorStand { stack, at, yaw } => {
+                let foot = ferrite_math::Vec3::new(
+                    f64::from(at[0]) + 0.5,
+                    f64::from(at[1]),
+                    f64::from(at[2]) + 0.5,
+                );
+                if let Some(record) =
+                    ferrite_entity::non_mob::new_non_mob("minecraft:armor_stand", foot, *yaw)
+                {
+                    let record = super::entity_save::apply_item_data(record, stack, false);
+                    self.entities.insert(record);
+                }
+            }
+            Action::ReleaseMob { stack, at } => {
+                if let Some(kind) = stack.name().and_then(ferrite_entity::bucket::mob_in) {
+                    self.release_bucket_mob(
                         kind,
-                        ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                        &mut self.rng,
+                        [
+                            f64::from(at[0]) + 0.5,
+                            f64::from(at[1]),
+                            f64::from(at[2]) + 0.5,
+                        ],
+                        stack,
                     );
-                    self.entities.insert(record);
                 }
-                super::dispenser::Action::Event { event, at, data } => {
-                    let _ = ctx.signals.send(Signal::LevelEvent {
-                        dimension: ctx.dimension,
-                        event,
-                        at,
-                        data,
-                        global: false,
-                    });
+            }
+            Action::Equip {
+                at,
+                slot,
+                worn,
+                optional,
+            } => {
+                let stack = dispenser::peek_slot(source, dispenser, *slot);
+                if self.equip_from_dispenser(*at, &stack, *worn) {
+                    dispenser::take_slot(source, dispenser, *slot);
+                } else if *optional {
+                    return false;
+                } else {
+                    self.eject_from_dispenser(source, dispenser, *slot);
                 }
-                super::dispenser::Action::Arrow { pos, velocity } => {
-                    let record = ferrite_entity::arrow::new_arrow(
-                        ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                        ferrite_math::Vec3::new(velocity[0], velocity[1], velocity[2]),
-                        2.0,
-                        None,
-                        &mut self.rng,
+            }
+            Action::Shear { at, slot } => {
+                let sheared = self.entities.query_vec(cell(*at)).into_iter().any(|key| {
+                    self.shear_leashes(key)
+                        || self.shear_sheep(key) == Some(true)
+                        || self.shear_mooshroom(key)
+                        || self.shear_snow_golem(key)
+                });
+                if !sheared {
+                    return false;
+                }
+                dispenser::wear_slot(source, dispenser, *slot, 1);
+            }
+            Action::HarvestHive { at, state, comb } => {
+                if *comb {
+                    self.play_sound_near_with_source(
+                        block_sound_center(*at),
+                        "minecraft:block.beehive.shear",
+                        1.0,
+                        1.0,
+                        4,
                     );
-                    self.entities.insert(record);
-                }
-                super::dispenser::Action::Throw {
-                    kind,
-                    egg_variant,
-                    pos,
-                    direction,
-                } => {
-                    let velocity = super::dispenser::shoot_velocity(
-                        direction,
-                        super::dispenser::PROJECTILE_POWER,
-                        super::dispenser::PROJECTILE_UNCERTAINTY,
-                        &mut self.rng,
-                    );
-                    let mut record = arrow::new_thrown(
-                        kind,
-                        ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                        ferrite_math::Vec3::new(velocity[0], velocity[1], velocity[2]),
-                        None,
-                    );
-                    arrow::set_egg_variant(&mut record, egg_variant);
-                    self.entities.insert(record);
-                }
-                super::dispenser::Action::Drop { .. } => {
-                    if let Some(record) = super::dispenser::item_entity(&action, &mut self.rng) {
-                        self.entities.insert(record);
+                    if let Some(combs) = ferrite_item::ItemStack::from_name("minecraft:honeycomb") {
+                        self.entities.insert(item::pop_resource_stack(
+                            *at,
+                            &combs.copy_with_count(3),
+                            &mut self.rng,
+                        ));
                     }
                 }
-                super::dispenser::Action::Splash { pos, stack } => {
-                    self.splash_potion(pos, &stack);
+                let data = super::beehive::load(source, *at);
+                if let Some(emptied) = super::beehive::with_honey_level(*state, 0) {
+                    self.place_blocks(ctx, &[(*at, emptied)]);
                 }
-                super::dispenser::Action::Fire { pos, velocity } => {
-                    self.entities.insert(arrow::new_thrown(
-                        arrow::Kind::SmallFireball,
-                        ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                        ferrite_math::Vec3::new(velocity[0], velocity[1], velocity[2]),
-                        None,
-                    ));
+                self.release_hive_data(ctx, *at, *state, &data, true);
+            }
+            Action::HorseChest { at, slot } => {
+                let placed = self
+                    .entities
+                    .query_vec(cell(*at))
+                    .into_iter()
+                    .any(|key| ferrite_entity::horse::add_chest(&mut self.entities, key));
+                if placed {
+                    dispenser::take_slot(source, dispenser, *slot);
+                } else {
+                    self.eject_from_dispenser(source, dispenser, *slot);
                 }
-                super::dispenser::Action::PlaceBlock { pos, state } => {
-                    self.place_blocks(ctx, &[(pos, state)]);
-                    self.updates.block_changed(pos);
-                    self.construct_golem(ctx, pos);
+            }
+            Action::Brush { at, slot } => {
+                let brushed = self
+                    .entities
+                    .query_vec(cell(*at))
+                    .into_iter()
+                    .any(|key| self.brush_armadillo(key));
+                if !brushed {
+                    return false;
                 }
-                super::dispenser::Action::Nothing => {}
+                dispenser::wear_slot(source, dispenser, *slot, 16);
+            }
+            Action::Sound { at, sound } => {
+                self.play_sound_near_with_source(block_sound_center(*at), sound, 1.0, 1.0, 4);
+            }
+            Action::Splashes { at } => {
+                for _ in 0..5 {
+                    let at = ferrite_math::Vec3::new(
+                        f64::from(at[0]) + self.rng.next_f64(),
+                        f64::from(at[1]) + 1.0,
+                        f64::from(at[2]) + self.rng.next_f64(),
+                    );
+                    self.simple_particles("minecraft:splash", at, 1, [0.0; 3], 1.0);
+                }
+            }
+            Action::Evaporate { at } => {
+                let pitch = 2.6 + (self.rng.next_f32() - self.rng.next_f32()) * 0.8;
+                self.play_sound_near_with_source(
+                    block_sound_center(*at),
+                    "minecraft:block.fire.extinguish",
+                    0.5,
+                    pitch,
+                    4,
+                );
+                for _ in 0..8 {
+                    let at = at.map(|axis| f64::from(axis) + self.rng.next_f64());
+                    self.simple_particles(
+                        "minecraft:large_smoke",
+                        ferrite_math::Vec3::new(at[0], at[1], at[2]),
+                        1,
+                        [0.0; 3],
+                        0.0,
+                    );
+                }
+            }
+            Action::Event { event, at, data } => self.dispense_event(ctx, *event, *at, *data),
+            Action::Composted {
+                at,
+                state,
+                grew,
+                ready,
+            } => {
+                self.place_blocks(ctx, &[(*at, *state)]);
+                self.dispense_event(ctx, 1500, *at, i32::from(*grew));
+                if *ready {
+                    self.block_ticks.schedule(
+                        *at,
+                        super::block_ticks::BlockTick::ComposterReady,
+                        20,
+                    );
+                }
+            }
+            Action::Crafted {
+                recipe,
+                output,
+                drops,
+            } => {
+                for drop in drops {
+                    self.apply_dispense(ctx, source, dispenser, drop);
+                }
+                if let Some(recipe) = recipe.as_ref().filter(|_| !drops.is_empty()) {
+                    let center = dispenser.map(|axis| f64::from(axis) + 0.5);
+                    for (&uuid, p) in &self.players {
+                        let near = (center[0] - p.pos[0]).abs() < 8.5 + 0.3
+                            && p.pos[1] < center[1] + 8.5
+                            && p.pos[1] + 1.8 > center[1] - 8.5
+                            && (center[2] - p.pos[2]).abs() < 8.5 + 0.3;
+                        if near {
+                            super::recipe_unlock::push_plain(
+                                uuid,
+                                super::recipe_unlock::PlainEvent {
+                                    trigger: "minecraft:crafter_recipe_crafted",
+                                    table: Some(recipe.clone()),
+                                    item: output.clone(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
+        true
+    }
+
+    fn tnt_explodes(ctx: &TickContext) -> bool {
+        ctx.rules
+            .lock()
+            .map(|rules| SurvivalRules::from(&rules).tnt_explodes)
+            .unwrap_or(true)
+    }
+
+    /// `BaseFireBlock.inPortalDimension`.
+    fn dimension_lights_portals(&self, ctx: &TickContext) -> bool {
+        super::portal::counterpart(ctx.dimension).is_some()
+    }
+
+    /// `ServerLevel.sendParticles` of a particle without options.
+    fn simple_particles(
+        &self,
+        name: &str,
+        at: ferrite_math::Vec3,
+        count: i32,
+        spread: [f32; 3],
+        speed: f32,
+    ) {
+        let Some(id) = ferrite_data::registries::id("minecraft:particle_type", name) else {
+            return;
+        };
+        let update = packet(&LevelParticles {
+            particle: ferrite_protocol::types::ParticleOptions::new(id),
+            long_distance: false,
+            always_show: false,
+            x: at.x,
+            y: at.y,
+            z: at.z,
+            velocity_x: spread[0],
+            velocity_y: spread[1],
+            velocity_z: spread[2],
+            speed,
+            speed_y: speed,
+            speed_z: speed,
+            count: VarInt(count),
+            randomization: VarInt(0),
+        });
+        self.send_particles(at, &update);
+    }
+
+    /// The default dispense of the item in `slot`.
+    fn eject_from_dispenser(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        dispenser: [i32; 3],
+        slot: usize,
+    ) {
+        if let Some(record) = super::dispenser::eject_slot(source, dispenser, slot)
+            .and_then(|drop| super::dispenser::item_entity(&drop, &mut self.rng))
+        {
+            self.entities.insert(record);
+        }
+    }
+
+    /// `SulfurCube.equipItem` from a dispenser: an empty grown cube in the facing block takes one
+    /// item.
+    fn dispense_to_cube(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        dispenser: [i32; 3],
+        at: [i32; 3],
+        slot: usize,
+    ) -> bool {
+        let stack = super::dispenser::peek_slot(source, dispenser, slot);
+        if !stack
+            .name()
+            .is_some_and(|name| Self::mob_picks_up(MobKind::SulfurCube, name))
+        {
+            return false;
+        }
+        let [x, y, z] = at.map(f64::from);
+        let bounds = ferrite_math::AABB::new(x, y, z, x + 1.0, y + 1.0, z + 1.0);
+        let taker = self.entities.query_vec(bounds).into_iter().find(|&key| {
+            mob::state(&self.entities, key)
+                .is_some_and(|m| m.kind == MobKind::SulfurCube && !m.is_dead() && m.age >= 0)
+                && self
+                    .entities
+                    .data(key)
+                    .is_some_and(|data| data.absorbed.is_empty())
+        });
+        let Some(key) = taker else {
+            return false;
+        };
+        if let Some(data) = self.entities.data_mut(key) {
+            data.absorbed
+                .push(super::dispenser::take_slot(source, dispenser, slot));
+        }
+        if let Some(state) = mob::state_mut(&mut self.entities, key) {
+            state.persistent = true;
+        }
+        true
+    }
+
+    /// `Entity.shearOffAllLeashConnections`: leads to and from the entity come off.
+    fn shear_leashes(&mut self, key: ferrite_entity::EntityKey) -> bool {
+        let Some(uuid) = self.entities.data(key).map(|data| data.uuid) else {
+            return false;
+        };
+        let tied: Vec<_> = self
+            .entities
+            .keys()
+            .iter()
+            .copied()
+            .filter(|&other| {
+                mob::state(&self.entities, other)
+                    .and_then(|state| state.leash)
+                    .is_some_and(|(holder, _)| other == key || holder == uuid)
+            })
+            .collect();
+        for &other in &tied {
+            self.drop_lead(other);
+            if let Some(state) = mob::state_mut(&mut self.entities, other) {
+                state.leash = None;
+            }
+        }
+        if let Some(pos) = self.entities.pos(key).filter(|_| !tied.is_empty()) {
+            self.play_sound_near(pos, "minecraft:item.shears.snip", 1.0, 1.0);
+        }
+        !tied.is_empty()
+    }
+
+    /// `EntityType.spawn` of an item's mob in the block `at`; `settle` stands it on whatever is
+    /// in that block instead of at its bottom.
+    fn spawn_mob_from_item(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        kind: MobKind,
+        at: [i32; 3],
+        settle: bool,
+        stack: &ferrite_item::ItemStack,
+    ) {
+        let (x, z) = (f64::from(at[0]) + 0.5, f64::from(at[2]) + 0.5);
+        let y = if settle {
+            spawn_height(source, kind, at, false)
+        } else {
+            f64::from(at[1])
+        };
+        self.spawn_from_egg(kind, [x, y, z], stack, false);
+    }
+
+    /// `MobBucketItem.checkExtraContent`: the mob comes out with what its bucket remembers.
+    fn release_bucket_mob(
+        &mut self,
+        kind: MobKind,
+        at: [f64; 3],
+        bucket: &ferrite_item::ItemStack,
+    ) {
+        let at = ferrite_math::Vec3::new(at[0], at[1], at[2]);
+        let record = mob::new_mob(kind, at, &mut self.rng);
+        let saved = match bucket
+            .components
+            .get(ferrite_item::component_ids::BUCKET_ENTITY_DATA)
+            .map(|component| component.to_nbt())
+        {
+            Some(Ok(ferrite_nbt::Tag::Compound(saved))) => saved,
+            _ => ferrite_nbt::Compound::new(),
+        };
+        let mut record = super::entity_save::apply_item_data(record, bucket, false);
+        ferrite_entity::bucket::release(&mut record.data, &saved);
+        self.entities.insert(record);
+    }
+
+    /// `ProjectileDispenseBehavior`: `Projectile.spawnProjectileUsingShoot` with the item's
+    /// dispense config. Fire and wind charges pick their own direction.
+    fn dispense_projectile(
+        &mut self,
+        stack: &ferrite_item::ItemStack,
+        pos: [f64; 3],
+        direction: [f64; 3],
+    ) {
+        use super::dispenser::{launch_of, shoot_velocity};
+        let Some((name, launch)) = stack
+            .name()
+            .and_then(|name| Some((name.trim_start_matches("minecraft:"), launch_of(name)?)))
+        else {
+            return;
+        };
+        let at = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
+        let vel = if matches!(name, "fire_charge" | "wind_charge") {
+            // `RandomSource.triangle(step, 0.11485000000000001)` per axis.
+            let [x, y, z] = direction.map(|step| self.rng.triangle(step, 0.114_850_000_000_000_01));
+            if name == "fire_charge" {
+                let length = (x * x + y * y + z * z).sqrt().max(1.0e-5);
+                [x, y, z].map(|axis| axis / length * 0.1)
+            } else {
+                [x, y, z]
+            }
+        } else {
+            shoot_velocity(direction, launch.power, launch.uncertainty, &mut self.rng)
+        };
+        let vel = ferrite_math::Vec3::new(vel[0], vel[1], vel[2]);
+        let thrown = |kind| arrow::new_thrown(kind, at, vel, None);
+        let record = match name {
+            "arrow" | "tipped_arrow" | "spectral_arrow" => {
+                arrow::new_arrow_of(stack, at, vel, 2.0, None, &mut self.rng)
+            }
+            "egg" | "blue_egg" | "brown_egg" => {
+                let mut record = thrown(arrow::Kind::Egg);
+                arrow::set_egg_variant(&mut record, stack.name().and_then(arrow::egg_variant_of));
+                record
+            }
+            "splash_potion" | "lingering_potion" => {
+                let kind = if name == "splash_potion" {
+                    arrow::Kind::SplashPotion
+                } else {
+                    arrow::Kind::LingeringPotion
+                };
+                let record = arrow::new_thrown_potion(kind, at, vel, None, stack.clone());
+                self.thrown_potions.insert(record.data.uuid, stack.clone());
+                record
+            }
+            "firework_rocket" => angled_rocket(stack, at, vel, &mut self.rng),
+            "experience_bottle" => thrown(arrow::Kind::ExperienceBottle),
+            "fire_charge" => thrown(arrow::Kind::SmallFireball),
+            "wind_charge" => thrown(arrow::Kind::WindCharge),
+            _ => thrown(arrow::Kind::Snowball),
+        };
+        self.entities.insert(record);
     }
 
     fn player_snapshot(p: &Player) -> ai::PlayerSnapshot {
@@ -24379,6 +24966,7 @@ impl Region {
     /// 4 sideways and 2 up and down, gets the effects scaled by `1 - distance / 4`. Lasting effects
     /// last `scale * duration + 0.5` ticks (and are skipped when that is a second or less);
     /// instant ones act at `scale` of their strength.
+    #[cfg(test)]
     fn splash_potion(&mut self, center: [f64; 3], stack: &ferrite_item::ItemStack) {
         self.splash_potion_owned(center, stack, None);
     }
@@ -25227,9 +25815,11 @@ impl Region {
             self.entities
                 .insert(item::pop_resource_stack(block, &stack, &mut self.rng));
         }
-        for (name, at, yaw) in p.menus.vehicles.drain(..) {
+        let operator = p.permission > 0;
+        for (name, at, yaw, item) in p.menus.vehicles.drain(..) {
             let at = ferrite_math::Vec3::new(at[0], at[1], at[2]);
             if let Some(record) = ferrite_entity::vehicle::new_vehicle(&name, at, yaw) {
+                let record = super::entity_save::apply_item_data(record, &item, operator);
                 self.entities.insert(record);
             }
         }
@@ -25240,25 +25830,7 @@ impl Region {
             }
         }
         for (kind, at, bucket) in p.menus.released.drain(..) {
-            let at = ferrite_math::Vec3::new(at[0], at[1], at[2]);
-            let mut record = mob::new_mob(kind, at, &mut self.rng);
-            let saved = match bucket
-                .components
-                .get(ferrite_item::component_ids::BUCKET_ENTITY_DATA)
-                .map(|component| component.to_nbt())
-            {
-                Some(Ok(ferrite_nbt::Tag::Compound(saved))) => saved,
-                _ => ferrite_nbt::Compound::new(),
-            };
-            record.data.custom_name = match bucket
-                .effective_component(ferrite_item::component_ids::CUSTOM_NAME)
-            {
-                Some(ferrite_item::Component::CustomName(text)) => Some(text.to_plain_text()),
-                Some(ferrite_item::Component::Opaque(ferrite_nbt::Tag::String(name))) => Some(name),
-                _ => None,
-            };
-            ferrite_entity::bucket::release(&mut record.data, &saved);
-            self.entities.insert(record);
+            self.release_bucket_mob(kind, at, &bucket);
         }
         for (kind, contents) in p.menus.launched.drain(..) {
             let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
@@ -25317,6 +25889,9 @@ impl Region {
                 record.data.uuid = entity;
             }
             self.entities.insert(record);
+        }
+        for slot in std::mem::take(&mut p.menus.shots) {
+            self.fire_crossbow(p, slot);
         }
         for slot in std::mem::take(&mut p.menus.fishing) {
             self.use_fishing_rod(p, slot);
@@ -30903,6 +31478,19 @@ mod tests {
         );
     }
 
+    fn enchanted(item: &str, levels: &[(&str, i32)]) -> ferrite_item::ItemStack {
+        let mut stack = ferrite_item::ItemStack::from_name(item).unwrap();
+        let mut enchantments = ferrite_item::Enchantments::default();
+        for &(name, level) in levels {
+            enchantments.levels.insert(name.into(), level);
+        }
+        stack.components.insert(
+            ferrite_item::component_ids::ENCHANTMENTS,
+            ferrite_item::Component::Enchantments(enchantments),
+        );
+        stack
+    }
+
     fn enchanted_armor(item: &str, enchantment: &str, level: i32) -> ferrite_item::ItemStack {
         let mut stack = ferrite_item::ItemStack::from_name(item).unwrap();
         let mut enchantments = ferrite_item::Enchantments::default();
@@ -32212,26 +32800,76 @@ mod tests {
     }
 
     #[test]
-    fn a_crossbow_shot_awards_the_vanilla_trigger() {
+    fn a_crossbow_loads_its_ammunition_and_shoots_it_on_the_next_use() {
         let _turn = super::ADVANCEMENT_TEST_TURN
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let stack = |name: &str| ferrite_item::ItemStack::from_name(name).unwrap();
         let ctx = tick_context();
         let mut region = Region::default();
         let uuid = Uuid::from_u128(0x904);
         let mut player = test_player(uuid, 3004, [0.5, 64.0, 0.5], 0, &ctx);
         let slot = player.hand_slot(0);
-        player.inventory.set(
-            slot,
-            ferrite_item::ItemStack::from_name("minecraft:crossbow").unwrap(),
+        let crossbow = enchanted("minecraft:crossbow", &[("minecraft:multishot", 1)]);
+        player.inventory.set(slot, crossbow);
+        // Without ammunition the crossbow is not drawn.
+        player.start_use(0);
+        assert!(!player.using_bow);
+        player
+            .inventory
+            .set(20, stack("minecraft:spectral_arrow").copy_with_count(5));
+        player.start_use(0);
+        assert!(player.using_bow);
+        for charge in 1..=24 {
+            player.bow_charge = charge;
+            player.load_crossbow();
+        }
+        assert!(charged_projectiles(player.inventory.get(slot)).is_empty());
+        player.bow_charge = 25;
+        player.load_crossbow();
+        let loaded = charged_projectiles(player.inventory.get(slot));
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(
+            player.inventory.get(20).count,
+            4,
+            "one arrow for three shots"
         );
-        region.players.insert(uuid, player);
+        player.release_use();
         super::super::recipe_unlock::TEST_EVENTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        player.start_use(0);
+        assert_eq!(std::mem::take(&mut player.menus.shots), [slot]);
+        region.fire_crossbow(&mut player, slot);
 
-        region.fire_bow(uuid, 1.0, 0.0, 0.0);
+        let crossbow = player.inventory.get(slot);
+        assert!(charged_projectiles(crossbow).is_empty());
+        assert_eq!(crossbow.damage(), 3);
+        let arrows: Vec<_> = region
+            .entities
+            .keys()
+            .iter()
+            .map(|&key| {
+                let data = region.entities.data(key).unwrap();
+                assert_eq!(data.kind, arrow::spectral_arrow_type());
+                let state = data.arrow.unwrap();
+                assert!(state.critical && state.by_speed);
+                let speed = region.entities.vel(key).unwrap().length();
+                assert!((3.0..3.3).contains(&speed), "{speed}");
+                let intangible = data.thrown_potion.as_ref().is_some_and(|stack| {
+                    stack
+                        .components
+                        .get(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
+                        .is_some()
+                });
+                (data.yaw, intangible)
+            })
+            .collect();
+        assert_eq!(arrows.len(), 3);
+        assert_eq!(arrows.iter().filter(|(_, free)| *free).count(), 2);
+        let sides: Vec<f32> = arrows.iter().map(|(yaw, _)| yaw.round() / 10.0).collect();
+        assert!(sides.iter().any(|side| *side > 0.7) && sides.iter().any(|side| *side < -0.7));
         let events = super::super::recipe_unlock::TEST_EVENTS
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -32239,6 +32877,72 @@ mod tests {
             && matches!(event, super::super::recipe_unlock::Event::Plain(plain)
                 if plain.trigger == "minecraft:shot_crossbow"
                     && plain.item.as_deref() == Some("minecraft:crossbow"))));
+    }
+
+    #[test]
+    fn a_bow_uses_the_offhand_arrow_first_and_infinity_spares_only_plain_ones() {
+        let stack = |name: &str| ferrite_item::ItemStack::from_name(name).unwrap();
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0x905);
+        let mut player = test_player(uuid, 3005, [0.5, 64.0, 0.5], 0, &ctx);
+        let slot = player.hand_slot(0);
+        let bow = enchanted(
+            "minecraft:bow",
+            &[("minecraft:infinity", 1), ("minecraft:power", 3)],
+        );
+        player.inventory.set(slot, bow);
+        player.inventory.set(9, stack("minecraft:arrow"));
+        let offhand = ferrite_inventory::OFFHAND;
+        player
+            .inventory
+            .set(offhand, stack("minecraft:tipped_arrow"));
+        region.players.insert(uuid, player);
+        region.fire_bow(uuid, 1.0, 0.0, 0.0);
+        let p = &region.players[&uuid];
+        assert!(
+            p.inventory.get(offhand).is_empty(),
+            "the tipped arrow is used"
+        );
+        assert_eq!(p.inventory.get(slot).damage(), 1);
+        let key = region.entities.keys()[0];
+        let state = region.entities.data(key).unwrap().arrow.unwrap();
+        assert_eq!((state.damage, state.critical), (4.0, true));
+
+        region.fire_bow(uuid, 0.5, 0.0, 0.0);
+        let p = &region.players[&uuid];
+        assert_eq!(
+            p.inventory.get(9).count,
+            1,
+            "infinity keeps the plain arrow"
+        );
+        assert_eq!(region.entities.keys().len(), 2);
+        // Barely drawn, nothing leaves the string.
+        region.fire_bow(uuid, 0.1, 0.0, 0.0);
+        assert_eq!(region.entities.keys().len(), 2);
+    }
+
+    #[test]
+    fn a_named_spawn_egg_names_its_mob_and_applies_entity_data() {
+        use ferrite_item::{Component, component_ids as ids};
+        use ferrite_nbt::Tag;
+        let mut egg = ferrite_item::ItemStack::from_name("minecraft:pig_spawn_egg").unwrap();
+        egg.components.insert(
+            ids::CUSTOM_NAME,
+            Component::Opaque(Tag::String("Reuben".into())),
+        );
+        let data = ferrite_nbt::Compound::from_iter([
+            ("id".to_owned(), Tag::String("minecraft:pig".into())),
+            ("NoGravity".to_owned(), Tag::Byte(1)),
+        ]);
+        egg.components
+            .insert(ids::ENTITY_DATA, Component::Opaque(Tag::Compound(data)));
+        let mut region = Region::default();
+        region.spawn_from_egg(MobKind::Pig, [0.5, 64.0, 0.5], &egg, false);
+        let key = region.entities.keys()[0];
+        let data = region.entities.data(key).unwrap();
+        assert_eq!(data.custom_name.as_deref(), Some("Reuben"));
+        assert!(region.entities.flags(key).unwrap().has(Flags::NO_GRAVITY));
     }
 
     #[test]
@@ -37364,11 +38068,7 @@ mod tests {
             &source,
             [3, 65, 3],
             super::super::dispenser::Kind::Crafter,
-            &super::super::dispenser::DispenserData {
-                items,
-                disabled: 0,
-                owner: None,
-            },
+            &super::super::dispenser::DispenserData { items, disabled: 0 },
         );
         let ctx = bare_context(&source);
         let mut player = test_player(Uuid::from_u128(0xC4A7_7E01), 10, [3.5, 65.0, 4.5], 0, &ctx);
@@ -37455,11 +38155,7 @@ mod tests {
             &source,
             [3, 65, 3],
             super::super::dispenser::Kind::Crafter,
-            &super::super::dispenser::DispenserData {
-                items,
-                disabled: 0,
-                owner: None,
-            },
+            &super::super::dispenser::DispenserData { items, disabled: 0 },
         );
         second.tick_containers();
         let menu = second.menus.open.as_ref().unwrap();
@@ -37476,7 +38172,6 @@ mod tests {
             &super::super::dispenser::DispenserData {
                 items: vec![ferrite_item::ItemStack::empty(); 9],
                 disabled: 1,
-                owner: None,
             },
         );
         second.tick_containers();

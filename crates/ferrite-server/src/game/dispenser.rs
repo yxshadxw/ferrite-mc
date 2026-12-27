@@ -2,8 +2,8 @@
 //!
 //! Both are nine-slot block entities that fire one item when a redstone signal rises. A dropper
 //! moves the item into the container it faces (or drops it on the ground); a dispenser uses the
-//! item's own behaviour: arrows fly, eggs and snowballs are thrown, splash potions burst, fire
-//! charges light the facing block, and everything else is dropped like a dropper.
+//! item's own behaviour (`DispenseItemBehavior.bootStrap`), and everything else is dropped like a
+//! dropper does.
 
 use ferrite_data::blocks;
 use ferrite_entity::Rng;
@@ -11,7 +11,6 @@ use ferrite_item::ItemStack;
 use ferrite_math::Vec3;
 use ferrite_nbt::Tag;
 use std::collections::HashMap;
-use uuid::Uuid;
 
 use super::anvil::AnvilChunkSource;
 use super::block_container;
@@ -46,62 +45,46 @@ pub struct DispenserData {
     /// Vanilla `CrafterBlockEntity.disabledSlots`: one bit per crafter input. Always 0 for a
     /// dropper or dispenser.
     pub disabled: u16,
-    /// The player who placed a crafter, for `crafter_recipe_crafted`.
-    pub owner: Option<Uuid>,
 }
 
-fn uuid_words(uuid: Uuid) -> Vec<i32> {
-    let value = uuid.as_u128();
-    vec![
-        (value >> 96) as u32 as i32,
-        (value >> 64) as u32 as i32,
-        (value >> 32) as u32 as i32,
-        value as u32 as i32,
-    ]
-}
-
-fn uuid_from_words(words: &[i32]) -> Option<Uuid> {
-    let [a, b, c, d] = words else {
-        return None;
-    };
-    Some(Uuid::from_u128(
-        (u128::from(*a as u32) << 96)
-            | (u128::from(*b as u32) << 64)
-            | (u128::from(*c as u32) << 32)
-            | u128::from(*d as u32),
-    ))
-}
-
-/// What a trigger did with one item.
+/// What a trigger did with one item. The region carries it out and reports whether it worked;
+/// [`events`] then gives the sounds and smoke of the behaviour.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// A dispenser arrow, with its spawn position and velocity.
-    Arrow { pos: [f64; 3], velocity: [f64; 3] },
-    /// An egg or snowball (`ProjectileDispenseBehavior`): the dedicated projectile leaves the
-    /// dispenser; `direction` is the facing step that [`shoot_velocity`] turns into a velocity.
-    Throw {
-        kind: ferrite_entity::arrow::Kind,
-        /// The chicken variant of a brown or blue egg.
-        egg_variant: Option<u8>,
+    /// `ProjectileDispenseBehavior`: the stack's projectile leaves along `direction`
+    /// ([`launch_of`] gives its speed and sound).
+    Projectile {
+        stack: ItemStack,
         pos: [f64; 3],
         direction: [f64; 3],
     },
-    /// A splash or lingering potion to burst at the facing block.
-    Splash { pos: [f64; 3], stack: ItemStack },
-    /// A fire charge: a small fireball leaves the dispenser face (`DispenserBlock` fire charge).
-    Fire { pos: [f64; 3], velocity: [f64; 3] },
-    /// A block placed directly into air by a specialized dispense behaviour (`CarvedPumpkin`, etc.).
+    /// A block set by a behaviour.
     PlaceBlock { pos: [i32; 3], state: u16 },
-    /// A dropper (or an ordinary dispenser item) to eject.
+    /// `Level.destroyBlock(pos, true)` followed by the new block: a bucket emptied into grass.
+    ReplaceBlock { pos: [i32; 3], old: u16, state: u16 },
+    /// `DefaultDispenseItemBehavior.spawnItem`: the stack pops out of the face.
     Drop {
         pos: [f64; 3],
-        velocity: [f64; 3],
+        facing: [i32; 3],
         stack: ItemStack,
     },
-    /// Several effects of one dispense (a bucket placed and its empty remainder ejected).
+    /// A behaviour that hands the item to the default one, which plays its own sound and smoke
+    /// before the outer behaviour plays them again.
+    Fallback(Box<Action>),
+    /// The remainder of a used item that no longer fits inside, ejected with a sound of its own.
+    Overflow(Box<Action>),
+    /// Several effects of one dispense.
     Many(Vec<Action>),
-    /// A TNT block or item lit at the block: it becomes a primed TNT entity.
-    PrimeTnt { pos: [i32; 3] },
+    /// The TNT item: a primed TNT in the facing block unless `tnt_explodes` is off.
+    Tnt { at: [i32; 3], slot: usize },
+    /// Flint and steel: `place` is the lit block or the fire, `tnt` a TNT block to prime.
+    /// The tool wears even with nothing to light.
+    Ignite {
+        at: [i32; 3],
+        slot: usize,
+        place: Option<u16>,
+        tnt: bool,
+    },
     /// Bone meal grew something at `at`: the blocks that changed, and a stage-1 sapling the region
     /// has to grow into a tree.
     BoneMeal {
@@ -111,54 +94,147 @@ pub enum Action {
     },
     /// A boat or minecart entity placed by its dispense behaviour.
     Vehicle {
+        stack: ItemStack,
         name: String,
         pos: [f64; 3],
         yaw: f32,
     },
-    /// A spawn egg's mob, placed at the facing block.
+    /// A spawn egg's mob, placed in the facing block; `settle` moves it down onto the floor.
     SpawnMob {
         kind: ferrite_entity::mob::MobKind,
-        pos: [f64; 3],
+        at: [i32; 3],
+        slot: usize,
+        settle: bool,
     },
-    /// Armor or another wearable dispensed at the facing block: the region puts it on the first
-    /// player or mob there that has the slot free, else ejects it (`EquipmentDispenseItemBehavior`).
+    /// An armor stand facing the way the dispenser does.
+    ArmorStand {
+        stack: ItemStack,
+        at: [i32; 3],
+        yaw: f32,
+    },
+    /// The mob of a mob bucket.
+    ReleaseMob { stack: ItemStack, at: [i32; 3] },
+    /// `EquipmentDispenseItemBehavior.dispenseEquipment` with the item in `slot`. When nobody in
+    /// the facing block can wear it, a skull or carved pumpkin (`optional`) stays inside and
+    /// anything else is ejected.
     Equip {
         at: [i32; 3],
-        stack: ItemStack,
-        slot: ferrite_entity::EquipmentSlot,
-        eject: [f64; 3],
-        velocity: [f64; 3],
+        slot: usize,
+        worn: ferrite_entity::EquipmentSlot,
+        optional: bool,
     },
-    /// A firework rocket launched along `direction` (`FireworkRocketItem` dispense config:
-    /// power 0.5, uncertainty 1.0).
-    Firework {
-        pos: [f64; 3],
-        direction: [f64; 3],
-        flight: u8,
-        explosions: u8,
-    },
-    /// Shears used on whatever stands in the facing block (`ShearsDispenseItemBehavior`): the
-    /// region shears the first shearable entity and wears the shears, else plays the failure click.
-    Shear { at: [i32; 3] },
-    /// A chest for a tame donkey, mule or llama in the facing block (`ChestedHorse`); ejected
-    /// like a plain item when none stands there.
-    HorseChest {
+    /// A block a sulfur cube in the facing block swallows, else ejected.
+    Swallow { at: [i32; 3], slot: usize },
+    /// Shears used on whatever stands in the facing block (`ShearsDispenseItemBehavior`).
+    Shear { at: [i32; 3], slot: usize },
+    /// Shears or a glass bottle on a full hive: it is emptied, its bees come out and shears also
+    /// take the honeycomb.
+    HarvestHive {
         at: [i32; 3],
-        stack: ItemStack,
-        eject: [f64; 3],
-        velocity: [f64; 3],
+        state: u16,
+        comb: bool,
     },
-    /// A brush on whatever stands in the facing block (`BrushItem` dispense): an adult
-    /// armadillo sheds a scute and the brush wears by sixteen.
-    Brush { at: [i32; 3] },
+    /// A chest for a tame donkey, mule or llama in the facing block, else ejected.
+    HorseChest { at: [i32; 3], slot: usize },
+    /// A brush on whatever stands in the facing block: an adult armadillo sheds a scute and the
+    /// brush wears by sixteen.
+    Brush { at: [i32; 3], slot: usize },
+    /// A sound in the middle of a block.
+    Sound { at: [i32; 3], sound: &'static str },
+    /// The five splashes of a water bottle emptied on dirt.
+    Splashes { at: [i32; 3] },
+    /// Water that boils away in the nether.
+    Evaporate { at: [i32; 3] },
     /// A level event with no block change of its own (honeycomb's wax-on `3003`).
     Event { event: i32, at: [i32; 3], data: i32 },
-    /// The behaviour had nothing to act on (the failure click, `DispenserBlock` `1001`).
+    /// A dropper put its item into the composter below: the level event `1500` says whether that
+    /// added a layer, and a full one ripens 20 ticks later.
+    Composted {
+        at: [i32; 3],
+        state: u16,
+        grew: bool,
+        ready: bool,
+    },
+    /// A crafter made something; `drops` is what did not fit into the container it faces.
+    Crafted {
+        recipe: Option<String>,
+        output: Option<String>,
+        drops: Vec<Action>,
+    },
+    /// The crafter has no recipe (`1050`).
+    CraftFailed,
+    /// The behaviour had nothing to act on (the failure click, `1001`).
     Failed,
-    /// The dispenser had no item to give (vanilla plays only the failure click).
+    /// The dispenser had no item to give (only the failure click).
     Empty,
-    /// Nothing could move (a blocked facing side).
+    /// The dropper moved its item into a container, or could not: no sound either way.
     Nothing,
+}
+
+/// `ProjectileItem.DispenseConfig` of an item: power, uncertainty and the sound event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Launch {
+    pub power: f64,
+    pub uncertainty: f64,
+    pub event: i32,
+}
+
+/// [`Launch`] of the items `DispenserBlock.registerProjectileBehavior` lists.
+pub fn launch_of(name: &str) -> Option<Launch> {
+    let (power, uncertainty, event) = match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "arrow" | "tipped_arrow" | "spectral_arrow" | "egg" | "blue_egg" | "brown_egg"
+        | "snowball" => (1.1, 6.0, 1002),
+        "experience_bottle" | "splash_potion" | "lingering_potion" => (1.1 * 1.25, 3.0, 1002),
+        "firework_rocket" => (0.5, 1.0, 1004),
+        // These two pick their direction themselves (`FireChargeItem.asProjectile`).
+        "fire_charge" => (1.0, 6.666_666_5, 1018),
+        "wind_charge" => (1.0, 6.666_666_5, 1051),
+        _ => return None,
+    };
+    Some(Launch {
+        power,
+        uncertainty,
+        event,
+    })
+}
+
+/// The level events of a behaviour, as `(event, data)` at the dispenser: its sound (`1000`, `1001`
+/// when it failed, or the projectile's own) and the smoke `2000` towards `offset`.
+pub fn events(action: &Action, success: bool, offset: [i32; 3]) -> Vec<(i32, i32)> {
+    let direction = match offset {
+        [0, -1, 0] => 0,
+        [0, 1, 0] => 1,
+        [0, 0, -1] => 2,
+        [0, 0, 1] => 3,
+        [-1, 0, 0] => 4,
+        _ => 5,
+    };
+    let smoke = (2000, direction);
+    match action {
+        Action::Nothing | Action::Composted { .. } => Vec::new(),
+        Action::Empty => vec![(1001, 0)],
+        Action::CraftFailed => vec![(1050, 0)],
+        Action::Crafted { drops, .. } => drops
+            .iter()
+            .flat_map(|_| [(1049, 0), (2010, direction)])
+            .collect(),
+        Action::Projectile { stack, .. } => vec![
+            (
+                stack
+                    .name()
+                    .and_then(launch_of)
+                    .map_or(1002, |launch| launch.event),
+                0,
+            ),
+            smoke,
+        ],
+        Action::Fallback(_) => vec![(1000, 0), smoke, (1000, 0), smoke],
+        Action::Many(list) if list.iter().any(|each| matches!(each, Action::Overflow(_))) => {
+            vec![(1000, 0), smoke, (1000, 0), smoke]
+        }
+        _ if success => vec![(1000, 0), smoke],
+        _ => vec![(1001, 0), smoke],
+    }
 }
 
 fn name_at(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<&'static str> {
@@ -232,33 +308,9 @@ pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> DispenserData {
         }
         _ => 0,
     };
-    let owner = match source
-        .block_entity(x, y, z)
-        .and_then(|entity| entity.data.get("owner").cloned())
-    {
-        Some(Tag::IntArray(words)) => uuid_from_words(&words),
-        _ => None,
-    };
     DispenserData {
         items: block_container::load_slots(source, [x, y, z], SIZE),
         disabled,
-        owner,
-    }
-}
-
-/// Records the player who placed a crafter, so its crafts complete `crafter_recipe_crafted`.
-pub fn set_owner(source: &AnvilChunkSource, [x, y, z]: [i32; 3], owner: Uuid) {
-    super::block_entities_extra::ensure_by_block(source, [x, y, z], "minecraft:crafter");
-    let words = uuid_words(owner);
-    let result = source.update_block_entity(x, y, z, |entity| {
-        let Some(entity) = entity else {
-            return (false, ());
-        };
-        entity.data.insert("owner".into(), Tag::IntArray(words));
-        (true, ())
-    });
-    if let Err(error) = result {
-        tracing::warn!(x, y, z, %error, "could not store crafter owner");
     }
 }
 
@@ -287,34 +339,43 @@ pub fn store(source: &AnvilChunkSource, [x, y, z]: [i32; 3], kind: Kind, data: &
     }
 }
 
-/// Vanilla `DispenserBlockEntity.getRandomSlot`: the first non-empty slot (the vanilla random
-/// choice only changes which of several stacks fires).
-fn first_slot(items: &[ItemStack]) -> Option<usize> {
-    items.iter().position(|stack| !stack.is_empty())
+/// Vanilla `DispenserBlockEntity.getRandomSlot`: every filled slot is equally likely.
+fn random_slot(items: &[ItemStack], rng: &mut Rng) -> Option<usize> {
+    let mut chosen = None;
+    let mut odds = 1;
+    for (slot, stack) in items.iter().enumerate() {
+        if !stack.is_empty() {
+            if rng.next_int(odds) == 0 {
+                chosen = Some(slot);
+            }
+            odds += 1;
+        }
+    }
+    chosen
 }
 
-fn center([x, y, z]: [i32; 3], offset: [i32; 3]) -> [f64; 3] {
+/// `DispenserBlock.getDispensePosition(source, scale, (0, lift, 0))`.
+fn dispense_position(pos: [i32; 3], offset: [i32; 3], scale: f64, lift: f64) -> [f64; 3] {
     [
-        f64::from(x) + 0.5 + f64::from(offset[0]) * 0.6,
-        f64::from(y) + 0.5 + f64::from(offset[1]) * 0.6,
-        f64::from(z) + 0.5 + f64::from(offset[2]) * 0.6,
+        f64::from(pos[0]) + 0.5 + f64::from(offset[0]) * scale,
+        f64::from(pos[1]) + 0.5 + f64::from(offset[1]) * scale + lift,
+        f64::from(pos[2]) + 0.5 + f64::from(offset[2]) * scale,
     ]
 }
 
-/// `ProjectileItem.DispenseConfig.DEFAULT` position: the block centre moved 0.7 along the facing
-/// and 0.1 up (`DispenserBlock.getDispensePosition(source, 0.7, (0, 0.1, 0))`).
-fn projectile_position([x, y, z]: [i32; 3], offset: [i32; 3]) -> [f64; 3] {
-    [
-        f64::from(x) + 0.5 + f64::from(offset[0]) * 0.7,
-        f64::from(y) + 0.5 + f64::from(offset[1]) * 0.7 + 0.1,
-        f64::from(z) + 0.5 + f64::from(offset[2]) * 0.7,
-    ]
+fn direction(offset: [i32; 3]) -> [f64; 3] {
+    offset.map(f64::from)
 }
 
-/// `ProjectileItem.DispenseConfig.DEFAULT` power.
-pub const PROJECTILE_POWER: f64 = 1.1;
-/// `ProjectileItem.DispenseConfig.DEFAULT` uncertainty.
-pub const PROJECTILE_UNCERTAINTY: f64 = 6.0;
+/// `Direction.toYRot` of a facing; up and down count as south.
+fn yaw_of(offset: [i32; 3]) -> f32 {
+    match offset {
+        [0, _, -1] => 180.0,
+        [-1, _, 0] => 90.0,
+        [1, _, 0] => 270.0,
+        _ => 0.0,
+    }
+}
 
 /// `Projectile.getMovementToShoot`: the normalized direction plus a triangular deviation of
 /// `0.0172275 * uncertainty` on every axis, scaled by `power`.
@@ -338,277 +399,206 @@ pub fn shoot_velocity(
     out
 }
 
-/// Vanilla `DispenserBlock.dispenseFrom`: consumes one item and reports what the region must
-/// spawn or apply. `dropper` containers receive the item through [`hopper`](super::hopper)'s
-/// insertion rules.
-pub fn dispense(source: &AnvilChunkSource, pos: [i32; 3], kind: Kind, peaceful: bool) -> Action {
+/// `DefaultDispenseItemBehavior.spawnItem` of one stack.
+fn drop_of(pos: [i32; 3], offset: [i32; 3], stack: ItemStack) -> Action {
+    let mut at = dispense_position(pos, offset, 0.7, 0.0);
+    at[1] -= if offset[1] != 0 { 0.125 } else { 0.15625 };
+    Action::Drop {
+        pos: at,
+        facing: offset,
+        stack,
+    }
+}
+
+/// One dispense in progress: the item in `slot` meets the block in front.
+struct Shot<'a> {
+    source: &'a AnvilChunkSource,
+    pos: [i32; 3],
+    kind: Kind,
+    data: DispenserData,
+    slot: usize,
+    offset: [i32; 3],
+    target: [i32; 3],
+}
+
+impl Shot<'_> {
+    fn stack(&self) -> &ItemStack {
+        &self.data.items[self.slot]
+    }
+
+    fn save(&self) {
+        store(self.source, self.pos, self.kind, &self.data);
+    }
+
+    /// Takes one item out of the slot (`ItemStack.split(1)`).
+    fn take(&mut self) -> ItemStack {
+        let stack = &mut self.data.items[self.slot];
+        let one = stack.copy_with_count(1);
+        stack.count -= 1;
+        if stack.count <= 0 {
+            *stack = ItemStack::empty();
+        }
+        self.save();
+        one
+    }
+
+    fn eject(&mut self) -> Action {
+        let stack = self.take();
+        drop_of(self.pos, self.offset, stack)
+    }
+
+    /// `this.defaultDispenseItemBehavior.dispense(source, dispensed)` inside another behaviour.
+    fn fallback(&mut self) -> Action {
+        Action::Fallback(Box::new(self.eject()))
+    }
+
+    /// `DefaultDispenseItemBehavior.consumeWithRemainder`: one item is used up and its remainder
+    /// (an empty bucket) takes its place, joins another stack, or is ejected.
+    fn consume(&mut self, remainder: ItemStack, mut done: Vec<Action>) -> Action {
+        self.take();
+        if self.stack().is_empty() {
+            self.data.items[self.slot] = remainder;
+        } else if let Some(left) = super::hopper::insert(&mut self.data.items, remainder) {
+            let drop = drop_of(self.pos, self.offset, left);
+            done.push(Action::Overflow(Box::new(drop)));
+        }
+        self.save();
+        Action::Many(done)
+    }
+}
+
+/// Vanilla `DispenserBlock.dispenseFrom`, `DropperBlock.dispenseFrom` and
+/// `CrafterBlock.dispenseFrom`: uses one item and reports what the region must spawn or apply.
+pub fn dispense(
+    source: &AnvilChunkSource,
+    entities: &ferrite_entity::EntityStore,
+    pos: [i32; 3],
+    kind: Kind,
+    peaceful: bool,
+    rng: &mut Rng,
+) -> Action {
     let Some(offset) = facing(source, pos) else {
         return Action::Nothing;
     };
     let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
-    let mut data = load(source, pos);
-    let Some(slot) = first_slot(&data.items) else {
-        return if kind == Kind::Crafter {
-            Action::Nothing
-        } else {
-            Action::Empty
-        };
+    let data = load(source, pos);
+    if kind == Kind::Crafter {
+        return craft(source, entities, pos, offset, data, rng);
+    }
+    let Some(slot) = random_slot(&data.items, rng) else {
+        return Action::Empty;
     };
-    let name = data.items[slot]
+    let mut shot = Shot {
+        source,
+        pos,
+        kind,
+        data,
+        slot,
+        offset,
+        target,
+    };
+    if kind == Kind::Dropper {
+        if offset == [0, -1, 0]
+            && let Some(state) = state_at(source, target)
+            && super::composter::level_of(state)
+                .is_some_and(|level| level < super::composter::MAX_LEVEL)
+            && let Some(super::composter::ComposterUse::Filled { state: next, ready }) =
+                super::composter::use_on(state, shot.stack(), rng)
+        {
+            shot.take();
+            return Action::Composted {
+                at: target,
+                state: next,
+                grew: next != state,
+                ready,
+            };
+        }
+        // A container in front takes the item or the dropper keeps it.
+        let mut one = [shot.stack().copy_with_count(1)];
+        return match super::hopper::give(source, entities, pos, offset, &mut one, rng) {
+            None => shot.eject(),
+            Some(moved) => {
+                if moved {
+                    shot.take();
+                }
+                Action::Nothing
+            }
+        };
+    }
+    let name = shot
+        .stack()
         .name()
         .map(|name| name.strip_prefix("minecraft:").unwrap_or(name).to_owned())
         .unwrap_or_default();
-
-    // Vanilla `CrafterBlock.dispenseFrom`: match the 3x3 grid against crafting recipes, consume 1
-    // from each occupied slot, and insert the output into the facing container or eject it.
-    if kind == Kind::Crafter {
-        // Disabled inputs neither craft nor get consumed (vanilla `CrafterBlockEntity`
-        // `getNonEmptyItems` skips them).
-        let grid: Vec<ItemStack> = data
-            .items
-            .iter()
-            .enumerate()
-            .map(|(slot, item)| {
-                if data.disabled & (1 << slot) != 0 {
-                    ItemStack::empty()
-                } else {
-                    item.clone()
-                }
-            })
-            .collect();
-        let output = super::crafting::crafter().craft(&grid, 3);
-        if output.is_empty() {
-            return Action::Nothing;
-        }
-        if let Some(owner) = data.owner
-            && let Some(recipe) = super::crafting::crafter_recipe(&grid, 3)
-        {
-            super::recipe_unlock::push_plain(
-                owner,
-                super::recipe_unlock::PlainEvent {
-                    trigger: "minecraft:crafter_recipe_crafted",
-                    table: Some(recipe),
-                    item: output.name().map(str::to_owned),
-                    ..Default::default()
-                },
-            );
-        }
-        for (slot, item) in data.items.iter_mut().enumerate() {
-            if data.disabled & (1 << slot) != 0 {
-                continue;
-            }
-            if !item.is_empty() {
-                item.count -= 1;
-                if item.count <= 0 {
-                    *item = ItemStack::empty();
-                }
-            }
-        }
-        store(source, pos, kind, &data);
-        if let Some(target_name) = name_at(source, target)
-            && let Some(size) = block_container::inventory_slots(target_name)
-        {
-            let mut target_items = block_container::load_slots(source, target, size);
-            if block_container::accepts(target_name, &output) {
-                match super::hopper::insert(&mut target_items, output.clone()) {
-                    None => {
-                        block_container::store_slots(source, target, target_name, &target_items);
-                        return Action::Nothing;
-                    }
-                    Some(rem) if rem.count < output.count => {
-                        block_container::store_slots(source, target, target_name, &target_items);
-                        return Action::Drop {
-                            pos: center(pos, offset),
-                            velocity: [
-                                f64::from(offset[0]) * 0.25,
-                                f64::from(offset[1]) * 0.25 + 0.1,
-                                f64::from(offset[2]) * 0.25,
-                            ],
-                            stack: rem,
-                        };
-                    }
-                    _ => {}
-                }
-            }
-        }
-        return Action::Drop {
-            pos: center(pos, offset),
-            velocity: [
-                f64::from(offset[0]) * 0.25,
-                f64::from(offset[1]) * 0.25 + 0.1,
-                f64::from(offset[2]) * 0.25,
-            ],
-            stack: output,
-        };
-    }
-
-    // A dropper always tries the facing container first, and drops the item when that fails.
-    if kind == Kind::Dropper {
-        if let Some(target_name) = name_at(source, target)
-            && let Some(size) = block_container::inventory_slots(target_name)
-        {
-            let mut target_items = block_container::load_slots(source, target, size);
-            let mut one = data.items[slot].clone();
-            one.count = 1;
-            if block_container::accepts(target_name, &one)
-                && super::hopper::insert(&mut target_items, one).is_none()
-            {
-                data.items[slot].count -= 1;
-                if data.items[slot].count <= 0 {
-                    data.items[slot] = ItemStack::empty();
-                }
-                block_container::store_slots(source, target, target_name, &target_items);
-                store(source, pos, kind, &data);
-                return Action::Nothing;
-            }
-        }
-        return eject(&mut data, source, pos, kind, slot, offset);
-    }
-
-    if kind == Kind::Dispenser && name == "chest" {
-        let single = one(data.items[slot].clone());
-        data.items[slot].count -= 1;
-        if data.items[slot].count <= 0 {
-            data.items[slot] = ItemStack::empty();
-        }
-        store(source, pos, kind, &data);
-        return Action::HorseChest {
-            at: target,
-            stack: single,
-            eject: center(pos, offset),
-            velocity: [
-                f64::from(offset[0]) * 0.2,
-                f64::from(offset[1]) * 0.2,
-                f64::from(offset[2]) * 0.2,
-            ],
-        };
-    }
-    if kind == Kind::Dispenser
-        && name != "carved_pumpkin"
-        && !(name == "wither_skeleton_skull" && block_is_air(source, target))
-        && let Some(worn) = match ferrite_inventory::equipment_slot(&data.items[slot]) {
-            "feet" => Some(ferrite_entity::EquipmentSlot::Feet),
-            "legs" => Some(ferrite_entity::EquipmentSlot::Legs),
-            "chest" => Some(ferrite_entity::EquipmentSlot::Chest),
-            "head" => Some(ferrite_entity::EquipmentSlot::Head),
-            "body" => Some(ferrite_entity::EquipmentSlot::Body),
-            "saddle" => Some(ferrite_entity::EquipmentSlot::Saddle),
-            _ => None,
-        }
-    {
-        let single = one(data.items[slot].clone());
-        data.items[slot].count -= 1;
-        if data.items[slot].count <= 0 {
-            data.items[slot] = ItemStack::empty();
-        }
-        store(source, pos, kind, &data);
-        return Action::Equip {
-            at: target,
-            stack: single,
-            slot: worn,
-            eject: center(pos, offset),
-            velocity: [
-                f64::from(offset[0]) * 0.2,
-                f64::from(offset[1]) * 0.2,
-                f64::from(offset[2]) * 0.2,
-            ],
-        };
-    }
-    if kind == Kind::Dispenser
-        && name == "wither_skeleton_skull"
-        && let Some(action) = wither_skull(source, pos, kind, &mut data, slot, target, peaceful)
-    {
-        return action;
-    }
-    if let Some(action) = special(source, pos, kind, &mut data, slot, &name, target) {
-        return action;
-    }
-
-    let action = match name.as_str() {
-        "arrow" => Action::Arrow {
-            pos: center(pos, offset),
-            velocity: [
-                f64::from(offset[0]) * 1.1,
-                f64::from(offset[1]) * 1.1,
-                f64::from(offset[2]) * 1.1,
-            ],
-        },
-        "egg" | "brown_egg" | "blue_egg" | "snowball" => Action::Throw {
-            kind: if name == "snowball" {
-                ferrite_entity::arrow::Kind::Snowball
-            } else {
-                ferrite_entity::arrow::Kind::Egg
-            },
-            egg_variant: ferrite_entity::arrow::egg_variant_of(&format!("minecraft:{name}")),
-            pos: projectile_position(pos, offset),
-            direction: [
-                f64::from(offset[0]),
-                f64::from(offset[1]),
-                f64::from(offset[2]),
-            ],
-        },
-        "splash_potion" | "lingering_potion" => Action::Splash {
-            pos: center(pos, offset),
-            stack: one(data.items[slot].clone()),
-        },
-        "fire_charge" => Action::Fire {
-            pos: center(pos, offset),
-            velocity: [
-                f64::from(offset[0]) * 0.3,
-                f64::from(offset[1]) * 0.3,
-                f64::from(offset[2]) * 0.3,
-            ],
-        },
-        "carved_pumpkin" | "jack_o_lantern" => {
-            if name_at(source, target) != Some("minecraft:air") {
-                return Action::Nothing;
-            }
-            let facing_name = property_at(source, pos, "facing").unwrap_or("north");
-            let horiz_facing = match facing_name {
-                "south" | "west" | "east" => facing_name,
-                _ => "north",
-            };
-            let pumpkin_id = format!("minecraft:{name}");
-            let Some(pumpkin_state) = blocks::state_id(&pumpkin_id, &[("facing", horiz_facing)])
-                .or_else(|| blocks::default_state(&pumpkin_id))
-            else {
-                return eject(&mut data, source, pos, kind, slot, offset);
-            };
-            if super::golem::can_spawn_with_pumpkin(target, pumpkin_state, |x, y, z| {
-                source.block(x, y, z).and_then(|s| u16::try_from(s).ok())
-            }) {
-                Action::PlaceBlock {
-                    pos: target,
-                    state: pumpkin_state,
-                }
-            } else {
-                return eject(&mut data, source, pos, kind, slot, offset);
-            }
-        }
-        _ => return eject(&mut data, source, pos, kind, slot, offset),
-    };
-    data.items[slot].count -= 1;
-    if data.items[slot].count <= 0 {
-        data.items[slot] = ItemStack::empty();
-    }
-    store(source, pos, kind, &data);
-    action
+    behave(&mut shot, &name, peaceful, rng)
 }
 
-fn block_is_air(source: &AnvilChunkSource, pos: [i32; 3]) -> bool {
-    state_at(source, pos).is_some_and(|s| ferrite_data::block_props::get(s).is_air)
+/// `CrafterBlock.dispenseFrom`: matches the grid, uses one item of every slot and passes the
+/// result and what the ingredients leave behind on to `dispenseItem`.
+fn craft(
+    source: &AnvilChunkSource,
+    entities: &ferrite_entity::EntityStore,
+    pos: [i32; 3],
+    offset: [i32; 3],
+    mut data: DispenserData,
+    rng: &mut Rng,
+) -> Action {
+    let crafter = super::crafting::crafter();
+    let disabled = data.disabled;
+    let mut grid = data.items.clone();
+    for (slot, item) in grid.iter_mut().enumerate() {
+        if disabled & (1 << slot) != 0 {
+            *item = ItemStack::empty();
+        }
+    }
+    let output = crafter.craft(&grid, 3);
+    if output.is_empty() {
+        return Action::CraftFailed;
+    }
+    let recipe = super::crafting::crafter_recipe(&grid, 3);
+    // `CraftingRecipe.getRemainingItems`: a copied book stays, buckets and bottles come back.
+    let kept = crafter.remainder(&grid, 3);
+    let mut results = vec![output.clone()];
+    for (slot, item) in data.items.iter_mut().enumerate() {
+        if item.is_empty() || disabled & (1 << slot) != 0 {
+            continue;
+        }
+        if kept == Some(slot) {
+            results.push(item.copy_with_count(1));
+        } else if let Some(rest) = ferrite_inventory::craft_remainder(item.item) {
+            results.push(rest);
+        }
+        item.count -= 1;
+        if item.count <= 0 {
+            *item = ItemStack::empty();
+        }
+    }
+    store(source, pos, Kind::Crafter, &data);
+    let mut drops = Vec::new();
+    for result in results {
+        let mut rest = [result];
+        while !rest[0].is_empty()
+            && super::hopper::give(source, entities, pos, offset, &mut rest, rng) == Some(true)
+        {
+        }
+        let [rest] = rest;
+        if !rest.is_empty() {
+            drops.push(drop_of(pos, offset, rest));
+        }
+    }
+    Action::Crafted {
+        recipe,
+        output: output.name().map(str::to_owned),
+        drops,
+    }
 }
 
-/// `ItemStack.hurtAndBreak(1)`: one point of damage, and the last point breaks the item.
-fn hurt_and_break(item: &mut ItemStack) {
-    hurt_and_break_by(item, 1);
-}
-
+/// `ItemStack.hurtAndBreak`: `amount` points of damage, and the last point breaks the item.
 fn hurt_and_break_by(item: &mut ItemStack, amount: i32) {
     let worn = item.damage() + amount;
     if item.max_damage().is_some_and(|max| worn >= max) {
         *item = ItemStack::empty();
-    } else {
+    } else if item.max_damage().is_some() {
         item.components.insert(
             ferrite_item::component_ids::DAMAGE,
             ferrite_item::Component::Damage(worn),
@@ -616,22 +606,43 @@ fn hurt_and_break_by(item: &mut ItemStack, amount: i32) {
     }
 }
 
-/// Wears the dispenser's first pair of shears by one (a successful `ShearsDispenseItemBehavior`).
-pub fn wear_shears(source: &AnvilChunkSource, pos: [i32; 3]) {
-    wear_item(source, pos, "minecraft:shears", 1);
-}
-
-/// Wears the dispenser's first `name` item by `amount` points.
-pub fn wear_item(source: &AnvilChunkSource, pos: [i32; 3], name: &str, amount: i32) {
+/// Wears the tool in `slot` of the dispenser at `pos`.
+pub fn wear_slot(source: &AnvilChunkSource, pos: [i32; 3], slot: usize, amount: i32) {
     let mut data = load(source, pos);
-    if let Some(slot) = data
-        .items
-        .iter()
-        .position(|stack| stack.name() == Some(name))
-    {
-        hurt_and_break_by(&mut data.items[slot], amount);
+    if let Some(item) = data.items.get_mut(slot).filter(|item| !item.is_empty()) {
+        hurt_and_break_by(item, amount);
         store(source, pos, Kind::Dispenser, &data);
     }
+}
+
+/// The item in `slot`, left where it is.
+pub fn peek_slot(source: &AnvilChunkSource, pos: [i32; 3], slot: usize) -> ItemStack {
+    load(source, pos)
+        .items
+        .get(slot)
+        .map_or_else(ItemStack::empty, |stack| stack.copy_with_count(1))
+}
+
+/// Takes one item out of `slot` for a behaviour whose success only the region could tell.
+pub fn take_slot(source: &AnvilChunkSource, pos: [i32; 3], slot: usize) -> ItemStack {
+    let mut data = load(source, pos);
+    let Some(item) = data.items.get_mut(slot).filter(|item| !item.is_empty()) else {
+        return ItemStack::empty();
+    };
+    let one = item.copy_with_count(1);
+    item.count -= 1;
+    if item.count <= 0 {
+        *item = ItemStack::empty();
+    }
+    store(source, pos, Kind::Dispenser, &data);
+    one
+}
+
+/// The default behaviour for `slot`: the item pops out.
+pub fn eject_slot(source: &AnvilChunkSource, pos: [i32; 3], slot: usize) -> Option<Action> {
+    let offset = facing(source, pos)?;
+    let stack = take_slot(source, pos, slot);
+    (!stack.is_empty()).then(|| drop_of(pos, offset, stack))
 }
 
 /// Reads the facing block's state.
@@ -639,6 +650,17 @@ fn state_at(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<u16> {
     source
         .block(pos[0], pos[1], pos[2])
         .and_then(|state| u16::try_from(state).ok())
+}
+
+fn is_air(state: u16) -> bool {
+    ferrite_data::block_props::get(state).is_air
+}
+
+fn holds_water(state: u16) -> bool {
+    use ferrite_data::block_props::FluidKind;
+    ferrite_data::block_props::get(state)
+        .fluid
+        .is_some_and(|(kind, _, _)| matches!(kind, FluidKind::Water | FluidKind::FlowingWater))
 }
 
 /// Fire placement checks over a bare chunk source.
@@ -656,417 +678,366 @@ impl super::fire::FireWorld for SourceFire<'_> {
     }
 }
 
-/// Vanilla `DefaultDispenseItemBehavior.consumeWithRemainder`: one item is used up and its
-/// remainder (an empty bucket) takes its place, joins another stack, or is ejected.
-fn consume_with_remainder(
-    data: &mut DispenserData,
-    slot: usize,
-    remainder: ItemStack,
-    pos: [i32; 3],
-    offset: [i32; 3],
-) -> Option<Action> {
-    data.items[slot].count -= 1;
-    if data.items[slot].count <= 0 {
-        data.items[slot] = remainder;
+/// `EquipmentDispenseItemBehavior`: the slot an equippable item is worn in, `None` when a
+/// dispenser does not put it on anyone (`Equippable.dispensable`).
+fn worn_slot(stack: &ItemStack) -> Option<ferrite_entity::EquipmentSlot> {
+    use ferrite_entity::EquipmentSlot;
+    if let Some(ferrite_item::Component::Opaque(Tag::Compound(equippable))) =
+        stack.effective_component(ferrite_item::component_ids::EQUIPPABLE)
+        && matches!(equippable.get("dispensable"), Some(Tag::Byte(0)))
+    {
         return None;
     }
-    let left = super::hopper::insert(&mut data.items, remainder)?;
-    Some(Action::Drop {
-        pos: center(pos, offset),
-        velocity: [
-            f64::from(offset[0]) * 0.2,
-            f64::from(offset[1]) * 0.2,
-            f64::from(offset[2]) * 0.2,
-        ],
-        stack: left,
+    Some(match ferrite_inventory::equipment_slot(stack) {
+        "feet" => EquipmentSlot::Feet,
+        "legs" => EquipmentSlot::Legs,
+        "chest" => EquipmentSlot::Chest,
+        "head" => EquipmentSlot::Head,
+        "body" => EquipmentSlot::Body,
+        "saddle" => EquipmentSlot::Saddle,
+        "offhand" => EquipmentSlot::OffHand,
+        _ => return None,
     })
 }
 
-fn with_remainder(
-    source: &AnvilChunkSource,
-    pos: [i32; 3],
-    kind: Kind,
-    data: &mut DispenserData,
-    slot: usize,
-    remainder: &str,
-    first: Action,
-) -> Action {
-    let offset = facing(source, pos).unwrap_or([0, 1, 0]);
-    let leftover = ItemStack::from_name(remainder)
-        .and_then(|bucket| consume_with_remainder(data, slot, bucket, pos, offset));
-    store(source, pos, kind, data);
-    match leftover {
-        Some(drop) => Action::Many(vec![first, drop]),
-        None => first,
+fn equip(shot: &mut Shot<'_>, optional: bool) -> Action {
+    match worn_slot(shot.stack()) {
+        Some(worn) => Action::Equip {
+            at: shot.target,
+            slot: shot.slot,
+            worn,
+            optional,
+        },
+        None if optional => Action::Failed,
+        None => shot.eject(),
     }
 }
 
-/// Vanilla `DispenseItemBehavior` entries that act on the facing block: buckets, flint and
-/// steel, bone meal, TNT and glowstone. `None` means the item has no such behaviour here (or it
-/// does not apply), so the caller falls back to the default: the item is ejected.
-/// `WitherSkullBlock` dispense behaviour: a skull is placed only where it would complete the
-/// wither pattern and the world allows the summon (`canSpawnMob`: the soul sand T below, at least
-/// two blocks above the bottom of the world, never in Peaceful). Otherwise it is worn like any
-/// other head equipment.
-fn wither_skull(
-    source: &AnvilChunkSource,
-    pos: [i32; 3],
-    kind: Kind,
-    data: &mut DispenserData,
-    slot: usize,
-    target: [i32; 3],
-    peaceful: bool,
-) -> Option<Action> {
-    let state = state_at(source, target)?;
-    let flags = ferrite_data::block_props::get(state);
-    let base = super::golem::can_spawn_wither(target, |x, y, z| state_at(source, [x, y, z]));
-    let d = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-    if !flags.is_air || peaceful || target[1] < source.dimension().min_y() + 2 || !base {
-        let single = one(data.items[slot].clone());
-        data.items[slot].count -= 1;
-        if data.items[slot].count <= 0 {
-            data.items[slot] = ItemStack::empty();
-        }
-        store(source, pos, kind, data);
-        return Some(Action::Equip {
-            at: target,
-            stack: single,
-            slot: ferrite_entity::EquipmentSlot::Head,
-            eject: center(pos, d),
-            velocity: [
-                f64::from(d[0]) * 0.2,
-                f64::from(d[1]) * 0.2,
-                f64::from(d[2]) * 0.2,
-            ],
-        });
-    }
-    // `Direction.getOpposite().get2DDataValue() * 4` (south 0, west 1, north 2, east 3).
-    let rotation = match d {
-        [0, 0, -1] => 0,
-        [1, 0, 0] => 4,
-        [0, 0, 1] => 8,
-        [-1, 0, 0] => 12,
-        _ => 0,
-    }
-    .to_string();
-    let skull = blocks::state_id("wither_skeleton_skull", &[("rotation", rotation.as_str())])?;
-    data.items[slot].count -= 1;
-    if data.items[slot].count <= 0 {
-        data.items[slot] = ItemStack::empty();
-    }
-    store(source, pos, kind, data);
-    Some(Action::PlaceBlock {
-        pos: target,
-        state: skull,
-    })
-}
-
-fn special(
-    source: &AnvilChunkSource,
-    pos: [i32; 3],
-    kind: Kind,
-    data: &mut DispenserData,
-    slot: usize,
-    name: &str,
-    target: [i32; 3],
-) -> Option<Action> {
-    let state = state_at(source, target)?;
-    let (block, props) = blocks::state(state)?;
-    let block_flags = ferrite_data::block_props::get(state);
-    match name {
-        // `BucketItem.emptyContents`: fluid goes into air or a replaceable block.
-        "water_bucket" | "lava_bucket" | "powder_snow_bucket" => {
-            if !(block_flags.is_air || block_flags.replaceable) {
-                return None;
-            }
-            let placed = blocks::default_state(match name {
-                "water_bucket" => "water",
-                "lava_bucket" => "lava",
-                _ => "powder_snow",
-            })?;
-            Some(with_remainder(
-                source,
-                pos,
-                kind,
-                data,
-                slot,
-                "minecraft:bucket",
-                Action::PlaceBlock {
-                    pos: target,
-                    state: placed,
-                },
-            ))
-        }
-        // `BucketPickup.pickupBlock`: a source block of water or lava, or powder snow.
-        "bucket" => {
-            let source_block = props.iter().any(|(k, v)| *k == "level" && *v == "0");
-            let filled = match block {
-                "minecraft:water" if source_block => "minecraft:water_bucket",
-                "minecraft:lava" if source_block => "minecraft:lava_bucket",
-                "minecraft:powder_snow" => "minecraft:powder_snow_bucket",
-                _ => return None,
-            };
-            let air = blocks::default_state("air")?;
-            Some(with_remainder(
-                source,
-                pos,
-                kind,
-                data,
-                slot,
-                filled,
-                Action::PlaceBlock {
-                    pos: target,
-                    state: air,
-                },
-            ))
-        }
-        // `FlintAndSteelItem` behaviour: fire on a valid spot, a candle or campfire lit, TNT primed.
-        "flint_and_steel" => {
-            let fire = SourceFire(source);
-            let action = if super::fire::can_be_placed_at(&fire, target) {
-                let soul_base =
-                    blocks::state(state_at(source, [target[0], target[1] - 1, target[2]])?)
-                        .is_some_and(|(below, _)| {
-                            matches!(below, "minecraft:soul_sand" | "minecraft:soul_soil")
-                        });
-                let fire_state =
-                    blocks::default_state(if soul_base { "soul_fire" } else { "fire" })?;
-                Action::PlaceBlock {
-                    pos: target,
-                    state: fire_state,
-                }
-            } else if (block.ends_with("campfire") || block.ends_with("candle"))
-                && props.iter().any(|(k, v)| *k == "lit" && *v == "false")
-                && !props
-                    .iter()
-                    .any(|(k, v)| *k == "waterlogged" && *v == "true")
-            {
-                let mut wanted: Vec<(&str, &str)> = props.to_vec();
-                for entry in &mut wanted {
-                    if entry.0 == "lit" {
-                        entry.1 = "true";
-                    }
-                }
-                Action::PlaceBlock {
-                    pos: target,
-                    state: blocks::state_id(block, &wanted)?,
-                }
-            } else if block == "minecraft:tnt" {
-                Action::Many(vec![
-                    Action::PlaceBlock {
-                        pos: target,
-                        state: blocks::default_state("air")?,
-                    },
-                    Action::PrimeTnt { pos: target },
-                ])
-            } else {
-                return Some(Action::Failed);
-            };
-            hurt_and_break(&mut data.items[slot]);
-            store(source, pos, kind, data);
-            Some(action)
-        }
-        // `BoneMealItem.growCrop`; a failure keeps the item.
-        "bone_meal" => {
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as u64)
-                ^ (pos[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                ^ (pos[2] as u64);
-            let mut rng = Rng::new(seed);
-            let Some(outcome) =
-                super::special_items::apply_bone_meal(source, target, state, &mut rng)
-            else {
-                return Some(Action::Failed);
-            };
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
-            }
-            store(source, pos, kind, data);
-            Some(Action::BoneMeal {
-                at: target,
-                changed: outcome.changes.iter().map(|(at, _)| *at).collect(),
-                tree: outcome.grow_tree,
-            })
-        }
-        // `TNT`: a primed TNT appears at the facing block, whatever is there.
-        "tnt" => {
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
-            }
-            store(source, pos, kind, data);
-            Some(Action::PrimeTnt { pos: target })
-        }
-        // `BoatDispenseItemBehavior`: onto water in front, or onto air above water.
-        _ if ferrite_entity::vehicle::is_boat_name(name) => {
-            let d = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-            let is_water = |s: u16| {
-                ferrite_data::block_props::get(s)
-                    .fluid
-                    .is_some_and(|(kind, _, _)| {
-                        matches!(
-                            kind,
-                            ferrite_data::block_props::FluidKind::Water
-                                | ferrite_data::block_props::FluidKind::FlowingWater
-                        )
-                    })
-            };
-            let lift = if is_water(state) {
-                1.0
-            } else {
-                let below = state_at(source, [target[0], target[1] - 1, target[2]])?;
-                if !block_flags.is_air || !is_water(below) {
-                    return None;
-                }
-                0.0
-            };
-            let width = ferrite_data::entity_props::by_name(name)?.width;
-            let reach = 1.125 + f64::from(width) / 2.0;
-            let at = [
-                f64::from(pos[0]) + 0.5 + f64::from(d[0]) * reach,
-                f64::from(pos[1]) + 0.5 + f64::from(d[1]) * 1.125 + lift,
-                f64::from(pos[2]) + 0.5 + f64::from(d[2]) * reach,
-            ];
-            let yaw = match d {
-                [0, _, -1] => 180.0,
-                [-1, _, 0] => 90.0,
-                [1, _, 0] => 270.0,
-                _ => 0.0,
-            };
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
-            }
-            store(source, pos, kind, data);
-            Some(Action::Vehicle {
-                name: name.to_owned(),
+/// `BucketItem.emptyContents` of a dispensed bucket: what happens to the block in front, or
+/// `None` when the bucket does not fit there.
+fn empty_bucket(shot: &Shot<'_>, fluid: &str, state: u16) -> Option<Action> {
+    let at = shot.target;
+    if fluid == "powder_snow" {
+        // `SolidBucketItem.emptyContents`: only into an empty block.
+        return is_air(state).then_some(Action::Many(vec![
+            Action::PlaceBlock {
                 pos: at,
-                yaw,
-            })
+                state: blocks::default_state("powder_snow")?,
+            },
+            Action::Sound {
+                at,
+                sound: "minecraft:item.bucket.empty_powder_snow",
+            },
+        ]));
+    }
+    let sound = Action::Sound {
+        at,
+        sound: if fluid == "lava" {
+            "minecraft:item.bucket.empty_lava"
+        } else {
+            "minecraft:item.bucket.empty"
+        },
+    };
+    let props = ferrite_data::block_props::get(state);
+    let (name, properties) = blocks::state(state)?;
+    // `SimpleWaterloggedBlock.canPlaceLiquid` also says yes to a block that is wet already.
+    let fills = fluid == "water"
+        && properties.iter().any(|(key, _)| *key == "waterlogged")
+        && !properties.contains(&("type", "double"));
+    if !props.is_air && !super::blocks::washes_away(state) && !fills {
+        return None;
+    }
+    if fluid == "water" && shot.source.dimension() == super::Dimension::Nether {
+        return Some(Action::Evaporate { at });
+    }
+    if fills {
+        let wet = super::blocks::with_props(state, &[("waterlogged", "true")])?;
+        return Some(Action::Many(vec![
+            Action::PlaceBlock {
+                pos: at,
+                state: wet,
+            },
+            sound,
+        ]));
+    }
+    let filled = blocks::default_state(fluid)?;
+    let liquid = matches!(
+        name,
+        "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
+    );
+    let place = if props.is_air || liquid {
+        Action::PlaceBlock {
+            pos: at,
+            state: filled,
         }
+    } else {
+        Action::ReplaceBlock {
+            pos: at,
+            old: state,
+            state: filled,
+        }
+    };
+    Some(Action::Many(vec![place, sound]))
+}
+
+/// `BucketPickup.pickupBlock` of the block in front: the full bucket and the state left behind.
+fn fill_bucket(state: u16) -> Option<(&'static str, u16)> {
+    let (block, props) = blocks::state(state)?;
+    let source_block = props
+        .iter()
+        .any(|(key, value)| *key == "level" && *value == "0");
+    let air = blocks::default_state("air")?;
+    Some(match block {
+        "minecraft:water" if source_block => ("minecraft:water_bucket", air),
+        "minecraft:lava" if source_block => ("minecraft:lava_bucket", air),
+        "minecraft:bubble_column" => ("minecraft:water_bucket", air),
+        "minecraft:powder_snow" => ("minecraft:powder_snow_bucket", air),
+        _ if props.contains(&("waterlogged", "true")) => (
+            "minecraft:water_bucket",
+            super::blocks::with_props(state, &[("waterlogged", "false")])?,
+        ),
+        _ => return None,
+    })
+}
+
+/// `Direction.getOpposite().get2DDataValue() * 4` style rotation of a dispensed skull
+/// (`RotationSegment.convertToSegment`).
+fn skull_state(offset: [i32; 3]) -> Option<u16> {
+    let rotation = match offset {
+        [-1, 0, 0] => "4",
+        [0, 0, -1] => "8",
+        [1, 0, 0] => "12",
+        _ => "0",
+    };
+    blocks::state_id("wither_skeleton_skull", &[("rotation", rotation)])
+}
+
+/// The `DispenseItemBehavior` registered for `name`, or the default for its kind
+/// (`DispenserBlock.getDefaultDispenseMethod`).
+fn behave(shot: &mut Shot<'_>, name: &str, peaceful: bool, rng: &mut Rng) -> Action {
+    let (source, pos, offset, target, slot) =
+        (shot.source, shot.pos, shot.offset, shot.target, shot.slot);
+    let Some(state) = state_at(source, target) else {
+        return Action::Nothing;
+    };
+    let Some((block, props)) = blocks::state(state) else {
+        return Action::Nothing;
+    };
+    if launch_of(name).is_some() {
+        let at = match name {
+            "firework_rocket" => dispense_position(pos, offset, 0.500_009_999_999_747_4, 0.0),
+            "fire_charge" | "wind_charge" => dispense_position(pos, offset, 1.0, 0.0),
+            _ => dispense_position(pos, offset, 0.7, 0.1),
+        };
+        return Action::Projectile {
+            stack: shot.take(),
+            pos: at,
+            direction: direction(offset),
+        };
+    }
+    if let Some(boat) = Some(name).filter(|name| ferrite_entity::vehicle::is_boat_name(name)) {
+        // `BoatDispenseItemBehavior`: onto water in front, or through air onto the water below.
+        let below = state_at(source, [target[0], target[1] - 1, target[2]]);
+        let lift = if holds_water(state) {
+            1.0
+        } else if is_air(state) && below.is_some_and(holds_water) {
+            0.0
+        } else {
+            return shot.fallback();
+        };
+        let width = ferrite_data::entity_props::by_name(boat).map_or(1.375, |props| props.width);
+        let reach = 0.5625 + f64::from(width) / 2.0;
+        let mut at = dispense_position(pos, offset, reach, 0.0);
+        at[1] = f64::from(pos[1]) + 0.5 + f64::from(offset[1]) * 1.125 + lift;
+        return Action::Vehicle {
+            stack: shot.take(),
+            name: boat.to_owned(),
+            pos: at,
+            yaw: yaw_of(offset),
+        };
+    }
+    if ferrite_entity::vehicle::is_minecart_name(name) {
         // `MinecartDispenseItemBehavior`: onto a rail in front or the rail below an air cell.
-        _ if ferrite_entity::vehicle::is_minecart_name(name) => {
-            let d = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-            let is_rail = |b: &str| {
-                matches!(
-                    b,
-                    "minecraft:rail"
-                        | "minecraft:powered_rail"
-                        | "minecraft:detector_rail"
-                        | "minecraft:activator_rail"
-                )
-            };
-            let ascending = |props: &[(&str, &str)]| {
-                props
-                    .iter()
-                    .any(|(k, v)| *k == "shape" && v.starts_with("ascending"))
-            };
-            let lift = if is_rail(block) {
-                if ascending(props) { 0.6 } else { 0.1 }
-            } else if block_flags.is_air {
-                let (below, below_props) =
-                    blocks::state(state_at(source, [target[0], target[1] - 1, target[2]])?)?;
-                if !is_rail(below) {
-                    return None;
+        let rail = |state: u16| {
+            blocks::state(state)
+                .filter(|(name, _)| ferrite_data::tags::contains("block", "rails", name))
+                .map(|(_, props)| {
+                    props
+                        .iter()
+                        .any(|(key, value)| *key == "shape" && value.starts_with("ascending"))
+                })
+        };
+        let below = state_at(source, [target[0], target[1] - 1, target[2]]);
+        let lift = match (rail(state), below.and_then(rail)) {
+            (Some(slope), _) => {
+                if slope {
+                    0.6
+                } else {
+                    0.1
                 }
-                if d[1] != -1 && ascending(below_props) {
+            }
+            (None, Some(slope)) if is_air(state) => {
+                if slope && offset[1] != -1 {
                     -0.4
                 } else {
                     -0.9
                 }
-            } else {
-                return None;
-            };
-            let at = [
-                f64::from(pos[0]) + 0.5 + f64::from(d[0]) * 1.125,
-                f64::from(pos[1]) + 0.5 + f64::from(d[1]) * 1.125 + lift,
-                f64::from(pos[2]) + 0.5 + f64::from(d[2]) * 1.125,
-            ];
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
             }
-            store(source, pos, kind, data);
-            Some(Action::Vehicle {
-                name: name.to_owned(),
-                pos: at,
-                yaw: 0.0,
-            })
+            _ => return shot.fallback(),
+        };
+        let mut at = dispense_position(pos, offset, 1.125, 0.0);
+        at[1] = f64::from(pos[1] + offset[1]) + lift;
+        return Action::Vehicle {
+            stack: shot.take(),
+            name: name.to_owned(),
+            pos: at,
+            yaw: 0.0,
+        };
+    }
+    if block_container::is_shulker_box(name) {
+        return shulker_box(shot, name, state).unwrap_or(Action::Failed);
+    }
+    if let Some(kind) = shot.stack().name().and_then(spawn_egg_mob) {
+        // `EntityType.canSpawn`: a monster's egg does nothing in Peaceful and is kept.
+        if peaceful && !kind.allowed_in_peaceful() {
+            return Action::Many(Vec::new());
         }
-        // `SpawnEggItem` dispense behaviour: the mob appears at the facing block.
-        _ if name.ends_with("_spawn_egg") => {
-            let mob = ferrite_entity::mob::MobKind::from_name(name.strip_suffix("_spawn_egg")?)?;
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
+        return Action::SpawnMob {
+            kind,
+            at: target,
+            slot,
+            settle: offset[1] != 1,
+        };
+    }
+    let mob_bucket = ferrite_entity::bucket::mob_in(&format!("minecraft:{name}")).is_some();
+    let fluid = match name {
+        "lava_bucket" => Some("lava"),
+        "powder_snow_bucket" => Some("powder_snow"),
+        "water_bucket" => Some("water"),
+        _ if mob_bucket => Some("water"),
+        _ => None,
+    };
+    if let Some(fluid) = fluid {
+        let Some(emptied) = empty_bucket(shot, fluid, state) else {
+            return shot.fallback();
+        };
+        let mut done = vec![emptied];
+        if mob_bucket {
+            done.push(Action::ReleaseMob {
+                stack: shot.stack().copy_with_count(1),
+                at: target,
+            });
+        }
+        let bucket = ItemStack::from_name("minecraft:bucket").unwrap_or_else(ItemStack::empty);
+        return shot.consume(bucket, done);
+    }
+    let hive_full = super::beehive::is_hive(block)
+        && super::beehive::honey_level(state).is_some_and(|level| level >= 5);
+    match name {
+        "armor_stand" => Action::ArmorStand {
+            stack: shot.take(),
+            at: target,
+            yaw: yaw_of(offset),
+        },
+        "chest" => Action::HorseChest { at: target, slot },
+        "bucket" => match fill_bucket(state) {
+            Some((filled, left)) => {
+                let mut done = vec![Action::PlaceBlock {
+                    pos: target,
+                    state: left,
+                }];
+                if filled == "minecraft:powder_snow_bucket" {
+                    done.push(Action::Event {
+                        event: 2001,
+                        at: target,
+                        data: i32::from(state),
+                    });
+                }
+                let filled = ItemStack::from_name(filled).unwrap_or_else(ItemStack::empty);
+                shot.consume(filled, done)
             }
-            store(source, pos, kind, data);
-            Some(Action::SpawnMob {
-                kind: mob,
-                pos: [
-                    f64::from(target[0]) + 0.5,
-                    f64::from(target[1]),
-                    f64::from(target[2]) + 0.5,
-                ],
-            })
+            None => shot.eject(),
+        },
+        "flint_and_steel" => {
+            let lit = props.contains(&("lit", "false"))
+                && !props.contains(&("waterlogged", "true"))
+                && (ferrite_data::tags::contains("block", "campfires", block)
+                    || block.ends_with("candle")
+                    || block.ends_with("candle_cake"));
+            let place = super::fire::placement_state(&SourceFire(source), target).or_else(|| {
+                lit.then(|| super::blocks::with_props(state, &[("lit", "true")]))
+                    .flatten()
+            });
+            Action::Ignite {
+                at: target,
+                slot,
+                place,
+                tnt: block == "minecraft:tnt",
+            }
         }
-        // `HoneycombItem` dispense: wax a copper block (wax-on event `3003`).
-        "honeycomb" => {
-            let short = block.strip_prefix("minecraft:")?;
-            if short.starts_with("waxed_")
-                || !(short.contains("copper") || short == "lightning_rod")
+        // `BoneMealItem.growCrop`; a failure keeps the item.
+        "bone_meal" => match super::special_items::apply_bone_meal(source, target, state, rng) {
+            Some(outcome) => {
+                shot.take();
+                Action::BoneMeal {
+                    at: target,
+                    changed: outcome.changes.iter().map(|(at, _)| *at).collect(),
+                    tree: outcome.grow_tree,
+                }
+            }
+            None => Action::Failed,
+        },
+        "tnt" => Action::Tnt { at: target, slot },
+        // `WitherSkullBlock.canSpawnMob`: a skull is placed only where it completes the wither.
+        "wither_skeleton_skull" => {
+            let base =
+                super::golem::can_spawn_wither(target, |x, y, z| state_at(source, [x, y, z]));
+            if is_air(state)
+                && !peaceful
+                && target[1] >= source.dimension().min_y() + 2
+                && base
+                && let Some(skull) = skull_state(offset)
             {
-                return None;
-            }
-            let waxed = blocks::state_id(&format!("waxed_{short}"), props)?;
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
-            }
-            store(source, pos, kind, data);
-            Some(Action::Many(vec![
+                shot.take();
                 Action::PlaceBlock {
                     pos: target,
-                    state: waxed,
-                },
-                Action::Event {
-                    event: 3003,
-                    at: target,
-                    data: 0,
-                },
-            ]))
+                    state: skull,
+                }
+            } else {
+                equip(shot, true)
+            }
         }
-        // `DispenseItemBehavior` for glass bottles: water at the facing block fills the bottle.
-        "glass_bottle" => {
-            // A full beehive gives honey instead: `honey_level` resets and a honey bottle remains.
-            let full_hive = (block == "minecraft:beehive" || block == "minecraft:bee_nest")
-                && props.iter().any(|(k, v)| *k == "honey_level" && *v == "5");
-            if full_hive {
-                let emptied = super::blocks::with_props(state, &[("honey_level", "0")])?;
-                let honey = ItemStack::from_name("minecraft:honey_bottle")?;
-                let offset = facing(source, pos).unwrap_or([0, 1, 0]);
-                let leftover = consume_with_remainder(data, slot, honey, pos, offset);
-                store(source, pos, kind, data);
-                let mut actions = vec![Action::PlaceBlock {
+        // `CarvedPumpkinBlock.canSpawnGolem`; the pumpkin always faces north.
+        "carved_pumpkin" => match blocks::default_state("carved_pumpkin").filter(|&pumpkin| {
+            is_air(state)
+                && super::golem::can_spawn_with_pumpkin(target, pumpkin, |x, y, z| {
+                    state_at(source, [x, y, z])
+                })
+        }) {
+            Some(pumpkin) => {
+                shot.take();
+                Action::PlaceBlock {
                     pos: target,
-                    state: emptied,
-                }];
-                actions.extend(leftover);
-                return Some(Action::Many(actions));
+                    state: pumpkin,
+                }
             }
-            let in_water = block_flags.fluid.is_some_and(|(kind, _, _)| {
-                matches!(
-                    kind,
-                    ferrite_data::block_props::FluidKind::Water
-                        | ferrite_data::block_props::FluidKind::FlowingWater
-                )
-            });
-            if !in_water {
-                return None;
-            }
-            let mut bottle = ItemStack::from_name("minecraft:potion")?;
+            None => equip(shot, true),
+        },
+        "glass_bottle" if hive_full => {
+            let honey =
+                ItemStack::from_name("minecraft:honey_bottle").unwrap_or_else(ItemStack::empty);
+            shot.consume(
+                honey,
+                vec![Action::HarvestHive {
+                    at: target,
+                    state,
+                    comb: false,
+                }],
+            )
+        }
+        "glass_bottle" if holds_water(state) => {
+            let mut bottle =
+                ItemStack::from_name("minecraft:potion").unwrap_or_else(ItemStack::empty);
             bottle.components.insert(
                 ferrite_item::component_ids::POTION_CONTENTS,
                 ferrite_item::Component::PotionContents(ferrite_item::PotionContents {
@@ -1074,307 +1045,361 @@ fn special(
                     ..Default::default()
                 }),
             );
-            let offset = facing(source, pos).unwrap_or([0, 1, 0]);
-            let leftover = consume_with_remainder(data, slot, bottle, pos, offset);
-            store(source, pos, kind, data);
-            Some(leftover.unwrap_or(Action::Many(Vec::new())))
+            shot.consume(bottle, Vec::new())
         }
-        // `FireworkRocketItem` dispense config.
-        "firework_rocket" => {
-            let (flight, explosions) = match data.items[slot]
-                .effective_component(ferrite_item::component_ids::FIREWORKS)
-            {
-                Some(ferrite_item::Component::Opaque(Tag::Compound(fireworks))) => (
-                    match fireworks.get("flight_duration") {
-                        Some(Tag::Int(n)) => (*n).clamp(0, 255) as u8,
-                        Some(Tag::Byte(n)) => (*n).max(0) as u8,
-                        _ => 1,
-                    },
-                    match fireworks.get("explosions") {
-                        Some(Tag::List(ferrite_nbt::List::Compound(list))) => {
-                            list.len().min(255) as u8
-                        }
-                        _ => 0,
-                    },
-                ),
-                _ => (1, 0),
-            };
-            let offset = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
-            }
-            store(source, pos, kind, data);
-            Some(Action::Firework {
-                pos: [
-                    f64::from(pos[0]) + 0.5 + f64::from(offset[0]) * 0.5,
-                    f64::from(pos[1]) + 0.5 + f64::from(offset[1]) * 0.5 + 0.5,
-                    f64::from(pos[2]) + 0.5 + f64::from(offset[2]) * 0.5,
-                ],
-                direction: [
-                    f64::from(offset[0]),
-                    f64::from(offset[1]),
-                    f64::from(offset[2]),
-                ],
-                flight,
-                explosions,
-            })
-        }
-        // `ShulkerBoxDispenseBehavior`: the box is placed with its contents, facing the dispense
-        // direction (up when the cell below the target is solid).
-        _ if block_container::is_shulker_box(name) => {
-            if !(block_flags.is_air || block_flags.replaceable) {
-                return None;
-            }
-            let d = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-            let below_empty = state_at(source, [target[0], target[1] - 1, target[2]])
-                .is_some_and(|s| ferrite_data::block_props::get(s).is_air);
-            let facing = if below_empty {
-                match d {
-                    [0, -1, 0] => "down",
-                    [0, 1, 0] => "up",
-                    [0, 0, -1] => "north",
-                    [0, 0, 1] => "south",
-                    [-1, 0, 0] => "west",
-                    _ => "east",
-                }
-            } else {
-                "up"
-            };
-            let placed = blocks::state_id(name, &[("facing", facing)])?;
-            let contents: Vec<ItemStack> = match data.items[slot]
-                .components
-                .get(ferrite_item::component_ids::CONTAINER)
-            {
-                Some(ferrite_item::Component::Container(slots)) => slots.clone(),
-                _ => Vec::new(),
-            };
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
-            }
-            store(source, pos, kind, data);
-            let _ = source.set_block(target[0], target[1], target[2], u32::from(placed));
-            if !contents.is_empty() {
-                let mut slots = vec![ItemStack::empty(); 27];
-                for (index, stack) in contents.into_iter().take(27).enumerate() {
-                    slots[index] = stack;
-                }
-                block_container::store_slots(source, target, name, &slots);
-            }
-            Some(Action::Many(vec![Action::PlaceBlock {
-                pos: target,
-                state: placed,
-            }]))
-        }
-        "brush" => Some(Action::Brush { at: target }),
-        // `ShearsDispenseItemBehavior`: a full beehive is harvested here; entities are the region's.
-        "shears" => {
-            let honey = props.iter().any(|(k, v)| *k == "honey_level" && *v == "5");
-            if (block == "minecraft:beehive" || block == "minecraft:bee_nest") && honey {
-                let emptied = super::blocks::with_props(state, &[("honey_level", "0")])?;
-                hurt_and_break(&mut data.items[slot]);
-                store(source, pos, kind, data);
-                let comb = ItemStack::from_name("minecraft:honeycomb")?.copy_with_count(3);
-                return Some(Action::Many(vec![
-                    Action::PlaceBlock {
-                        pos: target,
-                        state: emptied,
-                    },
-                    Action::Drop {
-                        pos: [
-                            f64::from(target[0]) + 0.5,
-                            f64::from(target[1]) + 0.5,
-                            f64::from(target[2]) + 0.5,
-                        ],
-                        velocity: [0.0, 0.1, 0.0],
-                        stack: comb,
-                    },
-                ]));
-            }
-            Some(Action::Shear { at: target })
-        }
-        // A respawn anchor takes the glowstone as a charge; anything else ejects it.
-        "glowstone" => {
-            if block != "minecraft:respawn_anchor" {
-                return None;
-            }
-            let charges: u8 = props
+        // `OptionalDispenseItemBehavior` that ejects the bottle but still clicks.
+        "glass_bottle" => Action::Many(vec![shot.eject(), Action::Failed]),
+        "glowstone" if block == "minecraft:respawn_anchor" => {
+            let charges = props
                 .iter()
-                .find(|(k, _)| *k == "charges")
-                .and_then(|(_, v)| v.parse().ok())?;
-            if charges >= 4 {
-                return None;
-            }
+                .find(|(key, _)| *key == "charges")
+                .and_then(|(_, value)| value.parse::<u8>().ok())
+                .unwrap_or(4);
             let next = (charges + 1).to_string();
-            let charged = super::blocks::with_props(state, &[("charges", next.as_str())])?;
-            data.items[slot].count -= 1;
-            if data.items[slot].count <= 0 {
-                data.items[slot] = ItemStack::empty();
+            match super::blocks::with_props(state, &[("charges", next.as_str())]) {
+                Some(charged) if charges < 4 => {
+                    shot.take();
+                    Action::Many(vec![
+                        Action::PlaceBlock {
+                            pos: target,
+                            state: charged,
+                        },
+                        Action::Sound {
+                            at: target,
+                            sound: "minecraft:block.respawn_anchor.charge",
+                        },
+                    ])
+                }
+                _ => Action::Failed,
             }
-            store(source, pos, kind, data);
-            Some(Action::PlaceBlock {
-                pos: target,
-                state: charged,
-            })
         }
-        _ => None,
+        "shears" if hive_full => {
+            hurt_and_break_by(&mut shot.data.items[slot], 1);
+            shot.save();
+            Action::HarvestHive {
+                at: target,
+                state,
+                comb: true,
+            }
+        }
+        "shears" => Action::Shear { at: target, slot },
+        "brush" => Action::Brush { at: target, slot },
+        "honeycomb" => {
+            let short = block.strip_prefix("minecraft:").unwrap_or(block);
+            match blocks::state_id(&format!("waxed_{short}"), props) {
+                Some(waxed) => {
+                    shot.take();
+                    Action::Many(vec![
+                        Action::PlaceBlock {
+                            pos: target,
+                            state: waxed,
+                        },
+                        Action::Event {
+                            event: 3003,
+                            at: target,
+                            data: 0,
+                        },
+                        Action::Sound {
+                            at: target,
+                            sound: "minecraft:item.honeycomb.wax_on",
+                        },
+                    ])
+                }
+                None => shot.eject(),
+            }
+        }
+        "potion" => {
+            let water = matches!(
+                shot.stack()
+                    .effective_component(ferrite_item::component_ids::POTION_CONTENTS),
+                Some(ferrite_item::Component::PotionContents(contents))
+                    if contents.potion.as_deref().is_some_and(|potion| {
+                        potion.strip_prefix("minecraft:").unwrap_or(potion) == "water"
+                    })
+            );
+            match blocks::default_state("mud") {
+                Some(mud)
+                    if water
+                        && ferrite_data::tags::contains("block", "convertible_to_mud", block) =>
+                {
+                    let glass = ItemStack::from_name("minecraft:glass_bottle")
+                        .unwrap_or_else(ItemStack::empty);
+                    shot.consume(
+                        glass,
+                        vec![
+                            Action::Splashes { at: pos },
+                            Action::Sound {
+                                at: pos,
+                                sound: "minecraft:item.bottle.empty",
+                            },
+                            Action::PlaceBlock {
+                                pos: target,
+                                state: mud,
+                            },
+                        ],
+                    )
+                }
+                _ => shot.fallback(),
+            }
+        }
+        _ if ferrite_inventory::equipment_slot(shot.stack()) != "mainhand" => equip(shot, false),
+        _ if ferrite_data::tags::contains(
+            "item",
+            "sulfur_cube_swallowable",
+            &format!("minecraft:{name}"),
+        ) =>
+        {
+            Action::Swallow { at: target, slot }
+        }
+        _ => shot.eject(),
     }
 }
 
-fn one(stack: ItemStack) -> ItemStack {
-    stack.copy_with_count(1)
+/// `SpawnEggItem.getType` of a plain spawn egg.
+fn spawn_egg_mob(item: &str) -> Option<ferrite_entity::mob::MobKind> {
+    let name = item.strip_prefix("minecraft:").unwrap_or(item);
+    ferrite_entity::mob::MobKind::from_name(name.strip_suffix("_spawn_egg")?)
 }
 
-/// Vanilla `DispenserBlock`/`DropperBlock` eject path: the item leaves towards the facing
-/// direction (an occupied, non-container block suppresses the drop).
-fn eject(
-    data: &mut DispenserData,
-    source: &AnvilChunkSource,
-    pos: [i32; 3],
-    kind: Kind,
-    slot: usize,
-    offset: [i32; 3],
-) -> Action {
-    let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
-    match name_at(source, target) {
-        Some("minecraft:air") => {}
-        Some(_) => return Action::Nothing,
-        None => return Action::Nothing,
+/// `ShulkerBoxDispenseBehavior`: the box is placed with its contents, facing the dispense
+/// direction (up when the cell below the target is solid).
+fn shulker_box(shot: &mut Shot<'_>, name: &str, state: u16) -> Option<Action> {
+    let (source, target) = (shot.source, shot.target);
+    let flags = ferrite_data::block_props::get(state);
+    if !(flags.is_air || flags.replaceable) {
+        return None;
     }
-    let stack = data.items[slot].clone();
-    data.items[slot].count -= 1;
-    if data.items[slot].count <= 0 {
-        data.items[slot] = ItemStack::empty();
-    }
-    store(source, pos, kind, data);
-    Action::Drop {
-        pos: center(pos, offset),
-        velocity: [
-            f64::from(offset[0]) * 0.2,
-            f64::from(offset[1]) * 0.2,
-            f64::from(offset[2]) * 0.2,
-        ],
-        stack: one(stack),
-    }
-}
-
-/// One item entity for an action that ejects or throws a stack, for the region to insert.
-pub fn item_entity(action: &Action, rng: &mut Rng) -> Option<ferrite_entity::EntityRecord> {
-    let (pos, velocity, stack) = match action {
-        Action::Drop {
-            pos,
-            velocity,
-            stack,
-        } => (pos, velocity, stack),
-        _ => return None,
+    let below_empty = state_at(source, [target[0], target[1] - 1, target[2]]).is_some_and(is_air);
+    let facing = match shot.offset {
+        _ if !below_empty => "up",
+        [0, -1, 0] => "down",
+        [0, 1, 0] => "up",
+        [0, 0, -1] => "north",
+        [0, 0, 1] => "south",
+        [-1, 0, 0] => "west",
+        _ => "east",
     };
+    let placed = blocks::state_id(name, &[("facing", facing)])?;
+    let stack = shot.take();
+    let _ = source.set_block(target[0], target[1], target[2], u32::from(placed));
+    let mut done = vec![Action::PlaceBlock {
+        pos: target,
+        state: placed,
+    }];
+    for rejected in super::shulker::apply_item(source, target, &stack) {
+        done.push(drop_of(shot.pos, shot.offset, rejected));
+    }
+    Some(Action::Many(done))
+}
+
+/// The item entity of an ejected stack (`DefaultDispenseItemBehavior.spawnItem`), for the region
+/// to insert.
+pub fn item_entity(action: &Action, rng: &mut Rng) -> Option<ferrite_entity::EntityRecord> {
+    const SPREAD: f64 = 0.017_227_5 * 6.0;
+    let Action::Drop { pos, facing, stack } = action else {
+        return None;
+    };
+    let power = rng.next_f64() * 0.1 + 0.2;
+    let velocity = Vec3::new(
+        rng.triangle(f64::from(facing[0]) * power, SPREAD),
+        rng.triangle(0.2, SPREAD),
+        rng.triangle(f64::from(facing[2]) * power, SPREAD),
+    );
     Some(ferrite_entity::item::new_item_stack(
         Vec3::new(pos[0], pos[1], pos[2]),
-        Vec3::new(velocity[0], velocity[1], velocity[2]),
+        velocity,
         stack,
         rng,
     ))
 }
 
-/// The droppers and dispensers a region watches, with their last powered state (the rising
-/// edge is what fires them, vanilla `DispenserBlock.neighborChanged`).
+/// Ticks between the rising signal and the dispense (`level.scheduleTick(pos, this, 4)`).
+const DELAY: u8 = 4;
+/// `CrafterBlockEntity.setCraftingTicksRemaining(6)`.
+const CRAFTING_TICKS: u8 = 6;
+
+/// What one [`Dispensers::tick_in`] did.
+#[derive(Debug, Default)]
+pub struct Fired {
+    /// `triggered` and `crafting` changes for the region to write.
+    pub states: Vec<([i32; 3], u16)>,
+    pub actions: Vec<([i32; 3], Action)>,
+}
+
+/// The droppers, dispensers and crafters a region watches.
 #[derive(Debug, Default)]
 pub struct Dispensers {
-    powered: HashMap<[i32; 3], bool>,
+    /// Whether the block still waits for its first neighbor update: a block placed next to a
+    /// signal does not notice it (`neighborChanged` never ran), except for a crafter.
+    known: HashMap<[i32; 3], bool>,
+    /// Ticks until a triggered block dispenses.
+    due: HashMap<[i32; 3], u8>,
+    /// Ticks until a crafter's `crafting` turns off.
+    crafting: HashMap<[i32; 3], u8>,
 }
 
 impl Dispensers {
-    pub fn observe(&mut self, source: &AnvilChunkSource, pos: [i32; 3]) {
-        if name_at(source, pos).and_then(kind).is_some() {
-            self.powered.entry(pos).or_insert(false);
-        } else if name_at(source, pos).is_some() {
-            self.powered.remove(&pos);
+    fn observe(&mut self, source: &AnvilChunkSource, pos: [i32; 3], placed: bool) {
+        let Some(name) = name_at(source, pos) else {
+            return;
+        };
+        match kind(name) {
+            Some(kind) if placed => {
+                self.known.entry(pos).or_insert(kind != Kind::Crafter);
+            }
+            Some(_) => {
+                self.known.insert(pos, false);
+            }
+            None => {
+                if self.known.remove(&pos).is_some() {
+                    self.due.remove(&pos);
+                    self.crafting.remove(&pos);
+                }
+            }
         }
     }
 
     pub fn blocks_changed(&mut self, source: &AnvilChunkSource, positions: &[[i32; 3]]) {
+        // A lever on the far side of a block, or beside the space above, is two steps away.
+        // Large edits only look at direct neighbors.
+        let reach = if positions.len() <= 64 { 2 } else { 1 };
         for &[x, y, z] in positions {
-            self.observe(source, [x, y, z]);
-            for offset in [
-                [0, 1, 0],
-                [0, -1, 0],
-                [1, 0, 0],
-                [-1, 0, 0],
-                [0, 0, 1],
-                [0, 0, -1],
-            ] {
-                self.observe(source, [x + offset[0], y + offset[1], z + offset[2]]);
+            self.observe(source, [x, y, z], true);
+            for dx in -reach..=reach {
+                for dy in -reach..=reach {
+                    for dz in -reach..=reach {
+                        let distance = i32::abs(dx) + i32::abs(dy) + i32::abs(dz);
+                        if (1..=reach).contains(&distance) {
+                            self.observe(source, [x + dx, y + dy, z + dz], false);
+                        }
+                    }
+                }
             }
         }
     }
 
     /// Whether no dispensers/droppers are currently tracked in this region.
     pub fn is_empty(&self) -> bool {
-        self.powered.is_empty()
+        self.known.is_empty()
     }
 
-    /// Fires every dropper or dispenser in a block-ticking chunk whose redstone input rose.
+    /// `DispenserBlock.neighborChanged` and `CrafterBlock.neighborChanged` for every watched
+    /// block, then the dispenses that are due. A dispenser and a dropper also answer to the space
+    /// above them. The scheduled dispense waits while its chunk is not block ticking.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick_in(
         &mut self,
         source: &AnvilChunkSource,
+        entities: &ferrite_entity::EntityStore,
         redstone: &Redstone,
         world: &impl RedstoneWorld,
         ticking: &super::chunk_level::TickingChunks,
         peaceful: bool,
-    ) -> Vec<([i32; 3], Action)> {
-        if self.powered.is_empty() {
-            return Vec::new();
-        }
-        let mut positions: Vec<[i32; 3]> = self.powered.keys().copied().collect();
+        rng: &mut Rng,
+    ) -> Fired {
+        let mut fired = Fired::default();
+        let mut positions: Vec<[i32; 3]> = self.known.keys().copied().collect();
         positions.sort_unstable();
-        let mut actions = Vec::new();
         for pos in positions {
-            // The dispense tick waits in a chunk outside the simulation distance; a rising edge
-            // seen while frozen fires once the chunk ticks again.
-            if !ticking.block_ticking(ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16))) {
-                continue;
-            }
-            let Some(kind) = name_at(source, pos).and_then(kind) else {
-                self.powered.remove(&pos);
+            let Some((kind, state)) = state_at(source, pos)
+                .and_then(|state| Some((kind(blocks::state(state)?.0)?, state)))
+            else {
+                self.known.remove(&pos);
+                self.due.remove(&pos);
+                self.crafting.remove(&pos);
                 continue;
             };
-            let powered = redstone.power_at(world, pos) > 0;
-            let previous = self.powered.insert(pos, powered).unwrap_or(false);
-            if powered && !previous {
-                let action = dispense(source, pos, kind, peaceful);
-                if action != Action::Nothing {
-                    actions.push((pos, action));
+            let ticks =
+                ticking.block_ticking(ChunkPos(pos[0].div_euclid(16), pos[2].div_euclid(16)));
+            let mut next = state;
+            // Counted before the signal is read: a dispense comes four ticks after its signal.
+            let mut fires = false;
+            if ticks {
+                if let Some(left) = self.due.get_mut(&pos) {
+                    *left -= 1;
+                    fires = *left == 0;
+                }
+                if let Some(left) = self.crafting.get_mut(&pos) {
+                    *left -= 1;
+                    if *left == 0 {
+                        self.crafting.remove(&pos);
+                        next = with(next, "crafting", false);
+                    }
                 }
             }
+            if fires {
+                self.due.remove(&pos);
+                let action = dispense(source, entities, pos, kind, peaceful, rng);
+                if matches!(action, Action::Crafted { .. }) {
+                    self.crafting.insert(pos, CRAFTING_TICKS);
+                    next = with(next, "crafting", true);
+                }
+                if action != Action::Nothing {
+                    fired.actions.push((pos, action));
+                }
+            }
+            let powered = redstone.power_at(world, pos) > 0
+                || (kind != Kind::Crafter
+                    && redstone.power_at(world, [pos[0], pos[1] + 1, pos[2]]) > 0);
+            let triggered = property_at(source, pos, "triggered") == Some("true");
+            let waiting = self.known.get_mut(&pos);
+            if !powered {
+                if let Some(waiting) = waiting {
+                    *waiting = false;
+                }
+                if triggered {
+                    next = with(with(next, "triggered", false), "crafting", false);
+                }
+            } else if !triggered && !waiting.is_some_and(|waiting| *waiting) {
+                self.due.entry(pos).or_insert(DELAY);
+                next = with(next, "triggered", true);
+            }
+            if next != state {
+                fired.states.push((pos, next));
+            }
         }
-        actions
+        fired
     }
 
     pub fn split(&mut self, keep: impl Fn(i32, i32) -> bool) -> Self {
-        let mut out = Self::default();
-        let moving: Vec<_> = self
-            .powered
-            .keys()
-            .copied()
-            .filter(|pos| keep(pos[0], pos[2]))
-            .collect();
-        for pos in moving {
-            if let Some(powered) = self.powered.remove(&pos) {
-                out.powered.insert(pos, powered);
-            }
+        fn part<T: Copy>(
+            from: &mut HashMap<[i32; 3], T>,
+            keep: &impl Fn(i32, i32) -> bool,
+        ) -> HashMap<[i32; 3], T> {
+            let moving: HashMap<_, _> = from
+                .iter()
+                .filter(|(pos, _)| keep(pos[0], pos[2]))
+                .map(|(&pos, &value)| (pos, value))
+                .collect();
+            from.retain(|pos, _| !moving.contains_key(pos));
+            moving
         }
-        out
+        Self {
+            known: part(&mut self.known, &keep),
+            due: part(&mut self.due, &keep),
+            crafting: part(&mut self.crafting, &keep),
+        }
     }
 
     pub fn merge(&mut self, other: Self) {
-        self.powered.extend(other.powered);
+        self.known.extend(other.known);
+        self.due.extend(other.due);
+        self.crafting.extend(other.crafting);
     }
+}
+
+/// `state` with one boolean property set, unchanged when it does not have it.
+fn with(state: u16, key: &str, value: bool) -> u16 {
+    super::blocks::with_props(state, &[(key, if value { "true" } else { "false" })])
+        .unwrap_or(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AT: [i32; 3] = [7, 70, 7];
+    const FRONT: [i32; 3] = [8, 70, 7];
 
     async fn loaded() -> std::sync::Arc<AnvilChunkSource> {
         let source = AnvilChunkSource::new_memory();
@@ -1388,9 +1413,21 @@ mod tests {
         u32::from(blocks::state_id(name, &[("facing", facing), ("triggered", "false")]).unwrap())
     }
 
-    fn put(source: &AnvilChunkSource, pos: [i32; 3], kind: Kind, item: &str) {
+    fn block(name: &str) -> u32 {
+        u32::from(blocks::default_state(name).unwrap())
+    }
+
+    fn set(source: &AnvilChunkSource, [x, y, z]: [i32; 3], state: u32) {
+        source.set_block(x, y, z, state).unwrap();
+    }
+
+    fn item(name: &str) -> ItemStack {
+        ItemStack::from_name(name).unwrap()
+    }
+
+    fn put_stack(source: &AnvilChunkSource, pos: [i32; 3], kind: Kind, stack: ItemStack) {
         let mut items = vec![ItemStack::empty(); SIZE];
-        items[0] = ItemStack::from_name(item).unwrap();
+        items[0] = stack;
         store(
             source,
             pos,
@@ -1402,608 +1439,546 @@ mod tests {
         );
     }
 
+    fn put(source: &AnvilChunkSource, name: &str) {
+        put_stack(source, AT, Kind::Dispenser, item(name));
+    }
+
+    fn fire(source: &AnvilChunkSource, pos: [i32; 3], kind: Kind) -> Action {
+        let entities = ferrite_entity::EntityStore::default();
+        dispense(source, &entities, pos, kind, false, &mut Rng::new(7))
+    }
+
+    /// What a dispenser at [`AT`] facing [`FRONT`] does with one `name`.
+    fn dispensed(source: &AnvilChunkSource, name: &str) -> Action {
+        put(source, name);
+        fire(source, AT, Kind::Dispenser)
+    }
+
+    /// A world with a dispenser at [`AT`] facing east.
+    async fn world() -> std::sync::Arc<AnvilChunkSource> {
+        let source = loaded().await;
+        set(&source, AT, state("dispenser", "east"));
+        source
+    }
+
+    fn first(source: &AnvilChunkSource) -> ItemStack {
+        load(source, AT).items[0].clone()
+    }
+
+    fn places(action: &Action, at: [i32; 3], expected: u16) -> bool {
+        match action {
+            Action::PlaceBlock { pos, state } => *pos == at && *state == expected,
+            Action::Many(list) => list.iter().any(|each| places(each, at, expected)),
+            _ => false,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropper_moves_an_item_into_the_container_below() {
         let source = loaded().await;
-        source
-            .set_block(4, 66, 4, state("dropper", "down"))
-            .unwrap();
-        source
-            .set_block(
-                4,
-                65,
-                4,
-                u32::from(blocks::state_id("chest", &[("facing", "north")]).unwrap()),
-            )
-            .unwrap();
-        put(&source, [4, 66, 4], Kind::Dropper, "stone");
-        assert_eq!(
-            dispense(&source, [4, 66, 4], Kind::Dropper, false),
-            Action::Nothing
-        );
-        assert!(load(&source, [4, 66, 4]).items.iter().all(|s| s.is_empty()));
+        let at = [4, 66, 4];
+        set(&source, at, state("dropper", "down"));
+        set(&source, [4, 65, 4], block("chest"));
+        put_stack(&source, at, Kind::Dropper, item("stone"));
+        assert_eq!(fire(&source, at, Kind::Dropper), Action::Nothing);
+        assert!(load(&source, at).items.iter().all(|s| s.is_empty()));
         let target = block_container::load_slots(&source, [4, 65, 4], 27);
         assert_eq!(target[0].name(), Some("minecraft:stone"));
         // Empty droppers click (1001) and move nothing.
-        assert_eq!(
-            dispense(&source, [4, 66, 4], Kind::Dropper, false),
-            Action::Empty
-        );
+        let empty = fire(&source, at, Kind::Dropper);
+        assert_eq!(empty, Action::Empty);
+        assert_eq!(events(&empty, false, [0, -1, 0]), [(1001, 0)]);
     }
 
-    /// A dropper outside the simulation distance ignores its rising redstone edge; the pulse
-    /// still fires it once a player comes close.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dropper_outside_the_simulation_distance_waits_for_a_player() {
+    async fn a_dropper_feeds_the_composter_below_only_with_compost() {
         let source = loaded().await;
-        source
-            .set_block(4, 66, 4, state("dropper", "down"))
-            .unwrap();
-        source
-            .set_block(
-                4,
-                65,
-                4,
-                u32::from(blocks::state_id("chest", &[("facing", "north")]).unwrap()),
-            )
-            .unwrap();
-        put(&source, [4, 66, 4], Kind::Dropper, "stone");
+        let at = [4, 66, 4];
+        set(&source, at, state("dropper", "down"));
+        set(&source, [4, 65, 4], block("composter"));
+        put_stack(&source, at, Kind::Dropper, item("cake"));
+        assert!(matches!(
+            fire(&source, at, Kind::Dropper),
+            Action::Composted {
+                at: [4, 65, 4],
+                grew: true,
+                ready: false,
+                ..
+            }
+        ));
+        assert!(load(&source, at).items[0].is_empty());
+        put_stack(&source, at, Kind::Dropper, item("stone"));
+        assert_eq!(fire(&source, at, Kind::Dropper), Action::Nothing);
+        assert_eq!(load(&source, at).items[0].count, 1);
+    }
+
+    /// The dispense comes four ticks after the signal, and only near a player.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropper_fires_four_ticks_after_its_signal_near_a_player() {
+        let source = loaded().await;
+        let at = [4, 66, 4];
+        set(&source, at, state("dropper", "down"));
+        set(&source, [4, 65, 4], block("chest"));
+        put_stack(&source, at, Kind::Dropper, item("stone"));
         let mut dispensers = Dispensers::default();
-        dispensers.blocks_changed(&source, &[[4, 66, 4]]);
-        // Power arrives while nobody is near.
-        source
-            .set_block(
-                5,
-                66,
-                4,
-                u32::from(blocks::default_state("redstone_block").unwrap()),
-            )
-            .unwrap();
+        dispensers.blocks_changed(&source, &[at]);
         let redstone = Redstone::default();
         let held = HashMap::from([(ferrite_region::ChunkPos(0, 0), 1)]);
         let tracking = Default::default();
-        let world = super::super::fluid::RegionFluidWorld::new(&source, &held, &tracking);
+        let entities = ferrite_entity::EntityStore::default();
         let far = super::super::chunk_level::TickingChunks::around(&held, &[(40, 40)]);
-        for _ in 0..10 {
-            dispensers.tick_in(&source, &redstone, &world, &far, false);
-        }
-        let chest = block_container::load_slots(&source, [4, 65, 4], 27);
-        assert!(chest[0].is_empty(), "a frozen dropper does not fire");
         let near = super::super::chunk_level::TickingChunks::around(&held, &[(0, 0)]);
-        dispensers.tick_in(&source, &redstone, &world, &near, false);
-        let chest = block_container::load_slots(&source, [4, 65, 4], 27);
-        assert_eq!(chest[0].name(), Some("minecraft:stone"));
+        let mut rng = Rng::new(3);
+        let mut tick = |dispensers: &mut Dispensers, ticking| {
+            let world = super::super::fluid::RegionFluidWorld::new(&source, &held, &tracking);
+            let fired = dispensers.tick_in(
+                &source, &entities, &redstone, &world, ticking, false, &mut rng,
+            );
+            for (pos, state) in fired.states {
+                set(&source, pos, u32::from(state));
+            }
+            assert!(fired.actions.is_empty(), "moved into the chest");
+            let chest = block_container::load_slots(&source, [4, 65, 4], 27);
+            chest[0].count
+        };
+        assert_eq!(tick(&mut dispensers, &near), 0, "no signal yet");
+        set(&source, [5, 66, 4], block("redstone_block"));
+        dispensers.blocks_changed(&source, &[[5, 66, 4]]);
+        for _ in 0..10 {
+            assert_eq!(tick(&mut dispensers, &far), 0, "a frozen dropper waits");
+        }
+        assert_eq!(property_at(&source, at, "triggered"), Some("true"));
+        let fired: Vec<_> = (0..8).map(|_| tick(&mut dispensers, &near)).collect();
+        assert_eq!(fired, [0, 0, 0, 1, 1, 1, 1, 1]);
+        set(&source, [5, 66, 4], 0);
+        dispensers.blocks_changed(&source, &[[5, 66, 4]]);
+        tick(&mut dispensers, &near);
+        assert_eq!(property_at(&source, at, "triggered"), Some("false"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dispenser_throws_dedicated_eggs_and_snowballs() {
-        use ferrite_entity::arrow::Kind as Thrown;
-        let source = loaded().await;
-        source
-            .set_block(7, 72, 7, state("dispenser", "east"))
-            .unwrap();
-        for (item, expect) in [("egg", Thrown::Egg), ("snowball", Thrown::Snowball)] {
-            put(&source, [7, 72, 7], Kind::Dispenser, item);
-            let action = dispense(&source, [7, 72, 7], Kind::Dispenser, false);
-            let Action::Throw {
-                kind,
-                pos,
-                direction,
-                ..
-            } = action
-            else {
-                panic!("{item} must be a Throw, got {action:?}");
-            };
-            assert_eq!(kind, expect);
-            // Block centre + 0.7 along the facing + 0.1 up.
-            assert_eq!(pos, [7.0 + 0.5 + 0.7, 72.0 + 0.5 + 0.1, 7.0 + 0.5]);
-            assert_eq!(direction, [1.0, 0.0, 0.0]);
+    #[test]
+    fn every_filled_slot_can_be_chosen() {
+        let mut items = vec![ItemStack::empty(); SIZE];
+        for slot in [1, 4, 8] {
+            items[slot] = item("stone");
         }
+        let mut rng = Rng::new(11);
+        let mut counts = [0; SIZE];
+        for _ in 0..3000 {
+            counts[random_slot(&items, &mut rng).unwrap()] += 1;
+        }
+        for (slot, count) in counts.into_iter().enumerate() {
+            if [1, 4, 8].contains(&slot) {
+                assert!((800..1200).contains(&count), "slot {slot}: {count}");
+            } else {
+                assert_eq!(count, 0, "slot {slot}");
+            }
+        }
+        assert_eq!(random_slot(&[ItemStack::empty()], &mut rng), None);
     }
 
     #[test]
     fn shoot_velocity_is_unit_direction_plus_bounded_noise_scaled_by_power() {
         let mut rng = Rng::default();
-        let bound = 0.017_227_5 * PROJECTILE_UNCERTAINTY;
+        let bound = 0.017_227_5 * 6.0;
         for _ in 0..200 {
-            let v = shoot_velocity(
-                [1.0, 0.0, 0.0],
-                PROJECTILE_POWER,
-                PROJECTILE_UNCERTAINTY,
-                &mut rng,
-            );
-            assert!((v[0] / PROJECTILE_POWER - 1.0).abs() <= bound);
-            assert!((v[1] / PROJECTILE_POWER).abs() <= bound);
-            assert!((v[2] / PROJECTILE_POWER).abs() <= bound);
+            let v = shoot_velocity([2.0, 0.0, 0.0], 1.1, 6.0, &mut rng);
+            assert!((v[0] / 1.1 - 1.0).abs() <= bound);
+            assert!((v[1] / 1.1).abs() <= bound);
+            assert!((v[2] / 1.1).abs() <= bound);
         }
-        // No uncertainty: exactly direction * power.
-        assert_eq!(
-            shoot_velocity([0.0, -1.0, 0.0], 1.1, 0.0, &mut rng),
-            [0.0, -1.1, 0.0]
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dispenser_shoots_arrows_and_handles_fire_charges() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "arrow");
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert!(matches!(action, Action::Arrow { velocity, .. } if velocity[0] > 1.0));
-        assert!(load(&source, [7, 70, 7]).items.iter().all(|s| s.is_empty()));
-
-        put(&source, [7, 70, 7], Kind::Dispenser, "fire_charge");
-        assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Fire { velocity, .. } if velocity[0] > 0.0 && velocity[1] == 0.0
-        ));
+    async fn projectiles_keep_their_item_and_play_their_own_sound() {
+        let source = world().await;
+        for (name, sound) in [
+            ("arrow", 1002),
+            ("tipped_arrow", 1002),
+            ("spectral_arrow", 1002),
+            ("blue_egg", 1002),
+            ("snowball", 1002),
+            ("experience_bottle", 1002),
+            ("lingering_potion", 1002),
+            ("firework_rocket", 1004),
+            ("fire_charge", 1018),
+            ("wind_charge", 1051),
+        ] {
+            let action = dispensed(&source, name);
+            let Action::Projectile {
+                stack, direction, ..
+            } = &action
+            else {
+                panic!("{name}: {action:?}");
+            };
+            assert_eq!(stack.name(), Some(format!("minecraft:{name}").as_str()));
+            assert_eq!(*direction, [1.0, 0.0, 0.0]);
+            assert_eq!(events(&action, true, [1, 0, 0]), [(sound, 0), (2000, 5)]);
+            assert!(first(&source).is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn buckets_place_and_pick_up_fluids_and_the_empty_one_remains() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "water_bucket");
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert!(matches!(
-            action,
-            Action::PlaceBlock {
-                pos: [8, 70, 7],
-                ..
-            }
-        ));
-        let items = load(&source, [7, 70, 7]).items;
-        assert_eq!(items[0].name(), Some("minecraft:bucket"));
+        let source = world().await;
+        let water = blocks::default_state("water").unwrap();
+        let action = dispensed(&source, "water_bucket");
+        assert!(places(&action, FRONT, water), "{action:?}");
+        assert_eq!(first(&source).name(), Some("minecraft:bucket"));
 
         // A source of water goes into an empty bucket.
-        let water = blocks::default_state("water").unwrap();
-        source.set_block(8, 70, 7, u32::from(water)).unwrap();
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert!(matches!(
-            action,
-            Action::PlaceBlock {
-                pos: [8, 70, 7],
-                ..
-            }
-        ));
+        set(&source, FRONT, u32::from(water));
+        let action = fire(&source, AT, Kind::Dispenser);
+        assert!(places(&action, FRONT, 0), "{action:?}");
+        assert_eq!(first(&source).name(), Some("minecraft:water_bucket"));
+
+        // A slab takes the water, and gives it back.
+        let slab = blocks::default_state("stone_slab").unwrap();
+        let wet = super::super::blocks::with_props(slab, &[("waterlogged", "true")]).unwrap();
+        set(&source, FRONT, u32::from(slab));
+        assert!(places(&fire(&source, AT, Kind::Dispenser), FRONT, wet));
+        set(&source, FRONT, u32::from(wet));
+        assert!(places(&fire(&source, AT, Kind::Dispenser), FRONT, slab));
+        // Grass is washed away; stone is not, and the full bucket pops out.
+        set(&source, FRONT, block("short_grass"));
+        let action = fire(&source, AT, Kind::Dispenser);
+        assert!(
+            matches!(&action, Action::Many(list) if matches!(&list[0], Action::Many(list)
+                if matches!(list[0], Action::ReplaceBlock { pos: FRONT, .. }))),
+            "{action:?}"
+        );
+        set(&source, FRONT, block("stone"));
+        let action = dispensed(&source, "lava_bucket");
+        assert!(
+            matches!(&action, Action::Fallback(inner) if matches!(&**inner, Action::Drop { .. })),
+            "{action:?}"
+        );
         assert_eq!(
-            load(&source, [7, 70, 7]).items[0].name(),
-            Some("minecraft:water_bucket")
+            events(&action, true, [1, 0, 0]),
+            [(1000, 0), (2000, 5), (1000, 0), (2000, 5)]
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn tnt_flint_and_glowstone_follow_their_dispense_behaviours() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "tnt");
-        assert_eq!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::PrimeTnt { pos: [8, 70, 7] }
+    async fn a_fish_bucket_leaves_its_water_and_its_fish() {
+        let source = world().await;
+        let action = dispensed(&source, "cod_bucket");
+        assert!(places(
+            &action,
+            FRONT,
+            blocks::default_state("water").unwrap()
+        ));
+        assert!(
+            matches!(&action, Action::Many(list) if list.iter().any(|each|
+                matches!(each, Action::ReleaseMob { stack, at: FRONT }
+                    if stack.name() == Some("minecraft:cod_bucket")))),
+            "{action:?}"
         );
-        assert!(load(&source, [7, 70, 7]).items.iter().all(|s| s.is_empty()));
+        assert_eq!(first(&source).name(), Some("minecraft:bucket"));
+    }
 
-        // Flint and steel against stone has nothing to light: the failure click, item kept.
-        source
-            .set_block(8, 70, 7, u32::from(blocks::state_id("stone", &[]).unwrap()))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "flint_and_steel");
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tnt_and_flint_leave_their_use_to_the_region() {
+        let source = world().await;
         assert_eq!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Failed
+            dispensed(&source, "tnt"),
+            Action::Tnt { at: FRONT, slot: 0 }
         );
-        assert_eq!(load(&source, [7, 70, 7]).items[0].count, 1);
+        assert_eq!(first(&source).count, 1, "kept while `tnt_explodes` is off");
 
-        // An empty dispenser clicks too.
-        put(&source, [7, 70, 7], Kind::Dispenser, "stone");
-        let mut data = load(&source, [7, 70, 7]);
-        data.items = vec![ItemStack::empty(); data.items.len()];
-        store(&source, [7, 70, 7], Kind::Dispenser, &data);
+        let nothing = |tnt| Action::Ignite {
+            at: FRONT,
+            slot: 0,
+            place: None,
+            tnt,
+        };
+        set(&source, FRONT, block("stone"));
+        assert_eq!(dispensed(&source, "flint_and_steel"), nothing(false));
+        set(&source, FRONT, block("tnt"));
+        assert_eq!(dispensed(&source, "flint_and_steel"), nothing(true));
+        let candle = |lit| blocks::state_id("candle_cake", &[("lit", lit)]).unwrap();
+        set(&source, FRONT, u32::from(candle("false")));
         assert_eq!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Empty
+            dispensed(&source, "flint_and_steel"),
+            Action::Ignite {
+                at: FRONT,
+                slot: 0,
+                place: Some(candle("true")),
+                tnt: false,
+            }
         );
+        // The failure click still smokes; an empty dispenser only clicks.
+        assert_eq!(
+            events(&nothing(false), false, [1, 0, 0]),
+            [(1001, 0), (2000, 5)]
+        );
+        put_stack(&source, AT, Kind::Dispenser, ItemStack::empty());
+        assert_eq!(fire(&source, AT, Kind::Dispenser), Action::Empty);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn boats_minecarts_spawn_eggs_and_honeycomb_use_their_dispense_behaviours() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
+        let source = world().await;
         // A boat needs water (or air above water) in front: air over land ejects it instead.
-        put(&source, [7, 70, 7], Kind::Dispenser, "oak_boat");
         assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Drop { .. }
+            dispensed(&source, "oak_boat"),
+            Action::Fallback(_)
         ));
-        put(&source, [7, 70, 7], Kind::Dispenser, "oak_boat");
-        let water = blocks::default_state("water").unwrap();
-        source.set_block(8, 70, 7, u32::from(water)).unwrap();
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
+        set(&source, FRONT, block("water"));
+        let action = dispensed(&source, "oak_boat");
         assert!(
-            matches!(&action, Action::Vehicle { name, pos, yaw } if name == "oak_boat" && pos[0] > 8.5 && pos[1] > 70.9 && *yaw == 270.0),
+            matches!(&action, Action::Vehicle { name, pos, yaw, .. }
+                if name == "oak_boat" && *pos == [8.75, 71.5, 7.5] && *yaw == 270.0),
             "{action:?}"
         );
 
         // A minecart goes on the rail in front.
-        source
-            .set_block(8, 70, 7, u32::from(blocks::state_id("rail", &[]).unwrap()))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "minecart");
-        assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Vehicle { name, .. } if name == "minecart"
-        ));
+        set(&source, FRONT, block("rail"));
+        let action = dispensed(&source, "minecart");
+        assert!(
+            matches!(&action, Action::Vehicle { name, pos, .. }
+                if name == "minecart" && *pos == [8.625, 70.1, 7.5]),
+            "{action:?}"
+        );
 
-        // A spawn egg places its mob at the facing block.
-        put(&source, [7, 70, 7], Kind::Dispenser, "cow_spawn_egg");
         assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::SpawnMob { pos, .. } if pos == [8.5, 70.0, 7.5]
+            dispensed(&source, "cow_spawn_egg"),
+            Action::SpawnMob {
+                at: FRONT,
+                settle: true,
+                ..
+            }
         ));
 
         // Honeycomb waxes copper and plays event 3003.
-        source
-            .set_block(
-                8,
-                70,
-                7,
-                u32::from(blocks::state_id("copper_block", &[]).unwrap()),
-            )
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "honeycomb");
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
+        set(&source, FRONT, block("copper_block"));
+        let action = dispensed(&source, "honeycomb");
         let waxed = blocks::state_id("waxed_copper_block", &[]).unwrap();
+        assert!(places(&action, FRONT, waxed));
         assert!(matches!(&action, Action::Many(list)
-            if list.contains(&Action::PlaceBlock { pos: [8, 70, 7], state: waxed })
-                && list.iter().any(|a| matches!(a, Action::Event { event: 3003, .. }))));
+            if list.iter().any(|a| matches!(a, Action::Event { event: 3003, .. }))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn armor_is_dispensed_as_an_equip_request_for_the_facing_block() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "iron_helmet");
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert!(
-            matches!(
-                &action,
-                Action::Equip { at: [8, 70, 7], slot: ferrite_entity::EquipmentSlot::Head, stack, .. }
-                    if stack.count == 1
-            ),
-            "{action:?}"
-        );
-        assert!(load(&source, [7, 70, 7]).items.iter().all(|s| s.is_empty()));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_glass_bottle_is_filled_from_water_in_front() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "glass_bottle");
-        assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Drop { .. }
-        ));
-        put(&source, [7, 70, 7], Kind::Dispenser, "glass_bottle");
-        let water = blocks::default_state("water").unwrap();
-        source.set_block(8, 70, 7, u32::from(water)).unwrap();
-        dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert_eq!(
-            load(&source, [7, 70, 7]).items[0].name(),
-            Some("minecraft:potion")
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rockets_fly_along_the_facing_and_wither_skulls_stand_rotated_on_air() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "firework_rocket");
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert!(
-            matches!(&action, Action::Firework { direction, pos, .. } if *direction == [1.0, 0.0, 0.0] && pos[1] > 70.9),
-            "{action:?}"
-        );
-        // A skull on plain air does not complete the wither pattern, so it is worn instead; see
-        // `a_wither_skull_is_dispensed_only_where_it_would_summon_the_wither`.
-        put(
+    async fn peaceful_keeps_monster_eggs_inside() {
+        let source = world().await;
+        put(&source, "zombie_spawn_egg");
+        let entities = ferrite_entity::EntityStore::default();
+        let action = dispense(
             &source,
-            [7, 70, 7],
+            &entities,
+            AT,
             Kind::Dispenser,
-            "wither_skeleton_skull",
+            true,
+            &mut Rng::new(1),
         );
-        assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Equip { .. }
-        ));
+        assert_eq!(action, Action::Many(Vec::new()));
+        assert_eq!(first(&source).count, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wearables_wait_for_the_region_to_find_a_wearer() {
+        let source = world().await;
+        for (name, optional) in [
+            ("iron_helmet", false),
+            ("wither_skeleton_skull", true),
+            ("carved_pumpkin", true),
+        ] {
+            assert_eq!(
+                dispensed(&source, name),
+                Action::Equip {
+                    at: FRONT,
+                    slot: 0,
+                    worn: ferrite_entity::EquipmentSlot::Head,
+                    optional,
+                },
+                "{name}"
+            );
+            assert_eq!(first(&source).count, 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bottles_take_water_and_honey_and_turn_dirt_to_mud() {
+        let source = world().await;
+        // Nothing to fill: the bottle pops out, with the failure click.
+        let action = dispensed(&source, "glass_bottle");
+        assert!(
+            matches!(&action, Action::Many(list) if matches!(list[0], Action::Drop { .. })
+            && list[1] == Action::Failed)
+        );
+        set(&source, FRONT, block("water"));
+        dispensed(&source, "glass_bottle");
+        let water = first(&source);
+        assert_eq!(water.name(), Some("minecraft:potion"));
+
+        let mud = blocks::default_state("mud").unwrap();
+        set(&source, FRONT, block("dirt"));
+        assert!(places(&fire(&source, AT, Kind::Dispenser), FRONT, mud));
+        assert_eq!(first(&source).name(), Some("minecraft:glass_bottle"));
+
+        let hive = blocks::state_id("beehive", &[("honey_level", "5")]).unwrap();
+        set(&source, FRONT, u32::from(hive));
+        assert_eq!(
+            fire(&source, AT, Kind::Dispenser),
+            Action::Many(vec![Action::HarvestHive {
+                at: FRONT,
+                state: hive,
+                comb: false,
+            }])
+        );
+        assert_eq!(first(&source).name(), Some("minecraft:honey_bottle"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wither_skull_is_dispensed_only_where_it_would_summon_the_wither() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        let soul_sand = u32::from(blocks::default_state("soul_sand").unwrap());
+        let source = world().await;
+        let soul_sand = block("soul_sand");
         // The T of soul sand under the skull cell, with air under both arms.
-        for (x, y, z) in [(7, 69, 7), (8, 69, 7), (9, 69, 7), (8, 68, 7)] {
-            source.set_block(x, y, z, soul_sand).unwrap();
+        for at in [[7, 69, 7], [8, 69, 7], [9, 69, 7], [8, 68, 7]] {
+            set(&source, at, soul_sand);
         }
-        put(
-            &source,
-            [7, 70, 7],
-            Kind::Dispenser,
-            "wither_skeleton_skull",
-        );
-        let expected = blocks::state_id("wither_skeleton_skull", &[("rotation", "4")]).unwrap();
+        let expected = blocks::state_id("wither_skeleton_skull", &[("rotation", "12")]).unwrap();
         assert_eq!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
+            dispensed(&source, "wither_skeleton_skull"),
             Action::PlaceBlock {
-                pos: [8, 70, 7],
+                pos: FRONT,
                 state: expected
             }
         );
         // `canSpawnMob` refuses in Peaceful, so the skull is worn rather than placed.
-        put(
-            &source,
-            [7, 70, 7],
-            Kind::Dispenser,
-            "wither_skeleton_skull",
-        );
+        put(&source, "wither_skeleton_skull");
+        let entities = ferrite_entity::EntityStore::default();
         assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, true),
-            Action::Equip {
-                at: [8, 70, 7],
-                slot: ferrite_entity::EquipmentSlot::Head,
-                ..
-            }
+            dispense(
+                &source,
+                &entities,
+                AT,
+                Kind::Dispenser,
+                true,
+                &mut Rng::new(1)
+            ),
+            Action::Equip { .. }
         ));
         // An incomplete pattern is refused the same way.
-        source.set_block(8, 68, 7, 0).unwrap();
-        put(
-            &source,
-            [7, 70, 7],
-            Kind::Dispenser,
-            "wither_skeleton_skull",
-        );
+        set(&source, [8, 68, 7], 0);
         assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
+            dispensed(&source, "wither_skeleton_skull"),
             Action::Equip { .. }
         ));
         // The skull cell itself has to be air.
-        source.set_block(8, 68, 7, soul_sand).unwrap();
-        source
-            .set_block(8, 70, 7, u32::from(blocks::state_id("stone", &[]).unwrap()))
-            .unwrap();
-        put(
-            &source,
-            [7, 70, 7],
-            Kind::Dispenser,
-            "wither_skeleton_skull",
-        );
+        set(&source, [8, 68, 7], soul_sand);
+        set(&source, FRONT, block("stone"));
         assert!(matches!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
+            dispensed(&source, "wither_skeleton_skull"),
             Action::Equip { .. }
         ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_shulker_box_is_placed_with_its_contents() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        let mut shulker = ItemStack::from_name("purple_shulker_box").unwrap();
-        let stone = ItemStack::from_name("stone").unwrap().copy_with_count(5);
+        let source = world().await;
+        let mut shulker = item("purple_shulker_box");
         shulker.components.insert(
             ferrite_item::component_ids::CONTAINER,
-            ferrite_item::Component::Container(vec![stone.clone()]),
+            ferrite_item::Component::Container(vec![item("stone").copy_with_count(5)]),
         );
-        let mut data = load(&source, [7, 70, 7]);
-        data.items[0] = shulker;
-        store(&source, [7, 70, 7], Kind::Dispenser, &data);
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
+        put_stack(&source, AT, Kind::Dispenser, shulker);
+        let action = fire(&source, AT, Kind::Dispenser);
         assert!(
-            matches!(&action, Action::Many(list) if matches!(list[0], Action::PlaceBlock { pos: [8, 70, 7], .. })),
+            matches!(&action, Action::Many(list)
+                if matches!(list[0], Action::PlaceBlock { pos: FRONT, .. })),
             "{action:?}"
         );
-        let placed = block_container::load_slots(&source, [8, 70, 7], 27);
+        let placed = block_container::load_slots(&source, FRONT, 27);
         assert_eq!(placed[0].count, 5);
         assert_eq!(placed[0].name(), Some("minecraft:stone"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shears_harvest_a_full_beehive_and_otherwise_leave_the_shearing_to_the_region() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "shears");
+        let source = world().await;
         assert_eq!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Shear { at: [8, 70, 7] }
+            dispensed(&source, "shears"),
+            Action::Shear { at: FRONT, slot: 0 }
         );
-        assert_eq!(
-            load(&source, [7, 70, 7]).items[0].count,
-            1,
-            "kept until it shears"
-        );
+        assert_eq!(first(&source).damage(), 0, "kept until it shears");
         let hive = blocks::state_id("beehive", &[("honey_level", "5")]).unwrap();
-        source.set_block(8, 70, 7, u32::from(hive)).unwrap();
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        assert!(
-            matches!(&action, Action::Many(list) if matches!(
-            &list[1], Action::Drop { stack, .. } if stack.count == 3)),
-            "{action:?}"
-        );
-        assert_eq!(load(&source, [7, 70, 7]).items[0].damage(), 1);
-        wear_shears(&source, [7, 70, 7]);
-        assert_eq!(load(&source, [7, 70, 7]).items[0].damage(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_glass_bottle_takes_honey_from_a_full_beehive() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        let hive = blocks::state_id("beehive", &[("honey_level", "5")]).unwrap();
-        source.set_block(8, 70, 7, u32::from(hive)).unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "glass_bottle");
-        let action = dispense(&source, [7, 70, 7], Kind::Dispenser, false);
-        let emptied = blocks::state_id("beehive", &[("honey_level", "0")]).unwrap();
-        assert!(
-            matches!(&action, Action::Many(list) if list[0] == Action::PlaceBlock { pos: [8, 70, 7], state: emptied }),
-            "{action:?}"
-        );
+        set(&source, FRONT, u32::from(hive));
         assert_eq!(
-            load(&source, [7, 70, 7]).items[0].name(),
-            Some("minecraft:honey_bottle")
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_brush_is_left_to_the_region_to_use_on_an_armadillo() {
-        let source = loaded().await;
-        source
-            .set_block(7, 70, 7, state("dispenser", "east"))
-            .unwrap();
-        put(&source, [7, 70, 7], Kind::Dispenser, "brush");
-        assert_eq!(
-            dispense(&source, [7, 70, 7], Kind::Dispenser, false),
-            Action::Brush { at: [8, 70, 7] }
-        );
-        wear_item(&source, [7, 70, 7], "minecraft:brush", 16);
-        assert_eq!(load(&source, [7, 70, 7]).items[0].damage(), 16);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn blocked_dispensers_keep_their_item() {
-        let source = loaded().await;
-        source
-            .set_block(10, 70, 10, state("dispenser", "south"))
-            .unwrap();
-        // A solid stone block in front blocks the ejection.
-        source
-            .set_block(
-                10,
-                70,
-                11,
-                u32::from(blocks::state_id("stone", &[]).unwrap()),
-            )
-            .unwrap();
-        put(&source, [10, 70, 10], Kind::Dispenser, "stone");
-        assert_eq!(
-            dispense(&source, [10, 70, 10], Kind::Dispenser, false),
-            Action::Nothing
-        );
-        assert_eq!(load(&source, [10, 70, 10]).items[0].count, 1);
-    }
-
-    #[test]
-    fn item_entities_are_produced_for_throws_and_drops() {
-        let mut rng = Rng::default();
-        let action = Action::Drop {
-            pos: [0.5, 65.5, 0.5],
-            velocity: [0.0, -0.2, 0.0],
-            stack: ItemStack::from_name("stone").unwrap(),
-        };
-        let record = item_entity(&action, &mut rng).unwrap();
-        assert_eq!(record.pos.y, 65.5);
-        assert!(
-            item_entity(
-                &Action::Fire {
-                    pos: [0.0; 3],
-                    velocity: [0.0; 3]
-                },
-                &mut rng
-            )
-            .is_none()
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn crafter_auto_crafts_on_pulse_and_consumes_ingredients() {
-        let source = AnvilChunkSource::new_memory();
-        while source.get(0, 0, 0).is_none() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        let crafter_state = ferrite_data::blocks::default_state("crafter").unwrap();
-        source
-            .set_block(6, 65, 6, u32::from(crafter_state))
-            .unwrap();
-        let mut items = vec![ItemStack::empty(); SIZE];
-        items[0] = ItemStack::from_name("minecraft:oak_log").unwrap();
-        store(
-            &source,
-            [6, 65, 6],
-            Kind::Crafter,
-            &DispenserData {
-                items,
-                ..Default::default()
-            },
-        );
-        let action = dispense(&source, [6, 65, 6], Kind::Crafter, false);
-        match action {
-            Action::Drop { stack, .. } => {
-                assert_eq!(stack.name(), Some("minecraft:oak_planks"));
-                assert_eq!(stack.count, 4);
+            fire(&source, AT, Kind::Dispenser),
+            Action::HarvestHive {
+                at: FRONT,
+                state: hive,
+                comb: true
             }
-            other => panic!("expected crafted oak planks drop, got {other:?}"),
-        }
-        assert!(load(&source, [6, 65, 6]).items[0].is_empty());
+        );
+        assert_eq!(first(&source).damage(), 1);
+        wear_slot(&source, AT, 0, 16);
+        assert_eq!(first(&source).damage(), 17);
+        assert_eq!(
+            dispensed(&source, "brush"),
+            Action::Brush { at: FRONT, slot: 0 }
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn crafter_owner_round_trips_through_the_block_entity() {
+    async fn items_pop_out_even_into_a_solid_block() {
+        let source = world().await;
+        set(&source, FRONT, block("stone"));
+        let action = dispensed(&source, "stick");
+        assert_eq!(
+            action,
+            Action::Drop {
+                pos: [8.2, 70.34375, 7.5],
+                facing: [1, 0, 0],
+                stack: item("stick"),
+            }
+        );
+        assert!(first(&source).is_empty());
+        let record = item_entity(&action, &mut Rng::new(5)).unwrap();
+        assert!(record.vel.x > 0.0);
+        assert!(item_entity(&Action::Failed, &mut Rng::new(5)).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crafter_uses_its_ingredients_and_drops_the_result() {
         let source = loaded().await;
-        source
-            .set_block(
-                9,
-                65,
-                9,
-                u32::from(blocks::default_state("crafter").unwrap()),
-            )
-            .unwrap();
-        let owner = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-        set_owner(&source, [9, 65, 9], owner);
-        assert_eq!(load(&source, [9, 65, 9]).owner, Some(owner));
+        let at = [6, 65, 6];
+        set(&source, at, block("crafter"));
+        put_stack(&source, at, Kind::Crafter, item("oak_log"));
+        let action = fire(&source, at, Kind::Crafter);
+        let Action::Crafted { recipe, drops, .. } = &action else {
+            panic!("expected planks, got {action:?}");
+        };
+        assert_eq!(recipe.as_deref(), Some("minecraft:oak_planks"));
+        assert!(
+            matches!(&drops[..], [Action::Drop { stack, .. }]
+                if stack.name() == Some("minecraft:oak_planks") && stack.count == 4),
+            "{drops:?}"
+        );
+        let offset = facing(&source, at).unwrap();
+        assert_eq!(events(&action, true, offset), [(1049, 0), (2010, 2)]);
+        assert!(load(&source, at).items[0].is_empty());
+        let empty = fire(&source, at, Kind::Crafter);
+        assert_eq!(empty, Action::CraftFailed);
+        assert_eq!(events(&empty, false, offset), [(1050, 0)]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn crafter_disabled_slots_persist_and_are_skipped_by_auto_craft() {
         let source = loaded().await;
-        source
-            .set_block(
-                8,
-                65,
-                8,
-                u32::from(blocks::default_state("crafter").unwrap()),
-            )
-            .unwrap();
+        let at = [8, 65, 8];
+        set(&source, at, block("crafter"));
         let mut items = vec![ItemStack::empty(); SIZE];
-        items[0] = ItemStack::from_name("minecraft:oak_log").unwrap();
-        let data = DispenserData {
-            items,
-            disabled: 1,
-            owner: None,
-        };
-        store(&source, [8, 65, 8], Kind::Crafter, &data);
-        assert_eq!(load(&source, [8, 65, 8]).disabled, 1);
+        items[0] = item("oak_log");
+        store(
+            &source,
+            at,
+            Kind::Crafter,
+            &DispenserData { items, disabled: 1 },
+        );
+        assert_eq!(load(&source, at).disabled, 1);
         assert_eq!(
             source
                 .block_entity(8, 65, 8)
@@ -2013,24 +1988,21 @@ mod tests {
             Some(&Tag::IntArray(vec![0]))
         );
         assert_eq!(
-            dispense(&source, [8, 65, 8], Kind::Crafter, false),
-            Action::Nothing,
+            fire(&source, at, Kind::Crafter),
+            Action::CraftFailed,
             "a disabled input does not craft"
         );
-        assert_eq!(load(&source, [8, 65, 8]).items[0].count, 1);
+        assert_eq!(load(&source, at).items[0].count, 1);
+        let items = load(&source, at).items;
         store(
             &source,
-            [8, 65, 8],
+            at,
             Kind::Crafter,
-            &DispenserData {
-                items: load(&source, [8, 65, 8]).items,
-                disabled: 0,
-                owner: None,
-            },
+            &DispenserData { items, disabled: 0 },
         );
         assert!(matches!(
-            dispense(&source, [8, 65, 8], Kind::Crafter, false),
-            Action::Drop { ref stack, .. } if stack.name() == Some("minecraft:oak_planks")
+            fire(&source, at, Kind::Crafter),
+            Action::Crafted { .. }
         ));
     }
 }
