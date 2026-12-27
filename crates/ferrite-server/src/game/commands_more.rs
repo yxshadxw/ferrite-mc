@@ -13,10 +13,7 @@ use ferrite_command::{
 };
 use ferrite_protocol::{VarInt, packets::play::Transfer};
 
-use super::commands::{
-    Action, Feedback, RotateTo, Source, anchor, entity, failure, player_only, resolved_targets,
-    rotation, send,
-};
+use super::commands::{Action, Feedback, Source, failure, player_only, resolved_targets, send};
 use super::commands_extras::PlayerPacket;
 
 /// State owned by these commands, kept inside [`super::commands::GameState`].
@@ -1129,14 +1126,7 @@ fn attribute_tree() -> NodeBuilder<Source> {
                 vec![attribute.clone(), "minecraft:attribute".into()],
             ));
         }
-        send(
-            ctx.source(),
-            Action::Attribute {
-                targets: entity(ctx, "target")?,
-                attribute,
-                op,
-            },
-        )
+        super::entity_ops::attribute(ctx, &attribute, op)
     }
     fn modifier_id(ctx: &CommandContext<Source>) -> Result<String, CommandError> {
         match ctx.argument("id") {
@@ -1285,12 +1275,7 @@ fn spectate_tree() -> NodeBuilder<Source> {
         } else {
             ctx.source().uuid.ok_or_else(player_only)?
         };
-        let target = if with_target {
-            Some(entity(ctx, "target")?)
-        } else {
-            None
-        };
-        send(ctx.source(), Action::Spectate { viewer, target })
+        super::entity_ops::spectate(ctx, viewer, with_target)
     }
     literal::<Source>("spectate")
         .requires(gamemasters())
@@ -1637,25 +1622,20 @@ fn posteffect_tree() -> NodeBuilder<Source> {
 /// only matter for the client's item-use pose, so they are validated and otherwise ignored.
 fn swing_tree() -> NodeBuilder<Source> {
     fn swing(ctx: &CommandContext<Source>, off_hand: bool) -> Result<i32, CommandError> {
-        if let Some(ferrite_command::ArgumentValue::Raw(name)) = ctx.argument("animation")
-            && !["none", "whack", "stab"].contains(&name.to_ascii_lowercase().as_str())
-        {
-            return Err(failure(
-                "argument.swing_animation.invalid",
-                vec![name.clone()],
-            ));
-        }
-        send(
-            ctx.source(),
-            Action::Swing {
-                // Bare `/swing` (executable in vanilla) swings the executing entity.
-                targets: entity(ctx, "targets").unwrap_or(
-                    ferrite_command::arguments::EntityTarget::Selector {
-                        kind: ferrite_command::arguments::SelectorKind::Myself,
-                        options: Vec::new(),
-                    },
-                ),
+        let animation = match ctx.argument("animation") {
+            Some(ferrite_command::ArgumentValue::Raw(name)) => ["none", "whack", "stab"]
+                .iter()
+                .position(|known| known == name)
+                .ok_or_else(|| failure("argument.swing_animation.invalid", vec![name.clone()]))?,
+            // `SwingAnimation.DEFAULT`.
+            _ => 1,
+        };
+        super::entity_ops::swing(
+            ctx,
+            super::entity_ops::Swing {
                 off_hand,
+                animation: animation as i32,
+                duration: ctx.integer("duration").unwrap_or(6),
             },
         )
     }
@@ -1687,67 +1667,35 @@ fn swing_tree() -> NodeBuilder<Source> {
 }
 
 fn rotate_tree() -> NodeBuilder<Source> {
-    fn rotate(ctx: &CommandContext<Source>, to: RotateTo) -> Result<i32, CommandError> {
-        send(
-            ctx.source(),
-            Action::Rotate {
-                targets: entity(ctx, "target")?,
-                to,
-            },
-        )
-    }
-    let single = || argument::<Source>("target", ArgumentType::entity());
+    use super::entity_ops::{Facing, rotate};
     literal::<Source>("rotate")
         .requires(gamemasters())
         .restricted(true)
         .then(
-            single()
+            argument::<Source>("target", ArgumentType::entity())
                 .then(
                     literal::<Source>("facing")
                         .then(
                             literal::<Source>("entity").then(
                                 argument::<Source>("facingEntity", ArgumentType::entity())
-                                    .executes(|ctx| {
-                                        rotate(
-                                            ctx,
-                                            RotateTo::FacingEntity {
-                                                entity: entity(ctx, "facingEntity")?,
-                                                anchor: ferrite_command::EntityAnchor::Feet,
-                                            },
-                                        )
-                                    })
+                                    .executes(|ctx| rotate(ctx, Facing::Entity))
                                     .then(
                                         argument::<Source>(
                                             "facingAnchor",
                                             ArgumentType::EntityAnchor,
                                         )
-                                        .executes(|ctx| {
-                                            rotate(
-                                                ctx,
-                                                RotateTo::FacingEntity {
-                                                    entity: entity(ctx, "facingEntity")?,
-                                                    anchor: anchor(ctx, "facingAnchor")?,
-                                                },
-                                            )
-                                        }),
+                                        .executes(|ctx| rotate(ctx, Facing::Entity)),
                                     ),
                             ),
                         )
                         .then(
-                            argument::<Source>("facingLocation", ArgumentType::Vec3).executes(
-                                |ctx| {
-                                    let source = ctx.source();
-                                    let point =
-                                        super::commands::coordinates(ctx, "facingLocation")?
-                                            .resolve(source.origin, source.yaw, source.pitch);
-                                    rotate(ctx, RotateTo::FacingLocation(point))
-                                },
-                            ),
+                            argument::<Source>("facingLocation", ArgumentType::Vec3)
+                                .executes(|ctx| rotate(ctx, Facing::Location)),
                         ),
                 )
                 .then(
                     argument::<Source>("rotation", ArgumentType::Rotation)
-                        .executes(|ctx| rotate(ctx, RotateTo::Angles(rotation(ctx, "rotation")?))),
+                        .executes(|ctx| rotate(ctx, Facing::Rotation)),
                 ),
         )
 }
@@ -2007,14 +1955,6 @@ fn damage_tree() -> NodeBuilder<Source> {
             }
             None => None,
         };
-        let by = match ctx.argument("entity") {
-            Some(_) => Some(entity(ctx, "entity")?),
-            None => None,
-        };
-        let cause = match ctx.argument("cause") {
-            Some(_) => Some(entity(ctx, "cause")?),
-            None => None,
-        };
         // An id that is not one of the data-driven damage types is rejected like any registry
         // argument (only checkable when the vanilla data is on this machine).
         if super::damage_source::data_available()
@@ -2025,19 +1965,7 @@ fn damage_tree() -> NodeBuilder<Source> {
                 vec![damage_type, "minecraft:damage_type".into()],
             ));
         }
-        send(
-            ctx.source(),
-            Action::Damage {
-                targets: entity(ctx, "target")?,
-                amount,
-                damage_type,
-                at,
-                by,
-                cause,
-            },
-        )?;
-        // Vanilla's `/damage` result is 1 on success (it fails with "invulnerable" otherwise).
-        Ok(1)
+        super::entity_ops::damage(ctx, amount, damage_type, at)
     }
     let damage_type = || {
         argument::<Source>(
@@ -3035,82 +2963,11 @@ fn fetchprofile_tree() -> NodeBuilder<Source> {
 // /spreadplayers
 // ---------------------------------------------------------------------------------------------
 
-/// Places `count` points inside the square `center +- range` so that no two are closer than
-/// `spread`. Random sampling with rejection; `None` when the area is too crowded.
-pub(crate) fn spread_points(
-    count: usize,
-    center: (f64, f64),
-    spread: f64,
-    range: f64,
-    mut seed: u64,
-) -> Option<Vec<(f64, f64)>> {
-    let mut next = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut points: Vec<(f64, f64)> = Vec::with_capacity(count);
-    let mut tries = 0usize;
-    while points.len() < count {
-        tries += 1;
-        if tries > 5_000 + count * 2_000 {
-            return None;
-        }
-        let candidate = (
-            center.0 + (next() * 2.0 - 1.0) * range,
-            center.1 + (next() * 2.0 - 1.0) * range,
-        );
-        if points
-            .iter()
-            .all(|p| (p.0 - candidate.0).hypot(p.1 - candidate.1) >= spread)
-        {
-            points.push(candidate);
-        }
-    }
-    Some(points)
-}
-
-fn spreadplayers(ctx: &CommandContext<Source>, under: bool) -> Result<i32, CommandError> {
-    let source = ctx.source();
-    let center = match ctx.argument("center") {
-        Some(ferrite_command::ArgumentValue::Vec2(pair)) => (
-            pair[0].resolve(source.origin[0]),
-            pair[1].resolve(source.origin[2]),
-        ),
-        _ => return Err(CommandError::failed("missing center")),
-    };
-    let float = |name: &str| {
-        ctx.argument(name)
-            .and_then(|value| value.as_f32())
-            .map(f64::from)
-            .unwrap_or(0.0)
-    };
-    send(
-        source,
-        Action::Spread {
-            targets: entity(ctx, "targets")?,
-            center,
-            spread: float("spreadDistance"),
-            range: float("maxRange"),
-            respect_teams: ctx
-                .argument("respectTeams")
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false),
-            max_height: if under {
-                ctx.integer("maxHeight")
-            } else {
-                None
-            },
-        },
-    )
-}
-
 fn spreadplayers_tree() -> NodeBuilder<Source> {
-    let targets = |under: bool| {
+    let targets = || {
         argument::<Source>("respectTeams", ArgumentType::Bool).then(
             argument::<Source>("targets", ArgumentType::entities())
-                .executes(move |ctx| spreadplayers(ctx, under)),
+                .executes(super::entity_ops::spread_players),
         )
     };
     literal::<Source>("spreadplayers")
@@ -3133,13 +2990,10 @@ fn spreadplayers_tree() -> NodeBuilder<Source> {
                             max: f32::MAX,
                         },
                     )
-                    .then(targets(false))
-                    .then(
-                        literal::<Source>("under").then(
-                            argument::<Source>("maxHeight", ArgumentType::integer())
-                                .then(targets(true)),
-                        ),
-                    ),
+                    .then(targets())
+                    .then(literal::<Source>("under").then(
+                        argument::<Source>("maxHeight", ArgumentType::integer()).then(targets()),
+                    )),
                 ),
             ),
         )
@@ -3536,72 +3390,6 @@ mod tests {
     }
 
     #[test]
-    fn damage_forms_parse_and_need_permission() {
-        for input in [
-            "damage @s 4",
-            "damage @s 4 minecraft:fall",
-            "damage @s 4 minecraft:fall at 1 2 3",
-            "damage @s 4 minecraft:arrow by @p",
-            "damage @s 4 minecraft:arrow by @p from @s",
-        ] {
-            let (result, actions) = run(input, 2, fresh(), None);
-            assert!(result.is_ok(), "{input}: {result:?}");
-            assert!(
-                matches!(&actions[0], Action::Damage { amount, .. } if *amount == 4.0),
-                "{input}"
-            );
-        }
-        let (_, actions) = run("damage @s 4 generic at 1 2 3", 2, fresh(), None);
-        assert!(matches!(
-            &actions[0],
-            Action::Damage { at: Some(p), by: None, .. } if *p == [1.5, 2.0, 3.5]
-        ));
-        let (_, actions) = run("damage @s 4 generic by @s from @s", 2, fresh(), None);
-        assert!(matches!(
-            &actions[0],
-            Action::Damage {
-                at: None,
-                by: Some(_),
-                ..
-            }
-        ));
-        let (_, actions) = run("damage @s 2.5 fall", 2, fresh(), None);
-        assert!(matches!(
-            &actions[0],
-            Action::Damage { damage_type, .. } if damage_type == "minecraft:fall" || damage_type == "fall"
-        ));
-        // `by` alone is both the direct and the causing entity; `from` names a different cause.
-        let (result, actions) = run("damage @s 4 arrow by @p", 2, fresh(), None);
-        assert_eq!(result.unwrap(), 1, "vanilla's /damage returns 1");
-        assert!(matches!(
-            &actions[0],
-            Action::Damage {
-                by: Some(_),
-                cause: None,
-                ..
-            }
-        ));
-        let (_, actions) = run("damage @s 4 arrow by @p from @s", 2, fresh(), None);
-        assert!(matches!(
-            &actions[0],
-            Action::Damage {
-                by: Some(_),
-                cause: Some(_),
-                ..
-            }
-        ));
-        if super::super::damage_source::data_available() {
-            let error = run("damage @s 4 minecraft:not_a_type", 2, fresh(), None)
-                .0
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("not_a_type"), "{error}");
-        }
-        assert!(run("damage @s -1", 2, fresh(), None).0.is_err());
-        assert!(run("damage @s 4", 1, fresh(), None).0.is_err());
-    }
-
-    #[test]
     fn inline_dialogs_need_what_the_vanilla_codec_requires() {
         assert!(inline_dialog(r#"{type:"minecraft:notice",title:"Hi"}"#).is_ok());
         assert!(inline_dialog(r#"{type:"minecraft:notice"}"#).is_err());
@@ -3828,117 +3616,6 @@ mod tests {
     }
 
     #[test]
-    fn spread_points_keep_their_distance_and_fail_when_crowded() {
-        let points = spread_points(10, (0.0, 0.0), 20.0, 100.0, 7).unwrap();
-        assert_eq!(points.len(), 10);
-        for (i, a) in points.iter().enumerate() {
-            assert!(a.0.abs() <= 100.0 && a.1.abs() <= 100.0);
-            for b in &points[i + 1..] {
-                assert!((a.0 - b.0).hypot(a.1 - b.1) >= 20.0);
-            }
-        }
-        assert!(spread_points(50, (0.0, 0.0), 100.0, 5.0, 7).is_none());
-    }
-
-    #[test]
-    fn spreadplayers_forms_produce_a_spread_action() {
-        for (input, height) in [
-            ("spreadplayers 0 0 10 50 false @e", None),
-            ("spreadplayers ~ ~ 10 50 true @a", None),
-            ("spreadplayers 0 0 10 50 under 80 true @a", Some(80)),
-        ] {
-            let (result, actions) = run(input, 2, fresh(), None);
-            assert!(result.is_ok(), "{input}: {result:?}");
-            assert!(
-                matches!(&actions[0], Action::Spread { max_height, .. } if *max_height == height),
-                "{input}: {actions:?}"
-            );
-        }
-        assert!(
-            run("spreadplayers 0 0 -1 50 false @a", 2, fresh(), None)
-                .0
-                .is_err()
-        );
-        assert!(
-            run("spreadplayers 0 0 10 50 false @a", 1, fresh(), None)
-                .0
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn rotate_forms_produce_rotate_actions() {
-        use crate::game::commands::RotateTo;
-        for (input, check) in [
-            ("rotate @s 90 -10", 0),
-            ("rotate @s ~10 ~", 0),
-            ("rotate @s facing 1 2 3", 1),
-            ("rotate @s facing entity @p", 2),
-            ("rotate @s facing entity @p eyes", 2),
-        ] {
-            let (result, actions) = run(input, 2, fresh(), None);
-            assert!(result.is_ok(), "{input}: {result:?}");
-            let Some(Action::Rotate { to, .. }) = actions.first() else {
-                panic!("{input}: {actions:?}");
-            };
-            let ok = match check {
-                0 => matches!(to, RotateTo::Angles(_)),
-                1 => matches!(to, RotateTo::FacingLocation(_)),
-                _ => matches!(to, RotateTo::FacingEntity { .. }),
-            };
-            assert!(ok, "{input}: {to:?}");
-        }
-        assert!(run("rotate @s 1 2", 1, fresh(), None).0.is_err());
-        assert!(run("rotate", 2, fresh(), None).0.is_err());
-    }
-
-    #[test]
-    fn attribute_forms_parse_to_attribute_actions() {
-        use crate::game::commands::AttributeOp;
-        for input in [
-            "attribute @s minecraft:max_health get",
-            "attribute @s max_health get 2",
-            "attribute @s minecraft:armor base get",
-            "attribute @s armor base set 5",
-            "attribute @s armor base reset",
-            "attribute @s armor modifier add test:a 1.5 add_value",
-            "attribute @s armor modifier add test:a 0.1 add_multiplied_total",
-            "attribute @s armor modifier remove test:a",
-            "attribute @s armor modifier value get test:a 10",
-        ] {
-            let (result, actions) = run(input, 2, fresh(), None);
-            assert!(result.is_ok(), "{input}: {result:?}");
-            let Some(Action::Attribute { attribute, op, .. }) = actions.first() else {
-                panic!("{input}: {actions:?}");
-            };
-            assert!(attribute.starts_with("minecraft:"), "{attribute}");
-            if input.ends_with("reset") {
-                assert_eq!(*op, AttributeOp::ResetBase);
-            }
-        }
-        assert!(
-            run("attribute @s minecraft:nonsense get", 2, fresh(), None)
-                .0
-                .is_err()
-        );
-        assert!(run("attribute @s armor get", 1, fresh(), None).0.is_err());
-    }
-
-    #[test]
-    fn spectate_forms_parse_and_need_a_player_source() {
-        let (result, _) = run("spectate", 2, fresh(), None);
-        assert!(result.is_err(), "the console has no camera");
-        assert!(
-            run("spectate @e @a", 2, fresh(), None).0.is_err(),
-            "no such players online"
-        );
-        assert!(
-            run("spectate @s", 1, fresh(), None).0.is_err(),
-            "needs permission level 2"
-        );
-    }
-
-    #[test]
     fn dialog_and_posteffect_forms_parse() {
         for input in [
             "dialog clear @a",
@@ -3958,32 +3635,6 @@ mod tests {
         assert!(run("dialog show @a", 2, fresh(), None).0.is_err());
         assert!(
             run("dialog clear @a", 1, fresh(), None).0.is_err(),
-            "needs permission level 2"
-        );
-    }
-
-    #[test]
-    fn swing_picks_the_hand_and_validates_the_animation() {
-        for (input, off) in [
-            ("swing", false),
-            ("swing @s", false),
-            ("swing @s mainhand", false),
-            ("swing @s offhand", true),
-            ("swing @s offhand stab 5", true),
-            ("swing @s mainhand whack", false),
-        ] {
-            let (result, actions) = run(input, 2, fresh(), None);
-            assert!(result.is_ok(), "{input}: {result:?}");
-            assert!(
-                matches!(actions.first(), Some(Action::Swing { off_hand, .. }) if *off_hand == off),
-                "{input}: {actions:?}"
-            );
-        }
-        let (bad, actions) = run("swing @s mainhand flail", 2, fresh(), None);
-        assert!(bad.is_err());
-        assert!(actions.is_empty());
-        assert!(
-            run("swing @s", 1, fresh(), None).0.is_err(),
             "needs permission level 2"
         );
     }

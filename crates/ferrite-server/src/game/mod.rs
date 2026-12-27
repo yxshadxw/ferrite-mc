@@ -37,6 +37,7 @@ mod blocks;
 mod composter;
 mod consume;
 mod cookers;
+mod entity_ops;
 mod generator;
 mod java_math;
 mod java_order;
@@ -4143,7 +4144,6 @@ async fn run(
                                   chat(outbound, "That position is not loaded");
                               }
                           },
-                          commands::Action::Enchant { targets, enchantment, level } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, tally: tally.clone(), feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
                           other => { runtime.apply(other).await; }
                       }}
                   }},
@@ -4497,7 +4497,6 @@ async fn run(
                                   tracing::warn!("summon target chunk is not loaded");
                               }
                           },
-                          commands::Action::Enchant { targets, enchantment, level } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, tally: tally.clone(), feedback: Some(heard()) }); } } },
                           other => { if runtime.apply(other).await { stop = true; } }
                       }}
                       if let Some(complete) = complete { let _ = complete.send(result.map(|_| stop)); }
@@ -6272,11 +6271,6 @@ fn flush_admin(admin: &AdminLists) {
     }
 }
 
-fn valid_teleport(pos: [f64; 3]) -> bool {
-    pos.iter()
-        .all(|value| value.is_finite() && value.abs() <= 30_000_000.0)
-}
-
 /// The closest survival damage kind for a `minecraft:damage_type` key.
 fn damage_kind(key: &str) -> survival::DamageKind {
     use survival::DamageKind as K;
@@ -6309,30 +6303,6 @@ fn damage_kind(key: &str) -> survival::DamageKind {
         _ if ferrite_data::tags::contains("damage_type", "bypasses_armor", bare) => K::Magic,
         _ => K::Generic,
     }
-}
-
-fn look_angles(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
-    let dx = to[0] - from[0];
-    let dy = to[1] - from[1];
-    let dz = to[2] - from[2];
-    let horizontal = (dx * dx + dz * dz).sqrt();
-    let yaw = if dx == 0.0 && dz == 0.0 {
-        0.0
-    } else {
-        dz.atan2(dx).to_degrees() - 90.0
-    };
-    (
-        wrap_yaw(yaw as f32),
-        (-(dy.atan2(horizontal))).to_degrees() as f32,
-    )
-}
-
-fn wrap_yaw(yaw: f32) -> f32 {
-    let mut wrapped = (yaw + 180.0) % 360.0;
-    if wrapped < 0.0 {
-        wrapped += 360.0;
-    }
-    wrapped - 180.0
 }
 
 impl CommandRuntime<'_> {
@@ -6408,99 +6378,37 @@ impl CommandRuntime<'_> {
         }
     }
 
-    fn run_ride(
-        &self,
-        target: &ferrite_command::arguments::EntityTarget,
-        vehicle: Option<&ferrite_command::arguments::EntityTarget>,
-    ) {
-        let first = |target| match self.selection(target) {
-            Ok(list) => list.into_iter().next().ok_or(()),
-            Err(error) => {
-                self.reply.text(&error.to_string());
-                Err(())
-            }
-        };
-        let Ok(rider) = first(target) else {
-            return;
-        };
-        let Some(vehicle) = vehicle else {
-            match ride::dismount(rider.uuid) {
-                Some(old) => {
-                    self.broadcast_passengers(old);
-                    let vehicle_name = self
-                        .online
-                        .get(&old)
-                        .map(|p| p.name.clone())
-                        .or_else(|| {
-                            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                            let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-                            entities.get(old).map(|e| e.display_name())
-                        })
-                        .unwrap_or_default();
-                    self.reply.key(
-                        "commands.ride.dismount.success",
-                        &[&rider.name, &vehicle_name],
-                    );
-                }
-                None => self.reply.key("commands.ride.not_riding", &[&rider.name]),
-            }
-            return;
-        };
-        let Ok(vehicle) = first(vehicle) else {
-            return;
-        };
-        if let Some(current) = ride::vehicle_of(rider.uuid) {
-            let _ = current;
-            self.reply.key(
-                "commands.ride.already_riding",
-                &[&rider.name, &vehicle.name],
-            );
+    /// Tells the players that `rider` got onto or off `vehicle`.
+    fn rode(&self, rider: &commands_exec::EntityView, vehicle: Uuid, mounted: bool) {
+        self.broadcast_passengers(vehicle);
+        if !mounted || !rider.player {
             return;
         }
-        let vehicle_kind = ride::kind_of(
-            &self.state.lock().unwrap_or_else(|e| e.into_inner()),
-            vehicle.uuid,
+        // The `started_riding` advancement is about the rider; the vehicle and passenger
+        // kinds come from the same snapshot the command selected them from.
+        let (vehicle, passengers) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let kind = ride::kind_of(&state, vehicle).unwrap_or_default();
+            let index = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+            let passengers = ride::passengers_of(vehicle)
+                .into_iter()
+                .filter_map(|uuid| {
+                    if self.online.contains_key(&uuid) {
+                        Some("minecraft:player".to_owned())
+                    } else {
+                        index.get(uuid).map(|entity| entity.type_name().to_owned())
+                    }
+                })
+                .collect();
+            (kind.to_owned(), passengers)
+        };
+        recipe_unlock::push_event(
+            rider.uuid,
+            recipe_unlock::Event::StartedRiding {
+                vehicle,
+                passengers,
+            },
         );
-        match ride::mount_in(rider.uuid, vehicle.uuid, vehicle.player, vehicle_kind) {
-            Ok(()) => {
-                self.broadcast_passengers(vehicle.uuid);
-                // The `started_riding` advancement is about the rider; the vehicle and passenger
-                // kinds come from the same snapshot the command selected them from.
-                if rider.player {
-                    let passengers = {
-                        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        let index = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-                        ride::passengers_of(vehicle.uuid)
-                            .into_iter()
-                            .filter_map(|uuid| {
-                                if self.online.contains_key(&uuid) {
-                                    Some("minecraft:player".to_owned())
-                                } else {
-                                    index.get(uuid).map(|entity| entity.type_name().to_owned())
-                                }
-                            })
-                            .collect()
-                    };
-                    recipe_unlock::push_event(
-                        rider.uuid,
-                        recipe_unlock::Event::StartedRiding {
-                            vehicle: vehicle_kind.unwrap_or_default().to_owned(),
-                            passengers,
-                        },
-                    );
-                }
-                self.reply
-                    .key("commands.ride.mount.success", &[&rider.name, &vehicle.name]);
-            }
-            Err(ride::MountError::CannotRidePlayer) => self
-                .reply
-                .key("commands.ride.mount.failure.cant_ride_players", &[]),
-            Err(ride::MountError::Loop) => self.reply.key("commands.ride.mount.failure.loop", &[]),
-            Err(_) => self.reply.key(
-                "commands.ride.mount.failure.generic",
-                &[&rider.name, &vehicle.name],
-            ),
-        }
     }
 
     /// Tells every online player who sits on `vehicle` now.
@@ -6511,14 +6419,6 @@ impl CommandRuntime<'_> {
                 let _ = player.outbound.send(Outbound::Packet(bytes.clone().into()));
             }
         }
-    }
-
-    fn selection(
-        &self,
-        target: &ferrite_command::arguments::EntityTarget,
-    ) -> Result<Vec<selectors::SelectedEntity>, ferrite_command::CommandError> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        selectors::resolve_selection(&state, target, self.source_uuid, self.origin)
     }
 
     /// Hands changed save data to the region that owns the entity.
@@ -6547,64 +6447,78 @@ impl CommandRuntime<'_> {
         }
     }
 
-    /// Applies one teleport to players (through their mailbox) and region entities (through
-    /// the region that owns them, so the hand-off still moves the entity between regions).
+    /// Runs `task` on the region that owns a non-player entity.
+    fn on_entity(
+        &self,
+        target: &commands_exec::EntityView,
+        task: impl FnOnce(&mut Region) + Send + 'static,
+    ) {
+        let [x, _, z] = target.pos.map(|v| v.floor() as i32);
+        let chunk = ChunkPos(x >> 4, z >> 4);
+        let world = self.world_of(target.dimension);
+        if self.worlds.owner_world(world, chunk).is_some() {
+            self.worlds.schedule_at_world_chunk(world, chunk, task);
+        }
+    }
+
+    /// The world a dimension stands for: the command's own world, when it runs in that one.
+    fn world_of(&self, dimension: Dimension) -> WorldId {
+        match self.world_id {
+            WorldId::Vanilla(own) if own != dimension => WorldId::Vanilla(dimension),
+            world => world,
+        }
+    }
+
+    /// Applies one teleport to a player (through their mailbox) or a region entity (through
+    /// the region that owns it, so the hand-off still moves the entity between regions).
     fn teleport_selection(
         &mut self,
-        targets: &[selectors::SelectedEntity],
+        target: &commands_exec::EntityView,
         pos: [f64; 3],
         yaw: f32,
         pitch: f32,
         dimension: Dimension,
     ) {
-        for target in targets {
-            if target.player {
-                // `/execute in <dimension> run tp` moves the player across dimensions through
-                // the region that owns it, which sends `Respawn` and re-adds its tracking.
-                let current = self.online.get(&target.uuid).map(|player| player.dimension);
-                if current.is_some_and(|current| current != dimension) {
-                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
-                        mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
-                            Command::ChangeDimension {
-                                dimension,
-                                pos,
-                                yaw,
-                                pitch,
-                            },
-                        );
-                    }
-                    continue;
+        if target.player {
+            // `/execute in <dimension> run tp` moves the player across dimensions through
+            // the region that owns it, which sends `Respawn` and re-adds its tracking.
+            let current = self.online.get(&target.uuid).map(|player| player.dimension);
+            if current.is_some_and(|current| current != dimension) {
+                if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
+                    mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
+                        Command::ChangeDimension {
+                            dimension,
+                            pos,
+                            yaw,
+                            pitch,
+                        },
+                    );
                 }
-                self.teleport_player(target.uuid, pos, yaw, pitch);
-            } else {
-                // `/rotate` and `/tp` may target an entity in another dimension. Keep the
-                // entity in its own world instead of scheduling the mutation on the command
-                // source's world (where its chunk is unowned).
-                let world = match self.world_id {
-                    WorldId::Vanilla(source) if source == dimension => self.world_id,
-                    _ => WorldId::Vanilla(dimension),
-                };
-                self.teleport_entity(world, target.uuid, target.pos, pos, yaw, pitch);
+                return;
             }
+            self.teleport_player(target.uuid, pos, yaw, pitch);
+            return;
         }
-    }
-
-    fn teleport_entity(
-        &self,
-        world: WorldId,
-        uuid: Uuid,
-        from: [f64; 3],
-        pos: [f64; 3],
-        yaw: f32,
-        pitch: f32,
-    ) {
-        let chunk = ChunkPos((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4);
-        if self.worlds.owner_world(world, chunk).is_some() {
-            self.worlds
-                .schedule_at_world_chunk(world, chunk, move |region| {
-                    region.teleport_entity(uuid, pos, yaw, pitch);
+        let uuid = target.uuid;
+        if target.dimension == dimension {
+            self.on_entity(target, move |region| {
+                region.teleport_entity(uuid, pos, yaw, pitch);
+            });
+            return;
+        }
+        let signals = self.signals.clone();
+        let world_id = self.world_of(dimension);
+        self.on_entity(target, move |region| {
+            region.teleport_entity(uuid, pos, yaw, pitch);
+            if let Some(entity) = region.release_entity(uuid) {
+                let (x, z) = entity.chunk();
+                let _ = signals.send(Signal::EntityTransfer {
+                    world_id,
+                    to: ChunkPos(x, z),
+                    entity: Box::new(entity),
                 });
-        }
+            }
+        });
     }
 
     /// Hurts a non-player entity on the region that owns it.
@@ -6640,147 +6554,6 @@ impl CommandRuntime<'_> {
                 .schedule_at_world_chunk(world, chunk, move |region| {
                     region.damage_entity_with(uuid, amount, origin, aggro, credit, bypass_armor);
                 });
-        }
-    }
-
-    fn kill_entity(&self, uuid: Uuid, from: [f64; 3], dimension: Dimension) {
-        let from = self
-            .state
-            .lock()
-            .unwrap()
-            .entities
-            .lock()
-            .unwrap()
-            .get(uuid)
-            .map_or(from, |entity| entity.pos);
-        let chunk = ChunkPos((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4);
-        if self.worlds.owner(dimension, chunk).is_some() {
-            self.worlds
-                .schedule_at_chunk(dimension, chunk, move |region| {
-                    region.kill_entity(uuid);
-                });
-        }
-    }
-
-    /// `/attribute`: applies one operation to the single target's attribute.
-    fn run_attribute(
-        &self,
-        targets: &[selectors::SelectedEntity],
-        attribute: &str,
-        op: commands::AttributeOp,
-    ) {
-        use commands::AttributeOp;
-        if targets.is_empty() {
-            self.reply.key("argument.entity.notfound.entity", &[]);
-            return;
-        }
-        let [target] = targets else {
-            self.reply.key("argument.entity.toomany", &[]);
-            return;
-        };
-        let path = attribute.strip_prefix("minecraft:").unwrap_or(attribute);
-        let Some(limits) = attributes::limits_for(target, path) else {
-            self.reply.key(
-                "commands.attribute.failed.no_attribute",
-                &[&target.name, attribute],
-            );
-            return;
-        };
-        let key = (target.uuid, path.to_owned());
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let stored = state.more.attributes.entry(key.clone()).or_default();
-        let number = ferrite_command::error::java_double;
-        let name = target.name.as_str();
-        let attribute = commands::translate(&format!("attribute.name.{path}")).unwrap_or(attribute);
-        match op {
-            AttributeOp::GetValue { scale } => {
-                let value = stored.value(limits, limits.default);
-                self.reply.key(
-                    "commands.attribute.value.get.success",
-                    &[attribute, name, &number(value * scale)],
-                );
-            }
-            AttributeOp::GetBase { scale } => {
-                let value = stored.base.unwrap_or(limits.default);
-                self.reply.key(
-                    "commands.attribute.base_value.get.success",
-                    &[attribute, name, &number(value * scale)],
-                );
-            }
-            AttributeOp::SetBase(value) => {
-                stored.base = Some(value.clamp(limits.min, limits.max));
-                self.reply.key(
-                    "commands.attribute.base_value.set.success",
-                    &[attribute, name, &number(value)],
-                );
-            }
-            AttributeOp::ResetBase => {
-                stored.base = None;
-                self.reply.key(
-                    "commands.attribute.base_value.reset.success",
-                    &[attribute, name, &number(limits.default)],
-                );
-            }
-            AttributeOp::AddModifier {
-                id,
-                amount,
-                operation,
-            } => {
-                if stored.modifiers.contains_key(&id) {
-                    self.reply.key(
-                        "commands.attribute.failed.modifier_already_present",
-                        &[&id, attribute, name],
-                    );
-                } else {
-                    stored.modifiers.insert(id.clone(), (amount, operation));
-                    self.reply.key(
-                        "commands.attribute.modifier.add.success",
-                        &[&id, attribute, name],
-                    );
-                }
-            }
-            AttributeOp::RemoveModifier { id } => {
-                if stored.modifiers.remove(&id).is_some() {
-                    self.reply.key(
-                        "commands.attribute.modifier.remove.success",
-                        &[&id, attribute, name],
-                    );
-                } else {
-                    self.reply.key(
-                        "commands.attribute.failed.no_modifier",
-                        &[attribute, name, &id],
-                    );
-                }
-            }
-            AttributeOp::GetModifier { id, scale } => match stored.modifiers.get(&id) {
-                Some((amount, _)) => self.reply.key(
-                    "commands.attribute.modifier.value.get.success",
-                    &[&id, attribute, name, &number(amount * scale)],
-                ),
-                None => self.reply.key(
-                    "commands.attribute.failed.no_modifier",
-                    &[attribute, name, &id],
-                ),
-            },
-        }
-        // The one attribute the simulation reads for players besides attack damage and speed.
-        let max_health =
-            (path == "max_health" && target.player).then(|| stored.value(limits, limits.default));
-        if stored.base.is_none() && stored.modifiers.is_empty() {
-            state.more.attributes.remove(&key);
-        }
-        attributes::touch();
-        if path == "waypoint_transmit_range" || path == "waypoint_receive_range" {
-            state.more.waypoints_rev = state.more.waypoints_rev.wrapping_add(1);
-        }
-        drop(state);
-        if let Some(value) = max_health
-            && let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid)
-        {
-            mailbox
-                .lock()
-                .unwrap()
-                .push_back(Command::SetMaxHealth(value as f32));
         }
     }
 
@@ -6880,44 +6653,6 @@ impl CommandRuntime<'_> {
         true
     }
 
-    fn teleport_feedback(
-        &self,
-        targets: &[selectors::SelectedEntity],
-        pos: [f64; 3],
-        entity: Option<&str>,
-    ) {
-        if let Some(entity) = entity {
-            if targets.len() == 1 {
-                self.reply.key(
-                    "commands.teleport.success.entity.single",
-                    &[&targets[0].name, entity],
-                );
-            } else {
-                let count = targets.len().to_string();
-                self.reply.key(
-                    "commands.teleport.success.entity.multiple",
-                    &[&count, entity],
-                );
-            }
-            return;
-        }
-        let x = ferrite_command::error::java_double(pos[0]);
-        let y = ferrite_command::error::java_double(pos[1]);
-        let z = ferrite_command::error::java_double(pos[2]);
-        if targets.len() == 1 {
-            self.reply.key(
-                "commands.teleport.success.location.single",
-                &[&targets[0].name, &x, &y, &z],
-            );
-        } else {
-            let count = targets.len().to_string();
-            self.reply.key(
-                "commands.teleport.success.location.multiple",
-                &[&count, &x, &y, &z],
-            );
-        }
-    }
-
     fn sync_player_permission(&mut self, uuid: Uuid, level: u8) {
         if self.online.contains_key(&uuid) {
             self.permissions.insert(uuid, level);
@@ -6994,7 +6729,7 @@ impl CommandRuntime<'_> {
     }
 
     async fn apply(&mut self, action: commands::Action) -> bool {
-        use commands::{Action, TeleportDestination};
+        use commands::Action;
         match action {
             Action::GameMode { .. }
             | Action::DefaultGameMode(_)
@@ -7011,8 +6746,7 @@ impl CommandRuntime<'_> {
             | Action::SummonEntity { .. }
             | Action::SummonChain { .. }
             | Action::SummonEntityChain { .. }
-            | Action::GameRule(..)
-            | Action::Enchant { .. } => false,
+            | Action::GameRule(..) => false,
             // Plugin commands run in the dispatch loops, which own the plugin hooks and unwrap
             // what runs quietly.
             Action::Plugin { .. } | Action::Quiet(_) => false,
@@ -7224,98 +6958,13 @@ impl CommandRuntime<'_> {
                 false
             }
             Action::Teleport {
-                targets,
-                destination,
+                target,
                 dimension,
+                pos,
+                yaw,
+                pitch,
             } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
-                    }
-                };
-                match destination {
-                    TeleportDestination::Entity(destination) => {
-                        let destination = match self.selection(&destination) {
-                            Ok(mut entities) if entities.len() == 1 => entities.remove(0),
-                            Ok(_) => {
-                                self.reply.key("argument.entity.notfound.player", &[]);
-                                return false;
-                            }
-                            Err(error) => {
-                                self.reply.text(&error.to_string());
-                                return false;
-                            }
-                        };
-                        if !valid_teleport(destination.pos) {
-                            self.reply.key("commands.teleport.invalidPosition", &[]);
-                            return false;
-                        }
-                        self.teleport_selection(
-                            &targets,
-                            destination.pos,
-                            destination.yaw,
-                            destination.pitch,
-                            dimension,
-                        );
-                        self.teleport_feedback(&targets, destination.pos, Some(&destination.name));
-                    }
-                    TeleportDestination::Location { pos, yaw, pitch } => {
-                        if !valid_teleport(pos) {
-                            self.reply.key("commands.teleport.invalidPosition", &[]);
-                            return false;
-                        }
-                        for target in &targets {
-                            self.teleport_selection(
-                                std::slice::from_ref(target),
-                                pos,
-                                yaw.unwrap_or(target.yaw),
-                                pitch.unwrap_or(target.pitch),
-                                dimension,
-                            );
-                        }
-                        self.teleport_feedback(&targets, pos, None);
-                    }
-                    TeleportDestination::FacingLocation { pos, target } => {
-                        if !valid_teleport(pos) {
-                            self.reply.key("commands.teleport.invalidPosition", &[]);
-                            return false;
-                        }
-                        let (yaw, pitch) = look_angles([pos[0], pos[1] + 1.62, pos[2]], target);
-                        self.teleport_selection(&targets, pos, yaw, pitch, dimension);
-                        self.teleport_feedback(&targets, pos, None);
-                    }
-                    TeleportDestination::FacingEntity {
-                        pos,
-                        entity,
-                        anchor,
-                    } => {
-                        if !valid_teleport(pos) {
-                            self.reply.key("commands.teleport.invalidPosition", &[]);
-                            return false;
-                        }
-                        let facing = match self.selection(&entity) {
-                            Ok(mut entities) if entities.len() == 1 => entities.remove(0),
-                            Ok(_) => {
-                                self.reply.key("argument.entity.notfound.player", &[]);
-                                return false;
-                            }
-                            Err(error) => {
-                                self.reply.text(&error.to_string());
-                                return false;
-                            }
-                        };
-                        let point = [
-                            facing.pos[0],
-                            facing.pos[1] + anchor.offset(),
-                            facing.pos[2],
-                        ];
-                        let (yaw, pitch) = look_angles([pos[0], pos[1] + 1.62, pos[2]], point);
-                        self.teleport_selection(&targets, pos, yaw, pitch, dimension);
-                        self.teleport_feedback(&targets, pos, None);
-                    }
-                }
+                self.teleport_selection(&target, pos, yaw, pitch, dimension);
                 false
             }
             Action::Message { targets, text } => {
@@ -7354,34 +7003,16 @@ impl CommandRuntime<'_> {
                 false
             }
             Action::Damage {
-                targets,
+                target,
                 amount,
                 damage_type,
                 at,
-                by,
+                by: direct,
                 cause,
             } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
-                    }
-                };
                 // `by` is the direct entity (knockback comes from it); `from` names the causing
                 // entity behind it, which defaults to `by` (`new DamageSource(type, by[, cause])`).
-                let direct = by.and_then(|by| {
-                    self.selection(&by)
-                        .ok()
-                        .and_then(|found| found.into_iter().next())
-                });
-                let causing = cause
-                    .and_then(|cause| {
-                        self.selection(&cause)
-                            .ok()
-                            .and_then(|found| found.into_iter().next())
-                    })
-                    .or_else(|| direct.clone());
+                let causing = cause.or_else(|| direct.clone());
                 let origin = at.or_else(|| direct.as_ref().map(|a| a.pos));
                 // A causing player gets the kill credit and the mob's anger.
                 let credit = causing.as_ref().filter(|a| a.player).map(|a| a.uuid);
@@ -7396,7 +7027,7 @@ impl CommandRuntime<'_> {
                     })
                     .unwrap_or("generic");
                 let props = damage_source::props(&damage_type);
-                let party = |entity: &selectors::SelectedEntity| damage_source::Party {
+                let party = |entity: &commands_exec::EntityView| damage_source::Party {
                     name: entity.name.clone(),
                     living: entity.kind.is_none_or(|kind| {
                         ferrite_data::entity_props::get(kind).category != "misc"
@@ -7439,210 +7070,75 @@ impl CommandRuntime<'_> {
                 let knockback_origin = if no_knockback { None } else { origin };
                 let aggro = if no_anger { None } else { credit };
                 let exhaustion = props.as_ref().map_or(0.1, |p| p.exhaustion);
-                let mut hurt = 0;
-                for target in &targets {
-                    if target.player {
-                        // `Player.hurtServer`: creative and spectator players are invulnerable
-                        // except to `bypasses_invulnerability`, and the damage scales with the
-                        // difficulty when the type says so.
-                        let mode = game_modes.get(&target.uuid).copied().unwrap_or(0);
-                        if matches!(mode, 1 | 3) && !bypasses_invulnerability {
-                            continue;
-                        }
-                        let applied = match &props {
-                            Some(props) if source.scales_with_difficulty(props) => {
-                                damage_source::scale_for_difficulty(amount, difficulty)
-                            }
-                            _ => amount,
-                        };
-                        if applied <= 0.0 {
-                            continue;
-                        }
-                        if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
-                            let killer = causing.as_ref().map(|a| a.name.as_str());
-                            let block = self
-                                .dimensions
-                                .source(target.dimension)
-                                .block(
-                                    target.pos[0].floor() as i32,
-                                    target.pos[1].floor() as i32,
-                                    target.pos[2].floor() as i32,
-                                )
-                                .and_then(|state| u16::try_from(state).ok())
-                                .and_then(ferrite_data::blocks::state)
-                                .map(|(name, _)| name);
-                            let source =
-                                source
-                                    .clone()
-                                    .with_fall(damage_source::FallInfo::from_snapshot(
-                                        0.0, applied, block,
-                                    ));
-                            let component = props.as_ref().map(|props| {
-                                damage_source::death_message_component(
-                                    props,
-                                    &target.name,
-                                    &source,
-                                    killer,
-                                )
-                            });
-                            let command = match component {
-                                Some(death_component) => Command::DamageFrom {
-                                    kind,
-                                    amount: applied,
-                                    exhaustion,
-                                    damage_type: static_type,
-                                    origin,
-                                    death_component,
-                                },
-                                None => Command::Damage(kind, applied),
-                            };
-                            mailbox
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push_back(command);
-                            hurt += 1;
-                            self.reply.key(
-                                "commands.damage.success",
-                                &[&ferrite_command::error::java_float(amount), &target.name],
-                            );
-                        }
-                    } else {
-                        self.damage_entity(
-                            target.uuid,
-                            target.pos,
-                            amount,
-                            knockback_origin,
-                            aggro,
-                            credit,
-                            bypasses_armor,
-                            target.dimension,
-                        );
-                        hurt += 1;
-                        self.reply.key(
-                            "commands.damage.success",
-                            &[&ferrite_command::error::java_float(amount), &target.name],
-                        );
-                    }
-                }
-                if hurt == 0 {
-                    self.reply.key("commands.damage.invulnerable", &[]);
-                }
-                false
-            }
-            Action::Spread {
-                targets,
-                center,
-                spread,
-                range,
-                respect_teams,
-                max_height,
-            } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) if !targets.is_empty() => targets,
-                    Ok(_) => {
-                        self.reply.key("argument.entity.notfound.entity", &[]);
+                if target.player {
+                    // `Player.hurtServer`: creative and spectator players are invulnerable
+                    // except to `bypasses_invulnerability`, and the damage scales with the
+                    // difficulty when the type says so.
+                    let mode = game_modes.get(&target.uuid).copied().unwrap_or(0);
+                    if matches!(mode, 1 | 3) && !bypasses_invulnerability {
                         return false;
                     }
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
-                    }
-                };
-                // Units that share one destination: each entity alone, or a whole team.
-                let mut units: Vec<Vec<usize>> = Vec::new();
-                {
-                    let game = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut teams: std::collections::BTreeMap<String, Vec<usize>> =
-                        std::collections::BTreeMap::new();
-                    for (index, target) in targets.iter().enumerate() {
-                        let team = respect_teams
-                            .then(|| {
-                                game.players
-                                    .iter()
-                                    .find(|player| player.uuid == target.uuid)
-                                    .and_then(|player| player.team.clone())
-                            })
-                            .flatten();
-                        match team {
-                            Some(team) => teams.entry(team).or_default().push(index),
-                            None => units.push(vec![index]),
+                    let applied = match &props {
+                        Some(props) if source.scales_with_difficulty(props) => {
+                            damage_source::scale_for_difficulty(amount, difficulty)
                         }
-                    }
-                    units.extend(teams.into_values());
-                }
-                let seed = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0x9E37_79B9, |d| d.as_nanos() as u64)
-                    | 1;
-                let by_team = respect_teams && units.iter().any(|unit| unit.len() > 1);
-                let center_text = [format!("{}", center.0), format!("{}", center.1)];
-                let Some(points) =
-                    commands_more::spread_points(units.len(), center, spread, range, seed)
-                else {
-                    let key = if by_team {
-                        "commands.spreadplayers.failed.teams"
-                    } else {
-                        "commands.spreadplayers.failed.entities"
+                        _ => amount,
                     };
-                    self.reply.key(
-                        key,
-                        &[
-                            &units.len().to_string(),
-                            &center_text[0],
-                            &center_text[1],
-                            &format!("{spread}"),
-                        ],
-                    );
-                    return false;
-                };
-                for (unit, (x, z)) in units.iter().zip(&points) {
-                    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-                    let surface = self
-                        .source
-                        .as_ref()
-                        .and_then(|world| world.spawn_height(bx, bz))
-                        .unwrap_or(self.origin[1] as i32);
-                    let y = max_height.map_or(surface, |limit| surface.min(limit));
-                    let pos = [f64::from(bx) + 0.5, f64::from(y), f64::from(bz) + 0.5];
-                    for &index in unit {
-                        let target = &targets[index];
-                        self.teleport_selection(
-                            std::slice::from_ref(target),
-                            pos,
-                            target.yaw,
-                            target.pitch,
-                            self.dimension,
-                        );
+                    if applied <= 0.0 {
+                        return false;
                     }
-                }
-                let mut total = 0.0;
-                for (i, a) in points.iter().enumerate() {
-                    total += points
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, _)| *j != i)
-                        .map(|(_, b)| (a.0 - b.0).hypot(a.1 - b.1))
-                        .fold(f64::MAX, f64::min)
-                        .min(1.0e9);
-                }
-                let average = if points.len() > 1 {
-                    total / points.len() as f64
+                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
+                        let killer = causing.as_ref().map(|a| a.name.as_str());
+                        let block = self
+                            .dimensions
+                            .source(target.dimension)
+                            .block(
+                                target.pos[0].floor() as i32,
+                                target.pos[1].floor() as i32,
+                                target.pos[2].floor() as i32,
+                            )
+                            .and_then(|state| u16::try_from(state).ok())
+                            .and_then(ferrite_data::blocks::state)
+                            .map(|(name, _)| name);
+                        let source = source
+                            .clone()
+                            .with_fall(damage_source::FallInfo::from_snapshot(0.0, applied, block));
+                        let component = props.as_ref().map(|props| {
+                            damage_source::death_message_component(
+                                props,
+                                &target.name,
+                                &source,
+                                killer,
+                            )
+                        });
+                        let command = match component {
+                            Some(death_component) => Command::DamageFrom {
+                                kind,
+                                amount: applied,
+                                exhaustion,
+                                damage_type: static_type,
+                                origin,
+                                death_component,
+                            },
+                            None => Command::Damage(kind, applied),
+                        };
+                        mailbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(command);
+                    }
                 } else {
-                    0.0
-                };
-                self.reply.key(
-                    if by_team {
-                        "commands.spreadplayers.success.teams"
-                    } else {
-                        "commands.spreadplayers.success.entities"
-                    },
-                    &[
-                        &units.len().to_string(),
-                        &center_text[0],
-                        &center_text[1],
-                        &format!("{average:.2}"),
-                    ],
-                );
+                    self.damage_entity(
+                        target.uuid,
+                        target.pos,
+                        amount,
+                        knockback_origin,
+                        aggro,
+                        credit,
+                        bypasses_armor,
+                        target.dimension,
+                    );
+                }
                 false
             }
             Action::ForceLoad {
@@ -7686,143 +7182,37 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::Rotate { targets, to } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
-                    }
-                };
-                let facing = match &to {
-                    commands::RotateTo::FacingEntity { entity, anchor } => {
-                        match self.selection(entity) {
-                            Ok(mut entities) if entities.len() == 1 => {
-                                let found = entities.remove(0);
-                                Some([found.pos[0], found.pos[1] + anchor.offset(), found.pos[2]])
-                            }
-                            Ok(_) => {
-                                self.reply.key("argument.entity.notfound.entity", &[]);
-                                return false;
-                            }
-                            Err(error) => {
-                                self.reply.text(&error.to_string());
-                                return false;
-                            }
-                        }
-                    }
-                    commands::RotateTo::FacingLocation(point) => Some(*point),
-                    commands::RotateTo::Angles(_) => None,
-                };
-                for target in &targets {
-                    let (yaw, pitch) = match (&to, facing) {
-                        (commands::RotateTo::Angles(angles), _) => {
-                            ferrite_command::arguments::coords::resolve_rotation(
-                                *angles,
-                                target.yaw,
-                                target.pitch,
-                            )
-                        }
-                        (_, Some(point)) => {
-                            look_angles([target.pos[0], target.pos[1] + 1.62, target.pos[2]], point)
-                        }
-                        _ => (target.yaw, target.pitch),
-                    };
-                    self.teleport_selection(
-                        std::slice::from_ref(target),
-                        target.pos,
-                        yaw,
-                        pitch,
-                        target.dimension,
-                    );
-                }
-                if let Some(first) = targets.first() {
-                    self.reply.key("commands.rotate.success", &[&first.name]);
-                }
-                false
-            }
             Action::Spectate { viewer, target } => {
-                let mode = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .players
-                    .iter()
-                    .find(|p| p.uuid == viewer)
-                    .map(|p| p.game_mode);
-                let Some(online) = self.online.get(&viewer) else {
-                    return false;
-                };
-                if mode != Some(3) {
-                    self.reply
-                        .key("commands.spectate.not_spectator", &[&online.name]);
-                    return false;
-                }
-                let Some(target) = target else {
+                let id = target.and_then(|target| match self.online.get(&target) {
+                    Some(other) => Some(other.entity),
+                    None => {
+                        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+                        entities.get(target).map(|entity| entity.network_id)
+                    }
+                });
+                if let Some(online) = self.online.get(&viewer) {
                     let _ = online.outbound.send(ferrite_net::game::packet(
                         &ferrite_protocol::packets::play::SetCamera {
-                            entity: VarInt(online.entity),
+                            entity: VarInt(id.unwrap_or(online.entity)),
                         },
                     ));
-                    ride::unfollow(viewer);
-                    self.reply.key("commands.spectate.success.stopped", &[]);
-                    return false;
-                };
-                let found = match self.selection(&target) {
-                    Ok(mut found) if found.len() == 1 => found.remove(0),
-                    Ok(_) => {
-                        self.reply.key("argument.entity.toomany", &[]);
-                        return false;
-                    }
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
-                    }
-                };
-                if found.uuid == viewer {
-                    self.reply.key("commands.spectate.self", &[]);
-                    return false;
                 }
-                let id = match self.online.get(&found.uuid) {
-                    Some(other) => other.entity,
-                    None => match self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .entities
-                        .lock()
-                        .unwrap()
-                        .get(found.uuid)
-                    {
-                        Some(entity) => entity.network_id,
-                        None => {
-                            self.reply
-                                .key("commands.spectate.cannot_spectate", &[&found.name]);
-                            return false;
-                        }
-                    },
-                };
-                let _ = online.outbound.send(ferrite_net::game::packet(
-                    &ferrite_protocol::packets::play::SetCamera { entity: VarInt(id) },
-                ));
-                ride::follow(viewer, found.uuid);
-                self.reply
-                    .key("commands.spectate.success.started", &[&found.name]);
+                match target {
+                    Some(target) if id.is_some() => ride::follow(viewer, target),
+                    _ => {
+                        ride::unfollow(viewer);
+                    }
+                }
                 false
             }
-            Action::Attribute {
-                targets,
-                attribute,
-                op,
-            } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
-                    }
-                };
-                self.run_attribute(&targets, &attribute, op);
+            Action::MaxHealth { player, value } => {
+                if let Some((_, mailbox, _)) = self.mailboxes.get(&player) {
+                    mailbox
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(Command::SetMaxHealth(value));
+                }
                 false
             }
             Action::ResendChunks { dimension, chunks } => {
@@ -7846,8 +7236,12 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::Ride { target, vehicle } => {
-                self.run_ride(&target, vehicle.as_ref());
+            Action::Ride {
+                rider,
+                vehicle,
+                mounted,
+            } => {
+                self.rode(&rider, vehicle, mounted);
                 false
             }
             Action::DropItems {
@@ -7894,89 +7288,36 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::Swing { targets, off_hand } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
+            Action::Swing { target, swing } => {
+                if target.player {
+                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
+                        mailbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(Command::Swing(swing));
                     }
-                };
-                if targets.iter().any(|target| {
-                    !target.player
-                        && target.kind.is_some_and(|kind| {
-                            ferrite_data::entity_props::get(kind).attributes.is_empty()
-                        })
-                }) {
-                    self.reply.key("commands.swing.failed.notliving", &[]);
-                    return false;
-                }
-                let action = if off_hand { 3 } else { 0 };
-                for target in &targets {
-                    if target.player {
-                        if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
-                            mailbox
-                                .lock()
-                                .unwrap()
-                                .push_back(Command::Animate { action });
-                        }
-                    } else {
-                        let uuid = target.uuid;
-                        let chunk = ChunkPos(
-                            (target.pos[0].floor() as i32) >> 4,
-                            (target.pos[2].floor() as i32) >> 4,
-                        );
-                        if self.worlds.owner_world(self.world_id, chunk).is_some() {
-                            self.worlds.schedule_at_world_chunk(
-                                self.world_id,
-                                chunk,
-                                move |region| {
-                                    region.swing_entity(uuid, action);
-                                },
-                            );
-                        }
-                    }
-                }
-                match targets.as_slice() {
-                    [] => {}
-                    [only] => self
-                        .reply
-                        .key("commands.swing.success.single", &[&only.name]),
-                    many => {
-                        let count = many.len().to_string();
-                        self.reply.key("commands.swing.success.multiple", &[&count]);
-                    }
+                } else {
+                    let uuid = target.uuid;
+                    self.on_entity(&target, move |region| {
+                        region.swing_entity(uuid, swing);
+                    });
                 }
                 false
             }
-            Action::Kill { targets, .. } => {
-                let targets = match self.selection(&targets) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        self.reply.text(&error.to_string());
-                        return false;
+            Action::Kill(target) => {
+                if target.player {
+                    // `/kill` deals `genericKill` damage on the region owning the player.
+                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
+                        mailbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(Command::Kill);
                     }
-                };
-                for target in &targets {
-                    if target.player {
-                        // `/kill` deals `genericKill` damage on the region owning the player.
-                        if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
-                            mailbox
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .push_back(Command::Kill);
-                        }
-                    } else {
-                        // The target's dimension: the console is always "in" the overworld.
-                        self.kill_entity(target.uuid, target.pos, target.dimension);
-                    }
-                }
-                if targets.len() == 1 {
-                    self.reply
-                        .key("commands.kill.success.single", &[&targets[0].name]);
                 } else {
-                    let count = targets.len().to_string();
-                    self.reply.key("commands.kill.success.multiple", &[&count]);
+                    let uuid = target.uuid;
+                    self.on_entity(&target, move |region| {
+                        region.kill_entity(uuid);
+                    });
                 }
                 false
             }
@@ -8528,44 +7869,37 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::Effect {
-                targets,
-                effect,
-                amplifier,
-                duration,
-                hide_particles,
-            } => {
-                // The client packet keeps command order; the region owns the ticking store.
-                for target in targets {
-                    if let Some(player) = self.online.get(&target) {
+            Action::GiveEffect { target, instance } => {
+                if target.player {
+                    // The packet goes before the answer; the region owns the ticking store.
+                    if let Some(player) = self.online.get(&target.uuid) {
                         let _ = player
                             .outbound
                             .send(ferrite_net::game::packet(&UpdateMobEffect {
                                 entity_id: VarInt(player.entity),
-                                effect: VarInt(effect),
-                                amplifier: VarInt(amplifier),
-                                duration: VarInt(duration),
-                                // ambient | show particles | show icon, like a normal potion
-                                // effect; `hideParticles` clears the particle bit.
-                                flags: if hide_particles { 0b100 } else { 0b110 },
+                                effect: VarInt(instance.effect),
+                                amplifier: VarInt(instance.amplifier),
+                                duration: VarInt(instance.duration),
+                                flags: instance.flags(),
                             }));
                     }
-                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target) {
-                        mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
-                            Command::ApplyEffect {
-                                effect,
-                                amplifier,
-                                duration,
-                                notify: false,
-                            },
-                        );
+                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
+                        mailbox
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push_back(Command::GiveEffect(instance));
                     }
+                } else {
+                    let uuid = target.uuid;
+                    self.on_entity(&target, move |region| {
+                        region.give_effect(uuid, instance);
+                    });
                 }
                 false
             }
-            Action::RemoveEffect { targets, effect } => {
-                for target in targets {
-                    if let Some(player) = self.online.get(&target) {
+            Action::RemoveEffect { target, effect } => {
+                if target.player {
+                    if let Some(player) = self.online.get(&target.uuid) {
                         let _ = player
                             .outbound
                             .send(ferrite_net::game::packet(&RemoveMobEffect {
@@ -8573,7 +7907,7 @@ impl CommandRuntime<'_> {
                                 effect: VarInt(effect),
                             }));
                     }
-                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target) {
+                    if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
                         mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
                             Command::RemoveEffect {
                                 effect: Some(effect),
@@ -8581,6 +7915,11 @@ impl CommandRuntime<'_> {
                             },
                         );
                     }
+                } else {
+                    let uuid = target.uuid;
+                    self.on_entity(&target, move |region| {
+                        region.remove_effect(uuid, effect);
+                    });
                 }
                 false
             }

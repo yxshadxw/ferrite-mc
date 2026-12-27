@@ -508,32 +508,19 @@ pub enum Command {
     },
     /// A Paper `EntityScheduler` task for this player, run on the region that owns them.
     PluginEntityTask(crate::game::plugin_types::EntityTask),
-    /// `/effect give`: apply a mob effect on the owning region thread.
-    ApplyEffect {
-        effect: i32,
-        amplifier: i32,
-        duration: i32,
-        /// The world loop already sent `update_mob_effect` in command order.
-        notify: bool,
-    },
     /// `/effect clear`: remove one effect, or every effect when `effect` is `None`.
     RemoveEffect {
         effect: Option<i32>,
         /// The world loop already sent `remove_mob_effect` in command order.
         notify: bool,
     },
-    Enchant {
-        target: Uuid,
-        target_name: String,
-        enchantment: String,
-        level: i32,
-        /// Shared by the players of one command with several targets.
-        tally: Option<Arc<Tally>>,
-        feedback: Option<super::CommandReply>,
-    },
+    /// `/effect give` on this player.
+    GiveEffect(MobEffectInstance),
+    /// `/swing` on this player.
+    Swing(super::entity_ops::Swing),
 }
 /// The name of an enchantment with its level (vanilla `Enchantment.getFullname`).
-fn enchantment_name(enchantment: &str, level: i32) -> String {
+pub(super) fn enchantment_name(enchantment: &str, level: i32) -> String {
     let path = enchantment
         .strip_prefix("minecraft:")
         .unwrap_or(enchantment);
@@ -2172,7 +2159,7 @@ pub struct Region {
     /// entity in `entities` (same uuid) that clients see; the cloud state itself is not saved.
     pub potion_clouds: Vec<ferrite_entity::potion::PotionCloud>,
     /// Arm swings `/swing` asked for on non-player entities: entity, `Animate` action.
-    pending_swings: Vec<(Uuid, u8)>,
+    pending_swings: Vec<(Uuid, super::entity_ops::Swing)>,
     /// Mobs `/damage` hurt this tick, waiting for their hurt animation.
     pending_hurts: Vec<Uuid>,
     /// Mobs whose hurt animation this tick was already sent with its own cause.
@@ -5269,96 +5256,7 @@ impl Player {
             format!("Gave {count} [{item_name}] to {target_name}"),
         );
     }
-    /// `/enchant`: adds or replaces the enchantment on the main-hand item.
-    fn enchant_item(
-        &mut self,
-        enchantment: &str,
-        level: i32,
-        target_name: &str,
-        tally: Option<&Tally>,
-        feedback: Option<&super::CommandReply>,
-    ) {
-        let outcome = self.try_enchant(enchantment, level, target_name);
-        let text = match tally {
-            None => match outcome {
-                Ok(name) => super::feedback::render(
-                    "commands.enchant.success.single",
-                    &[&name, target_name],
-                ),
-                Err(reason) => reason,
-            },
-            // Vanilla skips the players it cannot serve; only the sum is reported.
-            Some(tally) => match tally.add(i32::from(outcome.is_ok())) {
-                None => return,
-                Some(0) => super::feedback::render("commands.enchant.failed", &[]),
-                Some(_) => super::feedback::render(
-                    "commands.enchant.success.multiple",
-                    &[
-                        &enchantment_name(enchantment, level),
-                        &tally.targets.to_string(),
-                    ],
-                ),
-            },
-        };
-        self.feedback(feedback, text);
-    }
 
-    /// Enchants the held item: the shown enchantment, or why it cannot be done.
-    fn try_enchant(
-        &mut self,
-        enchantment: &str,
-        level: i32,
-        target_name: &str,
-    ) -> Result<String, String> {
-        let slot = self.inventory.selected_slot();
-        let mut stack = self.inventory.get(slot).clone();
-        if stack.is_empty() {
-            return Err(super::feedback::render(
-                "commands.enchant.failed.itemless",
-                &[target_name],
-            ));
-        }
-        let mut enchantments = match stack
-            .components
-            .get(ferrite_item::component_ids::ENCHANTMENTS)
-        {
-            Some(ferrite_item::Component::Enchantments(enchantments)) => enchantments.clone(),
-            _ => ferrite_item::Enchantments::new(),
-        };
-        let crafter = Some(super::crafting::crafter());
-        let rules = crafter.and_then(|crafter| crafter.enchantment_rules(enchantment, &stack));
-        if let Some(rules) = &rules {
-            if level > rules.max_level {
-                let max = rules.max_level;
-                return Err(super::feedback::render(
-                    "commands.enchant.failed.level",
-                    &[&level.to_string(), &max.to_string()],
-                ));
-            }
-            // Vanilla also refuses an enchantment the item already has.
-            let clashes = crafter.is_some_and(|crafter| {
-                enchantments.levels.keys().any(|other| {
-                    other == enchantment
-                        || crafter.enchantments_exclusive(enchantment, other)
-                        || crafter.enchantments_exclusive(other, enchantment)
-                })
-            });
-            if !rules.supported || clashes {
-                return Err(super::feedback::render(
-                    "commands.enchant.failed.incompatible",
-                    &[&super::commands::item_display(stack.item)],
-                ));
-            }
-        }
-        enchantments.set(enchantment.to_owned(), level);
-        stack.components.insert(
-            ferrite_item::component_ids::ENCHANTMENTS,
-            ferrite_item::Component::Enchantments(enchantments),
-        );
-        self.inventory.set(slot, stack);
-        self.sync_containers();
-        Ok(enchantment_name(enchantment, level))
-    }
     fn set_experience_total(&mut self, total: i64) {
         let total = total.clamp(0, i64::from(i32::MAX)) as i32;
         let (level, progress) = level_and_progress(total);
@@ -8469,20 +8367,6 @@ impl Player {
                     self.hurt(DamageKind::GenericKill, f32::MAX);
                     continue;
                 }
-                Command::ApplyEffect {
-                    effect,
-                    amplifier,
-                    duration,
-                    notify,
-                } => {
-                    let instance = MobEffectInstance::new(effect, duration, amplifier);
-                    if notify {
-                        self.apply_effect(instance);
-                    } else {
-                        self.apply_effect_quiet(instance);
-                    }
-                    continue;
-                }
                 Command::RemoveEffect { effect, notify } => {
                     match effect {
                         Some(effect) => {
@@ -8514,23 +8398,19 @@ impl Player {
                     }
                     continue;
                 }
-                Command::Enchant {
-                    target,
-                    target_name,
-                    enchantment,
-                    level,
-                    tally,
-                    feedback,
-                } => {
-                    if target == self.uuid {
-                        self.enchant_item(
-                            &enchantment,
-                            level,
-                            &target_name,
-                            tally.as_deref(),
-                            feedback.as_ref(),
-                        );
-                    }
+                Command::GiveEffect(instance) => {
+                    self.apply_effect_quiet(instance);
+                    continue;
+                }
+                Command::Swing(swing) => {
+                    let update = packet(&swing.packet(self.entity));
+                    let tracking = self.tracking.lock().unwrap_or_else(|e| e.into_inner());
+                    broadcast_tracked_chunk(
+                        &tracking,
+                        self.world_id,
+                        (self.chunk.0, self.chunk.1),
+                        &update,
+                    );
                     continue;
                 }
                 Command::Input(msg) => msg,
@@ -19200,7 +19080,7 @@ impl Region {
                 deliver(players, ctx, viewer, bytes)
             });
         }
-        for (uuid, action) in std::mem::take(&mut self.pending_swings) {
+        for (uuid, swing) in std::mem::take(&mut self.pending_swings) {
             let key = self.entities.keys().iter().copied().find(|key| {
                 self.entities
                     .data(*key)
@@ -19214,12 +19094,7 @@ impl Region {
             tracker::broadcast(
                 &self.entities,
                 key,
-                &SwingAnimation {
-                    entity_id: id,
-                    hand: VarInt(i32::from(action == 3)),
-                    animation_type: VarInt(1),
-                    duration: VarInt(6),
-                },
+                &swing.packet(id.0),
                 &mut |viewer, bytes| deliver(players, ctx, viewer, bytes),
             );
         }
@@ -29278,14 +29153,14 @@ impl Region {
 
     /// Queues an arm swing (`/swing`) of one entity of this region for the next tick, when the
     /// tracker can broadcast it. Returns whether the entity is here.
-    pub fn swing_entity(&mut self, uuid: Uuid, action: u8) -> bool {
+    pub(super) fn swing_entity(&mut self, uuid: Uuid, swing: super::entity_ops::Swing) -> bool {
         let found = self.entities.keys().iter().any(|key| {
             self.entities
                 .data(*key)
                 .is_some_and(|data| data.uuid == uuid)
         });
         if found {
-            self.pending_swings.push((uuid, action));
+            self.pending_swings.push((uuid, swing));
         }
         found
     }
@@ -29466,6 +29341,57 @@ impl Region {
             flags.set(Flags::NEEDS_SYNC, true);
         }
         true
+    }
+
+    fn find_entity(&self, uuid: Uuid) -> Option<ferrite_entity::EntityKey> {
+        (self.entities.keys().iter().copied())
+            .find(|key| (self.entities.data(*key)).is_some_and(|data| data.uuid == uuid))
+    }
+
+    /// `/effect give` on one entity of this region.
+    pub(super) fn give_effect(
+        &mut self,
+        uuid: Uuid,
+        instance: ferrite_entity::effect::MobEffectInstance,
+    ) {
+        let Some(key) = self.find_entity(uuid) else {
+            return;
+        };
+        if mob::state(&self.entities, key).is_some() {
+            self.give_mob_effect(key, instance);
+        } else if let Some(data) = self.entities.data_mut(key) {
+            // An armor stand only shows its effects.
+            data.effects.add(instance);
+            data.effects.show(&mut data.metadata);
+        }
+    }
+
+    /// `/effect clear` on one entity of this region.
+    pub(super) fn remove_effect(&mut self, uuid: Uuid, effect: i32) {
+        let Some(key) = self.find_entity(uuid) else {
+            return;
+        };
+        if mob::remove_effect(&mut self.entities, key, effect) {
+            self.pending_mob_effects
+                .push((uuid, MobEffectNotice::Removed(effect)));
+        }
+    }
+
+    /// Takes an entity out of this world, for one that a command moves to another dimension.
+    pub(super) fn release_entity(&mut self, uuid: Uuid) -> Option<EntityRecord> {
+        let key = self.find_entity(uuid)?;
+        self.published_facts.remove(&uuid);
+        let mut record = self.entities.remove(key)?;
+        let gone = packet(&RemoveEntities {
+            ids: vec![VarInt(record.data.id)],
+        });
+        for viewer in record.data.tracker.viewers() {
+            if let Some(player) = self.players.get(&viewer.0) {
+                let _ = player.outbound.send(gone.clone());
+            }
+        }
+        record.data.tracker = Default::default();
+        Some(record)
     }
 
     /// Moves one entity (`/tp`). When the destination left this region section, the normal

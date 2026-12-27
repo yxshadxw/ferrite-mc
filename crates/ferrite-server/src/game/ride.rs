@@ -222,6 +222,25 @@ pub fn mount_in(
     vehicle_is_player: bool,
     vehicle_kind: Option<&str>,
 ) -> Result<(), MountError> {
+    seat(
+        rider,
+        vehicle,
+        vehicle_is_player,
+        vehicle_kind.map_or(1, capacity_of),
+    )
+}
+
+/// `/ride ... mount`: seats `rider` even where every seat is taken (`startRiding` by force).
+pub fn force_mount(rider: Uuid, vehicle: Uuid) -> Result<(), MountError> {
+    seat(rider, vehicle, false, usize::MAX)
+}
+
+fn seat(
+    rider: Uuid,
+    vehicle: Uuid,
+    vehicle_is_player: bool,
+    capacity: usize,
+) -> Result<(), MountError> {
     if rider == vehicle {
         return Err(MountError::SameEntity);
     }
@@ -241,7 +260,7 @@ pub fn mount_in(
         cursor = next.vehicle;
     }
     let seated = rides.values().filter(|s| s.vehicle == vehicle).count();
-    if seated >= vehicle_kind.map_or(1, capacity_of) {
+    if seated >= capacity {
         return Err(MountError::Full);
     }
     let order = NEXT_ORDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

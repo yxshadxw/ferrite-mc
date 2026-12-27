@@ -636,14 +636,18 @@ mod tests {
         let selected = resolve_selection(&state, &target("@e"), None, [0.0; 3]).unwrap();
         let find = |uuid| selected.iter().find(|entity| entity.uuid == uuid).unwrap();
         assert_eq!(
-            limits_for(find(alice), "attack_damage").unwrap().default,
+            limits_for(find(alice).kind, "attack_damage")
+                .unwrap()
+                .default,
             1.0
         );
         assert_eq!(
-            limits_for(find(zombie), "attack_damage").unwrap().default,
+            limits_for(find(zombie).kind, "attack_damage")
+                .unwrap()
+                .default,
             3.0
         );
-        assert_eq!(limits_for(find(zombie), "minecraft:nope"), None);
+        assert_eq!(limits_for(find(zombie).kind, "minecraft:nope"), None);
     }
 
     #[test]

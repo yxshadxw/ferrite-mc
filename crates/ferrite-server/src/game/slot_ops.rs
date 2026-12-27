@@ -303,6 +303,24 @@ fn write_entity(
     Ok(taken)
 }
 
+/// `LivingEntity.getMainHandItem`, unless the hand is empty.
+pub(super) fn main_hand(source: &Source, entity: &EntityView) -> Option<ItemStack> {
+    let ids = entity_slots::ids("weapon.mainhand")?;
+    let (_, stack) = read_entity(source, entity, &ids).into_iter().next()?;
+    (!stack.is_empty()).then_some(stack)
+}
+
+pub(super) fn set_main_hand(
+    source: &Source,
+    entity: &EntityView,
+    stack: ItemStack,
+) -> Result<(), CommandError> {
+    let ids = entity_slots::ids("weapon.mainhand").unwrap_or_default();
+    let writes: Vec<_> = ids.first().map(|id| (*id, stack)).into_iter().collect();
+    write_entity(source, entity, &writes)?;
+    Ok(())
+}
+
 /// The stacks `/item ... from` copies.
 pub(super) fn copied(
     source: &Source,

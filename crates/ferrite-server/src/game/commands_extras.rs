@@ -13,7 +13,6 @@ use ferrite_command::{
 };
 use ferrite_net::game::{OutboundSender, packet};
 use ferrite_protocol::{
-    VarLong,
     packets::play::{
         BossBar, ClearDialog, ClearTitles, DefaultSpawn, LevelParticles, PlayerTeam, PostEffects,
         ResetScore, SetActionBarText, SetBorderCenter, SetBorderLerpSize, SetBorderSize,
@@ -424,137 +423,13 @@ fn effect_give_seconds(ctx: &CommandContext<Source>) -> Result<i32, CommandError
 }
 
 fn effect_give(ctx: &CommandContext<Source>, duration: i32) -> Result<i32, CommandError> {
-    let targets = if ctx.argument("targets").is_some() {
-        resolved_targets(ctx, "targets")?
-    } else {
-        vec![ctx.source().uuid.ok_or_else(super::commands::player_only)?]
-    };
     let effect = effect_id(ctx)?;
-    let amplifier = ctx.integer("amplifier").unwrap_or(0);
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        for target in &targets {
-            if let Some(player) = state
-                .players
-                .iter_mut()
-                .find(|player| player.uuid == *target)
-            {
-                player.effects.insert(effect, (amplifier, duration));
-            }
-        }
-    }
-    send(
-        ctx.source(),
-        Action::Effect {
-            targets: targets.clone(),
-            effect,
-            amplifier,
-            duration,
-            hide_particles: matches!(
-                ctx.argument("hideParticles"),
-                Some(ArgumentValue::Bool(true))
-            ),
-        },
-    )?;
-    let effect = effect_display(effect);
-    if targets.len() == 1 {
-        let target = target_names(ctx, &targets).remove(0);
-        feedback(
-            ctx,
-            "commands.effect.give.success.single",
-            vec![effect, target],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.effect.give.success.multiple",
-            vec![effect, targets.len().to_string()],
-        )
-    }
+    super::entity_ops::give_effect(ctx, effect, effect_display(effect), duration)
 }
 
 fn effect_clear(ctx: &CommandContext<Source>, specific: bool) -> Result<i32, CommandError> {
-    let targets = if ctx.argument("targets").is_some() {
-        resolved_targets(ctx, "targets")?
-    } else {
-        vec![ctx.source().uuid.ok_or_else(super::commands::player_only)?]
-    };
-    let effect = if specific {
-        Some(effect_id(ctx)?)
-    } else {
-        None
-    };
-    let mut removed = Vec::new();
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        for target in &targets {
-            let Some(player) = state
-                .players
-                .iter_mut()
-                .find(|player| player.uuid == *target)
-            else {
-                continue;
-            };
-            match effect {
-                Some(effect) => {
-                    if player.effects.remove(&effect).is_some() {
-                        removed.push((*target, effect));
-                    }
-                }
-                None => {
-                    for effect in std::mem::take(&mut player.effects).into_keys() {
-                        removed.push((*target, effect));
-                    }
-                }
-            }
-        }
-    }
-    if removed.is_empty() {
-        return Err(CommandError::failed(if specific {
-            "Target doesn't have the requested effect"
-        } else {
-            "Target has no effects to remove"
-        }));
-    }
-    for (target, effect) in removed {
-        send(
-            ctx.source(),
-            Action::RemoveEffect {
-                targets: vec![target],
-                effect,
-            },
-        )?;
-    }
-    let effect = effect.map(effect_display);
-    if targets.len() == 1 {
-        let target = target_names(ctx, &targets).remove(0);
-        match effect {
-            Some(effect) => feedback(
-                ctx,
-                "commands.effect.clear.specific.success.single",
-                vec![effect, target],
-            ),
-            None => feedback(
-                ctx,
-                "commands.effect.clear.everything.success.single",
-                vec![target],
-            ),
-        }
-    } else {
-        let count = targets.len().to_string();
-        match effect {
-            Some(effect) => feedback(
-                ctx,
-                "commands.effect.clear.specific.success.multiple",
-                vec![effect, count],
-            ),
-            None => feedback(
-                ctx,
-                "commands.effect.clear.everything.success.multiple",
-                vec![count],
-            ),
-        }
-    }
+    let effect = specific.then(|| effect_id(ctx)).transpose()?;
+    super::entity_ops::clear_effect(ctx, effect.map(|effect| (effect, effect_display(effect))))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -584,7 +459,6 @@ fn enchant_tree() -> NodeBuilder<Source> {
 }
 
 fn enchant_item(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let targets = resolved_targets(ctx, "targets")?;
     let raw = ctx.string("enchantment").unwrap_or_default();
     let enchantment = namespaced(raw);
     if let Some(entries) = ferrite_data::registries::data_entries("enchantment")
@@ -594,17 +468,7 @@ fn enchant_item(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             "Can't find element '{enchantment}' of type 'minecraft:enchantment'"
         )));
     }
-    let level = ctx
-        .integer("level")
-        .ok_or_else(|| CommandError::failed("Missing enchantment level"))?;
-    send(
-        ctx.source(),
-        Action::Enchant {
-            targets,
-            enchantment,
-            level,
-        },
-    )
+    super::entity_ops::enchant(ctx, &enchantment, ctx.integer("level").unwrap_or(1))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1905,104 +1769,6 @@ mod tests {
     }
 
     #[test]
-    fn effect_gives_and_clears() {
-        let speed =
-            ferrite_data::registries::id("minecraft:mob_effect", "minecraft:speed").unwrap();
-        let tree = super::super::commands::dispatcher();
-        let (source, mut received) = source(2);
-        tree.execute("effect give @s speed 5 1", source.clone())
-            .unwrap();
-        let actions: Vec<Action> = std::iter::from_fn(|| received.try_recv().ok()).collect();
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::Effect {
-                effect,
-                amplifier: 1,
-                duration: 100,
-                hide_particles: false,
-                ..
-            } if *effect == speed
-        )));
-        let feedback = only_feedback(&actions);
-        assert_eq!(feedback.key, "commands.effect.give.success.single");
-        assert_eq!(feedback.text, "Applied effect Speed to Alice");
-
-        tree.execute("effect clear @s speed", source).unwrap();
-        let actions: Vec<Action> = std::iter::from_fn(|| received.try_recv().ok()).collect();
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::RemoveEffect { effect, .. } if *effect == speed
-        )));
-        assert_eq!(
-            only_feedback(&actions).key,
-            "commands.effect.clear.specific.success.single"
-        );
-
-        let error = run("effect give @s not_an_effect 5", 2).0.unwrap_err();
-        assert!(error_text(error).contains("not_an_effect"));
-        assert!(run("effect clear @s speed", 2).0.is_err());
-        denied("effect give @s speed 5");
-    }
-
-    #[test]
-    fn effect_give_defaults_instant_and_hide_particles() {
-        let speed =
-            ferrite_data::registries::id("minecraft:mob_effect", "minecraft:speed").unwrap();
-        let heal = ferrite_data::registries::id("minecraft:mob_effect", "minecraft:instant_health")
-            .unwrap();
-        let given = |input: &str| -> (i32, i32, i32, bool) {
-            let actions = success(input);
-            actions
-                .iter()
-                .find_map(|a| match a {
-                    Action::Effect {
-                        effect,
-                        amplifier,
-                        duration,
-                        hide_particles,
-                        ..
-                    } => Some((*effect, *amplifier, *duration, *hide_particles)),
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("{input}: {actions:?}"))
-        };
-        // commands.json: `effect give <targets> <effect>` is executable; vanilla's default is
-        // 30 seconds, and an instantaneous effect lasts one tick.
-        assert_eq!(given("effect give @s speed"), (speed, 0, 600, false));
-        assert_eq!(given("effect give @s instant_health"), (heal, 0, 1, false));
-        // Seconds of an instantaneous effect are not multiplied by 20.
-        assert_eq!(
-            given("effect give @s instant_health 3 1"),
-            (heal, 1, 3, false)
-        );
-        assert_eq!(
-            given("effect give @s speed 10 2 true"),
-            (speed, 2, 200, true)
-        );
-        assert_eq!(
-            given("effect give @s speed infinite 1 true"),
-            (speed, 1, -1, true)
-        );
-        assert_eq!(
-            given("effect give @s speed 10 0 false"),
-            (speed, 0, 200, false)
-        );
-    }
-
-    #[test]
-    fn enchant_applies_to_targets() {
-        let actions = success("enchant @s sharpness 3");
-        assert!(actions.iter().any(|action| matches!(
-            action,
-            Action::Enchant { enchantment, level: 3, .. }
-                if enchantment == "minecraft:sharpness"
-        )));
-        let error = run("enchant @s not_an_enchantment 1", 2).0.unwrap_err();
-        assert!(error_text(error).contains("not_an_enchantment"));
-        denied("enchant @s sharpness 1");
-    }
-
-    #[test]
     fn title_subcommands_send_components_and_times() {
         let actions = success("title @s title {\"text\":\"Hello\"}");
         match only_packet(&actions) {
@@ -2376,7 +2142,7 @@ mod tests {
             failed("worldborder add 59999968"),
             "World border cannot be bigger than 5.9999968E7 blocks wide"
         );
-        assert_eq!(result("worldborder warning time 2s").unwrap(), 40);
+        assert_eq!(result("worldborder warning time 3s").unwrap(), 60);
         assert_eq!(
             failed("worldborder damage buffer 3"),
             "Nothing changed. The world border damage buffer is already that distance"

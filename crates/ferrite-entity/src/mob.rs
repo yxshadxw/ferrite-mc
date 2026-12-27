@@ -2898,6 +2898,21 @@ fn invert_instant_for_undead(
     crate::effect::MobEffectInstance::new(inverted.id(), instance.duration, instance.amplifier)
 }
 
+/// `LivingEntity.removeEffect`; whether the effect was there.
+pub fn remove_effect(store: &mut EntityStore, key: EntityKey, effect: i32) -> bool {
+    let kind = crate::effect::Effect::from_id(effect);
+    let Some(data) = store.data_mut(key) else {
+        return false;
+    };
+    if !data.effects.has(kind) {
+        return false;
+    }
+    let events = data.effects.remove(kind);
+    data.effects.show(&mut data.metadata);
+    apply_effect_events(store, key, events);
+    true
+}
+
 /// `LivingEntity.addEffect` on a mob: stores the effect (a weaker instance never replaces a
 /// stronger one) and applies instant health or damage at once. Returns the instance now
 /// stored when the client must be told about it, `None` for instant effects, a kept stronger

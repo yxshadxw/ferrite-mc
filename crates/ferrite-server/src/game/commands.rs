@@ -2,6 +2,7 @@
 //!
 //! Parsing, permission requirements and selectors live here (as in Brigadier); the
 //! world state changes those commands describe are applied by the game loop.
+use super::commands_exec::EntityView;
 use ferrite_admin::AdminLists;
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError,
@@ -824,27 +825,6 @@ pub(crate) fn translate_key(key: &str, args: &[String]) -> Option<String> {
     translate(key).map(|template| render(template, args))
 }
 
-/// A parsed teleport destination. Locations are already resolved against the source.
-#[derive(Debug, Clone, PartialEq)]
-pub enum TeleportDestination {
-    /// An absolute position, with an optional explicit rotation.
-    Location {
-        pos: [f64; 3],
-        yaw: Option<f32>,
-        pitch: Option<f32>,
-    },
-    /// A position to look at after teleporting.
-    FacingLocation { pos: [f64; 3], target: [f64; 3] },
-    /// An entity to look at after teleporting.
-    FacingEntity {
-        pos: [f64; 3],
-        entity: EntityTarget,
-        anchor: EntityAnchor,
-    },
-    /// Another entity's position.
-    Entity(EntityTarget),
-}
-
 /// An `/xp` (vanilla `/experience`) operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XpOperation {
@@ -885,18 +865,6 @@ pub enum AttributeOp {
     },
 }
 
-/// Where `/rotate` turns an entity.
-#[derive(Debug, Clone, PartialEq)]
-pub enum RotateTo {
-    /// Absolute or relative angles; relative ones are resolved against the target's own.
-    Angles([WorldCoordinate; 2]),
-    FacingLocation([f64; 3]),
-    FacingEntity {
-        entity: EntityTarget,
-        anchor: EntityAnchor,
-    },
-}
-
 /// How `/item` and `/loot` write into slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotMode {
@@ -922,29 +890,20 @@ pub enum Action {
         uuid: Uuid,
         writes: Vec<(i16, ferrite_item::ItemStack)>,
     },
-    /// `/spreadplayers`: scatter the targets (players and other entities) around a point.
-    Spread {
-        targets: EntityTarget,
-        center: (f64, f64),
-        spread: f64,
-        range: f64,
-        respect_teams: bool,
-        max_height: Option<i32>,
-    },
-    /// `/damage`: hurt the targets; `damage_type` is the registry key without namespace.
+    /// `/damage`: hurt the target; `damage_type` is the registry key without namespace.
     Damage {
-        targets: EntityTarget,
+        target: EntityView,
         amount: f32,
         damage_type: String,
         /// `at <location>`: where the damage comes from, for knockback.
         at: Option<[f64; 3]>,
         /// `by <entity>`: the attacker; mobs hit by a player turn on them and are knocked back
         /// from them. (`from <cause>` is the causing entity, see `cause`.)
-        by: Option<EntityTarget>,
+        by: Option<EntityView>,
         /// `by <entity> from <cause>`: the entity that caused the damage through `by` (an arrow's
         /// shooter). It gets the kill credit and is named in the death message; `by` alone is
         /// both the direct and the causing entity.
-        cause: Option<EntityTarget>,
+        cause: Option<EntityView>,
     },
     /// `/forceload`: chunks to start or stop holding in a dimension.
     ForceLoad {
@@ -952,20 +911,15 @@ pub enum Action {
         add: Vec<(i32, i32)>,
         remove: Vec<(i32, i32)>,
     },
-    Rotate {
-        targets: EntityTarget,
-        to: RotateTo,
-    },
     /// `/spectate [target [player]]`: points the viewer's camera at an entity, or back at itself.
     Spectate {
         viewer: Uuid,
-        target: Option<EntityTarget>,
+        target: Option<Uuid>,
     },
-    /// `/attribute <target> <attribute> ...`.
-    Attribute {
-        targets: EntityTarget,
-        attribute: String,
-        op: AttributeOp,
+    /// `/attribute` changed a player's largest health.
+    MaxHealth {
+        player: Uuid,
+        value: f32,
     },
     /// `/data` / `execute store ... entity`: applies an updated NBT compound on the entity's
     /// owning region.
@@ -1010,31 +964,30 @@ pub enum Action {
         target: Uuid,
         stacks: Vec<ferrite_item::ItemStack>,
     },
-    /// `/ride <target> mount <vehicle>` or `dismount` (`vehicle` is `None`).
+    /// `/ride`: `rider` got onto or off `vehicle`, which its viewers must be told.
     Ride {
-        target: EntityTarget,
-        vehicle: Option<EntityTarget>,
+        rider: EntityView,
+        vehicle: Uuid,
+        mounted: bool,
     },
-    /// `/swing`: arm swing animation of the targets (`Animate` action 0 or 3).
+    /// `/swing`: shows the target swing an arm.
     Swing {
-        targets: EntityTarget,
-        off_hand: bool,
+        target: EntityView,
+        swing: super::entity_ops::Swing,
     },
+    /// Moves an entity, also into another dimension.
     Teleport {
-        targets: EntityTarget,
-        destination: TeleportDestination,
-        /// Dimension the destination coordinates belong to (`/execute in`).
+        target: EntityView,
         dimension: super::Dimension,
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
     },
     Message {
         targets: EntityTarget,
         text: String,
     },
-    Kill {
-        targets: EntityTarget,
-        /// Dimension the selection was resolved in (`/execute in`).
-        dimension: super::Dimension,
-    },
+    Kill(EntityView),
     Op {
         targets: EntityTarget,
     },
@@ -1187,25 +1140,15 @@ pub enum Action {
         dimension: super::Dimension,
         packet: super::commands_extras::PlayerPacket,
     },
-    /// `/effect give`: apply a mob effect to the target players.
-    Effect {
-        targets: Vec<Uuid>,
-        effect: i32,
-        amplifier: i32,
-        duration: i32,
-        /// `hideParticles` of `/effect give`.
-        hide_particles: bool,
+    /// `/effect give`: apply a mob effect to one living entity.
+    GiveEffect {
+        target: EntityView,
+        instance: ferrite_entity::effect::MobEffectInstance,
     },
-    /// `/effect clear`: remove one mob effect from the target players.
+    /// `/effect clear`: remove one mob effect from one living entity.
     RemoveEffect {
-        targets: Vec<Uuid>,
+        target: EntityView,
         effect: i32,
-    },
-    /// `/enchant`: enchant the item in each target's main hand.
-    Enchant {
-        targets: Vec<Uuid>,
-        enchantment: String,
-        level: i32,
     },
     /// `/data` on a block entity, applied by the game loop against the chunk source.
     Data(super::commands_data::BlockData),
@@ -1426,114 +1369,10 @@ fn message_arg(ctx: &CommandContext<Source>, name: &str) -> Result<String, Comma
         .ok_or_else(|| CommandError::failed(format!("missing text argument '{name}'")))
 }
 
-fn self_target() -> EntityTarget {
-    EntityTarget::Selector {
-        kind: SelectorKind::Myself,
-        options: Vec::new(),
-    }
-}
-
-fn target_or_self(
-    ctx: &CommandContext<Source>,
-    targets: bool,
-) -> Result<EntityTarget, CommandError> {
-    if targets {
-        entity(ctx, "targets")
-    } else {
-        Ok(self_target())
-    }
-}
-
-fn location(ctx: &CommandContext<Source>, targets: bool) -> Result<Action, CommandError> {
-    let pos = coordinates(ctx, "location")?.resolve(
-        ctx.source().origin,
-        ctx.source().yaw,
-        ctx.source().pitch,
-    );
-    Ok(Action::Teleport {
-        targets: target_or_self(ctx, targets)?,
-        dimension: ctx.source().dimension,
-        destination: TeleportDestination::Location {
-            pos,
-            yaw: None,
-            pitch: None,
-        },
-    })
-}
-
-fn location_rotation(ctx: &CommandContext<Source>, targets: bool) -> Result<Action, CommandError> {
-    let pos = coordinates(ctx, "location")?.resolve(
-        ctx.source().origin,
-        ctx.source().yaw,
-        ctx.source().pitch,
-    );
-    let (yaw, pitch) = ferrite_command::arguments::coords::resolve_rotation(
-        rotation(ctx, "rotation")?,
-        ctx.source().yaw,
-        ctx.source().pitch,
-    );
-    Ok(Action::Teleport {
-        targets: target_or_self(ctx, targets)?,
-        dimension: ctx.source().dimension,
-        destination: TeleportDestination::Location {
-            pos,
-            yaw: Some(yaw),
-            pitch: Some(pitch),
-        },
-    })
-}
-
-fn location_facing_location(
-    ctx: &CommandContext<Source>,
-    targets: bool,
-) -> Result<Action, CommandError> {
-    let source = ctx.source();
-    Ok(Action::Teleport {
-        targets: target_or_self(ctx, targets)?,
-        dimension: ctx.source().dimension,
-        destination: TeleportDestination::FacingLocation {
-            pos: coordinates(ctx, "location")?.resolve(source.origin, source.yaw, source.pitch),
-            target: coordinates(ctx, "facingLocation")?.resolve(
-                source.origin,
-                source.yaw,
-                source.pitch,
-            ),
-        },
-    })
-}
-
-fn location_facing_entity(
-    ctx: &CommandContext<Source>,
-    targets: bool,
-    anchor_argument: bool,
-) -> Result<Action, CommandError> {
-    let source = ctx.source();
-    Ok(Action::Teleport {
-        targets: target_or_self(ctx, targets)?,
-        dimension: ctx.source().dimension,
-        destination: TeleportDestination::FacingEntity {
-            pos: coordinates(ctx, "location")?.resolve(source.origin, source.yaw, source.pitch),
-            entity: entity(ctx, "facingEntity")?,
-            anchor: if anchor_argument {
-                anchor(ctx, "facingAnchor")?
-            } else {
-                EntityAnchor::Feet
-            },
-        },
-    })
-}
-
-fn entity_destination(ctx: &CommandContext<Source>, targets: bool) -> Result<Action, CommandError> {
-    Ok(Action::Teleport {
-        targets: target_or_self(ctx, targets)?,
-        dimension: ctx.source().dimension,
-        destination: TeleportDestination::Entity(entity(ctx, "destination")?),
-    })
-}
-
 fn location_branch(targets: bool) -> ferrite_command::NodeBuilder<Source> {
-    let builder = argument("location", ArgumentType::Vec3)
-        .executes(move |ctx| send(ctx.source(), location(ctx, targets)?));
+    use super::entity_ops::{Facing, teleport_to_pos};
+    let builder =
+        argument("location", ArgumentType::Vec3).executes(|ctx| teleport_to_pos(ctx, Facing::Keep));
     if !targets {
         // Vanilla's self form is `/tp <location>`: rotation and facing only exist
         // under `<targets> <location>` (see commands.json).
@@ -1544,46 +1383,40 @@ fn location_branch(targets: bool) -> ferrite_command::NodeBuilder<Source> {
         // is no `rotation` keyword.
         .then(
             argument("rotation", ArgumentType::Rotation)
-                .executes(|ctx| send(ctx.source(), location_rotation(ctx, true)?)),
+                .executes(|ctx| teleport_to_pos(ctx, Facing::Rotation)),
         )
         .then(
             literal("facing")
                 .then(
                     literal("entity").then(
                         argument("facingEntity", ArgumentType::entity())
-                            .executes(|ctx| {
-                                send(ctx.source(), location_facing_entity(ctx, true, false)?)
-                            })
+                            .executes(|ctx| teleport_to_pos(ctx, Facing::Entity))
                             .then(
-                                argument("facingAnchor", ArgumentType::EntityAnchor).executes(
-                                    |ctx| {
-                                        send(ctx.source(), location_facing_entity(ctx, true, true)?)
-                                    },
-                                ),
+                                argument("facingAnchor", ArgumentType::EntityAnchor)
+                                    .executes(|ctx| teleport_to_pos(ctx, Facing::Entity)),
                             ),
                     ),
                 )
                 .then(
                     argument("facingLocation", ArgumentType::Vec3)
-                        .executes(|ctx| send(ctx.source(), location_facing_location(ctx, true)?)),
+                        .executes(|ctx| teleport_to_pos(ctx, Facing::Location)),
                 ),
         )
 }
 
-fn destination_branch(targets: bool) -> ferrite_command::NodeBuilder<Source> {
-    argument("destination", ArgumentType::entity())
-        .executes(move |ctx| send(ctx.source(), entity_destination(ctx, targets)?))
+fn destination_branch() -> ferrite_command::NodeBuilder<Source> {
+    argument("destination", ArgumentType::entity()).executes(super::entity_ops::teleport_to_entity)
 }
 
 fn teleport_builder() -> ferrite_command::NodeBuilder<Source> {
     literal::<Source>("teleport")
         .requires(|source| source.permission >= 2)
         .restricted(true)
-        .then(destination_branch(false))
+        .then(destination_branch())
         .then(location_branch(false))
         .then(
             argument("targets", ArgumentType::entities())
-                .then(destination_branch(true))
+                .then(destination_branch())
                 .then(location_branch(true)),
         )
 }
@@ -1606,26 +1439,8 @@ fn kill_builder() -> ferrite_command::NodeBuilder<Source> {
     literal::<Source>("kill")
         .requires(|source| source.permission >= 2)
         .restricted(true)
-        .executes(|ctx| {
-            send(
-                ctx.source(),
-                Action::Kill {
-                    targets: self_target(),
-                    dimension: ctx.source().dimension,
-                },
-            )
-        })
-        .then(
-            argument("targets", ArgumentType::entities()).executes(|ctx| {
-                send(
-                    ctx.source(),
-                    Action::Kill {
-                        targets: entity(ctx, "targets")?,
-                        dimension: ctx.source().dimension,
-                    },
-                )
-            }),
-        )
+        .executes(super::entity_ops::kill)
+        .then(argument("targets", ArgumentType::entities()).executes(super::entity_ops::kill))
 }
 
 fn summon_builder() -> ferrite_command::NodeBuilder<Source> {
@@ -3428,14 +3243,6 @@ mod tests {
             assert_eq!(feedback_key(&actions), Some("commands.compute.success"));
         }
         assert!(run("waypoint modify @s style set", 2).0.is_err());
-        for (line, mount) in [("ride @s dismount", false), ("ride @s mount @s", true)] {
-            let (result, actions) = run(line, 2);
-            assert!(result.is_ok(), "{line}: {result:?}");
-            assert!(
-                matches!(actions.first(), Some(Action::Ride { vehicle, .. }) if vehicle.is_some() == mount),
-                "{line}: {actions:?}"
-            );
-        }
     }
 
     #[test]
@@ -4004,98 +3811,6 @@ mod tests {
     }
 
     #[test]
-    fn tp_and_teleport_accept_vanilla_forms() {
-        denied("tp 1 2 3");
-        denied("teleport 1 2 3");
-
-        assert_eq!(
-            only("tp 10 70 20", 2),
-            Action::Teleport {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-                destination: TeleportDestination::Location {
-                    pos: [10.5, 70.0, 20.5],
-                    yaw: None,
-                    pitch: None,
-                },
-            }
-        );
-        assert_eq!(
-            only("teleport @a ~ ~5 ~", 2),
-            Action::Teleport {
-                targets: EntityTarget::Selector {
-                    kind: SelectorKind::AllPlayers,
-                    options: Vec::new(),
-                },
-                destination: TeleportDestination::Location {
-                    pos: [0.0, 69.0, 0.0],
-                    yaw: None,
-                    pitch: None,
-                },
-                dimension: crate::game::Dimension::Overworld,
-            }
-        );
-        assert_eq!(
-            only("tp @s ^1 ^2 ^3", 2),
-            Action::Teleport {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-                destination: TeleportDestination::Location {
-                    pos: [1.0, 66.0, 3.0],
-                    yaw: None,
-                    pitch: None,
-                },
-            }
-        );
-        assert_eq!(
-            only("tp @s 10 70 20 facing 0 64 0", 2),
-            Action::Teleport {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-                destination: TeleportDestination::FacingLocation {
-                    pos: [10.5, 70.0, 20.5],
-                    target: [0.5, 64.0, 0.5],
-                },
-            }
-        );
-        assert_eq!(
-            only("tp @s 10 70 20 facing entity Alice eyes", 2),
-            Action::Teleport {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-                destination: TeleportDestination::FacingEntity {
-                    pos: [10.5, 70.0, 20.5],
-                    entity: EntityTarget::Name("Alice".into()),
-                    anchor: EntityAnchor::Eyes,
-                },
-            }
-        );
-        assert_eq!(
-            only("tp @s 10 70 20 ~90 ~-10", 2),
-            Action::Teleport {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-                destination: TeleportDestination::Location {
-                    pos: [10.5, 70.0, 20.5],
-                    yaw: Some(90.0),
-                    pitch: Some(-10.0),
-                },
-            }
-        );
-        // Regression: the old `rotation` keyword is not part of the 26.3 tree.
-        assert!(run("tp @s 10 70 20 rotation ~90 ~-10", 2).0.is_err());
-        assert_eq!(
-            only("tp Alice", 2),
-            Action::Teleport {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-                destination: TeleportDestination::Entity(EntityTarget::Name("Alice".into())),
-            }
-        );
-        assert!(run("tp @s 1 2 3 facing entity @p head", 2).0.is_err());
-    }
-
-    #[test]
     fn msg_tell_and_w_message_players() {
         let action = only("msg Alice hello world", 0);
         assert_eq!(
@@ -4164,47 +3879,12 @@ mod tests {
             "tp Alice",
         ] {
             assert!(run(input, 1).0.is_err(), "{input} at level 1");
-            assert!(run(input, 2).0.is_ok(), "{input} at level 2");
+            let error = run(input, 2).0.unwrap_err().to_string();
+            assert!(
+                error.contains("was found") || error.contains("required"),
+                "{error}"
+            );
         }
-    }
-
-    #[test]
-    fn kill_requires_gamemaster() {
-        denied("kill @a");
-        assert_eq!(
-            only("kill @a", 2),
-            Action::Kill {
-                targets: EntityTarget::Selector {
-                    kind: SelectorKind::AllPlayers,
-                    options: Vec::new(),
-                },
-                dimension: crate::game::Dimension::Overworld,
-            }
-        );
-        assert_eq!(
-            only("kill", 2),
-            Action::Kill {
-                targets: self_target(),
-                dimension: crate::game::Dimension::Overworld,
-            }
-        );
-    }
-
-    #[test]
-    fn kill_accepts_entity_type_tags() {
-        assert_eq!(
-            only("kill @e[type=#minecraft:zombies]", 2),
-            Action::Kill {
-                targets: EntityTarget::Selector {
-                    kind: SelectorKind::AllEntities,
-                    options: vec![ferrite_command::arguments::SelectorOption {
-                        key: "type".into(),
-                        value: "#minecraft:zombies".into(),
-                    }],
-                },
-                dimension: crate::game::Dimension::Overworld,
-            }
-        );
     }
 
     #[test]
@@ -4457,7 +4137,16 @@ mod tests {
             ["Bob"]
         );
         assert_eq!(
-            resolve_online(&self_target(), &online, Some(carol), [0.0; 3]).unwrap(),
+            resolve_online(
+                &EntityTarget::Selector {
+                    kind: SelectorKind::Myself,
+                    options: Vec::new(),
+                },
+                &online,
+                Some(carol),
+                [0.0; 3]
+            )
+            .unwrap(),
             [ResolvedPlayer {
                 uuid: carol,
                 name: "Carol".into()

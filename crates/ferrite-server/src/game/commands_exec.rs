@@ -28,6 +28,8 @@ pub struct EntityView {
     pub dimension: super::Dimension,
     /// Whether this is an online player (the rest come from the region entity snapshot).
     pub player: bool,
+    /// Entity type protocol id; `None` for players.
+    pub kind: Option<u16>,
 }
 
 /// Resolves an entity argument with the full selector engine: online players and the entities
@@ -50,6 +52,7 @@ pub fn resolve(
             pitch: entity.pitch,
             dimension: entity.dimension,
             player: entity.player,
+            kind: entity.kind,
         })
         .collect())
 }
@@ -121,7 +124,7 @@ fn block_pos(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], Comma
     ])
 }
 
-fn look_angles(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
+pub(super) fn look_angles(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
     let dx = to[0] - from[0];
     let dy = to[1] - from[1];
     let dz = to[2] - from[2];

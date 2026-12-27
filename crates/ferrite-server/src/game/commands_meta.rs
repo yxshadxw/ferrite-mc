@@ -3097,7 +3097,7 @@ mod tests {
         run("scoreboard objectives add points dummy");
         assert_eq!(
             run("scoreboard objectives modify points displayautoupdate true"),
-            vec!["Enabled display auto-update for objective [points]"]
+            vec!["Enabled display auto-update for objective points"]
         );
         assert!(
             source
@@ -3110,7 +3110,7 @@ mod tests {
         );
         assert_eq!(
             run("scoreboard objectives modify points displayautoupdate false"),
-            vec!["Disabled display auto-update for objective [points]"]
+            vec!["Disabled display auto-update for objective points"]
         );
         assert_eq!(
             run("scoreboard objectives modify points numberformat blank"),

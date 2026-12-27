@@ -539,7 +539,7 @@ const DRAGON_PHASES: [DragonPhase; 8] = [
     DragonPhase::ChargePlayer,
 ];
 
-fn effect_tag(effect: &MobEffectInstance) -> Compound {
+pub(super) fn effect_tag(effect: &MobEffectInstance) -> Compound {
     let mut c = Compound::new();
     let id = format!("minecraft:{}", Effect::from_id(effect.effect).name());
     c.insert("id".into(), Tag::String(id));
@@ -559,7 +559,7 @@ fn effect_tag(effect: &MobEffectInstance) -> Compound {
     c
 }
 
-fn effect_of(c: &Compound) -> Option<MobEffectInstance> {
+pub(super) fn effect_of(c: &Compound) -> Option<MobEffectInstance> {
     let Some(Tag::String(name)) = c.get("id") else {
         return None;
     };

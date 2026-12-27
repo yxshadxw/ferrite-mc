@@ -157,7 +157,8 @@ pub const PLAYER_SLOT_WAIT: std::time::Duration = std::time::Duration::from_mill
 pub fn reads_entity_slots(command: &str) -> bool {
     let command = command.trim_start_matches('/');
     let mentions = |words: &[&str]| words.iter().any(|word| command.contains(word));
-    mentions(&["items", "slots", "item ", "loot "]) && mentions(&["entity", "give"])
+    (mentions(&["items", "slots", "item ", "loot "]) && mentions(&["entity", "give"]))
+        || mentions(&["enchant "])
 }
 
 /// Reads the inventory of every given player through their mailbox and publishes it into
@@ -312,6 +313,36 @@ impl EntityIndex {
     /// The entity that created `uuid`, when the region published one.
     pub fn origin_of(&self, uuid: Uuid) -> Option<Uuid> {
         self.published.get(&uuid).and_then(|entry| entry.origin)
+    }
+
+    /// Moves an entry a command just teleported.
+    pub fn set_place(
+        &mut self,
+        uuid: Uuid,
+        dimension: super::Dimension,
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    ) {
+        use ferrite_nbt::{List, Tag};
+        let Some(entry) = self.published.get_mut(&uuid) else {
+            return;
+        };
+        if let Some(entity) = &mut entry.entity {
+            entity.dimension = dimension;
+            entity.pos = pos;
+            entity.yaw = yaw;
+            entity.pitch = pitch;
+        }
+        if let Some(record) = &mut entry.snapshot {
+            record.pos = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
+            record.data.yaw = yaw;
+            record.data.pitch = pitch;
+        }
+        if let Some(nbt) = &mut entry.nbt {
+            nbt.insert("Pos".into(), Tag::List(List::Double(pos.to_vec())));
+            nbt.insert("Rotation".into(), Tag::List(List::Float(vec![yaw, pitch])));
+        }
     }
 
     /// Withdraws one entry (a provisional `execute summon` entry whose spawn was refused).

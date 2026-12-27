@@ -97,12 +97,12 @@ pub fn default_for_kind(path: &str, kind: u16) -> Option<Range> {
     Some(found)
 }
 
-/// The range `/attribute` uses for `target`: players use the player table, other entities their
-/// own type's defaults.
-pub fn limits_for(target: &super::selectors::SelectedEntity, path: &str) -> Option<Range> {
-    match target.kind {
-        Some(kind) if !target.player => default_for_kind(path, kind),
-        _ => default_for(path, target.player),
+/// The range `/attribute` uses for an entity of type `kind`, `None` for a player: players use
+/// the player table, other entities their own type's defaults.
+pub fn limits_for(kind: Option<u16>, path: &str) -> Option<Range> {
+    match kind {
+        Some(kind) => default_for_kind(path, kind),
+        None => default_for(path, true),
     }
 }
 

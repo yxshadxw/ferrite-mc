@@ -801,26 +801,13 @@ fn ride_tree() -> NodeBuilder<Source> {
         .requires(|s| s.permission >= 2)
         .then(
             argument::<Source>("target", ArgumentType::entity())
-                .then(literal::<Source>("dismount").executes(|ctx| {
-                    send(
-                        ctx.source(),
-                        Action::Ride {
-                            target: super::commands::entity(ctx, "target")?,
-                            vehicle: None,
-                        },
-                    )
-                }))
-                .then(literal::<Source>("mount").then(
-                    argument::<Source>("vehicle", ArgumentType::entity()).executes(|ctx| {
-                        send(
-                            ctx.source(),
-                            Action::Ride {
-                                target: super::commands::entity(ctx, "target")?,
-                                vehicle: Some(super::commands::entity(ctx, "vehicle")?),
-                            },
-                        )
-                    }),
-                )),
+                .then(literal::<Source>("dismount").executes(super::entity_ops::dismount))
+                .then(
+                    literal::<Source>("mount").then(
+                        argument::<Source>("vehicle", ArgumentType::entity())
+                            .executes(super::entity_ops::mount),
+                    ),
+                ),
         )
 }
 
