@@ -279,6 +279,11 @@ impl EntityIndex {
         );
     }
 
+    /// Whether a command changed `uuid` so recently that its region may not know yet.
+    pub fn is_held(&self, uuid: Uuid) -> bool {
+        self.published.get(&uuid).is_none_or(|entry| entry.held > 0)
+    }
+
     /// The save-NBT compound for `uuid`, materialized from this tick's snapshot when a command
     /// reads it. Repeated reads after a command write return the written compound directly.
     pub fn nbt_of(&self, uuid: Uuid) -> Option<ferrite_nbt::Compound> {

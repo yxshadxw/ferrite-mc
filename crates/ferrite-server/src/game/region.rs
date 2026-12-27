@@ -2259,6 +2259,8 @@ pub struct Region {
     rules_snapshot: Option<(u64, SurvivalRules, bool, bool)>,
     /// UUIDs this region last published into `TickContext::command_entities`.
     published_entities: super::entity_index::OwnedSet,
+    /// What the last tick ran with, for commands that act between two ticks.
+    context: Option<Box<TickContext>>,
     /// Empty UUID set used to build the next command snapshot; swapped with the previous set
     /// by `sync_store` so a steady region does not allocate per tick.
     scratch_present_entities: super::entity_index::OwnedSet,
@@ -2503,6 +2505,7 @@ impl RegionData for Region {
             profile_slot: None,
             timings: self.timings.clone(),
             published_entities: Default::default(),
+            context: None,
             scratch_present_entities: Default::default(),
             published_facts: super::fx::FxSet::default(),
             pending_hive_breaks: hive_breaks,
@@ -12723,9 +12726,27 @@ impl Region {
                 self.entities.insert(record);
             }
         }
-        // Mobs that died this tick drop their entity loot table once (vanilla
-        // `LivingEntity.dropFromLootTable`). The entity itself stays in the store until the
-        // tracker has sent `remove_entities` and `sweep_removed` drops the record.
+        self.drop_from_the_dead(ctx);
+        self.tick_end_fight(ctx);
+        ferrite_entity::dragon::heal_from_crystals(&mut self.entities);
+        self.tick_zombie_villager_curing(ctx);
+        self.play_mob_sounds(ctx);
+        let ai::MobRules {
+            held_items,
+            sleepers,
+            ..
+        } = rules;
+        self.scratch_mob_held = held_items;
+        self.scratch_mob_sleepers = sleepers;
+        self.scratch_mob_positions = positions;
+        self.scratch_holder_positions = holder_positions;
+        drop(patrol_scope);
+    }
+
+    /// Mobs that died drop their entity loot table once (vanilla
+    /// `LivingEntity.dropFromLootTable`). The entity itself stays in the store until the
+    /// tracker has sent `remove_entities` and `sweep_removed` drops the record.
+    fn drop_from_the_dead(&mut self, ctx: &TickContext) {
         let dead: Vec<_> = self
             .entities
             .keys()
@@ -13055,21 +13076,8 @@ impl Region {
                 self.entities.insert(record);
             }
         }
-        self.tick_end_fight(ctx);
-        ferrite_entity::dragon::heal_from_crystals(&mut self.entities);
-        self.tick_zombie_villager_curing(ctx);
-        self.play_mob_sounds(ctx);
-        let ai::MobRules {
-            held_items,
-            sleepers,
-            ..
-        } = rules;
-        self.scratch_mob_held = held_items;
-        self.scratch_mob_sleepers = sleepers;
-        self.scratch_mob_positions = positions;
-        self.scratch_holder_positions = holder_positions;
-        drop(patrol_scope);
     }
+
     /// `DamageSource` party of the mob at `key`: its custom name, else its translated type name.
     fn mob_party(&self, key: ferrite_entity::EntityKey) -> Option<super::damage_source::Party> {
         let data = self.entities.data(key)?;
@@ -23511,16 +23519,20 @@ impl Region {
     /// destroyed them.
     fn spill_vehicles(&mut self, removed: &[ferrite_entity::EntityRecord]) {
         for record in removed {
-            let name = ferrite_data::entity_props::get(record.data.kind).key;
-            let Some(size) = super::entity_chest::slots(name) else {
-                continue;
-            };
-            let block = [record.pos.x, record.pos.y, record.pos.z].map(|axis| axis.floor() as i32);
-            let seed = self.rng.next_u64();
-            for stack in super::entity_chest::take(record.data.uuid, size, seed) {
-                for item in item::drop_from_container_stack(block, &stack, &mut self.rng) {
-                    self.entities.insert(item);
-                }
+            self.spill_vehicle(record.data.uuid, record.data.kind, record.pos);
+        }
+    }
+
+    fn spill_vehicle(&mut self, uuid: Uuid, kind: u16, pos: ferrite_math::Vec3) {
+        let name = ferrite_data::entity_props::get(kind).key;
+        let Some(size) = super::entity_chest::slots(name) else {
+            return;
+        };
+        let block = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
+        let seed = self.rng.next_u64();
+        for stack in super::entity_chest::take(uuid, size, seed) {
+            for item in item::drop_from_container_stack(block, &stack, &mut self.rng) {
+                self.entities.insert(item);
             }
         }
     }
@@ -26817,6 +26829,9 @@ impl Region {
     }
 
     pub fn tick(&mut self, ctx: &TickContext) {
+        if self.context.is_none() {
+            self.context = Some(Box::new(ctx.clone()));
+        }
         self.tick_clock = self.tick_clock.wrapping_add(1);
         let timings = self.timings.clone();
         let _tick = timings.as_ref().map(|t| t.scope("region-tick"));
@@ -29368,6 +29383,47 @@ impl Region {
         true
     }
 
+    /// `/kill` for a command that waits: the victims this region had, and what they dropped.
+    pub(super) fn kill_now(
+        &mut self,
+        victims: &[Uuid],
+    ) -> (Vec<Uuid>, Vec<ferrite_entity::EntityRecord>) {
+        let Some(ctx) = self.context.clone() else {
+            return Default::default();
+        };
+        let before: HashSet<_> = self.entities.keys().iter().copied().collect();
+        let mut killed = Vec::new();
+        for &uuid in victims {
+            let Some(key) = self.find_entity(uuid) else {
+                continue;
+            };
+            self.kill_entity(uuid);
+            killed.push(uuid);
+            if let (Some(flags), Some(data), Some(pos)) = (
+                self.entities.flags(key),
+                self.entities.data(key),
+                self.entities.pos(key),
+            ) && flags.has(Flags::REMOVED)
+            {
+                let kind = data.kind;
+                self.spill_vehicle(uuid, kind, pos);
+            }
+        }
+        self.drop_from_the_dead(&ctx);
+        let dropped = (self.entities.keys().iter())
+            .filter(|key| !before.contains(key))
+            .filter_map(|&key| {
+                Some(ferrite_entity::EntityRecord {
+                    pos: self.entities.pos(key)?,
+                    vel: self.entities.vel(key)?,
+                    flags: self.entities.flags(key)?,
+                    data: self.entities.data(key)?.clone_for_snapshot(),
+                })
+            })
+            .collect();
+        (killed, dropped)
+    }
+
     fn find_entity(&self, uuid: Uuid) -> Option<ferrite_entity::EntityKey> {
         (self.entities.keys().iter().copied())
             .find(|key| (self.entities.data(*key)).is_some_and(|data| data.uuid == uuid))
@@ -30123,6 +30179,28 @@ mod tests {
         let mut keys: Vec<Uuid> = map.keys().copied().collect();
         keys.sort();
         assert_eq!(sorted, keys);
+    }
+
+    #[test]
+    fn a_kill_between_two_ticks_leaves_what_it_drops_at_once() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        region.context = Some(Box::new(ctx));
+        let mut slime = mob::new_mob(
+            MobKind::Slime,
+            ferrite_math::Vec3::new(1.5, 70.0, 1.5),
+            &mut region.rng,
+        );
+        mob::set_cube_size_state(slime.data.mob.as_mut().unwrap(), 2);
+        let uuid = slime.data.uuid;
+        region.entities.insert(slime);
+        let (killed, dropped) = region.kill_now(&[uuid, Uuid::from_u128(7)]);
+        assert_eq!(killed, [uuid]);
+        assert!((2..=4).contains(&dropped.len()), "{}", dropped.len());
+        // The next tick does not drop them again.
+        let before = region.entities.len();
+        region.drop_from_the_dead(&tick_context());
+        assert_eq!(region.entities.len(), before);
     }
 
     #[test]

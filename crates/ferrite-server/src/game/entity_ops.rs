@@ -9,6 +9,7 @@ use ferrite_command::arguments::{EntityTarget, SelectorKind, coords};
 use ferrite_command::{CommandContext, CommandError, EntityAnchor};
 use ferrite_entity::effect::{Effect, MobEffectInstance};
 use ferrite_nbt::{Compound, List, Tag};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use super::attributes::{self, Stored};
@@ -112,14 +113,34 @@ pub(super) fn anchor_point(entity: &EntityView, anchor: EntityAnchor) -> [f64; 3
 pub(super) fn kill(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
     let victims = targets_or_self(ctx)?;
+    // What a command changed just now is still on its way to the region, and the kill has to come
+    // after it.
+    let mut here: HashMap<_, Vec<Uuid>> = HashMap::new();
     {
         let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
         for victim in &victims {
+            if !victim.player && !entities.is_held(victim.uuid) {
+                let [x, _, z] = victim.pos.map(|axis| axis.floor() as i32);
+                let chunk = ferrite_region::ChunkPos(x >> 4, z >> 4);
+                (here.entry((victim.dimension, chunk)).or_default()).push(victim.uuid);
+            }
             entities.forget(victim.uuid);
         }
     }
-    for victim in &victims {
+    let (killed, dropped) = match &source.editor {
+        Some(editor) if !here.is_empty() => editor.kill(here),
+        _ => Default::default(),
+    };
+    if !dropped.is_empty() {
+        let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+        for (dimension, record) in dropped {
+            entities.announce(record, dimension);
+        }
+    }
+    let killed: HashSet<Uuid> = killed.into_iter().collect();
+    for victim in victims.iter().filter(|v| !killed.contains(&v.uuid)) {
         send(source, Action::Kill(victim.clone()))?;
     }
     let all: Vec<&EntityView> = victims.iter().collect();
