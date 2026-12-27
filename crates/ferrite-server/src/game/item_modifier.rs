@@ -743,6 +743,14 @@ impl ItemModifier {
         Ok(Self { functions })
     }
 
+    /// The modifier written into a command, as SNBT.
+    pub fn parse_inline(text: &str) -> Result<Self, String> {
+        let tag = ferrite_nbt::snbt::parse(text).map_err(|error| error.to_string())?;
+        let mut functions = Vec::new();
+        parse_into(&super::commands_late::tag_to_json(&tag), &mut functions)?;
+        Ok(Self { functions })
+    }
+
     /// Applies every function in order. An empty result (a count driven to zero) is an empty stack.
     pub fn apply(&self, mut stack: ItemStack, rng: &mut ferrite_entity::Rng) -> ItemStack {
         for function in &self.functions {

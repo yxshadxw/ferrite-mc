@@ -407,9 +407,14 @@ fn provider_json(raw: &str, kind: &str) -> Result<Value, CommandError> {
     data_file(kind, &id).ok_or_else(|| failure("argument.id.unknown", vec![id]))
 }
 
-fn tag_to_json(tag: &ferrite_nbt::Tag) -> Value {
+/// An NBT value as the JSON the data-pack codecs read. SNBT's `true` and `false` are bytes.
+pub(super) fn tag_to_json(tag: &ferrite_nbt::Tag) -> Value {
     use ferrite_nbt::{List, Tag};
+    fn array<T: Clone>(items: &[T], tag: impl Fn(T) -> Tag) -> Value {
+        Value::Array(items.iter().map(|v| tag_to_json(&tag(v.clone()))).collect())
+    }
     match tag {
+        Tag::Byte(v @ 0..=1) => Value::from(*v == 1),
         Tag::Byte(v) => Value::from(*v),
         Tag::Short(v) => Value::from(*v),
         Tag::Int(v) => Value::from(*v),
@@ -422,19 +427,24 @@ fn tag_to_json(tag: &ferrite_nbt::Tag) -> Value {
                 .map(|(key, value)| (key.clone(), tag_to_json(value)))
                 .collect(),
         ),
-        Tag::List(List::Compound(items)) => Value::Array(
-            items
-                .iter()
-                .map(|map| tag_to_json(&Tag::Compound(map.clone())))
-                .collect(),
-        ),
-        Tag::List(List::String(items)) => {
-            Value::Array(items.iter().cloned().map(Value::from).collect())
-        }
-        Tag::List(List::Int(items)) => {
-            Value::Array(items.iter().copied().map(Value::from).collect())
-        }
-        _ => Value::Null,
+        Tag::ByteArray(items) => array(items, Tag::Byte),
+        Tag::IntArray(items) => array(items, Tag::Int),
+        Tag::LongArray(items) => array(items, Tag::Long),
+        Tag::List(list) => match list {
+            List::End => Value::Array(Vec::new()),
+            List::Byte(items) => array(items, Tag::Byte),
+            List::Short(items) => array(items, Tag::Short),
+            List::Int(items) => array(items, Tag::Int),
+            List::Long(items) => array(items, Tag::Long),
+            List::Float(items) => array(items, Tag::Float),
+            List::Double(items) => array(items, Tag::Double),
+            List::String(items) => array(items, Tag::String),
+            List::Compound(items) => array(items, Tag::Compound),
+            List::List(items) => array(items, Tag::List),
+            List::ByteArray(items) => array(items, Tag::ByteArray),
+            List::IntArray(items) => array(items, Tag::IntArray),
+            List::LongArray(items) => array(items, Tag::LongArray),
+        },
     }
 }
 

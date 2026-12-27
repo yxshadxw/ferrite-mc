@@ -1559,7 +1559,7 @@ async fn run_server(
             Some(command) = console_rx.recv() => match world.console_command(command).await {
                 Ok(true) => break None,
                 Ok(false) => {},
-                Err(error) => tracing::warn!(%error, "console command failed"),
+                Err(error) => for line in error.to_string().lines() { tracing::info!("{line}"); },
             },
             Some((command, reply)) = rcon_rx.recv() => match world.console_command_output(command).await {
                 Ok((stop, text)) => {
@@ -1567,7 +1567,6 @@ async fn run_server(
                     if stop { break None; }
                 },
                 Err(error) => {
-                    tracing::warn!(%error, "rcon command failed");
                     let _ = reply.send(error);
                 },
             },

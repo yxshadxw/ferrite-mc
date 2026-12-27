@@ -217,6 +217,11 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             level: player.xp_level,
         });
     }
+    let team_of = |name: &str| {
+        (state.teams.iter())
+            .find(|(_, team)| team.members.contains(name))
+            .map(|(name, _)| name.clone())
+    };
     // Regions publish players too; the player list above is the authoritative command view.
     for entity in state.entities.lock().unwrap().entries() {
         if players.contains(&entity.uuid) {
@@ -237,7 +242,7 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             kind: Some(entity.kind),
             gamemode: None,
             tags: entity.tags.clone(),
-            team: None,
+            team: team_of(&entity.uuid.to_string()),
             level: 0,
         });
     }

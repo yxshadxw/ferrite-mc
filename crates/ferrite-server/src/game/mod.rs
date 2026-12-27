@@ -39,6 +39,7 @@ mod consume;
 mod cookers;
 mod generator;
 mod java_math;
+mod java_order;
 mod java_set;
 mod lighting;
 mod localize;
@@ -2109,9 +2110,9 @@ impl World {
             .map_err(|_| anyhow::anyhow!("console response lost"))?
             .map_err(anyhow::Error::msg)
     }
-    /// Runs `command` as the server console and returns its feedback as plain text, one line
-    /// per message (what an RCON client receives), and whether it asked the server to stop. `Err`
-    /// carries the failure message.
+    /// Runs `command` as the server console and returns its feedback as plain text, and whether
+    /// it asked the server to stop. `Err` carries the failure message. Like vanilla's
+    /// `RconConsoleSource`, nothing separates one message from the next.
     pub async fn console_command_output(&self, command: String) -> Result<(bool, String), String> {
         let capture = Arc::new(ConsoleCapture::default());
         self.console_capture
@@ -2136,10 +2137,10 @@ impl World {
         while !capture.settled() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let text = capture.take().join("\n");
+        let text = capture.take().concat();
         match result {
             Ok(stop) => Ok((stop, text)),
-            Err(error) => Err(strip_formatting(&error)),
+            Err(error) => Err(strip_formatting(&error).replace('\n', "")),
         }
     }
     pub async fn create_runtime_world(
@@ -4307,7 +4308,7 @@ async fn run(
                                           if let Some(complete) = complete { let _ = complete.send(Ok(false)); }
                                       }
                                       Ok(_) => {
-                                          if let Some(complete) = complete { let _ = complete.send(Err(error.to_string())); }
+                                          if let Some(complete) = complete { let _ = complete.send(Err(localize::failure_lines(&error).join("\n"))); }
                                       }
                                       Err(err) => {
                                           if let Some(complete) = complete { let _ = complete.send(Err(err.to_string())); }
@@ -4316,7 +4317,7 @@ async fn run(
                                   command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.lock().unwrap_or_else(|e| e.into_inner()).clear_player_slots();
                                   continue;
                               } else {
-                                  Err(error.to_string())
+                                  Err(localize::failure_lines(&error).join("\n"))
                               }
                           }
                       };
@@ -7836,59 +7837,42 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::Slots {
-                mode,
-                target,
-                slots,
-                source,
-            } => {
-                self.run_slots(mode, target, slots, source);
-                false
-            }
-            Action::ModifySlots {
-                target,
-                slots,
-                modifier,
-            } => {
-                self.run_modify(target, slots, &modifier);
+            Action::PlayerSlots { uuid, writes } => {
+                if let Some((_, mailbox, _)) = self.mailboxes.get(&uuid) {
+                    mailbox
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(Command::ItemSlots(writes));
+                }
                 false
             }
             Action::Ride { target, vehicle } => {
                 self.run_ride(&target, vehicle.as_ref());
                 false
             }
-            Action::DropItems { pos, stacks, table } => {
+            Action::DropItems {
+                pos,
+                dimension,
+                stacks,
+            } => {
                 let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-                if self.worlds.owner_world(self.world_id, chunk).is_none() {
-                    self.reply.key("argument.pos.unloaded", &[]);
-                    return false;
-                }
-                let (key, args) = commands_loot::success_feedback(&stacks, table.as_deref());
-                self.worlds
-                    .schedule_at_world_chunk(self.world_id, chunk, move |region| {
-                        for stack in stacks {
-                            if let (Some(name), Ok(amount)) =
-                                (stack.name(), u8::try_from(stack.count))
-                            {
-                                region.drop_item(pos, name, amount, true, Uuid::new_v4());
+                let world = if dimension == self.dimension {
+                    self.world_id
+                } else {
+                    WorldId::Vanilla(dimension)
+                };
+                if self.worlds.owner_world(world, chunk).is_some() {
+                    self.worlds
+                        .schedule_at_world_chunk(world, chunk, move |region| {
+                            for stack in &stacks {
+                                region.spawn_stack(pos, stack);
                             }
-                        }
-                    });
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                self.reply.key(key, &args);
+                        });
+                }
                 false
             }
-            Action::LootGive {
-                targets,
-                stacks,
-                table,
-            } => {
-                let mut tracked = Vec::new();
-                for target in &targets {
-                    let Some((_, mailbox, _)) = self.mailboxes.get(target) else {
-                        continue;
-                    };
-                    tracked.extend(stacks.iter().cloned());
+            Action::LootGive { target, stacks } => {
+                if let Some((_, mailbox, _)) = self.mailboxes.get(&target) {
                     for stack in &stacks {
                         let components = stack
                             .components
@@ -7897,7 +7881,7 @@ impl CommandRuntime<'_> {
                             .collect();
                         mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
                             Command::Give {
-                                target: *target,
+                                target,
                                 target_name: String::new(),
                                 item: stack.item,
                                 count: stack.count,
@@ -7908,9 +7892,6 @@ impl CommandRuntime<'_> {
                         );
                     }
                 }
-                let (key, args) = commands_loot::success_feedback(&tracked, table.as_deref());
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                self.reply.key(key, &args);
                 false
             }
             Action::Swing { targets, off_hand } => {

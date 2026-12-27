@@ -18,8 +18,7 @@ use ferrite_loot::LootContext;
 use uuid::Uuid;
 
 use super::commands::{
-    Action, Feedback, SlotMode, SlotSource, SlotTarget, Source, item_display, resolved_targets,
-    send,
+    Action, Feedback, SlotTarget, Source, failure, resolved_targets, send, stack_name,
 };
 
 /// A held item's loot-relevant data, refreshed by the region inventory scan.
@@ -115,20 +114,32 @@ fn tool_context(
             HeldTool::from_stack(&stack)
         }
         Tool::Mainhand | Tool::Offhand => {
-            let Some(uuid) = source.uuid else {
-                return Err(CommandError::failed(
-                    Feedback::new(
-                        "commands.drop.no_held_items",
-                        vec![source.name.clone().unwrap_or_default()],
-                    )
-                    .text,
-                ));
+            let uuid =
+                (source.uuid).ok_or_else(|| failure("permissions.requires.entity", Vec::new()))?;
+            let off_hand = tool == Tool::Offhand;
+            let entity = {
+                let state = source.state.lock().unwrap();
+                let entities = state.entities.lock().unwrap();
+                let player = state.players.iter().any(|player| player.uuid == uuid);
+                (entities.get(uuid).filter(|_| !player))
+                    .and_then(|entity| Some((entity.kind, entities.nbt_of(uuid)?)))
             };
-            HELD_TOOLS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&uuid)
-                .and_then(|hands| hands[usize::from(tool == Tool::Offhand)].clone())
+            match entity {
+                Some((kind, nbt)) => {
+                    let key = ferrite_data::entity_props::get(kind).key;
+                    let hand = if off_hand { "offhand" } else { "mainhand" };
+                    let slot = super::entity_slots::single(&format!("weapon.{hand}"));
+                    let stack = slot.and_then(|slot| super::entity_slots::get(key, &nbt, slot));
+                    let stack =
+                        stack.ok_or_else(|| failure("commands.drop.no_held_items", Vec::new()))?;
+                    HeldTool::from_stack(&stack)
+                }
+                None => HELD_TOOLS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&uuid)
+                    .and_then(|hands| hands[usize::from(off_hand)].clone()),
+            }
         }
     };
     if let Some(held) = held {
@@ -158,13 +169,12 @@ fn block_context(ctx: &CommandContext<Source>, tool: Tool) -> Result<LootContext
     let mut context = LootContext {
         origin: Some([f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5]),
         host: Some(super::drops::ServerLootHost::with_world(
-            source.world.clone(),
+            source.block_world().cloned(),
         )),
         ..LootContext::default()
     };
     if let Some((name, props)) = source
-        .world
-        .as_ref()
+        .block_world()
         .and_then(|world| world.block(x, y, z))
         .and_then(|state| u16::try_from(state).ok())
         .and_then(ferrite_data::blocks::state)
@@ -177,8 +187,7 @@ fn block_context(ctx: &CommandContext<Source>, tool: Tool) -> Result<LootContext
         // A shulker box keeps its contents, name and lock on the dropped item, like breaking it.
         if name.ends_with("shulker_box")
             && let Some(entity) = source
-                .world
-                .as_ref()
+                .block_world()
                 .and_then(|world| world.block_entity(x, y, z))
         {
             context.block_entity_components = super::shulker::collect_components(&entity.data).0;
@@ -196,7 +205,7 @@ fn fishing_context(ctx: &CommandContext<Source>, tool: Tool) -> Result<LootConte
     let mut context = LootContext {
         origin: Some([f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5]),
         host: Some(super::drops::ServerLootHost::with_world(
-            ctx.source().world.clone(),
+            ctx.source().block_world().cloned(),
         )),
         ..LootContext::default()
     };
@@ -427,7 +436,7 @@ pub fn success_feedback(
     let key = match (tracked, table) {
         ([one], with_table) => {
             args.push(one.count.to_string());
-            args.push(format!("[{}]", item_display(one.item)));
+            args.push(format!("[{}]", stack_name(one)));
             if with_table.is_some() {
                 "commands.drop.success.single_with_table"
             } else {
@@ -449,74 +458,112 @@ pub fn success_feedback(
     (key, args)
 }
 
+/// Answers with what the targets took; the result is how many stacks that were.
+fn report(
+    ctx: &CommandContext<Source>,
+    tracked: &[ferrite_item::ItemStack],
+    table: Option<&str>,
+) -> Result<i32, CommandError> {
+    let (key, args) = success_feedback(tracked, table);
+    send(ctx.source(), Action::Feedback(Feedback::new(key, args)))?;
+    Ok(i32::try_from(tracked.len()).unwrap_or(i32::MAX))
+}
+
+/// `LootCommand.playerGive`: a stack counts for each player who had room for some of it, and
+/// what doesn't fit is lost.
 fn give(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandError> {
-    let Rolled { stacks, table } = rolled(ctx, from)?;
     let targets = resolved_targets(ctx, "players")?;
-    let tracked = i32::try_from(stacks.len() * targets.len()).unwrap_or(i32::MAX);
-    send(
-        ctx.source(),
-        Action::LootGive {
-            targets,
-            stacks,
-            table,
-        },
-    )?;
-    Ok(tracked)
+    let Rolled { stacks, table } = rolled(ctx, from)?;
+    let source = ctx.source();
+    let mut tracked = Vec::new();
+    for target in targets {
+        let mut held = vec![ferrite_item::ItemStack::empty(); 36];
+        for (slot, stack) in super::slot_ops::player_holds(source, target) {
+            if let Some(held) = usize::try_from(slot).ok().and_then(|at| held.get_mut(at)) {
+                *held = stack;
+            }
+        }
+        let mut given = Vec::new();
+        for stack in &stacks {
+            let taken = add_to_inventory(&mut held, stack);
+            if taken > 0 {
+                tracked.push(stack.clone());
+                given.push(stack.copy_with_count(taken));
+            }
+        }
+        send(
+            source,
+            Action::LootGive {
+                target,
+                stacks: given,
+            },
+        )?;
+    }
+    report(ctx, &tracked, table.as_deref())
+}
+
+/// Adds as much of `stack` as fits into the 36 inventory slots and returns how much that was.
+fn add_to_inventory(held: &mut [ferrite_item::ItemStack], stack: &ferrite_item::ItemStack) -> i32 {
+    let max = stack.max_stack_size().max(1);
+    let mut left = stack.count;
+    for item in held.iter_mut() {
+        if !item.is_empty() && item.can_stack_with(stack) && item.count < max {
+            let moved = (max - item.count).min(left);
+            item.count += moved;
+            left -= moved;
+        }
+    }
+    for item in held.iter_mut() {
+        if left > 0 && item.is_empty() {
+            let moved = max.min(left);
+            *item = stack.copy_with_count(moved);
+            left -= moved;
+        }
+    }
+    stack.count - left
 }
 
 fn insert_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandError> {
+    let pos = super::commands_item::block_pos(ctx, "targetPos")?;
     let Rolled { stacks, table } = rolled(ctx, from)?;
-    send(
-        ctx.source(),
-        Action::Slots {
-            mode: SlotMode::Insert,
-            target: SlotTarget::Block(super::commands_item::block_pos(ctx, "targetPos")?),
-            slots: String::new(),
-            source: SlotSource::Loot {
-                stacks,
-                table,
-                count: None,
-            },
-        },
-    )
+    let tracked = super::slot_ops::insert_loot(ctx.source(), pos, &stacks)?;
+    report(ctx, &tracked, table.as_deref())
 }
 
 fn spawn_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandError> {
-    let Rolled { stacks, table } = rolled(ctx, from)?;
     let Some(ArgumentValue::Vec3(coords)) = ctx.argument("targetPos") else {
         return Err(CommandError::failed("Missing position"));
     };
+    let Rolled { stacks, table } = rolled(ctx, from)?;
     let source = ctx.source();
-    let pos = coords.resolve(source.origin, source.yaw, source.pitch);
-    let tracked = i32::try_from(stacks.len()).unwrap_or(i32::MAX);
-    send(source, Action::DropItems { pos, stacks, table })?;
-    Ok(tracked)
+    send(
+        source,
+        Action::DropItems {
+            pos: coords.resolve(source.origin, source.yaw, source.pitch),
+            dimension: source.dimension,
+            stacks: stacks.clone(),
+        },
+    )?;
+    report(ctx, &stacks, table.as_deref())
 }
 
 /// `replace`: `<slot> [<count>]` names `count` consecutive slots starting at `slot`; vanilla
 /// defaults `count` to the number of rolled stacks, and slots past the stacks are emptied.
 fn replace(ctx: &CommandContext<Source>, from: From, block: bool) -> Result<i32, CommandError> {
-    let Rolled { stacks, table } = rolled(ctx, from)?;
-    let slot = ctx.string("slot").unwrap_or_default().to_owned();
-    let count = ctx.integer("count");
     let target = if block {
         SlotTarget::Block(super::commands_item::block_pos(ctx, "targetPos")?)
     } else {
-        SlotTarget::Entities(super::commands::entity(ctx, "entities")?)
+        SlotTarget::Entities(super::commands_exec::resolve_in(ctx, "entities")?)
     };
-    send(
-        ctx.source(),
-        Action::Slots {
-            mode: SlotMode::Override,
-            target,
-            slots: slot,
-            source: SlotSource::Loot {
-                stacks,
-                table,
-                count,
-            },
-        },
-    )
+    let slot = ctx.string("slot").unwrap_or_default();
+    let first = super::entity_slots::single(slot)
+        .ok_or_else(|| failure("slot.unknown", vec![slot.to_owned()]))?;
+    let Rolled { stacks, table } = rolled(ctx, from)?;
+    let count = ctx.integer("count").map_or(stacks.len(), |count| {
+        usize::try_from(count).unwrap_or_default()
+    });
+    let tracked = super::slot_ops::replace_loot(ctx.source(), &target, first, count, &stacks)?;
+    report(ctx, &tracked, table.as_deref())
 }
 
 /// The four sources under one parent; `run` handles the executes of each.
@@ -848,14 +895,14 @@ mod tests {
         assert_eq!(result.unwrap(), 1);
         assert!(matches!(
             actions.as_slice(),
-            [Action::LootGive { stacks, table: None, .. }] if stacks == &vec![stack("minecraft:cobblestone", 1)]
+            [Action::LootGive { stacks, .. }, Action::Feedback(_)] if stacks == &vec![stack("minecraft:cobblestone", 1)]
         ));
         // Mainhand needs an entity source that can hold items.
-        let error = run("loot give @s mine 0 64 0 mainhand", None, state.clone())
+        let error = run("loot give Alice mine 0 64 0 mainhand", None, state.clone())
             .0
             .unwrap_err()
             .to_string();
-        assert!(error.contains("can't hold any items"), "{error}");
+        assert!(error.contains("An entity is required"), "{error}");
         // A player with nothing selected still mines with an empty hand, then needs a loaded block.
         let error = run("loot give @s mine 0 64 0 mainhand", Some(player), state)
             .0

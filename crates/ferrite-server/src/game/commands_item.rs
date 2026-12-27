@@ -1,7 +1,6 @@
 //! `/item replace|fill|override|modify` on block containers and entities.
 //!
-//! Writes go through [`Action::Slots`]. Players are the only entities with inventories the
-//! command layer can address, so `entity` targets act on players. Components in the
+//! The slots are read and written in `slot_ops.rs`. Components in the
 //! `item[...]` argument of `with` are parsed like `/give` does and set on the stack. No item
 //! modifiers ship with vanilla data: `modify` and `from ... <modifier>` run a modifier from a data
 //! pack (`item_modifier/*.json`) or inline JSON, and an unknown id reports
@@ -19,9 +18,9 @@ use super::item_modifier::ItemModifier;
 use super::structure_template::{Mirror, Rotation, Template};
 
 use super::commands::{
-    Action, Feedback, SlotMode, SlotSource, SlotTarget, Source, entity, item_display, parse_item,
-    parse_item_components, send,
+    Feedback, SlotMode, SlotTarget, Source, item_display, parse_item, parse_item_components,
 };
+use super::slot_ops;
 
 /// The block position of a `<pos>` argument (relative coordinates resolved).
 pub(super) fn block_pos(
@@ -46,11 +45,15 @@ fn unknown_modifier(name: &str) -> CommandError {
     CommandError::failed(Feedback::new("argument.id.unknown", vec![name.to_owned()]).text)
 }
 
-fn target(ctx: &CommandContext<Source>, block: bool) -> Result<SlotTarget, CommandError> {
+fn target(
+    ctx: &CommandContext<Source>,
+    name: &str,
+    block: bool,
+) -> Result<SlotTarget, CommandError> {
     if block {
-        Ok(SlotTarget::Block(block_pos(ctx, "target")?))
+        Ok(SlotTarget::Block(block_pos(ctx, name)?))
     } else {
-        Ok(SlotTarget::Entities(entity(ctx, "target")?))
+        super::commands_exec::resolve_in(ctx, name).map(SlotTarget::Entities)
     }
 }
 
@@ -59,18 +62,18 @@ fn run_with(
     mode: SlotMode,
     block: bool,
 ) -> Result<i32, CommandError> {
+    let target = target(ctx, "target", block)?;
     let raw = ctx
         .string("item")
         .ok_or_else(|| CommandError::failed("Missing item"))?;
     let stack = stack_for(raw, ctx.integer("count").unwrap_or(1))?;
-    send(
+    slot_ops::set(
         ctx.source(),
-        Action::Slots {
-            mode,
-            target: target(ctx, block)?,
-            slots: ctx.string("slots").unwrap_or_default().to_owned(),
-            source: SlotSource::Stacks(vec![stack]),
-        },
+        mode,
+        &target,
+        ctx.string("slots").unwrap_or_default(),
+        std::slice::from_ref(&stack),
+        Some(&stack),
     )
 }
 
@@ -102,7 +105,7 @@ fn resolve_modifier(
 ) -> Result<std::sync::Arc<ItemModifier>, CommandError> {
     let raw = raw.trim();
     if raw.starts_with('{') || raw.starts_with('[') {
-        return ItemModifier::parse(raw)
+        return ItemModifier::parse_inline(raw)
             .map(std::sync::Arc::new)
             .map_err(|reason| CommandError::failed(format!("Invalid item modifier: {reason}")));
     }
@@ -127,33 +130,17 @@ fn run_from(
     block: bool,
     from_block: bool,
 ) -> Result<i32, CommandError> {
+    let target = target(ctx, "target", block)?;
+    let from = self::target(ctx, "source", from_block)?;
     let modifier = ctx
         .string("modifier")
         .map(|raw| resolve_modifier(ctx, raw))
         .transpose()?;
-    let slots = ctx.string("sourceSlots").unwrap_or_default().to_owned();
-    let source = if from_block {
-        SlotSource::FromBlock {
-            pos: block_pos(ctx, "source")?,
-            slots,
-            modifier,
-        }
-    } else {
-        SlotSource::FromEntity {
-            target: entity(ctx, "source")?,
-            slots,
-            modifier,
-        }
-    };
-    send(
-        ctx.source(),
-        Action::Slots {
-            mode,
-            target: target(ctx, block)?,
-            slots: ctx.string("slots").unwrap_or_default().to_owned(),
-            source,
-        },
-    )
+    let source = ctx.source();
+    let slots = ctx.string("sourceSlots").unwrap_or_default();
+    let stacks = slot_ops::copied(source, &from, slots, modifier.as_deref())?;
+    let slots = ctx.string("slots").unwrap_or_default();
+    slot_ops::set(source, mode, &target, slots, &stacks, None)
 }
 
 fn from_node(from_block: bool, mode: SlotMode, block: bool) -> NodeBuilder<Source> {
@@ -195,15 +182,10 @@ fn modify_node(block: bool) -> NodeBuilder<Source> {
     argument::<Source>("slots", ArgumentType::opaque("minecraft:slot_source")).then(
         argument::<Source>("modifier", ArgumentType::opaque("minecraft:loot_modifier")).executes(
             move |ctx| {
+                let target = target(ctx, "target", block)?;
                 let modifier = resolve_modifier(ctx, ctx.string("modifier").unwrap_or_default())?;
-                send(
-                    ctx.source(),
-                    Action::ModifySlots {
-                        target: target(ctx, block)?,
-                        slots: ctx.string("slots").unwrap_or_default().to_owned(),
-                        modifier,
-                    },
-                )
+                let slots = ctx.string("slots").unwrap_or_default();
+                slot_ops::modify(ctx.source(), &target, slots, &modifier)
             },
         ),
     )

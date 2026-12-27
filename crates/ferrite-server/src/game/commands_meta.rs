@@ -4,7 +4,7 @@
 //! `/scoreboard`, `/bossbar` and `/team` survive command boundaries, and every visible change
 //! is mirrored by the packet the client expects.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError, NodeBuilder,
@@ -28,6 +28,7 @@ use super::commands::{
 };
 use super::commands_exec::EntityView;
 use super::commands_extras::{PlayerPacket, component_text, packets};
+use super::java_order;
 
 /// Registers `/scoreboard`, `/bossbar`, `/tag` and `/team` once each.
 pub fn register(tree: &mut CommandDispatcher<Source>) {
@@ -126,7 +127,10 @@ fn feedback(
         names.split(", ").map(show).collect::<Vec<_>>().join(", ")
     };
     // `ScoreHolder.getFeedbackDisplayName`: a loaded entity is shown by its name.
-    if key.starts_with("commands.scoreboard.players.") || key.starts_with("commands.team.") {
+    if key.starts_with("commands.scoreboard.players.")
+        || key.starts_with("commands.team.join.")
+        || key.starts_with("commands.team.leave.")
+    {
         let entities = state.entities.lock().unwrap();
         let holder = |name: &str| {
             Uuid::parse_str(name)
@@ -192,6 +196,80 @@ fn feedback(
     }
     drop(state);
     super::commands_extras::feedback(ctx, key, args)
+}
+
+/// Like `feedback`, for commands whose result (what `execute store result` reads) isn't 1.
+fn answer(
+    ctx: &CommandContext<Source>,
+    key: &'static str,
+    args: Vec<String>,
+    result: usize,
+) -> Result<i32, CommandError> {
+    feedback(ctx, key, args)?;
+    Ok(i32::try_from(result).unwrap_or(i32::MAX))
+}
+
+/// `CommandResponseTracker`: what a command did to each of its targets.
+#[derive(Default)]
+struct Tracker {
+    values: Vec<(String, i32)>,
+}
+
+impl Tracker {
+    fn of(targets: &[String], value: i32) -> Self {
+        Self {
+            values: targets.iter().map(|t| (t.clone(), value)).collect(),
+        }
+    }
+
+    fn track(&mut self, target: &str, value: i32) {
+        self.values.push((target.to_owned(), value));
+    }
+
+    fn total(&self) -> i32 {
+        self.values
+            .iter()
+            .fold(0, |sum, (_, value)| sum.wrapping_add(*value))
+    }
+
+    /// The only target, or how many there are, and whether it is the only one.
+    fn any(&self) -> (String, bool) {
+        Self::shown(self.values.iter())
+    }
+
+    /// The same, counting only targets with a value other than 0.
+    fn non_zero(&self) -> (String, bool) {
+        Self::shown(self.values.iter().filter(|(_, value)| *value != 0))
+    }
+
+    fn shown<'a>(mut found: impl Iterator<Item = &'a (String, i32)>) -> (String, bool) {
+        match (found.next(), found.next()) {
+            (Some((only, _)), None) => (only.clone(), true),
+            (first, second) => {
+                let count = usize::from(first.is_some()) + usize::from(second.is_some());
+                ((count + found.count()).to_string(), false)
+            }
+        }
+    }
+}
+
+/// `ObjectiveCriteria.isReadOnly`: scores the game itself keeps up to date.
+fn read_only(criteria: &str) -> bool {
+    matches!(
+        criteria.strip_prefix("minecraft:").unwrap_or(criteria),
+        "health" | "food" | "air" | "armor" | "xp" | "level"
+    )
+}
+
+/// `ObjectiveArgument.getWritableObjective`.
+fn require_writable(state: &super::commands::GameState, name: &str) -> Result<(), CommandError> {
+    if read_only(&require_objective(state, name)?.criteria) {
+        return Err(failure(
+            "arguments.objective.readonly",
+            vec![name.to_owned()],
+        ));
+    }
+    Ok(())
 }
 
 fn objective_name(ctx: &CommandContext<Source>) -> String {
@@ -519,12 +597,14 @@ fn scoreboard_tree() -> NodeBuilder<Source> {
 
 fn add_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = objective_name(ctx);
-    let criteria = namespaced(ctx.string("criteria").unwrap_or_default());
+    let criteria = ctx.string("criteria").unwrap_or_default().to_owned();
+    // `ObjectiveCriteria.HEALTH` is the one criterion that starts out shown as hearts.
+    let render_type = i32::from(criteria == "health");
     let display = ctx
         .string("displayName")
         .map(component_text)
         .unwrap_or_else(|| name.clone());
-    {
+    let count = {
         let mut state = ctx.source().state.lock().unwrap();
         if state.objectives.contains_key(&name) {
             return Err(CommandError::failed(
@@ -536,10 +616,11 @@ fn add_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             Objective {
                 criteria,
                 display_name: display.clone(),
-                render_type: 0,
+                render_type,
             },
         );
-    }
+        state.objectives.len()
+    };
     packets(
         ctx,
         Vec::new(),
@@ -547,60 +628,76 @@ fn add_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             name: name.clone(),
             mode: 0,
             display_name: Some(PlainText(display)),
-            render_type: Some(VarInt(0)),
+            render_type: Some(VarInt(render_type)),
             number_format: None,
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.scoreboard.objectives.add.success",
         vec![name],
+        count,
     )
 }
 
 fn list_objectives(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let names = {
         let state = ctx.source().state.lock().unwrap();
-        state.objectives.keys().cloned().collect::<Vec<_>>()
+        java_order::open_map(state.objectives.keys().cloned().collect(), 0.5)
     };
     if names.is_empty() {
-        feedback(ctx, "commands.scoreboard.objectives.list.empty", Vec::new())
+        answer(
+            ctx,
+            "commands.scoreboard.objectives.list.empty",
+            Vec::new(),
+            0,
+        )
     } else {
-        feedback(
+        answer(
             ctx,
             "commands.scoreboard.objectives.list.success",
             vec![names.len().to_string(), names.join(", ")],
+            names.len(),
         )
     }
 }
 
 fn remove_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = objective_name(ctx);
-    {
+    let (display, count) = {
         let mut state = ctx.source().state.lock().unwrap();
-        if state.objectives.remove(&name).is_none() {
-            return Err(CommandError::failed(format!(
-                "Unknown scoreboard objective '{name}'"
-            )));
-        }
+        let display = require_objective(&state, &name)?.display_name.clone();
+        state.objectives.remove(&name);
         state.scores.retain(|(_, objective), _| objective != &name);
         state.displays.retain(|_, objective| objective != &name);
-    }
+        state.more.objective_auto_update.remove(&name);
+        state.more.objective_number_format.remove(&name);
+        state
+            .more
+            .score_display_name
+            .retain(|(_, objective), _| objective != &name);
+        state
+            .more
+            .score_number_format
+            .retain(|(_, objective), _| objective != &name);
+        (display, state.objectives.len())
+    };
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::SetObjective(SetObjective {
-            name: name.clone(),
+            name,
             mode: 1,
             display_name: None,
             render_type: None,
             number_format: None,
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.scoreboard.objectives.remove.success",
-        vec![name],
+        vec![display],
+        count,
     )
 }
 
@@ -661,13 +758,16 @@ fn set_auto_update(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     {
         let mut state = ctx.source().state.lock().unwrap();
         require_objective(&state, &name)?;
-        if enabled {
-            state.more.objective_auto_update.insert(name.clone());
+        let changed = if enabled {
+            state.more.objective_auto_update.insert(name.clone())
         } else {
-            state.more.objective_auto_update.remove(&name);
+            state.more.objective_auto_update.remove(&name)
+        };
+        if !changed {
+            return Ok(0);
         }
     }
-    feedback(
+    answer(
         ctx,
         if enabled {
             "commands.scoreboard.objectives.modify.displayAutoUpdate.enable"
@@ -675,6 +775,7 @@ fn set_auto_update(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             "commands.scoreboard.objectives.modify.displayAutoUpdate.disable"
         },
         vec![name],
+        0,
     )
 }
 
@@ -696,7 +797,7 @@ fn set_objective_number_format(
         };
     }
     resend_objective(ctx, &name)?;
-    feedback(
+    answer(
         ctx,
         if cleared {
             "commands.scoreboard.objectives.modify.objectiveFormat.clear"
@@ -704,6 +805,7 @@ fn set_objective_number_format(
             "commands.scoreboard.objectives.modify.objectiveFormat.set"
         },
         vec![name],
+        0,
     )
 }
 
@@ -728,7 +830,7 @@ fn set_score_display_name(
     resend_scores(ctx, &holders, &objective)?;
     let (key, args) =
         score_display_feedback(DisplayKind::Name, text.as_deref(), &holders, &objective);
-    feedback(ctx, key, args)
+    answer(ctx, key, args, holders.len())
 }
 
 fn set_score_number_format(
@@ -755,7 +857,7 @@ fn set_score_number_format(
         &holders,
         &objective,
     );
-    feedback(ctx, key, args)
+    answer(ctx, key, args, holders.len())
 }
 
 #[derive(Clone, Copy)]
@@ -819,13 +921,17 @@ fn set_objective_display(ctx: &CommandContext<Source>) -> Result<i32, CommandErr
         let objective = state.objectives.get_mut(&name).ok_or_else(|| {
             CommandError::failed(format!("Unknown scoreboard objective '{name}'"))
         })?;
+        if objective.display_name == display {
+            return Ok(0);
+        }
         objective.display_name = display.clone();
     }
     resend_objective(ctx, &name)?;
-    feedback(
+    answer(
         ctx,
         "commands.scoreboard.objectives.modify.displayname",
         vec![name, display],
+        0,
     )
 }
 
@@ -839,13 +945,17 @@ fn set_objective_render_type(
         let objective = state.objectives.get_mut(&name).ok_or_else(|| {
             CommandError::failed(format!("Unknown scoreboard objective '{name}'"))
         })?;
+        if objective.render_type == render_type {
+            return Ok(0);
+        }
         objective.render_type = render_type;
     }
     resend_objective(ctx, &name)?;
-    feedback(
+    answer(
         ctx,
         "commands.scoreboard.objectives.modify.rendertype",
         vec![name],
+        0,
     )
 }
 
@@ -873,10 +983,11 @@ fn clear_display(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             objective: String::new(),
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.scoreboard.objectives.display.cleared",
         vec![name],
+        0,
     )
 }
 
@@ -903,10 +1014,11 @@ fn set_display(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             objective: objective.clone(),
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.scoreboard.objectives.display.set",
         vec![name, objective],
+        0,
     )
 }
 
@@ -942,7 +1054,7 @@ fn set_score(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let score = ctx.integer("score").unwrap_or(0);
     {
         let mut state = ctx.source().state.lock().unwrap();
-        require_objective(&state, &objective)?;
+        require_writable(&state, &objective)?;
         for target in &targets {
             state
                 .scores
@@ -952,29 +1064,28 @@ fn set_score(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     for target in &targets {
         send_score(ctx, target, &objective, score)?;
     }
-    if targets.len() == 1 {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.set.success.single",
-            vec![objective, targets[0].clone(), score.to_string()],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.set.success.multiple",
-            vec![objective, targets.len().to_string(), score.to_string()],
-        )
-    }
+    let tracker = Tracker::of(&targets, score);
+    let (shown, single) = tracker.non_zero();
+    feedback(
+        ctx,
+        if single {
+            "commands.scoreboard.players.set.success.single"
+        } else {
+            "commands.scoreboard.players.set.success.multiple"
+        },
+        vec![objective, shown, score.to_string()],
+    )?;
+    Ok(tracker.total())
 }
 
 fn add_score(ctx: &CommandContext<Source>, remove: bool) -> Result<i32, CommandError> {
     let targets = holders(ctx, "targets")?;
     let objective = objective_name(ctx);
     let amount = ctx.integer("score").unwrap_or(0);
-    let mut scored = Vec::new();
+    let mut tracker = Tracker::default();
     {
         let mut state = ctx.source().state.lock().unwrap();
-        require_objective(&state, &objective)?;
+        require_writable(&state, &objective)?;
         for target in &targets {
             let key = (target.clone(), objective.clone());
             let current = state.scores.get(&key).copied().unwrap_or(0);
@@ -984,41 +1095,35 @@ fn add_score(ctx: &CommandContext<Source>, remove: bool) -> Result<i32, CommandE
                 current.wrapping_add(amount)
             };
             state.scores.insert(key, value);
-            scored.push((target.clone(), value));
+            tracker.track(target, value);
         }
     }
-    for (target, value) in &scored {
+    for (target, value) in &tracker.values {
         send_score(ctx, target, &objective, *value)?;
     }
-    let key = if remove {
-        if scored.len() == 1 {
-            "commands.scoreboard.players.remove.success.single"
-        } else {
-            "commands.scoreboard.players.remove.success.multiple"
-        }
-    } else if scored.len() == 1 {
-        "commands.scoreboard.players.add.success.single"
-    } else {
-        "commands.scoreboard.players.add.success.multiple"
+    let (shown, single) = tracker.any();
+    let key = match (remove, single) {
+        (true, true) => "commands.scoreboard.players.remove.success.single",
+        (true, false) => "commands.scoreboard.players.remove.success.multiple",
+        (false, true) => "commands.scoreboard.players.add.success.single",
+        (false, false) => "commands.scoreboard.players.add.success.multiple",
     };
-    if scored.len() == 1 {
-        feedback(
-            ctx,
-            key,
-            vec![
-                amount.to_string(),
-                objective,
-                scored[0].0.clone(),
-                scored[0].1.to_string(),
-            ],
-        )
-    } else {
-        feedback(
-            ctx,
-            key,
-            vec![amount.to_string(), objective, scored.len().to_string()],
-        )
+    let mut args = vec![amount.to_string(), objective, shown];
+    if single {
+        args.push(tracker.total().to_string());
     }
+    feedback(ctx, key, args)?;
+    Ok(tracker.total())
+}
+
+/// `ScoreHolder.getFeedbackDisplayName`: a loaded entity is shown by its name.
+fn shown_holder(ctx: &CommandContext<Source>, holder: &str) -> String {
+    let state = ctx.source().state.lock().unwrap();
+    let entities = state.entities.lock().unwrap();
+    Uuid::parse_str(holder)
+        .ok()
+        .and_then(|uuid| entities.get(uuid))
+        .map_or_else(|| holder.to_owned(), |entity| entity.display_name())
 }
 
 fn get_score(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1037,14 +1142,18 @@ fn get_score(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             .copied()
     };
     match value {
-        Some(value) => feedback(
-            ctx,
-            "commands.scoreboard.players.get.success",
-            vec![target, value.to_string(), objective],
-        ),
-        None => Err(CommandError::failed(format!(
-            "Can't get value of {objective} for {target}; none is set"
-        ))),
+        Some(value) => {
+            feedback(
+                ctx,
+                "commands.scoreboard.players.get.success",
+                vec![target, value.to_string(), objective],
+            )?;
+            Ok(value)
+        }
+        None => Err(failure(
+            "commands.scoreboard.players.get.null",
+            vec![objective, shown_holder(ctx, &target)],
+        )),
     }
 }
 
@@ -1053,15 +1162,16 @@ fn list_all_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         let state = ctx.source().state.lock().unwrap();
         let mut names = BTreeSet::new();
         names.extend(state.scores.keys().map(|(holder, _)| holder.clone()));
-        names.into_iter().collect::<Vec<_>>()
+        java_order::open_map(names.into_iter().collect(), 0.5)
     };
     if names.is_empty() {
-        feedback(ctx, "commands.scoreboard.players.list.empty", Vec::new())
+        answer(ctx, "commands.scoreboard.players.list.empty", Vec::new(), 0)
     } else {
-        feedback(
+        answer(
             ctx,
             "commands.scoreboard.players.list.success",
             vec![names.len().to_string(), names.join(", ")],
+            names.len(),
         )
     }
 }
@@ -1082,16 +1192,18 @@ fn list_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             .collect::<Vec<_>>()
     };
     if scores.is_empty() {
-        return feedback(
+        return answer(
             ctx,
             "commands.scoreboard.players.list.entity.empty",
             vec![target],
+            0,
         );
     }
+    let count = scores.len();
     feedback(
         ctx,
         "commands.scoreboard.players.list.entity.success",
-        vec![target.clone(), scores.len().to_string()],
+        vec![target, count.to_string()],
     )?;
     for (objective, value) in scores {
         feedback(
@@ -1100,7 +1212,7 @@ fn list_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             vec![objective, value.to_string()],
         )?;
     }
-    Ok(1)
+    Ok(count as i32)
 }
 
 fn reset_all_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1121,19 +1233,18 @@ fn reset_all_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             }),
         )?;
     }
-    if targets.len() == 1 {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.reset.all.single",
-            vec![targets[0].clone()],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.reset.all.multiple",
-            vec![targets.len().to_string()],
-        )
-    }
+    let tracker = Tracker::of(&targets, 1);
+    let (shown, single) = tracker.non_zero();
+    answer(
+        ctx,
+        if single {
+            "commands.scoreboard.players.reset.all.single"
+        } else {
+            "commands.scoreboard.players.reset.all.multiple"
+        },
+        vec![shown],
+        targets.len(),
+    )
 }
 
 fn reset_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1156,19 +1267,18 @@ fn reset_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             }),
         )?;
     }
-    if targets.len() == 1 {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.reset.specific.single",
-            vec![objective, targets[0].clone()],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.reset.specific.multiple",
-            vec![objective, targets.len().to_string()],
-        )
-    }
+    let tracker = Tracker::of(&targets, 1);
+    let (shown, single) = tracker.non_zero();
+    answer(
+        ctx,
+        if single {
+            "commands.scoreboard.players.reset.specific.single"
+        } else {
+            "commands.scoreboard.players.reset.specific.multiple"
+        },
+        vec![objective, shown],
+        targets.len(),
+    )
 }
 
 /// `OperationArgument`: every operation except the swap.
@@ -1206,10 +1316,10 @@ fn operate(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let source_objective = ctx.string("sourceObjective").unwrap_or_default().to_owned();
     let operation = ctx.string("operation").unwrap_or_default().to_owned();
     let mut swapped = Vec::new();
-    let mut results = Vec::new();
+    let mut tracker = Tracker::default();
     {
         let mut state = ctx.source().state.lock().unwrap();
-        require_objective(&state, &target_objective)?;
+        require_writable(&state, &target_objective)?;
         require_objective(&state, &source_objective)?;
         for target in &targets {
             let key = (target.clone(), target_objective.clone());
@@ -1227,37 +1337,36 @@ fn operate(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
                         .insert(key.clone(), calculate(&operation, a, b)?);
                 }
             }
-            results.push((target.clone(), state.scores.get(&key).copied().unwrap_or(0)));
+            tracker.track(target, state.scores.get(&key).copied().unwrap_or(0));
         }
     }
     for (source, value) in &swapped {
         send_score(ctx, source, &source_objective, *value)?;
     }
-    for (target, value) in &results {
+    for (target, value) in &tracker.values {
         send_score(ctx, target, &target_objective, *value)?;
     }
-    if results.len() == 1 {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.operation.success.single",
-            vec![
-                target_objective,
-                results[0].0.clone(),
-                results[0].1.to_string(),
-            ],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.operation.success.multiple",
-            vec![target_objective, results.len().to_string()],
-        )
+    let (shown, single) = tracker.any();
+    let mut args = vec![target_objective, shown];
+    if single {
+        args.push(tracker.total().to_string());
     }
+    feedback(
+        ctx,
+        if single {
+            "commands.scoreboard.players.operation.success.single"
+        } else {
+            "commands.scoreboard.players.operation.success.multiple"
+        },
+        args,
+    )?;
+    Ok(tracker.total())
 }
 
 fn enable_trigger(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let targets = holders(ctx, "targets")?;
     let objective = objective_name(ctx);
+    let mut tracker = Tracker::default();
     {
         let mut state = ctx.source().state.lock().unwrap();
         let entry = require_objective(&state, &objective)?;
@@ -1268,25 +1377,36 @@ fn enable_trigger(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         }
         // `/trigger` only accepts scores a player primed for that objective.
         for target in &targets {
-            state
+            let primed = state
                 .trigger_enabled
                 .insert((objective.clone(), target.clone()));
+            // `getOrCreatePlayerScore`.
+            state
+                .scores
+                .entry((target.clone(), objective.clone()))
+                .or_insert(0);
+            if primed {
+                tracker.track(target, 1);
+            }
         }
     }
-    let objective = objective_name(ctx);
-    if targets.len() == 1 {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.enable.success.single",
-            vec![objective, targets[0].clone()],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.scoreboard.players.enable.success.multiple",
-            vec![objective, targets.len().to_string()],
-        )
+    if tracker.values.is_empty() {
+        return Err(failure(
+            "commands.scoreboard.players.enable.failed",
+            Vec::new(),
+        ));
     }
+    let (shown, single) = tracker.non_zero();
+    answer(
+        ctx,
+        if single {
+            "commands.scoreboard.players.enable.success.single"
+        } else {
+            "commands.scoreboard.players.enable.success.multiple"
+        },
+        vec![objective, shown],
+        tracker.values.len(),
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1399,7 +1519,7 @@ fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
     let name = component_text(ctx.string("name").unwrap_or_default());
     let uuid = Uuid::new_v4();
-    {
+    let count = {
         let mut state = ctx.source().state.lock().unwrap();
         if state.bossbars.contains_key(&id) {
             return Err(CommandError::failed(format!(
@@ -1420,7 +1540,8 @@ fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
                 players: BTreeSet::new(),
             },
         );
-    }
+        state.bossbars.len()
+    };
     packets(
         ctx,
         Vec::new(),
@@ -1435,42 +1556,48 @@ fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             },
         }),
     )?;
-    feedback(ctx, "commands.bossbar.create.success", vec![id])
+    answer(ctx, "commands.bossbar.create.success", vec![id], count)
 }
 
 fn remove_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let uuid = {
+    let (bar, count) = {
         let mut state = ctx.source().state.lock().unwrap();
-        state
+        let bar = state
             .bossbars
             .remove(&id)
-            .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?
-            .uuid
+            .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?;
+        (bar, state.bossbars.len())
     };
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::BossBar(BossBar {
-            uuid,
+            uuid: bar.uuid,
             action: BossBarAction::Remove,
         }),
     )?;
-    feedback(ctx, "commands.bossbar.remove.success", vec![id])
+    answer(
+        ctx,
+        "commands.bossbar.remove.success",
+        vec![bar.name],
+        count,
+    )
 }
 
 fn list_bossbars(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let names = {
         let state = ctx.source().state.lock().unwrap();
-        state.bossbars.keys().cloned().collect::<Vec<_>>()
+        java_order::identifier_map(state.bossbars.keys().cloned().collect())
     };
     if names.is_empty() {
-        feedback(ctx, "commands.bossbar.list.bars.none", Vec::new())
+        answer(ctx, "commands.bossbar.list.bars.none", Vec::new(), 0)
     } else {
-        feedback(
+        answer(
             ctx,
             "commands.bossbar.list.bars.some",
             vec![names.len().to_string(), names.join(", ")],
+            names.len(),
         )
     }
 }
@@ -1501,15 +1628,17 @@ fn get_bossbar(ctx: &CommandContext<Source>, kind: BossBarKind) -> Result<i32, C
     let id = bossbar_id(ctx);
     let bar = bossbar_state(ctx, &id)?;
     match kind {
-        BossBarKind::Max => feedback(
+        BossBarKind::Max => answer(
             ctx,
             "commands.bossbar.get.max",
             vec![id, bar.max.to_string()],
+            bar.max as usize,
         ),
-        BossBarKind::Value => feedback(
+        BossBarKind::Value => answer(
             ctx,
             "commands.bossbar.get.value",
             vec![id, bar.value.to_string()],
+            bar.value as usize,
         ),
         BossBarKind::Players => {
             let names = if bar.players.is_empty() {
@@ -1528,16 +1657,17 @@ fn get_bossbar(ctx: &CommandContext<Source>, kind: BossBarKind) -> Result<i32, C
                     .collect()
             };
             if names.is_empty() {
-                feedback(ctx, "commands.bossbar.get.players.none", vec![id])
+                answer(ctx, "commands.bossbar.get.players.none", vec![id], 0)
             } else {
-                feedback(
+                answer(
                     ctx,
                     "commands.bossbar.get.players.some",
                     vec![id, names.len().to_string(), names.join(", ")],
+                    names.len(),
                 )
             }
         }
-        BossBarKind::Visible => feedback(
+        BossBarKind::Visible => answer(
             ctx,
             if bar.visible {
                 "commands.bossbar.get.visible.visible"
@@ -1545,6 +1675,7 @@ fn get_bossbar(ctx: &CommandContext<Source>, kind: BossBarKind) -> Result<i32, C
                 "commands.bossbar.get.visible.hidden"
             },
             vec![id],
+            usize::from(bar.visible),
         ),
     }
 }
@@ -1576,7 +1707,7 @@ fn set_bossbar_color(ctx: &CommandContext<Source>, color: i32) -> Result<i32, Co
             },
         }),
     )?;
-    feedback(ctx, "commands.bossbar.set.color.success", vec![id])
+    answer(ctx, "commands.bossbar.set.color.success", vec![id], 0)
 }
 
 fn set_bossbar_style(ctx: &CommandContext<Source>, overlay: i32) -> Result<i32, CommandError> {
@@ -1606,7 +1737,7 @@ fn set_bossbar_style(ctx: &CommandContext<Source>, overlay: i32) -> Result<i32, 
             },
         }),
     )?;
-    feedback(ctx, "commands.bossbar.set.style.success", vec![id])
+    answer(ctx, "commands.bossbar.set.style.success", vec![id], 0)
 }
 
 fn set_bossbar_max(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1618,8 +1749,10 @@ fn set_bossbar_max(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             .bossbars
             .get_mut(&id)
             .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?;
+        if bar.max == max {
+            return Err(failure("commands.bossbar.set.max.unchanged", Vec::new()));
+        }
         bar.max = max;
-        bar.value = bar.value.min(max);
         bar.progress = (bar.value as f32 / max as f32).clamp(0.0, 1.0);
         (bar.uuid, bar.progress)
     };
@@ -1631,10 +1764,11 @@ fn set_bossbar_max(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             action: BossBarAction::UpdateProgress(progress),
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.bossbar.set.max.success",
         vec![id, max.to_string()],
+        max as usize,
     )
 }
 
@@ -1647,6 +1781,9 @@ fn set_bossbar_value(ctx: &CommandContext<Source>) -> Result<i32, CommandError> 
             .bossbars
             .get_mut(&id)
             .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?;
+        if bar.value == value {
+            return Err(failure("commands.bossbar.set.value.unchanged", Vec::new()));
+        }
         bar.value = value;
         bar.progress = (value as f32 / bar.max as f32).clamp(0.0, 1.0);
         (bar.uuid, bar.progress)
@@ -1659,10 +1796,11 @@ fn set_bossbar_value(ctx: &CommandContext<Source>) -> Result<i32, CommandError> 
             action: BossBarAction::UpdateProgress(progress),
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.bossbar.set.value.success",
         vec![id, value.to_string()],
+        value as usize,
     )
 }
 
@@ -1691,7 +1829,7 @@ fn set_bossbar_name(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             action: BossBarAction::UpdateName(PlainText(name)),
         }),
     )?;
-    feedback(ctx, "commands.bossbar.set.name.success", vec![id])
+    answer(ctx, "commands.bossbar.set.name.success", vec![id], 0)
 }
 
 fn clear_bossbar_players(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1784,7 +1922,7 @@ fn set_bossbar_visible(ctx: &CommandContext<Source>) -> Result<i32, CommandError
             action,
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         if visible {
             "commands.bossbar.set.visible.success.visible"
@@ -1792,6 +1930,7 @@ fn set_bossbar_visible(ctx: &CommandContext<Source>) -> Result<i32, CommandError
             "commands.bossbar.set.visible.success.hidden"
         },
         vec![id],
+        0,
     )
 }
 
@@ -1823,14 +1962,14 @@ fn tag_targets(ctx: &CommandContext<Source>) -> Result<Vec<EntityView>, CommandE
     super::commands_exec::resolve_in(ctx, "targets")
 }
 
-/// Adds or removes one tag on every target; returns how many changed.
+/// Adds or removes one tag on every target; returns the names of those that changed.
 fn change_tags(
     ctx: &CommandContext<Source>,
     targets: &[EntityView],
     name: &str,
     add: bool,
-) -> Result<usize, CommandError> {
-    let mut changed = 0;
+) -> Result<Vec<String>, CommandError> {
+    let mut changed = Vec::new();
     let mut entities = Vec::new();
     {
         let mut state = ctx.source().state.lock().unwrap();
@@ -1848,14 +1987,16 @@ fn change_tags(
                 } else {
                     player.tags.remove(name)
                 };
-                changed += usize::from(did);
+                if did {
+                    changed.push(target.name.clone());
+                }
             } else if state
                 .entities
                 .lock()
                 .unwrap()
                 .set_tag(target.uuid, name, add)
             {
-                changed += 1;
+                changed.push(target.name.clone());
                 entities.push((target.uuid, target.pos, target.dimension));
             }
         }
@@ -1879,14 +2020,15 @@ fn change_tags(
 fn add_tag(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let targets = tag_targets(ctx)?;
     let name = ctx.string("name").unwrap_or_default().to_owned();
-    if change_tags(ctx, &targets, &name, true)? == 0 {
+    let changed = change_tags(ctx, &targets, &name, true)?;
+    if changed.is_empty() {
         return Err(CommandError::failed(
             "Target either already has the tag or has too many tags",
         ));
     }
     tag_feedback(
         ctx,
-        &targets,
+        &changed,
         &name,
         "commands.tag.add.success.single",
         "commands.tag.add.success.multiple",
@@ -1896,12 +2038,13 @@ fn add_tag(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 fn remove_tag(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let targets = tag_targets(ctx)?;
     let name = ctx.string("name").unwrap_or_default().to_owned();
-    if change_tags(ctx, &targets, &name, false)? == 0 {
+    let changed = change_tags(ctx, &targets, &name, false)?;
+    if changed.is_empty() {
         return Err(CommandError::failed("Target does not have this tag"));
     }
     tag_feedback(
         ctx,
-        &targets,
+        &changed,
         &name,
         "commands.tag.remove.success.single",
         "commands.tag.remove.success.multiple",
@@ -1910,64 +2053,59 @@ fn remove_tag(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 
 fn tag_feedback(
     ctx: &CommandContext<Source>,
-    targets: &[EntityView],
+    changed: &[String],
     name: &str,
     single: &'static str,
     multiple: &'static str,
 ) -> Result<i32, CommandError> {
-    match targets {
-        [target] => feedback(ctx, single, vec![name.to_owned(), target.name.clone()]),
-        _ => feedback(
-            ctx,
-            multiple,
-            vec![name.to_owned(), targets.len().to_string()],
-        ),
-    }
+    let (key, shown) = match changed {
+        [target] => (single, target.clone()),
+        _ => (multiple, changed.len().to_string()),
+    };
+    answer(ctx, key, vec![name.to_owned(), shown], changed.len())
 }
 
 fn list_tags(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let targets = tag_targets(ctx)?;
-    let tags = {
+    let (tags, tagged) = {
         let state = ctx.source().state.lock().unwrap();
         let entities = state.entities.lock().unwrap();
         let mut tags = BTreeSet::new();
+        // Only entities with tags count (`ElementType.NON_ZERO`).
+        let mut tagged = Vec::new();
         for target in &targets {
-            if let Some(player) = state.players.iter().find(|p| p.uuid == target.uuid) {
-                tags.extend(player.tags.iter().cloned());
-            } else if let Some(entity) = entities.get(target.uuid) {
-                tags.extend(entity.tags.iter().cloned());
+            let found = match state.players.iter().find(|p| p.uuid == target.uuid) {
+                Some(player) => Some(&player.tags),
+                None => entities.get(target.uuid).map(|entity| &entity.tags),
+            };
+            if let Some(found) = found.filter(|found| !found.is_empty()) {
+                tags.extend(found.iter().cloned());
+                tagged.push(target.name.clone());
             }
         }
-        tags.into_iter().collect::<Vec<_>>()
+        (java_order::string_set(tags.into_iter().collect()), tagged)
     };
-    if let [target] = targets.as_slice() {
-        let target = target.name.clone();
-        if tags.is_empty() {
-            feedback(ctx, "commands.tag.list.single.empty", vec![target])
-        } else {
-            feedback(
-                ctx,
-                "commands.tag.list.single.success",
-                vec![target, tags.len().to_string(), tags.join(", ")],
-            )
-        }
-    } else if tags.is_empty() {
-        feedback(
+    if tags.is_empty() {
+        return answer(
             ctx,
             "commands.tag.list.multiple.empty",
-            vec![targets.len().to_string()],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.tag.list.multiple.success",
-            vec![
-                targets.len().to_string(),
-                tags.len().to_string(),
-                tags.join(", "),
-            ],
-        )
+            vec!["0".to_owned()],
+            0,
+        );
     }
+    let (key, shown) = match tagged.as_slice() {
+        [target] => ("commands.tag.list.single.success", target.clone()),
+        _ => (
+            "commands.tag.list.multiple.success",
+            tagged.len().to_string(),
+        ),
+    };
+    answer(
+        ctx,
+        key,
+        vec![shown, tags.len().to_string(), tags.join(", ")],
+        tags.len(),
+    )
 }
 // ---------------------------------------------------------------------------------------------
 // /team
@@ -2131,6 +2269,18 @@ fn rule_id(value: &str) -> i32 {
     }
 }
 
+/// `Team.Visibility.getDisplayName` and `Team.CollisionRule.getDisplayName`.
+fn rule_name(value: &str) -> &'static str {
+    match value {
+        "never" => "Never",
+        "hideForOtherTeams" => "Hide for other teams",
+        "hideForOwnTeam" => "Hide for own team",
+        "pushOtherTeams" => "Push other teams",
+        "pushOwnTeam" => "Push own team",
+        _ => "Always",
+    }
+}
+
 pub(super) fn team_params(team: &TeamState) -> TeamParams {
     TeamParams {
         display_name: PlainText(team.display_name.clone()),
@@ -2168,61 +2318,58 @@ fn add_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         .string("displayName")
         .map(component_text)
         .unwrap_or_else(|| name.clone());
-    let team = {
+    let (team, count) = {
         let mut state = ctx.source().state.lock().unwrap();
         if state.teams.contains_key(&name) {
             return Err(CommandError::failed("A team already exists by that name"));
         }
         let team = TeamState {
             display_name: display,
-            color: 15,
+            color: -1,
             prefix: String::new(),
             suffix: String::new(),
             friendly_fire: true,
-            see_friendly_invisibles: false,
+            see_friendly_invisibles: true,
             nametag_visibility: "always".into(),
             collision_rule: "always".into(),
             death_message_visibility: "always".into(),
             members: BTreeSet::new(),
         };
         state.teams.insert(name.clone(), team.clone());
-        team
+        (team, state.teams.len())
     };
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::PlayerTeam(team_add_packet(&name, &team)),
     )?;
-    feedback(ctx, "commands.team.add.success", vec![name])
+    answer(ctx, "commands.team.add.success", vec![name], count)
 }
 
 fn remove_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = team_name(ctx);
-    {
+    let (display, count) = {
         let mut state = ctx.source().state.lock().unwrap();
         let team = state
             .teams
             .remove(&name)
             .ok_or_else(|| CommandError::failed(format!("Unknown team '{name}'")))?;
-        for member in &team.members {
-            if let Some(player) = state
-                .players
-                .iter_mut()
-                .find(|player| player.uuid == *member)
-            {
+        for player in &mut state.players {
+            if team.members.contains(&player.name) {
                 player.team = None;
             }
         }
-    }
+        (team.display_name, state.teams.len())
+    };
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::PlayerTeam(PlayerTeam {
-            name: name.clone(),
+            name,
             action: TeamAction::Remove,
         }),
     )?;
-    feedback(ctx, "commands.team.remove.success", vec![name])
+    answer(ctx, "commands.team.remove.success", vec![display], count)
 }
 
 fn empty_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -2239,200 +2386,165 @@ fn empty_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             ));
         }
         let members = std::mem::take(&mut team.members);
-        for member in &members {
-            if let Some(player) = state
-                .players
-                .iter_mut()
-                .find(|player| player.uuid == *member)
-            {
+        for player in &mut state.players {
+            if members.contains(&player.name) {
                 player.team = None;
             }
         }
         members
     };
-    let names = member_names(ctx, &members);
+    let count = members.len();
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::PlayerTeam(PlayerTeam {
             name: name.clone(),
-            action: TeamAction::Leave(names),
+            action: TeamAction::Leave(members.into_iter().collect()),
         }),
     )?;
-    feedback(
+    answer(
         ctx,
         "commands.team.empty.success",
-        vec![members.len().to_string(), name],
+        vec![count.to_string(), name],
+        count,
     )
 }
 
-fn member_names(ctx: &CommandContext<Source>, members: &BTreeSet<Uuid>) -> Vec<String> {
-    let state = ctx.source().state.lock().unwrap();
-    members
-        .iter()
-        .map(|uuid| {
-            state
-                .players
-                .iter()
-                .find(|player| player.uuid == *uuid)
-                .map(|player| player.name.clone())
-                .unwrap_or_else(|| uuid.to_string())
-        })
-        .collect()
-}
-
-fn member_uuids(ctx: &CommandContext<Source>) -> Result<Vec<(Uuid, String)>, CommandError> {
-    let names = if ctx.argument("members").is_some() {
-        holders(ctx, "members")?
-    } else {
-        vec![
-            ctx.source()
-                .name
-                .clone()
-                .ok_or_else(super::commands::player_only)?,
-        ]
-    };
-    let state = ctx.source().state.lock().unwrap();
-    Ok(names
-        .into_iter()
-        .map(|name| {
-            let uuid = state
-                .players
-                .iter()
-                .find(|player| player.name.eq_ignore_ascii_case(&name))
-                .map(|player| player.uuid)
-                .or_else(|| Uuid::parse_str(&name).ok())
-                .unwrap_or_else(|| super::commands::offline_uuid(&name));
-            (uuid, name)
-        })
-        .collect())
+/// The scoreboard names a team command acts on; without any, whoever runs it.
+fn team_members(ctx: &CommandContext<Source>) -> Result<Vec<String>, CommandError> {
+    if ctx.argument("members").is_some() {
+        return holders(ctx, "members");
+    }
+    let source = ctx.source();
+    let myself = (source.uuid).ok_or_else(|| failure("permissions.requires.entity", Vec::new()))?;
+    let state = source.state.lock().unwrap();
+    let player = state.players.iter().find(|player| player.uuid == myself);
+    Ok(vec![player.map_or_else(
+        || myself.to_string(),
+        |player| player.name.clone(),
+    )])
 }
 
 fn join_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = team_name(ctx);
-    let members = member_uuids(ctx)?;
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        if !state.teams.contains_key(&name) {
-            return Err(CommandError::failed(format!("Unknown team '{name}'")));
-        }
-        for (uuid, _) in &members {
-            for other in state.teams.values_mut() {
-                other.members.remove(uuid);
-            }
-        }
-        if let Some(team) = state.teams.get_mut(&name) {
-            for (uuid, _) in &members {
-                team.members.insert(*uuid);
-            }
-        }
+    if !ctx.source().state.lock().unwrap().teams.contains_key(&name) {
+        return Err(failure("team.notFound", vec![name]));
     }
+    let members = team_members(ctx)?;
     {
         let mut state = ctx.source().state.lock().unwrap();
-        for (uuid, _) in &members {
-            if let Some(player) = state.players.iter_mut().find(|player| player.uuid == *uuid) {
+        for (other, team) in &mut state.teams {
+            team.members.retain(|member| !members.contains(member));
+            if *other == name {
+                team.members.extend(members.iter().cloned());
+            }
+        }
+        for player in &mut state.players {
+            if members.contains(&player.name) {
                 player.team = Some(name.clone());
             }
         }
     }
-    let names = members.iter().map(|(_, name)| name.clone()).collect();
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::PlayerTeam(PlayerTeam {
             name: name.clone(),
-            action: TeamAction::Join(names),
+            action: TeamAction::Join(members.clone()),
         }),
     )?;
-    if members.len() == 1 {
-        feedback(
-            ctx,
-            "commands.team.join.success.single",
-            vec![members[0].1.clone(), name],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.team.join.success.multiple",
-            vec![members.len().to_string(), name],
-        )
-    }
+    let (shown, single) = Tracker::of(&members, 1).non_zero();
+    answer(
+        ctx,
+        if single {
+            "commands.team.join.success.single"
+        } else {
+            "commands.team.join.success.multiple"
+        },
+        vec![shown, name],
+        members.len(),
+    )
 }
 
 fn leave_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let members = member_uuids(ctx)?;
-    let names = members
-        .iter()
-        .map(|(_, name)| name.clone())
-        .collect::<Vec<_>>();
+    let members = team_members(ctx)?;
+    // Clients drop a name from the team the packet names, so each team gets its own.
+    let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut tracker = Tracker::default();
     {
         let mut state = ctx.source().state.lock().unwrap();
-        for (uuid, _) in &members {
-            for team in state.teams.values_mut() {
-                team.members.remove(uuid);
+        for member in &members {
+            let team = (state.teams.iter_mut())
+                .find_map(|(name, team)| team.members.remove(member).then(|| name.clone()));
+            tracker.track(member, i32::from(team.is_some()));
+            if let Some(team) = team {
+                left.entry(team).or_default().push(member.clone());
             }
-            if let Some(player) = state.players.iter_mut().find(|player| player.uuid == *uuid) {
+        }
+        for player in &mut state.players {
+            if members.contains(&player.name) {
                 player.team = None;
             }
         }
     }
-    packets(
-        ctx,
-        Vec::new(),
-        PlayerPacket::PlayerTeam(PlayerTeam {
-            name: String::new(),
-            action: TeamAction::Leave(names.clone()),
-        }),
-    )?;
-    if names.len() == 1 {
-        feedback(
+    for (name, members) in left {
+        packets(
             ctx,
-            "commands.team.leave.success.single",
-            vec![names[0].clone()],
-        )
-    } else {
-        feedback(
-            ctx,
-            "commands.team.leave.success.multiple",
-            vec![names.len().to_string()],
-        )
+            Vec::new(),
+            PlayerPacket::PlayerTeam(PlayerTeam {
+                name,
+                action: TeamAction::Leave(members),
+            }),
+        )?;
     }
+    let (shown, single) = tracker.non_zero();
+    feedback(
+        ctx,
+        if single {
+            "commands.team.leave.success.single"
+        } else {
+            "commands.team.leave.success.multiple"
+        },
+        vec![shown],
+    )?;
+    Ok(tracker.total())
 }
 
 fn list_teams(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let names = {
         let state = ctx.source().state.lock().unwrap();
-        state.teams.keys().cloned().collect::<Vec<_>>()
+        java_order::open_map(state.teams.keys().cloned().collect(), 0.75)
     };
     if names.is_empty() {
-        feedback(ctx, "commands.team.list.teams.empty", Vec::new())
+        answer(ctx, "commands.team.list.teams.empty", Vec::new(), 0)
     } else {
-        feedback(
+        answer(
             ctx,
             "commands.team.list.teams.success",
             vec![names.len().to_string(), names.join(", ")],
+            names.len(),
         )
     }
 }
 
 fn list_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = team_name(ctx);
-    let members = {
+    let names = {
         let state = ctx.source().state.lock().unwrap();
         let team = state
             .teams
             .get(&name)
             .ok_or_else(|| CommandError::failed(format!("Unknown team '{name}'")))?;
-        team.members.clone()
+        java_order::string_set(team.members.iter().cloned().collect())
     };
-    let names = member_names(ctx, &members);
     if names.is_empty() {
-        feedback(ctx, "commands.team.list.members.empty", vec![name])
+        answer(ctx, "commands.team.list.members.empty", vec![name], 0)
     } else {
-        feedback(
+        answer(
             ctx,
             "commands.team.list.members.success",
             vec![name, names.len().to_string(), names.join(", ")],
+            names.len(),
         )
     }
 }
@@ -2490,6 +2602,9 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
             }
             TeamModify::DisplayName => {
                 let display = component_text(ctx.string("displayName").unwrap_or_default());
+                if team.display_name == display {
+                    return Err(failure("commands.team.option.name.unchanged", Vec::new()));
+                }
                 team.display_name = display;
                 args = vec![name.clone()];
             }
@@ -2498,6 +2613,14 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
                     .argument("allowed")
                     .and_then(ArgumentValue::as_bool)
                     .unwrap_or(true);
+                if team.friendly_fire == allowed {
+                    let key = if allowed {
+                        "commands.team.option.friendlyfire.alreadyEnabled"
+                    } else {
+                        "commands.team.option.friendlyfire.alreadyDisabled"
+                    };
+                    return Err(failure(key, Vec::new()));
+                }
                 team.friendly_fire = allowed;
                 args = vec![name.clone()];
             }
@@ -2514,20 +2637,46 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
                     .argument("allowed")
                     .and_then(ArgumentValue::as_bool)
                     .unwrap_or(true);
+                if team.see_friendly_invisibles == allowed {
+                    let key = if allowed {
+                        "commands.team.option.seeFriendlyInvisibles.alreadyEnabled"
+                    } else {
+                        "commands.team.option.seeFriendlyInvisibles.alreadyDisabled"
+                    };
+                    return Err(failure(key, Vec::new()));
+                }
                 team.see_friendly_invisibles = allowed;
                 args = vec![name.clone()];
             }
             TeamModify::NametagVisibility(value) => {
+                if team.nametag_visibility == value {
+                    return Err(failure(
+                        "commands.team.option.nametagVisibility.unchanged",
+                        Vec::new(),
+                    ));
+                }
                 team.nametag_visibility = value.to_owned();
-                args = vec![name.clone(), value.to_owned()];
+                args = vec![name.clone(), rule_name(value).to_owned()];
             }
             TeamModify::CollisionRule(value) => {
+                if team.collision_rule == value {
+                    return Err(failure(
+                        "commands.team.option.collisionRule.unchanged",
+                        Vec::new(),
+                    ));
+                }
                 team.collision_rule = value.to_owned();
-                args = vec![name.clone(), value.to_owned()];
+                args = vec![name.clone(), rule_name(value).to_owned()];
             }
             TeamModify::DeathMessageVisibility(value) => {
+                if team.death_message_visibility == value {
+                    return Err(failure(
+                        "commands.team.option.deathMessageVisibility.unchanged",
+                        Vec::new(),
+                    ));
+                }
                 team.death_message_visibility = value.to_owned();
-                args = vec![name.clone(), value.to_owned()];
+                args = vec![name.clone(), rule_name(value).to_owned()];
             }
         }
         team.clone()
@@ -2547,7 +2696,9 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
         Vec::new(),
         PlayerPacket::PlayerTeam(team_packet(&name, &team)),
     )?;
-    feedback(ctx, key, args)
+    // Only the prefix and suffix count as a success with a value.
+    let result = matches!(option, TeamModify::Prefix | TeamModify::Suffix);
+    answer(ctx, key, args, usize::from(result))
 }
 
 #[cfg(test)]
@@ -2825,6 +2976,80 @@ mod tests {
         assert!(error.to_string().contains("Unknown team"));
     }
 
+    /// What `/execute store result` reads and what is said, as a vanilla 26.3 server has them.
+    #[test]
+    fn results_and_answers_match_vanilla() {
+        let tree = super::super::commands::dispatcher();
+        let (source, mut received) = source(2);
+        for (command, result, said) in [
+            (
+                "scoreboard objectives add hp health \"Life\"",
+                1,
+                "Created new objective [Life]",
+            ),
+            (
+                "scoreboard objectives add n dummy",
+                2,
+                "Created new objective [n]",
+            ),
+            ("scoreboard objectives modify n displayname \"n\"", 0, ""),
+            ("scoreboard players set a n 7", 7, "Set [n] for a to 7"),
+            (
+                "scoreboard players set b n 0",
+                0,
+                "Set [n] for 0 entities to 0",
+            ),
+            (
+                "scoreboard players add * n 2",
+                11,
+                "Added 2 to [n] for 2 entities",
+            ),
+            ("scoreboard players get b n", 2, "b has 2 [n]"),
+            ("scoreboard players reset a", 1, "Reset all scores for a"),
+            ("scoreboard objectives remove n", 1, "Removed objective [n]"),
+            ("team add red \"Reds\"", 1, "Created team [Reds]"),
+            ("team join red abc", 1, "Added abc to team [Reds]"),
+            ("team list red", 1, "Team [Reds] has 1 member(s): abc"),
+            ("team leave abc", 1, "Removed abc from any team"),
+            ("team leave abc", 0, "Removed 0 members from any team"),
+            (
+                "team modify red collisionRule never",
+                0,
+                "Collision rule for team [Reds] is now \"Never\"",
+            ),
+            ("team remove red", 0, "Removed team [Reds]"),
+            ("bossbar add a \"A\"", 1, "Created custom bossbar [A]"),
+            (
+                "bossbar set a max 50",
+                50,
+                "Custom bossbar [A] has changed maximum to 50",
+            ),
+            ("bossbar remove a", 0, "Removed custom bossbar [A]"),
+        ] {
+            assert_eq!(
+                tree.execute(command, source.clone()).unwrap(),
+                result,
+                "{command}"
+            );
+            let actions: Vec<_> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+            assert_eq!(feedback_text(&actions).concat(), said, "{command}");
+        }
+        for (command, error) in [
+            (
+                "scoreboard players set a hp 1",
+                "Scoreboard objective 'hp' is read-only",
+            ),
+            (
+                "scoreboard players get a hp",
+                "Can't get value of hp for a; none is set",
+            ),
+            ("team join nope a", "Unknown team 'nope'"),
+        ] {
+            let said = tree.execute(command, source.clone()).unwrap_err();
+            assert_eq!(said.to_string(), error, "{command}");
+        }
+    }
+
     #[test]
     fn team_options_accept_every_value_and_join_defaults_to_self() {
         let tree = super::super::commands::dispatcher();
@@ -2833,10 +3058,10 @@ mod tests {
         // Regression: the 2nd..4th value of each option used to be nested under the first
         // literal (`nametagVisibility always never`), so `... never` did not parse.
         for input in [
-            "team modify red nametagVisibility always",
             "team modify red nametagVisibility hideForOtherTeams",
             "team modify red nametagVisibility hideForOwnTeam",
             "team modify red nametagVisibility never",
+            "team modify red nametagVisibility always",
             "team modify red deathMessageVisibility never",
             "team modify red deathMessageVisibility hideForOwnTeam",
             "team modify red collisionRule never",

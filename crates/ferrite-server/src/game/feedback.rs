@@ -7,6 +7,41 @@
 /// The vanilla `en_us` format string for a key.
 fn template(key: &str) -> Option<&'static str> {
     Some(match key {
+        "arguments.objective.readonly" => "Scoreboard objective '%s' is read-only",
+        "team.notFound" => "Unknown team '%s'",
+        "commands.scoreboard.players.get.null" => "Can't get value of %s for %s; none is set",
+        "commands.scoreboard.players.enable.failed" => {
+            "Nothing changed. That trigger is already enabled"
+        }
+        "commands.team.option.name.unchanged" => "Nothing changed. That team already has that name",
+        "commands.team.option.friendlyfire.alreadyEnabled" => {
+            "Nothing changed. Friendly fire is already enabled for that team"
+        }
+        "commands.team.option.friendlyfire.alreadyDisabled" => {
+            "Nothing changed. Friendly fire is already disabled for that team"
+        }
+        "commands.team.option.seeFriendlyInvisibles.alreadyEnabled" => {
+            "Nothing changed. That team can already see invisible teammates"
+        }
+        "commands.team.option.seeFriendlyInvisibles.alreadyDisabled" => {
+            "Nothing changed. That team already can't see invisible teammates"
+        }
+        "commands.team.option.nametagVisibility.unchanged" => {
+            "Nothing changed. Nametag visibility is already that value"
+        }
+        "commands.team.option.collisionRule.unchanged" => {
+            "Nothing changed. Collision rule is already that value"
+        }
+        "commands.team.option.deathMessageVisibility.unchanged" => {
+            "Nothing changed. Death message visibility is already that value"
+        }
+        "commands.bossbar.set.max.unchanged" => {
+            "Nothing changed. That's already the maximum of this bossbar"
+        }
+        "commands.bossbar.set.value.unchanged" => {
+            "Nothing changed. That's already the value of this bossbar"
+        }
+        "permissions.requires.entity" => "An entity is required to run this command here",
         "commands.gamerule.not_set" => "Game rule %s is already set to %s",
         "commands.data.get.invalid" => "Can't get %s; only numeric tags are allowed",
         "commands.data.modify.expected_list" => "Expected a list: got %s",

@@ -195,7 +195,7 @@ fn may_take(name: &str, slot: usize, stack: &ItemStack) -> bool {
 }
 
 /// `Container.canPlaceItem` of the containers that are picky about their slots.
-fn may_place(name: &str, slot: usize, stack: &ItemStack, current: &ItemStack) -> bool {
+pub(super) fn may_place(name: &str, slot: usize, stack: &ItemStack, current: &ItemStack) -> bool {
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     match (short, slot) {
         ("furnace" | "blast_furnace" | "smoker", 1) => {

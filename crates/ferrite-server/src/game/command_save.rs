@@ -169,7 +169,7 @@ pub(super) fn to_nbt(state: &GameState) -> Compound {
         c.insert("nametag".into(), string(&team.nametag_visibility));
         c.insert("collision".into(), string(&team.collision_rule));
         c.insert("death".into(), string(&team.death_message_visibility));
-        c.insert("members".into(), uuids(&team.members));
+        c.insert("members".into(), strings(&team.members));
         c
     });
     root.insert("teams".into(), compounds(teams.collect()));
@@ -346,7 +346,7 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
                 nametag_visibility: word("nametag", "always"),
                 collision_rule: word("collision", "always"),
                 death_message_visibility: word("death", "always"),
-                members: ids(c, "members"),
+                members: names(c, "members").into_iter().collect(),
             },
         );
     }
@@ -536,17 +536,11 @@ pub(super) fn join_packets(state: &GameState, joiner: Uuid) -> Vec<Outbound> {
         }));
     }
     for (name, team) in &state.teams {
-        let players = state
-            .players
-            .iter()
-            .filter(|player| team.members.contains(&player.uuid))
-            .map(|player| player.name.clone())
-            .collect();
         out.push(packet(&PlayerTeam {
             name: name.clone(),
             action: TeamAction::Add {
                 params: super::commands_meta::team_params(team),
-                players,
+                players: team.members.iter().cloned().collect(),
             },
         }));
     }
@@ -611,7 +605,7 @@ mod tests {
                 nametag_visibility: "never".into(),
                 collision_rule: "pushOwnTeam".into(),
                 death_message_visibility: "always".into(),
-                members: [alice].into(),
+                members: ["Alice".to_owned()].into(),
             },
         );
         state.bossbars.insert(

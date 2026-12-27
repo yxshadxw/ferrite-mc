@@ -142,7 +142,8 @@ pub struct TeamState {
     pub nametag_visibility: String,
     pub collision_rule: String,
     pub death_message_visibility: String,
-    pub members: BTreeSet<Uuid>,
+    /// Scoreboard names: a player's name, any other entity's UUID, or any name at all.
+    pub members: BTreeSet<String>,
 }
 
 /// World border state shared by `/worldborder` and the packets its subcommands send.
@@ -306,20 +307,26 @@ impl GameState {
         max_players: i32,
     ) {
         self.leave(uuid);
+        // Saves made before teams held names list a player's UUID.
+        for team in self.teams.values_mut() {
+            if team.members.remove(&uuid.to_string()) {
+                team.members.insert(name.clone());
+            }
+        }
         self.next_session = self.next_session.max(session.saturating_add(1));
         self.players.push(PlayerEntry {
             uuid,
             session,
+            team: self
+                .teams
+                .iter()
+                .find(|(_, team)| team.members.contains(&name))
+                .map(|(name, _)| name.clone()),
             name,
             game_mode,
             spawn: None,
             effects: BTreeMap::new(),
             tags: self.more.player_tags.remove(&uuid).unwrap_or_default(),
-            team: self
-                .teams
-                .iter()
-                .find(|(_, team)| team.members.contains(&uuid))
-                .map(|(name, _)| name.clone()),
             pos: [0.0, 64.0, 0.0],
             yaw: 0.0,
             pitch: 0.0,
@@ -925,47 +932,21 @@ pub enum SlotMode {
     Fill,
     /// Like replace, but slots past the end of the list are cleared.
     Override,
-    /// Adds stacks to a container, merging with what is there (`/loot insert`).
-    Insert,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum SlotTarget {
+/// Whose slots a command reads or writes.
+pub(super) enum SlotTarget {
     Block([i32; 3]),
-    Entities(EntityTarget),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum SlotSource {
-    Stacks(Vec<ferrite_item::ItemStack>),
-    /// Rolled loot for `/loot insert|replace`, answered with vanilla's `commands.drop.*`
-    /// messages. `count` is the `<count>` argument of `replace` (vanilla defaults it to the
-    /// number of stacks).
-    Loot {
-        stacks: Vec<ferrite_item::ItemStack>,
-        table: Option<String>,
-        count: Option<i32>,
-    },
-    FromBlock {
-        pos: [i32; 3],
-        slots: String,
-        modifier: Option<std::sync::Arc<super::item_modifier::ItemModifier>>,
-    },
-    FromEntity {
-        target: EntityTarget,
-        slots: String,
-        modifier: Option<std::sync::Arc<super::item_modifier::ItemModifier>>,
-    },
+    Entities(Vec<super::commands_exec::EntityView>),
 }
 
 /// A command's effect, applied by the game loop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
-    /// `/item modify`: runs a data-pack item modifier over the stacks in the target's slots.
-    ModifySlots {
-        target: SlotTarget,
-        slots: String,
-        modifier: std::sync::Arc<super::item_modifier::ItemModifier>,
+    /// Puts stacks into a player's slots, numbered as `entity_slots::player_slot` does.
+    PlayerSlots {
+        uuid: Uuid,
+        writes: Vec<(i16, ferrite_item::ItemStack)>,
     },
     /// `/spreadplayers`: scatter the targets (players and other entities) around a point.
     Spread {
@@ -1044,27 +1025,16 @@ pub enum Action {
         dimension: super::Dimension,
         chunks: Vec<(i32, i32)>,
     },
-    /// `/item` and `/loot ... insert|replace`: writes stacks into container or inventory slots.
-    Slots {
-        mode: SlotMode,
-        target: SlotTarget,
-        /// Comma separated slot names (`container.*`, `hotbar.3`, ...).
-        slots: String,
-        source: SlotSource,
-    },
-    /// `/loot spawn`: drops the stacks as item entities. `table` is the loot table named in the
-    /// success message (`kill` and `mine` name theirs).
+    /// `/loot spawn`: drops the stacks as item entities.
     DropItems {
         pos: [f64; 3],
+        dimension: super::Dimension,
         stacks: Vec<ferrite_item::ItemStack>,
-        table: Option<String>,
     },
-    /// `/loot give`: hands the stacks to the players (the overflow drops at their feet) and
-    /// answers with vanilla's loot message instead of `/give`'s.
+    /// `/loot give`: hands a player stacks that fit their inventory.
     LootGive {
-        targets: Vec<Uuid>,
+        target: Uuid,
         stacks: Vec<ferrite_item::ItemStack>,
-        table: Option<String>,
     },
     /// `/ride <target> mount <vehicle>` or `dismount` (`vehicle` is `None`).
     Ride {
@@ -3276,45 +3246,65 @@ mod tests {
         (dir, Arc::new(Mutex::new(game)))
     }
 
+    /// A player with one stone in the first hotbar slot.
+    fn holder(state: &Arc<Mutex<GameState>>) -> Uuid {
+        let player = Uuid::from_u128(77);
+        let mut state = state.lock().unwrap();
+        state.join(player, "Alice".into(), 0, 20);
+        let stone = ferrite_item::ItemStack::from_name("minecraft:stone").unwrap();
+        (state.entities.lock().unwrap()).set_player_slots(player, vec![(0, stone)]);
+        player
+    }
+
     #[test]
     fn item_modify_runs_datapack_and_inline_modifiers_and_rejects_the_rest() {
         let (dir, state) = modifier_world();
+        let player = holder(&state);
         let run = |line: &str, permission: u8| {
-            run_with_state(line, permission, state.clone(), None, None)
+            run_with_state(line, permission, state.clone(), Some(player), Some("Alice"))
         };
-        // A data-pack modifier (also one in a sub-folder) and inline JSON all produce the action.
-        for line in [
-            "item modify entity @s hotbar.0 test:five",
-            "item modify block 0 64 0 container.0 test:nested/fancy",
-            "item modify entity @s hotbar.0 test:enchanted",
-            r#"item modify entity @s weapon.mainhand {"function":"set_count","count":3}"#,
-        ] {
+        let writes = |line: &str| {
             let (result, actions) = run(line, 2);
-            assert!(result.is_ok(), "{line}: {result:?}");
-            assert!(
-                matches!(actions.first(), Some(Action::ModifySlots { .. })),
-                "{line}: {actions:?}"
-            );
-        }
-        // from-forms carry the modifier on the source.
-        let (result, actions) = run(
-            "item replace entity @s hotbar.1 from block 0 64 0 container.0 test:five",
-            2,
+            match actions.as_slice() {
+                [Action::PlayerSlots { writes, .. }, Action::Feedback(_)] => {
+                    assert_eq!(result.unwrap(), writes.len() as i32, "{line}");
+                    writes.clone()
+                }
+                _ => panic!("{line}: {result:?} {actions:?}"),
+            }
+        };
+        // Data-pack modifiers (also one in a sub-folder) and inline JSON all run.
+        assert_eq!(
+            writes("item modify entity @s hotbar.0 test:five")[0]
+                .1
+                .count,
+            5
         );
-        assert!(result.is_ok(), "{result:?}");
-        assert!(
-            matches!(
-                actions.first(),
-                Some(Action::Slots {
-                    source: SlotSource::FromBlock {
-                        modifier: Some(_),
-                        ..
-                    },
-                    ..
-                })
+        let fancy = writes("item modify entity @s hotbar.0 test:nested/fancy");
+        assert_eq!(stack_name(&fancy[0].1), "Fancy");
+        assert_eq!(fancy[0].1.count, 2);
+        writes("item modify entity @s hotbar.0 test:enchanted");
+        let inline = r#"item modify entity @s hotbar.0 {"function":"set_count","count":3}"#;
+        assert_eq!(writes(inline)[0].1.count, 3);
+        let snbt = "item modify entity @s hotbar.0 {type:set_count,count:1,add:true}";
+        assert_eq!(writes(snbt)[0].1.count, 4);
+        // from-forms change the copy.
+        let copy = writes("item replace entity @s hotbar.1 from entity @s hotbar.0 test:five");
+        assert_eq!((copy[0].0, copy[0].1.count), (1, 5));
+        // Nothing to modify in an empty slot, and no container at an unloaded block.
+        for (line, needle) in [
+            (
+                "item modify entity @s hotbar.8 test:five",
+                "The target does not have slot hotbar.8",
             ),
-            "{actions:?}"
-        );
+            (
+                "item modify block 0 64 0 container.0 test:five",
+                "not loaded",
+            ),
+        ] {
+            let error = run(line, 2).0.unwrap_err().to_string();
+            assert!(error.contains(needle), "{error}");
+        }
         // Unknown id, unsupported function and invalid inline JSON fail with a reason; nothing runs.
         for (line, needle) in [
             (
@@ -3472,7 +3462,11 @@ mod tests {
     #[test]
     fn loot_rolls_tables_for_every_destination() {
         denied("loot give @s loot minecraft:blocks/stone");
-        // No player `@s` for the test source: the table is rolled and checked first.
+        let state = Arc::new(Mutex::new(GameState::default()));
+        let player = holder(&state);
+        let run = |line: &str, permission: u8| {
+            run_with_state(line, permission, state.clone(), Some(player), Some("Alice"))
+        };
         let error = run("loot give @s loot minecraft:nope/none", 2)
             .0
             .unwrap_err()
@@ -3494,6 +3488,11 @@ mod tests {
     #[test]
     fn item_commands_emit_slot_actions() {
         denied("item replace entity @s hotbar.0 with minecraft:stone");
+        let state = Arc::new(Mutex::new(GameState::default()));
+        let player = holder(&state);
+        let run = |line: &str, permission: u8| {
+            run_with_state(line, permission, state.clone(), Some(player), Some("Alice"))
+        };
         let error = run("item replace entity @s hotbar.0 with minecraft:nope", 2)
             .0
             .unwrap_err()
@@ -3504,27 +3503,38 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Unknown ID"), "{error}");
-        for (line, mode) in [
-            (
-                "item replace block 0 64 0 container.0 with minecraft:stone",
-                SlotMode::Replace,
-            ),
+        for (line, slots, answer) in [
             (
                 "item fill entity @s hotbar.* with minecraft:stone 3",
-                SlotMode::Fill,
+                9,
+                "commands.item.entity.replace.success.single.known_item",
             ),
             (
                 "item override entity @s hotbar.* from entity @s hotbar.1",
-                SlotMode::Override,
+                9,
+                "commands.item.entity.replace.success.single",
+            ),
+            (
+                "item replace entity @s hotbar.* with minecraft:dirt",
+                1,
+                "commands.item.entity.replace.success.single.known_item",
             ),
         ] {
             let (result, actions) = run(line, 2);
-            assert!(result.is_ok(), "{line}: {result:?}");
+            assert_eq!(result.unwrap(), slots, "{line}");
+            assert_eq!(feedback_key(&actions), Some(answer), "{line}");
             assert!(
-                matches!(actions.first(), Some(Action::Slots { mode: m, .. }) if *m == mode),
+                matches!(&actions[0], Action::PlayerSlots { writes, .. } if writes.len() as i32 == slots),
                 "{line}: {actions:?}"
             );
         }
+        // A slot that refuses the item is a real failure.
+        let (result, actions) = run("item replace entity @s armor.feet with minecraft:stone", 2);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "No targets accepted item 1 minecraft:stone into specified slots"
+        );
+        assert!(actions.is_empty());
         let (result, _) = run("item replace entity @s hotbar.0 with minecraft:stone 99", 2);
         assert!(
             result
@@ -3536,18 +3546,20 @@ mod tests {
 
     #[test]
     fn item_commands_keep_component_patches() {
-        let (result, actions) = run(
+        let state = Arc::new(Mutex::new(GameState::default()));
+        let player = holder(&state);
+        let (result, actions) = run_with_state(
             "item replace entity @s hotbar.0 with minecraft:potion[potion_contents={potion:\"minecraft:swiftness\"}]",
             2,
+            state,
+            Some(player),
+            Some("Alice"),
         );
         assert!(result.is_ok(), "{result:?}");
-        let Some(Action::Slots {
-            source: SlotSource::Stacks(stacks),
-            ..
-        }) = actions.first()
-        else {
+        let Some(Action::PlayerSlots { writes, .. }) = actions.first() else {
             panic!("expected slot stacks, got {actions:?}");
         };
+        let stacks = [&writes[0].1];
         let id = ferrite_item::component_id("potion_contents").unwrap();
         assert!(stacks[0].components.contains(id), "{stacks:?}");
     }

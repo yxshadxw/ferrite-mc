@@ -1761,7 +1761,10 @@ impl super::command_block::Runner for BlockCommands<'_> {
         }
         super::command_block::Ran {
             successes: successes.get(),
-            output: failure.map(|error| (error.to_string(), false)).or(output),
+            output: failure
+                .and_then(|error| super::localize::failure_lines(&error).pop())
+                .map(|line| (line, false))
+                .or(output),
         }
     }
 }
@@ -21612,6 +21615,22 @@ impl Region {
             state.pickup_delay = 10;
         }
         record.data.uuid = uuid;
+        self.entities.insert(record);
+    }
+
+    /// Drops a whole stack at `pos` the way `new ItemEntity(level, x, y, z, stack)` does.
+    pub(super) fn spawn_stack(&mut self, pos: [f64; 3], stack: &ferrite_item::ItemStack) {
+        use ferrite_math::Vec3;
+        let vel = Vec3::new(
+            self.rng.next_f64() * 0.2 - 0.1,
+            0.2,
+            self.rng.next_f64() * 0.2 - 0.1,
+        );
+        let at = Vec3::new(pos[0], pos[1], pos[2]);
+        let mut record = item::new_item_stack(at, vel, stack, &mut self.rng);
+        if let Some(state) = &mut record.data.item {
+            state.pickup_delay = 10;
+        }
         self.entities.insert(record);
     }
 

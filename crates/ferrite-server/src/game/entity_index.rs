@@ -155,7 +155,9 @@ pub const PLAYER_SLOT_WAIT: std::time::Duration = std::time::Duration::from_mill
 /// Whether `command` can ask about inventories (`if|unless items|slots entity`), so the caller
 /// only pays for the mailbox round trip when it is needed.
 pub fn reads_entity_slots(command: &str) -> bool {
-    (command.contains("items") || command.contains("slots")) && command.contains("entity")
+    let command = command.trim_start_matches('/');
+    let mentions = |words: &[&str]| words.iter().any(|word| command.contains(word));
+    mentions(&["items", "slots", "item ", "loot "]) && mentions(&["entity", "give"])
 }
 
 /// Reads the inventory of every given player through their mailbox and publishes it into
@@ -290,6 +292,16 @@ impl EntityIndex {
     #[cfg(test)]
     pub fn set_player_slots(&mut self, uuid: Uuid, held: Vec<(i16, ferrite_item::ItemStack)>) {
         self.player_slots.insert(uuid, held);
+    }
+
+    /// Records a command's own write to a player who was read for it.
+    pub fn note_player_slot(&mut self, uuid: Uuid, slot: i16, stack: &ferrite_item::ItemStack) {
+        if let Some(held) = self.player_slots.get_mut(&uuid) {
+            held.retain(|(at, _)| *at != slot);
+            if !stack.is_empty() {
+                held.push((slot, stack.clone()));
+            }
+        }
     }
 
     /// Drops every player reading, so a later command never sees an old inventory.

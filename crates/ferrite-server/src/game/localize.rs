@@ -330,6 +330,22 @@ pub fn line(english: &str) -> PlainText {
 
 /// The lines a player sees when a command does not parse or run (vanilla
 /// `Commands.finishParsing`): the reason, then the input with `<--[HERE]` where it went wrong.
+/// The same lines as plain text: what the console, RCON and command blocks get.
+pub fn failure_lines(error: &CommandError) -> Vec<String> {
+    let CommandError::Syntax(syntax) = error else {
+        return vec![error.to_string()];
+    };
+    let mut lines = vec![syntax.message().to_owned()];
+    if let Some(context) = syntax.error_context() {
+        let ellipsis = if context.ellipsis { "..." } else { "" };
+        lines.push(format!(
+            "{ellipsis}{}{}<--[HERE]",
+            context.before, context.after
+        ));
+    }
+    lines
+}
+
 pub fn failure(error: &CommandError) -> Vec<PlainText> {
     let CommandError::Syntax(syntax) = error else {
         let english = error.to_string();
@@ -388,6 +404,28 @@ mod tests {
 
     fn installed() -> bool {
         lang().is_some()
+    }
+
+    #[test]
+    fn the_console_reads_the_message_and_then_the_place() {
+        let error = |command: &str| {
+            let mut reader = ferrite_command::StringReader::new(command);
+            reader.set_cursor(command.find('x').unwrap());
+            failure_lines(&CommandError::Syntax(
+                ferrite_command::error::builtin::expected_argument_separator(&reader),
+            ))
+        };
+        assert_eq!(
+            error("gamemode creative x y"),
+            [
+                "Expected whitespace to end one argument, but found trailing data",
+                "... creative x y<--[HERE]"
+            ]
+        );
+        assert_eq!(
+            failure_lines(&CommandError::failed("No")),
+            ["No".to_owned()]
+        );
     }
 
     #[test]

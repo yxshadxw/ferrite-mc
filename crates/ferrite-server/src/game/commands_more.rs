@@ -755,7 +755,10 @@ fn teammsg(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         let state = game.teams.get(&team);
         (
             state.map_or(team.clone(), |t| t.display_name.clone()),
-            state.map(|t| t.members.clone()).unwrap_or_default(),
+            (game.players.iter())
+                .filter(|p| p.team.as_ref() == Some(&team))
+                .map(|p| p.uuid)
+                .collect::<Vec<_>>(),
             player.map(|p| p.name.clone()).unwrap_or_default(),
         )
     };
