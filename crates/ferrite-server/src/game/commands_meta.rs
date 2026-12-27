@@ -2687,7 +2687,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(super::super::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: pig,
                 network_id: 7,
                 kind: ferrite_data::entity_props::by_name("minecraft:pig")

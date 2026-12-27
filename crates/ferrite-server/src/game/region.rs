@@ -10994,44 +10994,6 @@ impl Region {
         }
     }
 
-    /// Creates a mob at an absolute position with explicit Hard difficulty gating for zombie doors.
-    pub fn summon_with_difficulty(
-        &mut self,
-        kind: MobKind,
-        pos: [f64; 3],
-        no_ai: bool,
-        hard: bool,
-    ) -> bool {
-        self.summon_mob(kind, pos, no_ai, hard).is_some()
-    }
-
-    fn summon_mob(
-        &mut self,
-        kind: MobKind,
-        pos: [f64; 3],
-        no_ai: bool,
-        hard: bool,
-    ) -> Option<ferrite_entity::EntityKey> {
-        if !pos
-            .iter()
-            .all(|value| value.is_finite() && value.abs() <= 30_000_000.0)
-        {
-            return None;
-        }
-        let mut record = mob::new_mob_with_difficulty(
-            kind,
-            ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-            &mut self.rng,
-            hard,
-        );
-        self.roll_summoned_doors(&mut record);
-        let key = self.entities.insert(record);
-        if no_ai && let Some(mob) = mob::state_mut(&mut self.entities, key) {
-            mob.no_ai = true;
-        }
-        Some(key)
-    }
-
     /// `EntityType.spawn` with an item: the mob takes the item's name and entity data, looks
     /// any way and speaks at once (`Mob.playAmbientSound`).
     pub fn spawn_from_egg(
@@ -11055,18 +11017,6 @@ impl Region {
             state.ambient_time = 1000;
         }
         self.entities.insert(record);
-    }
-
-    /// Creates an end crystal at an absolute position (`/summon minecraft:end_crystal`).
-    pub fn summon_end_crystal(&mut self, pos: [f64; 3]) {
-        if pos
-            .iter()
-            .all(|value| value.is_finite() && value.abs() <= 30_000_000.0)
-        {
-            self.entities.insert(ferrite_entity::dragon::new_crystal(
-                ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-            ));
-        }
     }
 
     /// Queues neighbor/redstone/fluid updates for non-strict world-command block edits.
@@ -11098,12 +11048,12 @@ impl Region {
         }
     }
 
-    /// Creates any summonable entity with explicit Hard difficulty gating for empty-NBT mob spawns.
+    /// `/summon`: creates `entity` with its passengers. False when it cannot exist.
     pub fn summon_entity_with_difficulty(
         &mut self,
         entity: &str,
         pos: [f64; 3],
-        mut nbt: ferrite_nbt::Compound,
+        nbt: ferrite_nbt::Compound,
         uuid: Option<Uuid>,
         hard: bool,
     ) -> bool {
@@ -11113,95 +11063,30 @@ impl Region {
         {
             return false;
         }
-        if nbt.is_empty() && (entity == "minecraft:end_crystal" || entity == "end_crystal") {
-            let mut record = ferrite_entity::dragon::new_crystal(ferrite_math::Vec3::new(
-                pos[0], pos[1], pos[2],
-            ));
-            if let Some(uuid) = uuid {
-                record.data.uuid = uuid;
-            }
-            self.roll_summoned_doors(&mut record);
-            self.entities.insert(record);
-            return true;
-        }
-        if nbt.is_empty()
-            && let Some(mut record) = ferrite_entity::vehicle::new_vehicle(
-                entity,
-                ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                0.0,
-            )
-        {
-            if let Some(uuid) = uuid {
-                record.data.uuid = uuid;
-            }
-            self.entities.insert(record);
-            return true;
-        }
-        if nbt.is_empty() && (entity == "minecraft:lightning_bolt" || entity == "lightning_bolt") {
+        if matches!(entity, "minecraft:lightning_bolt" | "lightning_bolt") {
             let at = ferrite_math::Vec3::new(pos[0], pos[1], pos[2]);
             let _ = ferrite_entity::lightning::strike(&mut self.entities, at, &mut self.rng);
             return true;
         }
-        if nbt.is_empty()
-            && let Some(mut record) = ferrite_entity::non_mob::new_non_mob(
-                entity,
-                ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                0.0,
-            )
-        {
-            if let Some(uuid) = uuid {
-                record.data.uuid = uuid;
-            }
-            self.entities.insert(record);
-            return true;
-        }
-        if nbt.is_empty()
-            && let Some(kind) = MobKind::from_name(entity)
-        {
-            let mut record = mob::new_mob_with_difficulty(
-                kind,
-                ferrite_math::Vec3::new(pos[0], pos[1], pos[2]),
-                &mut self.rng,
-                hard,
-            );
-            if kind == MobKind::Spider
-                && let Some(effect) =
-                    ferrite_entity::spider::random_spawn_effect(&mut self.rng, hard)
-            {
-                record
-                    .data
-                    .effects
-                    .add(ferrite_entity::effect::MobEffectInstance::new(
-                        effect.id(),
-                        -1,
-                        0,
-                    ));
-            }
-            if let Some(uuid) = uuid {
-                record.data.uuid = uuid;
-            }
-            self.entities.insert(record);
-            return true;
-        }
-        let id = if entity.contains(':') {
-            entity.to_owned()
-        } else {
-            format!("minecraft:{entity}")
-        };
-        nbt.insert("id".into(), ferrite_nbt::Tag::String(id));
-        nbt.insert(
-            "Pos".into(),
-            ferrite_nbt::Tag::List(ferrite_nbt::List::Double(pos.to_vec())),
-        );
-        let Some(mut record) = super::entity_save::entity_from_nbt(&nbt) else {
+        let uuid = uuid.unwrap_or_else(ferrite_entity::random_uuid);
+        let Some(records) = super::entity_save::summoned(entity, pos, &nbt, uuid, hard) else {
             return false;
         };
-        if let Some(uuid) = uuid {
-            record.data.uuid = uuid;
+        for (vehicle, mut record) in records {
+            if nbt.is_empty() {
+                self.roll_summoned_doors(&mut record);
+            }
+            let rider = record.data.uuid;
+            // The command published it already, so this region must also withdraw it.
+            self.published_entities.insert(rider);
+            self.entities.insert(record);
+            if let Some(vehicle) = vehicle {
+                let _ = super::ride::mount(rider, vehicle, false);
+            }
         }
-        self.entities.insert(record);
         true
     }
+
     /// The current position of a lead holder, and its client entity id when this region or a
     /// world-visible snapshot knows it. Another region's entity store is never touched directly.
     /// A holder that is known to be in another dimension is rejected immediately; only a holder
@@ -11730,7 +11615,8 @@ impl Region {
                 player.leads_mob = false;
             }
         }
-        if self.tick_clock % 20 == 0 {
+        // `BlockAttachedEntity.tick` looks every 100 ticks.
+        if self.tick_clock % 100 == 0 {
             self.drop_unsupported_hangings(ctx);
             self.drop_idle_knots(ctx);
         }
@@ -13061,9 +12947,16 @@ impl Region {
             if let Some(mob) = mob::state_mut(&mut self.entities, key) {
                 mob.loot_dropped = true;
             }
-            if matches!(kind, MobKind::Slime | MobKind::MagmaCube) && cube_size > 1 {
+            let sulfur = kind == MobKind::SulfurCube;
+            // `SulfurCube.getSplitCount`: a primed one leaves nothing.
+            let primed =
+                sulfur && mob::state(&self.entities, key).is_some_and(|s| s.special_timer > 0);
+            if (sulfur || matches!(kind, MobKind::Slime | MobKind::MagmaCube))
+                && cube_size > 1
+                && !primed
+            {
                 let child_size = cube_size / 2;
-                let count = 2 + self.rng.next_int(3);
+                let count = if sulfur { 2 } else { 2 + self.rng.next_int(3) };
                 for i in 0..count {
                     let offset_x = ((i % 2) as f64 - 0.5) * f64::from(cube_size) * 0.25;
                     let offset_z = ((i / 2) as f64 - 0.5) * f64::from(cube_size) * 0.25;
@@ -13074,6 +12967,9 @@ impl Region {
                     );
                     if let Some(state) = child.data.mob.as_mut() {
                         mob::set_cube_size_state(state, child_size);
+                        if sulfur {
+                            state.age = ferrite_entity::breed::BABY_AGE;
+                        }
                     }
                     mob::sync_state_metadata(&mut child.data);
                     self.entities.insert(child);
@@ -15768,6 +15664,76 @@ impl Region {
 
     /// Eyes of ender: a new one looks for the nearest stronghold, then flies; when its life ends it
     /// drops as an item or shatters.
+    /// `OminousItemSpawner.tickServer`: drops or shoots its item down when its time has come.
+    fn tick_item_spawners(&mut self, ctx: &TickContext) {
+        let ticking: Vec<_> = self
+            .entities
+            .keys()
+            .iter()
+            .copied()
+            .filter(|&key| {
+                self.entities.data(key).is_some_and(|data| {
+                    ferrite_data::entity_props::get(data.kind).key
+                        == "minecraft:ominous_item_spawner"
+                })
+            })
+            .collect();
+        for key in ticking {
+            let at = self.entities.pos(key).unwrap_or_default();
+            let Some(data) = self.entities.data_mut(key) else {
+                continue;
+            };
+            data.tick_count += 1;
+            let ticks = i64::from(data.tick_count);
+            let wait = match data.extra.get("spawn_item_after_ticks") {
+                Some(ferrite_nbt::Tag::Long(wait)) => *wait,
+                _ => 0,
+            };
+            let held = match data.extra.get("item") {
+                Some(ferrite_nbt::Tag::Compound(item)) => {
+                    ferrite_item::ItemStack::from_nbt(item).ok()
+                }
+                _ => None,
+            };
+            if ticks == wait - 36 {
+                let sound = "minecraft:block.trial_spawner.about_to_spawn_item";
+                self.play_sound_late(at, sound, 1.0, 1.0, 6);
+            }
+            if ticks < wait {
+                continue;
+            }
+            self.entities.remove(key);
+            let Some(stack) = held.filter(|stack| !stack.is_empty()) else {
+                continue;
+            };
+            let throws = stack.name().and_then(super::dispenser::launch_of);
+            let cell = [at.x, at.y, at.z].map(|axis| axis.floor() as i32);
+            if let Some(launch) = throws {
+                self.dispense_event(ctx, launch.event, cell, 0);
+                self.dispense_projectile(&stack, [at.x, at.y, at.z], [0.0, -1.0, 0.0]);
+            } else {
+                let wire = ferrite_protocol::packets::play::ItemStack {
+                    count: stack.count,
+                    item_id: i32::from(stack.item),
+                };
+                // `ItemEntity(level, x, y, z, stack)` pops out a little.
+                let vel = ferrite_math::Vec3::new(
+                    self.rng.next_f64() * 0.2 - 0.1,
+                    0.2,
+                    self.rng.next_f64() * 0.2 - 0.1,
+                );
+                let mut record = item::new_item(at, vel, wire, &mut self.rng);
+                if let Some(state) = &mut record.data.item {
+                    state.pickup_delay = 0;
+                    state.components = stack.components.clone();
+                }
+                self.entities.insert(record);
+            }
+            let cell = [at.x, at.y, at.z].map(|axis| axis.floor() as i32);
+            self.dispense_event(ctx, 3021, cell, 1);
+        }
+    }
+
     fn tick_eyes(&mut self, ctx: &TickContext) {
         let Some(source) = ctx.source.as_deref() else {
             return;
@@ -27558,15 +27524,23 @@ impl Region {
         // region so absent subsystems (`item_frames`, `arrows`, `bobbers`, `vehicles`, `villagers`,
         // `allays`, `items`, `effects`, `orbs`, `falling`, `tnt`, `fangs`, `fireworks`, `eyes`,
         // `lightning`, `dolphins`) skip their per-tick scans and allocations in O(1).
-        static SPECIAL_KINDS: std::sync::OnceLock<[Option<u16>; 4]> = std::sync::OnceLock::new();
-        let &[frame_id, glow_frame_id, lightning_id, fangs_id] = SPECIAL_KINDS.get_or_init(|| {
+        static SPECIAL_KINDS: std::sync::OnceLock<[Option<u16>; 5]> = std::sync::OnceLock::new();
+        let &[
+            frame_id,
+            glow_frame_id,
+            lightning_id,
+            fangs_id,
+            item_spawner_id,
+        ] = SPECIAL_KINDS.get_or_init(|| {
             [
                 ferrite_data::entity_props::by_name("minecraft:item_frame").map(|p| p.id),
                 ferrite_data::entity_props::by_name("minecraft:glow_item_frame").map(|p| p.id),
                 ferrite_data::entity_props::by_name("minecraft:lightning_bolt").map(|p| p.id),
                 ferrite_data::entity_props::by_name("minecraft:evoker_fangs").map(|p| p.id),
+                ferrite_data::entity_props::by_name("minecraft:ominous_item_spawner").map(|p| p.id),
             ]
         });
+        let mut has_item_spawner = false;
         let (
             mut has_item,
             mut has_arrow,
@@ -27607,6 +27581,7 @@ impl Region {
                 has_tnt |= data.fuse.is_some();
                 has_firework |= data.firework.is_some();
                 has_eye |= data.eye.is_some();
+                has_item_spawner |= Some(data.kind) == item_spawner_id;
                 has_lightning |= Some(data.kind) == lightning_id;
                 has_fang |= Some(data.kind) == fangs_id;
                 let Some(mob) = data.mob.as_ref() else {
@@ -27874,6 +27849,7 @@ impl Region {
                     has_tnt |= data.fuse.is_some();
                     has_firework |= data.firework.is_some();
                     has_eye |= data.eye.is_some();
+                    has_item_spawner |= Some(data.kind) == item_spawner_id;
                     has_fang |= Some(data.kind) == fangs_id;
                     let Some(mob) = data.mob.as_ref() else {
                         continue;
@@ -27920,6 +27896,9 @@ impl Region {
             if has_firework {
                 let _scope = timings.as_ref().map(|t| t.scope("after/fireworks"));
                 self.tick_fireworks(ctx);
+            }
+            if has_item_spawner {
+                self.tick_item_spawners(ctx);
             }
             if has_eye {
                 let _scope = timings.as_ref().map(|t| t.scope("after/eyes"));
@@ -31042,6 +31021,17 @@ mod tests {
             player,
             super::super::WorldId::Vanilla(super::super::Dimension::Nether),
         );
+        region.tick_mobs(&ctx, &blocks);
+        // A world without players keeps its mobs (`Mob.checkDespawn` finds nobody).
+        assert!(!region.entities.flags(zombie).unwrap().has(Flags::REMOVED));
+        ctx.tracking.lock().unwrap().set_world(
+            player,
+            super::super::WorldId::Vanilla(super::super::Dimension::Overworld),
+        );
+        ctx.positions
+            .lock()
+            .unwrap()
+            .insert(player, [400.0, 65.0, 0.5]);
         region.tick_mobs(&ctx, &blocks);
         assert!(region.entities.flags(zombie).unwrap().has(Flags::REMOVED));
     }
@@ -35705,9 +35695,9 @@ mod tests {
             &mut ferrite_entity::Rng::new(1),
         );
         region.add_entities(vec![record]);
-        let height = |region: &Region| {
+        let age = |region: &Region| {
             let key = region.entities.keys().first().copied()?;
-            region.entities.pos(key).map(|p| p.y)
+            region.entities.data(key).map(|data| data.tick_count)
         };
         let control = state.lock().unwrap().more.tick.clone();
         control.set_frozen(true);
@@ -35715,17 +35705,13 @@ mod tests {
             control.begin_game_tick();
             region.tick(&context(&state));
         }
-        assert_eq!(height(&region), Some(64.0), "frozen mobs stay put");
+        assert_eq!(age(&region), Some(0), "frozen mobs stay put");
         control.set_frozen(false);
         for _ in 0..20 {
             control.begin_game_tick();
             region.tick(&context(&state));
         }
-        assert_ne!(
-            height(&region),
-            Some(64.0),
-            "unfrozen mobs fall, move or leave"
-        );
+        assert_ne!(age(&region), Some(0), "unfrozen mobs tick");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -36219,7 +36205,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(super::super::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid,
                 network_id,
                 kind: 71,

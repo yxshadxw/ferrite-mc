@@ -684,6 +684,9 @@ pub fn tick_thrown(
                         Vec3::new(v[0], v[1], v[2])
                     };
                     vel = vel + (target_vel - vel) * 0.2;
+                } else {
+                    // `ShulkerBullet.tick`: without a target it just falls.
+                    vel.y -= 0.04;
                 }
             }
             Kind::WindCharge | Kind::BreezeWindCharge => {
@@ -1205,6 +1208,10 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
         // Vanilla `AbstractArrow`: water extinguishes flame arrows and applies 0.6x drag
         // (tridents keep 0.99x inertia underwater).
+        if in_water && kind == Kind::LlamaSpit {
+            remove(store, key);
+            continue;
+        }
         if in_water && arrow.flame {
             arrow.flame = false;
             if let Some(data) = store.data_mut(key) {
@@ -1282,6 +1289,11 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 at.z - signum(vel.z) * 0.05,
             );
             store.set_pos(key, pos);
+            if kind == Kind::LlamaSpit {
+                // `LlamaSpit.onHitBlock`
+                remove(store, key);
+                continue;
+            }
             block_hits.push(BlockImpact {
                 kind,
                 uuid: data_uuid,

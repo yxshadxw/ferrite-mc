@@ -1689,6 +1689,9 @@ pub fn tick_full_with_scratch(
         let mut status: Option<u8> = None;
         let mut is_silverfish_idle = false;
         let mut silverfish_timer = 0u8;
+        if kind == MobKind::SulfurCube {
+            crate::sulfur::tick_age(store, key);
+        }
         if kind.is_animal() {
             crate::breed::tick_age(store, key);
         }

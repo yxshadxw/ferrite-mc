@@ -29,8 +29,8 @@ pub struct CommandEntity {
     pub tags: BTreeSet<String>,
     /// Custom name from NBT/metadata, when the entity has one.
     pub custom_name: Option<String>,
-    /// A villager's profession (`farmer`), which names it.
-    pub job: Option<&'static str>,
+    /// What names it when it has no custom name.
+    pub called: Called,
     /// Current health of a mob; players' health lives in their region, not in this view.
     pub health: Option<f32>,
     /// The last entity that hurt this one (vanilla `LivingEntity.getLastHurtByMob`). The region
@@ -45,13 +45,37 @@ pub struct CommandEntity {
     pub target: Option<Uuid>,
 }
 
-/// The profession that names a villager.
-fn job_of(data: &ferrite_entity::EntityData) -> Option<&'static str> {
-    data.mob
-        .as_ref()
-        .filter(|mob| mob.kind == ferrite_entity::mob::MobKind::Villager)?;
-    let name = data.villager.as_ref()?.profession.name();
-    Some(name.trim_start_matches("minecraft:"))
+/// What gives an entity its name (`Entity.getTypeName`, `ItemEntity.getName`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Called {
+    /// Its type.
+    #[default]
+    Type,
+    /// A villager's profession (`farmer`).
+    Job(&'static str),
+    /// The item it is.
+    Item(u16),
+    /// The block that falls, as a block state.
+    Falling(u16),
+}
+
+fn called(data: &ferrite_entity::EntityData) -> Called {
+    let is = |name: &str| ferrite_data::entity_props::get(data.kind).key == name;
+    if let Some(villager) = &data.villager
+        && is("minecraft:villager")
+    {
+        let name = villager.profession.name();
+        return Called::Job(name.trim_start_matches("minecraft:"));
+    }
+    if is("minecraft:item") {
+        return Called::Item(ferrite_entity::item::full_stack(data).item);
+    }
+    if let Some(state) = data.block_state
+        && is("minecraft:falling_block")
+    {
+        return Called::Falling(state);
+    }
+    Called::Type
 }
 
 impl CommandEntity {
@@ -65,10 +89,19 @@ impl CommandEntity {
         if let Some(name) = &self.custom_name {
             return name.clone();
         }
-        // `Villager.getTypeName`: the profession instead of "Villager".
-        match self.job {
-            Some(job) => super::region::entity_type_name(&format!("{}.{job}", self.type_name())),
-            None => super::region::entity_type_name(self.type_name()),
+        let type_name = super::region::entity_type_name;
+        match self.called {
+            Called::Type => type_name(self.type_name()),
+            Called::Job(job) => type_name(&format!("{}.{job}", self.type_name())),
+            Called::Item(item) => super::commands::item_display(item),
+            Called::Falling(state) => {
+                let block = super::commands_world::block_display(state);
+                super::commands::translate_key(
+                    "entity.minecraft.falling_block_type",
+                    std::slice::from_ref(&block),
+                )
+                .unwrap_or_else(|| format!("Falling {block}"))
+            }
         }
     }
 }
@@ -237,6 +270,24 @@ impl EntityIndex {
             .map_or(&[], |entry| entry.slots.as_slice())
     }
 
+    /// The data of `uuid` as `/data` and selectors show it.
+    pub fn visible_nbt_of(&self, uuid: Uuid) -> Option<ferrite_nbt::Compound> {
+        self.nbt_of(uuid).map(super::entity_layout::visible)
+    }
+
+    /// Publishes an entity a command just created, so that the next command finds it before its
+    /// region has ticked.
+    pub fn announce(&mut self, record: ferrite_entity::EntityRecord, dimension: super::Dimension) {
+        let mut store = EntityStore::default();
+        store.insert(record);
+        self.sync_store(
+            &store,
+            dimension,
+            &mut OwnedSet::default(),
+            &mut OwnedSet::default(),
+        );
+    }
+
     /// The save-NBT compound for `uuid`, materialized from this tick's snapshot when a command
     /// reads it. Repeated reads after a command write return the written compound directly.
     pub fn nbt_of(&self, uuid: Uuid) -> Option<ferrite_nbt::Compound> {
@@ -323,7 +374,7 @@ impl EntityIndex {
             let uuid = data.uuid;
             present.insert(uuid);
             let entity = CommandEntity {
-                job: job_of(data),
+                called: called(data),
                 uuid,
                 network_id: data.id,
                 kind: data.kind,
@@ -519,6 +570,13 @@ impl EntityIndex {
                 snap.data.bobber = data.bobber;
                 snap.data.block_state = data.block_state;
                 snap.data.fuse = data.fuse;
+                snap.data.burning = data.burning;
+                if !data.effects.is_empty() {
+                    snap.data.effects = data.effects.clone();
+                }
+                if snap.data.extra != data.extra {
+                    snap.data.extra = data.extra.clone();
+                }
                 snap.data.boat = data.boat;
                 if snap.data.tags != data.tags {
                     snap.data.tags = data.tags.clone();
@@ -529,7 +587,7 @@ impl EntityIndex {
                 continue;
             }
             entry.entity = Some(CommandEntity {
-                job: job_of(data),
+                called: called(data),
                 uuid,
                 network_id: data.id,
                 kind: data.kind,

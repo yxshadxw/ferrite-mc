@@ -1374,6 +1374,17 @@ pub struct MobState {
 }
 
 impl MobState {
+    /// `LivingEntity.getMaxHealth`: a cube's grows with its size, a tame wolf's is fixed.
+    pub fn max_health(&self) -> f32 {
+        let size = f32::from(self.cube_size);
+        match self.kind {
+            MobKind::Slime | MobKind::MagmaCube => size * size,
+            MobKind::SulfurCube => 4.0 * size,
+            MobKind::Wolf if self.owner.is_some() => 40.0,
+            kind => kind.max_health(),
+        }
+    }
+
     /// A full-health mob of `kind`.
     pub fn new(kind: MobKind) -> Self {
         Self {
@@ -1754,10 +1765,14 @@ pub fn new_mob_with_difficulty(
         mob.can_break_doors = rng.next_int(100) < crate::sun::CAN_BREAK_DOORS_CHANCE;
     }
     if kind == MobKind::ZombieVillager {
-        data.villager = Some(crate::villager::VillagerState::new(
+        let mut state = crate::villager::VillagerState::new(
             crate::villager::VillagerType::Plains,
             [pos.x, pos.y, pos.z],
-        ));
+        );
+        // `ZombieVillager.initializeZombieVillagerData`
+        let professions = crate::villager::Profession::ALL;
+        state.profession = professions[rng.next_int(professions.len() as i32) as usize];
+        data.villager = Some(state);
     }
     if kind == MobKind::Sheep
         && let Some(mob) = data.mob.as_mut()
@@ -1799,6 +1814,12 @@ pub fn new_mob_with_difficulty(
         // `Slime.finalizeSpawn`: natural sizes 1, 2, or 4 (`1 << nextInt(3)`).
         let size = 1u8 << (rng.next_int(3) as u8);
         set_cube_size_state(mob, size);
+    }
+    if kind == MobKind::SulfurCube
+        && let Some(mob) = data.mob.as_mut()
+    {
+        // `SulfurCube.setSpawnSize`
+        set_cube_size_state(mob, 2);
     }
     if kind == MobKind::Frog
         && let Some(mob) = data.mob.as_mut()
@@ -2236,11 +2257,15 @@ pub fn sync_state_metadata(data: &mut EntityData) {
                 );
             }
         }
-        MobKind::Slime | MobKind::MagmaCube => {
+        MobKind::Slime | MobKind::MagmaCube | MobKind::SulfurCube => {
             data.metadata.set(
                 crate::metadata::cube_mob::SIZE,
                 MetaValue::Int(i32::from(state.cube_size.clamp(1, 127))),
             );
+            // `AbstractCubeMob.getDefaultDimensions`
+            let (props, size) = (state.kind.props(), f32::from(state.cube_size.max(1)));
+            data.width = f64::from(props.width * size);
+            data.height = f64::from(props.height * size);
         }
         MobKind::Cow => {
             let v = state.variant.map_or(
@@ -2346,9 +2371,8 @@ pub fn sync_state_metadata(data: &mut EntityData) {
 pub fn set_cube_size_state(state: &mut MobState, size: u8) {
     let size = size.clamp(1, 127);
     state.cube_size = size;
-    let s = f32::from(size);
-    state.health = s * s;
-    state.speed = 0.2 + 0.1 * s;
+    state.health = state.max_health();
+    state.speed = 0.2 + 0.1 * f32::from(size);
 }
 
 /// Sets a `Slime` or `MagmaCube` size and syncs its `ID_SIZE` metadata.
@@ -2357,11 +2381,18 @@ pub fn set_cube_size(store: &mut EntityStore, key: EntityKey, size: u8) {
         return;
     };
     if let Some(state) = data.mob.as_mut()
-        && matches!(state.kind, MobKind::Slime | MobKind::MagmaCube)
+        && matches!(
+            state.kind,
+            MobKind::Slime | MobKind::MagmaCube | MobKind::SulfurCube
+        )
     {
         set_cube_size_state(state, size);
     }
     sync_state_metadata(data);
+    // The box follows the new size.
+    if let Some(pos) = store.pos(key) {
+        store.set_pos(key, pos);
+    }
 }
 
 /// Whether vanilla 26.3 models `slot` on `kind`.
@@ -2819,7 +2850,7 @@ fn apply_effect_events(
                 if let Some(mob) = state_mut(store, key)
                     && !mob.is_dead()
                 {
-                    mob.health = (mob.health + amount).min(mob.kind.max_health());
+                    mob.health = (mob.health + amount).min(mob.max_health());
                 }
             }
             EffectEvent::Damage {

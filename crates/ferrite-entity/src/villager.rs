@@ -97,6 +97,25 @@ pub enum Profession {
 }
 
 impl Profession {
+    /// Every profession, in registry order.
+    pub const ALL: [Self; 15] = [
+        Self::None,
+        Self::Armorer,
+        Self::Butcher,
+        Self::Cartographer,
+        Self::Cleric,
+        Self::Farmer,
+        Self::Fisherman,
+        Self::Fletcher,
+        Self::Leatherworker,
+        Self::Librarian,
+        Self::Mason,
+        Self::Nitwit,
+        Self::Shepherd,
+        Self::Toolsmith,
+        Self::Weaponsmith,
+    ];
+
     /// Namespaced registry name, e.g. `"minecraft:farmer"`.
     pub const fn name(self) -> &'static str {
         match self {

@@ -7,6 +7,8 @@
 //! scheduled on the region that owns the entity (see `game::mod`).
 
 use super::commands::GameState;
+use super::entity_index::EntityIndex;
+use super::nbt_path::elements;
 use ferrite_command::arguments::{EntityTarget, GameMode, SelectorKind};
 use ferrite_command::{CommandError, CommandSyntaxError};
 use ferrite_nbt::{Compound, Tag, snbt};
@@ -68,41 +70,21 @@ impl Candidate {
         })
     }
 
-    /// The subset of entity NBT selectors can match, in vanilla's field names.
-    fn nbt(&self) -> Option<Tag> {
-        let mut text = format!(
-            "{{id:\"{}\",Pos:[{},{},{}],Rotation:[{},{}]",
-            self.type_name(),
-            self.selected.pos[0],
-            self.selected.pos[1],
-            self.selected.pos[2],
-            self.selected.yaw,
-            self.selected.pitch
-        );
-        if !self.tags.is_empty() {
-            text.push_str(",Tags:[");
-            for (index, tag) in self.tags.iter().enumerate() {
-                if index > 0 {
-                    text.push(',');
-                }
-                text.push('"');
-                text.push_str(&tag.replace('\\', "\\\\").replace('"', "\\\""));
-                text.push('"');
-            }
-            text.push(']');
-        }
-        if let Some(health) = self.selected.health {
-            text.push_str(&format!(",Health:{health:?}f"));
-        }
+    /// The entity's data as `/data` shows it.
+    fn nbt(&self, state: &GameState, entities: &EntityIndex) -> Option<Tag> {
+        let uuid = self.selected.uuid;
         if self.selected.player {
-            text.push_str(&format!(
-                ",playerGameType:{},XpLevel:{}",
-                self.gamemode.unwrap_or(0),
-                self.level
-            ));
+            let player = state.players.iter().find(|player| player.uuid == uuid)?;
+            return Some(super::commands_data::player_tag(player));
         }
-        text.push('}');
-        snbt::parse(&text).ok()
+        entities
+            .visible_nbt_of(uuid)
+            .or_else(|| {
+                entities
+                    .get(uuid)
+                    .map(super::commands_data::fallback_entity_nbt)
+            })
+            .map(Tag::Compound)
     }
 }
 
@@ -181,30 +163,23 @@ fn parse_scores(raw: &str) -> Option<Vec<(&str, (i32, i32))>> {
     Some(scores)
 }
 
-fn number(tag: &Tag) -> Option<f64> {
-    match tag {
-        Tag::Byte(value) => Some(f64::from(*value)),
-        Tag::Short(value) => Some(f64::from(*value)),
-        Tag::Int(value) => Some(f64::from(*value)),
-        Tag::Long(value) => Some(*value as f64),
-        Tag::Float(value) => Some(f64::from(*value)),
-        Tag::Double(value) => Some(*value),
-        _ => None,
-    }
-}
-
-/// Vanilla `NbtPredicate.matches`: compound keys are a subset, list lengths must agree, and
-/// numbers compare within the 1e-5 tolerance vanilla uses for floating point NBT.
+/// `NbtUtils.compareNbt` with partial lists: compound keys are a subset, every wanted list
+/// element matches some element there, and everything else is equal, its number type included.
 pub(super) fn nbt_matches(expected: &Tag, actual: &Tag) -> bool {
-    if let (Some(expected), Some(actual)) = (number(expected), number(actual)) {
-        return (expected - actual).abs() < 1e-5;
-    }
     match (expected, actual) {
         (Tag::Compound(expected), Tag::Compound(actual)) => expected
             .iter()
             .all(|(key, value)| actual.get(key).is_some_and(|a| nbt_matches(value, a))),
-        // A typed list has no generic iterator; vanilla's list predicate is an exact value
-        // match for the tags entity selectors can build here (Pos/Rotation/Tags).
+        (Tag::List(expected), Tag::List(actual)) => {
+            let (expected, actual) = (elements(expected), elements(actual));
+            if expected.is_empty() {
+                return actual.is_empty();
+            }
+            expected.len() <= actual.len()
+                && expected
+                    .iter()
+                    .all(|wanted| actual.iter().any(|there| nbt_matches(wanted, there)))
+        }
         _ => expected == actual,
     }
 }
@@ -511,9 +486,10 @@ fn apply_options(
                 let Ok(expected) = snbt::parse(raw) else {
                     return Err(option_error("argument.entity.options.nbt.invalid", raw));
                 };
+                let entities = state.entities.lock().unwrap();
                 chosen.retain(|candidate| {
                     candidate
-                        .nbt()
+                        .nbt(state, &entities)
                         .is_some_and(|actual| nbt_matches(&expected, &actual))
                 });
             }
@@ -620,7 +596,7 @@ mod tests {
         let zombie = Uuid::new_v4();
         let kind = ferrite_data::entity_props::by_name("zombie").unwrap().id;
         state.entities.lock().unwrap().insert(CommandEntity {
-            job: None,
+            called: Default::default(),
             uuid: zombie,
             network_id: 7,
             kind,
@@ -759,7 +735,7 @@ mod tests {
         // Entity tags, volume and NBT.
         let selected = resolve_selection(
             &state,
-            &target("@e[tag=arena,dx=4,dy=2,dz=4,nbt={id:\"minecraft:zombie\"}]"),
+            &target("@e[tag=arena,dx=4,dy=2,dz=4,nbt={Tags:[\"arena\"]}]"),
             None,
             [0.0, 63.0, 0.0],
         )
@@ -786,7 +762,7 @@ mod tests {
         assert_eq!(hurt[0].health, Some(7.5));
         // No entity has that health: the selector finds nothing.
         assert!(
-            resolve_selection(&state, &target("@e[nbt={Health:20f}]"), None, [0.0; 3]).is_err()
+            resolve_selection(&state, &target("@e[nbt={Health:19f}]"), None, [0.0; 3]).is_err()
         );
 
         // Scores and teams apply to players.

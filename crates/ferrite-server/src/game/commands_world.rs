@@ -698,6 +698,13 @@ fn block_name(state: u32) -> String {
         .map_or_else(|| state.to_string(), |(name, _)| normalized(name))
 }
 
+/// The name of a block as players read it ("Smooth Stone").
+pub(super) fn block_display(state: u16) -> String {
+    let name = block_name(u32::from(state));
+    let key = format!("block.{}", name.replace(':', "."));
+    super::commands::translate_key(&key, &[]).unwrap_or(name)
+}
+
 fn validate_block(id: &str, props: &[(String, String)]) -> Result<(), CommandError> {
     let probe = ferrite_data::blocks::default_state(id)
         .ok_or_else(|| CommandError::failed(format!("Unknown block type '{id}'")))?;

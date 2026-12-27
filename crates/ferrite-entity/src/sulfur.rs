@@ -229,6 +229,19 @@ pub fn contact_damage(absorbed: &[ItemStack]) -> f32 {
     of_items(absorbed).map_or(0.0, |data| data.contact_damage)
 }
 
+/// `AgeableMob.aiStep` with `SulfurCube.ageBoundaryReached`: a baby grows into a cube of size 2.
+pub fn tick_age(store: &mut crate::EntityStore, key: crate::EntityKey) {
+    let Some(mob) = crate::mob::state_mut(store, key) else {
+        return;
+    };
+    if mob.age < 0 {
+        mob.age += 1;
+        if mob.age == 0 {
+            crate::mob::set_cube_size(store, key, 2);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +329,27 @@ mod tests {
         assert_eq!(knockback_resistance(&[stack("minecraft:tnt")]), 0.0);
         assert_eq!(contact_damage(&[stack("minecraft:magma_block")]), 1.0);
         assert_eq!(contact_damage(&[stack("minecraft:dirt")]), 0.0);
+    }
+
+    #[test]
+    fn a_grown_cube_has_size_two_and_a_baby_reaches_it_with_full_health() {
+        use crate::mob::{self, MobKind};
+        let mut store = crate::EntityStore::default();
+        let at = ferrite_math::Vec3::new(0.0, 64.0, 0.0);
+        let mut rng = crate::Rng::new(1);
+        let key = store.insert(mob::new_mob(MobKind::SulfurCube, at, &mut rng));
+        let state = mob::state(&store, key).unwrap();
+        assert_eq!((state.cube_size, state.health), (2, 8.0));
+        let wide = store.data(key).unwrap().width;
+
+        mob::set_cube_size(&mut store, key, 1);
+        assert_eq!(store.data(key).unwrap().width * 2.0, wide);
+        assert_eq!(mob::state(&store, key).unwrap().health, 4.0);
+        mob::state_mut(&mut store, key).unwrap().age = -2;
+        super::tick_age(&mut store, key);
+        assert_eq!(mob::state(&store, key).unwrap().cube_size, 1);
+        super::tick_age(&mut store, key);
+        let state = mob::state(&store, key).unwrap();
+        assert_eq!((state.cube_size, state.health, state.age), (2, 8.0, 0));
     }
 }

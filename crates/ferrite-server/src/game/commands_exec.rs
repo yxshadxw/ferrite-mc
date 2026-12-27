@@ -848,7 +848,7 @@ fn condition_data(
                     }
                     let index = state.entities.lock().unwrap();
                     index
-                        .nbt_of(first.uuid)
+                        .visible_nbt_of(first.uuid)
                         .or_else(|| {
                             index
                                 .get(first.uuid)
@@ -1588,7 +1588,7 @@ mod tests {
             let state = source.state.lock().unwrap();
             let mut index = state.entities.lock().unwrap();
             index.insert(super::super::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: mob_uuid,
                 network_id: 11,
                 kind: pig_id,

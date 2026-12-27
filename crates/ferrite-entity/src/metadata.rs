@@ -543,6 +543,16 @@ impl Metadata {
         }
     }
 
+    /// Sets every value `other` defines; the ones that change become dirty.
+    pub fn take_values(&mut self, other: &Self) {
+        for item in other.items.iter() {
+            if self.get(item.index).is_none() {
+                self.define(item.index, item.default.clone());
+            }
+            self.set(item.index, item.value.clone());
+        }
+    }
+
     /// Defines the standard `LivingEntity` metadata indices with `max_health`.
     pub fn define_living(&mut self, max_health: f32) {
         self.define(living::LIVING_FLAGS, MetaValue::Byte(0));

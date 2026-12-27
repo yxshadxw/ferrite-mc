@@ -134,6 +134,9 @@ pub struct EntityData {
     pub boat: Option<crate::vehicle::BoatState>,
     /// Scoreboard tags (`/tag`), which entity selectors match with `tag=`.
     pub tags: BTreeSet<String>,
+    /// Saved fields of the vanilla layout that nothing here simulates. They are kept so that a
+    /// save, `/data` and `/summon` lose nothing; empty for most entities.
+    pub extra: ferrite_nbt::Compound,
     /// Section the entity is listed under in the index.
     cell: Cell,
     /// Region section (chunk coordinates shifted by the store's shift) the entity was in when
@@ -178,6 +181,7 @@ impl EntityData {
             burning: 0,
             boat: None,
             tags: BTreeSet::new(),
+            extra: ferrite_nbt::Compound::new(),
             cell: Cell::new(0, 0, 0),
             home: (0, 0),
         }
@@ -221,9 +225,24 @@ impl EntityData {
             burning: self.burning,
             boat: self.boat,
             tags: self.tags.clone(),
+            extra: self.extra.clone(),
             cell: self.cell,
             home: self.home,
         }
+    }
+
+    /// Takes over the state of `other`, a changed copy of this entity, but stays the same entity:
+    /// its ids, its viewers and its place in the store remain. Viewers get every synched value
+    /// that differs.
+    pub fn replace_state(&mut self, other: Self) {
+        let old = std::mem::replace(self, other);
+        self.id = old.id;
+        self.uuid = old.uuid;
+        self.tracker = old.tracker;
+        self.cell = old.cell;
+        self.home = old.home;
+        let new = std::mem::replace(&mut self.metadata, old.metadata);
+        self.metadata.take_values(&new);
     }
 
     /// The bounding box of an entity of this size standing at `pos`.

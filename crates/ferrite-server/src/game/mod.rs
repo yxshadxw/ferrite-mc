@@ -155,6 +155,7 @@ mod dispenser;
 pub(crate) mod drops;
 mod entity_chest;
 pub(crate) mod entity_index;
+mod entity_layout;
 mod entity_save;
 mod item_keep;
 mod runtime_persist;
@@ -277,14 +278,14 @@ mod tests {
         let player = Uuid::from_u128(5);
         let player_worlds = HashMap::from([(player, runtime)]);
         // The player's dimension is Overworld (runtime worlds reuse vanilla rules).
-        assert!(summon_for_player(
+        let dimension = Dimension::Overworld;
+        assert!(summon_entity_in(
             &worlds,
-            &player_worlds,
-            player,
-            Dimension::Overworld,
-            ferrite_entity::mob::MobKind::Cow,
+            summon_chain_world(&player_worlds, player, dimension, dimension),
+            "minecraft:cow".into(),
             [8.5, 64.0, 8.5],
-            false,
+            Default::default(),
+            None,
         ));
         assert_eq!(in_world(&worlds, runtime, chunk), 1);
         assert_eq!(in_world(&worlds, vanilla, chunk), 0);
@@ -377,22 +378,34 @@ mod tests {
         add_holds(&worlds, &mut holds, None, runtime, [chunk]);
         let player = Uuid::from_u128(5);
         let player_worlds = HashMap::from([(player, runtime)]);
-        assert!(summon_crystal_for_player(
+        assert!(summon_entity_in(
             &worlds,
-            &player_worlds,
-            player,
-            Dimension::Overworld,
+            summon_chain_world(
+                &player_worlds,
+                player,
+                Dimension::Overworld,
+                Dimension::Overworld,
+            ),
+            "minecraft:end_crystal".into(),
             [8.5, 64.0, 8.5],
+            Default::default(),
+            None,
         ));
         assert_eq!(in_world(&worlds, runtime, chunk), 1);
         assert_eq!(in_world(&worlds, vanilla, chunk), 0);
         // A chunk the player's world does not own keeps the "not loaded" outcome.
-        assert!(!summon_crystal_for_player(
+        assert!(!summon_entity_in(
             &worlds,
-            &player_worlds,
-            player,
-            Dimension::Overworld,
+            summon_chain_world(
+                &player_worlds,
+                player,
+                Dimension::Overworld,
+                Dimension::Overworld,
+            ),
+            "minecraft:end_crystal".into(),
             [1608.5, 64.0, 8.5],
+            Default::default(),
+            None,
         ));
         worlds.shutdown();
     }
@@ -1522,54 +1535,6 @@ fn fallback_place_tree(
     }
 }
 
-/// `/summon` from a player: spawns in the world the player stands in. False when the chunk is not loaded.
-#[cfg(test)]
-fn summon_for_player(
-    worlds: &Worlds,
-    player_worlds: &HashMap<Uuid, WorldId>,
-    uuid: Uuid,
-    fallback: Dimension,
-    kind: ferrite_entity::mob::MobKind,
-    pos: [f64; 3],
-    no_ai: bool,
-) -> bool {
-    summon_for_player_difficulty(
-        worlds,
-        player_worlds,
-        uuid,
-        fallback,
-        kind,
-        pos,
-        no_ai,
-        true,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn summon_for_player_difficulty(
-    worlds: &Worlds,
-    player_worlds: &HashMap<Uuid, WorldId>,
-    uuid: Uuid,
-    fallback: Dimension,
-    kind: ferrite_entity::mob::MobKind,
-    pos: [f64; 3],
-    no_ai: bool,
-    hard: bool,
-) -> bool {
-    let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-    let world = player_worlds
-        .get(&uuid)
-        .copied()
-        .unwrap_or(WorldId::Vanilla(fallback));
-    if worlds.owner_world(world, chunk).is_none() {
-        return false;
-    }
-    worlds.schedule_at_world_chunk(world, chunk, move |region| {
-        region.summon_with_difficulty(kind, pos, no_ai, hard);
-    });
-    true
-}
-
 /// The world an `execute summon` lands in: the sender's own, unless the chain moved to another
 /// dimension with `execute in`.
 fn summon_chain_world(
@@ -1634,28 +1599,6 @@ fn summon_chain_in_difficulty(
     true
 }
 
-/// `/summon end_crystal` from a player: lands in the world the player stands in. False when the chunk is not loaded.
-fn summon_crystal_for_player(
-    worlds: &Worlds,
-    player_worlds: &HashMap<Uuid, WorldId>,
-    uuid: Uuid,
-    fallback: Dimension,
-    pos: [f64; 3],
-) -> bool {
-    let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-    let world = player_worlds
-        .get(&uuid)
-        .copied()
-        .unwrap_or(WorldId::Vanilla(fallback));
-    if worlds.owner_world(world, chunk).is_none() {
-        return false;
-    }
-    worlds.schedule_at_world_chunk(world, chunk, move |region| {
-        region.summon_end_crystal(pos);
-    });
-    true
-}
-
 #[cfg(test)]
 fn summon_entity_in(
     worlds: &Worlds,
@@ -1693,21 +1636,14 @@ fn summon_entity_in_difficulty(
     true
 }
 
-fn summon_display_name(entity: &str) -> String {
-    if let Some(kind) = ferrite_entity::mob::MobKind::from_name(entity) {
-        return kind.display_name().to_owned();
-    }
-    let path = entity.strip_prefix("minecraft:").unwrap_or(entity);
-    path.split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                None => String::new(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// The name of an entity `/summon` just published, or of its type.
+fn summoned_name(state: &Mutex<commands::GameState>, uuid: Uuid, entity: &str) -> String {
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+    entities.get(uuid).map_or_else(
+        || region::entity_type_name(entity),
+        |one| one.display_name(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -4160,26 +4096,14 @@ async fn run(
                           commands::Action::Clear { targets, item, max_count } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, tally: tally.clone(), feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
                           commands::Action::Give { targets, item, count, item_name, components } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(if answer { CommandReply::Player(outbound.clone()) } else { CommandReply::Silent }) }); } } },
                           commands::Action::Experience { operation, targets, amount, unit } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(if answer { CommandReply::Player(outbound.clone()) } else { CommandReply::Silent }) }); } } },
-                          commands::Action::SummonCrystal { pos, dimension } => {
-                              if !summon_crystal_for_player(&worlds, &player_worlds, uuid, dimension, pos) {
-                                  chat(outbound, "That position is not loaded");
-                              }
-                          }
-                          commands::Action::Summon { kind, pos, no_ai } => {
-                              let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
-                              if summon_for_player_difficulty(&worlds, &player_worlds, uuid, runtime.dimension, kind, pos, no_ai, hard) {
-                                  chat(outbound, &format!("Summoned new {}", kind.display_name()));
-                              } else {
-                                  chat(outbound, "That position is not loaded");
-                              }
-                          },
-                          commands::Action::SummonEntity { entity, pos, dimension, nbt } => {
+                          commands::Action::SummonEntity { entity, uuid: summoned, pos, dimension, nbt } => {
                               let world = summon_chain_world(&player_worlds, uuid, runtime.dimension, dimension);
-                              let label = summon_display_name(&entity);
+                              let label = summoned_name(&command_state, summoned, &entity);
                               let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
-                              if summon_entity_in_difficulty(&worlds, world, entity, pos, nbt, None, hard) {
+                              if summon_entity_in_difficulty(&worlds, world, entity, pos, nbt, Some(summoned), hard) {
                                   chat(outbound, &format!("Summoned new {label}"));
                               } else {
+                                  command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.lock().unwrap_or_else(|e| e.into_inner()).forget(summoned);
                                   chat(outbound, "That position is not loaded");
                               }
                           },
@@ -4496,31 +4420,14 @@ async fn run(
                           commands::Action::Clear { targets, item, max_count } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, tally: tally.clone(), feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
                           commands::Action::Give { targets, item, count, item_name, components } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(if answer { CommandReply::console(capture.as_ref()) } else { CommandReply::Silent }) }); } } },
                           commands::Action::Experience { operation, targets, amount, unit } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(if answer { CommandReply::console(capture.as_ref()) } else { CommandReply::Silent }) }); } } },
-                          commands::Action::SummonCrystal { pos, dimension } => {
-                              let chunk = ferrite_region::ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-                              if worlds.owner(dimension, chunk).is_some() {
-                                  worlds.schedule_at_chunk(dimension, chunk, move |region| { region.summon_end_crystal(pos); });
-                              } else {
-                                  tracing::warn!("summon end crystal target chunk is not loaded");
-                              }
-                          }
-                          commands::Action::Summon { kind, pos, no_ai } => {
-                              let chunk = ferrite_region::ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
-                              if worlds.owner(runtime.dimension, chunk).is_some() {
-                                  let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
-                                  worlds.schedule_at_chunk(runtime.dimension, chunk, move |region| { region.summon_with_difficulty(kind, pos, no_ai, hard); });
-                                  say(&format!("Summoned new {}", kind.display_name()));
-                              } else {
-                                  tracing::warn!("summon target chunk is not loaded");
-                              }
-                          },
-                          commands::Action::SummonEntity { entity, pos, dimension, nbt } => {
-                              let label = summon_display_name(&entity);
+                          commands::Action::SummonEntity { entity, uuid: summoned, pos, dimension, nbt } => {
+                              let label = summoned_name(&command_state, summoned, &entity);
                               let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
-                              if summon_entity_in_difficulty(&worlds, WorldId::Vanilla(dimension), entity, pos, nbt, None, hard) {
+                              if summon_entity_in_difficulty(&worlds, WorldId::Vanilla(dimension), entity, pos, nbt, Some(summoned), hard) {
                                   say(&format!("Summoned new {label}"));
                               } else {
-                                  tracing::warn!("summon target chunk is not loaded");
+                                  command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.lock().unwrap_or_else(|e| e.into_inner()).forget(summoned);
+                                  say("That position is not loaded");
                               }
                           },
                           commands::Action::SummonChain { kind, pos, uuid: summoned, dimension } => {
@@ -6487,9 +6394,7 @@ impl CommandRuntime<'_> {
                         .or_else(|| {
                             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                             let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-                            entities
-                                .get(old)
-                                .map(|e| summon_display_name(e.type_name()))
+                            entities.get(old).map(|e| e.display_name())
                         })
                         .unwrap_or_default();
                     self.reply.key(
@@ -7035,11 +6940,9 @@ impl CommandRuntime<'_> {
             | Action::Clear { .. }
             | Action::Give { .. }
             | Action::Experience { .. }
-            | Action::Summon { .. }
             | Action::SummonEntity { .. }
             | Action::SummonChain { .. }
             | Action::SummonEntityChain { .. }
-            | Action::SummonCrystal { .. }
             | Action::GameRule(..)
             | Action::Enchant { .. } => false,
             // Plugin commands run in the dispatch loops, which own the plugin hooks.

@@ -1078,7 +1078,7 @@ mod tests {
             .id;
         for uuid in [mob, idle, steve] {
             index.insert(super::super::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid,
                 network_id: 1,
                 kind: zombie,

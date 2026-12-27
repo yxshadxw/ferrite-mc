@@ -132,8 +132,10 @@ pub fn mob_reward(kind: MobKind, baby: bool, cube_size: u8, rng: &mut Rng) -> i3
         K::PiglinBrute | K::Ravager => 20,
         K::Blaze | K::Guardian | K::ElderGuardian | K::Evoker | K::Breeze => 10,
         K::Vex | K::Endermite => 3,
+        K::SulfurCube if baby => 0,
+        K::SulfurCube => 1 + rng.next_int(2),
         // New in 26.3 and not verifiable here: leave them without an award.
-        K::SulfurCube | K::Parched | K::ZombieNautilus | K::HappyGhast => 0,
+        K::Parched | K::ZombieNautilus | K::HappyGhast => 0,
         kind if kind.is_hostile() => 5,
         _ if baby => 0,
         _ => 1 + rng.next_int(3),

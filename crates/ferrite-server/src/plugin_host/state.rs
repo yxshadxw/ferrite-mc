@@ -2554,7 +2554,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(crate::game::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: pig_uuid,
                 network_id: 77,
                 kind: pig_kind,
@@ -2681,7 +2681,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(crate::game::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: pig_uuid,
                 network_id: 77,
                 kind: ferrite_entity::mob::MobKind::Pig.entity_type(),

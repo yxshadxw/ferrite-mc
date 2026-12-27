@@ -596,7 +596,7 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
                         .lock()
                         .unwrap()
                         .insert(super::entity_index::CommandEntity {
-                            job: None,
+                            called: Default::default(),
                             uuid,
                             network_id: 0,
                             kind: kind.entity_type(),
@@ -637,7 +637,7 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
                 && let Some(props) = ferrite_data::entity_props::by_name(name)
             {
                 let entry = super::entity_index::CommandEntity {
-                    job: None,
+                    called: Default::default(),
                     uuid,
                     network_id: 0,
                     kind: props.id,
@@ -871,7 +871,7 @@ mod tests {
                     .unwrap()
                     .id;
                 index.insert(CommandEntity {
-                    job: None,
+                    called: Default::default(),
                     uuid,
                     network_id: 1,
                     kind,
@@ -953,7 +953,7 @@ mod tests {
             let state = source.state.lock().unwrap();
             let mut index = state.entities.lock().unwrap();
             index.insert(CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: horse,
                 network_id: 1,
                 kind: 0,
@@ -1145,7 +1145,7 @@ mod tests {
         let mob = Uuid::from_u128(0x31);
         let related = Uuid::from_u128(0x32);
         let entry = |uuid, tags: &[&str]| CommandEntity {
-            job: None,
+            called: Default::default(),
             uuid,
             network_id: uuid.as_u128() as i32,
             kind: 0,
@@ -1305,7 +1305,7 @@ mod tests {
             .lock()
             .unwrap()
             .insert(CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: Uuid::from_u128(9),
                 network_id: 9,
                 kind: 0,

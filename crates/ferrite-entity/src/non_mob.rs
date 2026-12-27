@@ -9,7 +9,7 @@ use ferrite_math::Vec3;
 use ferrite_protocol::packets::play::{ItemStack as WireItem, MetaValue};
 
 /// All non-mob decorative/utility 26.3 entity types handled by this module.
-pub const NON_MOB_TYPES: [&str; 11] = [
+pub const NON_MOB_TYPES: [&str; 13] = [
     "block_display",
     "item_display",
     "text_display",
@@ -21,6 +21,8 @@ pub const NON_MOB_TYPES: [&str; 11] = [
     "glow_item_frame",
     "painting",
     "leash_knot",
+    "cushion",
+    "marker",
 ];
 
 fn bare(name: &str) -> &str {
@@ -67,9 +69,108 @@ pub fn apply_metadata(data: &mut EntityData, short: &str) {
         "armor_stand" => {
             // ArmorStand: index 15 = flags byte (0x01 small, 0x04 arms, 0x08 noBasePlate, 0x10 marker)
             data.metadata.define(15, MetaValue::Byte(0));
+            for (index, (_, degrees)) in (ARMOR_STAND_POSE_INDEX..).zip(ARMOR_STAND_POSE) {
+                data.metadata.define(index, MetaValue::Rotations(degrees));
+            }
+            data.metadata.clear_dirty();
+        }
+        "cushion" => {
+            data.metadata
+                .define(CUSHION_COLOR_INDEX, MetaValue::DyeColor(0));
+            data.metadata.clear_dirty();
+        }
+        "block_display" | "item_display" | "text_display" => {
+            define_display(data, short);
             data.metadata.clear_dirty();
         }
         _ => {}
+    }
+}
+
+/// Metadata index of `Cushion.DATA_COLOR`.
+pub const CUSHION_COLOR_INDEX: u8 = 8;
+
+/// The first of the six pose rotations of an armor stand (`ArmorStand.DATA_HEAD_POSE`).
+pub const ARMOR_STAND_POSE_INDEX: u8 = 16;
+/// The parts of an armor stand in metadata order, with their save key and default degrees.
+pub const ARMOR_STAND_POSE: [(&str, [f32; 3]); 6] = [
+    ("Head", [0.0, 0.0, 0.0]),
+    ("Body", [0.0, 0.0, 0.0]),
+    ("LeftArm", [-10.0, 0.0, -10.0]),
+    ("RightArm", [-15.0, 0.0, 10.0]),
+    ("LeftLeg", [-1.0, 0.0, -1.0]),
+    ("RightLeg", [1.0, 0.0, 1.0]),
+];
+
+/// Metadata indices of the `Display` entities.
+pub mod display {
+    pub const INTERPOLATION_START: u8 = 8;
+    pub const INTERPOLATION_DURATION: u8 = 9;
+    pub const TELEPORT_DURATION: u8 = 10;
+    pub const TRANSLATION: u8 = 11;
+    pub const SCALE: u8 = 12;
+    pub const LEFT_ROTATION: u8 = 13;
+    pub const RIGHT_ROTATION: u8 = 14;
+    pub const BILLBOARD: u8 = 15;
+    pub const BRIGHTNESS: u8 = 16;
+    pub const VIEW_RANGE: u8 = 17;
+    pub const SHADOW_RADIUS: u8 = 18;
+    pub const SHADOW_STRENGTH: u8 = 19;
+    pub const WIDTH: u8 = 20;
+    pub const HEIGHT: u8 = 21;
+    pub const GLOW_COLOR: u8 = 22;
+    /// The block state, the item or the text, depending on the type.
+    pub const CONTENT: u8 = 23;
+    pub const ITEM_CONTEXT: u8 = 24;
+    pub const LINE_WIDTH: u8 = 24;
+    pub const BACKGROUND: u8 = 25;
+    pub const TEXT_OPACITY: u8 = 26;
+    pub const TEXT_FLAGS: u8 = 27;
+}
+
+fn define_display(data: &mut EntityData, short: &str) {
+    use display::*;
+    let meta = &mut data.metadata;
+    for index in [
+        INTERPOLATION_START,
+        INTERPOLATION_DURATION,
+        TELEPORT_DURATION,
+    ] {
+        meta.define(index, MetaValue::Int(0));
+    }
+    meta.define(TRANSLATION, MetaValue::Vector3([0.0; 3]));
+    meta.define(SCALE, MetaValue::Vector3([1.0; 3]));
+    for index in [LEFT_ROTATION, RIGHT_ROTATION] {
+        meta.define(index, MetaValue::Quaternion([0.0, 0.0, 0.0, 1.0]));
+    }
+    meta.define(BILLBOARD, MetaValue::Byte(0));
+    meta.define(BRIGHTNESS, MetaValue::Int(-1));
+    for (index, default) in [
+        (VIEW_RANGE, 1.0),
+        (SHADOW_RADIUS, 0.0),
+        (SHADOW_STRENGTH, 1.0),
+        (WIDTH, 0.0),
+        (HEIGHT, 0.0),
+    ] {
+        meta.define(index, MetaValue::Float(default));
+    }
+    meta.define(GLOW_COLOR, MetaValue::Int(-1));
+    match short {
+        "block_display" => meta.define(CONTENT, MetaValue::BlockState(0)),
+        "item_display" => {
+            meta.define(CONTENT, MetaValue::ItemStack(WireItem::default()));
+            meta.define(ITEM_CONTEXT, MetaValue::Byte(0));
+        }
+        _ => {
+            meta.define(
+                CONTENT,
+                MetaValue::Text(ferrite_protocol::types::NetworkText::Plain(String::new())),
+            );
+            meta.define(LINE_WIDTH, MetaValue::Int(200));
+            meta.define(BACKGROUND, MetaValue::Int(0x4000_0000));
+            meta.define(TEXT_OPACITY, MetaValue::Byte(-1));
+            meta.define(TEXT_FLAGS, MetaValue::Byte(0));
+        }
     }
 }
 

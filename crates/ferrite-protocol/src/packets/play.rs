@@ -522,6 +522,16 @@ pub enum MetaValue {
     ChickenSoundVariant(i32),
     /// Vanilla `HUMANOID_ARM`: `0` = Left, `1` = Right.
     HumanoidArm(i32),
+    /// Vanilla `COMPONENT`: a text display's text.
+    Text(crate::types::NetworkText),
+    /// Vanilla `ROTATIONS`: how far a part of an armor stand is turned, in degrees.
+    Rotations([f32; 3]),
+    /// Vanilla `VECTOR3`: a display's translation or scale.
+    Vector3([f32; 3]),
+    /// Vanilla `QUATERNION` (x, y, z, w): a display's rotations.
+    Quaternion([f32; 4]),
+    /// Vanilla `DYE_COLOR`: a cushion's colour.
+    DyeColor(i32),
     /// Vanilla `DIRECTION`: `0=down, 1=up, 2=north, 3=south, 4=west, 5=east`.
     Direction(i32),
     /// Vanilla `SNIFFER_STATE`: `0=idling, 1=feeling_happy, 2=scenting, 3=sniffing, 4=digging, 5=rising`.
@@ -593,6 +603,11 @@ impl MetaValue {
             Self::CopperGolemState(_) => 37,
             Self::WeatheringCopperState(_) => 38,
             Self::HumanoidArm(_) => 42,
+            Self::Text(_) => 5,
+            Self::Rotations(_) => 9,
+            Self::Vector3(_) => 39,
+            Self::Quaternion(_) => 40,
+            Self::DyeColor(_) => 43,
         }
     }
 }
@@ -665,7 +680,13 @@ impl Encode for MetaEntry {
             | MetaValue::ArmadilloState(id)
             | MetaValue::CopperGolemState(id)
             | MetaValue::WeatheringCopperState(id)
+            | MetaValue::DyeColor(id)
             | MetaValue::HumanoidArm(id) => VarInt(*id).encode(out),
+            MetaValue::Text(text) => text.encode(out),
+            MetaValue::Rotations(values) | MetaValue::Vector3(values) => {
+                values.iter().for_each(|value| value.encode(out));
+            }
+            MetaValue::Quaternion(values) => values.iter().for_each(|value| value.encode(out)),
             MetaValue::PaintingVariant(id) => VarInt(*id + 1).encode(out),
             MetaValue::Particle { id, argb } => {
                 VarInt(*id).encode(out);
@@ -775,10 +796,22 @@ impl MetaEntry {
             37 => MetaValue::CopperGolemState(VarInt::decode(buf)?.0),
             38 => MetaValue::WeatheringCopperState(VarInt::decode(buf)?.0),
             42 => MetaValue::HumanoidArm(VarInt::decode(buf)?.0),
+            43 => MetaValue::DyeColor(VarInt::decode(buf)?.0),
+            5 => MetaValue::Text(crate::types::NetworkText::decode(buf)?),
+            9 => MetaValue::Rotations(decode_floats(buf)?),
+            39 => MetaValue::Vector3(decode_floats(buf)?),
+            40 => MetaValue::Quaternion(decode_floats(buf)?),
             _ => return Err(DecodeError::Invalid("unsupported entity data serializer")),
         };
         Ok(Self { index, value })
     }
+}
+fn decode_floats<const N: usize>(buf: &mut &[u8]) -> Result<[f32; N], DecodeError> {
+    let mut values = [0.0; N];
+    for value in &mut values {
+        *value = f32::decode(buf)?;
+    }
+    Ok(values)
 }
 /// `set_entity_data`: changed data values, terminated by index 255.
 #[derive(Debug, Clone, PartialEq)]
@@ -2912,6 +2945,26 @@ mod interaction_tests {
                 MetaEntry {
                     index: 15,
                     value: MetaValue::HumanoidArm(1),
+                },
+                MetaEntry {
+                    index: 11,
+                    value: MetaValue::Vector3([1.0, 2.5, -3.0]),
+                },
+                MetaEntry {
+                    index: 13,
+                    value: MetaValue::Quaternion([0.0, 0.5, 0.0, 1.0]),
+                },
+                MetaEntry {
+                    index: 16,
+                    value: MetaValue::Rotations([-10.0, 0.0, 10.0]),
+                },
+                MetaEntry {
+                    index: 23,
+                    value: MetaValue::Text(crate::types::NetworkText::Plain("hi".into())),
+                },
+                MetaEntry {
+                    index: 9,
+                    value: MetaValue::DyeColor(14),
                 },
                 MetaEntry {
                     index: 19,

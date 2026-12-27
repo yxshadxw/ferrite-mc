@@ -18,6 +18,7 @@
 //! still loads. Entity UUIDs are stable across a save/reload, so item stacks and `/tag` names
 //! keep their owners. Effects and metadata beyond the item stack are not persisted yet.
 
+use super::entity_layout;
 use ferrite_entity::metadata::base;
 use ferrite_entity::{
     EntityData, EntityRecord, Flags, allocate_id, arrow::ArrowState, dragon::DragonPhase,
@@ -304,18 +305,13 @@ pub(super) fn apply_entity_nbt(
     };
     store.set_pos(key, updated.pos);
     store.set_vel(key, updated.vel);
+    if let Some(flags) = store.flags_mut(key) {
+        *flags = updated.flags;
+    }
     if let Some(data) = store.data_mut(key) {
-        data.yaw = updated.data.yaw;
-        data.pitch = updated.data.pitch;
-        data.tags = updated.data.tags;
-        data.custom_name = updated.data.custom_name;
-        data.equipment = updated.data.equipment;
-        if let Some(mob) = updated.data.mob {
-            data.mob = Some(mob);
-        }
-        if let Some(minecart) = updated.data.minecart {
-            data.minecart = Some(minecart);
-        }
+        let size = (data.width, data.height);
+        data.replace_state(updated.data);
+        (data.width, data.height) = size;
         ferrite_entity::mob::sync_state_metadata(data);
     }
     true
@@ -396,50 +392,39 @@ fn vec3_tag(value: Vec3) -> Tag {
 }
 
 fn vec3(c: &Compound, key: &str) -> Option<Vec3> {
-    match c.get(key) {
-        Some(Tag::List(List::Double(v))) if v.len() == 3 => Some(Vec3::new(v[0], v[1], v[2])),
-        _ => None,
-    }
+    let v = entity_layout::numbers(c.get(key)?)?;
+    (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
 }
 
-fn int(c: &Compound, key: &str) -> Option<i32> {
-    match c.get(key) {
-        Some(Tag::Int(value)) => Some(*value),
-        Some(Tag::Short(value)) => Some(i32::from(*value)),
-        _ => None,
-    }
+/// A number of any type, as vanilla's `ValueInput.getIntOr` and its siblings read it.
+fn number(c: &Compound, key: &str) -> Option<f64> {
+    c.get(key).and_then(entity_layout::number)
+}
+
+pub(super) fn int(c: &Compound, key: &str) -> Option<i32> {
+    number(c, key).map(|value| value as i32)
 }
 
 fn long(c: &Compound, key: &str) -> Option<i64> {
     match c.get(key) {
         Some(Tag::Long(value)) => Some(*value),
-        Some(Tag::Int(value)) => Some(i64::from(*value)),
-        Some(Tag::Short(value)) => Some(i64::from(*value)),
-        _ => None,
+        _ => number(c, key).map(|value| value as i64),
     }
 }
 
-fn float(c: &Compound, key: &str) -> Option<f32> {
-    match c.get(key) {
-        Some(Tag::Float(value)) => Some(*value),
-        Some(Tag::Double(value)) => Some(*value as f32),
-        _ => None,
-    }
+pub(super) fn float(c: &Compound, key: &str) -> Option<f32> {
+    number(c, key).map(|value| value as f32)
 }
 
-fn double(c: &Compound, key: &str) -> Option<f64> {
-    match c.get(key) {
-        Some(Tag::Double(value)) => Some(*value),
-        Some(Tag::Float(value)) => Some(f64::from(*value)),
-        _ => None,
-    }
+pub(super) fn double(c: &Compound, key: &str) -> Option<f64> {
+    number(c, key)
 }
 
-fn boolean(c: &Compound, key: &str) -> bool {
-    matches!(c.get(key), Some(Tag::Byte(value)) if *value != 0)
+pub(super) fn boolean(c: &Compound, key: &str) -> bool {
+    number(c, key).is_some_and(|value| value != 0.0)
 }
 
-fn uuid_field(c: &Compound, key: &str) -> Option<Uuid> {
+pub(super) fn uuid_field(c: &Compound, key: &str) -> Option<Uuid> {
     match c.get(key) {
         Some(Tag::IntArray(words)) => uuid_from_words(words),
         _ => None,
@@ -525,7 +510,7 @@ fn villager_to_nbt(state: &ferrite_entity::villager::VillagerState, c: &mut Comp
     if let Some([x, y, z]) = state.bell {
         c.insert("Bell".into(), Tag::IntArray(vec![x, y, z]));
     }
-    c.insert("LastRestock".into(), Tag::Long(state.last_restock));
+    c.insert("LastRestock".into(), Tag::Long(state.last_restock.max(0)));
     c.insert(
         "FoodLevel".into(),
         Tag::Byte(state.food_level.clamp(0, 127) as i8),
@@ -650,7 +635,15 @@ fn villager_from_nbt(
 /// The 3D direction of each 2D one, in vanilla order: south, west, north, east.
 const PAINTING_FACINGS: [i32; 4] = [3, 4, 2, 5];
 
+/// An entity as vanilla saves it, with Ferrite's own state in one extra compound.
 pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
+    let key = ferrite_data::entity_props::get(record.data.kind).key;
+    let raw = own_fields(record)?;
+    Some(entity_layout::to_vanilla(key, &record.data, raw))
+}
+
+/// Everything Ferrite keeps of an entity, before `entity_layout` gives it vanilla's names.
+fn own_fields(record: &EntityRecord) -> Option<Compound> {
     let data = &record.data;
     let props = ferrite_data::entity_props::get(data.kind);
     let mut c = Compound::new();
@@ -849,16 +842,16 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
         c.insert("LootDropped".into(), Tag::Byte(mob.loot_dropped as i8));
         c.insert("NoAI".into(), Tag::Byte(mob.no_ai as i8));
         c.insert("WanderTimer".into(), Tag::Int(mob.wander_timer as i32));
-        c.insert(
-            "DragonPhase".into(),
-            Tag::String(mob.dragon_phase.name().to_owned()),
-        );
-        c.insert(
-            "DragonPhaseTicks".into(),
-            Tag::Int(mob.dragon_phase_ticks as i32),
-        );
-        c.insert("PerchFlames".into(), Tag::Int(i32::from(mob.perch_flames)));
         if mob.kind == MobKind::EnderDragon {
+            c.insert(
+                "DragonPhase".into(),
+                Tag::String(mob.dragon_phase.name().to_owned()),
+            );
+            c.insert(
+                "DragonPhaseTicks".into(),
+                Tag::Int(mob.dragon_phase_ticks as i32),
+            );
+            c.insert("PerchFlames".into(), Tag::Int(i32::from(mob.perch_flames)));
             if mob.dragon_phase == DragonPhase::ChargePlayer {
                 if let Some(target) = mob.dragon_charge_target
                     && target.x.is_finite()
@@ -878,18 +871,11 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
                 c.insert("DragonYawRate".into(), Tag::Float(mob.dragon_yaw_rate));
             }
         }
-        if let Some((name, props)) = mob.carried.and_then(ferrite_data::blocks::state) {
-            // `Enderman.addAdditionalSaveData`: the carried block as a block state compound.
-            let mut state = Compound::new();
-            state.insert("Name".into(), Tag::String(name.to_owned()));
-            if !props.is_empty() {
-                let mut properties = Compound::new();
-                for (key, value) in props {
-                    properties.insert((*key).into(), Tag::String((*value).to_owned()));
-                }
-                state.insert("Properties".into(), Tag::Compound(properties));
-            }
-            c.insert("carriedBlockState".into(), Tag::Compound(state));
+        if let Some(state) = mob.carried {
+            c.insert(
+                "carriedBlockState".into(),
+                entity_layout::block_state_tag(state),
+            );
         }
         if mob.kind == MobKind::Creeper {
             c.insert("powered".into(), Tag::Byte(mob.powered as i8));
@@ -1035,7 +1021,10 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
             let name = if v == 1 { "brown" } else { "red" };
             c.insert("Type".into(), Tag::String(name.to_owned()));
         }
-        if matches!(mob.kind, MobKind::Slime | MobKind::MagmaCube) {
+        if matches!(
+            mob.kind,
+            MobKind::Slime | MobKind::MagmaCube | MobKind::SulfurCube
+        ) {
             c.insert(
                 "Size".into(),
                 Tag::Int(i32::from(mob.cube_size.saturating_sub(1))),
@@ -1228,7 +1217,24 @@ pub(super) fn entity_to_nbt(record: &EntityRecord) -> Option<Compound> {
     Some(c)
 }
 
-pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
+pub fn entity_from_nbt(saved: &Compound) -> Option<EntityRecord> {
+    let mut record = build(saved)?;
+    let key = ferrite_data::entity_props::get(record.data.kind).key;
+    let (pos, vel, flags) = (record.pos, record.vel, record.flags);
+    entity_layout::finish(key, &mut record.data, saved, |data| {
+        own_fields(&EntityRecord {
+            pos,
+            vel,
+            flags,
+            data: data.clone_for_snapshot(),
+        })
+    });
+    record.data.metadata.clear_dirty();
+    Some(record)
+}
+
+fn build(saved: &Compound) -> Option<EntityRecord> {
+    let c = saved;
     let Some(Tag::String(name)) = c.get("id") else {
         tracing::warn!("skipping a saved entity without an id");
         return None;
@@ -1237,6 +1243,14 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         tracing::warn!(id = %name, "dropping a saved entity of an unknown type");
         return None;
     };
+    let c = &entity_layout::from_vanilla(props.key, saved);
+    // `ItemEntity.readAdditionalSaveData` discards an entity without an item.
+    if props.key == "minecraft:item"
+        && !matches!(c.get("Item"), Some(Tag::Compound(item))
+            if ferrite_item::ItemStack::from_nbt(item).is_ok_and(|stack| !stack.is_empty()))
+    {
+        return None;
+    }
     let Some(pos) = vec3(c, "Pos") else {
         tracing::warn!(id = %name, "skipping a saved entity without a valid Pos");
         return None;
@@ -1268,9 +1282,9 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             _ => int(c, key),
         };
         if matches!(bare_kind, "item_frame" | "glow_item_frame") {
-            if let Some(facing) = byte_or_int("Facing").filter(|f| (0..6).contains(f)) {
-                data.spawn_data = facing;
-            }
+            data.spawn_data = byte_or_int("Facing")
+                .filter(|f| (0..6).contains(f))
+                .unwrap_or(0);
         } else if bare_kind == "painting"
             && let Some(flat) = byte_or_int("facing").and_then(|f| usize::try_from(f).ok())
             && let Some(&facing) = PAINTING_FACINGS.get(flat)
@@ -1365,11 +1379,12 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         data.effects.glowing_tag = true;
         data.metadata.set_shared_flag(base::FLAG_GLOWING, true);
     }
-    if let Some(Tag::List(List::Float(rotation))) = c.get("Rotation")
+    if let Some(rotation) = c.get("Rotation").and_then(entity_layout::numbers)
         && rotation.len() == 2
     {
-        data.yaw = rotation[0];
-        data.pitch = rotation[1];
+        data.yaw = rotation[0] as f32;
+        data.pitch = rotation[1] as f32;
+        data.head_yaw = data.yaw;
     }
     data.tick_count = int(c, "TickCount").unwrap_or(0).max(0) as u32;
     if let Some(Tag::List(List::String(tags))) = c.get("Tags") {
@@ -1386,12 +1401,7 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             Tag::Compound(item) => ferrite_item::ItemStack::from_nbt(item).ok(),
             _ => None,
         })
-        .filter(|stack| !stack.is_empty())
-        .or_else(|| {
-            (props.key == "minecraft:item")
-                .then(|| ferrite_item::ItemStack::from_name("minecraft:stone"))
-                .flatten()
-        });
+        .filter(|stack| !stack.is_empty());
     if let Some(stack) = item_stack {
         data.metadata.define(
             ferrite_entity::metadata::item::ITEM,
@@ -1476,12 +1486,25 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
     };
     if let Some(kind) = resolved_mob_kind {
         let mut mob = MobState::new(kind);
+        // What a fresh mob is given comes from its spawn, not from its data.
+        mob.equipment = Default::default();
         data.metadata.define_mob(kind);
+        if matches!(
+            kind,
+            MobKind::Slime | MobKind::MagmaCube | MobKind::SulfurCube
+        ) {
+            let size = int(c, "Size").unwrap_or(0).saturating_add(1).clamp(1, 127) as u8;
+            ferrite_entity::mob::set_cube_size_state(&mut mob, size);
+        }
         mob.health = float(c, "Health").unwrap_or(mob.health);
         mob.hurt_time = int(c, "HurtTime").unwrap_or(0).clamp(0, i16::MAX as i32) as u16;
         mob.no_action_time = int(c, "NoActionTime").unwrap_or(0).max(0) as u32;
         mob.fall_distance = float(c, "FallDistance").unwrap_or(0.0);
-        mob.despawns = boolean(c, "Despawns");
+        mob.despawns = if c.contains_key("Despawns") {
+            boolean(c, "Despawns")
+        } else {
+            kind.despawns_when_far()
+        };
         mob.persistent = boolean(c, "PersistenceRequired");
         mob.loot_dropped = boolean(c, "LootDropped");
         mob.no_ai = boolean(c, "NoAI");
@@ -1589,21 +1612,9 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         if kind.is_tameable() {
             ferrite_entity::tame::define_metadata(&mut data.metadata, &mob);
         }
-        if let Some(Tag::Compound(state)) = c.get("carriedBlockState")
-            && let Some(Tag::String(name)) = state.get("Name")
-        {
-            let props: Vec<(&str, &str)> = match state.get("Properties") {
-                Some(Tag::Compound(p)) => p
-                    .iter()
-                    .filter_map(|(k, v)| match v {
-                        Tag::String(v) => Some((k.as_str(), v.as_str())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            mob.carried = ferrite_data::blocks::state_id(name, &props);
-        }
+        mob.carried = c
+            .get("carriedBlockState")
+            .and_then(entity_layout::block_state);
         if kind == MobKind::Enderman {
             // The metadata is rebuilt from the saved state so a player who starts
             // tracking right after a reload sees the carried block.
@@ -1616,11 +1627,11 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         if kind == MobKind::Creeper {
             mob.powered = boolean(c, "powered");
             mob.ignited = boolean(c, "ignited");
-            if let Some(Tag::Short(fuse)) = c.get("Fuse") {
-                mob.fuse = (*fuse).max(0) as u16;
+            if let Some(fuse) = int(c, "Fuse") {
+                mob.fuse = fuse.clamp(0, i32::from(i16::MAX)) as u16;
             }
-            if let Some(Tag::Byte(radius)) = c.get("ExplosionRadius") {
-                mob.explosion_radius = (*radius).max(0) as u8;
+            if let Some(radius) = int(c, "ExplosionRadius") {
+                mob.explosion_radius = radius.clamp(0, i32::from(i8::MAX)) as u8;
             }
             ferrite_entity::creeper::define_metadata(&mut data.metadata);
             data.metadata.set(
@@ -1694,10 +1705,7 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             data.equipment.drop_chances_from_nbt(dc);
         }
         if kind == MobKind::Sheep {
-            mob.wool_color = match c.get("Color") {
-                Some(Tag::Byte(id)) => (*id & 15) as u8,
-                _ => 0,
-            };
+            mob.wool_color = (int(c, "Color").unwrap_or(0) & 15) as u8;
             mob.sheared = boolean(c, "Sheared");
             ferrite_entity::sheep::define_metadata(&mut data.metadata, &mob);
         }
@@ -1712,10 +1720,8 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             // `Goat.IsScreamingGoat` defaults false; both horns default true.
             mob.screaming = boolean(c, "IsScreamingGoat");
             // `getBooleanOr(name, true)`: a missing or non-boolean key leaves the horn on.
-            mob.has_left_horn =
-                !matches!(c.get("HasLeftHorn"), Some(Tag::Byte(value)) if *value == 0);
-            mob.has_right_horn =
-                !matches!(c.get("HasRightHorn"), Some(Tag::Byte(value)) if *value == 0);
+            mob.has_left_horn = !c.contains_key("HasLeftHorn") || boolean(c, "HasLeftHorn");
+            mob.has_right_horn = !c.contains_key("HasRightHorn") || boolean(c, "HasRightHorn");
         }
         if kind == MobKind::IronGolem {
             mob.player_created = boolean(c, "PlayerCreated");
@@ -1745,12 +1751,6 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
             && let Some(Tag::String(ty)) = c.get("Type")
         {
             mob.variant = Some(u8::from(ty == "brown"));
-        }
-        if matches!(kind, MobKind::Slime | MobKind::MagmaCube)
-            && let Some(raw_size) = int(c, "Size")
-        {
-            let size = (raw_size + 1).clamp(1, 127) as u8;
-            ferrite_entity::mob::set_cube_size_state(&mut mob, size);
         }
         if matches!(
             kind,
@@ -1849,6 +1849,19 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         }
     }
 
+    if data
+        .mob
+        .is_some_and(|mob| mob.kind == MobKind::ZombieVillager)
+    {
+        data.villager = Some(villager_from_nbt(c, data.uuid, pos).unwrap_or_else(|| {
+            use ferrite_entity::villager::{Profession, VillagerState};
+            // `ZombieVillager.initializeZombieVillagerData`: any profession.
+            let mut state = VillagerState::new(Default::default(), [pos.x, pos.y, pos.z]);
+            let pick = data.uuid.as_u128() % Profession::ALL.len() as u128;
+            state.profession = Profession::ALL[pick as usize];
+            state
+        }));
+    }
     if let Some(kind @ (MobKind::Villager | MobKind::WanderingTrader)) =
         data.mob.as_ref().map(|mob| mob.kind)
     {
@@ -1887,7 +1900,7 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         // `new_orb` sets up the synched value accessor; the saved state overrides the rest.
         let value = int(c, "OrbValue")
             .or_else(|| int(c, "Value"))
-            .unwrap_or(1)
+            .unwrap_or(0)
             .max(0);
         let mut record = ferrite_entity::experience::new_orb(pos, value);
         record.data.uuid = data.uuid;
@@ -1932,25 +1945,7 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
     }
     data.block_state = int(c, "BlockState")
         .and_then(|state| u16::try_from(state).ok())
-        .or_else(|| {
-            let Tag::Compound(state) = c.get("BlockState")? else {
-                return None;
-            };
-            let Some(Tag::String(name)) = state.get("Name") else {
-                return None;
-            };
-            let props_list: Vec<(&str, &str)> = match state.get("Properties") {
-                Some(Tag::Compound(p)) => p
-                    .iter()
-                    .filter_map(|(k, v)| match v {
-                        Tag::String(v) => Some((k.as_str(), v.as_str())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            ferrite_data::blocks::state_id(name, &props_list)
-        })
+        .or_else(|| c.get("BlockState").and_then(entity_layout::block_state))
         .or_else(|| {
             (props.key == "minecraft:falling_block")
                 .then(|| ferrite_data::blocks::default_state("minecraft:sand"))
@@ -1984,6 +1979,10 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
         let eye = ferrite_entity::eye::new_eye(pos, &mut rng);
         data.metadata = eye.data.metadata;
         data.eye = eye.data.eye;
+        if let Some(state) = &mut data.eye {
+            // `EyeOfEnder.readAdditionalSaveData` knows only the item.
+            state.loose = true;
+        }
     }
     if let Some(state) = &mut data.minecart {
         match props.key {
@@ -2041,6 +2040,92 @@ pub fn entity_from_nbt(c: &Compound) -> Option<EntityRecord> {
     }
     record.data.metadata.clear_dirty();
     Some(record)
+}
+
+/// An entity and the vehicle it rides.
+pub(super) type Rider = (Option<Uuid>, EntityRecord);
+
+/// What `/summon entity` creates: the entity under `uuid`, then its passengers with the vehicle
+/// each one rides. The same arguments give the same entities, so the command can show one before
+/// its region has made it. `None` when the data is no entity.
+pub(super) fn summoned(
+    entity: &str,
+    pos: [f64; 3],
+    nbt: &Compound,
+    uuid: Uuid,
+    hard: bool,
+) -> Option<Vec<Rider>> {
+    let at = Vec3::new(pos[0], pos[1], pos[2]);
+    let mut rng = ferrite_entity::Rng::new(uuid.as_u128() as u64);
+    // `Mob.finalizeSpawn` runs only for a summon without data.
+    if nbt.is_empty() {
+        let mut record = if matches!(entity, "minecraft:end_crystal" | "end_crystal") {
+            ferrite_entity::dragon::new_crystal(at)
+        } else if let Some(vehicle) = ferrite_entity::vehicle::new_vehicle(entity, at, 0.0) {
+            vehicle
+        } else if let Some(kind) = MobKind::from_name(entity) {
+            let mut mob = ferrite_entity::mob::new_mob_with_difficulty(kind, at, &mut rng, hard);
+            if kind == MobKind::Spider
+                && let Some(effect) = ferrite_entity::spider::random_spawn_effect(&mut rng, hard)
+            {
+                mob.data
+                    .effects
+                    .add(ferrite_entity::effect::MobEffectInstance::new(
+                        effect.id(),
+                        -1,
+                        0,
+                    ));
+            }
+            mob
+        } else {
+            let mut plain = Compound::new();
+            plain.insert("id".into(), Tag::String(entity.to_owned()));
+            plain.insert("Pos".into(), vec3_tag(at));
+            entity_from_nbt(&plain)?
+        };
+        record.data.uuid = uuid;
+        return Some(vec![(None, record)]);
+    }
+    let mut root = nbt.clone();
+    if entity.ends_with("turtle") && !root.contains_key("home_pos") {
+        // Vanilla reads the data before it places the turtle, so its home is the origin.
+        root.insert("home_pos".into(), Tag::IntArray(vec![0; 3]));
+    }
+    if entity.ends_with("tadpole") && !root.contains_key("FromBucket") {
+        root.insert("FromBucket".into(), Tag::Byte(1));
+    }
+    root.insert("id".into(), Tag::String(entity.to_owned()));
+    root.insert("UUID".into(), Tag::IntArray(uuid_words(uuid)));
+    let mut all = Vec::new();
+    load_with_passengers(&root, at, None, &mut rng, &mut all);
+    (!all.is_empty()).then_some(all)
+}
+
+/// `EntityType.loadEntityRecursive`: `saved` at `at`, followed by its passengers.
+fn load_with_passengers(
+    saved: &Compound,
+    at: Vec3,
+    vehicle: Option<Uuid>,
+    rng: &mut ferrite_entity::Rng,
+    all: &mut Vec<Rider>,
+) {
+    let mut saved = saved.clone();
+    let passengers = saved.shift_remove("Passengers");
+    saved.insert("Pos".into(), vec3_tag(at));
+    if uuid_field(&saved, "UUID").is_none() {
+        let words = (0..4).map(|_| rng.next_int(i32::MAX)).collect();
+        saved.insert("UUID".into(), Tag::IntArray(words));
+    }
+    let Some(record) = entity_from_nbt(&saved) else {
+        return;
+    };
+    let uuid = record.data.uuid;
+    all.push((vehicle, record));
+    if let Some(Tag::List(List::Compound(passengers))) = passengers {
+        for passenger in &passengers {
+            load_with_passengers(passenger, at, Some(uuid), rng, all);
+        }
+    }
 }
 
 /// `EntityTypes.OP_ONLY_CUSTOM_DATA`: entities whose `minecraft:entity_data` only an operator's
@@ -2449,8 +2534,7 @@ mod tests {
         let Tag::List(List::Compound(entities)) = root.get_mut("Entities").unwrap() else {
             panic!("expected Entities list");
         };
-        assert!(entities[0].shift_remove("DragonChargeTarget").is_some());
-        assert!(entities[0].shift_remove("NoPhysics").is_some());
+        assert!(entities[0].shift_remove(entity_layout::OWN).is_some());
         let mut loaded = from_nbt(&nbt);
         let reloaded = loaded.pop().expect("reloaded dragon");
         assert!(

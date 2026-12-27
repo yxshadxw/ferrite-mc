@@ -889,7 +889,7 @@ fn execute_with_data(ctx: &CommandContext<Source>, kind: WithSource) -> Result<i
                 .or_else(|| {
                     let index = state.entities.lock().unwrap();
                     index
-                        .nbt_of(first.uuid)
+                        .visible_nbt_of(first.uuid)
                         .or_else(|| {
                             index
                                 .get(first.uuid)
@@ -1382,7 +1382,7 @@ mod tests {
             let mut index = state.entities.lock().unwrap();
             for i in [1u128, 2u128, 3u128] {
                 index.insert(crate::game::entity_index::CommandEntity {
-                    job: None,
+                    called: Default::default(),
                     uuid: uuid::Uuid::from_u128(i),
                     network_id: i as i32,
                     kind: pig_id,
@@ -1499,7 +1499,7 @@ mod tests {
             let state = source.state.lock().unwrap();
             let mut index = state.entities.lock().unwrap();
             index.insert(crate::game::entity_index::CommandEntity {
-                job: None,
+                called: Default::default(),
                 uuid: mob_uuid,
                 network_id: 22,
                 kind: cow_id,

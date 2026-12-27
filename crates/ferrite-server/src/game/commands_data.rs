@@ -258,7 +258,6 @@ enum DataEntityTarget {
 
 pub(super) fn fallback_entity_nbt(entity: &super::entity_index::CommandEntity) -> Compound {
     let mut c = Compound::new();
-    c.insert("id".into(), Tag::String(entity.type_name().to_owned()));
     let raw = entity.uuid.as_u128();
     c.insert(
         "UUID".into(),
@@ -718,7 +717,7 @@ fn get(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError
                     .entities
                     .lock()
                     .unwrap()
-                    .nbt_of(entity.uuid)
+                    .visible_nbt_of(entity.uuid)
                     .unwrap_or_else(|| fallback_entity_nbt(&entity));
                 drop(state);
                 let value = resolve_path(&Tag::Compound(nbt), &path)?;
@@ -1010,7 +1009,7 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Vec<Tag
                 let state = ctx.source().state.lock().unwrap();
                 let entities = state.entities.lock().unwrap();
                 let compound = entities
-                    .nbt_of(entity.uuid)
+                    .visible_nbt_of(entity.uuid)
                     .unwrap_or_else(|| fallback_entity_nbt(&entity));
                 resolve_all(&Tag::Compound(compound), &path)
             }

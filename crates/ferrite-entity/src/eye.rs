@@ -15,6 +15,8 @@ pub const REACH: f64 = 12.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EyeState {
+    /// It has no target and just hovers, like one from `/summon` or a save.
+    pub loose: bool,
     /// Where the eye is heading; `None` until the region has located one.
     pub target: Option<Vec3>,
     pub life: i32,
@@ -45,6 +47,7 @@ pub fn new_eye(pos: Vec3, rng: &mut Rng) -> EntityRecord {
         MetaValue::ItemStack(eye_item),
     );
     data.eye = Some(EyeState {
+        loose: false,
         target: None,
         life: 0,
         survives: rng.next_int(5) > 0,
@@ -115,7 +118,8 @@ pub fn untargeted(store: &EntityStore) -> Vec<(EntityKey, Vec3)> {
         .iter()
         .filter_map(|&key| {
             let data = store.data(key)?;
-            (data.kind == kind && data.eye.as_ref()?.target.is_none())
+            let state = data.eye.as_ref()?;
+            (data.kind == kind && state.target.is_none() && !state.loose)
                 .then(|| store.pos(key).map(|pos| (key, pos)))?
         })
         .collect()
@@ -154,14 +158,18 @@ pub fn tick_eyes(store: &mut EntityStore) -> Vec<Ended> {
         let Some(state) = data.eye.clone() else {
             continue;
         };
-        let Some(target) = state.target else {
+        if state.target.is_none() && !state.loose {
             continue;
-        };
+        }
         if store.flags(key).is_none_or(|f| f.has(Flags::REMOVED)) {
             continue;
         }
         let pos = store.pos(key).unwrap_or_default();
-        let (next, vel) = step(pos, store.vel(key).unwrap_or_default(), target);
+        let vel = store.vel(key).unwrap_or_default();
+        let (next, vel) = match state.target {
+            Some(target) => step(pos, vel, target),
+            None => (pos + vel, vel),
+        };
         store.set_vel(key, vel);
         store.set_pos(key, next);
         let data = store.data_mut(key).unwrap();
@@ -247,5 +255,19 @@ mod tests {
         let ended = tick_eyes(&mut store);
         assert_eq!(ended.len(), 1);
         assert!(!ended[0].drops);
+    }
+
+    #[test]
+    fn a_loose_eye_hovers_without_asking_for_a_target() {
+        let mut store = EntityStore::default();
+        let at = Vec3::new(0.0, 70.0, 0.0);
+        let key = store.insert(new_eye(at, &mut Rng::new(1)));
+        store.data_mut(key).unwrap().eye.as_mut().unwrap().loose = true;
+        assert!(untargeted(&store).is_empty());
+        for _ in 0..LIFETIME {
+            assert!(tick_eyes(&mut store).is_empty());
+        }
+        assert_eq!(store.pos(key), Some(at));
+        assert_eq!(tick_eyes(&mut store).len(), 1);
     }
 }

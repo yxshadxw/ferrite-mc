@@ -1094,7 +1094,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(super::super::entity_index::CommandEntity {
-                    job: None,
+                    called: Default::default(),
                     uuid: cow_uuid,
                     network_id: 7,
                     kind: cow_id,

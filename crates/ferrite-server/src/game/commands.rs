@@ -1057,11 +1057,6 @@ pub enum Action {
         stacks: Vec<ferrite_item::ItemStack>,
         table: Option<String>,
     },
-    /// `/summon minecraft:end_crystal`: the crystal is not a mob, so it has its own action.
-    SummonCrystal {
-        pos: [f64; 3],
-        dimension: super::Dimension,
-    },
     /// `/ride <target> mount <vehicle>` or `dismount` (`vehicle` is `None`).
     Ride {
         target: EntityTarget,
@@ -1183,16 +1178,11 @@ pub enum Action {
         count: Option<usize>,
         dimension: Option<String>,
     },
-    /// `/summon`: create a mob at an absolute position.
-    Summon {
-        kind: MobKind,
-        pos: [f64; 3],
-        /// `{NoAI:1b}` in the optional data tag: the mob gets no goals.
-        no_ai: bool,
-    },
-    /// `/summon`: create a non-mob entity or a mob carrying full NBT fields.
+    /// `/summon`: create an entity from its data (empty for a plain one) under `uuid`, which the
+    /// command already published.
     SummonEntity {
         entity: String,
+        uuid: Uuid,
         pos: [f64; 3],
         dimension: super::Dimension,
         nbt: ferrite_nbt::Compound,
@@ -1733,55 +1723,78 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
         }
         None => None,
     };
-    if (name == "minecraft:end_crystal" || name == "end_crystal") && parsed_nbt.is_none() {
-        return send(
-            ctx.source(),
-            Action::SummonCrystal {
-                pos,
-                dimension: ctx.source().dimension,
-            },
-        );
-    }
-    if let Some(kind) = MobKind::from_name(name) {
-        let only_no_ai_or_silent = parsed_nbt
-            .as_ref()
-            .is_none_or(|c| c.keys().all(|k| k == "NoAI"));
-        if only_no_ai_or_silent && ctx.source().dimension == super::Dimension::Overworld {
-            let no_ai = parsed_nbt
-                .as_ref()
-                .is_some_and(|c| matches!(c.get("NoAI"), Some(Tag::Byte(b)) if *b != 0));
-            return send(ctx.source(), Action::Summon { kind, pos, no_ai });
-        }
-        return send(
-            ctx.source(),
-            Action::SummonEntity {
-                entity: kind.name().to_owned(),
-                pos,
-                dimension: ctx.source().dimension,
-                nbt: parsed_nbt.unwrap_or_default(),
-            },
-        );
-    }
-    if (is_summonable_non_mob(name) || ferrite_entity::vehicle::is_vehicle_name(name))
-        && let Some(props) = ferrite_data::entity_props::by_name(name)
+    let Some(props) = ferrite_data::entity_props::by_name(name) else {
+        return Err(CommandError::failed(super::feedback::render(
+            "argument.resource.not_found",
+            &[name, "minecraft:entity_type"],
+        )));
+    };
+    let key = props.key;
+    let kind = MobKind::from_name(key);
+    if kind.is_none()
+        && !is_summonable_non_mob(key)
+        && !ferrite_entity::vehicle::is_vehicle_name(key)
     {
-        return send(
-            ctx.source(),
-            Action::SummonEntity {
-                entity: props.key.to_owned(),
-                pos,
-                dimension: ctx.source().dimension,
-                nbt: parsed_nbt.unwrap_or_default(),
-            },
-        );
+        return Err(CommandError::failed(super::feedback::render(
+            "entity.not_summonable",
+            &[key],
+        )));
     }
-    if ferrite_data::entity_props::by_name(name).is_some() {
-        Err(CommandError::failed(format!(
-            "Unable to summon entity {name}"
-        )))
-    } else {
-        Err(CommandError::failed(format!("Invalid entity {name}")))
+    let failed = |message| CommandError::failed(super::feedback::render(message, &[]));
+    // `Level.isInSpawnableBounds`
+    let within = |value: f64, limit: f64| value.floor() >= -limit && value.floor() < limit;
+    if !(within(pos[0], 30_000_000.0) && within(pos[1], 20_000_000.0))
+        || !within(pos[2], 30_000_000.0)
+    {
+        return Err(failed("commands.summon.invalidPosition"));
     }
+    let nbt = parsed_nbt.unwrap_or_default();
+    let state = ctx.source().state.lock().unwrap();
+    if state.difficulty == 0 && kind.is_some_and(|kind| !kind.allowed_in_peaceful()) {
+        return Err(failed("commands.summon.failed.peaceful"));
+    }
+    let given = super::entity_save::uuid_field(&nbt, "UUID");
+    let uuid = given.unwrap_or_else(ferrite_entity::random_uuid);
+    // A bolt is a strike of its own, not an entity a later command could want.
+    if key != "minecraft:lightning_bolt" {
+        let hard = state.difficulty == 3;
+        let made = super::entity_save::summoned(key, pos, &nbt, uuid, hard);
+        let Some(made) = made else {
+            drop(state);
+            // `ItemEntity` without an item: vanilla makes one and drops it at once.
+            return match key {
+                "minecraft:item" => send(
+                    ctx.source(),
+                    Action::Feedback(Feedback::new(
+                        "commands.summon.success",
+                        vec![item_display(0)],
+                    )),
+                ),
+                _ => Err(failed("commands.summon.failed")),
+            };
+        };
+        let mut entities = state.entities.lock().unwrap();
+        if made
+            .iter()
+            .any(|(_, record)| entities.get(record.data.uuid).is_some())
+        {
+            return Err(failed("commands.summon.failed.uuid"));
+        }
+        for (_, record) in made {
+            entities.announce(record, ctx.source().dimension);
+        }
+    }
+    drop(state);
+    send(
+        ctx.source(),
+        Action::SummonEntity {
+            entity: key.to_owned(),
+            uuid,
+            pos,
+            dimension: ctx.source().dimension,
+            nbt,
+        },
+    )
 }
 
 fn admin_targets_command(
@@ -2391,6 +2404,12 @@ fn brigadier_to_snbt(inner: &str) -> String {
 pub fn item_display(id: u16) -> String {
     let name = ferrite_item::item_name(id).unwrap_or("minecraft:air");
     let path = name.strip_prefix("minecraft:").unwrap_or(name);
+    if let Some(shown) = ["item", "block"]
+        .iter()
+        .find_map(|group| translate_key(&format!("{group}.minecraft.{path}"), &[]))
+    {
+        return shown;
+    }
     path.split('_')
         .map(|word| {
             let mut chars = word.chars();
@@ -4845,96 +4864,77 @@ mod tests {
         }
     }
 
-    #[test]
-    fn summon_reads_no_ai_from_the_data_tag() {
-        assert_eq!(
-            only("summon minecraft:cow 1 64 1 {NoAI:1b}", 2),
-            Action::Summon {
-                kind: MobKind::Cow,
-                pos: [1.5, 64.0, 1.5],
-                no_ai: true,
-            }
-        );
-        assert_eq!(
-            only("summon minecraft:cow 1 64 1 {}", 2),
-            Action::Summon {
-                kind: MobKind::Cow,
-                pos: [1.5, 64.0, 1.5],
-                no_ai: false,
-            }
-        );
+    fn summoned(command: &str) -> (String, [f64; 3], ferrite_nbt::Compound) {
         let Action::SummonEntity {
-            entity,
-            pos,
-            dimension,
-            nbt,
-        } = only(
-            "summon minecraft:zombie 2 65 3 {Health:8.0f,CustomName:\"Bob\"}",
-            2,
-        )
+            entity, pos, nbt, ..
+        } = only(command, 2)
         else {
-            panic!("expected SummonEntity for rich NBT");
+            panic!("{command} summons nothing");
         };
-        assert_eq!(entity, "minecraft:zombie");
+        (entity, pos, nbt)
+    }
+
+    #[test]
+    fn summon_passes_the_data_tag_on() {
+        let (entity, pos, nbt) = summoned("summon minecraft:cow 1 64 1 {NoAI:1b}");
+        assert_eq!((entity.as_str(), pos), ("minecraft:cow", [1.5, 64.0, 1.5]));
+        assert_eq!(nbt.get("NoAI"), Some(&Tag::Byte(1)));
+        assert!(summoned("summon minecraft:cow 1 64 1 {}").2.is_empty());
+        let (_, pos, nbt) =
+            summoned("summon minecraft:zombie 2 65 3 {Health:8.0f,CustomName:\"Bob\"}");
         assert_eq!(pos, [2.5, 65.0, 3.5]);
-        assert_eq!(dimension, crate::game::Dimension::Overworld);
         assert_eq!(nbt.get("Health"), Some(&Tag::Float(8.0)));
         assert_eq!(nbt.get("CustomName"), Some(&Tag::String("Bob".to_owned())));
-
-        let Action::SummonEntity { entity, nbt, .. } =
-            only("summon minecraft:tnt 4 64 4 {fuse:40}", 2)
-        else {
-            panic!("expected SummonEntity for tnt");
-        };
-        assert_eq!(entity, "minecraft:tnt");
-        assert_eq!(nbt.get("fuse"), Some(&Tag::Int(40)));
     }
 
     #[test]
     fn summon_parses_the_vanilla_entity_and_position_arguments() {
-        assert_eq!(
-            only("summon minecraft:cow", 2),
-            Action::Summon {
-                kind: MobKind::Cow,
-                pos: [0.0, 64.0, 0.0],
-                no_ai: false,
-            }
-        );
-        assert_eq!(
-            only("summon pig 10 64.5 -3", 2),
-            Action::Summon {
-                kind: MobKind::Pig,
-                pos: [10.5, 64.5, -2.5],
-                no_ai: false,
-            }
-        );
-        assert_eq!(
-            only("summon sheep ~ ~2 ~", 2),
-            Action::Summon {
-                kind: MobKind::Sheep,
-                pos: [0.0, 66.0, 0.0],
-                no_ai: false,
-            }
-        );
-        assert_eq!(
-            only("summon minecraft:zombie 2.5 65 0.5", 2),
-            Action::Summon {
-                kind: MobKind::Zombie,
-                pos: [2.5, 65.0, 0.5],
-                no_ai: false,
-            }
-        );
-        // A vanilla entity this server cannot simulate yet, and an unknown id.
-        assert_eq!(
-            only("summon minecraft:villager", 2),
-            Action::Summon {
-                kind: MobKind::Villager,
-                pos: [0.0, 64.0, 0.0],
-                no_ai: false,
-            }
-        );
-        assert!(run("summon not_a_thing", 2).0.is_err());
+        for (command, entity, pos) in [
+            ("summon minecraft:cow", "minecraft:cow", [0.0, 64.0, 0.0]),
+            ("summon pig 10 64.5 -3", "minecraft:pig", [10.5, 64.5, -2.5]),
+            ("summon sheep ~ ~2 ~", "minecraft:sheep", [0.0, 66.0, 0.0]),
+            (
+                "summon zombie 2.5 65 0.5",
+                "minecraft:zombie",
+                [2.5, 65.0, 0.5],
+            ),
+            ("summon marker 1 2 3", "minecraft:marker", [1.5, 2.0, 3.5]),
+            ("summon cushion 1 2 3", "minecraft:cushion", [1.5, 2.0, 3.5]),
+        ] {
+            let (name, at, _) = summoned(command);
+            assert_eq!((name.as_str(), at), (entity, pos), "{command}");
+        }
+        for command in [
+            "summon not_a_thing",
+            "summon player",
+            "summon fishing_bobber",
+        ] {
+            assert!(run(command, 2).0.is_err(), "{command}");
+        }
         assert!(run("summon minecraft:cow", 1).0.is_err());
+    }
+
+    #[test]
+    fn the_next_command_sees_a_summoned_entity_with_its_data_and_passengers() {
+        let state = Arc::new(Mutex::new(GameState::default()));
+        let run = |command: &str| run_with_state(command, 2, state.clone(), None, None).0;
+        run("summon zombie 1 64 1 {Tags:[\"a\"],Passengers:[{id:\"minecraft:pig\",Tags:[\"b\"]}]}")
+            .unwrap();
+        for found in [
+            "execute if entity @e[type=zombie,tag=a,nbt={Health:20.0f,Fire:0s}]",
+            "execute if entity @e[type=pig,tag=b,limit=1]",
+            "execute if data entity @e[type=zombie,limit=1] {Brain:{memories:{}}}",
+        ] {
+            let result = run(found);
+            assert!(result.is_ok(), "{found}: {result:?}");
+        }
+        for missing in [
+            "execute if entity @e[nbt={Health:20}]",
+            "execute if entity @e[nbt={id:\"minecraft:zombie\"}]",
+            "execute if data entity @e[type=zombie,limit=1] ferrite",
+        ] {
+            assert!(run(missing).is_err(), "{missing}");
+        }
     }
 
     #[test]
