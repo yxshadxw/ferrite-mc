@@ -23843,7 +23843,7 @@ impl Region {
             dimension: ctx.dimension,
             dimensions: ctx.dimensions.clone(),
             tree,
-            feedback: feedback,
+            feedback,
             edited: Arc::default(),
         };
         let (uuid, yaw, pitch) = match self.entities.data(key) {
