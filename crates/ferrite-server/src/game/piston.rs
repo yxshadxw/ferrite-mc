@@ -171,15 +171,8 @@ pub fn moving_entity_nbt(
     Some(data)
 }
 
-pub(super) fn within_border(border: &super::commands::WorldBorderState, pos: [i32; 3]) -> bool {
-    const LIMIT: f64 = 29_999_984.0;
-    let half = border.diameter / 2.0;
-    let x = f64::from(pos[0]);
-    let z = f64::from(pos[2]);
-    x >= (border.center_x - half).clamp(-LIMIT, LIMIT)
-        && x < (border.center_x + half).clamp(-LIMIT, LIMIT)
-        && z >= (border.center_z - half).clamp(-LIMIT, LIMIT)
-        && z < (border.center_z + half).clamp(-LIMIT, LIMIT)
+pub(super) fn within_border(border: &super::world_border::WorldBorderState, pos: [i32; 3]) -> bool {
+    border.contains(f64::from(pos[0]), f64::from(pos[2]))
 }
 
 /// Whether a block position lies inside the dimension's build height `[min_y, min_y + height)`.
@@ -979,7 +972,7 @@ mod tests {
 
     #[test]
     fn world_border_includes_minimum_and_excludes_maximum() {
-        let border = super::super::commands::WorldBorderState {
+        let border = super::super::world_border::WorldBorderState {
             center_x: 0.0,
             center_z: 0.0,
             diameter: 10.0,

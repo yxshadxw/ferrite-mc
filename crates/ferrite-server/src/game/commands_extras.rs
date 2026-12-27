@@ -25,12 +25,11 @@ use ferrite_protocol::{
 };
 use uuid::Uuid;
 
-use super::commands::{Action, Feedback, Source, coordinates, resolved_targets, send};
+use super::commands::{Action, Feedback, Source, coordinates, failure, resolved_targets, send};
+use super::world_border::{MAX_CENTER, MAX_SIZE, WorldBorderState};
 
 /// Vanilla's `Overworld` dimension key, the only dimension the server currently has.
 const OVERWORLD: &str = "minecraft:overworld";
-/// The largest world border diameter vanilla accepts.
-const MAX_BORDER: f64 = 59_999_968.0;
 
 /// A packet that a command wants sent to one player, several players or everybody.
 #[derive(Debug, Clone, PartialEq)]
@@ -1586,109 +1585,145 @@ fn worldborder_tree() -> NodeBuilder<Source> {
         )
 }
 
+/// Java `String.format("%.<places>f")`: rounds the shortest decimal form half up.
+pub(super) fn java_fixed(value: f64, places: usize) -> String {
+    let text = format!("{}", value.abs());
+    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+    let mut digits: Vec<u8> = whole.bytes().collect();
+    digits.extend(fraction.bytes().chain(std::iter::repeat(b'0')).take(places));
+    if fraction.as_bytes().get(places).is_some_and(|&d| d >= b'5') {
+        let mut at = digits.len();
+        loop {
+            if at == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            at -= 1;
+            if digits[at] < b'9' {
+                digits[at] += 1;
+                break;
+            }
+            digits[at] = b'0';
+        }
+    }
+    let mut out = String::from_utf8(digits).expect("decimal digits");
+    if places > 0 {
+        out.insert(out.len() - places, '.');
+    }
+    if value.is_sign_negative() {
+        out.insert(0, '-');
+    }
+    out
+}
+
+fn seconds(ticks: i32) -> String {
+    java_fixed(f64::from(ticks) / 20.0, 2)
+}
+
+/// Changes the border of the source's dimension, tells that dimension's players and answers.
+fn change_border(
+    ctx: &CommandContext<Source>,
+    change: impl FnOnce(&mut WorldBorderState) -> Result<Option<PlayerPacket>, CommandError>,
+    key: &'static str,
+    args: Vec<String>,
+    result: i32,
+) -> Result<i32, CommandError> {
+    let dimension = ctx.source().dimension;
+    let packet = change(ctx.source().state.lock().unwrap().borders.of_mut(dimension))?;
+    if let Some(packet) = packet {
+        send(ctx.source(), Action::DimensionPacket { dimension, packet })?;
+    }
+    feedback(ctx, key, args)?;
+    Ok(result)
+}
+
 fn worldborder_resize(ctx: &CommandContext<Source>, add: bool) -> Result<i32, CommandError> {
     let distance = ctx
         .argument("distance")
         .and_then(ArgumentValue::as_f64)
         .ok_or_else(|| CommandError::failed("Missing distance"))?;
     let time = ctx.integer("time").unwrap_or(0);
-    let mut state = ctx.source().state.lock().unwrap();
-    let old = state.border.diameter;
+    let old = {
+        let state = ctx.source().state.lock().unwrap();
+        state.borders.of(ctx.source().dimension).diameter
+    };
     let new = if add { old + distance } else { distance };
+    if new == old {
+        return Err(failure("commands.worldborder.set.failed.nochange", vec![]));
+    }
     if new < 1.0 {
-        return Err(CommandError::failed(
-            "World border cannot be smaller than 1 block wide",
+        return Err(failure("commands.worldborder.set.failed.small", vec![]));
+    }
+    if new > MAX_SIZE {
+        return Err(failure(
+            "commands.worldborder.set.failed.big",
+            vec![ferrite_command::error::java_double(MAX_SIZE)],
         ));
     }
-    if new > MAX_BORDER {
-        return Err(CommandError::failed(format!(
-            "World border cannot be bigger than {} blocks wide",
-            ferrite_command::error::java_double(MAX_BORDER)
-        )));
-    }
-    if (new - old).abs() < f64::EPSILON {
-        return Err(CommandError::failed(
-            "Nothing changed. The world border is already that size",
-        ));
-    }
-    state.border.diameter = new;
-    drop(state);
-    if time == 0 {
-        packets(
-            ctx,
-            Vec::new(),
-            PlayerPacket::BorderSize(SetBorderSize { diameter: new }),
-        )?;
-        feedback(
-            ctx,
-            "commands.worldborder.set.immediate",
-            vec![ferrite_command::error::java_double(new)],
-        )
+    let size = java_fixed(new, 1);
+    let (key, args) = if time <= 0 {
+        ("commands.worldborder.set.immediate", vec![size])
+    } else if new > old {
+        ("commands.worldborder.set.grow", vec![size, seconds(time)])
     } else {
-        let speed = ((new - old).abs() / f64::from(time)).ceil() as i64;
-        packets(
-            ctx,
-            Vec::new(),
-            PlayerPacket::BorderLerp(SetBorderLerpSize {
-                old_diameter: old,
-                new_diameter: new,
-                speed: VarLong(speed.max(1)),
-            }),
-        )?;
-        let key = if new > old {
-            "commands.worldborder.set.grow"
-        } else {
-            "commands.worldborder.set.shrink"
-        };
-        feedback(
-            ctx,
-            key,
-            vec![
-                ferrite_command::error::java_double(new),
-                ferrite_command::error::java_double(f64::from(time) / 20.0),
-            ],
-        )
-    }
+        ("commands.worldborder.set.shrink", vec![size, seconds(time)])
+    };
+    change_border(
+        ctx,
+        |border| {
+            Ok(Some(if time <= 0 {
+                border.set_size(new);
+                PlayerPacket::BorderSize(SetBorderSize { diameter: new })
+            } else {
+                border.lerp_size(new, i64::from(time));
+                PlayerPacket::BorderLerp(border.lerp_packet())
+            }))
+        },
+        key,
+        args,
+        (new - old) as i32,
+    )
 }
 
 fn worldborder_center(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let Some(ArgumentValue::Vec2([x, z])) = ctx.argument("pos") else {
         return Err(CommandError::failed("Missing position"));
     };
-    let center = [
+    // `Vec2` holds floats.
+    let [x, z] = [
         x.resolve(ctx.source().origin[0]),
         z.resolve(ctx.source().origin[2]),
-    ];
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        state.border.center_x = center[0];
-        state.border.center_z = center[1];
-    }
-    packets(
+    ]
+    .map(|v| f64::from(v as f32));
+    change_border(
         ctx,
-        Vec::new(),
-        PlayerPacket::BorderCenter(SetBorderCenter {
-            x: center[0],
-            z: center[1],
-        }),
-    )?;
-    feedback(
-        ctx,
+        |border| {
+            if border.center_x == x && border.center_z == z {
+                return Err(failure("commands.worldborder.center.failed", vec![]));
+            }
+            if x.abs() > MAX_CENTER || z.abs() > MAX_CENTER {
+                return Err(failure(
+                    "commands.worldborder.set.failed.far",
+                    vec![ferrite_command::error::java_double(MAX_CENTER)],
+                ));
+            }
+            border.center_x = x;
+            border.center_z = z;
+            Ok(Some(PlayerPacket::BorderCenter(SetBorderCenter { x, z })))
+        },
         "commands.worldborder.center.success",
-        vec![
-            ferrite_command::error::java_double(center[0]),
-            ferrite_command::error::java_double(center[1]),
-        ],
+        vec![java_fixed(x, 2), java_fixed(z, 2)],
+        0,
     )
 }
 
 fn worldborder_get(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let diameter = ctx.source().state.lock().unwrap().border.diameter;
-    feedback(
-        ctx,
-        "commands.worldborder.get",
-        vec![format!("{diameter:.0}")],
-    )
+    let size = {
+        let state = ctx.source().state.lock().unwrap();
+        state.borders.of(ctx.source().dimension).diameter
+    };
+    feedback(ctx, "commands.worldborder.get", vec![java_fixed(size, 0)])?;
+    Ok((size + 0.5).floor() as i32)
 }
 
 fn worldborder_damage_amount(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1696,16 +1731,18 @@ fn worldborder_damage_amount(ctx: &CommandContext<Source>) -> Result<i32, Comman
         .argument("damagePerBlock")
         .and_then(ArgumentValue::as_f32)
         .ok_or_else(|| CommandError::failed("Missing damage amount"))?;
-    if amount < 0.0 {
-        return Err(CommandError::failed(
-            "Float must not be less than 0.0: found negative value",
-        ));
-    }
-    ctx.source().state.lock().unwrap().border.damage_per_block = amount;
-    feedback(
+    change_border(
         ctx,
+        |border| {
+            if border.damage_per_block == f64::from(amount) {
+                return Err(failure("commands.worldborder.damage.amount.failed", vec![]));
+            }
+            border.damage_per_block = f64::from(amount);
+            Ok(None)
+        },
         "commands.worldborder.damage.amount.success",
-        vec![ferrite_command::error::java_float(amount)],
+        vec![java_fixed(f64::from(amount), 2)],
+        amount as i32,
     )
 }
 
@@ -1714,16 +1751,18 @@ fn worldborder_damage_buffer(ctx: &CommandContext<Source>) -> Result<i32, Comman
         .argument("distance")
         .and_then(ArgumentValue::as_f32)
         .ok_or_else(|| CommandError::failed("Missing damage buffer"))?;
-    if distance < 0.0 {
-        return Err(CommandError::failed(
-            "Float must not be less than 0.0: found negative value",
-        ));
-    }
-    ctx.source().state.lock().unwrap().border.damage_buffer = distance;
-    feedback(
+    change_border(
         ctx,
+        |border| {
+            if border.damage_buffer == f64::from(distance) {
+                return Err(failure("commands.worldborder.damage.buffer.failed", vec![]));
+            }
+            border.damage_buffer = f64::from(distance);
+            Ok(None)
+        },
         "commands.worldborder.damage.buffer.success",
-        vec![ferrite_command::error::java_float(distance)],
+        vec![java_fixed(f64::from(distance), 2)],
+        distance as i32,
     )
 }
 
@@ -1731,26 +1770,25 @@ fn worldborder_warning_distance(ctx: &CommandContext<Source>) -> Result<i32, Com
     let distance = ctx
         .integer("distance")
         .ok_or_else(|| CommandError::failed("Missing warning distance"))?;
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        if state.border.warning_distance == distance {
-            return Err(CommandError::failed(
-                "Nothing changed. The world border warning is already that distance",
-            ));
-        }
-        state.border.warning_distance = distance;
-    }
-    packets(
+    change_border(
         ctx,
-        Vec::new(),
-        PlayerPacket::BorderWarningDistance(SetBorderWarningDistance {
-            warning_distance: ferrite_protocol::VarInt(distance),
-        }),
-    )?;
-    feedback(
-        ctx,
+        |border| {
+            if border.warning_distance == distance {
+                return Err(failure(
+                    "commands.worldborder.warning.distance.failed",
+                    vec![],
+                ));
+            }
+            border.warning_distance = distance;
+            Ok(Some(PlayerPacket::BorderWarningDistance(
+                SetBorderWarningDistance {
+                    warning_distance: ferrite_protocol::VarInt(distance),
+                },
+            )))
+        },
         "commands.worldborder.warning.distance.success",
         vec![distance.to_string()],
+        distance,
     )
 }
 
@@ -1758,26 +1796,22 @@ fn worldborder_warning_time(ctx: &CommandContext<Source>) -> Result<i32, Command
     let ticks = ctx
         .integer("time")
         .ok_or_else(|| CommandError::failed("Missing warning time"))?;
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        if state.border.warning_time == ticks {
-            return Err(CommandError::failed(
-                "Nothing changed. The world border warning is already that amount of time",
-            ));
-        }
-        state.border.warning_time = ticks;
-    }
-    packets(
+    change_border(
         ctx,
-        Vec::new(),
-        PlayerPacket::BorderWarningDelay(SetBorderWarningDelay {
-            warning_delay: ferrite_protocol::VarInt(ticks),
-        }),
-    )?;
-    feedback(
-        ctx,
+        |border| {
+            if border.warning_time == ticks {
+                return Err(failure("commands.worldborder.warning.time.failed", vec![]));
+            }
+            border.warning_time = ticks;
+            Ok(Some(PlayerPacket::BorderWarningDelay(
+                SetBorderWarningDelay {
+                    warning_delay: ferrite_protocol::VarInt(ticks),
+                },
+            )))
+        },
         "commands.worldborder.warning.time.success",
-        vec![(ticks / 20).to_string()],
+        vec![seconds(ticks)],
+        ticks,
     )
 }
 
@@ -1848,7 +1882,9 @@ mod tests {
         actions
             .iter()
             .find_map(|action| match action {
-                Action::Packets { packet, .. } => Some(packet),
+                Action::Packets { packet, .. } | Action::DimensionPacket { packet, .. } => {
+                    Some(packet)
+                }
                 _ => None,
             })
             .expect("expected a packet action")
@@ -2301,7 +2337,10 @@ mod tests {
             PlayerPacket::BorderCenter(_)
         ));
         let actions = execute("worldborder get");
-        assert!(only_feedback(&actions).text.contains("120 block"));
+        assert!(
+            only_feedback(&actions).text.contains("100 block"),
+            "still growing"
+        );
         let actions = execute("worldborder damage amount 0.5");
         assert_eq!(
             only_feedback(&actions).key,
@@ -2325,5 +2364,25 @@ mod tests {
         let (result, _) = run("worldborder set 0", 2);
         assert!(result.unwrap_err().to_string().contains("smaller than 1"));
         denied("worldborder get");
+        let result = |input: &str| tree.execute(input, source.clone());
+        let failed = |input: &str| result(input).unwrap_err().to_string();
+        assert_eq!(result("worldborder set 50.25").unwrap(), -49);
+        assert_eq!(result("worldborder get").unwrap(), 50);
+        assert_eq!(
+            failed("worldborder set 50.25"),
+            "Nothing changed. The world border is already that size"
+        );
+        assert_eq!(
+            failed("worldborder add 59999968"),
+            "World border cannot be bigger than 5.9999968E7 blocks wide"
+        );
+        assert_eq!(result("worldborder warning time 2s").unwrap(), 40);
+        assert_eq!(
+            failed("worldborder damage buffer 3"),
+            "Nothing changed. The world border damage buffer is already that distance"
+        );
+        assert_eq!(java_fixed(0.125, 2), "0.13");
+        assert_eq!(java_fixed(-9.996, 2), "-10.00");
+        assert_eq!(java_fixed(59_999_968.0, 0), "59999968");
     }
 }

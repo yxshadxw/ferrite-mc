@@ -11,6 +11,7 @@ use ferrite_net::game::{Outbound, packet};
 use ferrite_protocol::{Decode, Encode, VarInt, packets::play::*, types::PlainText};
 use uuid::Uuid;
 
+use super::Dimension;
 use super::attributes::{Operation, Stored};
 use super::commands::{BossBarState, GameState, Objective, TeamState};
 
@@ -262,16 +263,20 @@ pub(super) fn to_nbt(state: &GameState) -> Compound {
         root.insert("spawn".into(), Tag::IntArray(spawn.to_vec()));
     }
 
-    let border = &state.border;
-    let mut c = Compound::new();
-    c.insert("x".into(), Tag::Double(border.center_x));
-    c.insert("z".into(), Tag::Double(border.center_z));
-    c.insert("size".into(), Tag::Double(border.diameter));
-    c.insert("warning_blocks".into(), Tag::Int(border.warning_distance));
-    c.insert("warning_time".into(), Tag::Int(border.warning_time));
-    c.insert("damage".into(), Tag::Float(border.damage_per_block));
-    c.insert("buffer".into(), Tag::Float(border.damage_buffer));
-    root.insert("border".into(), Tag::Compound(c));
+    for dimension in Dimension::ALL {
+        let border = state.borders.of(dimension);
+        let mut c = Compound::new();
+        c.insert("x".into(), Tag::Double(border.center_x));
+        c.insert("z".into(), Tag::Double(border.center_z));
+        c.insert("size".into(), Tag::Double(border.diameter));
+        c.insert("lerp_time".into(), Tag::Long(border.lerp_time()));
+        c.insert("lerp_target".into(), Tag::Double(border.lerp_target()));
+        c.insert("warning_blocks".into(), Tag::Int(border.warning_distance));
+        c.insert("warning_time".into(), Tag::Int(border.warning_time));
+        c.insert("damage".into(), Tag::Double(border.damage_per_block));
+        c.insert("buffer".into(), Tag::Double(border.damage_buffer));
+        root.insert(border_key(dimension).into(), Tag::Compound(c));
+    }
     root
 }
 
@@ -442,15 +447,35 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
         state.world_spawn = spawn;
         state.more.moved_spawn = Some(spawn);
     }
-    if let Some(Tag::Compound(c)) = root.get("border") {
-        let border = &mut state.border;
+    for dimension in Dimension::ALL {
+        let Some(Tag::Compound(c)) = root.get(border_key(dimension)) else {
+            continue;
+        };
+        let border = state.borders.of_mut(dimension);
         border.center_x = double(c, "x").unwrap_or(border.center_x);
         border.center_z = double(c, "z").unwrap_or(border.center_z);
-        border.diameter = double(c, "size").unwrap_or(border.diameter);
+        border.set_size(double(c, "size").unwrap_or(border.diameter));
+        if let (Some(target), Some(&Tag::Long(ticks))) =
+            (double(c, "lerp_target"), c.get("lerp_time"))
+            && ticks > 0
+        {
+            border.lerp_size(target, ticks);
+        }
         border.warning_distance = int(c, "warning_blocks").unwrap_or(border.warning_distance);
         border.warning_time = int(c, "warning_time").unwrap_or(border.warning_time);
-        border.damage_per_block = float(c, "damage").unwrap_or(border.damage_per_block);
-        border.damage_buffer = float(c, "buffer").unwrap_or(border.damage_buffer);
+        // Older saves hold these two as floats.
+        let number = |key| double(c, key).or_else(|| float(c, key).map(f64::from));
+        border.damage_per_block = number("damage").unwrap_or(border.damage_per_block);
+        border.damage_buffer = number("buffer").unwrap_or(border.damage_buffer);
+    }
+}
+
+/// The overworld keeps the key it had when there was only one border.
+fn border_key(dimension: Dimension) -> &'static str {
+    match dimension {
+        Dimension::Overworld => "border",
+        Dimension::Nether => "border_nether",
+        Dimension::End => "border_end",
     }
 }
 
@@ -485,21 +510,6 @@ pub(super) fn load(world: &Path, state: &mut GameState) {
     match binary::read_compressed(&bytes, binary::Compression::Gzip) {
         Ok((_, Tag::Compound(root))) => apply(state, &root),
         _ => tracing::warn!(path = %path.display(), "ignoring a corrupt command state"),
-    }
-}
-
-/// The world border as a joining client needs it.
-pub(super) fn border_packet(state: &GameState) -> InitializeBorder {
-    let border = &state.border;
-    InitializeBorder {
-        x: border.center_x,
-        z: border.center_z,
-        old_diameter: border.diameter,
-        new_diameter: border.diameter,
-        speed: ferrite_protocol::VarLong(0),
-        portal_teleport_boundary: VarInt(29_999_984),
-        warning_blocks: VarInt(border.warning_distance),
-        warning_time: VarInt(border.warning_time),
     }
 }
 
@@ -627,8 +637,10 @@ mod tests {
             .insert("a:b".into(), Tag::Compound(Compound::new()));
         state.schedules.insert("a:f".into(), vec![40, 80]);
         state.players[0].tags.insert("vip".into());
-        state.border.diameter = 200.0;
-        state.border.center_x = 16.0;
+        let border = state.borders.of_mut(Dimension::Overworld);
+        border.set_size(200.0);
+        border.center_x = 16.0;
+        state.borders.of_mut(Dimension::End).lerp_size(90.0, 60);
         state.more.moved_spawn = Some([7, 70, -9]);
         state
             .more
@@ -666,7 +678,7 @@ mod tests {
         assert_eq!(loaded.bossbars, state.bossbars);
         assert_eq!(loaded.storage, state.storage);
         assert_eq!(loaded.schedules, state.schedules);
-        assert_eq!(loaded.border, state.border);
+        assert_eq!(loaded.borders, state.borders);
         assert_eq!(loaded.more.sequences, state.more.sequences);
         assert_eq!(loaded.more.stopwatches, state.more.stopwatches);
         assert_eq!(loaded.more.attributes, state.more.attributes);
@@ -697,6 +709,5 @@ mod tests {
         let (state, alice) = filled();
         // Objective, display slot, score, team and boss bar.
         assert_eq!(join_packets(&state, alice).len(), 5);
-        assert_eq!(border_packet(&state).new_diameter, 200.0);
     }
 }

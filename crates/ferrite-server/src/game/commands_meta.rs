@@ -155,11 +155,7 @@ fn feedback(
                     args[1].clone_from(&shown.display_name);
                 }
             }
-            "add.success"
-            | "remove.success"
-            | "modify.rendertype"
-            | "modify.displayAutoUpdate.enable"
-            | "modify.displayAutoUpdate.disable" => args[0] = objective(&args[0]),
+            "add.success" | "remove.success" | "modify.rendertype" => args[0] = objective(&args[0]),
             _ => {}
         }
     } else if let Some(rest) = key.strip_prefix("commands.scoreboard.players.") {

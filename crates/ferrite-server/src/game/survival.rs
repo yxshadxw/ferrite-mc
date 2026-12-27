@@ -119,6 +119,8 @@ pub enum DamageKind {
     Freeze,
     /// `DamageTypes.IN_WALL`: suffocation inside a full opaque solid block.
     InWall,
+    /// `DamageTypes.OUTSIDE_BORDER`: past the world border and its buffer.
+    OutsideBorder,
     /// `DamageTypes.CACTUS`: contact with a cactus block.
     Cactus,
     /// `DamageTypes.SWEET_BERRY_BUSH`: moving inside a sweet berry bush.
@@ -152,6 +154,7 @@ impl DamageKind {
                 | Self::SonicBoom
                 | Self::Freeze
                 | Self::InWall
+                | Self::OutsideBorder
                 | Self::GenericKill
                 | Self::Generic
         )
@@ -189,6 +192,7 @@ impl DamageKind {
                 | Self::Explosion
                 | Self::Freeze
                 | Self::InWall
+                | Self::OutsideBorder
                 | Self::Cactus
                 | Self::SweetBerryBush
                 | Self::HotFloor
@@ -214,6 +218,7 @@ impl DamageKind {
                 | Self::Drown
                 | Self::Freeze
                 | Self::InWall
+                | Self::OutsideBorder
                 | Self::Magic
                 | Self::Starve
                 | Self::Wither
@@ -273,6 +278,7 @@ impl DamageKind {
             Self::Fireball => "death.attack.fireball",
             Self::Freeze => "death.attack.freeze",
             Self::InWall => "death.attack.inWall",
+            Self::OutsideBorder => "death.attack.outsideBorder",
             Self::Cactus => "death.attack.cactus",
             Self::SweetBerryBush => "death.attack.sweetBerryBush",
             Self::HotFloor => "death.attack.hotFloor",
@@ -301,6 +307,7 @@ impl DamageKind {
             Self::Fireball => format!("{name} was fireballed"),
             Self::Freeze => format!("{name} froze to death"),
             Self::InWall => format!("{name} suffocated in a wall"),
+            Self::OutsideBorder => format!("{name} left the confines of this world"),
             Self::Cactus => format!("{name} was pricked to death"),
             Self::SweetBerryBush => format!("{name} was poked to death by a sweet berry bush"),
             Self::HotFloor => format!("{name} discovered the floor was lava"),

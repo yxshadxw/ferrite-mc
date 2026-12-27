@@ -146,33 +146,6 @@ pub struct TeamState {
     pub members: BTreeSet<String>,
 }
 
-/// World border state shared by `/worldborder` and the packets its subcommands send.
-#[derive(Debug, Clone, PartialEq)]
-pub struct WorldBorderState {
-    pub center_x: f64,
-    pub center_z: f64,
-    pub diameter: f64,
-    pub warning_distance: i32,
-    /// Warning time in ticks.
-    pub warning_time: i32,
-    pub damage_per_block: f32,
-    pub damage_buffer: f32,
-}
-
-impl Default for WorldBorderState {
-    fn default() -> Self {
-        Self {
-            center_x: 0.0,
-            center_z: 0.0,
-            diameter: 59_999_968.0,
-            warning_distance: 5,
-            warning_time: 15,
-            damage_per_block: 0.2,
-            damage_buffer: 5.0,
-        }
-    }
-}
-
 /// Mutable world state needed by commands. Commands run on the game loop, so a short-lived
 /// mutex keeps `/list`, `/gamemode <mode> <target>`, and the clocks consistent with joins,
 /// leaves, and each other.
@@ -221,7 +194,7 @@ pub struct GameState {
     pub world_spawn_yaw: f32,
     pub world_spawn_pitch: f32,
     /// World border (`/worldborder`).
-    pub border: WorldBorderState,
+    pub borders: super::world_border::Borders,
     /// Scoreboard objectives by name.
     pub objectives: BTreeMap<String, Objective>,
     /// Scores keyed by `(holder, objective)`.
@@ -275,7 +248,7 @@ impl GameState {
             world_spawn: [0, 64, 0],
             world_spawn_yaw: 0.0,
             world_spawn_pitch: 0.0,
-            border: WorldBorderState::default(),
+            borders: Default::default(),
             objectives: BTreeMap::new(),
             scores: BTreeMap::new(),
             displays: BTreeMap::new(),
@@ -605,6 +578,7 @@ impl GameState {
     /// that are due this tick, once per function.
     pub fn tick(&mut self, advance_time: bool) -> Vec<String> {
         self.game_time += 1;
+        self.borders.tick();
         let step = |level: f32, on: bool| (level + if on { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
         if self.advance_weather {
             match self.weather {
@@ -1206,6 +1180,11 @@ pub enum Action {
     /// A clientbound packet for the given players, or every player when `targets` is empty.
     Packets {
         targets: Vec<Uuid>,
+        packet: super::commands_extras::PlayerPacket,
+    },
+    /// A clientbound packet for every player in one dimension.
+    DimensionPacket {
+        dimension: super::Dimension,
         packet: super::commands_extras::PlayerPacket,
     },
     /// `/effect give`: apply a mob effect to the target players.
@@ -2184,7 +2163,7 @@ fn set_weather(ctx: &CommandContext<Source>, kind: Weather) -> Result<i32, Comma
         source,
         Action::Feedback(Feedback::new(kind.feedback_key(), Vec::new())),
     )?;
-    Ok(duration.unwrap_or(0))
+    Ok(duration.unwrap_or(-1))
 }
 
 fn seed(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {

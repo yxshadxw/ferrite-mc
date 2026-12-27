@@ -3815,7 +3815,7 @@ async fn run(
                    push_pkt(&mut join_batch_post, game::packet(&GameEvent{event:13,value:0.0}));
                    {
                        let state = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                       push_pkt(&mut join_batch_post, game::packet(&command_save::border_packet(&state)));
+                       push_pkt(&mut join_batch_post, game::packet(&state.borders.of(start_dimension).initialize()));
                        for packet in command_save::join_packets(&state, uuid) {
                            push_pkt(&mut join_batch_post, packet);
                        }
@@ -8506,6 +8506,14 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
+            Action::DimensionPacket { dimension, packet } => {
+                for player in self.online.values() {
+                    if player.dimension == dimension {
+                        packet.send_to(&player.outbound);
+                    }
+                }
+                false
+            }
             Action::Packets { targets, packet } => {
                 if targets.is_empty() {
                     for player in self.online.values() {
@@ -8730,6 +8738,7 @@ mod clone_world_tests {
 
 #[cfg(test)]
 mod integration;
+pub mod world_border;
 
 /// The fixture world is generated locally (`python tools/make_fixture_world.py`) and gitignored,
 /// so CI has no copy: every test that reads it skips instead of failing.

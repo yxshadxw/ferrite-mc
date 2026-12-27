@@ -75,6 +75,7 @@ fn damage_kind_registry_key(kind: DamageKind) -> &'static str {
         DamageKind::Fireball => "fireball",
         DamageKind::Freeze => "freeze",
         DamageKind::InWall => "in_wall",
+        DamageKind::OutsideBorder => "outside_border",
         DamageKind::Cactus => "cactus",
         DamageKind::SweetBerryBush => "sweet_berry_bush",
         DamageKind::HotFloor => "hot_floor",
@@ -2781,6 +2782,7 @@ pub(super) fn damage_cause(kind: DamageKind) -> &'static str {
         DamageKind::Arrow | DamageKind::Fireball => "PROJECTILE",
         DamageKind::Freeze => "FREEZE",
         DamageKind::InWall => "SUFFOCATION",
+        DamageKind::OutsideBorder => "WORLD_BORDER",
         DamageKind::Cactus => "CONTACT",
         DamageKind::SweetBerryBush => "CONTACT",
         DamageKind::HotFloor => "HOT_FLOOR",
@@ -5111,7 +5113,16 @@ impl Player {
 
     /// Broadcasts `pkt` to every other player currently tracking this player's chunk.
     /// The rain and thunder, which a client forgets with every respawn.
-    fn send_weather(&self) {
+    /// `PlayerList.sendLevelInfo`: the dimension's border and weather.
+    fn send_level_info(&self) {
+        let border = self
+            .recipe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .borders
+            .of(self.dimension)
+            .initialize();
+        send(self, &border);
         if self.dimension != super::dimension::Dimension::Overworld {
             return;
         }
@@ -5852,6 +5863,7 @@ impl Player {
         &mut self,
         blocks: &TickBlocks,
         rules: &SurvivalRules,
+        border: &super::world_border::WorldBorderState,
         feet: [i32; 3],
         feet_state: u16,
         eye_state: u16,
@@ -6071,11 +6083,16 @@ impl Player {
         }
         // Vanilla `Entity.isInWall` / `LivingEntity.baseTick`: suffocate when the player's eye
         // position is inside a full opaque solid block (`is_redstone_conductor && blocks_motion`).
+        let mut in_wall = false;
         if eye_state != 0 && matches!(self.gamemode, 0 | 2) {
             let props = ferrite_data::block_props::get(eye_state);
             if !props.is_air && props.blocks_motion && props.is_redstone_conductor {
                 self.hurt(DamageKind::InWall, 1.0);
+                in_wall = true;
             }
+        }
+        if !in_wall && let Some(damage) = border.damage(self.pos[0], self.pos[2], 0.3) {
+            self.hurt(DamageKind::OutsideBorder, damage);
         }
         // Vanilla environmental block contact hazards: cactus, sweet berry bush, magma block,
         // and lit campfires (skipped in creative/spectator).
@@ -7282,7 +7299,7 @@ impl Player {
                 data_to_keep: 3,
             },
         );
-        self.send_weather();
+        self.send_level_info();
         send(
             self,
             &SetHealth {
@@ -7500,7 +7517,7 @@ impl Player {
                 data_to_keep: 3,
             },
         );
-        self.send_weather();
+        self.send_level_info();
         send(
             self,
             &SetHealth {
@@ -12409,7 +12426,7 @@ impl Region {
         };
         let (clock_time, bounds) = {
             let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
-            let border = &state.border;
+            let border = state.borders.of(ctx.dimension);
             (
                 state.clock_time,
                 super::wandering_trader::SpawnBounds {
@@ -24138,7 +24155,8 @@ impl Region {
         let mut destroyed = Vec::new();
         let border = (!actions.is_empty()).then(|| {
             lock_game_state(&ctx.state, ctx.profiler.as_deref())
-                .border
+                .borders
+                .of(source.dimension())
                 .clone()
         });
         for (pos, facing, extending) in actions {
@@ -26969,6 +26987,10 @@ impl Region {
         let mut deferred_leave = Vec::new();
         let mut deferred_dim_change = Vec::new();
         let mut deferred_transfer = Vec::new();
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
         for (&id, p) in players.iter_mut() {
             // The first tick of a login reads the parrot save, then announces it to viewers.
             // Shoulder state is keyed by player UUID, so it survives region and dimension
@@ -27051,6 +27073,7 @@ impl Region {
                 p.survival_tick_with_feet_and_eye(
                     &blocks,
                     &rules,
+                    &border,
                     feet,
                     feet_state,
                     eye_state,
