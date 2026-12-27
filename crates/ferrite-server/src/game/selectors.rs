@@ -44,6 +44,15 @@ struct Candidate {
 }
 
 impl Candidate {
+    /// `Entity.getScoreboardName`: a player's name, any other entity's UUID.
+    fn score_name(&self) -> String {
+        if self.selected.player {
+            self.selected.name.clone()
+        } else {
+            self.selected.uuid.to_string()
+        }
+    }
+
     fn type_name(&self) -> &'static str {
         self.kind.map_or("minecraft:player", |kind| {
             ferrite_data::entity_props::get(kind).key
@@ -477,7 +486,7 @@ fn apply_options(
                     chosen.retain(|candidate| {
                         state
                             .scores
-                            .get(&(candidate.selected.name.clone(), objective.to_owned()))
+                            .get(&(candidate.score_name(), objective.to_owned()))
                             .is_some_and(|value| (min..=max).contains(value))
                     });
                 }

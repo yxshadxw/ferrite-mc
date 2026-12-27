@@ -115,11 +115,6 @@ struct Published {
     /// Who created the entity (`TraceableEntity.getOwner` for `/execute on origin`): the shooter
     /// of an arrow or trident, the thrower of an item, the owner of a fishing bobber.
     origin: Option<Uuid>,
-    /// Item slots the owning region published for an entity (`/execute if items|slots entity`):
-    /// the vanilla slot name and the item id of a stack of one. Only what `ferrite-entity`
-    /// actually models is published (the horse armour in `armor.body`); an absent slot is empty
-    /// or unmodelled, never guessed.
-    slots: Vec<(&'static str, ferrite_item::ItemStack)>,
     /// Save-NBT materialized only when a command asks for it. Building every entity's full NBT
     /// each tick dominated command-index sync; the snapshot below is enough to do it lazily.
     nbt: Option<ferrite_nbt::Compound>,
@@ -140,7 +135,7 @@ struct Published {
 pub struct EntityIndex {
     published: FxMap<Uuid, Published>,
     /// Player inventories read through each player's mailbox for the command being run
-    /// (`publish_player_slots`): `(slot index as `slot_ops::player_slots` numbers it, stack)`
+    /// (`publish_player_slots`): `(slot as `entity_slots::player_slot` numbers it, stack)`
     /// for every non-empty slot. A player with no entry has not been read for this command.
     player_slots: FxMap<Uuid, Vec<(i16, ferrite_item::ItemStack)>>,
 }
@@ -150,14 +145,9 @@ pub struct PreparedEntityEntry {
     uuid: Uuid,
     entity: CommandEntity,
     origin: Option<Uuid>,
-    body_armor: Option<u16>,
     equipment: Option<ferrite_entity::Equipment>,
     record: ferrite_entity::EntityRecord,
 }
-
-/// Every player slot index `slot_ops::player_slots` can name: the selected hotbar slot (`-1`),
-/// the 36 container slots, four armour slots and the offhand.
-const PLAYER_SLOTS: std::ops::RangeInclusive<i16> = -1..=40;
 
 /// How long a command waits for the owning regions to answer inventory reads.
 pub const PLAYER_SLOT_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -177,7 +167,7 @@ pub fn publish_player_slots<'a>(
     mailboxes: impl IntoIterator<Item = (Uuid, &'a super::region::Mailbox)>,
     wait: std::time::Duration,
 ) {
-    let slots: Vec<i16> = PLAYER_SLOTS.collect();
+    let slots: Vec<i16> = super::entity_slots::all_player_slots().collect();
     let mut pending = Vec::new();
     for (uuid, mailbox) in mailboxes {
         let (reply, received) = std::sync::mpsc::channel();
@@ -252,22 +242,6 @@ impl EntityIndex {
     /// Records who created `entity` (used by `sync` and by tests).
     pub fn set_origin(&mut self, entity: Uuid, origin: Uuid) {
         self.published.entry(entity).or_default().origin = Some(origin);
-    }
-
-    /// Records one published item slot of `entity`.
-    pub fn set_slot(&mut self, entity: Uuid, slot: &'static str, item: u16) {
-        self.published
-            .entry(entity)
-            .or_default()
-            .slots
-            .push((slot, ferrite_item::ItemStack::new(item)));
-    }
-
-    /// The item slots published for `uuid` as `(slot name, stack)`.
-    pub fn slots_of(&self, uuid: Uuid) -> &[(&'static str, ferrite_item::ItemStack)] {
-        self.published
-            .get(&uuid)
-            .map_or(&[], |entry| entry.slots.as_slice())
     }
 
     /// The data of `uuid` as `/data` and selectors show it.
@@ -400,11 +374,6 @@ impl EntityIndex {
                 .or_else(|| data.item.as_ref().and_then(|item| item.thrower))
                 .or_else(|| data.bobber.as_ref().map(|bobber| bobber.owner))
                 .or(data.origin_owner);
-            let body_armor = data
-                .mob
-                .as_ref()
-                .filter(|mob| mob.armor != 0)
-                .map(|mob| mob.armor);
             let has_mob_eq = data.mob.as_ref().is_some_and(|mob| {
                 mob.equipment.iter().any(|&id| id != 0) || mob.armor != 0 || mob.saddled
             });
@@ -461,7 +430,6 @@ impl EntityIndex {
                 uuid,
                 entity,
                 origin,
-                body_armor,
                 equipment,
                 record,
             });
@@ -603,13 +571,7 @@ impl EntityIndex {
                 leasher: mob.and_then(|mob| mob.leash.map(|(holder, _)| holder)),
                 target: mob.and_then(|mob| mob.target),
             });
-            entry.slots.clear();
             entry.equipment = None;
-            if let Some(armor) = body_armor {
-                entry
-                    .slots
-                    .push(("armor.body", ferrite_item::ItemStack::new(armor)));
-            }
             let has_mob_eq = mob.is_some_and(|mob| {
                 mob.equipment.iter().any(|&id| id != 0) || mob.armor != 0 || mob.saddled
             });
@@ -647,24 +609,6 @@ impl EntityIndex {
                     }
                 }
                 if !eq.is_empty() || eq.has_custom_drop_chances() {
-                    for (slot, stack) in eq.iter() {
-                        if !stack.is_empty()
-                            && !(slot == ferrite_entity::EquipmentSlot::Body
-                                && body_armor.is_some())
-                        {
-                            let name = match slot {
-                                ferrite_entity::EquipmentSlot::MainHand => "weapon.mainhand",
-                                ferrite_entity::EquipmentSlot::OffHand => "weapon.offhand",
-                                ferrite_entity::EquipmentSlot::Feet => "armor.feet",
-                                ferrite_entity::EquipmentSlot::Legs => "armor.legs",
-                                ferrite_entity::EquipmentSlot::Chest => "armor.chest",
-                                ferrite_entity::EquipmentSlot::Head => "armor.head",
-                                ferrite_entity::EquipmentSlot::Body => "armor.body",
-                                ferrite_entity::EquipmentSlot::Saddle => "saddle",
-                            };
-                            entry.slots.push((name, stack.clone()));
-                        }
-                    }
                     entry.equipment = Some(eq);
                 }
             }
@@ -703,34 +647,10 @@ impl EntityIndex {
             // Every published payload is rebuilt from this tick's snapshot; a command-written
             // save compound only lives until the next publish.
             entry.nbt = None;
-            entry.slots.clear();
             entry.equipment = None;
             entry.entity = Some(item.entity);
             entry.origin = item.origin;
-            if let Some(armor) = item.body_armor {
-                entry
-                    .slots
-                    .push(("armor.body", ferrite_item::ItemStack::new(armor)));
-            }
             if let Some(eq) = item.equipment {
-                for (slot, stack) in eq.iter() {
-                    if !stack.is_empty()
-                        && !(slot == ferrite_entity::EquipmentSlot::Body
-                            && item.body_armor.is_some())
-                    {
-                        let name = match slot {
-                            ferrite_entity::EquipmentSlot::MainHand => "weapon.mainhand",
-                            ferrite_entity::EquipmentSlot::OffHand => "weapon.offhand",
-                            ferrite_entity::EquipmentSlot::Feet => "armor.feet",
-                            ferrite_entity::EquipmentSlot::Legs => "armor.legs",
-                            ferrite_entity::EquipmentSlot::Chest => "armor.chest",
-                            ferrite_entity::EquipmentSlot::Head => "armor.head",
-                            ferrite_entity::EquipmentSlot::Body => "armor.body",
-                            ferrite_entity::EquipmentSlot::Saddle => "saddle",
-                        };
-                        entry.slots.push((name, stack.clone()));
-                    }
-                }
                 entry.equipment = Some(eq);
             }
             entry.snapshot = Some(item.record);
@@ -1024,46 +944,6 @@ mod tests {
             index.origin_of(arrow_uuid),
             None,
             "forgotten with the entity"
-        );
-    }
-
-    #[test]
-    fn sync_publishes_the_horse_armour_slot_and_forgets_it() {
-        use ferrite_entity::mob::{MobKind, new_mob};
-        let iron = ferrite_item::item_id("minecraft:iron_horse_armor").expect("item");
-        let mut store = EntityStore::default();
-        let horse = store.insert(new_mob(
-            MobKind::Horse,
-            Vec3::new(0.5, 64.0, 0.5),
-            &mut ferrite_entity::Rng::new(3),
-        ));
-        let bare = store.insert(new_mob(
-            MobKind::Pig,
-            Vec3::new(4.5, 64.0, 0.5),
-            &mut ferrite_entity::Rng::new(3),
-        ));
-        ferrite_entity::mob::state_mut(&mut store, horse)
-            .unwrap()
-            .armor = iron;
-        let (horse_id, bare_id) = (
-            store.data(horse).unwrap().uuid,
-            store.data(bare).unwrap().uuid,
-        );
-        let mut index = EntityIndex::default();
-        let mut owned = std::collections::HashSet::new();
-        index.sync(&mut owned, &store, crate::game::Dimension::Overworld);
-        assert_eq!(
-            index.slots_of(horse_id),
-            &[("armor.body", ferrite_item::ItemStack::new(iron))]
-        );
-        assert!(index.slots_of(bare_id).is_empty());
-        ferrite_entity::mob::state_mut(&mut store, horse)
-            .unwrap()
-            .armor = 0;
-        index.sync(&mut owned, &store, crate::game::Dimension::Overworld);
-        assert!(
-            index.slots_of(horse_id).is_empty(),
-            "removed armour is forgotten"
         );
     }
 }

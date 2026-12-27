@@ -13,11 +13,7 @@ use ferrite_command::{
     argument, arguments::RegistryParser, literal,
 };
 
-use super::commands::{Action, Feedback, Source, resolved_targets, send};
-
-fn failure(key: &'static str, args: Vec<String>) -> CommandError {
-    CommandError::failed(Feedback::new(key, args).text)
-}
+use super::commands::{Action, Feedback, Source, failure, resolved_targets, send};
 
 fn data_dir() -> Option<PathBuf> {
     let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
@@ -325,7 +321,7 @@ fn advancement_tree() -> NodeBuilder<Source> {
         .executes(move |ctx| advancement_run(ctx, grant, which, false));
         let adv = if with_criterion {
             adv.then(
-                argument::<Source>("criterion", ArgumentType::word())
+                argument::<Source>("criterion", ArgumentType::greedy_string())
                     .executes(move |ctx| advancement_run(ctx, grant, which, true)),
             )
         } else {

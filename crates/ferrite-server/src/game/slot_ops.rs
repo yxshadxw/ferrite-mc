@@ -9,94 +9,17 @@ use ferrite_item::ItemStack;
 use super::CommandRuntime;
 use super::block_container;
 use super::commands::{SlotMode, SlotSource, SlotTarget};
-use super::region::{Command, SlotFill};
+use super::entity_slots;
+use super::region::Command;
 
-/// Slot names of a block container: `container.N` and `container.*`, comma separated.
-pub fn block_slots(names: &str, size: usize) -> Result<Vec<usize>, String> {
-    let mut slots = Vec::new();
-    for name in names.split(',').filter(|n| !n.is_empty()) {
-        if name == "container.*" {
-            slots.extend(0..size);
-            continue;
-        }
-        match name
-            .strip_prefix("container.")
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|n| *n < size)
-        {
-            Some(slot) => slots.push(slot),
-            None => return Err(name.to_owned()),
-        }
-    }
-    Ok(slots)
-}
-
-/// Inventory indexes of a player's slot names (`-1` is the selected hotbar slot).
-pub fn player_slots(names: &str) -> Result<Vec<i16>, String> {
-    let mut slots = Vec::new();
-    for name in names.split(',').filter(|n| !n.is_empty()) {
-        let one = |prefix: &str, max: i16, base: i16| -> Option<i16> {
-            name.strip_prefix(prefix)?
-                .parse::<i16>()
-                .ok()
-                .filter(|n| (0..max).contains(n))
-                .map(|n| n + base)
-        };
-        match name {
-            "container.*" => slots.extend(0..36),
-            "hotbar.*" => slots.extend(0..9),
-            "inventory.*" => slots.extend(9..36),
-            "armor.*" => slots.extend(36..40),
-            "weapon.*" => slots.extend([-1, 40]),
-            "armor.feet" => slots.push(36),
-            "armor.legs" => slots.push(37),
-            "armor.chest" => slots.push(38),
-            "armor.head" => slots.push(39),
-            "weapon.mainhand" | "weapon" => slots.push(-1),
-            "weapon.offhand" => slots.push(40),
-            _ => match one("container.", 36, 0)
-                .or_else(|| one("hotbar.", 9, 0))
-                .or_else(|| one("inventory.", 27, 9))
-            {
-                Some(slot) => slots.push(slot),
-                None => return Err(name.to_owned()),
-            },
-        }
-    }
-    Ok(slots)
-}
-
-/// The player inventory indexes of `count` consecutive vanilla slot ids starting at the slot
-/// named `first` (`SlotArgument` ids: `container.N` and `hotbar.N` are `N`, `inventory.N` is
-/// `9 + N`, `weapon.mainhand` 98, `weapon.offhand` 99, `armor.feet..head` 100..=103). Each entry
-/// pairs the index with its offset in the run; ids no player slot answers to are skipped, as
-/// vanilla's `getSlot` returns null for them. `None` if `first` is not a single slot name.
-pub fn player_slot_run(first: &str, count: i32) -> Option<Vec<(i16, usize)>> {
-    let start: i32 = match first {
-        "weapon.mainhand" => 98,
-        "weapon.offhand" => 99,
-        "armor.feet" => 100,
-        "armor.legs" => 101,
-        "armor.chest" => 102,
-        "armor.head" => 103,
-        name if name.contains('*') => return None,
-        name => {
-            let index = *player_slots(name).ok()?.first()?;
-            i32::from(index)
-        }
-    };
+/// The slots a range name stands for in a container of `size` slots; `None` if there is no such
+/// range.
+pub fn block_slots(name: &str, size: usize) -> Option<Vec<usize>> {
+    let ids = entity_slots::ids(name)?;
     Some(
-        (0..count.max(0))
-            .filter_map(|offset| {
-                let index = match start + offset {
-                    id @ 0..=35 => i16::try_from(id).ok()?,
-                    98 => -1,
-                    99 => 40,
-                    id @ 100..=103 => i16::try_from(id - 64).ok()?,
-                    _ => return None,
-                };
-                Some((index, usize::try_from(offset).ok()?))
-            })
+        ids.into_iter()
+            .filter_map(|id| usize::try_from(id).ok())
+            .filter(|slot| *slot < size)
             .collect(),
     )
 }
@@ -202,16 +125,27 @@ fn modified(
         .collect()
 }
 
-/// Indexes (into `slots`) whose stack differs once the modifier ran, with the new stacks.
-fn changed(
-    before: &[ItemStack],
-    modifier: &super::item_modifier::ItemModifier,
-) -> Vec<(usize, ItemStack)> {
-    modified(before.to_vec(), Some(modifier))
-        .into_iter()
-        .enumerate()
-        .filter(|(index, after)| *after != before[*index])
-        .collect()
+/// How a stack is shown in an answer (`ItemStack.getDisplayName`).
+fn shown(stack: &ItemStack) -> String {
+    format!("[{}]", super::commands::stack_name(stack))
+}
+
+/// What a command counted per target (`CommandResponseTracker`).
+#[derive(Default)]
+struct Tracker {
+    total: usize,
+    reached: usize,
+    last: String,
+}
+
+impl Tracker {
+    fn track(&mut self, name: &str, slots: usize) {
+        self.total += slots;
+        if slots > 0 {
+            self.reached += 1;
+            self.last = name.to_owned();
+        }
+    }
 }
 
 impl CommandRuntime<'_> {
@@ -250,11 +184,12 @@ impl CommandRuntime<'_> {
                     );
                     return Err(());
                 };
-                let Ok(indexes) = block_slots(&slots, size) else {
+                let indexes = block_slots(&slots, size).unwrap_or_default();
+                if indexes.is_empty() {
                     self.reply
                         .key("commands.item.source.no_such_slot", &[&slots]);
                     return Err(());
-                };
+                }
                 let items = block_container::load_slots(self.source.as_ref().unwrap(), pos, size);
                 Ok(modified(
                     indexes.iter().map(|i| items[*i].clone()).collect(),
@@ -266,49 +201,142 @@ impl CommandRuntime<'_> {
                 slots,
                 modifier,
             } => {
-                let Ok(targets) = self.selection(&target) else {
-                    self.reply.key("argument.entity.notfound.entity", &[]);
-                    return Err(());
-                };
-                let Some(first) = targets.first().filter(|t| t.player) else {
+                let selected = self.selected(&target)?;
+                let ids = entity_slots::ids(&slots).unwrap_or_default();
+                let stacks: Vec<ItemStack> = selected
+                    .iter()
+                    .flat_map(|entity| self.read_entity(entity, &ids))
+                    .map(|(_, stack)| stack)
+                    .collect();
+                if stacks.is_empty() {
                     self.reply
                         .key("commands.item.source.no_such_slot", &[&slots]);
                     return Err(());
-                };
-                let Ok(indexes) = player_slots(&slots) else {
-                    self.reply
-                        .key("commands.item.source.no_such_slot", &[&slots]);
-                    return Err(());
-                };
-                let Some((_, mailbox, _)) = self.mailboxes.get(&first.uuid) else {
-                    self.reply
-                        .key("commands.item.source.no_such_slot", &[&slots]);
-                    return Err(());
-                };
-                let (reply, received) = std::sync::mpsc::channel();
-                mailbox.lock().unwrap().push_back(Command::ReadSlots {
-                    slots: indexes,
-                    reply,
-                });
-                received
-                    .recv_timeout(Duration::from_millis(1500))
-                    .map(|stacks| modified(stacks, modifier.as_deref()))
-                    .map_err(|_| {
-                        self.reply
-                            .key("commands.item.source.no_such_slot", &[&slots])
-                    })
+                }
+                Ok(modified(stacks, modifier.as_deref()))
             }
         }
     }
 
-    /// `/item modify`: applies `modifier` to each addressed slot of the target; slots it does not
-    /// change are left alone and a run that changes nothing fails.
+    fn selected(
+        &self,
+        target: &ferrite_command::arguments::EntityTarget,
+    ) -> Result<Vec<super::selectors::SelectedEntity>, ()> {
+        self.selection(target).map_err(|error| {
+            self.reply.text(&error.to_string());
+        })
+    }
+
+    fn entity_nbt(
+        &self,
+        entity: &super::selectors::SelectedEntity,
+    ) -> Option<(&'static str, ferrite_nbt::Compound)> {
+        let key = ferrite_data::entity_props::get(entity.kind?).key;
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+        Some((key, entities.nbt_of(entity.uuid)?))
+    }
+
+    /// The stacks in those of the slots `ids` that `entity` has.
+    fn read_entity(
+        &self,
+        entity: &super::selectors::SelectedEntity,
+        ids: &[i32],
+    ) -> Vec<(i32, ItemStack)> {
+        if !entity.player {
+            let Some((key, nbt)) = self.entity_nbt(entity) else {
+                return Vec::new();
+            };
+            return ids
+                .iter()
+                .filter_map(|id| Some((*id, entity_slots::get(key, &nbt, *id)?)))
+                .collect();
+        }
+        let ids: Vec<(i32, i16)> = ids
+            .iter()
+            .filter_map(|id| Some((*id, entity_slots::player_slot(*id)?)))
+            .collect();
+        let Some((_, mailbox, _)) = self.mailboxes.get(&entity.uuid) else {
+            return Vec::new();
+        };
+        let (reply, received) = std::sync::mpsc::channel();
+        mailbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(Command::ReadSlots {
+                slots: ids.iter().map(|(_, slot)| *slot).collect(),
+                reply,
+            });
+        received
+            .recv_timeout(Duration::from_millis(1500))
+            .map(|stacks| ids.iter().map(|(id, _)| *id).zip(stacks).collect())
+            .unwrap_or_default()
+    }
+
+    /// Puts each stack into its slot of `entity`; which writes the entity took.
+    fn write_entity(
+        &self,
+        entity: &super::selectors::SelectedEntity,
+        writes: &[(i32, ItemStack)],
+    ) -> Vec<bool> {
+        if entity.player {
+            let Some((_, mailbox, _)) = self.mailboxes.get(&entity.uuid) else {
+                return vec![false; writes.len()];
+            };
+            let mut taken = Vec::new();
+            let accepted = writes
+                .iter()
+                .filter_map(|(id, stack)| {
+                    let slot = entity_slots::player_slot(*id)
+                        .filter(|_| entity_slots::player_accepts(*id, stack));
+                    taken.push(slot.is_some());
+                    entity_slots::note(entity.uuid, slot?, stack);
+                    Some((slot?, stack.clone()))
+                })
+                .collect();
+            mailbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(Command::ItemSlots(accepted));
+            return taken;
+        }
+        let Some((key, mut nbt)) = self.entity_nbt(entity) else {
+            return vec![false; writes.len()];
+        };
+        let taken: Vec<bool> = writes
+            .iter()
+            .map(|(id, stack)| entity_slots::set(key, &mut nbt, *id, stack))
+            .collect();
+        if taken.contains(&true) {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_nbt(entity.uuid, nbt.clone());
+            self.write_entity_nbt(entity.uuid, entity.pos, entity.dimension, nbt);
+        }
+        taken
+    }
+
+    fn no_changes(&self, known: Option<&ItemStack>) {
+        match known {
+            Some(stack) => self
+                .reply
+                .key("commands.item.target.failed.known_item", &[&shown(stack)]),
+            None => self.reply.key("commands.item.target.failed", &[]),
+        }
+    }
+
+    /// `/item modify`: runs `modifier` over every occupied slot the target has.
     pub(super) fn run_modify(
         &mut self,
         target: SlotTarget,
         slots: String,
         modifier: &super::item_modifier::ItemModifier,
     ) {
+        let ids = entity_slots::ids(&slots).unwrap_or_default();
         match target {
             SlotTarget::Block(pos) => {
                 let (x, y, z) = (pos[0].to_string(), pos[1].to_string(), pos[2].to_string());
@@ -318,73 +346,58 @@ impl CommandRuntime<'_> {
                     return;
                 };
                 let source = self.source.clone().unwrap();
-                let Ok(indexes) = block_slots(&slots, size) else {
+                let mut items = block_container::load_slots(&source, pos, size);
+                let occupied: Vec<usize> = block_slots(&slots, size)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|slot| !items[*slot].is_empty())
+                    .collect();
+                if occupied.is_empty() {
                     self.reply
                         .key("commands.item.target.no_such_slot", &[&slots]);
                     return;
-                };
-                let mut items = block_container::load_slots(&source, pos, size);
-                let before: Vec<ItemStack> = indexes.iter().map(|i| items[*i].clone()).collect();
-                let updates = changed(&before, modifier);
-                if updates.is_empty() {
-                    self.reply.key("commands.item.target.no_changes", &[&slots]);
-                    return;
                 }
-                let shown = format!("[{}]", super::commands::item_display(updates[0].1.item));
-                for (index, stack) in updates {
-                    items[indexes[index]] = stack;
+                let before = occupied.iter().map(|slot| items[*slot].clone()).collect();
+                for (slot, stack) in occupied.iter().zip(modified(before, Some(modifier))) {
+                    items[*slot] = stack;
                 }
                 block_container::store_slots(&source, pos, &name, &items);
-                self.reply
-                    .key("commands.item.block.set.success", &[&x, &y, &z, &shown]);
+                self.reply.key(
+                    "commands.item.block.modify.success",
+                    &[&occupied.len().to_string(), &x, &y, &z],
+                );
             }
             SlotTarget::Entities(target) => {
-                let Ok(selected) = self.selection(&target) else {
-                    self.reply.key("argument.entity.notfound.entity", &[]);
+                let Ok(selected) = self.selected(&target) else {
                     return;
                 };
-                let Ok(indexes) = player_slots(&slots) else {
+                let (mut chosen, mut tracker) = (0, Tracker::default());
+                for entity in &selected {
+                    let (at, before): (Vec<i32>, Vec<ItemStack>) = self
+                        .read_entity(entity, &ids)
+                        .into_iter()
+                        .filter(|(_, stack)| !stack.is_empty())
+                        .unzip();
+                    chosen += at.len();
+                    let after = modified(before, Some(modifier));
+                    let writes: Vec<_> = at.into_iter().zip(after).collect();
+                    let taken = self.write_entity(entity, &writes);
+                    tracker.track(&entity.name, taken.iter().filter(|t| **t).count());
+                }
+                if chosen == 0 {
                     self.reply
                         .key("commands.item.target.no_such_slot", &[&slots]);
                     return;
-                };
-                let (mut done, mut who, mut shown) = (0, String::new(), String::new());
-                for entity in selected.iter().filter(|e| e.player) {
-                    let Some((_, mailbox, _)) = self.mailboxes.get(&entity.uuid) else {
-                        continue;
-                    };
-                    let (reply, received) = std::sync::mpsc::channel();
-                    mailbox.lock().unwrap().push_back(Command::ReadSlots {
-                        slots: indexes.clone(),
-                        reply,
-                    });
-                    let Ok(before) = received.recv_timeout(Duration::from_millis(1500)) else {
-                        continue;
-                    };
-                    let updates = changed(&before, modifier);
-                    if updates.is_empty() {
-                        continue;
-                    }
-                    shown = format!("[{}]", super::commands::item_display(updates[0].1.item));
-                    let (slots_changed, stacks): (Vec<i16>, Vec<ItemStack>) = updates
-                        .into_iter()
-                        .map(|(index, stack)| (indexes[index], stack))
-                        .unzip();
-                    mailbox.lock().unwrap().push_back(Command::ItemSlots {
-                        slots: slots_changed,
-                        fill: SlotFill::Set(stacks),
-                    });
-                    who = entity.name.clone();
-                    done += 1;
                 }
-                match done {
-                    0 => self.reply.key("commands.item.target.no_changes", &[&slots]),
-                    1 => self
-                        .reply
-                        .key("commands.item.entity.set.success.single", &[&who, &shown]),
-                    _ => self.reply.key(
-                        "commands.item.entity.set.success.multiple",
-                        &[&done.to_string(), &shown],
+                match tracker.reached {
+                    0 => self.no_changes(None),
+                    1 => self.reply.key(
+                        "commands.item.entity.modify.success.single",
+                        &[&tracker.total.to_string(), &tracker.last],
+                    ),
+                    reached => self.reply.key(
+                        "commands.item.entity.modify.success.multiple",
+                        &[&reached.to_string()],
                     ),
                 }
             }
@@ -424,12 +437,11 @@ impl CommandRuntime<'_> {
                         }
                     }
                 } else {
-                    let Some(start) = block_slots(first_slot, size)
-                        .ok()
-                        .and_then(|slots| (slots.len() == 1).then(|| slots[0]))
+                    let first = entity_slots::single(first_slot).unwrap_or(-1);
+                    let Some(start) = usize::try_from(first).ok().filter(|slot| *slot < size)
                     else {
                         self.reply
-                            .key("commands.item.target.no_such_slot.unnamed", &[]);
+                            .key("commands.item.target.no_such_slot", &[&first.to_string()]);
                         return;
                     };
                     for offset in 0..usize::try_from(count).unwrap_or(0) {
@@ -446,34 +458,26 @@ impl CommandRuntime<'_> {
                 }
             }
             SlotTarget::Entities(target) => {
-                let Ok(selected) = self.selection(&target) else {
-                    self.reply.key("argument.entity.notfound.entity", &[]);
+                let Ok(selected) = self.selected(&target) else {
                     return;
                 };
-                let Some(run) = player_slot_run(first_slot, count) else {
+                let Some(start) = entity_slots::single(first_slot) else {
                     self.reply
                         .key("commands.item.target.no_such_slot", &[first_slot]);
                     return;
                 };
-                for entity in selected.iter().filter(|e| e.player) {
-                    let Some((_, mailbox, _)) = self.mailboxes.get(&entity.uuid) else {
-                        continue;
-                    };
-                    let (slots, offsets): (Vec<i16>, Vec<usize>) = run.iter().copied().unzip();
-                    let fill: Vec<ItemStack> = offsets
-                        .iter()
-                        .map(|offset| {
-                            stacks
-                                .get(*offset)
-                                .cloned()
-                                .unwrap_or_else(ItemStack::empty)
-                        })
-                        .collect();
-                    tracked.extend(fill.iter().cloned());
-                    mailbox.lock().unwrap().push_back(Command::ItemSlots {
-                        slots,
-                        fill: SlotFill::Set(fill),
-                    });
+                let writes: Vec<(i32, ItemStack)> = (0..count)
+                    .map(|offset| {
+                        let stack = usize::try_from(offset).ok().and_then(|i| stacks.get(i));
+                        let stack = stack.cloned().unwrap_or_else(ItemStack::empty);
+                        (start.saturating_add(offset), stack)
+                    })
+                    .take_while(|(id, _)| *id < 1000)
+                    .collect();
+                for entity in &selected {
+                    let taken = self.write_entity(entity, &writes);
+                    let kept = writes.iter().zip(taken).filter(|(_, taken)| *taken);
+                    tracked.extend(kept.map(|((_, stack), _)| stack.clone()));
                 }
             }
         }
@@ -498,14 +502,13 @@ impl CommandRuntime<'_> {
             self.run_loot_slots(mode, target, &slots, stacks, table, count);
             return;
         }
+        let known = match &source {
+            SlotSource::Stacks(stacks) => stacks.first().cloned(),
+            _ => None,
+        };
         let Ok(stacks) = self.slot_stacks(source) else {
             return;
         };
-        let shown = stacks
-            .iter()
-            .find(|s| !s.is_empty())
-            .map(|s| format!("[{}]", super::commands::item_display(s.item)))
-            .unwrap_or_default();
         match target {
             SlotTarget::Block(pos) => {
                 let (x, y, z) = (pos[0].to_string(), pos[1].to_string(), pos[2].to_string());
@@ -530,83 +533,72 @@ impl CommandRuntime<'_> {
                         .key("commands.drop.success.multiple", &[&total.to_string()]);
                     return;
                 }
-                let Ok(indexes) = block_slots(&slots, size) else {
+                let indexes = block_slots(&slots, size).unwrap_or_default();
+                if indexes.is_empty() {
                     self.reply
                         .key("commands.item.target.no_such_slot", &[&slots]);
                     return;
-                };
-                let set = write_container(&mut items, &indexes, mode, &stacks);
-                if set == 0 {
-                    self.reply.key("commands.item.target.no_changes", &[&slots]);
-                    return;
                 }
+                let set = write_container(&mut items, &indexes, mode, &stacks).to_string();
                 block_container::store_slots(&source, pos, &name, &items);
-                let set = set.to_string();
-                if stacks.len() == 1 {
-                    self.reply.key(
+                match &known {
+                    Some(stack) => self.reply.key(
                         "commands.item.block.replace.success.known_item",
-                        &[&set, &x, &y, &z, &shown],
-                    );
-                } else {
-                    self.reply
-                        .key("commands.item.block.replace.success", &[&set, &x, &y, &z]);
+                        &[&set, &x, &y, &z, &shown(stack)],
+                    ),
+                    None => self
+                        .reply
+                        .key("commands.item.block.replace.success", &[&set, &x, &y, &z]),
                 }
             }
             SlotTarget::Entities(target) => {
-                let Ok(selected) = self.selection(&target) else {
-                    self.reply.key("argument.entity.notfound.entity", &[]);
+                let Ok(selected) = self.selected(&target) else {
                     return;
                 };
-                let Ok(indexes) = player_slots(&slots) else {
-                    self.reply
-                        .key("commands.item.target.no_such_slot", &[&slots]);
-                    return;
-                };
-                let mut done = 0;
-                let mut who = String::new();
-                for entity in selected.iter().filter(|e| e.player) {
-                    let Some((_, mailbox, _)) = self.mailboxes.get(&entity.uuid) else {
-                        continue;
+                let ids = entity_slots::ids(&slots).unwrap_or_default();
+                let (mut chosen, mut tracker) = (0, Tracker::default());
+                for entity in &selected {
+                    let has: Vec<i32> = if entity.player {
+                        let has = |id: &i32| entity_slots::player_slot(*id).is_some();
+                        ids.iter().copied().filter(has).collect()
+                    } else {
+                        let has = self.read_entity(entity, &ids);
+                        has.into_iter().map(|(id, _)| id).collect()
                     };
-                    let fill = match mode {
-                        SlotMode::Fill => SlotFill::Cycle(stacks.clone()),
-                        SlotMode::Override => SlotFill::Override(stacks.clone()),
-                        _ => SlotFill::Set(stacks.clone()),
-                    };
-                    mailbox.lock().unwrap().push_back(Command::ItemSlots {
-                        slots: indexes.clone(),
-                        fill,
-                    });
-                    who = entity.name.clone();
-                    done += 1;
+                    let given = distribute(mode, &stacks, has.len());
+                    let writes: Vec<(i32, ItemStack)> = has
+                        .into_iter()
+                        .zip(given)
+                        .filter_map(|(id, stack)| Some((id, stack?)))
+                        .collect();
+                    chosen += writes.len();
+                    let taken = self.write_entity(entity, &writes);
+                    tracker.track(&entity.name, taken.iter().filter(|t| **t).count());
                 }
-                if done == 0 {
+                if chosen == 0 {
                     self.reply
                         .key("commands.item.target.no_such_slot", &[&slots]);
-                } else {
-                    let set = distribute(mode, &stacks, indexes.len())
-                        .iter()
-                        .flatten()
-                        .count()
-                        .to_string();
-                    let done_text = done.to_string();
-                    match (done == 1, stacks.len() == 1) {
-                        (true, true) => self.reply.key(
-                            "commands.item.entity.replace.success.single.known_item",
-                            &[&set, &who, &shown],
-                        ),
-                        (true, false) => self
-                            .reply
-                            .key("commands.item.entity.replace.success.single", &[&set, &who]),
-                        (false, true) => self.reply.key(
-                            "commands.item.entity.replace.success.multiple.known_item",
-                            &[&done_text, &shown],
-                        ),
-                        (false, false) => self.reply.key(
-                            "commands.item.entity.replace.success.multiple",
-                            &[&done_text],
-                        ),
-                    }
+                    return;
+                }
+                let total = tracker.total.to_string();
+                let reached = tracker.reached.to_string();
+                match (tracker.reached, &known) {
+                    (0, known) => self.no_changes(known.as_ref()),
+                    (1, Some(stack)) => self.reply.key(
+                        "commands.item.entity.replace.success.single.known_item",
+                        &[&total, &tracker.last, &shown(stack)],
+                    ),
+                    (1, None) => self.reply.key(
+                        "commands.item.entity.replace.success.single",
+                        &[&total, &tracker.last],
+                    ),
+                    (_, Some(stack)) => self.reply.key(
+                        "commands.item.entity.replace.success.multiple.known_item",
+                        &[&reached, &shown(stack)],
+                    ),
+                    (_, None) => self
+                        .reply
+                        .key("commands.item.entity.replace.success.multiple", &[&reached]),
                 }
             }
         }
@@ -622,38 +614,11 @@ mod tests {
     }
 
     #[test]
-    fn slot_names_parse_for_blocks_and_players() {
-        assert_eq!(
-            block_slots("container.2,container.4", 27).unwrap(),
-            vec![2, 4]
-        );
+    fn a_container_has_the_named_slots_it_is_large_enough_for() {
         assert_eq!(block_slots("container.*", 5).unwrap().len(), 5);
-        assert!(block_slots("container.27", 27).is_err());
-        assert!(block_slots("hotbar.0", 27).is_err());
-        assert_eq!(player_slots("weapon.mainhand").unwrap(), vec![-1]);
-        assert_eq!(player_slots("weapon.*").unwrap(), vec![-1, 40]);
-        // `weapon` is a SlotRanges name of its own (the main hand).
-        assert_eq!(player_slots("weapon").unwrap(), vec![-1]);
-        assert_eq!(player_slots("inventory.0,hotbar.8").unwrap(), vec![9, 8]);
-        assert!(player_slots("hotbar.9").is_err());
-    }
-
-    #[test]
-    fn replace_runs_walk_vanilla_slot_ids() {
-        // hotbar.8 + 2 continues into inventory.0 and inventory.1 (ids 9 and 10).
-        assert_eq!(
-            player_slot_run("hotbar.7", 3).unwrap(),
-            vec![(7, 0), (8, 1), (9, 2)]
-        );
-        // weapon.mainhand (98) is followed by weapon.offhand (99); id 100 is armor.feet.
-        assert_eq!(
-            player_slot_run("weapon.mainhand", 3).unwrap(),
-            vec![(-1, 0), (40, 1), (36, 2)]
-        );
-        // Past the last armor slot nothing answers, so nothing is tracked.
-        assert_eq!(player_slot_run("armor.head", 2).unwrap(), vec![(39, 0)]);
-        assert!(player_slot_run("hotbar.*", 1).is_none());
-        assert!(player_slot_run("hotbar.9", 1).is_none());
+        assert_eq!(block_slots("hotbar.0", 27), Some(vec![0]));
+        assert_eq!(block_slots("container.27", 27), Some(vec![]));
+        assert_eq!(block_slots("container.99", 27), None);
     }
 
     #[test]
@@ -730,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn modify_reports_only_the_slots_the_modifier_changed() {
+    fn a_modifier_leaves_empty_slots_empty() {
         let stone = ferrite_item::item_id("minecraft:stone").unwrap();
         let modifier = super::super::item_modifier::ItemModifier::parse(
             r#"{"function":"set_count","count":5}"#,
@@ -742,11 +707,10 @@ mod tests {
             stack(stone, 5),
             stack(stone, 2),
         ];
-        let after = changed(&before, &modifier);
+        let five = stack(stone, 5);
         assert_eq!(
-            after,
-            vec![(0, stack(stone, 5)), (3, stack(stone, 5))],
-            "the empty slot stays empty and the stack already at 5 is not rewritten"
+            modified(before, Some(&modifier)),
+            vec![five.clone(), ItemStack::empty(), five.clone(), five]
         );
     }
 

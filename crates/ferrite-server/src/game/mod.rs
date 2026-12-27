@@ -157,6 +157,7 @@ mod entity_chest;
 pub(crate) mod entity_index;
 mod entity_layout;
 mod entity_save;
+mod entity_slots;
 mod item_keep;
 mod runtime_persist;
 mod shulker;
@@ -3431,6 +3432,7 @@ async fn run(
                     }
                     player_worlds.remove(&uuid);
                     mailboxes.remove(&uuid);
+                    entity_slots::forget(uuid);
                     active_players.remove(&uuid);
                     let preheld=!held.contains(&chunk)&&!holds.contains_key(&(world,chunk));
                     if batch_chunk_holders.load(Ordering::Relaxed){release_holds(&worlds,&mut holds,&signal_tx,world,held);}else{for pos in held{release_hold(&worlds,&mut holds,&signal_tx,world,pos);}}
@@ -6481,6 +6483,32 @@ impl CommandRuntime<'_> {
         selectors::resolve_selection(&state, target, self.source_uuid, self.origin)
     }
 
+    /// Hands changed save data to the region that owns the entity.
+    fn write_entity_nbt(
+        &self,
+        uuid: Uuid,
+        pos: [f64; 3],
+        dimension: Dimension,
+        nbt: ferrite_nbt::Compound,
+    ) {
+        let from = self
+            .state
+            .lock()
+            .unwrap()
+            .entities
+            .lock()
+            .unwrap()
+            .get(uuid)
+            .map_or(pos, |entity| entity.pos);
+        let chunk = ChunkPos((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4);
+        if self.worlds.owner(dimension, chunk).is_some() {
+            self.worlds
+                .schedule_at_chunk(dimension, chunk, move |region| {
+                    entity_save::apply_entity_nbt(&mut region.entities, uuid, &nbt);
+                });
+        }
+    }
+
     /// Applies one teleport to players (through their mailbox) and region entities (through
     /// the region that owns them, so the hand-off still moves the entity between regions).
     fn teleport_selection(
@@ -7973,22 +8001,7 @@ impl CommandRuntime<'_> {
                 dimension,
                 nbt,
             } => {
-                let from = self
-                    .state
-                    .lock()
-                    .unwrap()
-                    .entities
-                    .lock()
-                    .unwrap()
-                    .get(uuid)
-                    .map_or(pos, |entity| entity.pos);
-                let chunk = ChunkPos((from[0].floor() as i32) >> 4, (from[2].floor() as i32) >> 4);
-                if self.worlds.owner(dimension, chunk).is_some() {
-                    self.worlds
-                        .schedule_at_chunk(dimension, chunk, move |region| {
-                            entity_save::apply_entity_nbt(&mut region.entities, uuid, &nbt);
-                        });
-                }
+                self.write_entity_nbt(uuid, pos, dimension, nbt);
                 false
             }
             Action::Op { targets } => {

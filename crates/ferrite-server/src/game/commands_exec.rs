@@ -586,7 +586,7 @@ fn conditions(execute: NodeId, unless: bool) -> Vec<NodeBuilder<Source>> {
         ),
     ));
     let data_entity = literal::<Source>("data").then(literal::<Source>("entity").then(
-        argument::<Source>("source", ArgumentType::entities()).then(
+        argument::<Source>("source", ArgumentType::entity()).then(
             argument::<Source>("path", ArgumentType::opaque("minecraft:nbt_path")).gate(
                 execute,
                 unless,
@@ -885,7 +885,7 @@ fn store_targets(execute: NodeId, success: bool) -> Vec<NodeBuilder<Source>> {
         argument::<Source>("target", ArgumentType::BlockPos).then(path_node(StoreKind::Block)),
     );
     let entity = literal::<Source>("entity").then(
-        argument::<Source>("target", ArgumentType::entities()).then(path_node(StoreKind::Entity)),
+        argument::<Source>("target", ArgumentType::entity()).then(path_node(StoreKind::Entity)),
     );
     let storage = literal::<Source>("storage").then(
         argument::<Source>("target", ArgumentType::ResourceLocation)

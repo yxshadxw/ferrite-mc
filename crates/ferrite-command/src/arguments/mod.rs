@@ -400,6 +400,10 @@ impl ArgumentType {
         }
     }
 
+    pub fn float_range(min: f32, max: f32) -> Self {
+        Self::Float { min, max }
+    }
+
     pub fn double() -> Self {
         Self::Double {
             min: -f64::MAX,

@@ -815,7 +815,7 @@ fn sound_source_branch(name: &'static str, source: i32) -> NodeBuilder<Source> {
                     argument("pos", ArgumentType::Vec3)
                         .executes(move |ctx| play_sound(ctx, source, true))
                         .then(
-                            argument("volume", ArgumentType::float())
+                            argument("volume", ArgumentType::float_range(0.0, f32::MAX))
                                 .executes(move |ctx| play_sound(ctx, source, true))
                                 .then(
                                     argument("pitch", ArgumentType::float())
@@ -1356,7 +1356,7 @@ fn spawnpoint_tree() -> NodeBuilder<Source> {
         .restricted(true)
         .executes(spawnpoint_self)
         .then(
-            argument("targets", ArgumentType::entities())
+            argument("targets", ArgumentType::players())
                 .executes(spawnpoint_targets)
                 .then(
                     argument("pos", ArgumentType::BlockPos)
@@ -1513,13 +1513,22 @@ fn setworldspawn(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 // /worldborder
 // ---------------------------------------------------------------------------------------------
 
+/// No border is wider than twice the farthest coordinate it can reach.
+fn border_size() -> ArgumentType {
+    const MOST: f64 = 59_999_968.0;
+    ArgumentType::Double {
+        min: -MOST,
+        max: MOST,
+    }
+}
+
 fn worldborder_tree() -> NodeBuilder<Source> {
     literal::<Source>("worldborder")
         .requires(gamemasters())
         .restricted(true)
         .then(
             literal("add").then(
-                argument("distance", ArgumentType::double())
+                argument("distance", border_size())
                     .executes(|ctx| worldborder_resize(ctx, true))
                     .then(
                         argument("time", ArgumentType::Time { min: 0 })
@@ -1535,18 +1544,21 @@ fn worldborder_tree() -> NodeBuilder<Source> {
             literal("damage")
                 .then(
                     literal("amount").then(
-                        argument("damagePerBlock", ArgumentType::float())
+                        argument("damagePerBlock", ArgumentType::float_range(0.0, f32::MAX))
                             .executes(worldborder_damage_amount),
                     ),
                 )
-                .then(literal("buffer").then(
-                    argument("distance", ArgumentType::float()).executes(worldborder_damage_buffer),
-                )),
+                .then(
+                    literal("buffer").then(
+                        argument("distance", ArgumentType::float_range(0.0, f32::MAX))
+                            .executes(worldborder_damage_buffer),
+                    ),
+                ),
         )
         .then(literal("get").executes(worldborder_get))
         .then(
             literal("set").then(
-                argument("distance", ArgumentType::double())
+                argument("distance", border_size())
                     .executes(|ctx| worldborder_resize(ctx, false))
                     .then(
                         argument("time", ArgumentType::Time { min: 0 })

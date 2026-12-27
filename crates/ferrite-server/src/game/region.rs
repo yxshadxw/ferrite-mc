@@ -238,17 +238,6 @@ fn moving_piston_replay(
         .collect()
 }
 
-/// How `/item` writes stacks into a player's slots (see `slot_ops::distribute`).
-#[derive(Debug, Clone)]
-pub enum SlotFill {
-    /// `replace`/`modify`: slot `i` takes `stacks[i]`; slots past the end are left alone.
-    Set(Vec<ferrite_item::ItemStack>),
-    /// `override`: like `Set`, but slots past the end of the list are cleared.
-    Override(Vec<ferrite_item::ItemStack>),
-    /// `fill`: the stacks are cycled over every slot.
-    Cycle(Vec<ferrite_item::ItemStack>),
-}
-
 pub enum Command {
     /// `Player#breakBlock`: break the block under the player's own rules and answer the
     /// waiting plugin call.
@@ -476,12 +465,9 @@ pub enum Command {
         ticks: u8,
         damage: f32,
     },
-    /// `/item` on the player's own inventory: writes the stacks into the slots (`-1` is the
-    /// selected hotbar slot).
-    ItemSlots {
-        slots: Vec<i16>,
-        fill: SlotFill,
-    },
+    /// `/item` on the player's own inventory: writes the stacks into the slots, numbered as
+    /// `entity_slots::player_slot` does.
+    ItemSlots(Vec<(i16, ferrite_item::ItemStack)>),
     /// `/item ... from entity` and `/loot`: sends back the stacks of the slots (`-1` is the
     /// selected hotbar slot).
     ReadSlots {
@@ -4844,20 +4830,48 @@ impl Player {
         );
     }
 
-    fn fill_slots(&mut self, slots: &[i16], fill: SlotFill) {
-        let slots: Vec<usize> = slots.iter().filter_map(|s| self.resolve_slot(*s)).collect();
-        let (mode, stacks) = match fill {
-            SlotFill::Set(stacks) => (super::commands::SlotMode::Replace, stacks),
-            SlotFill::Override(stacks) => (super::commands::SlotMode::Override, stacks),
-            SlotFill::Cycle(stacks) => (super::commands::SlotMode::Fill, stacks),
+    /// The stack in a slot as commands number it (`entity_slots::player_slot`).
+    fn read_command_slot(&mut self, slot: i16) -> ferrite_item::ItemStack {
+        let stack = match slot {
+            200..=226 => &self.menus.ender_chest[usize::from(slot.unsigned_abs()) - 200],
+            499 => self.menus.current().carried(),
+            500..=503 => &self.menus.inventory.grid()[usize::from(slot.unsigned_abs()) - 500],
+            _ => match self.resolve_slot(slot) {
+                Some(slot) => self.inventory.get(slot),
+                None => return ferrite_item::ItemStack::empty(),
+            },
         };
-        let assigned = super::slot_ops::distribute(mode, &stacks, slots.len());
-        for (slot, stack) in slots.iter().zip(assigned) {
-            if let Some(stack) = stack {
-                self.put_slot(*slot, stack);
+        stack.clone()
+    }
+
+    fn write_command_slot(&mut self, slot: i16, stack: ferrite_item::ItemStack) {
+        match slot {
+            200..=226 => {
+                self.menus.ender_chest[usize::from(slot.unsigned_abs()) - 200] = stack;
+            }
+            499 => self.menus.current().set_carried(stack),
+            // The grid of the inventory menu starts behind its result slot.
+            500..=503 => self.menus.inventory.set_slot(
+                &mut self.inventory,
+                super::crafting::crafter(),
+                usize::from(slot.unsigned_abs()) - 499,
+                stack,
+            ),
+            _ => {
+                if let Some(slot) = self.resolve_slot(slot) {
+                    self.put_slot(slot, stack);
+                }
             }
         }
-        self.sync_containers();
+    }
+
+    /// Publishes what the player holds for command blocks and functions.
+    pub(super) fn publish_inventory(&mut self) {
+        let held = super::entity_slots::all_player_slots()
+            .map(|slot| (slot, self.read_command_slot(slot)))
+            .filter(|(_, stack)| !stack.is_empty())
+            .collect();
+        super::entity_slots::publish(self.uuid, held);
     }
 
     fn set_inventory_slot(
@@ -8283,8 +8297,11 @@ impl Player {
                     self.broadcast_spin(true);
                     continue;
                 }
-                Command::ItemSlots { slots, fill } => {
-                    self.fill_slots(&slots, fill);
+                Command::ItemSlots(writes) => {
+                    for (slot, stack) in writes {
+                        self.write_command_slot(slot, stack);
+                    }
+                    self.sync_containers();
                     continue;
                 }
                 Command::ScanInventory => {
@@ -8428,8 +8445,7 @@ impl Player {
                 Command::ReadSlots { slots, reply } => {
                     let stacks = slots
                         .iter()
-                        .filter_map(|slot| self.resolve_slot(*slot))
-                        .map(|slot| self.inventory.get(slot).clone())
+                        .map(|slot| self.read_command_slot(*slot))
                         .collect();
                     let _ = reply.send(stacks);
                     continue;
@@ -27930,8 +27946,12 @@ impl Region {
         }
         {
             let _scope = timings.as_ref().map(|t| t.scope("containers/players"));
+            let publish = super::entity_slots::wanted();
             for p in self.players.values_mut() {
                 p.tick_containers();
+                if publish {
+                    p.publish_inventory();
+                }
             }
         }
         stage!("track-entities");

@@ -1339,6 +1339,11 @@ pub struct OnlinePlayer {
     pub view: i32,
 }
 
+/// The error a command fails with, by translation key.
+pub(super) fn failure(key: &'static str, args: Vec<String>) -> CommandError {
+    CommandError::failed(Feedback::new(key, args).text)
+}
+
 pub(crate) fn send(source: &Source, action: Action) -> Result<i32, CommandError> {
     source
         .actions
@@ -2401,6 +2406,27 @@ fn brigadier_to_snbt(inner: &str) -> String {
 }
 
 /// Vanilla's item display name for a stack, e.g. `diamond_sword` -> "Diamond Sword".
+/// `ItemStack.getHoverName`: the name given to the stack, or its item's.
+pub fn stack_name(stack: &ferrite_item::ItemStack) -> String {
+    let name = |id: u16| match stack.effective_component(id) {
+        Some(
+            ferrite_item::Component::CustomName(text) | ferrite_item::Component::ItemName(text),
+        ) => Some(text.to_plain_text()),
+        _ => None,
+    };
+    if stack.is_empty() {
+        return "Air".to_owned();
+    }
+    name(ferrite_item::component_ids::CUSTOM_NAME)
+        .or_else(|| {
+            let patched = stack
+                .components
+                .get(ferrite_item::component_ids::ITEM_NAME);
+            patched.and_then(|_| name(ferrite_item::component_ids::ITEM_NAME))
+        })
+        .unwrap_or_else(|| item_display(stack.item))
+}
+
 pub fn item_display(id: u16) -> String {
     let name = ferrite_item::item_name(id).unwrap_or("minecraft:air");
     let path = name.strip_prefix("minecraft:").unwrap_or(name);
@@ -3868,6 +3894,73 @@ mod tests {
         // A non-trigger objective: `commands.trigger.failed.invalid`.
         let error = go("trigger plain").0.unwrap_err();
         assert!(error.to_string().contains("'trigger' type"));
+    }
+
+    /// Every way `ours` differs from the report `theirs` below one node of each.
+    fn tree_differences<T>(
+        ours: (&CommandDispatcher<Source>, ferrite_command::NodeId),
+        theirs: (&CommandDispatcher<T>, ferrite_command::NodeId),
+        path: &str,
+        out: &mut Vec<String>,
+    ) {
+        use ferrite_command::NodeKind;
+        let (a, b) = (ours.0.node(ours.1), theirs.0.node(theirs.1));
+        if a.command().is_some() != b.command().is_some() {
+            out.push(format!("{path}: runs {}", a.command().is_some()));
+        }
+        if a.redirect().is_some() != b.redirect().is_some() {
+            out.push(format!("{path}: redirects {}", a.redirect().is_some()));
+        }
+        let name = |kind: &NodeKind| match kind {
+            NodeKind::Root => String::new(),
+            NodeKind::Literal(name) => name.clone(),
+            NodeKind::Argument { name, ty } => format!("<{name}: {ty:?}>"),
+        };
+        let mine: std::collections::BTreeMap<_, _> = (a.children().iter())
+            .map(|&id| (name(ours.0.node(id).kind()), id))
+            .collect();
+        let other: std::collections::BTreeMap<_, _> = (b.children().iter())
+            .map(|&id| (name(theirs.0.node(id).kind()), id))
+            .collect();
+        for (name, &id) in &mine {
+            match other.get(name) {
+                Some(&there) => tree_differences(
+                    (ours.0, id),
+                    (theirs.0, there),
+                    &format!("{path} {name}"),
+                    out,
+                ),
+                None => out.push(format!("{path}: extra {name}")),
+            }
+        }
+        for name in other.keys().filter(|name| !mine.contains_key(*name)) {
+            out.push(format!("{path}: lacks {name}"));
+        }
+    }
+
+    #[test]
+    fn the_command_tree_is_the_one_vanilla_reports() {
+        let reports = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vanilla/26.3/generated/reports"
+        );
+        let mut vanilla = CommandDispatcher::<()>::new();
+        let options = ferrite_command::vanilla::LoadOptions {
+            requirement: Box::new(|_| Arc::new(|_: &()| true)),
+            command: Box::new(ferrite_command::vanilla::stub_command),
+        };
+        if vanilla.load_vanilla_dir(reports, options).is_err() {
+            return;
+        }
+        let ours = dispatcher();
+        let mut out = Vec::new();
+        tree_differences(
+            (&ours, ours.root()),
+            (&vanilla, vanilla.root()),
+            "",
+            &mut out,
+        );
+        assert!(out.is_empty(), "{}", out.join("\n"));
     }
 
     #[test]

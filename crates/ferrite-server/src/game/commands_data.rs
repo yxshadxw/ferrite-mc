@@ -358,7 +358,7 @@ fn target_name(target: Target) -> &'static str {
 
 fn target_node(target: Target) -> ferrite_command::NodeBuilder<Source> {
     match target {
-        Target::Entity => argument::<Source>("target", ArgumentType::entities()),
+        Target::Entity => argument::<Source>("target", ArgumentType::entity()),
         Target::Block => argument::<Source>("target", ArgumentType::BlockPos),
         Target::Storage => argument::<Source>("target", ArgumentType::ResourceLocation),
     }

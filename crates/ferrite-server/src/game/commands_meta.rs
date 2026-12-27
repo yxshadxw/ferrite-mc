@@ -23,7 +23,9 @@ use ferrite_protocol::{
 };
 use uuid::Uuid;
 
-use super::commands::{Action, BossBarState, Objective, Source, TeamState, resolved_targets, send};
+use super::commands::{
+    Action, BossBarState, Objective, Source, TeamState, failure, resolved_targets, send,
+};
 use super::commands_exec::EntityView;
 use super::commands_extras::{PlayerPacket, component_text, packets};
 
@@ -54,32 +56,44 @@ pub(super) fn holders(
     let state = ctx.source().state.lock().unwrap();
     match ctx.argument(name) {
         Some(ArgumentValue::ScoreHolder(ScoreHolder::All)) => {
-            let mut all: BTreeSet<String> = state
-                .players
-                .iter()
-                .map(|player| player.name.clone())
-                .collect();
-            all.extend(state.scores.keys().map(|(holder, _)| holder.clone()));
-            Ok(all.into_iter().collect())
+            let all: BTreeSet<&String> = state.scores.keys().map(|(holder, _)| holder).collect();
+            if all.is_empty() {
+                return Err(failure("argument.scoreHolder.empty", Vec::new()));
+            }
+            Ok(all.into_iter().cloned().collect())
         }
         Some(ArgumentValue::ScoreHolder(ScoreHolder::Target(target))) => match target {
-            EntityTarget::Name(name) => Ok(vec![name.clone()]),
-            EntityTarget::Uuid(raw) => Ok(vec![raw.clone()]),
+            // A player's name counts in any case; every other name stands for itself.
+            EntityTarget::Name(name) => Ok(vec![
+                (state.players.iter())
+                    .find(|player| player.name.eq_ignore_ascii_case(name))
+                    .map_or_else(|| name.clone(), |player| player.name.clone()),
+            ]),
+            EntityTarget::Uuid(raw) => {
+                let player = Uuid::parse_str(raw)
+                    .ok()
+                    .and_then(|uuid| state.players.iter().find(|player| player.uuid == uuid));
+                Ok(vec![
+                    player.map_or_else(|| raw.clone(), |player| player.name.clone()),
+                ])
+            }
             EntityTarget::Selector { .. } => {
-                let uuids = super::commands::resolve_players(
+                let source = ctx.source();
+                let found = super::selectors::resolve_selection(
                     &state,
                     target,
-                    ctx.source().uuid,
-                    ctx.source().origin,
+                    source.uuid,
+                    source.origin,
                 )?;
-                Ok(uuids
+                // `Entity.getScoreboardName`: a player's name, any other entity's UUID.
+                Ok(found
                     .into_iter()
-                    .filter_map(|uuid| {
-                        state
-                            .players
-                            .iter()
-                            .find(|player| player.uuid == uuid)
-                            .map(|player| player.name.clone())
+                    .map(|entity| {
+                        if entity.player {
+                            entity.name
+                        } else {
+                            entity.uuid.to_string()
+                        }
                     })
                     .collect())
             }
@@ -111,6 +125,21 @@ fn feedback(
     let all = |names: &str, show: &dyn Fn(&str) -> String| {
         names.split(", ").map(show).collect::<Vec<_>>().join(", ")
     };
+    // `ScoreHolder.getFeedbackDisplayName`: a loaded entity is shown by its name.
+    if key.starts_with("commands.scoreboard.players.") || key.starts_with("commands.team.") {
+        let entities = state.entities.lock().unwrap();
+        let holder = |name: &str| {
+            Uuid::parse_str(name)
+                .ok()
+                .and_then(|uuid| entities.get(uuid))
+                .map_or_else(|| name.to_owned(), |entity| entity.display_name())
+        };
+        for arg in &mut args {
+            if arg.len() >= 36 && arg.contains('-') {
+                *arg = all(arg, &holder);
+            }
+        }
+    }
     let last = args.len().saturating_sub(1);
     if let Some(rest) = key.strip_prefix("commands.scoreboard.objectives.") {
         match rest {
@@ -440,7 +469,7 @@ fn scoreboard_tree() -> NodeBuilder<Source> {
                                     .then(
                                         argument(
                                             "source",
-                                            ArgumentType::ScoreHolder { multiple: false },
+                                            ArgumentType::ScoreHolder { multiple: true },
                                         )
                                         .then(
                                             argument(
@@ -950,9 +979,9 @@ fn add_score(ctx: &CommandContext<Source>, remove: bool) -> Result<i32, CommandE
             let key = (target.clone(), objective.clone());
             let current = state.scores.get(&key).copied().unwrap_or(0);
             let value = if remove {
-                current.saturating_sub(amount)
+                current.wrapping_sub(amount)
             } else {
-                current.saturating_add(amount)
+                current.wrapping_add(amount)
             };
             state.scores.insert(key, value);
             scored.push((target.clone(), value));
@@ -1024,7 +1053,6 @@ fn list_all_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         let state = ctx.source().state.lock().unwrap();
         let mut names = BTreeSet::new();
         names.extend(state.scores.keys().map(|(holder, _)| holder.clone()));
-        names.extend(state.players.iter().map(|player| player.name.clone()));
         names.into_iter().collect::<Vec<_>>()
     };
     if names.is_empty() {
@@ -1143,62 +1171,68 @@ fn reset_scores(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     }
 }
 
+/// `OperationArgument`: every operation except the swap.
+fn calculate(operation: &str, a: i32, b: i32) -> Result<i32, CommandError> {
+    Ok(match operation {
+        "=" => b,
+        "+=" => a.wrapping_add(b),
+        "-=" => a.wrapping_sub(b),
+        "*=" => a.wrapping_mul(b),
+        "/=" | "%=" if b == 0 => return Err(failure("arguments.operation.div0", Vec::new())),
+        // Both round towards negative infinity.
+        "/=" => {
+            let quotient = a.wrapping_div(b);
+            let inexact = quotient.wrapping_mul(b) != a;
+            quotient - i32::from(inexact && (a < 0) != (b < 0))
+        }
+        "%=" => {
+            let rest = a.wrapping_rem(b);
+            if rest != 0 && (rest < 0) != (b < 0) {
+                rest + b
+            } else {
+                rest
+            }
+        }
+        "<" => a.min(b),
+        ">" => a.max(b),
+        _ => return Err(failure("arguments.operation.invalid", Vec::new())),
+    })
+}
+
 fn operate(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let targets = holders(ctx, "targets")?;
-    let source = holders(ctx, "source")?
-        .first()
-        .ok_or_else(|| CommandError::failed("Missing source score holder"))?
-        .clone();
+    let sources = holders(ctx, "source")?;
     let target_objective = ctx.string("targetObjective").unwrap_or_default().to_owned();
     let source_objective = ctx.string("sourceObjective").unwrap_or_default().to_owned();
     let operation = ctx.string("operation").unwrap_or_default().to_owned();
-    let (_, results) = {
+    let mut swapped = Vec::new();
+    let mut results = Vec::new();
+    {
         let mut state = ctx.source().state.lock().unwrap();
         require_objective(&state, &target_objective)?;
         require_objective(&state, &source_objective)?;
-        let source_value = state
-            .scores
-            .get(&(source.clone(), source_objective.clone()))
-            .copied()
-            .unwrap_or(0);
-        let mut results = Vec::new();
         for target in &targets {
             let key = (target.clone(), target_objective.clone());
-            let current = state.scores.get(&key).copied().unwrap_or(0);
-            let value = match operation.as_str() {
-                "=" => source_value,
-                "+=" => current.saturating_add(source_value),
-                "-=" => current.saturating_sub(source_value),
-                "*=" => current.saturating_mul(source_value),
-                "/=" => {
-                    if source_value == 0 {
-                        return Err(CommandError::failed("Cannot divide by zero"));
-                    }
-                    current / source_value
+            for source in &sources {
+                let source_key = (source.clone(), source_objective.clone());
+                let a = *state.scores.entry(key.clone()).or_insert(0);
+                let b = *state.scores.entry(source_key.clone()).or_insert(0);
+                if operation == "><" {
+                    state.scores.insert(key.clone(), b);
+                    state.scores.insert(source_key, a);
+                    swapped.push((source.clone(), a));
+                } else {
+                    state
+                        .scores
+                        .insert(key.clone(), calculate(&operation, a, b)?);
                 }
-                "%=" => {
-                    if source_value == 0 {
-                        return Err(CommandError::failed("Cannot divide by zero"));
-                    }
-                    current % source_value
-                }
-                "<" => current.min(source_value),
-                ">" => current.max(source_value),
-                "><" => source_value,
-                other => {
-                    return Err(CommandError::failed(format!("Unknown operation '{other}'")));
-                }
-            };
-            state.scores.insert(key, value);
-            results.push((target.clone(), value));
+            }
+            results.push((target.clone(), state.scores.get(&key).copied().unwrap_or(0)));
         }
-        if operation == "><" {
-            state
-                .scores
-                .insert((source.clone(), source_objective.clone()), results[0].1);
-        }
-        (source_value, results)
-    };
+    }
+    for (source, value) in &swapped {
+        send_score(ctx, source, &source_objective, *value)?;
+    }
     for (target, value) in &results {
         send_score(ctx, target, &target_objective, *value)?;
     }
@@ -2267,6 +2301,7 @@ fn member_uuids(ctx: &CommandContext<Source>) -> Result<Vec<(Uuid, String)>, Com
                 .iter()
                 .find(|player| player.name.eq_ignore_ascii_case(&name))
                 .map(|player| player.uuid)
+                .or_else(|| Uuid::parse_str(&name).ok())
                 .unwrap_or_else(|| super::commands::offline_uuid(&name));
             (uuid, name)
         })

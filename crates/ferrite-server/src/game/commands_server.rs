@@ -442,7 +442,7 @@ fn datapack_set(
 fn help_tree() -> NodeBuilder<Source> {
     literal::<Source>("help")
         .executes(help)
-        .then(argument("command", ArgumentType::word()).executes(help))
+        .then(argument("command", ArgumentType::greedy_string()).executes(help))
 }
 
 fn help(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {

@@ -14,8 +14,8 @@ use ferrite_command::{
 use ferrite_protocol::{VarInt, packets::play::Transfer};
 
 use super::commands::{
-    Action, Feedback, RotateTo, Source, anchor, entity, player_only, resolved_targets, rotation,
-    send,
+    Action, Feedback, RotateTo, Source, anchor, entity, failure, player_only, resolved_targets,
+    rotation, send,
 };
 use super::commands_extras::PlayerPacket;
 
@@ -356,10 +356,6 @@ fn feedback(
     args: Vec<String>,
 ) -> Result<i32, CommandError> {
     send(ctx.source(), Action::Feedback(Feedback::new(key, args)))
-}
-
-fn failure(key: &'static str, args: Vec<String>) -> CommandError {
-    CommandError::failed(Feedback::new(key, args).text)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1680,7 +1676,7 @@ fn swing_tree() -> NodeBuilder<Source> {
         .restricted(true)
         .executes(|ctx| swing(ctx, false))
         .then(
-            argument::<Source>("targets", ArgumentType::entity())
+            argument::<Source>("targets", ArgumentType::entities())
                 .executes(|ctx| swing(ctx, false))
                 .then(hand("mainhand", false))
                 .then(hand("offhand", true)),
@@ -2257,17 +2253,14 @@ fn no_tests(_: &CommandContext<Source>) -> Result<i32, CommandError> {
 
 fn test_tree() -> NodeBuilder<Source> {
     let int = |name: &'static str| (name, ArgumentType::integer());
+    let times = || ("numberOfTimes", ArgumentType::integer_range(0, i32::MAX));
     let flag = |name: &'static str| (name, ArgumentType::Bool);
-    // `resource_selector` sends its registry as the parser property; without it the client
-    // reads the next node's bytes as the identifier and drops the connection.
     let selector = || {
-        let mut properties = Vec::new();
-        ferrite_protocol::Encode::encode(&"minecraft:test_instance", &mut properties);
         argument::<Source>(
             "tests",
-            ArgumentType::Opaque {
-                parser: "minecraft:resource_selector".to_owned(),
-                properties,
+            ArgumentType::Registry {
+                parser: ferrite_command::arguments::RegistryParser::ResourceSelector,
+                registry: "minecraft:test_instance".to_owned(),
             },
         )
     };
@@ -2309,22 +2302,22 @@ fn test_tree() -> NodeBuilder<Source> {
         .then(literal::<Source>("locate").then(selector().executes(test_locate)))
         .then(with_optional_args(
             literal::<Source>("pos").executes(test_pos),
-            vec![("var", ArgumentType::string())],
+            vec![("var", ArgumentType::word())],
             test_pos,
         ))
         .then(with_optional_args(
             literal::<Source>("runclosest").executes(test_run_targeted),
-            vec![int("numberOfTimes"), flag("untilFailed")],
+            vec![times(), flag("untilFailed")],
             test_run_targeted,
         ))
         .then(with_optional_args(
             literal::<Source>("runthat").executes(test_run_targeted),
-            vec![int("numberOfTimes"), flag("untilFailed")],
+            vec![times(), flag("untilFailed")],
             test_run_targeted,
         ))
         .then(with_optional_args(
             literal::<Source>("runthese").executes(test_run_targeted),
-            vec![int("numberOfTimes"), flag("untilFailed")],
+            vec![times(), flag("untilFailed")],
             test_run_targeted,
         ))
         .then(literal::<Source>("verify").then(selector().executes(test_run)))
@@ -2336,7 +2329,7 @@ fn test_tree() -> NodeBuilder<Source> {
         .then(literal::<Source>("run").then(with_optional_args(
             selector().executes(test_run),
             vec![
-                int("numberOfTimes"),
+                times(),
                 flag("untilFailed"),
                 int("rotationSteps"),
                 int("testsPerRow"),
@@ -2345,7 +2338,7 @@ fn test_tree() -> NodeBuilder<Source> {
         )));
     let repeat = || {
         vec![
-            int("numberOfTimes"),
+            times(),
             flag("untilFailed"),
             int("rotationSteps"),
             int("testsPerRow"),
@@ -3017,7 +3010,7 @@ fn fetchprofile_tree() -> NodeBuilder<Source> {
             }),
         ))
         .then(literal::<Source>("name").then(
-            argument::<Source>("name", ArgumentType::string()).executes(|ctx| {
+            argument::<Source>("name", ArgumentType::greedy_string()).executes(|ctx| {
                 let name = ctx.string("name").unwrap_or_default().to_owned();
                 let found = profile_by_name(ctx.source(), &name);
                 match found {

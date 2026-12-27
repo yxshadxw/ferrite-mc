@@ -576,7 +576,7 @@ fn loot_tree() -> NodeBuilder<Source> {
     }
     let slot_sources = |block: bool| {
         let mut slot = argument::<Source>("slot", ArgumentType::opaque("minecraft:item_slot"));
-        let mut counted = argument::<Source>("count", ArgumentType::integer());
+        let mut counted = argument::<Source>("count", ArgumentType::integer_range(0, i32::MAX));
         for node in sources(|from| Box::new(move |ctx| replace(ctx, from, block))) {
             counted = counted.then(node);
         }
@@ -592,7 +592,7 @@ fn loot_tree() -> NodeBuilder<Source> {
                 argument::<Source>("targetPos", ArgumentType::BlockPos).then(slot_sources(true)),
             ))
             .then(literal::<Source>("entity").then(
-                argument::<Source>("entities", ArgumentType::entity()).then(slot_sources(false)),
+                argument::<Source>("entities", ArgumentType::entities()).then(slot_sources(false)),
             ));
     literal::<Source>("loot")
         .requires(|s| s.permission >= 2)

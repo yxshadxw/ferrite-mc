@@ -16,6 +16,7 @@ use ferrite_world::HeightmapKind;
 
 use super::commands::{Source, send};
 use super::commands_exec::{Gate, Passed, passed, passed_count, resolve_in_optional};
+use super::entity_slots;
 
 fn block_position(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], CommandError> {
     match ctx.argument(name) {
@@ -270,10 +271,12 @@ fn condition_container(
     unless: bool,
     with_items: bool,
 ) -> Result<Passed, CommandError> {
-    let Some(world) = ctx.source().block_world() else {
-        return passed(ctx, unless, false);
-    };
     let pos = block_position(ctx, "source")?;
+    let not_a_container = || {
+        let pos = pos.map(|axis| axis.to_string());
+        super::commands::failure("commands.item.source.not_a_container", pos.to_vec())
+    };
+    let world = ctx.source().block_world().ok_or_else(not_a_container)?;
     let name = world
         .block(pos[0], pos[1], pos[2])
         .and_then(|state| u16::try_from(state).ok())
@@ -283,10 +286,12 @@ fn condition_container(
         .as_deref()
         .and_then(super::block_container::inventory_slots)
     else {
-        return passed(ctx, unless, false);
+        return Err(not_a_container());
     };
-    let slots = super::slot_ops::block_slots(ctx.string("slots").unwrap_or_default(), size)
-        .map_err(|bad| CommandError::failed(format!("Unknown slot '{bad}'")))?;
+    let slots = slot_numbers(ctx.string("slots").unwrap_or_default())?
+        .into_iter()
+        .filter_map(|id| usize::try_from(id).ok())
+        .filter(|slot| *slot < size);
     let contents = super::block_container::load_slots(world, pos, size);
     let mut count = 0;
     for slot in slots {
@@ -303,138 +308,68 @@ fn condition_container(
 }
 
 /// Whether a requested slot name covers a published slot (`armor.*` includes `armor.body`).
-fn slot_name_covers(requested: &str, slot: &str) -> bool {
-    requested == slot || (requested == "armor.*" && slot.starts_with("armor."))
+/// The slot numbers of a `<slots>` argument.
+fn slot_numbers(name: &str) -> Result<Vec<i32>, CommandError> {
+    entity_slots::ids(name)
+        .ok_or_else(|| super::commands::failure("slot.unknown", vec![name.to_owned()]))
 }
 
-/// Whether the entity type has the slot `requested` names (`Entity.getSlot` is non-null in
-/// vanilla), whatever it holds. `*` ranges (`armor.*`, `weapon.*`) are present when any slot of
-/// the range is. Living entities have the six standard equipment slots, `armor.body` and
-/// `saddle` only on the types that can use them, villagers `villager.0` to `villager.7`, item
-/// entities, item frames and item displays the single `contents` slot; every other entity has
-/// no slots.
-fn entity_has_slot(kind: u16, requested: &str) -> bool {
-    use ferrite_entity::{EquipmentSlot, mob::can_use_equipment_slot};
-    let props = ferrite_data::entity_props::get(kind);
-    let mob = ferrite_entity::mob::MobKind::from_entity_type(kind);
-    let living = mob.is_some() || !props.attributes.is_empty();
-    let equipment = |slot: EquipmentSlot| match mob {
-        Some(mob) => can_use_equipment_slot(mob, slot),
-        None => living && !matches!(slot, EquipmentSlot::Body | EquipmentSlot::Saddle),
-    };
-    let single = |name: &str| match name {
-        "weapon.mainhand" => equipment(EquipmentSlot::MainHand),
-        "weapon.offhand" => equipment(EquipmentSlot::OffHand),
-        "armor.feet" => equipment(EquipmentSlot::Feet),
-        "armor.legs" => equipment(EquipmentSlot::Legs),
-        "armor.chest" => equipment(EquipmentSlot::Chest),
-        "armor.head" => equipment(EquipmentSlot::Head),
-        "armor.body" => equipment(EquipmentSlot::Body),
-        "saddle" => equipment(EquipmentSlot::Saddle),
-        "contents" => matches!(
-            props.key,
-            "minecraft:item"
-                | "minecraft:item_frame"
-                | "minecraft:glow_item_frame"
-                | "minecraft:item_display"
-        ),
-        other => {
-            props.key == "minecraft:villager"
-                && other
-                    .strip_prefix("villager.")
-                    .and_then(|n| n.parse::<u8>().ok())
-                    .is_some_and(|n| n < 8)
-        }
-    };
-    match requested {
-        "weapon.*" => single("weapon.mainhand") || single("weapon.offhand"),
-        "armor.*" => ["feet", "legs", "chest", "head", "body"]
-            .iter()
-            .any(|part| single(&format!("armor.{part}"))),
-        "villager.*" => single("villager.0"),
-        other => single(other),
-    }
-}
-
-/// `if items|slots entity <targets> <slots> [<item_predicate>]` for entities that are not
-/// players. The owning regions publish the item slots they model into the entity snapshot
-/// (`EntityIndex::slots_of`: horse armour in `armor.body`); the test reads only that.
+/// `if items|slots entity <targets> <slots> [<item_predicate>]`: counts the matching items, or
+/// the slots the selected entities have.
 ///
-/// * `items` passes when a selected entity holds a matching stack in a requested slot; a slot
-///   the snapshot does not list is empty, which is what the server holds for it.
-/// * `slots` passes when the entity type has a requested slot (`entity_has_slot`), empty or not.
-/// * A player's inventory is owned by the player's region. The command thread reads it through
-///   the player's mailbox before running a command that can ask (`publish_player_slots`) and
-///   clears it afterwards. A player without that reading (a command block, a function started by
-///   a tick) and a selection that matches nothing fails with a message instead of answering
-///   `false`. Every player slot exists, so `slots` passes for any slot name a player has.
+/// A player's inventory is owned by the player's region. For a typed command the command thread
+/// has read it through the player's mailbox (`publish_player_slots`); command blocks and
+/// functions use what the region published on its last tick, which it does once such a command
+/// has asked (`entity_slots::want`).
 fn condition_entity_inventory(
     ctx: &CommandContext<Source>,
     unless: bool,
     with_items: bool,
 ) -> Result<Passed, CommandError> {
     let entities = resolve_in_optional(ctx, "source")?;
-    let requested: Vec<&str> = ctx
-        .string("slots")
-        .unwrap_or_default()
-        .split(',')
-        .filter(|name| !name.is_empty())
-        .collect();
+    let ids = slot_numbers(ctx.string("slots").unwrap_or_default())?;
     let predicate = ctx.string("item_predicate").unwrap_or("*");
-    let mut matched = 0;
-    let mut players = false;
+    let mut stacks = Vec::new();
     {
-        let source = ctx.source();
-        let state = source.state.lock().unwrap();
+        let state = ctx.source().state.lock().unwrap();
         let index = state.entities.lock().unwrap();
         for entity in &entities {
             if entity.player {
-                // The command thread read this player's inventory through their mailbox before
-                // running the command (`entity_index::publish_player_slots`); without that
-                // reading (a command block or a function tick) nothing can be answered.
-                let Some(held) = index.player_slots_of(entity.uuid) else {
-                    players = true;
-                    continue;
+                let published;
+                let held = match index.player_slots_of(entity.uuid) {
+                    Some(held) => held,
+                    None => {
+                        entity_slots::want();
+                        published = entity_slots::held(entity.uuid).unwrap_or_default();
+                        published.as_slice()
+                    }
                 };
-                for name in &requested {
-                    // A name no player slot answers to (`armor.body`, `horse.0`) matches nothing.
-                    let Ok(indexes) = super::slot_ops::player_slots(name) else {
-                        continue;
-                    };
-                    if !with_items {
-                        matched += indexes.len() as i32;
-                    }
-                    for (slot, stack) in held {
-                        if indexes.contains(slot) && with_items && item_matches(predicate, stack)? {
-                            matched += stack.count;
-                        }
-                    }
+                for slot in ids.iter().filter_map(|id| entity_slots::player_slot(*id)) {
+                    let stack = held.iter().find(|(at, _)| *at == slot);
+                    stacks.push(
+                        stack.map_or_else(ferrite_item::ItemStack::empty, |(_, stack)| {
+                            stack.clone()
+                        }),
+                    );
                 }
-                continue;
-            }
-            let published = index.slots_of(entity.uuid);
-            for (slot, stack) in published {
-                if !requested.iter().any(|name| slot_name_covers(name, slot)) {
-                    continue;
-                }
-                if !with_items || item_matches(predicate, stack)? {
-                    matched += if with_items { stack.count } else { 1 };
-                }
-            }
-            // `slots` asks only whether the slot exists, empty or not.
-            if !with_items
-                && matched == 0
-                && let Some(kind) = index.get(entity.uuid).map(|found| found.kind)
-                && requested.iter().any(|name| entity_has_slot(kind, name))
+            } else if let Some(kind) = index.get(entity.uuid).map(|found| found.kind)
+                && let Some(nbt) = index.nbt_of(entity.uuid)
             {
-                matched += 1;
+                let key = ferrite_data::entity_props::get(kind).key;
+                stacks.extend(
+                    ids.iter()
+                        .filter_map(|id| entity_slots::get(key, &nbt, *id)),
+                );
             }
         }
     }
-    if matched == 0 && players {
-        return Err(CommandError::failed(
-            "execute if items|slots entity can read a player's inventory only for a command typed by a player or the console: it is owned by the player's region and was not read for this execution",
-        ));
+    let mut matched = 0;
+    for stack in &stacks {
+        if !with_items {
+            matched += 1;
+        } else if !stack.is_empty() && item_matches(predicate, stack)? {
+            matched += stack.count;
+        }
     }
     passed_count(ctx, unless, matched)
 }
@@ -860,7 +795,6 @@ mod tests {
     fn entity_inventory_conditions_read_the_published_slots() {
         let tree = super::super::commands::dispatcher();
         let source = source();
-        let iron = ferrite_item::item_id("minecraft:iron_horse_armor").expect("item");
         let horse = Uuid::from_u128(0x41);
         let pig = Uuid::from_u128(0x42);
         {
@@ -888,7 +822,19 @@ mod tests {
                     target: None,
                 });
             }
-            index.set_slot(horse, "armor.body", iron);
+            for (uuid, worn) in [
+                (
+                    horse,
+                    "{equipment:{body:{id:'minecraft:iron_horse_armor',count:1}}}",
+                ),
+                (pig, "{}"),
+            ] {
+                let ferrite_nbt::Tag::Compound(nbt) = ferrite_nbt::snbt::parse(worn).unwrap()
+                else {
+                    unreachable!()
+                };
+                index.set_nbt(uuid, nbt);
+            }
         }
         // `data merge` reports 0 when nothing changes, so every command writes its own key.
         let run = |command: &str, key: usize| {
@@ -919,16 +865,16 @@ mod tests {
         {
             assert_eq!(run(failing.1, 10 + failing.0).unwrap(), 0, "{}", failing.1);
         }
-        // `slots` asks whether the type has the slot: a pig cannot wear body armour but has a
-        // saddle and the six standard slots; a horse has all of them.
+        // `slots` asks whether the entity has the slot: every living entity answers to the eight
+        // equipment slots.
         for (command, expected) in [
-            ("execute if slots entity @e[tag=pig] armor.body", 0),
+            ("execute if slots entity @e[tag=pig] armor.body", 1),
             ("execute if slots entity @e[tag=pig] armor.head", 1),
             ("execute if slots entity @e[tag=pig] weapon.*", 1),
             ("execute if slots entity @e[tag=pig] saddle", 1),
             ("execute if slots entity @e[tag=pig] contents", 0),
             ("execute if slots entity @e[tag=horse] armor.body", 1),
-            ("execute if slots entity @e[tag=pig] villager.0", 0),
+            ("execute if slots entity @e[tag=pig] mob.inventory.0", 0),
         ] {
             let key = 30 + expected as usize + command.len();
             assert_eq!(
@@ -956,7 +902,9 @@ mod tests {
                 called: Default::default(),
                 uuid: horse,
                 network_id: 1,
-                kind: 0,
+                kind: ferrite_data::entity_props::by_name("minecraft:horse")
+                    .unwrap()
+                    .id,
                 pos: [1.0, 64.0, 1.0],
                 yaw: 0.0,
                 pitch: 0.0,
@@ -969,7 +917,11 @@ mod tests {
                 leasher: None,
                 target: None,
             });
-            index.set_slot(horse, "armor.body", id("minecraft:iron_horse_armor"));
+            let worn = "{equipment:{body:{id:'minecraft:iron_horse_armor',count:1}}}";
+            let ferrite_nbt::Tag::Compound(nbt) = ferrite_nbt::snbt::parse(worn).unwrap() else {
+                unreachable!()
+            };
+            index.set_nbt(horse, nbt);
             // Alice holds a sword in the selected hotbar slot, dirt in container slot 3 and a
             // shield in the offhand; her armour slots are empty.
             let mut sword = ferrite_item::ItemStack::new(id("minecraft:diamond_sword"));
@@ -1024,8 +976,7 @@ mod tests {
             "if items entity @s weapon.mainhand minecraft:dirt",
             "if items entity @s armor.head *",
             "if items entity @s container.4 *",
-            // A player has no horse armour slot.
-            "if slots entity @s armor.body",
+            "if slots entity @s horse.14",
             "unless items entity @s container.3 minecraft:dirt",
             "if items entity @e[tag=horse] weapon.mainhand minecraft:diamond_sword",
         ]

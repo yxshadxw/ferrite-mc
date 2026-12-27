@@ -161,7 +161,7 @@ fn from_node(from_block: bool, mode: SlotMode, block: bool) -> NodeBuilder<Sourc
     let source = if from_block {
         argument::<Source>("source", ArgumentType::BlockPos)
     } else {
-        argument::<Source>("source", ArgumentType::entity())
+        argument::<Source>("source", ArgumentType::entities())
     };
     let tail = argument::<Source>("sourceSlots", ArgumentType::opaque("minecraft:slot_source"))
         .executes(move |ctx| run_from(ctx, mode, block, from_block))
@@ -184,7 +184,10 @@ fn slot_node(mode: SlotMode, block: bool) -> NodeBuilder<Source> {
             literal::<Source>("with").then(
                 argument::<Source>("item", ArgumentType::opaque("minecraft:item_stack"))
                     .executes(with)
-                    .then(argument::<Source>("count", ArgumentType::integer()).executes(with)),
+                    .then(
+                        argument::<Source>("count", ArgumentType::integer_range(1, 99))
+                            .executes(with),
+                    ),
             ),
         )
 }
@@ -226,7 +229,7 @@ fn item_tree() -> NodeBuilder<Source> {
                         argument::<Source>("target", ArgumentType::BlockPos).then(node(true)),
                     ))
                     .then(literal::<Source>("entity").then(
-                        argument::<Source>("target", ArgumentType::entity()).then(node(false)),
+                        argument::<Source>("target", ArgumentType::entities()).then(node(false)),
                     )),
             );
     }
@@ -240,9 +243,7 @@ fn place_tree() -> NodeBuilder<Source> {
     let pos = |run: fn(&CommandContext<Source>) -> Result<i32, CommandError>| {
         argument::<Source>("pos", ArgumentType::BlockPos).executes(run)
     };
-    let resource = |name: &'static str| {
-        argument::<Source>(name, ArgumentType::opaque("minecraft:resource_location"))
-    };
+    let resource = |name: &'static str| argument::<Source>(name, ArgumentType::ResourceLocation);
     let registry_key = |name: &'static str, registry: &'static str| {
         argument::<Source>(
             name,

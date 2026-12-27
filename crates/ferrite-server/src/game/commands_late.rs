@@ -14,11 +14,7 @@ use ferrite_command::{
 };
 use serde_json::Value;
 
-use super::commands::{Action, Feedback, Source, entity, send};
-
-fn failure(key: &'static str, args: Vec<String>) -> CommandError {
-    CommandError::failed(Feedback::new(key, args).text)
-}
+use super::commands::{Action, Feedback, Source, entity, failure, send};
 
 fn namespaced(raw: &str) -> String {
     if raw.contains(':') {
