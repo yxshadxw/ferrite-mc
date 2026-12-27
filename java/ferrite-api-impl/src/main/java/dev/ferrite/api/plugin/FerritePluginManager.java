@@ -179,117 +179,120 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     @SuppressWarnings("deprecation")
     public void syncEventMaskToHost() {
         // Bits 0 (player_join), 1 (player_quit), 10 (plugin_message) stay enabled for roster/channels.
-        long mask = (1L << 0) | (1L << 1) | (1L << 10);
+        java.util.BitSet mask = new java.util.BitSet();
+        mask.set(0);
+        mask.set(1);
+        mask.set(10);
         if (hasListeners(org.bukkit.event.block.BlockBreakEvent.getHandlerList())) {
-            mask |= 1L << 2;
+            mask.set(2);
         }
         if (hasListeners(org.bukkit.event.block.BlockPlaceEvent.getHandlerList())) {
-            mask |= 1L << 3;
+            mask.set(3);
         }
         if (hasListeners(org.bukkit.event.player.PlayerInteractEvent.getHandlerList())) {
-            mask |= 1L << 4;
+            mask.set(4);
         }
         if (hasListeners(org.bukkit.event.player.PlayerMoveEvent.getHandlerList())) {
-            mask |= 1L << 5;
+            mask.set(5);
         }
         if (hasListeners(org.bukkit.event.player.AsyncPlayerChatEvent.getHandlerList())) {
-            mask |= 1L << 6;
+            mask.set(6);
         }
         if (hasListeners(org.bukkit.event.player.PlayerCommandPreprocessEvent.getHandlerList())) {
-            mask |= 1L << 7;
+            mask.set(7);
         }
         if (hasListeners(org.bukkit.event.entity.EntityDamageEvent.getHandlerList())) {
-            mask |= 1L << 8;
+            mask.set(8);
         }
         if (hasListeners(org.bukkit.event.player.PlayerRespawnEvent.getHandlerList())) {
-            mask |= 1L << 9;
+            mask.set(9);
         }
         if (hasListeners(org.bukkit.event.inventory.InventoryClickEvent.getHandlerList())) {
-            mask |= 1L << 11;
+            mask.set(11);
         }
         if (hasListeners(org.bukkit.event.inventory.InventoryCloseEvent.getHandlerList())) {
-            mask |= 1L << 12;
+            mask.set(12);
         }
         if (hasListeners(org.bukkit.event.entity.PlayerDeathEvent.getHandlerList())) {
-            mask |= 1L << 13;
+            mask.set(13);
         }
         if (hasListeners(org.bukkit.event.world.ChunkLoadEvent.getHandlerList())) {
-            mask |= 1L << 14;
+            mask.set(14);
         }
         if (hasListeners(org.bukkit.event.world.ChunkUnloadEvent.getHandlerList())) {
-            mask |= 1L << 15;
+            mask.set(15);
         }
         if (hasListeners(org.bukkit.event.world.WorldLoadEvent.getHandlerList())) {
-            mask |= 1L << 16;
+            mask.set(16);
         }
         if (hasListeners(org.bukkit.event.block.BlockExplodeEvent.getHandlerList())) {
-            mask |= 1L << 17;
+            mask.set(17);
         }
         if (hasListeners(org.bukkit.event.weather.WeatherChangeEvent.getHandlerList())) {
-            mask |= 1L << 18;
+            mask.set(18);
         }
         if (hasListeners(org.bukkit.event.player.PlayerLevelChangeEvent.getHandlerList())) {
-            mask |= 1L << 19;
+            mask.set(19);
         }
         if (hasListeners(org.bukkit.event.player.PlayerExpChangeEvent.getHandlerList())) {
-            mask |= 1L << 20;
+            mask.set(20);
         }
         if (hasListeners(org.bukkit.event.entity.EntityDeathEvent.getHandlerList())) {
-            mask |= 1L << 21;
+            mask.set(21);
         }
         if (hasListeners(org.bukkit.event.player.PlayerResourcePackStatusEvent.getHandlerList())) {
-            mask |= 1L << 22;
+            mask.set(22);
         }
         if (hasListeners(org.bukkit.event.inventory.InventoryDragEvent.getHandlerList())) {
-            mask |= 1L << 23;
+            mask.set(23);
         }
         if (hasListeners(org.bukkit.event.entity.CreatureSpawnEvent.getHandlerList())) {
-            mask |= 1L << 24;
+            mask.set(24);
         }
         if (hasListeners(org.bukkit.event.block.BlockSpreadEvent.getHandlerList())) {
-            mask |= 1L << 25;
+            mask.set(25);
         }
         if (hasListeners(org.bukkit.event.entity.EntityChangeBlockEvent.getHandlerList())) {
-            mask |= 1L << 26;
+            mask.set(26);
         }
         if (hasListeners(org.bukkit.event.player.PlayerTeleportEvent.getHandlerList())) {
-            mask |= 1L << 27;
+            mask.set(27);
         }
         if (hasListeners(org.bukkit.event.player.PlayerDropItemEvent.getHandlerList())) {
-            mask |= 1L << 28;
+            mask.set(28);
         }
         if (hasListeners(org.bukkit.event.player.PlayerSwapHandItemsEvent.getHandlerList())) {
-            mask |= 1L << 29;
+            mask.set(29);
         }
         if (hasListeners(org.bukkit.event.player.PlayerItemHeldEvent.getHandlerList())) {
-            mask |= 1L << 30;
+            mask.set(30);
         }
         if (hasListeners(org.bukkit.event.player.PlayerToggleSneakEvent.getHandlerList())) {
-            mask |= 1L << 31;
+            mask.set(31);
         }
         if (hasListeners(org.bukkit.event.player.PlayerToggleSprintEvent.getHandlerList())) {
-            mask |= 1L << 32;
+            mask.set(32);
         }
         if (hasListeners(org.bukkit.event.player.PlayerGameModeChangeEvent.getHandlerList())) {
-            mask |= 1L << 33;
+            mask.set(33);
         }
         if (hasListeners(org.bukkit.event.entity.FoodLevelChangeEvent.getHandlerList())) {
-            mask |= 1L << 34;
+            mask.set(34);
         }
         if (hasListeners(org.bukkit.event.block.SignChangeEvent.getHandlerList())) {
-            mask |= 1L << 35;
+            mask.set(35);
         }
         if (hasListeners(org.bukkit.event.block.BlockRedstoneEvent.getHandlerList())) {
-            mask |= 1L << 36;
+            mask.set(36);
         }
         if (hasListeners(org.bukkit.event.player.PlayerBedEnterEvent.getHandlerList())) {
-            mask |= 1L << 37;
+            mask.set(37);
         }
         if (hasListeners(org.bukkit.event.player.PlayerBedLeaveEvent.getHandlerList())) {
-            mask |= 1L << 38;
+            mask.set(38);
         }
         try {
-            dev.ferrite.host.Bootstrap.eventMaskSync(mask);
+            dev.ferrite.host.Bootstrap.eventMaskSync(mask.toLongArray());
         } catch (Throwable ignored) {
             // Pure-Java unit tests have no native Rust HostBridge attached.
         }

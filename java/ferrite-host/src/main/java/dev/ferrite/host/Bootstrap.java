@@ -341,7 +341,21 @@ public final class Bootstrap {
 
     /** v3 optimization helper: syncs the bitmask of events with active Java listeners to Rust. */
     public static String eventMaskSync(long mask) {
-        return guarded(() -> HostBridge.call("host.event_mask_sync", "{\"mask\":" + mask + "}"));
+        return eventMaskSync(new long[] {mask});
+    }
+
+    public static String eventMaskSync(long[] words) {
+        StringBuilder json = new StringBuilder("{\"mask\":");
+        json.append(words.length == 0 ? "0" : Long.toUnsignedString(words[0]));
+        if (words.length > 1) {
+            json.append(",\"extra\":[");
+            for (int i = 1; i < words.length; i++) {
+                if (i > 1) json.append(',');
+                json.append(Long.toUnsignedString(words[i]));
+            }
+            json.append(']');
+        }
+        return guarded(() -> HostBridge.call("host.event_mask_sync", json.append('}').toString()));
     }
 
     @FunctionalInterface

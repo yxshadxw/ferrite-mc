@@ -44,7 +44,7 @@ pub(crate) struct NativeState {
     plugin_channels: RwLock<PluginChannels>,
     provider: RwLock<Option<Arc<dyn HostStateProvider>>>,
     /// Bitmask of events with at least one registered Java listener (`u64::MAX` until synced).
-    event_mask: AtomicU64,
+    event_mask: [AtomicU64; protocol::EVENTS.len().div_ceil(64)],
     stopped: AtomicBool,
 }
 
@@ -67,7 +67,7 @@ impl NativeState {
             known_plugins: Mutex::new(known_plugins),
             plugin_channels: RwLock::new(PluginChannels::default()),
             provider: RwLock::new(None),
-            event_mask: AtomicU64::new(u64::MAX),
+            event_mask: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             stopped: AtomicBool::new(false),
         }
     }
@@ -75,10 +75,10 @@ impl NativeState {
     /// Lock-free check whether any Java plugin currently listens to `name`.
     #[inline]
     pub(crate) fn has_event_listener(&self, name: &str) -> bool {
-        let Some(bit) = protocol::event_bit(name) else {
+        let Some((word, bit)) = protocol::event_bit(name) else {
             return false;
         };
-        (self.event_mask.load(Ordering::Relaxed) & bit) != 0
+        (self.event_mask[word].load(Ordering::Relaxed) & bit) != 0
     }
 
     pub(crate) fn set_provider(&self, provider: Arc<dyn HostStateProvider>) {
@@ -903,7 +903,13 @@ impl NativeState {
             }
             "host.event_mask_sync" => {
                 let request: HostEventMaskSyncRequest = parse_v2(request)?;
-                self.event_mask.store(request.mask, Ordering::Relaxed);
+                for (slot, bits) in self.event_mask.iter().zip(
+                    std::iter::once(request.mask)
+                        .chain(request.extra)
+                        .chain(std::iter::repeat(0)),
+                ) {
+                    slot.store(bits, Ordering::Relaxed);
+                }
                 Ok(json!({"mask": request.mask}))
             }
             "world.time_set" => {
@@ -1391,6 +1397,8 @@ fn default_drop_amount() -> u8 {
 #[serde(deny_unknown_fields)]
 struct HostEventMaskSyncRequest {
     mask: u64,
+    #[serde(default)]
+    extra: Vec<u64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
