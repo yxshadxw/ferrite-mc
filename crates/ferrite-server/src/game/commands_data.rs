@@ -417,7 +417,11 @@ fn operations(target: Target) -> Vec<ferrite_command::NodeBuilder<Source>> {
     fn value_node(target: Target, make: MakeOp) -> ferrite_command::NodeBuilder<Source> {
         literal::<Source>("value").then(
             argument::<Source>("value", ArgumentType::opaque("minecraft:nbt_tag")).executes(
-                move |ctx| modify(ctx, target, move |_| Ok(make(ctx, vec![nbt_arg(ctx, "value")?]))),
+                move |ctx| {
+                    modify(ctx, target, move |_| {
+                        Ok(make(ctx, vec![nbt_arg(ctx, "value")?]))
+                    })
+                },
             ),
         )
     }
@@ -975,8 +979,7 @@ fn substring(ctx: &CommandContext<Source>, value: &Tag) -> Result<Tag, CommandEr
 }
 
 fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Vec<Tag>, CommandError> {
-    let resolve_all =
-        |root: &Tag, path: &NbtPath| path.get_all(root).map_err(CommandError::failed);
+    let resolve_all = |root: &Tag, path: &NbtPath| path.get_all(root).map_err(CommandError::failed);
     let path = path_arg(ctx, "sourcePath")?;
     match kind {
         SourceKind::Storage => {

@@ -1184,9 +1184,9 @@ pub const HAPPY: u8 = 14;
 pub const SWEAT: u8 = 42;
 
 fn is_bell(blocks: &impl BlockGetter, at: [i32; 3]) -> bool {
-    blocks
-        .block_state(at[0], at[1], at[2])
-        .is_none_or(|state| ferrite_data::blocks::state(state).is_some_and(|(n, _)| n == "minecraft:bell"))
+    blocks.block_state(at[0], at[1], at[2]).is_none_or(|state| {
+        ferrite_data::blocks::state(state).is_some_and(|(n, _)| n == "minecraft:bell")
+    })
 }
 
 fn bed_occupied(blocks: &impl BlockGetter, at: [i32; 3]) -> bool {
@@ -1239,9 +1239,7 @@ pub fn murdered_by(
             && store
                 .pos(witness)
                 .is_some_and(|from| crate::ai::has_line_of_sight(blocks, from, 1.62, at));
-        if sees
-            && let Some(villager) = store.data_mut(witness).and_then(|d| d.villager.as_mut())
-        {
+        if sees && let Some(villager) = store.data_mut(witness).and_then(|d| d.villager.as_mut()) {
             villager.record_killed(killer);
         }
     }
@@ -1748,7 +1746,11 @@ pub fn tick_breeding(
                 Some(Courting {
                     partner: with,
                     left,
-                    at: [to.x.floor() as i32, to.y.floor() as i32, to.z.floor() as i32],
+                    at: [
+                        to.x.floor() as i32,
+                        to.y.floor() as i32,
+                        to.z.floor() as i32,
+                    ],
                 }),
             );
             store.push_status(who, 18);

@@ -20,9 +20,9 @@ fn java_order(map: &Compound) -> Vec<&String> {
     let mut keys: Vec<(usize, &String)> = map
         .keys()
         .map(|key| {
-            let hash = key
-                .encode_utf16()
-                .fold(0_u32, |hash, c| hash.wrapping_mul(31).wrapping_add(c.into()));
+            let hash = key.encode_utf16().fold(0_u32, |hash, c| {
+                hash.wrapping_mul(31).wrapping_add(c.into())
+            });
             (((hash ^ (hash >> 16)) as usize) & (capacity - 1), key)
         })
         .collect();
@@ -175,8 +175,8 @@ mod tests {
 
     #[test]
     fn data_is_spaced_and_in_the_order_of_a_java_map() {
-        let tag =
-            snbt::parse("{id:\"minecraft:stone\",count:1,l:[1b,2b],u:[I;1,2],\"a b\":2.5d}").unwrap();
+        let tag = snbt::parse("{id:\"minecraft:stone\",count:1,l:[1b,2b],u:[I;1,2],\"a b\":2.5d}")
+            .unwrap();
         let (plain, rich) = pretty(&tag);
         for part in [
             "l: [1b, 2b]",

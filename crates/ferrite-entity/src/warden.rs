@@ -306,9 +306,8 @@ pub fn tick(
         if mind.vibration_cooldown == 0
             && let Some(heard) = players.iter().find(|p| {
                 p.pos.distance_to_sqr(start) <= HEARING_RANGE * HEARING_RANGE
-                    && info(p.uuid).is_some_and(|i| {
-                        !i.sneaking && !i.riding && i.vel.x.hypot(i.vel.z) > 0.05
-                    })
+                    && info(p.uuid)
+                        .is_some_and(|i| !i.sneaking && !i.riding && i.vel.x.hypot(i.vel.z) > 0.05)
             })
         {
             mind.vibration_cooldown = VIBRATION_COOLDOWN;

@@ -4354,9 +4354,15 @@ pub fn tick_full_with_scratch(
                         let (dx, dz) = (swimmer.pos.x - start.x, swimmer.pos.z - start.z);
                         look = Some((yaw_towards(dx, dz), 0.0));
                         if swimmer.pos.distance_to_sqr(start) >= 6.25 {
-                            walking =
-                                follow_path_with(store, key, blocks, start, swimmer.pos, &path_opts)
-                                    .or_else(|| Some(yaw_towards(dx, dz)));
+                            walking = follow_path_with(
+                                store,
+                                key,
+                                blocks,
+                                start,
+                                swimmer.pos,
+                                &path_opts,
+                            )
+                            .or_else(|| Some(yaw_towards(dx, dz)));
                             speed = crate::dolphin::ESCORT_SPEED;
                         }
                         if graced {
@@ -5344,9 +5350,9 @@ pub fn tick_full_with_scratch(
                 .data(key)
                 .and_then(|data| data.villager.as_ref().map(|villager| villager.home));
             let directed_activity = store.data(key).is_some_and(|data| {
-                data.villager.as_ref().is_some_and(|villager| {
-                    villager.destination.is_some()
-                })
+                data.villager
+                    .as_ref()
+                    .is_some_and(|villager| villager.destination.is_some())
             });
             if let Some(home) = home {
                 let dx = home[0] - start.x;
@@ -5722,11 +5728,17 @@ pub fn tick_full_with_scratch(
                     None
                 },
             ];
-            events.extend(noises.into_iter().flatten().filter(|_| !silent).map(|noise| MobEvent::Voice {
-                at: end_pos,
-                kind,
-                noise,
-            }));
+            events.extend(
+                noises
+                    .into_iter()
+                    .flatten()
+                    .filter(|_| !silent)
+                    .map(|noise| MobEvent::Voice {
+                        at: end_pos,
+                        kind,
+                        noise,
+                    }),
+            );
         }
 
         // Fall distance grows while airborne and hurts on the landing tick.
@@ -14991,15 +15003,7 @@ mod tests {
                 ..PlayerSnapshot::full_health()
             },
         );
-        let evs = tick_full(
-            &mut store,
-            &world,
-            &close,
-            &swimming,
-            &[],
-            &[],
-            &mut rng,
-        );
+        let evs = tick_full(&mut store, &world, &close, &swimming, &[], &[], &mut rng);
         assert!(evs.iter().any(|e| matches!(
             e,
             MobEvent::ApplyPlayerEffect { effect_id, .. }

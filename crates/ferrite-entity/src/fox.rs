@@ -163,13 +163,7 @@ pub fn tick_fox_with_sneaking(
         reset_crouch(store, key);
         let ready = mob::state(store, key).is_some_and(|s| s.attack_cooldown == 0);
         if ready {
-            mob::bite(
-                store,
-                key,
-                prey_key,
-                MobKind::Fox.attack_damage(),
-                start,
-            );
+            mob::bite(store, key, prey_key, MobKind::Fox.attack_damage(), start);
             if let Some(state) = mob::state_mut(store, key) {
                 state.attack_cooldown = MELEE_COOLDOWN;
             }

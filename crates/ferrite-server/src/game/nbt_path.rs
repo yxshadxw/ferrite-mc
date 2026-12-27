@@ -425,7 +425,9 @@ impl Node {
             },
             Self::MatchKey(key, pattern) => match tag {
                 Tag::Compound(map)
-                    if map.get(key).is_some_and(|tag| matches_pattern(pattern, tag)) =>
+                    if map
+                        .get(key)
+                        .is_some_and(|tag| matches_pattern(pattern, tag)) =>
                 {
                     map.shift_remove(key);
                     1
@@ -836,7 +838,10 @@ mod tests {
         assert_eq!(path("{\"x y\":{z:1}}.l[0].n").count(&root), 1);
         assert_eq!(path("l[].n").set(&mut root, &Tag::Int(3)), Ok(2));
         assert_eq!(path("l[{id:\"a\"}]").remove(&mut root), 2);
-        assert_eq!(snbt::format(&path("l").get(&root).unwrap()), "[{id:\"b\",n:3}]");
+        assert_eq!(
+            snbt::format(&path("l").get(&root).unwrap()),
+            "[{id:\"b\",n:3}]"
+        );
         // A filter that finds nothing makes what it looks for.
         assert_eq!(path("l[{id:\"c\"}].n").set(&mut root, &Tag::Int(7)), Ok(1));
         assert_eq!(
@@ -858,7 +863,10 @@ mod tests {
         assert_eq!(list.insert(&mut root, -1, &[Tag::Int(1)]), Ok(1));
         assert_eq!(list.insert(&mut root, -1, &[Tag::Int(2)]), Ok(1));
         assert_eq!(list.insert(&mut root, 0, &[Tag::Int(0)]), Ok(1));
-        assert_eq!(list.insert(&mut root, -2, &[Tag::Int(8), Tag::Int(9)]), Ok(1));
+        assert_eq!(
+            list.insert(&mut root, -2, &[Tag::Int(8), Tag::Int(9)]),
+            Ok(1)
+        );
         assert_eq!(snbt::format(&root), "{a:{b:1,c:2},l:[0,1,8,9,2]}");
         assert_eq!(
             list.insert(&mut root, 9, &[Tag::Int(0)]),
@@ -874,7 +882,10 @@ mod tests {
     fn arrays_take_numbers_only() {
         let mut root = tag("{a:[I;1,2]}");
         assert_eq!(path("a").insert(&mut root, -1, &[Tag::Byte(3)]), Ok(1));
-        assert_eq!(path("a").insert(&mut root, -1, &[Tag::String("x".into())]), Ok(0));
+        assert_eq!(
+            path("a").insert(&mut root, -1, &[Tag::String("x".into())]),
+            Ok(0)
+        );
         assert_eq!(path("a[0]").set(&mut root, &Tag::Int(5)), Ok(1));
         assert_eq!(snbt::format(&root), "{a:[I;5,2,3]}");
     }

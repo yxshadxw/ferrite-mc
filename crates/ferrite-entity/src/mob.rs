@@ -2558,10 +2558,7 @@ pub fn hurt_with(
     if state.is_dead() {
         return None;
     }
-    if store
-        .flags(key)
-        .is_some_and(|f| f.has(Flags::INVULNERABLE))
-    {
+    if store.flags(key).is_some_and(|f| f.has(Flags::INVULNERABLE)) {
         return Some(Hurt::Immune);
     }
     // `Armadillo.hurtServer`: a scared (rolled-up) armadillo takes `(amount - 1) / 2` of a hit

@@ -307,7 +307,9 @@ mod tests {
                 overlay: false,
             })
         };
-        listening.send(answer("commands.time.set.absolute")).unwrap();
+        listening
+            .send(answer("commands.time.set.absolute"))
+            .unwrap();
         listening.send(answer("commands.seed.success")).unwrap();
         for _ in 0..2 {
             assert!(matches!(own_rx.recv().await, Some(Outbound::Packet(_))));

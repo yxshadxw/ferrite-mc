@@ -18,12 +18,12 @@
 //! still loads. Entity UUIDs are stable across a save/reload, so item stacks and `/tag` names
 //! keep their owners. Effects and metadata beyond the item stack are not persisted yet.
 
+use ferrite_entity::metadata::base;
 use ferrite_entity::{
     EntityData, EntityRecord, Flags, allocate_id, arrow::ArrowState, dragon::DragonPhase,
     experience::OrbState, item::ItemState, mob::MobKind, mob::MobState, random_uuid,
     shoulder::Shoulders,
 };
-use ferrite_entity::metadata::base;
 use ferrite_math::Vec3;
 use ferrite_nbt::{Compound, List, Tag, binary};
 use ferrite_protocol::packets::play::MetaValue;
