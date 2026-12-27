@@ -237,7 +237,7 @@ impl Bot {
             }
         })
         .await
-        .expect("expected chat message")
+        .unwrap_or_else(|_| panic!("expected chat message with {needle:?}"))
     }
     /// Completes login and configuration but stops before the play position packet.
     async fn begin_join(addr: std::net::SocketAddr, name: &str) -> Self {
@@ -913,7 +913,8 @@ async fn operator_teleport_command_moves_player() {
     let body = bot.until(73).await;
     let p = PositionSync::decode(&mut body.as_slice()).unwrap();
     assert!((p.yaw - 0.0).abs() < 1e-4, "yaw {}", p.yaw);
-    assert!(p.pitch > 0.0, "looks down at the facing point: {}", p.pitch);
+    // The look starts at the feet unless the command is anchored to the eyes.
+    assert_eq!(p.pitch, 0.0);
 
     drop(bot);
     world.shutdown().await.unwrap();
@@ -5287,8 +5288,9 @@ async fn clear_give_and_xp_commands_act_on_a_bot_session() {
             .any(|stack| stack.item_id == stone && stack.count > 0)
     );
 
-    // `/xp` set and add follow the vanilla curve and send `set_experience`.
-    bot.raw(7, "xp set @s 7 points").await;
+    // `/xp add` follows the vanilla curve and sends `set_experience`; levels leave the bar and
+    // the total alone.
+    bot.raw(7, "xp add @s 7 points").await;
     let body = bot.until(SetExperience::ID).await;
     let xp = SetExperience::decode(&mut body.as_slice()).unwrap();
     assert_eq!((xp.level.0, xp.total.0), (1, 7));
@@ -5296,7 +5298,7 @@ async fn clear_give_and_xp_commands_act_on_a_bot_session() {
     bot.raw(7, "xp add @s 1 levels").await;
     let body = bot.until(SetExperience::ID).await;
     let xp = SetExperience::decode(&mut body.as_slice()).unwrap();
-    assert_eq!((xp.level.0, xp.total.0), (2, 16));
+    assert_eq!((xp.level.0, xp.total.0), (2, 7));
     bot.raw(7, "xp query @s levels").await;
     bot.chat_containing("Giver has 2 experience levels").await;
 
@@ -6145,7 +6147,7 @@ async fn survival_death_drops_experience_that_is_picked_up_after_respawn() {
     bot.raw(7, "xp set @s 2 levels").await;
     let body = bot.until(SetExperience::ID).await;
     let xp = SetExperience::decode(&mut body.as_slice()).unwrap();
-    assert_eq!((xp.level.0, xp.total.0), (2, 16));
+    assert_eq!((xp.level.0, xp.total.0), (2, 0));
     world.console_command("kill Soul".into()).await.unwrap();
     bot.until(PlayerCombatKill::ID).await;
     let body = bot.until(SetHealth::ID).await;

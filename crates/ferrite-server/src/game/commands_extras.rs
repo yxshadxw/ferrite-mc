@@ -28,7 +28,6 @@ use super::commands::{Action, Feedback, Source, coordinates, failure, resolved_t
 use super::world_border::{MAX_CENTER, MAX_SIZE, WorldBorderState};
 
 /// Vanilla's `Overworld` dimension key, the only dimension the server currently has.
-const OVERWORLD: &str = "minecraft:overworld";
 
 /// A packet that a command wants sent to one player, several players or everybody.
 #[derive(Debug, Clone, PartialEq)]
@@ -1380,22 +1379,28 @@ fn setworldspawn(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     } else {
         (0.0, 0.0)
     };
+    let dimension = ctx.source().dimension;
     {
         let mut state = ctx.source().state.lock().unwrap();
         state.world_spawn = position;
         state.world_spawn_yaw = yaw;
         state.world_spawn_pitch = pitch;
         state.more.moved_spawn = Some(position);
+        state.more.spawn_dimension =
+            (dimension != super::Dimension::Overworld).then_some(dimension);
     }
     super::commands::send(
         ctx.source(),
-        super::commands::Action::SetWorldSpawn { pos: position },
+        super::commands::Action::SetWorldSpawn {
+            dimension,
+            pos: position,
+        },
     )?;
     packets(
         ctx,
         Vec::new(),
         PlayerPacket::DefaultSpawn(DefaultSpawn {
-            dimension: OVERWORLD.to_owned(),
+            dimension: dimension.key().to_owned(),
             position: BlockPos::new(position[0], position[1], position[2]).pack(),
             yaw,
             pitch,
@@ -1410,7 +1415,7 @@ fn setworldspawn(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             position[2].to_string(),
             ferrite_command::error::java_float(yaw),
             ferrite_command::error::java_float(pitch),
-            OVERWORLD.to_owned(),
+            dimension.key().to_owned(),
         ],
     )
 }

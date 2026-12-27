@@ -431,6 +431,9 @@ impl Dimension {
 pub struct DimensionRegistry {
     sources: HashMap<Dimension, Arc<AnvilChunkSource>>,
     spawns: std::sync::RwLock<HashMap<Dimension, [i32; 3]>>,
+    /// Where players without a bed respawn (`LevelData.RespawnData`), when `/setworldspawn`
+    /// put it outside the overworld.
+    respawn: std::sync::RwLock<Dimension>,
 }
 
 impl DimensionRegistry {
@@ -475,6 +478,7 @@ impl DimensionRegistry {
         Arc::new(Self {
             sources,
             spawns: std::sync::RwLock::new(spawns),
+            respawn: std::sync::RwLock::new(Dimension::Overworld),
         })
     }
 
@@ -537,6 +541,7 @@ impl DimensionRegistry {
         Arc::new(Self {
             sources,
             spawns: std::sync::RwLock::new(spawns),
+            respawn: std::sync::RwLock::new(Dimension::Overworld),
         })
     }
 
@@ -549,7 +554,18 @@ impl DimensionRegistry {
         self.spawns.read().unwrap_or_else(|e| e.into_inner())[&dimension]
     }
 
-    /// Moves a world spawn while the server runs (`/setworldspawn`).
+    /// The dimension the world spawn is in.
+    pub fn respawn_dimension(&self) -> Dimension {
+        *self.respawn.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `/setworldspawn`: moves the world spawn, into another dimension too.
+    pub fn move_respawn(&self, dimension: Dimension, spawn: [i32; 3]) {
+        self.set_spawn(dimension, spawn);
+        *self.respawn.write().unwrap_or_else(|e| e.into_inner()) = dimension;
+    }
+
+    /// Moves a world spawn while the server runs.
     pub fn set_spawn(&self, dimension: Dimension, spawn: [i32; 3]) {
         let mut spawns = self.spawns.write().unwrap_or_else(|e| e.into_inner());
         spawns.insert(dimension, spawn);

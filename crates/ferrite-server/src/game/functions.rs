@@ -602,6 +602,7 @@ pub fn datapack_set(
     placement: &super::commands_server::PackPlacement,
 ) -> Result<PackFeedback, PackFeedback> {
     use super::commands_server::PackPlacement as Placement;
+    let typed = pack.to_owned();
     let pack = pack_name(pack).to_owned();
     if pack == "vanilla" {
         return Err((
@@ -615,7 +616,7 @@ pub fn datapack_set(
     }
     let mut order = ordered_packs(world);
     if !order.contains(&pack) {
-        return Err(("commands.datapack.unknown", vec![pack]));
+        return Err(("commands.datapack.unknown", vec![typed]));
     }
     let mut disabled = read_disabled(world);
     let already = !disabled.contains(&pack);
@@ -625,7 +626,7 @@ pub fn datapack_set(
         } else {
             "commands.datapack.disable.failed"
         };
-        return Err((key, vec![pack]));
+        return Err((key, vec![typed]));
     }
     if enable {
         disabled.remove(&pack);
@@ -634,8 +635,7 @@ pub fn datapack_set(
             Placement::First => 0,
             Placement::Last => order.len(),
             Placement::Before(other) | Placement::After(other) => {
-                let other = pack_name(other);
-                let Some(index) = order.iter().position(|name| name == other) else {
+                let Some(index) = order.iter().position(|name| name == pack_name(other)) else {
                     return Err(("commands.datapack.unknown", vec![other.to_owned()]));
                 };
                 if matches!(placement, Placement::Before(_)) {

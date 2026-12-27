@@ -382,31 +382,17 @@ pub enum Command {
         pitch: f32,
     },
     World(super::commands_world::WorldCommand),
+    /// `/clear`: the item predicate, and how many to take at most.
     Clear {
-        target: Uuid,
-        target_name: String,
-        item: Option<u16>,
+        item: String,
         max_count: Option<i32>,
-        /// Shared by the players of one command with several targets.
-        tally: Option<Arc<Tally>>,
-        feedback: Option<super::CommandReply>,
     },
-    Give {
-        target: Uuid,
-        target_name: String,
-        item: u16,
-        count: i32,
-        item_name: String,
-        components: Vec<(u16, ferrite_nbt::Tag)>,
-        feedback: Option<super::CommandReply>,
-    },
+    /// `/give` and `/loot give`.
+    Give(ferrite_item::ItemStack),
     Experience {
-        target: Uuid,
-        target_name: String,
         operation: XpOperation,
         amount: i32,
         unit: XpUnit,
-        feedback: Option<super::CommandReply>,
     },
     /// A plugin's `PlayerInventory#setItem`, applied on the owning region thread.
     SetInventorySlot {
@@ -541,34 +527,6 @@ pub(super) fn enchantment_name(enchantment: &str, level: i32) -> String {
         name.push_str(numeral.unwrap_or(&level.to_string()));
     }
     name
-}
-
-/// Adds up what a command did to each of its players, who may live in different regions, so
-/// that one message answers for all of them like in vanilla.
-pub struct Tally {
-    left: std::sync::atomic::AtomicUsize,
-    total: std::sync::atomic::AtomicI32,
-    /// How many players the command was given.
-    pub targets: usize,
-}
-
-impl Tally {
-    /// `None` for a single target, who is answered by name.
-    pub fn of(targets: usize) -> Option<Arc<Self>> {
-        (targets > 1).then(|| {
-            Arc::new(Self {
-                left: targets.into(),
-                total: 0.into(),
-                targets,
-            })
-        })
-    }
-
-    /// Counts one finished player; the last one gets the sum.
-    pub fn add(&self, amount: i32) -> Option<i32> {
-        self.total.fetch_add(amount, Ordering::AcqRel);
-        (self.left.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.total.load(Ordering::Acquire))
-    }
 }
 
 pub type Mailbox = Arc<Mutex<VecDeque<Command>>>;
@@ -1893,6 +1851,7 @@ pub(super) struct PublishedVitals {
     saturation: u32,
     xp_progress: u32,
     xp_total: i32,
+    xp_commands: u32,
     air: i32,
     fire: i32,
     selected: i32,
@@ -1989,6 +1948,8 @@ pub struct Player {
     pub experience_level: i32,
     pub experience_progress: f32,
     pub experience_total: i32,
+    /// How many commands changed the experience, see `PlayerEntry::xp_commands`.
+    pub xp_commands: u32,
     pub inventory: ferrite_inventory::PlayerInventory,
     pub menus: super::container::Containers,
     pub breaking: Option<(i64, u32, u32)>,
@@ -2791,35 +2752,6 @@ pub(super) fn damage_cause(kind: DamageKind) -> &'static str {
 pub(super) fn spawn_egg_kind(item: Option<&str>) -> Option<MobKind> {
     let name = item?;
     MobKind::from_name(name.strip_suffix("_spawn_egg")?)
-}
-
-/// Vanilla's total experience required to reach `level`.
-fn total_for_level(level: i32) -> i64 {
-    let level = i64::from(level.max(0));
-    if level <= 16 {
-        level * level + 6 * level
-    } else if level <= 31 {
-        (2.5 * level as f64 * level as f64 - 40.5 * level as f64 + 360.0) as i64
-    } else {
-        (4.5 * level as f64 * level as f64 - 162.5 * level as f64 + 2220.0) as i64
-    }
-}
-
-/// Level and bar progress for a total amount of experience.
-fn level_and_progress(total: i32) -> (i32, f32) {
-    let total = i64::from(total.max(0));
-    let mut level = 0;
-    while level < 21_863 && total >= total_for_level(level + 1) {
-        level += 1;
-    }
-    let base = total_for_level(level);
-    let next = total_for_level(level + 1);
-    let progress = if next > base {
-        ((total - base) as f32 / (next - base) as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (level, progress)
 }
 
 /// The authoritative merchant state an open trade menu is synchronized against. The entity
@@ -4698,76 +4630,26 @@ impl Player {
         event_allows(self.plugins.as_deref(), self.plugin_event_errors, event)
     }
 
-    fn feedback(&self, feedback: Option<&super::CommandReply>, text: String) {
-        match feedback {
-            Some(super::CommandReply::Player(tx)) => {
-                let _ = tx.send(packet(&SystemChat {
-                    content: super::localize::line(&text),
-                    overlay: false,
-                }));
+    /// `/clear`: removes up to `max_count` items the predicate matches.
+    fn clear_items(&mut self, item: &str, max_count: Option<i32>) {
+        let mut left = max_count.unwrap_or(i32::MAX);
+        for slot in super::commands_player::clearable_slots() {
+            if left <= 0 {
+                break;
             }
-            Some(super::CommandReply::Console(capture)) => {
-                tracing::info!("{text}");
-                if let Some(capture) = capture {
-                    capture.push(&text);
-                }
+            let stack = self.read_command_slot(slot);
+            if stack.is_empty()
+                || !super::commands_exec_more::item_matches(item, &stack).unwrap_or(false)
+            {
+                continue;
             }
-            Some(super::CommandReply::Silent) => {}
-            None => tracing::info!("{text}"),
+            let take = stack.count.min(left);
+            left -= take;
+            self.write_command_slot(slot, stack.copy_with_count(stack.count - take));
         }
+        self.sync_containers();
     }
-    /// `/clear`: removes up to `max_count` matching items (all when `None`).
-    fn clear_items(
-        &mut self,
-        item: Option<u16>,
-        max_count: Option<i32>,
-        target_name: &str,
-        tally: Option<&Tally>,
-        feedback: Option<&super::CommandReply>,
-    ) {
-        let matches = |stack: &ferrite_item::ItemStack| {
-            !stack.is_empty() && item.is_none_or(|id| stack.item == id)
-        };
-        let test = max_count == Some(0);
-        let mut count = 0;
-        if test {
-            count = (0..ferrite_inventory::SIZE)
-                .map(|slot| self.inventory.get(slot))
-                .filter(|stack| matches(stack))
-                .map(|stack| stack.count)
-                .sum();
-        } else {
-            let limit = max_count.unwrap_or(i32::MAX);
-            for slot in 0..ferrite_inventory::SIZE {
-                if count >= limit {
-                    break;
-                }
-                if !matches(self.inventory.get(slot)) {
-                    continue;
-                }
-                let take = self.inventory.get(slot).count.min(limit - count);
-                count += self.inventory.remove(slot, take).count;
-            }
-            if count > 0 {
-                self.sync_containers();
-            }
-        }
-        let (count, one, many) = match tally {
-            None => (count, format!("player {target_name}"), String::new()),
-            Some(tally) => match tally.add(count) {
-                Some(total) => (total, String::new(), format!("{} players", tally.targets)),
-                None => return,
-            },
-        };
-        self.feedback(
-            feedback,
-            match (count, test) {
-                (0, _) => format!("No items were found on {one}{many}"),
-                (_, true) => format!("Found {count} matching item(s) on {one}{many}"),
-                (_, false) => format!("Removed {count} item(s) from {one}{many}"),
-            },
-        );
-    }
+
     /// `-1` is the selected hotbar slot; other values must be valid inventory indexes.
     fn resolve_slot(&self, slot: i16) -> Option<usize> {
         if slot == -1 {
@@ -5234,23 +5116,9 @@ impl Player {
     }
 
     /// `/give`: places the stack back in the inventory, dropping what does not fit.
-    fn give_items(
-        &mut self,
-        item: u16,
-        count: i32,
-        components: &[(u16, ferrite_nbt::Tag)],
-        item_name: &str,
-        target_name: &str,
-        feedback: Option<&super::CommandReply>,
-    ) {
-        let mut stack = ferrite_item::ItemStack::with_count(item, count);
-        for (id, tag) in components {
-            stack
-                .components
-                .insert(*id, ferrite_item::Component::from_nbt(*id, tag));
-        }
+    fn give_items(&mut self, stack: &ferrite_item::ItemStack) {
         let largest = stack.max_stack_size().max(1);
-        let mut left = count;
+        let mut left = stack.count;
         while left > 0 {
             let part = stack.copy_with_count(left.min(largest));
             left -= part.count;
@@ -5259,19 +5127,33 @@ impl Player {
             }
         }
         self.sync_containers();
-        self.feedback(
-            feedback,
-            format!("Gave {count} [{item_name}] to {target_name}"),
-        );
     }
 
-    fn set_experience_total(&mut self, total: i64) {
-        let total = total.clamp(0, i64::from(i32::MAX)) as i32;
-        let (level, progress) = level_and_progress(total);
-        self.experience_total = total;
-        self.experience_level = level;
-        self.experience_progress = progress;
+    /// Changes the experience bar and shows it to the client.
+    fn change_experience<T>(
+        &mut self,
+        change: impl FnOnce(&mut super::player_xp::Experience) -> T,
+    ) -> T {
+        let mut bar = super::player_xp::Experience {
+            level: self.experience_level,
+            progress: self.experience_progress,
+            total: self.experience_total,
+        };
+        let done = change(&mut bar);
+        self.experience_level = bar.level;
+        self.experience_progress = bar.progress;
+        self.experience_total = bar.total;
+        send(
+            self,
+            &SetExperience {
+                progress: bar.progress,
+                level: VarInt(bar.level),
+                total: VarInt(bar.total),
+            },
+        );
+        done
     }
+
     /// Adds experience points, as taking a furnace result or a grindstone output does (vanilla
     /// `Player.giveExperiencePoints`). Fractional points are rounded down, like vanilla's
     /// `Mth.floor` of the accumulated recipe experience.
@@ -5280,15 +5162,7 @@ impl Player {
         if !points.is_finite() || points <= 0.0 {
             return;
         }
-        self.set_experience_total(i64::from(self.experience_total) + points as i64);
-        send(
-            self,
-            &SetExperience {
-                progress: self.experience_progress,
-                level: VarInt(self.experience_level),
-                total: VarInt(self.experience_total),
-            },
-        );
+        self.change_experience(|bar| bar.give_points(points as i32));
     }
 
     /// Spends experience levels, as taking an anvil result does (vanilla
@@ -5297,102 +5171,35 @@ impl Player {
         if levels <= 0 {
             return;
         }
-        self.set_experience_level(self.experience_level.saturating_sub(levels));
-        send(
-            self,
-            &SetExperience {
-                progress: self.experience_progress,
-                level: VarInt(self.experience_level),
-                total: VarInt(self.experience_total),
-            },
-        );
+        self.change_experience(|bar| bar.give_levels(-levels));
     }
 
-    fn set_experience_level(&mut self, level: i32) {
-        let level = level.clamp(0, 21_863);
-        self.experience_level = level;
-        self.experience_progress = 0.0;
-        self.experience_total = total_for_level(level).min(i64::from(i32::MAX)) as i32;
-    }
-    /// `/xp`: add, set or query experience points/levels.
-    fn apply_experience(
-        &mut self,
-        operation: XpOperation,
-        amount: i32,
-        unit: XpUnit,
-        target_name: &str,
-        feedback: Option<&super::CommandReply>,
-    ) {
-        if operation == XpOperation::Query {
-            let text = match unit {
-                XpUnit::Points => {
-                    format!("{target_name} has {} experience", self.experience_total)
-                }
-                XpUnit::Levels => format!(
-                    "{target_name} has {} experience levels",
-                    self.experience_level
-                ),
-            };
-            self.feedback(feedback, text);
+    /// `/experience`.
+    fn apply_experience(&mut self, operation: XpOperation, amount: i32, unit: XpUnit) {
+        let (old_level, old_total) = (self.experience_level, self.experience_total);
+        self.xp_commands = self.xp_commands.wrapping_add(1);
+        self.change_experience(|bar| operation.apply(unit, amount, bar));
+        let Some(plugins) = self.plugins.clone() else {
             return;
-        }
-        let old_level = self.experience_level;
-        let old_total = self.experience_total;
-        match (operation, unit) {
-            (XpOperation::Add, XpUnit::Points) => {
-                self.set_experience_total(i64::from(self.experience_total) + i64::from(amount));
-            }
-            (XpOperation::Add, XpUnit::Levels) => {
-                self.set_experience_level(self.experience_level.saturating_add(amount));
-            }
-            (XpOperation::Set, XpUnit::Points) => self.set_experience_total(i64::from(amount)),
-            (XpOperation::Set, XpUnit::Levels) => self.set_experience_level(amount),
-            (XpOperation::Query, _) => unreachable!(),
-        }
-        if let Some(plugins) = self.plugins.clone() {
-            if self.experience_level != old_level
-                && let Ok(level) = plugins.player_level_changed(
-                    self.uuid,
-                    &self.name,
-                    old_level,
-                    self.experience_level,
-                )
-            {
-                let level = level.clamp(0, 21_863);
-                if level != self.experience_level {
-                    self.set_experience_level(level);
-                }
-            }
-            let gained = self.experience_total - old_total;
-            if gained != 0
-                && let Ok(amount) = plugins.player_exp_changed(self.uuid, &self.name, gained)
-                && amount != gained
-            {
-                self.set_experience_total(
-                    i64::from(self.experience_total) + i64::from(amount - gained),
-                );
-            }
-        }
-        send(
-            self,
-            &SetExperience {
-                progress: self.experience_progress,
-                level: VarInt(self.experience_level),
-                total: VarInt(self.experience_total),
-            },
-        );
-        let text = match operation {
-            XpOperation::Add => match unit {
-                XpUnit::Points => format!("Gave {amount} experience points to {target_name}"),
-                XpUnit::Levels => format!("Gave {amount} experience levels to {target_name}"),
-            },
-            XpOperation::Set => match unit {
-                XpUnit::Points => format!("Set {amount} experience points on {target_name}"),
-                XpUnit::Levels => format!("Set {amount} experience levels on {target_name}"),
-            },
-            XpOperation::Query => unreachable!(),
         };
-        self.feedback(feedback, text);
+        if self.experience_level != old_level
+            && let Ok(level) = plugins.player_level_changed(
+                self.uuid,
+                &self.name,
+                old_level,
+                self.experience_level,
+            )
+            && level != self.experience_level
+        {
+            self.change_experience(|bar| bar.level = level.max(0));
+        }
+        let gained = self.experience_total - old_total;
+        if gained != 0
+            && let Ok(amount) = plugins.player_exp_changed(self.uuid, &self.name, gained)
+            && amount != gained
+        {
+            self.change_experience(|bar| bar.give_points(amount - gained));
+        }
     }
     /// Applies damage through the vanilla `LivingEntity.hurt` rules, with the game-mode
     /// immunity checks of `Player.isInvulnerableTo`.
@@ -7986,63 +7793,20 @@ impl Player {
                     );
                     continue;
                 }
-                Command::Clear {
-                    target,
-                    target_name,
-                    item,
-                    max_count,
-                    tally,
-                    feedback,
-                } => {
-                    if target == self.uuid {
-                        self.clear_items(
-                            item,
-                            max_count,
-                            &target_name,
-                            tally.as_deref(),
-                            feedback.as_ref(),
-                        );
-                    }
+                Command::Clear { item, max_count } => {
+                    self.clear_items(&item, max_count);
                     continue;
                 }
-                Command::Give {
-                    target,
-                    target_name,
-                    item,
-                    count,
-                    item_name,
-                    components,
-                    feedback,
-                } => {
-                    if target == self.uuid {
-                        self.give_items(
-                            item,
-                            count,
-                            &components,
-                            &item_name,
-                            &target_name,
-                            feedback.as_ref(),
-                        );
-                    }
+                Command::Give(stack) => {
+                    self.give_items(&stack);
                     continue;
                 }
                 Command::Experience {
-                    target,
-                    target_name,
                     operation,
                     amount,
                     unit,
-                    feedback,
                 } => {
-                    if target == self.uuid {
-                        self.apply_experience(
-                            operation,
-                            amount,
-                            unit,
-                            &target_name,
-                            feedback.as_ref(),
-                        );
-                    }
+                    self.apply_experience(operation, amount, unit);
                     continue;
                 }
                 Command::PluginSleep { position, force } => {
@@ -9357,6 +9121,7 @@ impl Region {
                 saturation: player.survival.food.saturation.to_bits(),
                 xp_progress: player.experience_progress.to_bits(),
                 xp_total: player.experience_total,
+                xp_commands: player.xp_commands,
                 air: player.survival.air,
                 fire: player.survival.fire_ticks,
                 selected: player.inventory.selected_slot() as i32,
@@ -9377,6 +9142,7 @@ impl Region {
                 saturation: player.survival.food.saturation,
                 xp_progress: player.experience_progress,
                 xp_total: player.experience_total,
+                xp_commands: player.xp_commands,
                 air: player.survival.air,
                 fire: player.survival.fire_ticks,
                 selected_slot: player.inventory.selected_slot() as i32,
@@ -22806,15 +22572,7 @@ impl Region {
             );
             if gained > 0 {
                 let old_level = p.experience_level;
-                p.set_experience_total(i64::from(p.experience_total) + i64::from(gained));
-                send(
-                    p,
-                    &SetExperience {
-                        progress: p.experience_progress,
-                        level: VarInt(p.experience_level),
-                        total: VarInt(p.experience_total),
-                    },
-                );
+                p.change_experience(|bar| bar.give_points(gained));
                 if let Some(sound) = ferrite_data::registries::id(
                     "minecraft:sound_event",
                     "minecraft:entity.experience_orb.pickup",
@@ -26538,11 +26296,11 @@ impl Region {
             );
         }
         if vanilla {
-            let overworld = super::Dimension::Overworld;
-            let [x, y, z] = p.dimensions.spawn(overworld);
+            let dimension = p.dimensions.respawn_dimension();
+            let [x, y, z] = p.dimensions.spawn(dimension);
             let at = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
-            let source = Some(p.dimensions.source(overworld).as_ref());
-            return (overworld, self.spread_spawn(source, overworld, at, radius));
+            let source = Some(p.dimensions.source(dimension).as_ref());
+            return (dimension, self.spread_spawn(source, dimension, at, radius));
         }
         let at = self.spread_spawn(p.source.as_deref(), p.dimension, spawn, radius);
         (p.dimension, at)
@@ -31991,6 +31749,7 @@ mod tests {
             experience_level: 0,
             experience_progress: 0.0,
             experience_total: 0,
+            xp_commands: 0,
             inventory: ferrite_inventory::PlayerInventory::new(),
             menus: Default::default(),
             breaking: None,
@@ -35660,20 +35419,6 @@ mod tests {
     }
 
     #[test]
-    fn experience_curve_matches_vanilla_levels() {
-        assert_eq!(total_for_level(0), 0);
-        assert_eq!(total_for_level(1), 7);
-        assert_eq!(total_for_level(16), 352);
-        assert_eq!(total_for_level(17), 394);
-        assert_eq!(total_for_level(30), 1395);
-        assert_eq!(total_for_level(31), 1507);
-        assert_eq!(total_for_level(32), 1628);
-        assert_eq!(level_and_progress(394), (17, 0.0));
-        assert_eq!(level_and_progress(7), (1, 0.0));
-        assert!((level_and_progress(15).1 - 8.0 / 9.0).abs() < 1e-6);
-    }
-
-    #[test]
     fn tick_records_a_region_scope_when_timings_are_attached() {
         let mut region = Region::default();
         let timings = Arc::new(Timings::new());
@@ -37373,6 +37118,7 @@ mod tests {
             experience_level: 0,
             experience_progress: 0.0,
             experience_total: 0,
+            xp_commands: 0,
             inventory: Default::default(),
             menus: Default::default(),
             breaking: None,

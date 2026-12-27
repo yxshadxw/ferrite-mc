@@ -50,6 +50,7 @@ mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
 mod rust_gen;
 pub use rust_gen::RustGenerator;
+mod player_xp;
 pub mod playerdata;
 pub use brewing::BrewingData;
 pub use campfire::CampfireData;
@@ -143,6 +144,7 @@ mod commands_late;
 mod commands_loot;
 mod commands_meta;
 mod commands_more;
+mod commands_player;
 mod commands_progress;
 mod commands_server;
 mod commands_time;
@@ -1910,29 +1912,6 @@ impl ConsoleCapture {
         std::mem::take(&mut *self.lines.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
-/// Where a region-run player command sends its result line.
-pub enum CommandReply {
-    Player(OutboundSender),
-    /// Console or RCON. The caller waits until this is dropped.
-    Console(Option<Arc<ConsoleCapture>>),
-    /// Another message already answers for this one.
-    Silent,
-}
-impl CommandReply {
-    fn console(capture: Option<&Arc<ConsoleCapture>>) -> Self {
-        if let Some(capture) = capture {
-            capture.begin();
-        }
-        Self::Console(capture.cloned())
-    }
-}
-impl Drop for CommandReply {
-    fn drop(&mut self) {
-        if let Self::Console(Some(capture)) = self {
-            capture.finish();
-        }
-    }
-}
 /// Removes `§x` legacy formatting codes.
 pub fn strip_formatting(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -2244,6 +2223,25 @@ impl RuleBook {
             let name = ferrite_command::gamerule::canonical_name(name);
             broadcast_game_rule_updates(online, vec![(format!("minecraft:{name}"), value.text())]);
         }
+    }
+}
+
+/// Where the compass points (`ClientboundSetDefaultSpawnPositionPacket`).
+fn world_spawn_packet(
+    dimensions: &DimensionRegistry,
+    state: &Mutex<commands::GameState>,
+) -> DefaultSpawn {
+    let (yaw, pitch) = {
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.world_spawn_yaw, state.world_spawn_pitch)
+    };
+    let dimension = dimensions.respawn_dimension();
+    let [x, y, z] = dimensions.spawn(dimension);
+    DefaultSpawn {
+        dimension: dimension.key().into(),
+        position: ferrite_protocol::types::BlockPos::new(x, y, z).pack(),
+        yaw,
+        pitch,
     }
 }
 
@@ -2947,7 +2945,8 @@ async fn run(
         command_save::load(world, &mut initial_state);
     }
     if let Some(spawn) = initial_state.more.moved_spawn {
-        dimensions.set_spawn(Dimension::Overworld, spawn);
+        let dimension = (initial_state.more.spawn_dimension).unwrap_or(Dimension::Overworld);
+        dimensions.move_respawn(dimension, spawn);
     }
     // `/forceload`ed chunks come back with the world: each dimension keeps its own tickets.
     for dimension in Dimension::ALL {
@@ -3880,7 +3879,7 @@ async fn run(
                        total: VarInt(join_vitals.xp_total),
                    }));
                    push_pkt(&mut join_batch_post, game::packet(&PositionSync{teleport_id:VarInt(1),x:start_pos[0],y:start_pos[1],z:start_pos[2],velocity_x:0.0,velocity_y:0.0,velocity_z:0.0,yaw:start_yaw,pitch:start_pitch,flags:0}));
-                   push_pkt(&mut join_batch_post, game::packet(&DefaultSpawn{dimension:start_dimension.key().into(),position:ferrite_protocol::types::BlockPos::new(dimension_spawn[0],dimension_spawn[1],dimension_spawn[2]).pack(),yaw:0.0,pitch:0.0}));
+                   push_pkt(&mut join_batch_post, game::packet(&world_spawn_packet(&dimensions, &command_state)));
                    push_pkt(&mut join_batch_post, game::packet(&join_time_pkt));
                    if start_dimension == Dimension::Overworld {
                        for (event, value) in join_weather {
@@ -3914,7 +3913,7 @@ async fn run(
                    online_membership_rev = online_membership_rev.wrapping_add(1);
                    positions.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, start_pos);
                    tracking.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, (start_world, Arc::new(Default::default()), outbound.clone()));
-                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_sent:HashMap::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
+                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_sent:HashMap::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
                    player.survival.moved_too_quickly_multiplier = settings.moved_too_quickly_multiplier;
                    player.survival.moved_wrongly_threshold = settings.moved_wrongly_threshold;
                    player.survival.spawn_protection = settings.spawn_protection;
@@ -4193,9 +4192,6 @@ async fn run(
                               .unwrap_or_else(|_| "That position is not loaded".to_owned());
                               chat(outbound, &message);
                           }
-                          commands::Action::Clear { targets, item, max_count } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, tally: tally.clone(), feedback: Some(CommandReply::Player(outbound.clone())) }); } } },
-                          commands::Action::Give { targets, item, count, item_name, components } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(if answer { CommandReply::Player(outbound.clone()) } else { CommandReply::Silent }) }); } } },
-                          commands::Action::Experience { operation, targets, amount, unit } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(if answer { CommandReply::Player(outbound.clone()) } else { CommandReply::Silent }) }); } } },
                           commands::Action::SummonEntity { entity, uuid: summoned, pos, dimension, nbt } => {
                               let world = summon_chain_world(&player_worlds, uuid, runtime.dimension, dimension);
                               let label = summoned_name(&command_state, summoned, &entity);
@@ -4435,7 +4431,6 @@ async fn run(
                       let (action, quiet) = action.heard();
                       runtime.reply.outbound = quiet.then_some(&nobody);
                       let say = |text: &str| if !quiet { say(text) };
-                      let heard = || if quiet { CommandReply::Silent } else { CommandReply::console(capture.as_ref()) };
                       match action {
                           commands::Action::DefaultGameMode(mode) => tracing::info!(mode, "default game mode changed"),
                           action @ (commands::Action::Difficulty(_)
@@ -4552,9 +4547,6 @@ async fn run(
                                   emit(target_outbound, &SystemChat { content: feedback.to_plain_text(), overlay: false });
                               }
                           }
-                          commands::Action::Clear { targets, item, max_count } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, tally: tally.clone(), feedback: Some(heard()) }); } } },
-                          commands::Action::Give { targets, item, count, item_name, components } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(if answer { heard() } else { CommandReply::Silent }) }); } } },
-                          commands::Action::Experience { operation, targets, amount, unit } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(if answer { heard() } else { CommandReply::Silent }) }); } } },
                           commands::Action::SummonEntity { entity, uuid: summoned, pos, dimension, nbt } => {
                               let label = summoned_name(&command_state, summoned, &entity);
                               let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
@@ -4733,7 +4725,7 @@ async fn run(
                                  }
                              }
                              let points = recipe_unlock::reward_experience(&id);
-                             if points > 0 && let Some((_, mailbox, _)) = mailboxes.get(&who) { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target: who, target_name: online.get(&who).map(|p| p.name.clone()).unwrap_or_default(), operation: commands::XpOperation::Add, amount: points, unit: commands::XpUnit::Points, feedback: None }); }
+                             if points > 0 && let Some((_, mailbox, _)) = mailboxes.get(&who) { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { operation: commands::XpOperation::Add, amount: points, unit: commands::XpUnit::Points }); commands_player::change_bar(&command_state, who, |bar| bar.give_points(points)); }
                              let Some(name) = online.get(&who).map(|p| p.name.clone()) else { continue };
                              // Loot and function rewards run as console commands aimed at the player.
                              for command in recipe_unlock::reward_commands(&id, &name) { unattended_jobs.push_back(Unattended::Command(command)); let _ = event_tx.send(GameMessage::Unattended); }
@@ -6543,6 +6535,16 @@ impl CommandRuntime<'_> {
         }
     }
 
+    /// Leaves a player's region something to do.
+    fn tell(&self, player: Uuid, command: Command) {
+        if let Some((_, mailbox, _)) = self.mailboxes.get(&player) {
+            mailbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(command);
+        }
+    }
+
     /// The world a dimension stands for: the command's own world, when it runs in that one.
     fn world_of(&self, dimension: Dimension) -> WorldId {
         match self.world_id {
@@ -6822,9 +6824,6 @@ impl CommandRuntime<'_> {
             | Action::Feedback(_)
             | Action::PlayerFeedback { .. }
             | Action::Broadcast(_)
-            | Action::Clear { .. }
-            | Action::Give { .. }
-            | Action::Experience { .. }
             | Action::SummonEntity { .. }
             | Action::SummonChain { .. }
             | Action::SummonEntityChain { .. }
@@ -6993,51 +6992,7 @@ impl CommandRuntime<'_> {
                     .as_ref()
                     .and_then(|source| source.path())
                     .map(std::path::Path::to_path_buf);
-                // `ReloadCommand` answers before the reload starts.
-                self.reply.key("commands.reload.success", &[]);
                 functions::reload(world.as_deref(), self.state, self.command_tree);
-                false
-            }
-            Action::DatapackList(kind) => {
-                let world = self.source.as_ref().and_then(|source| source.path());
-                for (key, args) in functions::datapack_list(world, kind) {
-                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                    self.reply.key(key, &args);
-                }
-                false
-            }
-            Action::DatapackSet {
-                pack,
-                enable,
-                placement,
-            } => {
-                let Some(world) = self
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.path())
-                    .map(std::path::Path::to_path_buf)
-                else {
-                    self.reply.key("commands.datapack.unknown", &[&pack]);
-                    return false;
-                };
-                let (key, args) = match functions::datapack_set(&world, &pack, enable, &placement) {
-                    Ok(done) => {
-                        functions::reload(Some(&world), self.state, self.command_tree);
-                        done
-                    }
-                    Err(failed) => failed,
-                };
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                self.reply.key(key, &args);
-                false
-            }
-            Action::DatapackCreate { id, description } => {
-                let (key, args) = match self.source.as_ref().and_then(|source| source.path()) {
-                    Some(world) => functions::datapack_create(world, &id, &description),
-                    None => ("commands.datapack.create.io_failure", vec![id]),
-                };
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                self.reply.key(key, &args);
                 false
             }
             Action::Teleport {
@@ -7349,25 +7304,37 @@ impl CommandRuntime<'_> {
                 false
             }
             Action::LootGive { target, stacks } => {
-                if let Some((_, mailbox, _)) = self.mailboxes.get(&target) {
-                    for stack in &stacks {
-                        let components = stack
-                            .components
-                            .added()
-                            .filter_map(|(id, component)| Some((id, component.to_nbt().ok()?)))
-                            .collect();
-                        mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
-                            Command::Give {
-                                target,
-                                target_name: String::new(),
-                                item: stack.item,
-                                count: stack.count,
-                                item_name: String::new(),
-                                components,
-                                feedback: Some(CommandReply::Silent),
-                            },
-                        );
-                    }
+                for stack in stacks {
+                    self.tell(target, Command::Give(stack));
+                }
+                false
+            }
+            Action::Clear {
+                targets,
+                item,
+                max_count,
+            } => {
+                for target in targets {
+                    let item = item.clone();
+                    self.tell(target, Command::Clear { item, max_count });
+                }
+                false
+            }
+            Action::Experience {
+                operation,
+                targets,
+                amount,
+                unit,
+            } => {
+                for target in targets {
+                    self.tell(
+                        target,
+                        Command::Experience {
+                            operation,
+                            amount,
+                            unit,
+                        },
+                    );
                 }
                 false
             }
@@ -7404,8 +7371,8 @@ impl CommandRuntime<'_> {
                 }
                 false
             }
-            Action::SetWorldSpawn { pos } => {
-                self.dimensions.set_spawn(Dimension::Overworld, pos);
+            Action::SetWorldSpawn { dimension, pos } => {
+                self.dimensions.move_respawn(dimension, pos);
                 false
             }
             Action::SetSpawnPoint {
@@ -7813,21 +7780,11 @@ impl CommandRuntime<'_> {
                 false
             }
             Action::SaveOn => {
-                if *self.saving {
-                    self.reply.key("commands.save.alreadyOn", &[]);
-                } else {
-                    *self.saving = true;
-                    self.reply.key("commands.save.enabled", &[]);
-                }
+                *self.saving = true;
                 false
             }
             Action::SaveOff => {
-                if !*self.saving {
-                    self.reply.key("commands.save.alreadyOff", &[]);
-                } else {
-                    *self.saving = false;
-                    self.reply.key("commands.save.disabled", &[]);
-                }
+                *self.saving = false;
                 false
             }
             Action::Tps => {

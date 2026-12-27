@@ -93,7 +93,7 @@ fn modified(stacks: Vec<ItemStack>, modifier: Option<&ItemModifier>) -> Vec<Item
 }
 
 /// How a stack is shown in an answer (`ItemStack.getDisplayName`).
-fn shown(stack: &ItemStack) -> String {
+pub(super) fn shown(stack: &ItemStack) -> String {
     format!("[{}]", super::commands::stack_name(stack))
 }
 
@@ -219,7 +219,12 @@ pub(super) fn player_holds(source: &Source, player: Uuid) -> Vec<(i16, ItemStack
         }
     }
     entity_slots::want();
-    entity_slots::held(player).unwrap_or_default()
+    entity_slots::held(player).unwrap_or_else(|| {
+        // Nobody asked before. The data of the player is as old, but only has the inventory.
+        let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+        let player = state.players.iter().find(|p| p.uuid == player);
+        player.map_or_else(Vec::new, |p| entity_slots::in_player_data(&p.inventory))
+    })
 }
 
 /// The stacks in those of the slots `ids` that `entity` has.

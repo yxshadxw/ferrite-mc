@@ -167,7 +167,7 @@ pub fn reads_entity_slots(command: &str) -> bool {
     let command = command.trim_start_matches('/');
     let mentions = |words: &[&str]| words.iter().any(|word| command.contains(word));
     (mentions(&["items", "slots", "item ", "loot "]) && mentions(&["entity", "give"]))
-        || mentions(&["enchant "])
+        || mentions(&["enchant ", "clear", "give "])
 }
 
 /// Reads the inventory of every given player through their mailbox and publishes it into
