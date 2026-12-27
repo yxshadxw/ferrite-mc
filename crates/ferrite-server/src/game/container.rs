@@ -1457,6 +1457,7 @@ impl Player {
     /// when the server stops with the player still in a region or in flight between two
     /// (a pending transfer is completed at its destination position).
     pub fn save_on_exit(&mut self) {
+        self.stats.leave();
         self.close_container();
         self.save_player_data();
     }
@@ -1465,7 +1466,7 @@ impl Player {
     /// does not close menus or fire container events.
     pub fn save_player_data(&self) {
         if let Some(dir) = &self.playerdata {
-            let saved = super::playerdata::Saved::capture(
+            let mut saved = super::playerdata::Saved::capture(
                 self.pos,
                 self.yaw,
                 self.pitch,
@@ -1486,6 +1487,7 @@ impl Player {
             .with_last_death(self.last_death.clone())
             .with_ender_chest(&self.menus.ender_chest)
             .with_vitals(self.vitals());
+            saved.stats = self.stats.clone();
             super::playerdata::save_later(dir, &self.uuid, saved);
         }
     }

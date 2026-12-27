@@ -1996,6 +1996,7 @@ pub struct Player {
     pub flying: bool,
     /// Ticks since the last swing, vanilla `attackStrengthTicker`.
     pub attack_ticks: i32,
+    pub(super) stats: super::statistics::Counters,
     /// Whether a shield is raised (vanilla `LivingEntity.isBlocking`).
     pub blocking: bool,
     /// Ticks the shield stays disabled after an axe hit.
@@ -7340,6 +7341,7 @@ impl Player {
         }
         self.sync_breaking();
         self.settle_attack_strength();
+        self.stats.tick(!self.survival.dead, self.sneaking);
         self.attack_ticks = self.attack_ticks.saturating_add(1).min(40);
         self.shield_disabled = self.shield_disabled.saturating_sub(1);
         if self.using_bow && !self.survival.dead {
@@ -8698,6 +8700,9 @@ impl Player {
                     self.set_ground(p.flags & 1 != 0);
                 }
                 ServerboundPlay::UseItem(p) => self.use_item(&p),
+                ServerboundPlay::ClientCommand(p) if p.action.0 == 1 => {
+                    send(self, &self.stats.packet());
+                }
                 // `ServerboundClientCommandPacket.Action.PERFORM_RESPAWN`.
                 ServerboundPlay::ClientCommand(p) if p.action.0 == 0 && self.survival.dead => {
                     self.respawn_requested = true;
@@ -26407,6 +26412,7 @@ impl Region {
         self.release_shoulders(p);
         p.stop_spin();
         p.survival.death_processed = true;
+        p.stats.death();
         p.last_death = Some((
             p.dimension.key().to_owned(),
             [
@@ -31782,6 +31788,7 @@ mod tests {
             boat_paddle: None,
             flying: false,
             attack_ticks: 0,
+            stats: Default::default(),
             blocking: false,
             shield_disabled: 0,
             bow_charge: 0,
@@ -37168,6 +37175,7 @@ mod tests {
             boat_paddle: None,
             flying: false,
             attack_ticks: 0,
+            stats: Default::default(),
             blocking: false,
             shield_disabled: 0,
             bow_charge: 0,

@@ -1,0 +1,141 @@
+//! Region-owned counters. Only the existing player snapshot worker touches files.
+use ferrite_protocol::packets::play::{AwardStats, StatEntry};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+// minecraft:custom_stat ids in the 26.3 registry report.
+const TYPES: [(i32, &str); 6] = [
+    (0, "minecraft:leave_game"),
+    (1, "minecraft:play_time"),
+    (2, "minecraft:total_world_time"),
+    (3, "minecraft:time_since_death"),
+    (5, "minecraft:sneak_time"),
+    (32, "minecraft:deaths"),
+];
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub(super) struct Counters {
+    values: [i32; 6],
+    other: BTreeMap<String, BTreeMap<String, i32>>,
+    read_failed: bool,
+}
+
+fn path(player: &Path) -> PathBuf {
+    let dir = player.parent().unwrap();
+    let base = if dir.ends_with("playerdata") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    base.join("stats").join(player.file_name().unwrap())
+}
+impl Counters {
+    fn add(&mut self, index: usize) {
+        self.values[index] = self.values[index].saturating_add(1)
+    }
+    pub(super) fn tick(&mut self, alive: bool, sneaking: bool) {
+        self.add(1);
+        self.add(2);
+        if alive {
+            self.add(3)
+        }
+        if sneaking {
+            self.add(4)
+        }
+    }
+    pub(super) fn leave(&mut self) {
+        self.add(0)
+    }
+    pub(super) fn death(&mut self) {
+        self.values[3] = 0;
+        self.add(5)
+    }
+    pub(super) fn packet(&self) -> AwardStats {
+        AwardStats(
+            TYPES
+                .iter()
+                .zip(self.values)
+                .map(|(&(id, _), value)| StatEntry {
+                    category: 8,
+                    id,
+                    value,
+                })
+                .collect(),
+        )
+    }
+    pub(super) fn load(player: &Path) -> Self {
+        match Self::read(player) {
+            Ok(stats) => stats,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => {
+                tracing::warn!(%e,path=%player.display(),"preserving unreadable statistics");
+                Self {
+                    read_failed: true,
+                    ..Self::default()
+                }
+            }
+        }
+    }
+    fn read(player: &Path) -> io::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Document {
+            stats: BTreeMap<String, BTreeMap<String, i32>>,
+        }
+        let doc: Document = serde_json::from_slice(&fs::read(path(player))?)?;
+        let mut result = Self {
+            other: doc.stats,
+            ..Self::default()
+        };
+        if let Some(custom) = result.other.get_mut("minecraft:custom") {
+            for (value, (_, name)) in result.values.iter_mut().zip(TYPES) {
+                *value = custom.remove(name).unwrap_or_default()
+            }
+            if custom.is_empty() {
+                result.other.remove("minecraft:custom");
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn write(&self, player: &Path) -> io::Result<()> {
+        if self.read_failed {
+            return Ok(());
+        }
+        let mut stats = self.other.clone();
+        for ((_, name), value) in TYPES.into_iter().zip(self.values) {
+            if value != 0 {
+                stats
+                    .entry("minecraft:custom".into())
+                    .or_default()
+                    .insert(name.into(), value);
+            }
+        }
+        let target = path(player);
+        fs::create_dir_all(target.parent().unwrap())?;
+        let temp = target.with_extension("json.tmp");
+        fs::write(
+            &temp,
+            serde_json::to_vec(&serde_json::json!({"stats":stats,"DataVersion":5023}))?,
+        )?;
+        fs::rename(temp, target)
+    }
+}
+#[test]
+fn counters_survive_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let player = root.path().join("playerdata/user.json");
+    let mut c = Counters::default();
+    c.tick(true, true);
+    c.death();
+    c.leave();
+    c.write(&player).unwrap();
+    let loaded = Counters::load(&player);
+    assert_eq!(loaded, c);
+    assert_eq!(loaded.values, [1, 1, 1, 0, 1, 1]);
+    assert_eq!(loaded.packet().0[5].id, 32);
+    fs::write(path(&player), "{").unwrap();
+    Counters::load(&player).write(&player).unwrap();
+    assert_eq!(fs::read(path(&player)).unwrap(), b"{");
+}
