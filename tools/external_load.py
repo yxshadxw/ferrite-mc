@@ -50,6 +50,8 @@ def run(folder, n, scenario, seconds, settle, server_bin, bots_bin):
     env.update(BOTS_ADDR=f"127.0.0.1:{port}", BOTS_VIEW="10", BOTS_WALK_SECS=str(seconds), BOTS_SETTLE_SECS=str(settle))
     if scenario == "explore":
         env["BOTS_EXPLORE"] = "6"
+    elif scenario == "spread":
+        env["BOTS_SPREAD_RADIUS"] = "128"
     with tempfile.TemporaryDirectory() as scratch, (folder / "server.log").open("w") as log:
         work = Path(scratch)
         shutil.copyfile(ROOT / "eula.txt", work / "eula.txt")
@@ -116,7 +118,7 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--loads", nargs="+", type=int, default=[100, 400, 800, 1200, 2000])
     parser.add_argument("--seconds", type=int, default=30)
-    parser.add_argument("--scenario", choices=["group", "explore"], default="group")
+    parser.add_argument("--scenario", choices=["group", "spread", "explore"], default="group")
     parser.add_argument("--server", type=Path, default=ROOT / "target/release/ferrite-server")
     parser.add_argument("--bots", type=Path, default=ROOT / "target/release/ferrite-bench")
     parser.add_argument("--baseline-server", type=Path)

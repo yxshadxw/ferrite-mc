@@ -860,6 +860,7 @@ async fn explore_until(
     bot: &mut Bot,
     angle: f64,
     speed: f64,
+    radius: f64,
     deadline: tokio::time::Instant,
     mut seen: std::collections::HashSet<(i32, i32)>,
 ) -> Explored {
@@ -867,6 +868,7 @@ async fn explore_until(
     let (dx, dz) = (angle.cos(), angle.sin());
     let chunk_at = |x: f64, z: f64| ((x / 16.0).floor() as i32, (z / 16.0).floor() as i32);
     let mut pos = bot.placed;
+    let start = pos;
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let deadline_timer = tokio::time::sleep_until(deadline);
@@ -878,8 +880,13 @@ async fn explore_until(
                 if pos[1] < 250.0 {
                     pos[1] += 5.0;
                 } else {
-                    pos[0] += dx * speed / 20.0;
-                    pos[2] += dz * speed / 20.0;
+                    let traveled = (pos[0] - start[0]).hypot(pos[2] - start[2]);
+                    let step = (radius - traveled).clamp(0.0, speed / 20.0);
+                    if step == 0.0 {
+                        continue;
+                    }
+                    pos[0] += dx * step;
+                    pos[2] += dz * step;
                 }
                 bot.send(&MovePosition { x: pos[0], y: pos[1], z: pos[2], flags: 0 }).await;
                 bot.send(&ServerboundClientTickEnd).await;
@@ -935,6 +942,10 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
     let explore: Option<f64> = std::env::var("BOTS_EXPLORE")
         .ok()
         .and_then(|v| v.parse().ok());
+    let spread_radius = std::env::var("BOTS_SPREAD_RADIUS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0);
     let explored = std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(n)));
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(n + 1));
     let mut tasks = Vec::new();
@@ -975,9 +986,12 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
                 }
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(walk_secs);
-            if let Some(speed) = explore {
+            if let Some(speed) = explore.or(spread_radius.map(|_| 16.0)) {
                 let angle = i as f64 * std::f64::consts::TAU / n as f64;
-                let run = explore_until(&mut bot, angle, speed, deadline, seen).await;
+                let radius = spread_radius
+                    .map(|radius| radius * ((i + 1) as f64 / n as f64).sqrt())
+                    .unwrap_or(f64::INFINITY);
+                let run = explore_until(&mut bot, angle, speed, radius, deadline, seen).await;
                 explored.lock().unwrap().push(run);
                 return;
             }
@@ -1016,7 +1030,7 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
     let elapsed = start.elapsed().as_secs_f64();
     let received = BYTES_RX.load(std::sync::atomic::Ordering::Relaxed);
     print_dist("external bot join time", join_ms.lock().unwrap().clone());
-    if explore.is_some() {
+    if explore.is_some() || spread_radius.is_some() {
         print_explored(&explored.lock().unwrap(), walk_secs);
     }
     println!(
