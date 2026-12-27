@@ -1335,6 +1335,7 @@ async fn run_server(
         moved_wrongly_threshold,
         spawn_protection,
         simulation_distance,
+        resource_pack,
     ) = match ferrite_config::FerriteConfig::load(&startup_dirs.config) {
         Ok(config) => {
             let unsupported = &config.paper_global().unsupported_settings;
@@ -1349,6 +1350,7 @@ async fn run_server(
                 config.spigot().settings.moved_wrongly_threshold,
                 config.server_properties().spawn_protection,
                 config.server_properties().simulation_distance,
+                resource_pack::from_properties(config.server_properties())?,
             )
         }
         Err(error) => {
@@ -1360,6 +1362,7 @@ async fn run_server(
                 game::movement::DEFAULT_MOVED_WRONGLY_THRESHOLD,
                 16,
                 10,
+                None,
             )
         }
     };
@@ -1517,7 +1520,6 @@ async fn run_server(
             );
         }
     }
-    let resource_pack = resource_pack::from_properties(config.server_properties())?;
     let world = game::World::start_configured(Some(source), spawn, settings);
     let mut server = tokio::spawn(ferrite_net::serve(
         listener,
