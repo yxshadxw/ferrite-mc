@@ -1,10 +1,10 @@
 mod stats;
-pub use stats::{AwardStats, StatEntry};
 use super::login::Property;
 use crate::{
     Bound, Decode, DecodeError, Encode, Packet, State, VarInt, VarLong,
     types::{LpVec3, PlainText},
 };
+pub use stats::{AwardStats, StatEntry};
 use uuid::Uuid;
 macro_rules! fields { ($name:ident {$($f:ident:$t:ty),* $(,)?})=>{ #[derive(Debug,Clone,PartialEq)] pub struct $name {$(pub $f:$t),*} impl Encode for $name {fn encode(&self,out:&mut Vec<u8>){$(self.$f.encode(out);)*}} impl Decode for $name {fn decode(buf:&mut &[u8])->Result<Self,DecodeError>{Ok(Self{$($f:<$t>::decode(buf)?),*})}} }; }
 macro_rules! packet {($name:ident,$id:expr,$bound:ident,{$($f:ident:$t:ty),* $(,)?})=>{ fields!($name {$($f:$t),*}); impl Packet for $name {const ID:i32=$id;const STATE:State=State::Play;const BOUND:Bound=Bound::$bound;} };}
