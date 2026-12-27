@@ -17,7 +17,7 @@ use ferrite_protocol::{
         login::{LoginAcknowledged, LoginStart},
         play::{
             BlockUpdate, ChunkBatchReceived, ChunkData, ClientKeepAlive, ConfirmTeleport,
-            PlayKeepAlive, PositionSync, ServerboundChatCommand,
+            PlayKeepAlive, PositionSync, SectionBlocksUpdate, ServerboundChatCommand,
         },
     },
     types::BlockPos,
@@ -29,7 +29,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const BLOCK_UPDATE: i32 = 8;
 const CHUNK_DATA: i32 = 46;
 const POSITION_SYNC: i32 = 73;
 const CHUNK_BATCH_RECEIVED: i32 = 11;
@@ -52,6 +51,23 @@ fn state(name: &str) -> u32 {
 
 fn air() -> u32 {
     state("air")
+}
+
+fn updated_block(id: i32, mut body: &[u8], at: (i32, i32, i32)) -> Option<u32> {
+    match id {
+        BlockUpdate::ID => {
+            let update = BlockUpdate::decode(&mut body).unwrap();
+            let pos = BlockPos::unpack(update.location);
+            ((pos.x, pos.y, pos.z) == at).then(|| u32::try_from(update.block_state.0).unwrap())
+        }
+        SectionBlocksUpdate::ID => {
+            let update = SectionBlocksUpdate::decode(&mut body).unwrap();
+            update
+                .changes()
+                .find_map(|([x, y, z], state)| ((x, y, z) == at).then_some(state))
+        }
+        _ => None,
+    }
 }
 
 /// A minimal play-session client: login, configuration, position confirmation, chunk-batch
@@ -204,13 +220,8 @@ impl Bot {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (id, body) = self.next_play().await;
-                if id != BLOCK_UPDATE {
-                    continue;
-                }
-                let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
-                let pos = BlockPos::unpack(update.location);
-                if (pos.x, pos.y, pos.z) == at {
-                    return u32::try_from(update.block_state.0).unwrap_or(0);
+                if let Some(state) = updated_block(id, &body, at) {
+                    return state;
                 }
             }
         })
@@ -229,15 +240,9 @@ impl Bot {
             let Ok((id, body)) = tokio::time::timeout(remaining, self.next_play()).await else {
                 return;
             };
-            if id != BLOCK_UPDATE {
-                continue;
-            }
-            let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
-            let pos = BlockPos::unpack(update.location);
-            assert_ne!(
-                (pos.x, pos.y, pos.z),
-                at,
-                "a player outside the chunk's region received its block update"
+            assert!(
+                updated_block(id, &body, at).is_none(),
+                "received a block update at {at:?} outside the player's tracking range"
             );
         }
     }
