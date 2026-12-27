@@ -35,7 +35,7 @@ fn told(
     let total = (reached.iter()).fold(0i32, |sum, (_, value)| sum.wrapping_add(*value));
     let hit: Vec<_> = reached.iter().filter(|(_, value)| *value != 0).collect();
     let (key, who) = match hit[..] {
-        [(only, _)] => (single, only.name.clone()),
+        [(only, _)] => (single, super::names::shown(source, only)),
         _ => (multiple, hit.len().to_string()),
     };
     let feedback = Feedback::new(key, args(total.to_string(), who));
@@ -107,7 +107,7 @@ fn clear(ctx: &CommandContext<Source>) -> Answer {
     }
     if removed.iter().all(|(_, count)| *count == 0) {
         let (key, who) = match &targets[..] {
-            [only] => ("clear.failed.single", only.name.clone()),
+            [only] => ("clear.failed.single", super::names::shown(source, only)),
             many => ("clear.failed.multiple", many.len().to_string()),
         };
         return Err(failure(key, vec![who]));

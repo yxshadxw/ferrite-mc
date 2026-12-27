@@ -1205,6 +1205,7 @@ fn run_tracking_chunk(
 }
 
 pub struct GlobalRegion {
+    commands: Option<Arc<std::sync::Mutex<super::commands::GameState>>>,
     players: FxMap<Uuid, GlobalPlayer>,
     /// Stable dense slot per connected player UUID (allocated on join, reused on leave).
     player_slots: FxMap<Uuid, u32>,
@@ -1238,6 +1239,7 @@ pub struct GlobalRegion {
 impl Default for GlobalRegion {
     fn default() -> Self {
         Self {
+            commands: None,
             players: FxMap::default(),
             player_slots: FxMap::default(),
             free_slots: Vec::new(),
@@ -1488,7 +1490,7 @@ impl GlobalRegion {
         let join_fallback = format!("{} joined the game", p.name);
         let join_msg = PlainText::translatable(
             "multiplayer.player.joined",
-            std::slice::from_ref(&p.name),
+            &[self.shown_name(p.uuid, &p.name)],
             Some("yellow"),
             Some(&join_fallback),
         );
@@ -1635,8 +1637,16 @@ impl GlobalRegion {
     pub fn set_gone(&mut self, id: Uuid, gone: bool) {
         self.set_mark(EVERYONE, id, gone);
     }
-    pub fn broadcast_text(&self, message: &str) {
-        self.broadcast(message);
+    /// The state that knows the teams, which show in the names of their players.
+    pub fn read_names_from(&mut self, state: Arc<std::sync::Mutex<super::commands::GameState>>) {
+        self.commands = Some(state);
+    }
+    fn shown_name(&self, id: Uuid, name: &str) -> String {
+        let Some(state) = &self.commands else {
+            return name.to_owned();
+        };
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        super::names::online(&state, id, name)
     }
     /// Registers or replaces a player's chat session and tells every client about it, so they
     /// can verify that player's message signatures (`INITIALIZE_CHAT`).
@@ -1717,11 +1727,11 @@ impl GlobalRegion {
                 return;
             }
         };
-        let name = player
-            .display_name
-            .clone()
-            .unwrap_or_else(|| player.name.clone());
         let chat_type = player.chat_type;
+        let name = match (&player.display_name, player.name.clone()) {
+            (Some(name), _) => name.clone(),
+            (None, name) => self.shown_name(id, &name),
+        };
         let bound = ChatTypeBound {
             chat_type: VarInt(chat_type),
             name: PlainText(name),
@@ -1818,7 +1828,7 @@ impl GlobalRegion {
             let leave_fallback = format!("{} left the game", p.name);
             let leave_msg = PlainText::translatable(
                 "multiplayer.player.left",
-                std::slice::from_ref(&p.name),
+                &[self.shown_name(id, &p.name)],
                 Some("yellow"),
                 Some(&leave_fallback),
             );

@@ -695,7 +695,7 @@ fn get(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError
                     return Err(CommandError::failed("No player was found"));
                 };
                 let value = resolve_path(&player_tag(player), &path)?;
-                let name = player.name.clone();
+                let name = super::names::player(&state, player);
                 let (feedback, result) = get_feedback(
                     &value,
                     &path,
@@ -721,7 +721,8 @@ fn get(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError
                     .unwrap_or_else(|| fallback_entity_nbt(&entity));
                 drop(state);
                 let value = resolve_path(&Tag::Compound(nbt), &path)?;
-                let name = entity.display_name();
+                let name = super::names::by_uuid(ctx.source(), entity.uuid)
+                    .unwrap_or_else(|| entity.display_name());
                 let (feedback, result) = get_feedback(
                     &value,
                     &path,
@@ -827,7 +828,13 @@ fn merge(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandErr
                 )?;
                 send(
                     ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![entity.display_name()])),
+                    Action::Feedback(modified(
+                        Target::Entity,
+                        vec![
+                            super::names::by_uuid(ctx.source(), entity.uuid)
+                                .unwrap_or_else(|| entity.display_name()),
+                        ],
+                    )),
                 )
             }
         },
@@ -893,7 +900,13 @@ fn modify(
                 )?;
                 send(
                     ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![entity.display_name()])),
+                    Action::Feedback(modified(
+                        Target::Entity,
+                        vec![
+                            super::names::by_uuid(ctx.source(), entity.uuid)
+                                .unwrap_or_else(|| entity.display_name()),
+                        ],
+                    )),
                 )?;
                 Ok(changed)
             }
@@ -983,6 +996,20 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Vec<Tag
     let path = path_arg(ctx, "sourcePath")?;
     path.get_all(&read_whole(ctx, kind)?)
         .map_err(CommandError::failed)
+}
+
+/// What `/data get entity` shows of a player or loaded entity.
+pub(super) fn entity_data(source: &Source, uuid: uuid::Uuid) -> Option<Tag> {
+    let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(player) = state.players.iter().find(|player| player.uuid == uuid) {
+        return Some(player_tag(player));
+    }
+    let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+    let entity = entities.get(uuid)?;
+    let data = entities.visible_nbt_of(uuid);
+    Some(Tag::Compound(
+        data.unwrap_or_else(|| fallback_entity_nbt(entity)),
+    ))
 }
 
 /// Everything the `source` argument holds (`DataAccessor.getData`).
@@ -1086,7 +1113,13 @@ fn remove(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandEr
                 )?;
                 send(
                     ctx.source(),
-                    Action::Feedback(modified(Target::Entity, vec![entity.display_name()])),
+                    Action::Feedback(modified(
+                        Target::Entity,
+                        vec![
+                            super::names::by_uuid(ctx.source(), entity.uuid)
+                                .unwrap_or_else(|| entity.display_name()),
+                        ],
+                    )),
                 )?;
                 Ok(changed)
             }

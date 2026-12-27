@@ -1855,6 +1855,7 @@ pub(super) struct PublishedVitals {
     air: i32,
     fire: i32,
     selected: i32,
+    hurt_guard: Option<u32>,
     inventory: u64,
 }
 
@@ -5245,6 +5246,9 @@ impl Player {
         // followed by Resistance potion and Protection enchantments (`getDamageAfterMagicAbsorb`).
         // `LivingEntity.hurtServer` (`#minecraft:damages_helmet`): a worn helmet absorbs 25% of
         // falling anvil/block/stalactite damage and takes extra durability wear.
+        if self.survival.dead || amount <= 0.0 {
+            return false;
+        }
         let raw_amount = amount;
         let amount =
             if kind.damages_helmet() && !self.inventory.get(ferrite_inventory::HEAD).is_empty() {
@@ -5254,6 +5258,10 @@ impl Player {
             } else {
                 amount
             };
+        let dealt = amount;
+        let Some(amount) = self.survival.uncovered(dealt) else {
+            return false;
+        };
         let armor = combat::armor_stats(&[
             self.inventory.get(ferrite_inventory::FEET),
             self.inventory.get(ferrite_inventory::LEGS),
@@ -5290,9 +5298,6 @@ impl Player {
                 combat::damage_after_protection(after_res, armor.epf_generic + extra_epf)
             }
         };
-        if amount <= 0.0 {
-            return false;
-        }
         let Some(amount) = plugin_damage(
             self.plugins.as_deref(),
             self.plugin_event_errors,
@@ -5303,9 +5308,7 @@ impl Player {
         ) else {
             return false;
         };
-        if !self.survival.damage(kind, amount) {
-            return false;
-        }
+        let full = self.survival.take_hit(kind, dealt, amount);
         // Vanilla `LivingEntity.hurtArmor`: non-bypassing damage wears equipped armor pieces.
         if !kind.bypasses_armor() && raw_amount > 0.0 {
             let armor_wear = (raw_amount / 4.0).floor().max(1.0) as i32;
@@ -5319,15 +5322,25 @@ impl Player {
             }
         }
         // `Player.hurt` -> `causeFoodExhaustion(source.getFoodExhaustion())`.
-        self.survival.food.add_exhaustion(exhaustion);
+        if amount > 0.0 {
+            self.survival.food.add_exhaustion(exhaustion);
+        }
         // `Player.checkTotemDeathProtection`: the totem revives before `ServerPlayer.die`.
         if self.survival.dead && self.try_totem() {
-            self.show_hit(kind, hit);
+            if full {
+                self.show_hit(kind, hit);
+            }
             self.sync_health();
             return true;
         }
         // Vanilla `ServerPlayer.die` sends the combat-kill packet before the zero-health update,
         // so fatal damage is synced by the region's death processing instead.
+        if !full {
+            if !self.survival.dead {
+                self.sync_health();
+            }
+            return true;
+        }
         self.show_hit(kind, hit);
         let hurt_sound = if self.survival.dead {
             "minecraft:entity.player.death"
@@ -9130,6 +9143,7 @@ impl Region {
                 air: player.survival.air,
                 fire: player.survival.fire_ticks,
                 selected: player.inventory.selected_slot() as i32,
+                hurt_guard: player.survival.hurt_guard().map(f32::to_bits),
                 inventory: player.inventory.revision(),
             };
             if player.published_vitals == Some(key) {
@@ -9151,6 +9165,7 @@ impl Region {
                 air: player.survival.air,
                 fire: player.survival.fire_ticks,
                 selected_slot: player.inventory.selected_slot() as i32,
+                hurt_guard: player.survival.hurt_guard(),
                 inventory: inventory_changed.then(|| player.inventory_nbt()),
             };
             updates.push((player.uuid, vitals));
@@ -26489,7 +26504,7 @@ impl Region {
         let (message, death_component) = match (custom_death_component, custom_death_message) {
             (Some(comp), _) => (comp.0.clone(), comp),
             (None, Some(msg)) => {
-                let comp = ferrite_protocol::types::PlainText(msg.clone());
+                let comp = super::localize::line(&msg);
                 (msg, comp)
             }
             (None, None) => {
@@ -26502,6 +26517,10 @@ impl Region {
                 );
                 (fallback, comp)
             }
+        };
+        let death_component = {
+            let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+            super::names::in_line(&state, death_component)
         };
         let initial = crate::game::plugin_types::PlayerDeath {
             drops: initial_drops,

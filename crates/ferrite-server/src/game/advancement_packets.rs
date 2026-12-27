@@ -267,6 +267,39 @@ impl AdvancementSync {
     }
 }
 
+/// `Advancement.name`: the title in brackets, which shows the description when pointed at.
+/// Everything is translatable so that each client sees its own language. `None` for advancements
+/// that are never shown, as those for recipes.
+pub fn name_component(id: &str) -> Option<ferrite_protocol::types::PlainText> {
+    let entry = entries().get(id)?;
+    let path = id
+        .strip_prefix("minecraft:")
+        .unwrap_or(id)
+        .replace('/', ".");
+    super::commands::translate(&format!("advancements.{path}.title"))?;
+    let color = match entry.frame.as_str() {
+        "challenge" => "dark_purple",
+        _ => "green",
+    };
+    let text = |suffix: &str| {
+        let key = format!("advancements.{path}.{suffix}");
+        let english = super::feedback::render(&key, &[]);
+        serde_json::json!({ "translate": key, "fallback": english })
+    };
+    let mut tooltip = text("title");
+    tooltip["color"] = color.into();
+    tooltip["extra"] = serde_json::json!([{ "text": "\n" }, text("description")]);
+    let mut name = text("title");
+    name["hover_event"] = serde_json::json!({ "action": "show_text", "value": tooltip });
+    let whole = serde_json::json!({
+        "translate": "chat.square_brackets",
+        "with": [name],
+        "color": color,
+    });
+    let whole = ferrite_protocol::types::PlainText::rich(&whole.to_string());
+    Some(whole)
+}
+
 /// Translatable chat component for a finished advancement (`chat.type.advancement.*`).
 pub fn announcement_component(
     player: &str,
@@ -276,48 +309,24 @@ pub fn announcement_component(
     if !entry.announce {
         return None;
     }
-    let path = id
-        .strip_prefix("minecraft:")
-        .unwrap_or(id)
-        .replace('/', ".");
-    let title = super::feedback::render(&format!("advancements.{path}.title"), &[]);
-    let (key, color) = match entry.frame.as_str() {
-        "goal" => ("chat.type.advancement.goal", "green"),
-        "challenge" => ("chat.type.advancement.challenge", "dark_purple"),
-        _ => ("chat.type.advancement.task", "green"),
+    let key = match entry.frame.as_str() {
+        "goal" => "chat.type.advancement.goal",
+        "challenge" => "chat.type.advancement.challenge",
+        _ => "chat.type.advancement.task",
     };
-    let bracketed = format!("[{title}]");
-    let fallback = super::feedback::render(key, &[player, &bracketed]);
-    // `AdvancementHolder.name`: only the bracketed title is coloured, and hovering it shows the
-    // title with the description. Everything is translatable so that each client sees its own
-    // language.
-    let text = |suffix: &str| {
-        let key = format!("advancements.{path}.{suffix}");
-        let english = super::feedback::render(&key, &[]);
-        serde_json::json!({ "translate": key, "fallback": english })
-    };
-    let title_arg = ferrite_protocol::types::PlainText::rich(
-        &serde_json::json!({
-            "translate": "chat.square_brackets",
-            "with": [text("title")],
-            "color": color,
-            "hover_event": {
-                "action": "show_text",
-                "value": {
-                    "text": "",
-                    "color": color,
-                    "extra": [text("title"), { "text": "\n" }, text("description")],
-                },
-            },
-        })
-        .to_string(),
-    );
+    let title = super::names::advancement(id);
+    let fallback = super::feedback::render(key, &[player, &super::names::plain(&title)]);
     Some(ferrite_protocol::types::PlainText::translatable(
         key,
-        &[player.to_owned(), title_arg.0],
+        &[player.to_owned(), title],
         None,
         Some(&fallback),
     ))
+}
+
+/// Whether the criteria in `owned` finish the advancement; `None` when it is unknown.
+pub fn finished(id: &str, owned: &BTreeSet<String>) -> Option<bool> {
+    entries().get(id).map(|entry| is_done(entry, owned))
 }
 
 #[cfg(test)]

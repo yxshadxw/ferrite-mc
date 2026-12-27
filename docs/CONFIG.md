@@ -24,6 +24,7 @@ Ferrite는 실행 디렉터리의 `ferrite.toml`을 읽습니다. 파일이 없�
 | `backup-keep` | 정수 (`usize`) | `6` | `backups/`에 유지할 최근 `.fworld` 스냅샷 개수. |
 | `forwarding` | 문자열 (`none`, `velocity`, `bungee`) | `"none"` | 프록시 플레이어 포워딩 방식. |
 | `whitelist` | 불리언 (`bool`) | `false` | `whitelist.json` 사용 여부. |
+| `enforce_whitelist` | 불리언 (`bool`) | `false` | 화이트리스트가 켜졌을 때 목록에 없는 접속자를 내보낼지 여부. |
 
 ### `[worldgen]`
 

@@ -2033,6 +2033,7 @@ impl Packet for ClientboundPlayerChat {
     const BOUND: Bound = Bound::Clientbound;
 }
 
+/// Chat without a signed message behind it: what commands and the console say.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientboundDisguisedChat {
     pub message: crate::types::PlainText,

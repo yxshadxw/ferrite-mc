@@ -239,9 +239,8 @@ fn name_groups(key: &str) -> &'static [&'static str] {
         "attribute" => &["attribute.name."],
         "difficulty" => &["options.difficulty."],
         "gamemode" | "defaultgamemode" | "gameMode" => &["gameMode."],
-        "summon" | "kill" | "ride" | "data" | "teleport" | "rotate" | "damage" | "tag" => {
-            &["entity.minecraft."]
-        }
+        "death" | "summon" | "kill" | "ride" | "data" | "teleport" | "rotate" | "damage"
+        | "tag" => &["entity.minecraft."],
         _ => &[],
     }
 }
@@ -290,7 +289,7 @@ fn translatable(key: &str, args: &[String], english: &str) -> String {
 /// An argument as a nested component when it is a name the client can translate.
 fn argument(argument: &str, groups: &[&str]) -> String {
     let found = (|| {
-        if groups.is_empty() {
+        if groups.is_empty() || argument.starts_with('\0') {
             return None;
         }
         if let Some(inner) = argument

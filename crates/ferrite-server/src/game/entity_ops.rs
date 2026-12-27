@@ -36,7 +36,7 @@ fn told(
     args: impl Fn(String) -> Vec<String>,
 ) -> Answer {
     match reached {
-        [only] => answer(source, single, args(only.name.clone()), 1),
+        [only] => answer(source, single, args(super::names::shown(source, &only)), 1),
         many => answer(source, multiple, args(many.len().to_string()), many.len()),
     }
 }
@@ -309,7 +309,7 @@ pub(super) fn teleport_to_entity(ctx: &CommandContext<Source>) -> Answer {
         &all,
         "commands.teleport.success.entity.single",
         "commands.teleport.success.entity.multiple",
-        |who| vec![who, to.name.clone()],
+        |who| vec![who, super::names::shown(source, &to)],
     )
 }
 
@@ -749,11 +749,17 @@ pub(super) fn enchant(ctx: &CommandContext<Source>, enchantment: &str, level: i3
             false => Ok(()),
         };
         if !living(entity) {
-            refused("commands.enchant.failed.entity", entity.name.clone())?;
+            refused(
+                "commands.enchant.failed.entity",
+                super::names::shown(source, &entity),
+            )?;
             continue;
         }
         let Some(stack) = super::slot_ops::main_hand(source, entity) else {
-            refused("commands.enchant.failed.itemless", entity.name.clone())?;
+            refused(
+                "commands.enchant.failed.itemless",
+                super::names::shown(source, &entity),
+            )?;
             continue;
         };
         // An enchanted book keeps its enchantments in a component of its own.
@@ -818,7 +824,7 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
     let shown = super::commands::translate(&format!("attribute.name.{path}"))
         .unwrap_or(attribute)
         .to_owned();
-    let who = target.name.clone();
+    let who = super::names::shown(source, &target);
     if !living(&target) {
         return Err(failure("commands.attribute.failed.entity", vec![who]));
     }
@@ -942,23 +948,21 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
 
 /// How an entity that may not be selected any more is called.
 fn name_of(source: &Source, uuid: Uuid) -> String {
-    let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(player) = state.players.iter().find(|p| p.uuid == uuid) {
-        return player.name.clone();
-    }
-    let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-    (entities.get(uuid)).map_or_else(String::new, |entity| entity.display_name())
+    super::names::by_uuid(source, uuid).unwrap_or_default()
 }
 
 pub(super) fn mount(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
     let rider = single(ctx, "target")?;
     let vehicle = single(ctx, "vehicle")?;
-    let names = vec![rider.name.clone(), vehicle.name.clone()];
+    let names = vec![
+        super::names::shown(source, &rider),
+        super::names::shown(source, &vehicle),
+    ];
     if let Some(current) = ride::vehicle_of(rider.uuid) {
         return Err(failure(
             "commands.ride.already_riding",
-            vec![rider.name, name_of(source, current)],
+            vec![names[0].clone(), name_of(source, current)],
         ));
     }
     if vehicle.player {
@@ -995,9 +999,15 @@ pub(super) fn dismount(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
     let rider = single(ctx, "target")?;
     let Some(vehicle) = ride::dismount(rider.uuid) else {
-        return Err(failure("commands.ride.not_riding", vec![rider.name]));
+        return Err(failure(
+            "commands.ride.not_riding",
+            vec![super::names::shown(source, &rider)],
+        ));
     };
-    let names = vec![rider.name.clone(), name_of(source, vehicle)];
+    let names = vec![
+        super::names::shown(source, &rider),
+        name_of(source, vehicle),
+    ];
     send(
         source,
         Action::Ride {
@@ -1070,7 +1080,9 @@ pub(super) fn spectate(ctx: &CommandContext<Source>, viewer: Uuid, looks: bool) 
         let name = name_of(source, viewer);
         return Err(failure("commands.spectate.not_spectator", vec![name]));
     }
-    let name = target.as_ref().map(|target| target.name.clone());
+    let name = target
+        .as_ref()
+        .map(|target| super::names::shown(source, target));
     let target = target.map(|target| target.uuid);
     send(source, Action::Spectate { viewer, target })?;
     match name {
@@ -1086,19 +1098,40 @@ pub(super) fn spectate(ctx: &CommandContext<Source>, viewer: Uuid, looks: bool) 
 /// Whether `Entity.hurtServer` would turn the damage away.
 fn shrugs_off(source: &Source, target: &EntityView, amount: f32, damage_type: &str) -> bool {
     let tagged = |tag| ferrite_data::tags::contains("damage_type", tag, damage_type);
-    let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
-    if target.player {
-        let player = state.players.iter().find(|p| p.uuid == target.uuid);
-        let mode = player.map_or(0, |player| player.game_mode);
-        return amount <= 0.0 || (matches!(mode, 1 | 3) && !tagged("bypasses_invulnerability"));
+    let mut state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+    let now = state.game_time;
+    let recent = move |at: i64| (0..10).contains(&(now - at));
+    state.commanded_hurts.retain(|_, (_, at)| recent(*at));
+    let commanded = state.commanded_hurts.get(&target.uuid).copied();
+    let covered = |last: Option<f32>| last.is_some_and(|last| amount <= last);
+    let (refused, living) = if target.player {
+        let Some(player) = state.players.iter().find(|p| p.uuid == target.uuid) else {
+            return true;
+        };
+        let refused = amount <= 0.0
+            || player.health <= 0.0
+            || covered(player.hurt_guard)
+            || (tagged("is_fire") && player.effects.contains_key(&Effect::FireResistance.id()))
+            || (matches!(player.game_mode, 1 | 3) && !tagged("bypasses_invulnerability"));
+        (refused, true)
+    } else {
+        let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+        let props = target.kind.map(ferrite_data::entity_props::get);
+        let nbt = entities.nbt_of(target.uuid);
+        let invulnerable = nbt.is_some_and(|nbt| nbt.get("Invulnerable") == Some(&Tag::Byte(1)));
+        let health = entities.get(target.uuid).and_then(|entity| entity.health);
+        let refused = health == Some(0.0)
+            || (invulnerable && !tagged("bypasses_invulnerability"))
+            || (tagged("is_fire") && props.is_some_and(|props| props.fire_immune));
+        (refused, health.is_some())
+    };
+    if refused || (living && covered(commanded.map(|(amount, _)| amount))) {
+        return true;
     }
-    let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
-    let props = target.kind.map(ferrite_data::entity_props::get);
-    let nbt = entities.nbt_of(target.uuid);
-    let invulnerable = nbt.is_some_and(|nbt| nbt.get("Invulnerable") == Some(&Tag::Byte(1)));
-    let dead = (entities.get(target.uuid)).is_some_and(|entity| entity.health == Some(0.0));
-    dead || (invulnerable && !tagged("bypasses_invulnerability"))
-        || (tagged("is_fire") && props.is_some_and(|props| props.fire_immune))
+    // A harder hit within the cooldown does not start it again.
+    let at = commanded.map_or(now, |(_, at)| at);
+    state.commanded_hurts.insert(target.uuid, (amount, at));
+    false
 }
 
 pub(super) fn damage(
@@ -1117,7 +1150,7 @@ pub(super) fn damage(
     }
     let args = vec![
         ferrite_command::error::java_float(amount),
-        target.name.clone(),
+        super::names::shown(source, &target),
     ];
     send(
         source,
@@ -1134,7 +1167,7 @@ pub(super) fn damage(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::commands::{GameState, dispatcher};
     use super::*;
     use ferrite_entity::mob::{MobKind, new_mob};
@@ -1145,10 +1178,10 @@ mod tests {
     const CREEPER: Uuid = Uuid::from_u128(3);
 
     /// Alice, a zombie at 4 64 0 and a creeper at 8 64 0.
-    struct World(Arc<Mutex<GameState>>);
+    pub(in super::super) struct World(pub Arc<Mutex<GameState>>);
 
     impl World {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let mut state = GameState::default();
             state.join(ALICE, "Alice".into(), 0, 20);
             for (kind, uuid, x) in [
@@ -1206,7 +1239,7 @@ mod tests {
             (result, said, sent)
         }
 
-        fn run(&self, line: &str) -> (Option<i32>, String) {
+        pub fn run(&self, line: &str) -> (Option<i32>, String) {
             let (result, said, _) = self.run_as(Some(ALICE), 2, line);
             (result.ok(), said)
         }
@@ -1216,6 +1249,26 @@ mod tests {
                 assert_eq!(self.run(line), (*result, (*said).to_owned()), "{line}");
             }
         }
+    }
+
+    #[test]
+    fn repeated_damage_is_refused_until_it_is_harder() {
+        let world = World::new();
+        let refused = "Target is invulnerable to the given damage type";
+        world.check(&[
+            ("damage Alice 2", Some(1), "Applied 2.0 damage to Alice"),
+            ("damage Alice 2", None, refused),
+            ("damage Alice 3", Some(1), "Applied 3.0 damage to Alice"),
+            ("damage Alice 0", None, refused),
+            (
+                "damage @n[type=zombie] 1",
+                Some(1),
+                "Applied 1.0 damage to Zombie",
+            ),
+            ("damage @n[type=zombie] 1", None, refused),
+        ]);
+        world.0.lock().unwrap().game_time += 10;
+        world.check(&[("damage Alice 2", Some(1), "Applied 2.0 damage to Alice")]);
     }
 
     #[test]

@@ -742,7 +742,7 @@ mod tests {
                 ferrite_data::tags::contains("damage_type", "bypasses_invulnerability", id);
             let kind = super::super::damage_kind(id);
             assert_eq!(
-                kind.bypasses_invulnerability(),
+                !kind.ignores_creative(),
                 tagged,
                 "{id}: {kind:?} vs bypasses_invulnerability tag"
             );

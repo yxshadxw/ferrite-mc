@@ -14,6 +14,7 @@ use ferrite_command::{
 };
 
 use super::commands::{Action, Feedback, Source, failure, resolved_targets, send};
+use super::commands_meta::Tracker;
 
 fn data_dir() -> Option<PathBuf> {
     let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
@@ -41,6 +42,16 @@ fn json_ids(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
 pub struct Advancement {
     pub parent: Option<String>,
     pub criteria: Vec<String>,
+    /// Groups of criteria: one of each group finishes the advancement.
+    pub requirements: Vec<Vec<String>>,
+}
+
+impl Advancement {
+    fn finished(&self, id: &str, owned: &BTreeSet<String>) -> bool {
+        !self.requirements.is_empty()
+            && (self.requirements.iter())
+                .all(|group| (group.iter()).any(|name| owned.contains(&format!("{id}#{name}"))))
+    }
 }
 
 fn advancements() -> &'static BTreeMap<String, Advancement> {
@@ -55,12 +66,21 @@ fn advancements() -> &'static BTreeMap<String, Advancement> {
             .filter_map(|(id, path)| {
                 let json: serde_json::Value =
                     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-                let criteria = json["criteria"]
+                let criteria: Vec<String> = json["criteria"]
                     .as_object()
                     .map(|c| c.keys().cloned().collect())
                     .unwrap_or_default();
+                let requirements = serde_json::from_value(json["requirements"].clone())
+                    .unwrap_or_else(|_| criteria.iter().map(|name| vec![name.clone()]).collect());
                 let parent = json["parent"].as_str().map(str::to_owned);
-                Some((id, Advancement { parent, criteria }))
+                Some((
+                    id,
+                    Advancement {
+                        parent,
+                        criteria,
+                        requirements,
+                    },
+                ))
             })
             .collect()
     })
@@ -79,11 +99,20 @@ fn recipes() -> &'static BTreeSet<String> {
         if let Some(dir) = data_dir() {
             json_ids(&dir.join("recipe"), "", &mut files);
         }
-        // Players do not learn brewing recipes and armor trims.
+        // `Recipe.isSpecial`: players do not learn what the server works out itself.
+        let special = |path: &Path| {
+            let json = std::fs::read_to_string(path).unwrap_or_default();
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            json["type"].as_str().is_none_or(|kind| {
+                kind.contains("crafting_special_")
+                    || kind.ends_with(":crafting_decorated_pot")
+                    || kind.ends_with(":brewing")
+            })
+        };
         files
             .into_iter()
+            .filter(|(_, path)| !special(path))
             .map(|(id, _)| id)
-            .filter(|id| !id.contains("brewing/") && !id.contains("_smithing_trim"))
             .collect()
     })
 }
@@ -106,16 +135,7 @@ fn id_argument(ctx: &CommandContext<Source>, name: &str) -> Result<String, Comma
 }
 
 fn player_names(ctx: &CommandContext<Source>, uuids: &[uuid::Uuid]) -> Vec<String> {
-    let game = ctx.source().state.lock().unwrap();
-    uuids
-        .iter()
-        .map(|uuid| {
-            game.players
-                .iter()
-                .find(|p| p.uuid == *uuid)
-                .map_or_else(|| uuid.to_string(), |p| p.name.clone())
-        })
-        .collect()
+    super::names::players(ctx.source(), uuids)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -183,6 +203,8 @@ fn advancement_run(
         }
         Some(id)
     };
+    let targets = resolved_targets(ctx, "targets")?;
+    let names = player_names(ctx, &targets);
     let criterion = if criterion {
         let Some(ArgumentValue::String(name)) = ctx.argument("criterion") else {
             return Err(CommandError::failed("missing criterion"));
@@ -194,7 +216,7 @@ fn advancement_run(
         {
             return Err(failure(
                 "commands.advancement.criterionNotFound",
-                vec![id, name.clone()],
+                vec![super::names::advancement(&id), name.clone()],
             ));
         }
         Some(name.clone())
@@ -202,106 +224,96 @@ fn advancement_run(
         None
     };
     let set = selected(span, id.as_deref());
-    let targets = resolved_targets(ctx, "targets")?;
-    let verb = if grant { "grant" } else { "revoke" };
-    let names = player_names(ctx, &targets);
-    let mut changed_players = 0;
-    let mut changed_advancements = BTreeSet::new();
+    let mut tracker = Tracker::default();
+    let mut rewards = Vec::new();
     {
         let mut game = ctx.source().state.lock().unwrap();
-        for uuid in &targets {
+        for (uuid, player) in targets.iter().zip(&names) {
             let owned = game.more.advancements.entry(*uuid).or_default();
-            let mut any = false;
+            let mut changed = 0;
             for adv in &set {
-                let criteria: Vec<String> = match &criterion {
-                    Some(name) => vec![name.clone()],
-                    None => advancements()
-                        .get(adv)
-                        .map(|a| a.criteria.clone())
-                        .unwrap_or_default(),
+                let known = &advancements()[adv];
+                let criteria = match &criterion {
+                    Some(name) => std::slice::from_ref(name),
+                    None => &known.criteria[..],
                 };
+                let done = known.finished(adv, owned);
+                if criterion.is_none() && grant && done {
+                    continue;
+                }
+                let mut any = false;
                 for name in criteria {
                     let key = format!("{adv}#{name}");
-                    let did = if grant {
-                        owned.insert(key)
-                    } else {
-                        owned.remove(&key)
+                    any |= match grant {
+                        true => owned.insert(key),
+                        false => owned.remove(&key),
                     };
-                    if did {
-                        any = true;
-                        changed_advancements.insert(adv.clone());
-                    }
+                }
+                changed += i32::from(any);
+                if grant && !done && known.finished(adv, owned) {
+                    rewards.push((*uuid, adv));
                 }
             }
-            if any {
-                changed_players += 1;
+            tracker.track(player, changed);
+        }
+        // The rest of what an advancement gives follows once its completion is noticed; the
+        // recipes are known at once, for the commands that ask next.
+        for (uuid, adv) in rewards {
+            let recipes = super::recipe_unlock::reward_recipes(adv);
+            let known = game.more.recipes.entry(uuid).or_default();
+            let before = known.len();
+            known.extend(recipes);
+            if known.len() != before {
+                game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
             }
         }
-        if !changed_advancements.is_empty() {
+        if tracker.total() != 0 {
             game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1);
         }
     }
-    let many_targets = targets.len() != 1;
-    let target_text = if many_targets {
-        targets.len().to_string()
-    } else {
-        names.first().cloned().unwrap_or_default()
+    let verb = if grant { "grant" } else { "revoke" };
+    let failed = tracker.total() == 0;
+    let (who, single) = match failed {
+        true => tracker.any(),
+        false => tracker.non_zero(),
     };
-    let to = if many_targets { "to.many" } else { "to.one" };
-    if changed_players == 0 {
-        let key: &'static str = match (criterion.is_some(), set.len() == 1, many_targets, grant) {
-            (true, _, false, true) => "commands.advancement.grant.criterion.to.one.failure",
-            (true, _, true, true) => "commands.advancement.grant.criterion.to.many.failure",
-            (true, _, false, false) => "commands.advancement.revoke.criterion.to.one.failure",
-            (true, _, true, false) => "commands.advancement.revoke.criterion.to.many.failure",
-            (false, true, false, true) => "commands.advancement.grant.one.to.one.failure",
-            (false, true, true, true) => "commands.advancement.grant.one.to.many.failure",
-            (false, false, false, true) => "commands.advancement.grant.many.to.one.failure",
-            (false, false, true, true) => "commands.advancement.grant.many.to.many.failure",
-            (false, true, false, false) => "commands.advancement.revoke.one.to.one.failure",
-            (false, true, true, false) => "commands.advancement.revoke.one.to.many.failure",
-            (false, false, false, false) => "commands.advancement.revoke.many.to.one.failure",
-            (false, false, true, false) => "commands.advancement.revoke.many.to.many.failure",
-        };
-        let args = match (&criterion, set.len() == 1) {
-            (Some(name), _) => vec![name.clone(), id.clone().unwrap_or_default(), target_text],
-            (None, true) => vec![set.iter().next().cloned().unwrap_or_default(), target_text],
-            (None, false) => vec![set.len().to_string(), target_text],
-        };
+    let to = if single { "to.one" } else { "to.many" };
+    let end = if failed { "failure" } else { "success" };
+    let (what, args) = match (criterion, id) {
+        (Some(name), Some(id)) => ("criterion", vec![name, super::names::advancement(&id), who]),
+        _ if set.len() == 1 => {
+            let only = set.iter().next().map(|id| super::names::advancement(id));
+            ("one", vec![only.unwrap_or_default(), who])
+        }
+        _ => ("many", vec![set.len().to_string(), who]),
+    };
+    let key = known_key(&format!("commands.advancement.{verb}.{what}.{to}.{end}"));
+    if failed {
         return Err(failure(key, args));
     }
-    // Vanilla `Advancement.name`: the title in square brackets.
-    let title = |id: &str| {
-        let path = id.strip_prefix("minecraft:").unwrap_or(id);
-        let key = format!("advancements.{}.title", path.replace('/', "."));
-        super::commands::translate(&key).map_or_else(|| id.to_owned(), |title| format!("[{title}]"))
-    };
-    let (key, args): (String, Vec<String>) = match (&criterion, set.len() == 1) {
-        (Some(name), _) => (
-            format!("commands.advancement.{verb}.criterion.{to}.success"),
-            vec![
-                name.clone(),
-                title(id.as_deref().unwrap_or_default()),
-                target_text,
-            ],
-        ),
-        (None, true) => (
-            format!("commands.advancement.{verb}.one.{to}.success"),
-            vec![
-                title(set.iter().next().map_or("", String::as_str)),
-                target_text,
-            ],
-        ),
-        (None, false) => (
-            format!("commands.advancement.{verb}.many.{to}.success"),
-            vec![changed_advancements.len().to_string(), target_text],
-        ),
-    };
-    send(
-        ctx.source(),
-        Action::Feedback(Feedback::new(Box::leak(key.into_boxed_str()), args)),
-    )?;
-    Ok(changed_players)
+    send(ctx.source(), Action::Feedback(Feedback::new(key, args)))?;
+    Ok(tracker.total())
+}
+
+/// The messages of `/advancement`, by what they are made of.
+fn known_key(wanted: &str) -> &'static str {
+    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        let mut keys = Vec::new();
+        for verb in ["grant", "revoke"] {
+            for what in ["criterion", "one", "many"] {
+                for to in ["one", "many"] {
+                    for end in ["success", "failure"] {
+                        keys.push(format!("commands.advancement.{verb}.{what}.to.{to}.{end}"));
+                    }
+                }
+            }
+        }
+        keys
+    });
+    keys.iter()
+        .find(|key| *key == wanted)
+        .map_or("", String::as_str)
 }
 
 fn advancement_tree() -> NodeBuilder<Source> {
@@ -353,64 +365,56 @@ fn advancement_tree() -> NodeBuilder<Source> {
 // ---------------------------------------------------------------------------------------------
 
 fn recipe_run(ctx: &CommandContext<Source>, give: bool, all: bool) -> Result<i32, CommandError> {
-    let wanted: Vec<String> = if all {
-        recipes().iter().cloned().collect()
+    let wanted: BTreeSet<String> = if all {
+        recipes().clone()
     } else {
         let id = id_argument(ctx, "recipe")?;
         if !recipes().contains(&id) {
             return Err(failure("recipe.notFound", vec![id]));
         }
-        vec![id]
+        BTreeSet::from([id])
     };
     let targets = resolved_targets(ctx, "targets")?;
+    let mut tracker = Tracker::default();
     let names = player_names(ctx, &targets);
-    let mut changed = 0usize;
     {
         let mut game = ctx.source().state.lock().unwrap();
-        for uuid in &targets {
+        for (uuid, player) in targets.iter().zip(&names) {
             let known = game.more.recipes.entry(*uuid).or_default();
-            for id in &wanted {
-                let did = if give {
-                    known.insert(id.clone())
-                } else {
-                    known.remove(id)
-                };
-                if did {
-                    changed += 1;
-                }
-            }
+            let changed: usize = wanted
+                .iter()
+                .filter(|id| match give {
+                    true => known.insert((*id).clone()),
+                    false => known.remove(*id),
+                })
+                .map(|id| super::recipe_packets::entries_of(id))
+                .sum();
+            tracker.track(player, i32::try_from(changed).unwrap_or(i32::MAX));
         }
-        if changed > 0 {
+        if tracker.total() != 0 {
             game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
         }
     }
-    let many = targets.len() != 1;
-    let target_text = if many {
-        targets.len().to_string()
-    } else {
-        names.first().cloned().unwrap_or_default()
+    let [single, multiple, failed] = match give {
+        true => [
+            "commands.recipe.give.success.single",
+            "commands.recipe.give.success.multiple",
+            "commands.recipe.give.failed",
+        ],
+        false => [
+            "commands.recipe.take.success.single",
+            "commands.recipe.take.success.multiple",
+            "commands.recipe.take.failed",
+        ],
     };
-    if changed == 0 {
-        return Err(failure(
-            if give {
-                "commands.recipe.give.failed"
-            } else {
-                "commands.recipe.take.failed"
-            },
-            vec![],
-        ));
+    if tracker.total() == 0 {
+        return Err(failure(failed, vec![]));
     }
-    let key = match (give, many) {
-        (true, false) => "commands.recipe.give.success.single",
-        (true, true) => "commands.recipe.give.success.multiple",
-        (false, false) => "commands.recipe.take.success.single",
-        (false, true) => "commands.recipe.take.success.multiple",
-    };
-    send(
-        ctx.source(),
-        Action::Feedback(Feedback::new(key, vec![changed.to_string(), target_text])),
-    )?;
-    Ok(i32::try_from(changed).unwrap_or(i32::MAX))
+    let (who, only) = tracker.non_zero();
+    let key = if only { single } else { multiple };
+    let line = Feedback::new(key, vec![tracker.total().to_string(), who]);
+    send(ctx.source(), Action::Feedback(line))?;
+    Ok(tracker.total())
 }
 
 fn recipe_tree() -> NodeBuilder<Source> {
@@ -462,5 +466,33 @@ mod tests {
             ])
         );
         assert!(selected(Span::Everything, None).len() > 100);
+    }
+
+    #[test]
+    fn granting_an_advancement_unlocks_its_recipes_at_once() {
+        if !has_data() {
+            return;
+        }
+        let world = super::super::entity_ops::tests::World::new();
+        let run = |line: &str| world.run(line);
+        let wall = "advancement grant Alice only recipes/decorations/crafting_table";
+        assert_eq!(run(wall).0, Some(1));
+        assert_eq!(run(wall).0, None);
+        let known = |id: &str| {
+            let state = world.0.lock().unwrap();
+            let mut all = state.more.recipes.values();
+            all.any(|recipes| recipes.contains(id))
+        };
+        assert!(known("minecraft:crafting_table"));
+        assert!(run("advancement grant Alice everything").0 > Some(1000));
+        assert_eq!(
+            run("recipe give Alice *"),
+            (None, "No new recipes were learned".to_owned())
+        );
+        assert!(run("recipe take Alice *").0 > Some(1000));
+        // Taking an advancement back leaves its recipes alone.
+        assert_eq!(run("recipe give Alice stick").0, Some(1));
+        assert!(run("advancement revoke Alice everything").0 > Some(1000));
+        assert!(known("minecraft:stick"));
     }
 }
