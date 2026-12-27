@@ -34,13 +34,13 @@ instead of closing the connection; only a broken frame closes it.
 
 `read_config_packet` consumes **client information (0)**, **custom payload (2)** (the `brand`
 channel is recorded) and **keep alive (4)**. The caller then loops until
-**acknowledge finish configuration (3)**. The remaining configuration ids are dropped:
+**acknowledge finish configuration (3)**. Other configuration packet handling is listed below:
 
 | id | vanilla packet | reason |
 |---:|---|---|
 | 1 | `minecraft:cookie_response` | Ferrite sends no cookie request. |
 | 5 | `minecraft:pong` | No play/config ping beyond keep-alive is sent. |
-| 6 | `minecraft:resource_pack` | Ferrite sends no resource pack. |
+| 6 | `minecraft:resource_pack` | Processed during login when `resource-pack` is configured. |
 | 7 | `minecraft:select_known_packs` | The registry the client needs is sent right after the login-phase pack check. |
 | 8 | `minecraft:custom_click_action` | Dialogs are not implemented. |
 | 9 | `minecraft:accept_code_of_conduct` | No code of conduct is sent. |
