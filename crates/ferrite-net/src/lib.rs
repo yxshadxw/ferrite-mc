@@ -219,6 +219,7 @@ pub struct ServerConfig {
     /// own limit (1-16 characters) applies, plus a floor that rejects control characters, which
     /// would otherwise reach logs, chat and commands unescaped.
     pub perform_username_validation: bool,
+    pub resource_pack: Option<Arc<ferrite_protocol::packets::configuration::ResourcePackPush>>,
     pub game: Option<tokio::sync::mpsc::UnboundedSender<game::GameMessage>>,
 }
 
@@ -255,6 +256,7 @@ impl Default for ServerConfig {
             }),
             limit_loopback_connections: false,
             perform_username_validation: true,
+            resource_pack: None,
             game: None,
         }
     }
@@ -931,6 +933,55 @@ async fn configure(
         Some(cached) => cached,
         None => tokio::task::spawn_blocking(registry::cached_vanilla).await??,
     };
+    if let Some(pack) = &config.resource_pack {
+        use ferrite_protocol::packets::configuration::{
+            ConfigurationDisconnect, ResourcePackResponse,
+        };
+        send_raw(&mut stream, &encoder, RawPacket::of(pack.as_ref())).await?;
+        let accepted = tokio::time::timeout(config.read_timeout, async {
+            loop {
+                let packet = read_config_packet(
+                    &mut stream,
+                    &mut decoder,
+                    &encoder,
+                    &mut timer,
+                    &mut read_deadline,
+                    Some(&mut profile),
+                    config.read_timeout,
+                )
+                .await?;
+                let mut body = packet.as_slice();
+                if VarInt::decode(&mut body)?.0 != ResourcePackResponse::ID {
+                    continue;
+                }
+                let response = ResourcePackResponse::decode(&mut body)?;
+                ensure!(
+                    body.is_empty() && (0..=7).contains(&response.action.0),
+                    "invalid resource pack response"
+                );
+                if response.id == pack.id
+                    && let Some(loaded) = resource_pack_complete(response.action.0)
+                {
+                    return Ok::<_, anyhow::Error>(loaded);
+                }
+            }
+        })
+        .await
+        .context("waiting for the server resource pack")??;
+        if pack.required && !accepted {
+            send_raw(
+                &mut stream,
+                &encoder,
+                RawPacket::of(&ConfigurationDisconnect {
+                    reason: ferrite_protocol::types::PlainText(
+                        "This server requires its resource pack.".into(),
+                    ),
+                }),
+            )
+            .await?;
+            bail!("client did not load the required resource pack");
+        }
+    }
     let config_wire = config_registry_wire(&encoder, &vanilla);
     stream.write_all(&config_wire).await?;
     loop {
@@ -956,6 +1007,22 @@ async fn configure(
     }
     play(stream, decoder, encoder, config, profile, vanilla).await
 }
+fn resource_pack_complete(action: i32) -> Option<bool> {
+    match action {
+        0 => Some(true),
+        1 | 2 | 5..=7 => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn resource_pack_progress_is_not_completion() {
+    assert_eq!(resource_pack_complete(3), None);
+    assert_eq!(resource_pack_complete(4), None);
+    assert_eq!(resource_pack_complete(0), Some(true));
+    assert_eq!(resource_pack_complete(1), Some(false));
+}
+
 async fn read_config_packet(
     stream: &mut Wire,
     decoder: &mut FrameDecoder,

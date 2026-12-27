@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod log_i18n;
+mod resource_pack;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -1516,6 +1517,7 @@ async fn run_server(
             );
         }
     }
+    let resource_pack = resource_pack::from_properties(config.server_properties())?;
     let world = game::World::start_configured(Some(source), spawn, settings);
     let mut server = tokio::spawn(ferrite_net::serve(
         listener,
@@ -1541,6 +1543,7 @@ async fn run_server(
             read_timeout: ferrite_net::DEFAULT_READ_TIMEOUT,
             rate_limits,
             perform_username_validation,
+            resource_pack: resource_pack.map(std::sync::Arc::new),
             game: Some(world.sender.clone()),
             ..Default::default()
         },
