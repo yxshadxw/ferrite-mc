@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::context::{CommandContext, ParsedArgument};
@@ -501,12 +502,60 @@ pub fn halt_command(value: i32) {
     HALTED.with(|slot| *slot.borrow_mut() = Some(value));
 }
 
+/// What the command that runs now tells `execute store` and command blocks, when that is not its
+/// own result: `None` for nothing at all, as from a function that never returned.
+pub fn report_outcome(outcome: Option<(bool, i32)>) {
+    REPORTED.with(|slot| slot.set(Some(outcome)));
+}
+
+/// Whether the command that runs now is the one after `return run`.
+pub fn is_captured() -> bool {
+    CAPTURED.with(Cell::get)
+}
+
+/// Whether the running command used up `max_command_sequence_length`, which ends it and every
+/// function it called.
+pub fn is_exhausted() -> bool {
+    let limit = crate::limits::max_sequence();
+    limit != u64::MAX
+        && BUDGET.with(|slot| {
+            slot.get()
+                .is_some_and(|budget| budget.sequence >= limit.max(1))
+        })
+}
+
 fn take_halted() -> Option<i32> {
     HALTED.with(|slot| slot.borrow_mut().take())
 }
 
 thread_local! {
     static HALTED: std::cell::RefCell<Option<i32>> = const { std::cell::RefCell::new(None) };
+    static CAPTURED: Cell<bool> = const { Cell::new(false) };
+    static REPORTED: std::cell::Cell<Option<Option<(bool, i32)>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// One source a command runs for, and the `execute store` parts its results go through
+/// (`CommandResultCallback.chain`).
+struct Running<S> {
+    source: S,
+    stores: Option<Rc<Store<S>>>,
+}
+
+struct Store<S> {
+    outer: Option<Rc<Store<S>>>,
+    context: CommandContext<S>,
+    hook: crate::tree::StoreHook<S>,
+}
+
+impl<S> Store<S> {
+    fn tell(&self, success: bool, result: i32) {
+        if let Some(outer) = &self.outer {
+            outer.tell(success, result);
+        }
+        // Vanilla drops an error a store runs into.
+        let _ = (self.hook)(&self.context, success, result);
+    }
 }
 
 impl<S: Clone> CommandDispatcher<S> {
@@ -592,10 +641,38 @@ impl<S: Clone> CommandDispatcher<S> {
         self.execute_parsed(&parse)
     }
 
+    /// Like [`Self::execute`], telling `listener` the success and result of every command that
+    /// runs: one per branch of a fork.
+    pub fn execute_heard(
+        &self,
+        input: &str,
+        source: S,
+        listener: &dyn Fn(bool, i32),
+    ) -> Result<i32, CommandError> {
+        let parse = self.parse(input, source);
+        self.run_parsed(&parse, Some(listener))
+    }
+
     /// Runs a parse result (Brigadier's `execute(ParseResults)`), following redirects
     /// and forks. A fork returns the number of successful branches; otherwise the sum of
     /// command results.
     pub fn execute_parsed(&self, parse: &ParseResults<S>) -> Result<i32, CommandError> {
+        self.run_parsed(parse, None)
+    }
+
+    fn run_parsed(
+        &self,
+        parse: &ParseResults<S>,
+        listener: Option<&dyn Fn(bool, i32)>,
+    ) -> Result<i32, CommandError> {
+        self.check(parse)?;
+        let _ = take_halted();
+        let _budget = BudgetGuard::enter();
+        self.run_stages(parse, listener)
+    }
+
+    /// Whether a parse result is a whole command that can run.
+    pub fn check(&self, parse: &ParseResults<S>) -> Result<(), CommandError> {
         if parse.reader.can_read() {
             return Err(match parse.errors.as_slice() {
                 [(_, e)] => e.clone(),
@@ -604,76 +681,120 @@ impl<S: Clone> CommandDispatcher<S> {
             }
             .into());
         }
-        let _ = take_halted();
-        let _budget = BudgetGuard::enter();
-        let (result, found_command) = self.run_context(&parse.context)?;
-        let result = take_halted().unwrap_or(result);
-        if !found_command {
-            return Err(builtin::unknown_command(&parse.reader).into());
+        let mut level = &parse.context;
+        while let Some(child) = level.child.as_deref().filter(|child| child.has_nodes()) {
+            level = child;
         }
-        Ok(result)
+        match level.command {
+            Some(_) => Ok(()),
+            None => Err(builtin::unknown_command(&parse.reader).into()),
+        }
     }
 
-    /// Runs one parse level and everything redirected from it. A fork skips failing
-    /// branches; every other failure ends the command.
-    fn run_context(
+    /// Runs the parse levels as vanilla's `BuildContexts` does: every redirect (`as`, `at`, `if`,
+    /// ...) is worked out for all sources before the command runs for any of them. A fork skips
+    /// the sources that fail; without one a failure ends the command.
+    fn run_stages(
         &self,
-        context: &crate::context::CommandContext<S>,
-    ) -> Result<(i32, bool), CommandError> {
-        let mut result = 0i32;
-        let mut successful = 0i32;
-        let mut found_command = false;
+        parse: &ParseResults<S>,
+        listener: Option<&dyn Fn(bool, i32)>,
+    ) -> Result<i32, CommandError> {
+        let mut level = &parse.context;
         let mut forked = false;
-        if let Some(child) = context.child.as_deref() {
-            if child.has_nodes() {
-                found_command = true;
-                forked = context.forks;
-                let sources = match &context.modifier {
+        let mut capture = None;
+        let mut sources = vec![Running {
+            source: level.source.clone(),
+            stores: None,
+        }];
+        while let Some(child) = level.child.as_deref().filter(|child| child.has_nodes()) {
+            forked |= level.forks;
+            let node = level.nodes.last().map(|parsed| self.node(parsed.node));
+            let mut next = Vec::new();
+            for Running { source, stores } in sources {
+                let context = level.copy_for(source);
+                let forks = match &level.modifier {
                     None => vec![context.source.clone()],
-                    Some(modifier) => match modifier(context) {
-                        Ok(sources) => sources,
-                        Err(_) if forked => Vec::new(),
-                        Err(e) => return Err(e),
+                    Some(modifier) => match modifier(&context) {
+                        Ok(forks) => forks,
+                        Err(_) if forked => continue,
+                        Err(error) => return Err(error),
                     },
                 };
-                if forked {
-                    charge_forks(sources.len() as u64)?;
+                if level.forks {
+                    charge_forks(forks.len() as u64)?;
                 }
-                for source in sources {
-                    let mut outcome = self.run_context(&child.copy_for(source));
-                    if let Some(parsed) = context.nodes.last()
-                        && let Some(capture) = &self.node(parsed.node).capture
-                    {
-                        outcome = capture(context, outcome.map(|(value, _)| value))
-                            .map(|value| (value, true));
-                    }
-                    match outcome {
-                        Ok((value, _)) => {
-                            if let Some(halted) = HALTED.with(|slot| *slot.borrow()) {
-                                result = halted;
-                                successful += 1;
-                                forked = false;
-                                break;
-                            }
-                            result = result.wrapping_add(value);
-                            successful += 1;
-                        }
-                        Err(_) if forked => {}
-                        Err(e) => return Err(e),
-                    }
+                if capture.is_none()
+                    && let Some(hook) = node.and_then(|node| node.capture.as_ref())
+                {
+                    capture = Some((hook, level.copy_for(context.source.clone())));
+                }
+                let stores = match node.and_then(|node| node.store.as_ref()) {
+                    Some(hook) => Some(Rc::new(Store {
+                        outer: stores,
+                        context,
+                        hook: Arc::clone(hook),
+                    })),
+                    None => stores,
+                };
+                next.extend(forks.into_iter().map(|source| Running {
+                    source,
+                    stores: stores.clone(),
+                }));
+            }
+            sources = next;
+            level = child;
+        }
+        let Some(command) = &level.command else {
+            return Err(builtin::unknown_command(&parse.reader).into());
+        };
+        if capture.is_some() {
+            // `return run` ends with the first command it runs.
+            sources.truncate(1);
+        }
+        let mut result = 0i32;
+        let mut successful = 0i32;
+        let mut ran = false;
+        for Running { source, stores } in sources {
+            charge_sequence()?;
+            REPORTED.with(|slot| slot.set(None));
+            CAPTURED.with(|slot| slot.set(capture.is_some()));
+            let outcome = command(&level.copy_for(source));
+            let own = Some((outcome.is_ok(), *outcome.as_ref().unwrap_or(&0)));
+            let told = REPORTED.with(std::cell::Cell::take).unwrap_or(own);
+            if let Some((success, result)) = told {
+                if let Some(stores) = &stores {
+                    stores.tell(success, result);
+                }
+                if let Some(listener) = listener {
+                    listener(success, result);
                 }
             }
-        } else if let Some(command) = &context.command {
-            found_command = true;
-            charge_sequence()?;
-            result = command(context)?;
+            ran = true;
+            if let Some((hook, context)) = &capture {
+                let told = match told {
+                    Some((true, result)) => Ok(result),
+                    _ => Err(CommandError::failed("")),
+                };
+                result = hook(context, told)?;
+            }
+            match outcome {
+                Ok(value) => {
+                    if let Some(halted) = take_halted() {
+                        return Ok(halted);
+                    }
+                    if capture.is_none() {
+                        result = result.wrapping_add(value);
+                    }
+                    successful += 1;
+                }
+                Err(_) if forked => {}
+                Err(error) => return Err(error),
+            }
         }
-        if let Some(parsed) = context.nodes.last()
-            && let Some(store) = &self.node(parsed.node).store
-        {
-            store(context, result)?;
+        if !ran && let Some((hook, context)) = &capture {
+            return hook(context, Err(CommandError::failed("")));
         }
-        Ok((if forked { successful } else { result }, found_command))
+        Ok(if forked { successful } else { result })
     }
 
     /// Completions for the input of `parse` at byte `cursor`

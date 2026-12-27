@@ -818,11 +818,14 @@ fn sound_source_branch(name: &'static str, source: i32) -> NodeBuilder<Source> {
                             argument("volume", ArgumentType::float_range(0.0, f32::MAX))
                                 .executes(move |ctx| play_sound(ctx, source, true))
                                 .then(
-                                    argument("pitch", ArgumentType::float())
+                                    argument("pitch", ArgumentType::float_range(0.0, 2.0))
                                         .executes(move |ctx| play_sound(ctx, source, true))
                                         .then(
-                                            argument("minVolume", ArgumentType::float())
-                                                .executes(move |ctx| play_sound(ctx, source, true)),
+                                            argument(
+                                                "minVolume",
+                                                ArgumentType::float_range(0.0, 1.0),
+                                            )
+                                            .executes(move |ctx| play_sound(ctx, source, true)),
                                         ),
                                 ),
                         ),
@@ -1811,6 +1814,8 @@ mod tests {
                 admin: None,
                 tree: None,
                 function_depth: 0,
+                silent: false,
+                editor: None,
             },
             received,
         )

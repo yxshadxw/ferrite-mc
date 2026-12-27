@@ -1215,12 +1215,11 @@ pub enum Signal {
     CrossClone(Box<super::commands_world::CrossClone>),
     /// The `move` half of a cross-dimension clone, after the destination was written.
     CrossCloneClear(Box<super::commands_world::CrossClone>),
-    /// A command block's `execute in <dimension>` write. The target chunk may be unloaded
-    /// and belongs to another dimension, so the world loop loads it and writes it there.
-    WorldIn {
-        dimension: super::Dimension,
-        origin: super::commands_world::Origin,
-        command: super::commands_world::WorldCommand,
+    /// What a command block's command left for the world loop to do.
+    BlockActions {
+        origin: [f64; 3],
+        world: super::WorldId,
+        actions: Vec<super::commands::Action>,
     },
     Transfer {
         to: ChunkPos,
@@ -1683,38 +1682,41 @@ struct BlockCommands<'a> {
     source: &'a Arc<super::anvil::AnvilChunkSource>,
     tracking: &'a Tracking,
     state: &'a Arc<Mutex<super::commands::GameState>>,
-    /// Region-to-world-loop channel, for `execute in <dimension>` writes.
+    /// Region-to-world-loop channel, for what only the world loop can do.
     signals: &'a UnboundedSender<Signal>,
+    world: super::WorldId,
     dimension: super::dimension::Dimension,
     /// Every dimension's source, so `execute in` moves the block reads with it.
     dimensions: Option<Arc<super::DimensionRegistry>>,
     tree: &'a SharedCommandTree,
-    /// Blocks the commands changed (strict edits excluded), for the region to wake redstone and
-    /// fluids around.
-    changes: Vec<super::commands_world::Change>,
-    destroyed: Vec<([i32; 3], u16)>,
+    /// `send_command_feedback`: without it a success leaves no output.
+    feedback: bool,
+    /// Blocks the commands changed, for the region to wake redstone and fluids around.
+    edited: Arc<Mutex<super::world_edit::Edited>>,
+}
+
+impl BlockCommands<'_> {
+    fn edited(self) -> super::world_edit::Edited {
+        std::mem::take(&mut self.edited.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 impl super::command_block::Runner for BlockCommands<'_> {
-    fn run(&mut self, pos: [i32; 3], command: &str) -> Result<String, String> {
-        let origin = super::commands_world::Origin {
-            pos: [
-                f64::from(pos[0]) + 0.5,
-                f64::from(pos[1]) + 0.5,
-                f64::from(pos[2]) + 0.5,
-            ],
-            yaw: 0.0,
-            pitch: 0.0,
-        };
+    fn run(
+        &mut self,
+        speaker: &super::command_block::Speaker,
+        command: &str,
+    ) -> super::command_block::Ran {
+        use super::commands::Action;
         let tree = self.tree.load();
         let (actions, mut received) = tokio::sync::mpsc::unbounded_channel();
         let source = super::commands::Source {
             permission: 2,
-            origin: origin.pos,
-            yaw: 0.0,
-            pitch: 0.0,
-            uuid: None,
-            name: None,
+            origin: speaker.origin,
+            yaw: speaker.yaw,
+            pitch: speaker.pitch,
+            uuid: speaker.entity,
+            name: Some(speaker.name.clone()),
             anchor: ferrite_command::EntityAnchor::Feet,
             dimension: self.dimension,
             world: Some(Arc::clone(self.source)),
@@ -1724,85 +1726,43 @@ impl super::command_block::Runner for BlockCommands<'_> {
             actions,
             tree: Some(Arc::clone(&tree)),
             function_depth: 0,
+            silent: false,
+            editor: Some(Arc::new(super::world_edit::BlockEditor {
+                source: Arc::clone(self.source),
+                dimensions: self.dimensions.clone(),
+                tracking: Arc::clone(self.tracking),
+                edited: Arc::clone(&self.edited),
+            })),
         };
-        tree.execute(command.trim_start_matches('/'), source)
-            .map_err(|error| error.to_string())?;
-        let mut output = String::new();
-        let mut success = true;
+        let successes = std::cell::Cell::new(0);
+        let count = |success: bool, _| successes.set(successes.get() + i32::from(success));
+        let command = command.strip_prefix('/').unwrap_or(command);
+        let failure = tree.execute_heard(command, source, &count).err();
+        let mut output = None;
+        let mut rest = Vec::new();
         while let Ok(action) = received.try_recv() {
             match action {
-                super::commands::Action::World(command) => {
-                    match super::commands_world::apply_world_result(
-                        &command,
-                        &origin,
-                        &**self.source,
-                        self.tracking,
-                    ) {
-                        Ok(outcome) => {
-                            output = outcome.message;
-                            if !command.is_strict() {
-                                self.changes.extend(outcome.changes);
-                            }
-                            self.destroyed.extend(outcome.destroyed);
-                            if let Some(pos) = command.tagged_block(&origin) {
-                                broadcast_block_entity(
-                                    self.source,
-                                    self.tracking,
-                                    self.dimension,
-                                    pos,
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            success = false;
-                            output = error;
-                        }
+                Action::Feedback(feedback) => {
+                    if self.feedback {
+                        output = Some((feedback.text, true));
                     }
                 }
-                super::commands::Action::Data(command) => {
-                    match super::commands_data::apply_block(Some(&**self.source), &command) {
-                        Ok(feedback) => {
-                            output = feedback.text;
-                            if let Some(pos) = command.changed_pos() {
-                                broadcast_block_entity(
-                                    self.source,
-                                    self.tracking,
-                                    self.dimension,
-                                    pos,
-                                );
-                            }
-                        }
-                        Err(error) => {
-                            success = false;
-                            output = error;
-                        }
-                    }
-                }
-                // `execute in <dimension>`: the target chunk may be unloaded and belongs to
-                // another dimension, so the world loop loads it and applies the write.
-                super::commands::Action::WorldIn {
-                    dimension,
-                    origin,
-                    command,
-                } => {
-                    let _ = self.signals.send(Signal::WorldIn {
-                        dimension,
-                        origin,
-                        command,
-                    });
-                }
-                super::commands::Action::Feedback(feedback)
-                | super::commands::Action::Broadcast(feedback) => output = feedback.text,
-                super::commands::Action::PlayerFeedback { feedback, .. } => {
-                    output = feedback.text;
-                }
-                // The world loop owns everything else (`/give`, `/tp`, `/say`, ...). The
-                // command itself parsed and ran, so it counts as a success like vanilla does
-                // when its target has no effect.
-                _ => {}
+                quiet @ Action::Quiet(_) => rest.push(quiet),
+                // The world loop owns everything else (`/give`, `/tp`, `/say`, ...).
+                action => rest.push(Action::Quiet(Box::new(action))),
             }
         }
-        if success { Ok(output) } else { Err(output) }
+        if !rest.is_empty() {
+            let _ = self.signals.send(Signal::BlockActions {
+                origin: speaker.origin,
+                world: self.world,
+                actions: rest,
+            });
+        }
+        super::command_block::Ran {
+            successes: successes.get(),
+            output: failure.map(|error| (error.to_string(), false)).or(output),
+        }
     }
 }
 /// The game-state and rule readings one mob pass needs, taken once per region tick.
@@ -23825,14 +23785,17 @@ impl Region {
         let Some(tree) = ctx.tree.as_ref() else {
             return;
         };
-        let (command_blocks_work, command_block_output) = ctx
-            .rules
-            .lock()
-            .map(|r| {
+        let (command_blocks_work, command_block_output, show, log) =
+            ctx.rules.lock().map_or((true, true, true, true), |r| {
                 let rules = SurvivalRules::from(&r);
-                (rules.command_blocks_work, rules.command_block_output)
-            })
-            .unwrap_or((true, true));
+                let rule = |name| r.get_bool(name).unwrap_or(true);
+                (
+                    rules.command_blocks_work,
+                    rules.command_block_output,
+                    rule("send_command_feedback"),
+                    rule("log_admin_commands"),
+                )
+            });
         if !command_blocks_work {
             return;
         }
@@ -23852,35 +23815,23 @@ impl Region {
             tracking: &ctx.tracking,
             state: &ctx.state,
             signals: &ctx.signals,
+            world: ctx.world_id,
             dimension: ctx.dimension,
             dimensions: ctx.dimensions.clone(),
             tree,
-            changes: Vec::new(),
-            destroyed: Vec::new(),
+            feedback: show,
+            edited: Arc::default(),
         };
         let updated = command_blocks.tick_in(source, &power, &mut runner, *tick_clock, &|x, z| {
             ticking.block_ticking(ChunkPos(x.div_euclid(16), z.div_euclid(16)))
         });
-        let command_edits = std::mem::take(&mut runner.changes);
-        self.command_destroyed.append(&mut runner.destroyed);
-        if command_block_output {
-            // Only what a command answers reaches the operators, as `[@: ...]` in vanilla.
-            let (show, log) = ctx.rules.lock().map_or((true, true), |rules| {
-                let rule = |name| rules.get_bool(name).unwrap_or(true);
-                (rule("send_command_feedback"), rule("log_admin_commands"))
-            });
+        let edited = runner.edited();
+        self.command_destroyed.extend(edited.destroyed);
+        // Only what a command answers reaches the operators, as `[@: ...]` in vanilla.
+        let answers = command_blocks.take_outputs();
+        if command_block_output && !answers.is_empty() {
             let admins = lock_game_state(&ctx.state, None).admins.clone();
-            for (pos, success, text) in command_blocks.take_outputs() {
-                if !success {
-                    continue;
-                }
-                let name = source
-                    .block_entity(pos[0], pos[1], pos[2])
-                    .and_then(|entity| match entity.data.get("CustomName") {
-                        Some(ferrite_nbt::Tag::String(name)) => Some(name.to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "@".to_owned());
+            for (name, text) in answers {
                 let speaker = super::op_feed::Speaker {
                     name,
                     uuid: None,
@@ -23890,7 +23841,7 @@ impl Region {
                 admins.inform_line(&speaker, &text);
             }
         }
-        self.wake_command_edits(ctx, &command_edits);
+        self.wake_command_edits(ctx, &edited.changes);
         if updated.is_empty() {
             return;
         }
@@ -23930,73 +23881,74 @@ impl Region {
         else {
             return;
         };
-        let command = match command_nbt.get("Command") {
-            Some(ferrite_nbt::Tag::String(command)) => command.clone(),
-            _ => return,
-        };
-        if command.trim().is_empty() {
-            return;
-        }
-        if command_nbt.get("LastExecution") == Some(&ferrite_nbt::Tag::Long(self.tick_clock)) {
-            return;
-        }
-        if !ctx
-            .rules
-            .lock()
-            .map(|rules| SurvivalRules::from(&rules).command_blocks_work)
-            .unwrap_or(true)
-        {
+        let (works, feedback, informs, log) =
+            ctx.rules.lock().map_or((true, true, true, true), |rules| {
+                let survival = SurvivalRules::from(&rules);
+                let rule = |name| rules.get_bool(name).unwrap_or(true);
+                (
+                    survival.command_blocks_work,
+                    rule("send_command_feedback"),
+                    survival.command_block_output,
+                    rule("log_admin_commands"),
+                )
+            });
+        if !works {
             return;
         }
         let (Some(source), Some(tree)) = (ctx.source.as_ref(), ctx.tree.as_ref()) else {
             return;
         };
-        let block_pos = [
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
-        ];
         let mut runner = BlockCommands {
             source,
             tracking: &ctx.tracking,
             state: &ctx.state,
             signals: &ctx.signals,
+            world: ctx.world_id,
             dimension: ctx.dimension,
             dimensions: ctx.dimensions.clone(),
             tree,
-            changes: Vec::new(),
-            destroyed: Vec::new(),
+            feedback: feedback,
+            edited: Arc::default(),
         };
-        let (success, output) =
-            match super::command_block::Runner::run(&mut runner, block_pos, &command) {
-                Ok(output) => (true, output),
-                Err(error) => (false, error),
-            };
-        let command_edits = runner.changes;
-        self.command_destroyed.extend(runner.destroyed);
-        self.wake_command_edits(ctx, &command_edits);
-        let track_output = !matches!(
-            command_nbt.get("TrackOutput"),
-            Some(ferrite_nbt::Tag::Byte(0))
+        let (uuid, yaw, pitch) = match self.entities.data(key) {
+            Some(data) => (data.uuid, data.yaw, data.pitch),
+            None => return,
+        };
+        let speaker = super::command_block::Speaker {
+            origin: [pos.x, pos.y, pos.z],
+            yaw,
+            pitch,
+            name: command_nbt
+                .get("CustomName")
+                .and_then(super::entity_layout::plain_text)
+                .unwrap_or_else(|| "@".to_owned()),
+            entity: Some(uuid),
+        };
+        let mut state =
+            super::command_block::State::load(super::command_block::Mode::Impulse, &command_nbt);
+        let mut answers = Vec::new();
+        super::command_block::perform(
+            &mut state,
+            &mut runner,
+            &speaker,
+            self.tick_clock,
+            &mut answers,
         );
-        if track_output {
-            command_nbt.insert(
-                "LastOutput".into(),
-                super::op_feed::last_output(&output, success, &super::op_feed::clock()),
-            );
-        }
-        command_nbt.insert(
-            "SuccessCount".into(),
-            ferrite_nbt::Tag::Int(if success { 1 } else { 0 }),
-        );
-        if !matches!(
-            command_nbt.get("UpdateLastExecution"),
-            Some(ferrite_nbt::Tag::Byte(0))
-        ) {
-            command_nbt.insert(
-                "LastExecution".into(),
-                ferrite_nbt::Tag::Long(self.tick_clock),
-            );
+        state.save_command(&mut command_nbt);
+        let edited = runner.edited();
+        self.command_destroyed.extend(edited.destroyed);
+        self.wake_command_edits(ctx, &edited.changes);
+        if informs {
+            let admins = lock_game_state(&ctx.state, None).admins.clone();
+            for (name, text) in answers {
+                let speaker = super::op_feed::Speaker {
+                    name,
+                    uuid: None,
+                    show: feedback,
+                    log,
+                };
+                admins.inform_line(&speaker, &text);
+            }
         }
         if let Some(state) = self
             .entities
@@ -40147,22 +40099,26 @@ mod event_policy_tests {
             tracking: &tracking,
             state: &state,
             signals: &signals,
+            world: super::super::WorldId::Vanilla(super::super::Dimension::Overworld),
             dimension: super::super::Dimension::Overworld,
             dimensions: None,
             tree: &tree,
-            changes: Vec::new(),
-            destroyed: Vec::new(),
+            feedback: true,
+            edited: Arc::default(),
         };
-        runner
-            .run([0, 64, 0], "/setblock 1 64 1 redstone_block")
-            .expect("setblock");
-        assert_eq!(runner.changes.len(), 1);
+        let ran = runner.run(&block_speaker(), "/setblock 1 64 1 redstone_block");
+        assert_eq!(
+            ran.output,
+            Some(("Changed the block at 1, 64, 1".to_owned(), true))
+        );
+        assert_eq!(ran.successes, 1);
+        assert_eq!(runner.edited().changes.len(), 1);
     }
 
-    /// A command block's `execute in <dimension>` write goes to the world loop: the target
-    /// chunk may be unloaded and another dimension's region owns it.
+    /// A command block's `execute in <dimension>` write needs its chunk loaded, as in
+    /// vanilla.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn command_block_execute_in_hands_the_write_to_the_world_loop() {
+    async fn command_block_commands_reach_other_dimensions_and_the_world_loop() {
         use super::super::command_block::Runner;
         let source = Arc::new(super::super::anvil::AnvilChunkSource::new_memory());
         while source.get(0, 0, 0).is_none() {
@@ -40182,31 +40138,42 @@ mod event_policy_tests {
             tracking: &tracking,
             state: &state,
             signals: &signals,
+            world: super::super::WorldId::Vanilla(super::super::Dimension::Overworld),
             dimension: super::super::Dimension::Overworld,
             dimensions: Some(dimensions),
             tree: &tree,
-            changes: Vec::new(),
-            destroyed: Vec::new(),
+            feedback: true,
+            edited: Arc::default(),
         };
-        runner
-            .run(
-                [0, 64, 0],
-                "/execute in minecraft:the_nether run setblock 3 64 3 stone",
-            )
-            .expect("execute in");
-        let signal = received.try_recv().expect("a world-loop write");
-        assert!(matches!(
-            signal,
-            Signal::WorldIn {
-                dimension: super::super::Dimension::Nether,
-                command: super::super::commands_world::WorldCommand::SetBlock { .. },
-                ..
-            }
-        ));
-        assert!(
-            runner.changes.is_empty(),
-            "the other dimension owns the write"
+        let ran = runner.run(
+            &block_speaker(),
+            "/execute in minecraft:the_nether run setblock 3 64 3 stone",
         );
+        assert_eq!(
+            ran.output,
+            Some(("That position is not loaded".to_owned(), false))
+        );
+        // What only the world loop can do goes there, with nobody to hear the answer.
+        let ran = runner.run(&block_speaker(), "say hi");
+        assert_eq!(ran.successes, 1);
+        let Ok(Signal::BlockActions { actions, .. }) = received.try_recv() else {
+            panic!("the world loop hears of it");
+        };
+        assert!(matches!(
+            actions.as_slice(),
+            [super::super::commands::Action::Quiet(_)]
+        ));
+        assert!(runner.edited().changes.is_empty());
+    }
+
+    fn block_speaker() -> super::super::command_block::Speaker {
+        super::super::command_block::Speaker {
+            origin: [0.5, 64.5, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            name: "@".to_owned(),
+            entity: None,
+        }
     }
 
     /// A plugin attaches after the loop started and rebuilds the command tree; command blocks
@@ -40226,17 +40193,18 @@ mod event_policy_tests {
                 tracking: &tracking,
                 state: &state,
                 signals: &signals,
+                world: super::super::WorldId::Vanilla(super::super::Dimension::Overworld),
                 dimension: super::super::Dimension::Overworld,
                 dimensions: None,
                 tree: shared,
-                changes: Vec::new(),
-                destroyed: Vec::new(),
+                feedback: true,
+                edited: Arc::default(),
             }
-            .run([0, 64, 0], "/fixtureping hello world")
+            .run(&block_speaker(), "/fixtureping hello world")
         };
         let before = run(&shared);
         assert!(
-            before.is_err(),
+            before.successes == 0,
             "the plugin command does not exist yet: {before:?}"
         );
         let mut rebuilt = super::super::commands::dispatcher();
@@ -40252,7 +40220,7 @@ mod event_policy_tests {
         shared.publish(Arc::new(rebuilt));
         let after = run(&shared);
         assert!(
-            after.is_ok(),
+            after.successes == 1,
             "command blocks must see the tree published after startup: {after:?}"
         );
     }

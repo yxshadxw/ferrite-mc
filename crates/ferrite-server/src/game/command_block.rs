@@ -3,8 +3,7 @@
 //! The block entity's NBT is authoritative: `/setblock ... {Command:...}`, `/data merge block`
 //! and the `SetCommandBlock` packet all write it, chunk save keeps it, and every tick re-reads
 //! it. Vanilla keys are used unchanged (`Command`, `auto`, `conditionMet`, `powered`,
-//! `TrackOutput`, `LastOutput`, `UpdateLastExecution`, `LastExecution`, `SuccessCount`); the
-//! safety latch adds `FailureCount` and `Disabled`.
+//! `TrackOutput`, `LastOutput`, `UpdateLastExecution`, `LastExecution`, `SuccessCount`).
 //!
 //! Execution mirrors vanilla's three modes:
 //! - **impulse** runs once on a rising redstone edge (the `powered` nibble is remembered in the
@@ -12,18 +11,14 @@
 //! - **repeat** runs every game tick while powered, and `auto` bypasses the redstone input;
 //! - **chain** runs when the block it faces into executes, in the same tick.
 //!
-//! `LastExecution` is the vanilla double-execution guard: a block whose `LastExecution` equals
-//! the current game time is skipped, and `UpdateLastExecution` decides whether a run writes the
-//! new time. It is what stops a chain loop from running a block twice in one tick.
-//!
-//! Command output never reaches players: with `TrackOutput` it becomes `LastOutput`, otherwise
-//! it is dropped. The only safety deviation from vanilla is the repeated-failure latch, because
-//! a powered repeating block that fails otherwise retries every tick forever.
+//! `LastExecution` is the double-execution guard: a block whose `LastExecution` equals the
+//! current game time is skipped, and `UpdateLastExecution` decides whether a run writes the new
+//! time. It is what stops a chain loop from running a block twice in one tick.
 
 use ferrite_data::blocks;
 use ferrite_nbt::{Compound, Tag};
 use ferrite_world::BlockEntity;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use super::anvil::AnvilChunkSource;
 
@@ -34,14 +29,6 @@ pub const BLOCKS: [&str; 3] = [
     "minecraft:chain_command_block",
     "minecraft:repeating_command_block",
 ];
-
-/// Vanilla has no chain limit; a self-loop with `UpdateLastExecution` off would never end, so
-/// one tick runs at most this many chain blocks (the 256th is the last one executed).
-pub const MAX_CHAIN: usize = 256;
-
-/// Consecutive failures after which a repeating block disables itself (`Disabled:1b`). Editing
-/// the block with `SetCommandBlock` clears the latch.
-pub const MAX_FAILURES: u32 = 20;
 
 /// Vanilla `CommandBlockEntity.Mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -106,10 +93,6 @@ pub struct State {
     pub last_execution: i64,
     pub last_output: Option<Tag>,
     pub success_count: i32,
-    /// Consecutive failed runs (non-vanilla, see [`MAX_FAILURES`]).
-    pub failure_count: u32,
-    /// Non-vanilla latch set after [`MAX_FAILURES`] consecutive failures.
-    pub disabled: bool,
     /// An impulse block just switched to "always active": it runs once on the next tick
     /// (vanilla `CommandBlockEntity.onAutomatic`).
     pub triggered: bool,
@@ -136,16 +119,14 @@ impl State {
             powered: false,
             track_output: true,
             update_last_execution: true,
-            last_execution: 0,
+            last_execution: -1,
             last_output: None,
             success_count: 0,
-            failure_count: 0,
-            disabled: false,
             triggered: false,
         }
     }
 
-    /// Vanilla `BaseCommandBlock.load`, plus the safety latch.
+    /// Vanilla `BaseCommandBlock.load`.
     pub fn load(mode: Mode, data: &Compound) -> Self {
         let mut state = Self::new(mode);
         if let Some(Tag::String(command)) = data.get("Command") {
@@ -160,25 +141,20 @@ impl State {
         state.last_execution = match data.get("LastExecution") {
             Some(Tag::Long(value)) => *value,
             Some(Tag::Int(value)) => i64::from(*value),
-            _ => 0,
+            _ => -1,
         };
         state.last_output = data.get("LastOutput").cloned();
         state.success_count = match data.get("SuccessCount") {
             Some(Tag::Int(value)) => *value,
             _ => 0,
         };
-        state.failure_count = match data.get("FailureCount") {
-            Some(Tag::Int(value)) => u32::try_from(*value).unwrap_or(0),
-            _ => 0,
-        };
-        state.disabled = boolean(data, "Disabled", false);
         state
     }
 
     /// Vanilla `BaseCommandBlock.save`; keys with default values are written too, so a block
     /// edited through `/data` keeps the same shape as one saved by vanilla.
     pub fn save(&self, data: &mut Compound) {
-        data.insert("Command".into(), Tag::String(self.command.clone()));
+        self.save_command(data);
         data.insert("auto".into(), Tag::Byte(self.auto as i8));
         data.insert("conditionMet".into(), Tag::Byte(self.condition_met as i8));
         data.insert("powered".into(), Tag::Byte(self.powered as i8));
@@ -187,12 +163,21 @@ impl State {
         } else {
             data.shift_remove("ferriteTriggered");
         }
+    }
+
+    /// The part a command block minecart has too (`BaseCommandBlock.save`).
+    pub fn save_command(&self, data: &mut Compound) {
+        data.insert("Command".into(), Tag::String(self.command.clone()));
         data.insert("TrackOutput".into(), Tag::Byte(self.track_output as i8));
         data.insert(
             "UpdateLastExecution".into(),
             Tag::Byte(self.update_last_execution as i8),
         );
-        data.insert("LastExecution".into(), Tag::Long(self.last_execution));
+        if self.update_last_execution && self.last_execution != -1 {
+            data.insert("LastExecution".into(), Tag::Long(self.last_execution));
+        } else {
+            data.shift_remove("LastExecution");
+        }
         data.insert("SuccessCount".into(), Tag::Int(self.success_count));
         match &self.last_output {
             Some(output) => {
@@ -201,19 +186,6 @@ impl State {
             None => {
                 data.shift_remove("LastOutput");
             }
-        }
-        if self.failure_count > 0 {
-            data.insert(
-                "FailureCount".into(),
-                Tag::Int(i32::try_from(self.failure_count).unwrap_or(i32::MAX)),
-            );
-        } else {
-            data.shift_remove("FailureCount");
-        }
-        if self.disabled {
-            data.insert("Disabled".into(), Tag::Byte(1));
-        } else {
-            data.shift_remove("Disabled");
         }
     }
 }
@@ -387,28 +359,127 @@ pub fn edit(
     state.command = packet.command.clone();
     state.track_output = packet.track_output;
     state.auto = packet.automatic;
-    // Editing a block clears the safety latch, so a fixed command can run again.
-    state.disabled = false;
-    state.failure_count = 0;
+    state.success_count = 0;
     place(source, pos, new_mode.block(), &state)
 }
 
-/// The command source a command block runs with (implemented by the region).
-pub trait Runner {
-    /// Runs `command` as the block at `pos` (permission 2, the block position as context).
-    /// `Err` carries the failure message that becomes `LastOutput`.
-    fn run(&mut self, pos: [i32; 3], command: &str) -> Result<String, String>;
+/// Who runs a command (`BaseCommandBlock.createCommandSourceStack`).
+#[derive(Debug, Clone)]
+pub struct Speaker {
+    pub origin: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub name: String,
+    /// The command block minecart, which `@s` names.
+    pub entity: Option<uuid::Uuid>,
 }
 
-/// The region's command blocks: positions seen so far and this tick's chain queue.
+/// What a command did.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ran {
+    /// How many times it succeeded: once for each source it ran for.
+    pub successes: i32,
+    /// The last line it answered, and whether that reports a success.
+    pub output: Option<(String, bool)>,
+}
+
+/// Runs commands for command blocks (implemented by the region).
+pub trait Runner {
+    fn run(&mut self, speaker: &Speaker, command: &str) -> Ran;
+}
+
+/// `BaseCommandBlock.performCommand` over the stored data: `false` when this game time already
+/// ran the block.
+pub fn perform(
+    state: &mut State,
+    runner: &mut dyn Runner,
+    speaker: &Speaker,
+    game_time: i64,
+    outputs: &mut Vec<(String, String)>,
+) -> bool {
+    if state.last_execution == game_time {
+        return false;
+    }
+    if state.command.eq_ignore_ascii_case("Searge") {
+        state.last_output = Some(super::op_feed::text_tag("#itzlipofutzli"));
+        state.success_count = 1;
+        return true;
+    }
+    state.success_count = 0;
+    if !state.command.is_empty() {
+        let ran = runner.run(speaker, &state.command);
+        state.success_count = ran.successes;
+        state.last_output = None;
+        if let Some((line, success)) = ran.output.filter(|_| state.track_output) {
+            state.last_output = Some(super::op_feed::last_output(
+                &line,
+                success,
+                &super::op_feed::clock(),
+            ));
+            if success {
+                outputs.push((speaker.name.clone(), line));
+            }
+        }
+    }
+    state.last_execution = if state.update_last_execution {
+        game_time
+    } else {
+        -1
+    };
+    true
+}
+
+/// `CommandBlockEntity.markConditionMet`: a conditional block needs the command block behind it
+/// to have succeeded.
+fn condition_met(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    props: &[(&'static str, &'static str)],
+) -> bool {
+    if !conditional(props) {
+        return true;
+    }
+    let Some(front) = front(pos, props) else {
+        return false;
+    };
+    let behind = std::array::from_fn(|axis| 2 * pos[axis] - front[axis]);
+    block_at(source, behind).is_some_and(|(name, _)| Mode::of_block(name).is_some())
+        && source
+            .block_entity(behind[0], behind[1], behind[2])
+            .is_some_and(|entity| {
+                matches!(entity.data.get("SuccessCount"), Some(Tag::Int(count)) if *count > 0)
+            })
+}
+
+/// `CommandBlockEntity.createCommandSourceStack`.
+fn speaker(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    props: &[(&'static str, &'static str)],
+) -> Speaker {
+    Speaker {
+        origin: pos.map(|axis| f64::from(axis) + 0.5),
+        yaw: match property(props, "facing") {
+            Some("west") => 90.0,
+            Some("north") => 180.0,
+            Some("east") => 270.0,
+            _ => 0.0,
+        },
+        pitch: 0.0,
+        name: source
+            .block_entity(pos[0], pos[1], pos[2])
+            .and_then(|entity| super::entity_layout::plain_text(entity.data.get("CustomName")?))
+            .unwrap_or_else(|| "@".to_owned()),
+        entity: None,
+    }
+}
+
+/// The region's command blocks: the positions seen so far.
 #[derive(Debug, Default)]
 pub struct CommandBlocks {
     tracked: HashSet<[i32; 3]>,
-    pending: VecDeque<([i32; 3], bool)>,
-    /// Chain blocks woken while their chunk was frozen; they run when it ticks again.
-    deferred: Vec<([i32; 3], bool)>,
-    /// Output of the last tick, drained by the region when `command_block_output` is on.
-    outputs: Vec<([i32; 3], bool, String)>,
+    /// Who answered what in the last tick, drained by the region for `command_block_output`.
+    outputs: Vec<(String, String)>,
 }
 
 impl CommandBlocks {
@@ -422,10 +493,7 @@ impl CommandBlocks {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tracked.is_empty()
-            && self.pending.is_empty()
-            && self.deferred.is_empty()
-            && self.outputs.is_empty()
+        self.tracked.is_empty() && self.outputs.is_empty()
     }
 
     /// Moves the tracked positions of `sections` into a new region (`RegionData::split`).
@@ -441,18 +509,12 @@ impl CommandBlocks {
             self.tracked.remove(&pos);
             result.tracked.insert(pos);
         }
-        let (moving, staying): (Vec<_>, Vec<_>) = std::mem::take(&mut self.deferred)
-            .into_iter()
-            .partition(|(pos, _)| keep(pos[0], pos[2]));
-        self.deferred = staying;
-        result.deferred = moving;
         result
     }
 
     /// Absorbs another region's tracked blocks (`RegionData::merge`).
     pub fn merge(&mut self, other: Self) {
         self.tracked.extend(other.tracked);
-        self.deferred.extend(other.deferred);
     }
 
     /// Picks up command blocks whose neighbours changed (a lever next to an impulse block, a
@@ -504,9 +566,6 @@ impl CommandBlocks {
         self.outputs.clear();
         let mut positions: Vec<[i32; 3]> = self.tracked.iter().copied().collect();
         positions.sort_unstable();
-        self.pending.clear();
-        // Links that waited on a frozen chunk go first, once it ticks again.
-        self.pending.extend(std::mem::take(&mut self.deferred));
         for pos in positions {
             if !ticking(pos[0], pos[2]) {
                 continue;
@@ -523,141 +582,116 @@ impl CommandBlocks {
                 continue;
             };
             let mut state = before.clone();
-            match mode {
-                Mode::Repeat => {
-                    let powered = power(pos) != 0;
-                    state.powered = powered;
-                    if !state.disabled && (powered || state.auto) {
-                        self.execute(source, runner, game_time, pos, props, &mut state);
-                    }
+            state.powered = power(pos) != 0;
+            let rising = state.powered && !before.powered;
+            let triggered = std::mem::take(&mut state.triggered);
+            let condition = condition_met(source, pos, props);
+            // Whether the block's tick runs its command (`CommandBlock.tick`).
+            let runs = match mode {
+                Mode::Repeat if state.powered || state.auto => {
+                    // The condition was marked when the tick was scheduled: one tick ago.
+                    let was_met = if (rising && !state.auto) || triggered || !conditional(props) {
+                        condition
+                    } else {
+                        before.condition_met
+                    };
+                    state.condition_met = condition;
+                    was_met
                 }
-                Mode::Impulse => {
-                    let powered = power(pos) != 0;
-                    let rising = powered && !state.powered;
-                    state.powered = powered;
-                    let triggered = std::mem::take(&mut state.triggered);
-                    if (rising || triggered) && !state.disabled {
-                        self.execute(source, runner, game_time, pos, props, &mut state);
-                    }
+                Mode::Impulse if (rising && !state.auto) || triggered => {
+                    state.condition_met = condition;
+                    condition
                 }
-                // A chain block only runs from its predecessor (`self.pending`).
-                Mode::Chain => {}
+                // A chain block only runs from its predecessor.
+                _ => {
+                    self.keep(source, pos, block, &before, &state, &mut updated);
+                    continue;
+                }
+            };
+            if runs {
+                if state.command.is_empty() {
+                    state.success_count = 0;
+                } else {
+                    let speaker = speaker(source, pos, props);
+                    perform(&mut state, runner, &speaker, game_time, &mut self.outputs);
+                }
+            } else {
+                state.success_count = 0;
             }
-            if state != before
-                && store(source, pos, block, &state)
-                && let Some(entity) = source.block_entity(pos[0], pos[1], pos[2])
-            {
-                updated.push((pos, entity));
+            self.keep(source, pos, block, &before, &state, &mut updated);
+            if runs {
+                self.run_chain(source, power, runner, game_time, pos, props, &mut updated);
             }
         }
-        self.run_chain(source, runner, game_time, ticking, &mut updated);
         updated
     }
 
-    /// Runs the chain blocks woken by a predecessor, in trigger order, up to [`MAX_CHAIN`].
-    fn run_chain(
-        &mut self,
+    fn keep(
+        &self,
         source: &AnvilChunkSource,
-        runner: &mut dyn Runner,
-        game_time: i64,
-        ticking: &dyn Fn(i32, i32) -> bool,
+        pos: [i32; 3],
+        block: &str,
+        before: &State,
+        state: &State,
         updated: &mut Vec<([i32; 3], BlockEntity)>,
     ) {
-        let mut budget = MAX_CHAIN;
-        while let Some((pos, predecessor_ok)) = self.pending.pop_front() {
-            if !ticking(pos[0], pos[2]) {
-                self.deferred.push((pos, predecessor_ok));
-                continue;
-            }
-            if budget == 0 {
-                tracing::warn!(
-                    limit = MAX_CHAIN,
-                    "command block chain cap reached; dropping the rest of this tick"
-                );
-                self.pending.clear();
-                break;
-            }
-            budget -= 1;
-            let Some((block, props)) = block_at(source, pos) else {
-                continue;
-            };
-            if Mode::of_block(block) != Some(Mode::Chain) {
-                continue;
-            }
-            let Some(before) = ensure(source, pos, block) else {
-                continue;
-            };
-            let mut state = before.clone();
-            state.condition_met = predecessor_ok;
-            if !state.disabled && (!conditional(props) || predecessor_ok) {
-                self.execute(source, runner, game_time, pos, props, &mut state);
-            }
-            if state != before
-                && store(source, pos, block, &state)
-                && let Some(entity) = source.block_entity(pos[0], pos[1], pos[2])
-            {
-                updated.push((pos, entity));
-            }
+        if state != before
+            && store(source, pos, block, state)
+            && let Some(entity) = source.block_entity(pos[0], pos[1], pos[2])
+        {
+            updated.push((pos, entity));
         }
     }
 
-    /// Runs one command and applies the vanilla bookkeeping: the `LastExecution` guard, the
-    /// output, the failure latch and waking the chain block in front.
-    fn execute(
+    /// `CommandBlock.executeChain`: the chain blocks in front of `pos`, one after another, at
+    /// most `max_command_sequence_length` of them.
+    #[allow(clippy::too_many_arguments)]
+    fn run_chain(
         &mut self,
         source: &AnvilChunkSource,
+        power: &dyn Fn([i32; 3]) -> u8,
         runner: &mut dyn Runner,
         game_time: i64,
-        pos: [i32; 3],
-        props: &[(&'static str, &'static str)],
-        state: &mut State,
+        mut pos: [i32; 3],
+        mut props: &'static [(&'static str, &'static str)],
+        updated: &mut Vec<([i32; 3], BlockEntity)>,
     ) {
-        if state.command.trim().is_empty() || state.last_execution == game_time {
-            return;
-        }
-        let (success, output) = match runner.run(pos, &state.command) {
-            Ok(output) => (true, output),
-            Err(error) => (false, error),
-        };
-        if state.track_output {
-            state.last_output = Some(super::op_feed::last_output(
-                &output,
-                success,
-                &super::op_feed::clock(),
-            ));
-        }
-        if !output.trim().is_empty() {
-            self.outputs.push((pos, success, output.clone()));
-        }
-        state.success_count = i32::from(success);
-        if state.update_last_execution {
-            state.last_execution = game_time;
-        }
-        if success {
-            state.failure_count = 0;
-        } else if state.mode == Mode::Repeat {
-            state.failure_count += 1;
-            if state.failure_count >= MAX_FAILURES {
-                state.disabled = true;
-                tracing::warn!(
-                    ?pos,
-                    command = %state.command,
-                    limit = MAX_FAILURES,
-                    "repeating command block disabled after repeated failures"
-                );
+        let limit = ferrite_command::limits::max_sequence();
+        for _ in 0..limit {
+            let Some(next) = front(pos, props) else {
+                return;
+            };
+            let Some((block, next_props)) = block_at(source, next) else {
+                return;
+            };
+            if Mode::of_block(block) != Some(Mode::Chain) {
+                return;
             }
+            let Some(before) = ensure(source, next, block) else {
+                return;
+            };
+            (pos, props) = (next, next_props);
+            let mut state = before.clone();
+            state.powered = power(pos) != 0;
+            if state.powered || state.auto {
+                state.condition_met = condition_met(source, pos, props);
+                if state.condition_met {
+                    let speaker = speaker(source, pos, props);
+                    if !perform(&mut state, runner, &speaker, game_time, &mut self.outputs) {
+                        return;
+                    }
+                } else {
+                    state.success_count = 0;
+                }
+            }
+            self.keep(source, pos, block, &before, &state, updated);
         }
-        if let Some(next) = front(pos, props)
-            && block_at(source, next)
-                .is_some_and(|(name, _)| Mode::of_block(name) == Some(Mode::Chain))
-        {
-            self.pending.push_back((next, success));
-        }
+        tracing::warn!("Command Block chain tried to execute more than {limit} steps!");
     }
 
     /// Drains the feedback from this tick's command blocks. The region sends it to operators
     /// when `command_block_output` is enabled, matching vanilla's broadcast to permission level 2.
-    pub fn take_outputs(&mut self) -> Vec<([i32; 3], bool, String)> {
+    pub fn take_outputs(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.outputs)
     }
 }
@@ -698,17 +732,21 @@ mod tests {
 
     #[derive(Default)]
     struct Recorder {
-        fail: bool,
         runs: Vec<(String, [i32; 3])>,
     }
 
     impl Runner for Recorder {
-        fn run(&mut self, pos: [i32; 3], command: &str) -> Result<String, String> {
+        fn run(&mut self, speaker: &Speaker, command: &str) -> Ran {
+            let pos = speaker.origin.map(|axis| axis.floor() as i32);
             self.runs.push((command.to_owned(), pos));
-            if self.fail || command.starts_with("fail") {
-                Err(format!("unknown command '{command}'"))
-            } else {
-                Ok(format!("ran '{command}'"))
+            let failed = command.starts_with("fail");
+            Ran {
+                successes: i32::from(!failed),
+                output: Some(if failed {
+                    (format!("unknown command '{command}'"), false)
+                } else {
+                    (format!("ran '{command}'"), true)
+                }),
             }
         }
     }
@@ -782,7 +820,6 @@ mod tests {
         state.condition_met = true;
         state.powered = true;
         state.track_output = false;
-        state.update_last_execution = false;
         state.last_execution = 41;
         state.last_output = Some(Tag::String("{\"text\":\"hi\"}".into()));
         state.success_count = 1;
@@ -826,7 +863,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(feedback.text.contains("say hi"), "{}", feedback.text);
+        assert!(feedback.0.text.contains("say hi"), "{}", feedback.0.text);
         // A state rewrite keeps the rest of the NBT (for example a custom key).
         let mut state = state;
         state.last_execution = 9;
@@ -934,10 +971,9 @@ mod tests {
         assert_eq!(runner.runs.len(), 1, "it resumes");
     }
 
-    /// A chain block whose chunk is frozen when its predecessor runs waits for the chunk instead
-    /// of losing the link.
+    /// A chain goes on into a chunk that does not tick itself, as in vanilla.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_chain_link_in_a_frozen_chunk_waits_instead_of_being_dropped() {
+    async fn a_chain_runs_on_into_a_frozen_chunk() {
         let source = source().await;
         let head = [1, 70, 0];
         let link = [1, 70, 1];
@@ -950,6 +986,7 @@ mod tests {
         place(&source, link, BLOCKS[1], "south");
         write(&source, link, BLOCKS[1], |state| {
             state.command = "say link".into();
+            state.auto = true;
         });
         let mut blocks = CommandBlocks::default();
         blocks.track(head);
@@ -957,13 +994,8 @@ mod tests {
         let mut runner = Recorder::default();
         // The head's column ticks, the link's does not.
         blocks.tick_in(&source, &power_grid(&power), &mut runner, 1, &|_, z| z == 0);
-        assert_eq!(runner.runs.len(), 1, "only the head ran");
-        blocks.tick_in(&source, &power_grid(&power), &mut runner, 2, &|_, z| z == 1);
-        assert!(
-            runner.runs.iter().any(|(_, pos)| *pos == link),
-            "the link ran once its chunk ticked: {:?}",
-            runner.runs
-        );
+        let ran: Vec<_> = runner.runs.iter().map(|(_, pos)| *pos).collect();
+        assert_eq!(ran, vec![head, link]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1009,7 +1041,8 @@ mod tests {
             state.command = "say a".into()
         });
         write(&source, chain, BLOCKS[1], |state| {
-            state.command = "say b".into()
+            state.command = "say b".into();
+            state.auto = true;
         });
         let mut blocks = CommandBlocks::default();
         blocks.track(impulse);
@@ -1043,7 +1076,8 @@ mod tests {
         });
         ensure(&source2, chain2, BLOCKS[1]);
         write(&source2, chain2, BLOCKS[1], |state| {
-            state.command = "say never".into()
+            state.command = "say never".into();
+            state.auto = true;
         });
         let mut blocks = CommandBlocks::default();
         blocks.track(far);
@@ -1081,7 +1115,7 @@ mod tests {
         blocks.tick(&source, &power_grid(&power), &mut runner, 1);
         assert_eq!(
             blocks.take_outputs(),
-            vec![(pos, true, "ran 'say out'".to_owned())]
+            vec![("@".to_owned(), "ran 'say out'".to_owned())]
         );
         assert!(blocks.take_outputs().is_empty(), "outputs drain once");
     }
@@ -1117,7 +1151,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_chain_loop_stops_at_the_documented_cap() {
+    async fn a_chain_loop_stops_at_the_sequence_limit() {
         let source = source().await;
         load(&source, 1, 0).await;
         let first = [20, 70, 0];
@@ -1134,25 +1168,29 @@ mod tests {
             write(&source, pos, BLOCKS[1], |state| {
                 state.command = "say loop".into();
                 state.update_last_execution = false;
+                state.auto = true;
             });
         }
         let mut blocks = CommandBlocks::default();
-        blocks.track(first);
-        blocks.track(second);
-        // Seed the loop through the public queue by running a predecessor chain trigger.
-        blocks.pending.push_back((first, true));
         let mut runner = Recorder::default();
-        blocks.run_chain(&source, &mut runner, 30, &|_, _| true, &mut Vec::new());
-        assert_eq!(
-            runner.runs.len(),
-            MAX_CHAIN,
-            "the cap bounds one tick's chain"
+        let props = block_at(&source, second).unwrap().1;
+        blocks.run_chain(
+            &source,
+            &|_| 0,
+            &mut runner,
+            30,
+            second,
+            props,
+            &mut Vec::new(),
         );
-        assert!(blocks.pending.is_empty(), "the rest of the loop is dropped");
+        assert_eq!(
+            runner.runs.len() as u64,
+            ferrite_command::limits::max_sequence()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_repeating_block_that_keeps_failing_disables_itself() {
+    async fn a_repeating_block_that_keeps_failing_goes_on() {
         let source = source().await;
         load(&source, 1, 0).await;
         let pos = [30, 70, 0];
@@ -1165,22 +1203,50 @@ mod tests {
         blocks.track(pos);
         let mut runner = Recorder::default();
         let power = HashMap::new();
-        for tick in 1..=MAX_FAILURES as i64 + 5 {
+        for tick in 1..=40 {
             blocks.tick(&source, &power_grid(&power), &mut runner, tick);
         }
-        assert_eq!(
-            runner.runs.len(),
-            MAX_FAILURES as usize,
-            "no further attempt after the latch"
-        );
+        assert_eq!(runner.runs.len(), 40);
         let entity = source.block_entity(30, 70, 0).unwrap();
         let state = State::load(Mode::Repeat, &entity.data);
-        assert!(state.disabled);
-        assert_eq!(state.failure_count, MAX_FAILURES);
+        assert_eq!(state.success_count, 0);
         assert_eq!(
             tracked_output(&state),
             "{text:\"\",color:\"red\",extra:[{text:\"unknown command 'fail always'\"}]}"
         );
+    }
+
+    /// `CommandBlock.tick`: a conditional impulse or repeating block needs the command block
+    /// behind it to have succeeded, and a chain block neither powered nor automatic is passed by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conditions_and_skipped_chain_blocks_follow_vanilla() {
+        let source = source().await;
+        let at = |x: i32| [x, 70, 4];
+        for (x, block, conditional, command) in [
+            (0, BLOCKS[0], false, "fail first"),
+            (1, BLOCKS[0], true, "say conditional"),
+            (4, BLOCKS[0], false, "say head"),
+            (5, BLOCKS[1], false, "say off"),
+            (6, BLOCKS[1], false, "say on"),
+            (7, BLOCKS[1], true, "say too"),
+        ] {
+            source
+                .set_block(x, 70, 4, u32::from(state_of(block, "east", conditional)))
+                .unwrap();
+            write(&source, at(x), block, |state| {
+                state.command = command.into();
+                state.auto = x >= 6;
+            });
+        }
+        let mut blocks = CommandBlocks::default();
+        for x in [0, 1, 4, 5, 6, 7] {
+            blocks.track(at(x));
+        }
+        let mut runner = Recorder::default();
+        let power = HashMap::from([(at(0), 15), (at(1), 15), (at(4), 15)]);
+        blocks.tick(&source, &power_grid(&power), &mut runner, 1);
+        let ran: Vec<_> = runner.runs.iter().map(|(line, _)| line.as_str()).collect();
+        assert_eq!(ran, vec!["fail first", "say head", "say on", "say too"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,9 +6,10 @@
 //! join the caller's action channel, exactly like a command typed by that source.
 
 use super::commands::Source;
+use super::commands_data::SourceKind;
 use ferrite_command::{
-    ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError, NodeBuilder,
-    NodeId, argument, literal,
+    ArgumentType, CommandContext, CommandDispatcher, CommandError, NodeBuilder, NodeId, argument,
+    literal,
 };
 use ferrite_nbt::{Compound, Tag, snbt};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,9 +20,6 @@ use std::sync::Arc;
 pub const LOAD_TAG: &str = "minecraft:load";
 /// The vanilla tag run at the start of every tick.
 pub const TICK_TAG: &str = "minecraft:tick";
-/// Vanilla's guard against a function that calls itself forever.
-const MAX_DEPTH: u32 = 64;
-
 /// One parsed `.mcfunction` file.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Function {
@@ -32,121 +30,176 @@ pub struct Function {
 }
 
 impl Function {
-    /// Parses a function file. A line ending in `\` continues on the next line; lines whose
-    /// first non-space character is `#` are comments.
-    pub fn parse(text: &str) -> Self {
-        let mut lines = Vec::new();
-        let mut macros = false;
-        let mut pending: Option<String> = None;
-        for raw in text.lines() {
-            let raw = raw.strip_suffix('\r').unwrap_or(raw);
-            if pending.is_none() {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
+    /// Parses a function file (`CommandFunction.fromLines`). A line ending in `\` continues on the
+    /// next one; lines that start with `#` are comments. The error names what vanilla rejects.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut function = Self::default();
+        let mut lines = text.lines().enumerate();
+        while let Some((index, line)) = lines.next() {
+            let number = index + 1;
+            let mut line = java_trim(line).to_owned();
+            while line.ends_with('\\') {
+                let Some((_, next)) = lines.next() else {
+                    return Err("Line continuation at end of file".into());
+                };
+                line.pop();
+                line.push_str(java_trim(next));
             }
-            let (piece, continued) = match raw.trim_end().strip_suffix('\\') {
-                Some(piece) => (piece, true),
-                None => (raw, false),
-            };
-            let joined = match pending.take() {
-                Some(mut line) => {
-                    line.push_str(piece);
-                    line
-                }
-                None => piece.to_owned(),
-            };
-            if continued {
-                pending = Some(joined);
-            } else {
-                push_line(&mut lines, &joined, &mut macros);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
+            if line.starts_with('/') {
+                return Err(format!(
+                    "Unknown or invalid command '{line}' on line {number}"
+                ));
+            }
+            if let Some(template) = line.strip_prefix('$') {
+                variables(template)
+                    .map_err(|error| format!("{error} in macro line {number}: '{line}'"))?;
+                function.macros = true;
+            }
+            function.lines.push(line);
         }
-        if let Some(line) = pending {
-            push_line(&mut lines, &line, &mut macros);
-        }
-        Self { lines, macros }
+        Ok(function)
     }
 
-    /// The command lines to run, with macro arguments substituted.
-    fn expand(&self, arguments: Option<&Compound>) -> Result<Vec<String>, CommandError> {
+    /// Whether every line without macro arguments is a command `tree` knows.
+    fn check(&self, tree: &CommandDispatcher<Source>, source: &Source) -> Result<(), CommandError> {
+        for line in self.lines.iter().filter(|line| !line.starts_with('$')) {
+            tree.check(&tree.parse(line, source.clone()))?;
+        }
+        Ok(())
+    }
+
+    /// The command lines to run, with macro arguments put in
+    /// (`CommandFunction.instantiate`).
+    fn instantiate(
+        &self,
+        id: &str,
+        arguments: Option<&Compound>,
+        source: &Source,
+    ) -> Result<Vec<String>, CommandError> {
         if !self.macros {
             return Ok(self.lines.clone());
         }
+        let failed = |key: &'static str, args: Vec<String>| {
+            let reason = super::commands::failure(key, args).to_string();
+            super::commands::failure(
+                "commands.function.instantiationFailure",
+                vec![id.to_owned(), reason],
+            )
+        };
         let Some(arguments) = arguments else {
-            return Err(CommandError::failed(
-                "A macro function needs a compound argument",
+            return Err(failed(
+                "commands.function.error.missing_arguments",
+                vec![id.to_owned()],
             ));
         };
-        self.lines
-            .iter()
-            .map(|line| {
-                if line.starts_with('$') {
-                    substitute(line, arguments).map_err(CommandError::failed)
-                } else {
-                    Ok(line.clone())
-                }
-            })
-            .collect()
-    }
-}
-
-fn push_line(lines: &mut Vec<String>, line: &str, macros: &mut bool) {
-    let line = line.trim();
-    if line.is_empty() || line.starts_with('#') {
-        return;
-    }
-    if line.starts_with('$') {
-        *macros = true;
-    }
-    lines.push(line.to_owned());
-}
-
-/// Replaces every `$(name)` in a macro line with the matching compound value. The leading
-/// `$` itself is removed. Strings are inserted verbatim; numbers and other tags use their
-/// SNBT form.
-pub fn substitute(line: &str, arguments: &Compound) -> Result<String, String> {
-    let text = line.strip_prefix('$').unwrap_or(line);
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("$(") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find(')') else {
-            return Err(format!("Unclosed macro in '{line}'"));
-        };
-        let name = &after[..end];
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(format!("Invalid macro name '$({name})'"));
+        let mut lines = Vec::with_capacity(self.lines.len());
+        for line in &self.lines {
+            let Some(template) = line.strip_prefix('$') else {
+                lines.push(line.clone());
+                continue;
+            };
+            let line = substitute(template, arguments).map_err(|name| {
+                failed(
+                    "commands.function.error.missing_argument",
+                    vec![id.to_owned(), name],
+                )
+            })?;
+            if let Some(tree) = &source.tree
+                && let Err(error) = tree.check(&tree.parse(&line, source.clone()))
+            {
+                return Err(failed(
+                    "commands.function.error.parse",
+                    vec![id.to_owned(), line, error.to_string()],
+                ));
+            }
+            lines.push(line);
         }
-        let Some(value) = arguments.get(name) else {
-            return Err(format!("No argument named '{name}' for macro '$({name})'"));
-        };
-        out.push_str(&argument_text(value));
-        rest = &after[end + 1..];
+        Ok(lines)
     }
-    out.push_str(rest);
+}
+
+/// `String.trim`: everything up to the space character goes, on both ends.
+fn java_trim(line: &str) -> &str {
+    line.trim_matches(|c: char| c <= ' ')
+}
+
+/// The macro variables of a line (`StringTemplate.fromString`), with their places in it.
+fn variables(template: &str) -> Result<Vec<(std::ops::Range<usize>, &str)>, String> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(start) = template[from..].find("$(").map(|at| from + at) {
+        let Some(end) = template[start..].find(')').map(|at| start + at) else {
+            return Err("Unterminated macro variable".into());
+        };
+        let name = &template[start + 2..end];
+        if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(format!("Invalid macro variable name '{name}'"));
+        }
+        found.push((start..end + 1, name));
+        from = end + 1;
+    }
+    if found.is_empty() {
+        return Err("No variables in macro".into());
+    }
+    Ok(found)
+}
+
+/// Puts the compound's values in place of every `$(name)` of a macro line. The error is the name
+/// of a missing argument.
+pub fn substitute(template: &str, arguments: &Compound) -> Result<String, String> {
+    let mut out = String::with_capacity(template.len());
+    let mut from = 0;
+    for (range, name) in variables(template).unwrap_or_default() {
+        let value = arguments.get(name).ok_or_else(|| name.to_owned())?;
+        out.push_str(&template[from..range.start]);
+        out.push_str(&argument_text(value));
+        from = range.end;
+    }
+    out.push_str(&template[from..]);
     Ok(out)
 }
 
+/// `MacroFunction.stringify`: strings as they are, numbers without a type suffix and with at most
+/// 15 decimals.
 fn argument_text(tag: &Tag) -> String {
+    let decimal = |value: f64| {
+        let short = value.to_string();
+        match short.split_once('.') {
+            Some((_, decimals)) if decimals.len() > 15 => format!("{value:.15}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_owned(),
+            _ => short,
+        }
+    };
     match tag {
         Tag::String(text) => text.clone(),
         Tag::Byte(value) => value.to_string(),
         Tag::Short(value) => value.to_string(),
         Tag::Int(value) => value.to_string(),
         Tag::Long(value) => value.to_string(),
-        Tag::Float(value) => value.to_string(),
-        Tag::Double(value) => value.to_string(),
+        Tag::Float(value) => decimal(f64::from(*value)),
+        Tag::Double(value) => decimal(*value),
         other => snbt::format(other),
     }
+}
+
+/// One entry of a tag file: a function, or a `#tag` whose functions join.
+#[derive(Debug, Clone, PartialEq)]
+struct TagEntry {
+    id: String,
+    required: bool,
 }
 
 /// Every function and function tag loaded from one world's `datapacks` folder.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionStore {
     functions: BTreeMap<String, Function>,
+    tag_files: BTreeMap<String, Vec<TagEntry>>,
+    /// The functions of every tag that loaded.
     tags: BTreeMap<String, Vec<String>>,
     /// `data/<ns>/item_modifier/**/*.json`; a file that fails to load keeps its reason.
     item_modifiers:
@@ -160,6 +213,7 @@ pub struct FunctionStore {
 impl FunctionStore {
     /// Loads `<world>/datapacks/*`, later packs overriding earlier ones. A world without a
     /// datapacks folder (or a memory-only world) gives an empty store.
+    #[cfg(test)]
     pub fn load(world: Option<&Path>) -> Self {
         Self::load_with_disabled(world, &BTreeSet::new())
     }
@@ -199,7 +253,74 @@ impl FunctionStore {
         for pack in packs {
             store.load_pack(&pack);
         }
+        store.resolve_tags();
         store
+    }
+
+    /// Drops the functions with a line `source` cannot run, and the tags that needed them.
+    pub fn verify(&mut self, tree: &CommandDispatcher<Source>, source: &Source) {
+        self.functions
+            .retain(|id, function| match function.check(tree, source) {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(%error, function = %id, "Failed to load function");
+                    false
+                }
+            });
+        self.resolve_tags();
+    }
+
+    /// Works out the functions of every tag (`TagLoader.build`). A tag that requires something
+    /// missing does not load at all.
+    fn resolve_tags(&mut self) {
+        fn members(
+            store: &FunctionStore,
+            id: &str,
+            path: &mut Vec<String>,
+            out: &mut Vec<String>,
+        ) -> Result<(), String> {
+            let entries = store.tag_files.get(id).ok_or_else(|| format!("#{id}"))?;
+            if path.iter().any(|seen| seen == id) {
+                return Err(format!("#{id}"));
+            }
+            path.push(id.to_owned());
+            for entry in entries {
+                let found = match entry.id.strip_prefix('#') {
+                    Some(tag) => {
+                        let mut nested = Vec::new();
+                        members(store, tag, path, &mut nested).map(|()| nested)
+                    }
+                    None if store.functions.contains_key(&entry.id) => Ok(vec![entry.id.clone()]),
+                    None => Err(entry.id.clone()),
+                };
+                match found {
+                    Ok(found) => {
+                        for id in found {
+                            if !out.contains(&id) {
+                                out.push(id);
+                            }
+                        }
+                    }
+                    Err(missing) if entry.required => return Err(missing),
+                    Err(_) => {}
+                }
+            }
+            path.pop();
+            Ok(())
+        }
+        let mut tags = BTreeMap::new();
+        for id in self.tag_files.keys() {
+            let mut out = Vec::new();
+            match members(self, id, &mut Vec::new(), &mut out) {
+                Ok(()) => {
+                    tags.insert(id.clone(), out);
+                }
+                Err(missing) => tracing::error!(
+                    "Couldn't load tag {id} as it is missing following references: {missing}"
+                ),
+            }
+        }
+        self.tags = tags;
     }
 
     fn load_pack(&mut self, pack: &Path) {
@@ -222,13 +343,17 @@ impl FunctionStore {
                 continue;
             };
             for (relative, path) in files_in(&namespace.join("function"), "mcfunction") {
-                match std::fs::read_to_string(&path) {
-                    Ok(text) => {
-                        self.functions
-                            .insert(format!("{name}:{relative}"), Function::parse(&text));
+                let id = format!("{name}:{relative}");
+                match std::fs::read_to_string(&path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|text| Function::parse(&text))
+                {
+                    Ok(function) => {
+                        self.functions.insert(id, function);
                     }
                     Err(error) => {
-                        tracing::warn!(%error, path = %path.display(), "reading function failed");
+                        tracing::error!(%error, function = %id, "Failed to load function");
+                        self.functions.remove(&id);
                     }
                 }
             }
@@ -285,19 +410,29 @@ impl FunctionStore {
             .get("replace")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        let tag = self.tags.entry(id.to_owned()).or_default();
+        let tag = self.tag_files.entry(id.to_owned()).or_default();
         if replace {
             tag.clear();
         }
         for value in values {
-            let id = match value {
-                serde_json::Value::String(id) => Some(id.as_str()),
-                serde_json::Value::Object(map) => map.get("id").and_then(serde_json::Value::as_str),
-                _ => None,
+            let (id, required) = match value {
+                serde_json::Value::String(id) => (Some(id.as_str()), true),
+                serde_json::Value::Object(map) => (
+                    map.get("id").and_then(serde_json::Value::as_str),
+                    map.get("required")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(true),
+                ),
+                _ => (None, true),
             };
-            // Nested `#tag` entries are not expanded yet.
-            if let Some(id) = id.filter(|id| !id.starts_with('#')) {
-                tag.push(namespaced(id));
+            if let Some(id) = id {
+                tag.push(TagEntry {
+                    id: match id.strip_prefix('#') {
+                        Some(tag) => format!("#{}", namespaced(tag)),
+                        None => namespaced(id),
+                    },
+                    required,
+                });
             }
         }
     }
@@ -561,19 +696,48 @@ pub fn write_disabled(world: &Path, disabled: &BTreeSet<String>) -> std::io::Res
     std::fs::write(disabled_path(world), text)
 }
 
-/// Reloads the function store from disk, honouring the persisted disabled pack list.
+/// Loads the functions of `world` that `tree` can run, honouring the disabled packs.
+pub fn load_verified(
+    world: Option<&Path>,
+    state: &Arc<std::sync::Mutex<super::commands::GameState>>,
+    tree: &CommandDispatcher<Source>,
+) -> FunctionStore {
+    let disabled = world.map(read_disabled).unwrap_or_default();
+    let mut store = FunctionStore::load_with_disabled(world, &disabled);
+    let (actions, _unused) = tokio::sync::mpsc::unbounded_channel();
+    store.verify(
+        tree,
+        &Source {
+            permission: 2,
+            origin: [0.0; 3],
+            yaw: 0.0,
+            pitch: 0.0,
+            uuid: None,
+            name: None,
+            anchor: ferrite_command::EntityAnchor::Feet,
+            dimension: super::Dimension::Overworld,
+            world: None,
+            dimensions: None,
+            admin: None,
+            state: Arc::clone(state),
+            actions,
+            tree: None,
+            function_depth: 0,
+            silent: true,
+            editor: None,
+        },
+    );
+    store
+}
+
+/// Reloads the function store from disk.
 pub fn reload(
     world: Option<&Path>,
     state: &Arc<std::sync::Mutex<super::commands::GameState>>,
-) -> Result<(), String> {
-    let disabled = world.map(read_disabled).unwrap_or_default();
-    let store = if disabled.is_empty() {
-        FunctionStore::load(world)
-    } else {
-        FunctionStore::load_with_disabled(world, &disabled)
-    };
+    tree: &CommandDispatcher<Source>,
+) {
+    let store = load_verified(world, state, tree);
     state.lock().unwrap().functions = Arc::new(store);
-    Ok(())
 }
 
 fn files_in(dir: &Path, extension: &str) -> Vec<(String, PathBuf)> {
@@ -615,88 +779,142 @@ fn unknown(name: &str) -> CommandError {
     ))
 }
 
-/// Runs a `/function` argument: `ns:name`, `name`, or `#ns:tag`.
+/// What a function told by `return`: whether it succeeded and its value; `None` when it ended
+/// without one.
+pub type Returned = Option<(bool, i32)>;
+
+/// The functions a `/function` argument names: `ns:name`, `name`, or `#ns:tag`.
+fn named(source: &Source, raw: &str) -> Result<Vec<(String, Function)>, CommandError> {
+    let store = Arc::clone(&source.state.lock().unwrap().functions);
+    let Some(tag) = raw.strip_prefix('#') else {
+        let id = namespaced(raw);
+        let function = store.get(&id).cloned().ok_or_else(|| unknown(&id))?;
+        return Ok(vec![(id, function)]);
+    };
+    let ids = store.tag(&namespaced(tag)).unwrap_or_default();
+    Ok(ids
+        .iter()
+        .filter_map(|id| Some((id.clone(), store.get(id)?.clone())))
+        .collect())
+}
+
+/// The source the lines of a function run as (`FunctionCommand.modifySenderForExecution`).
+fn function_source(source: &Source) -> Source {
+    let mut inner = source.clone();
+    inner.permission = inner.permission.min(2);
+    inner.silent = true;
+    inner.function_depth = source.function_depth + 1;
+    inner
+}
+
+/// `/function`: says which functions run, runs them, and passes on what they return.
 pub fn run_command(
     source: &Source,
     raw: &str,
     arguments: Option<&Compound>,
 ) -> Result<i32, CommandError> {
-    let depth = source.function_depth + 1;
-    if let Some(tag) = raw.strip_prefix('#') {
-        let name = namespaced(tag);
-        let functions = {
-            let state = source.state.lock().unwrap();
-            state.functions.tag(&name).map(<[String]>::to_vec)
-        };
-        let Some(functions) = functions else {
-            return Err(unknown(&format!("#{name}")));
-        };
-        let mut result = 0;
-        for function in functions {
-            result = run(source, &function, arguments, depth)?;
+    let as_return = ferrite_command::dispatcher::is_captured();
+    let functions = named(source, raw)?;
+    let say = |key: &'static str, args: Vec<String>| {
+        super::commands::send(
+            source,
+            super::commands::Action::Feedback(super::commands::Feedback::new(key, args)),
+        )
+    };
+    match functions.as_slice() {
+        [] => {
+            return Err(super::commands::failure(
+                "commands.function.scheduled.no_functions",
+                vec![namespaced(raw.trim_start_matches('#'))],
+            ));
         }
-        return Ok(result);
+        [(id, _)] => say("commands.function.scheduled.single", vec![id.clone()])?,
+        many => {
+            let ids: Vec<_> = many.iter().map(|(id, _)| id.as_str()).collect();
+            say("commands.function.scheduled.multiple", vec![ids.join(", ")])?
+        }
+    };
+    let single = functions.len() == 1;
+    let inner = function_source(source);
+    let mut outcome: Returned = None;
+    for (id, function) in functions {
+        let lines = function.instantiate(&id, arguments, &inner)?;
+        let Some((success, value)) = run_lines(&inner, &lines)? else {
+            continue;
+        };
+        say(
+            "commands.function.result",
+            vec![id.clone(), value.to_string()],
+        )?;
+        outcome = Some(match outcome {
+            None if single || as_return => (success, value),
+            None => (true, value),
+            Some((_, sum)) => (true, sum.wrapping_add(value)),
+        });
+        if as_return {
+            break;
+        }
     }
-    run(source, &namespaced(raw), arguments, depth)
+    ferrite_command::dispatcher::report_outcome(outcome);
+    Ok(outcome.map_or(0, |(_, value)| value))
 }
 
-/// Runs one function by id. `return` stops the function and becomes its result.
-pub fn run(
-    source: &Source,
-    name: &str,
-    arguments: Option<&Compound>,
-    depth: u32,
-) -> Result<i32, CommandError> {
-    if depth > MAX_DEPTH {
-        return Err(CommandError::failed(format!(
-            "Function call depth exceeded {MAX_DEPTH}"
-        )));
+/// `execute if function`: the value the first function to return one gives, 0 when none does.
+/// `None` when the tag names no function at all.
+pub fn condition(source: &Source, raw: &str) -> Result<Option<i32>, CommandError> {
+    let functions = named(source, raw)?;
+    if functions.is_empty() {
+        return Ok(None);
     }
-    let function = {
-        let state = source.state.lock().unwrap();
-        state.functions.get(name).cloned()
-    };
-    let Some(function) = function else {
-        return Err(unknown(name));
-    };
-    let lines = function.expand(arguments)?;
-    let tree = source
+    let inner = function_source(source);
+    for (id, function) in functions {
+        let lines = function.instantiate(&id, None, &inner)?;
+        if let Some((_, value)) = run_lines(&inner, &lines)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(Some(0))
+}
+
+/// Runs a scheduled, `load` or `tick` function or `#tag`, as `ServerFunctionManager.execute` does.
+pub fn run_unattended(source: &Source, raw: &str) {
+    let inner = function_source(source);
+    for (id, function) in named(source, raw).unwrap_or_default() {
+        if let Ok(lines) = function.instantiate(&id, None, &inner)
+            && let Err(error) = run_lines(&inner, &lines)
+        {
+            tracing::warn!(%error, function = %id, "Failed to execute function");
+        }
+    }
+}
+
+/// Runs the lines of a function until one returns. A line that fails says nothing.
+fn run_lines(inner: &Source, lines: &[String]) -> Result<Returned, CommandError> {
+    let tree = inner
         .tree
         .as_ref()
         .ok_or_else(|| CommandError::failed("functions need a running command dispatcher"))?;
-    let mut nested = source.clone();
-    nested.function_depth = depth;
-    let _frame = Frame::enter();
-    let mut result = 0;
-    for line in lines {
-        result = match tree.execute(line.trim_start(), nested.clone()) {
-            Ok(value) => value,
-            // Vanilla tells the source why a line failed and carries on with the next one.
-            Err(CommandError::Failed(message)) => {
-                super::commands::send(
-                    source,
-                    super::commands::Action::Feedback(super::commands::Feedback {
-                        key: "commands.function.line_failed",
-                        args: vec![line.trim_start().to_owned(), message.clone()],
-                        text: message,
-                    }),
-                )?;
-                0
+    // Vanilla queues the calls of a function; here they nest, so a deep recursion needs stack.
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        let _frame = Frame::enter();
+        for line in lines {
+            let _ = tree.execute(line, inner.clone());
+            if let Some(returned) = Frame::returned() {
+                return Ok(Some(returned));
             }
-            Err(error) => return Err(error),
-        };
-        if let Some(returned) = Frame::returned() {
-            return Ok(returned);
+            if ferrite_command::dispatcher::is_exhausted() {
+                break;
+            }
         }
-    }
-    Ok(result)
+        Ok(None)
+    })
 }
 
 thread_local! {
     /// One slot per function currently running on this thread: `Some` once a `return` ran in
     /// it. Functions run synchronously inside `tree.execute`, so a `return` reached through
     /// `execute ... run return` still finds the frame of the function that contains it.
-    static FRAMES: std::cell::RefCell<Vec<Option<i32>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FRAMES: std::cell::RefCell<Vec<Returned>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A running function's return slot; popped when the function ends, however it ends.
@@ -708,21 +926,18 @@ impl Frame {
         Self
     }
 
-    /// The value the innermost function returned, if it has.
-    fn returned() -> Option<i32> {
+    /// What the innermost function returned, if it has.
+    fn returned() -> Returned {
         FRAMES.with(|frames| frames.borrow().last().copied().flatten())
     }
 
-    /// Records the innermost function's return value (the first `return` wins); `false` when
-    /// no function is running.
-    fn set_return(value: i32) -> bool {
-        FRAMES.with(|frames| match frames.borrow_mut().last_mut() {
-            Some(slot) => {
-                slot.get_or_insert(value);
-                true
+    /// Records the innermost function's return value; the first `return` wins.
+    fn set_return(success: bool, value: i32) {
+        FRAMES.with(|frames| {
+            if let Some(slot) = frames.borrow_mut().last_mut() {
+                slot.get_or_insert((success, value));
             }
-            None => false,
-        })
+        });
     }
 }
 
@@ -750,13 +965,12 @@ fn trace_into(source: &Source, raw: &str, dir: &Path) -> Result<(usize, String),
     let Some(function) = function else {
         return Err(unknown(&name));
     };
-    let lines = function.expand(None)?;
+    let nested = function_source(source);
+    let lines = function.instantiate(&name, None, &nested)?;
     let tree = source
         .tree
         .as_ref()
         .ok_or_else(|| CommandError::failed("functions need a running command dispatcher"))?;
-    let mut nested = source.clone();
-    nested.function_depth = source.function_depth + 1;
     let mut report = format!("# Tracing function {name}\n");
     let mut count = 0;
     for line in lines {
@@ -823,11 +1037,11 @@ fn function_builder() -> NodeBuilder<Source> {
                     for (name, kind, ty) in [
                         (
                             "storage",
-                            WithSource::Storage,
+                            SourceKind::Storage,
                             ArgumentType::ResourceLocation,
                         ),
-                        ("entity", WithSource::Entity, ArgumentType::entity()),
-                        ("block", WithSource::Block, ArgumentType::BlockPos),
+                        ("entity", SourceKind::Entity, ArgumentType::entity()),
+                        ("block", SourceKind::Block, ArgumentType::BlockPos),
                     ] {
                         with = with.then(
                             literal::<Source>(name).then(
@@ -848,88 +1062,50 @@ fn function_builder() -> NodeBuilder<Source> {
         )
 }
 
-#[derive(Clone, Copy)]
-enum WithSource {
-    Storage,
-    Entity,
-    Block,
-}
-
-/// `function <name> with storage|entity|block <source> <path>`: the compound at the path is
-/// the macro argument set. Only players have entity data here (see COMMANDS-STATUS.md).
-fn execute_with_data(ctx: &CommandContext<Source>, kind: WithSource) -> Result<i32, CommandError> {
-    let path = super::nbt_path::NbtPath::parse(ctx.string("path").unwrap_or(""))
-        .map_err(CommandError::failed)?;
-    let source = ctx.source();
-    let root: Option<Tag> = match kind {
-        WithSource::Storage => {
-            let raw = ctx.string("source").unwrap_or_default();
-            let id = if raw.contains(':') {
-                raw.to_owned()
-            } else {
-                format!("minecraft:{raw}")
-            };
-            source.state.lock().unwrap().storage.get(&id).cloned()
-        }
-        WithSource::Entity => {
-            let Some(ArgumentValue::Entity(target)) = ctx.argument("source") else {
-                return Err(CommandError::failed("Missing entity source"));
-            };
-            let state = source.state.lock().unwrap();
-            let found = super::commands_exec::resolve(&state, target, source.uuid, source.origin)
-                .map_err(|error| CommandError::failed(error.to_string()))?;
-            let first = found
-                .first()
-                .ok_or_else(|| CommandError::failed("No entity was found"))?;
-            state
-                .players
-                .iter()
-                .find(|player| player.uuid == first.uuid)
-                .map(super::commands_data::player_tag)
-                .or_else(|| {
-                    let index = state.entities.lock().unwrap();
-                    index
-                        .visible_nbt_of(first.uuid)
-                        .or_else(|| {
-                            index
-                                .get(first.uuid)
-                                .map(super::commands_data::fallback_entity_nbt)
-                        })
-                        .map(Tag::Compound)
-                })
-        }
-        WithSource::Block => {
-            let Some(ArgumentValue::BlockPos(coords)) = ctx.argument("source") else {
-                return Err(CommandError::failed("Missing block position"));
-            };
-            let at = coords.resolve(source.origin, source.yaw, source.pitch);
-            let pos = [
-                at[0].floor() as i32,
-                at[1].floor() as i32,
-                at[2].floor() as i32,
-            ];
-            source
-                .world
-                .as_ref()
-                .and_then(|world| world.block_entity(pos[0], pos[1], pos[2]))
-                .map(|entity| Tag::Compound(entity.data))
+/// `function <name> with storage|entity|block <source> [<path>]`: the compound at the path is
+/// the macro argument set.
+fn execute_with_data(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<i32, CommandError> {
+    let root = super::commands_data::read_whole(ctx, kind)?;
+    let value = match ctx.string("path") {
+        None => root,
+        Some(path) => {
+            let path = super::nbt_path::NbtPath::parse(path).map_err(CommandError::failed)?;
+            let mut values = path.get_all(&root).map_err(CommandError::failed)?;
+            if values.len() > 1 {
+                return Err(super::commands::failure(
+                    "commands.data.get.multiple",
+                    vec![],
+                ));
+            }
+            values.pop().unwrap_or(Tag::Compound(Compound::new()))
         }
     };
-    let root = root.ok_or_else(|| CommandError::failed("That target has no data"))?;
-    let mut values = path.get_all(&root).map_err(CommandError::failed)?;
-    if values.len() > 1 {
-        return Err(CommandError::failed(super::feedback::render(
-            "commands.data.get.multiple",
-            &[],
-        )));
-    }
-    let value = values.pop();
-    // `commands.function.error.missing_argument`-style failures: the path must hold a compound.
     match value {
-        Some(Tag::Compound(compound)) => run_command(source, name_arg(ctx)?, Some(&compound)),
-        _ => Err(CommandError::failed(
-            "Function arguments must be a compound tag",
+        Tag::Compound(compound) => run_command(ctx.source(), name_arg(ctx)?, Some(&compound)),
+        other => Err(super::commands::failure(
+            "commands.function.error.argument_not_compound",
+            vec![tag_type(&other).to_owned()],
         )),
+    }
+}
+
+/// `TagType.getName`.
+fn tag_type(tag: &Tag) -> &'static str {
+    match tag {
+        Tag::Byte(_) => "BYTE",
+        Tag::Short(_) => "SHORT",
+        Tag::Int(_) => "INT",
+        Tag::Long(_) => "LONG",
+        Tag::Float(_) => "FLOAT",
+        Tag::Double(_) => "DOUBLE",
+        Tag::String(_) => "STRING",
+        Tag::List(_) => "LIST",
+        Tag::Compound(_) => "COMPOUND",
+        Tag::ByteArray(_) => "BYTE[]",
+        Tag::IntArray(_) => "INT[]",
+        Tag::LongArray(_) => "LONG[]",
+        #[allow(unreachable_patterns)]
+        _ => "END",
     }
 }
 
@@ -960,42 +1136,29 @@ fn return_builder(root: NodeId) -> NodeBuilder<Source> {
         .requires(|source| source.permission >= 2)
         .restricted(true)
         .then(
-            argument::<Source>("value", ArgumentType::integer()).executes(|ctx| {
-                let value = ctx.integer("value").unwrap_or(0);
-                return_value(value, value)
-            }),
+            argument::<Source>("value", ArgumentType::integer())
+                .executes(|ctx| Ok(end_function(true, ctx.integer("value").unwrap_or(0)))),
         )
-        .then(literal("fail").executes(|_| return_value(0, 0)))
+        .then(literal("fail").executes(|_| Ok(end_function(false, 0))))
         // Vanilla's `return run`: a root redirect whose modifier captures the result of the
         // command parsed after it, so a bad command fails at parse time like any other.
         .then(
             literal::<Source>("run")
                 .redirect(root)
-                .captures(|_, outcome| match outcome {
-                    Ok(result) => return_value(result, result),
+                .captures(|_, outcome| {
                     // A command that fails at run time makes the function return fail.
-                    Err(_) => return_value(0, 0),
+                    Frame::set_return(outcome.is_ok(), *outcome.as_ref().unwrap_or(&0));
+                    Ok(outcome.unwrap_or(0))
                 }),
         )
 }
 
-/// Ends the running function with `returned`; halts any remaining fork branches in the command.
-fn return_value(returned: i32, result: i32) -> Result<i32, CommandError> {
-    if Frame::set_return(returned) {
-        ferrite_command::dispatcher::halt_command(returned);
-        Ok(result)
-    } else {
-        not_in_function_error()
-    }
-}
-
-/// Not a vanilla message: `lang_en_us.json` has no key for `/return` outside a function, and
-/// whether vanilla 26.3 accepts it there is unverified (see docs/COMMANDS-STATUS.md).
-fn not_in_function_error() -> Result<i32, CommandError> {
-    Err(CommandError::failed(super::feedback::render(
-        "ferrite.function.return.not_in_function",
-        &[],
-    )))
+/// `return`: ends the running function, if there is one, and the command's remaining sources.
+fn end_function(success: bool, value: i32) -> i32 {
+    Frame::set_return(success, value);
+    ferrite_command::dispatcher::halt_command(value);
+    ferrite_command::dispatcher::report_outcome(Some((success, value)));
+    value
 }
 
 #[cfg(test)]
@@ -1028,6 +1191,8 @@ mod tests {
                 actions,
                 tree: Some(Arc::clone(tree)),
                 function_depth: 0,
+                silent: false,
+                editor: None,
             },
             received,
         )
@@ -1038,7 +1203,7 @@ mod tests {
         for (name, text) in functions {
             store
                 .functions
-                .insert((*name).to_owned(), Function::parse(text));
+                .insert((*name).to_owned(), Function::parse(text).unwrap());
         }
         store
     }
@@ -1053,12 +1218,22 @@ mod tests {
     #[test]
     fn parser_skips_comments_and_blank_lines_and_joins_continuations() {
         let function =
-            Function::parse("# a comment\n\n  # indented comment\nsay one \\\n two\nsay three\n");
+            Function::parse("# a comment\n\n  # indented comment\nsay one \\\n two\nsay three\n")
+                .unwrap();
         assert_eq!(
             function.lines,
-            vec!["say one  two".to_owned(), "say three".to_owned()]
+            vec!["say one two".to_owned(), "say three".to_owned()]
         );
         assert!(!function.macros);
+        for bad in [
+            "say one \\",
+            "/say one",
+            "$say one",
+            "$say $(a-b)",
+            "$say $(a",
+        ] {
+            assert!(Function::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1177,29 +1352,53 @@ mod tests {
             r#"{"values":["demo:nested/greet",{"id":"demo:other","required":false}]}"#,
         )
         .unwrap();
+        for (name, text) in [
+            ("outer", r##"{"values":["#tick"]}"##),
+            ("broken", r#"{"values":["demo:nested/greet","demo:other"]}"#),
+        ] {
+            std::fs::write(
+                data.join(format!("minecraft/tags/function/{name}.json")),
+                text,
+            )
+            .unwrap();
+        }
         let store = FunctionStore::load(Some(dir.path()));
+        assert!(store.tag("minecraft:broken").is_none());
         let greet = store.get("demo:nested/greet").expect("loaded function");
         assert_eq!(greet.lines, vec!["$say hi $(name)".to_owned()]);
         assert!(greet.macros);
         assert_eq!(
             store.tag("minecraft:tick").unwrap().to_vec(),
-            vec!["demo:nested/greet".to_owned(), "demo:other".to_owned()]
+            vec!["demo:nested/greet".to_owned()],
+            "a missing function that is not required is left out"
+        );
+        assert_eq!(
+            store.tag("minecraft:outer").unwrap().to_vec(),
+            vec!["demo:nested/greet".to_owned()]
         );
     }
 
     #[test]
     fn macros_substitute_compound_arguments() {
-        let function = Function::parse("$say $(name) has $(count)\n");
-        let arguments = compound("{name:\"Steve\",count:3}");
-        assert_eq!(
-            function.expand(Some(&arguments)).unwrap(),
-            vec!["say Steve has 3".to_owned()]
-        );
-        assert!(function.expand(None).is_err());
-        assert!(
+        let tree = Arc::new(crate::game::commands::dispatcher());
+        let (source, _received) = source(&tree, FunctionStore::default());
+        let function = Function::parse("$say $(name) has $(count) $(part)$(half)\n").unwrap();
+        let run = |arguments: Option<&str>| {
             function
-                .expand(Some(&compound("{name:\"Steve\"}")))
-                .is_err()
+                .instantiate("a:b", arguments.map(compound).as_ref(), &source)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(
+            run(Some("{name:\"Steve\",count:3b,part:0.1f,half:2.50d}")).unwrap(),
+            vec!["say Steve has 3 0.1000000014901162.5".to_owned()]
+        );
+        assert_eq!(
+            run(None).unwrap_err(),
+            "Failed to instantiate function a:b: Missing arguments to function a:b"
+        );
+        assert_eq!(
+            run(Some("{name:\"Steve\"}")).unwrap_err(),
+            "Failed to instantiate function a:b: Missing argument count to function a:b"
         );
     }
 
@@ -1223,20 +1422,17 @@ mod tests {
         let (source, mut received) = source(&tree, functions);
         tree.execute("function test:greet {who:\"Alex\"}", source.clone())
             .unwrap();
-        let actions: Vec<Action> = std::iter::from_fn(|| received.try_recv().ok()).collect();
+        let said = broadcasts(&mut received);
         assert!(
-            matches!(
-                actions.as_slice(),
-                [Action::Broadcast(feedback)] if feedback.text.contains("hello Alex")
-            ),
-            "{actions:?}"
+            matches!(said.as_slice(), [text] if text.contains("hello Alex")),
+            "{said:?}"
         );
         let result = tree.execute("function test:stop", source).unwrap();
         assert_eq!(result, 7);
-        let actions: Vec<Action> = std::iter::from_fn(|| received.try_recv().ok()).collect();
-        assert_eq!(actions.len(), 1, "{actions:?}");
+        let said = broadcasts(&mut received);
         assert!(
-            matches!(&actions[0], Action::Broadcast(feedback) if feedback.text.contains("before"))
+            matches!(said.as_slice(), [text] if text.contains("before")),
+            "{said:?}"
         );
     }
 
@@ -1298,7 +1494,7 @@ mod tests {
 
     fn broadcasts(received: &mut tokio::sync::mpsc::UnboundedReceiver<Action>) -> Vec<String> {
         std::iter::from_fn(|| received.try_recv().ok())
-            .filter_map(|action| match action {
+            .filter_map(|action| match action.heard().0 {
                 Action::Broadcast(feedback) => Some(feedback.text),
                 _ => None,
             })
@@ -1439,35 +1635,132 @@ mod tests {
     }
 
     #[test]
-    fn return_outside_a_function_still_fails() {
+    fn return_outside_a_function_gives_its_value() {
         let tree = Arc::new(crate::game::commands::dispatcher());
         let (source, _received) = source(&tree, FunctionStore::default());
-        assert!(tree.execute("return 1", source.clone()).is_err());
-        assert!(tree.execute("return fail", source).is_err());
+        assert_eq!(tree.execute("return 4", source.clone()).unwrap(), 4);
+        assert_eq!(tree.execute("return fail", source).unwrap(), 0);
     }
 
     #[test]
-    fn a_failing_command_is_reported_and_the_function_carries_on() {
-        // The second merge changes nothing, which fails; vanilla reports it and runs the rest.
+    fn a_function_says_only_that_it_runs_and_what_it_returned() {
+        // The second merge changes nothing and fails; vanilla says nothing and runs the rest.
         let functions = store(&[(
             "test:carry",
-            "data merge storage t {a:1}\ndata merge storage t {a:1}\nsay after",
+            "data merge storage t {a:1}\ndata merge storage t {a:1}\nsay after\nreturn 3",
         )]);
         let tree = Arc::new(crate::game::commands::dispatcher());
         let (source, mut received) = source(&tree, functions);
         tree.execute("function test:carry", source).unwrap();
         let actions: Vec<Action> = std::iter::from_fn(|| received.try_recv().ok()).collect();
-        assert!(
-            actions.iter().any(
-                |action| matches!(action, Action::Feedback(f) if f.text.contains("Nothing changed"))
-            ),
-            "the failure is reported to the source: {actions:?}"
+        let texts: Vec<&str> = actions
+            .iter()
+            .map(|action| match action {
+                Action::Feedback(feedback) => feedback.text.as_str(),
+                Action::Quiet(quiet) => match &**quiet {
+                    Action::Broadcast(said) => said.text.as_str(),
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts[0], "Running function test:carry");
+        assert!(texts[1].contains("after"));
+        assert_eq!(texts[2], "Function test:carry returned 3");
+    }
+
+    #[test]
+    fn stores_hear_what_a_function_returned() {
+        let mut functions = store(&[
+            ("test:none", "say a"),
+            ("test:five", "return 5"),
+            ("test:six", "return 6"),
+            ("test:fail", "return fail"),
+            ("test:nested", "return run function test:five"),
+            ("test:lost", "return run function test:none"),
+            ("test:op", "op Alex"),
+        ]);
+        for (tag, ids) in [
+            ("test:both", vec!["test:none", "test:five", "test:six"]),
+            ("test:empty", vec![]),
+        ] {
+            functions
+                .tags
+                .insert(tag.to_owned(), ids.into_iter().map(str::to_owned).collect());
+        }
+        let tree = Arc::new(crate::game::commands::dispatcher());
+        let (source, _received) = source(&tree, functions);
+        let stored = |command: &str, kind: &str| {
+            set_points(&source, 77);
+            let line = format!("execute store {kind} score Alice points run {command}");
+            let answer = tree.execute(&line, source.clone());
+            let state = source.state.lock().unwrap();
+            let score = state.scores.get(&("Alice".to_owned(), "points".to_owned()));
+            (score.copied().unwrap(), answer.is_ok())
+        };
+        for (command, result, success) in [
+            ("function test:none", 77, 77),
+            ("function test:five", 5, 1),
+            ("function test:fail", 0, 0),
+            ("function test:nested", 5, 1),
+            ("function test:lost", 0, 0),
+            ("function #test:both", 11, 1),
+            ("return 9", 9, 1),
+            ("return fail", 0, 0),
+        ] {
+            assert_eq!(stored(command, "result"), (result, true), "{command}");
+            assert_eq!(stored(command, "success"), (success, true), "{command}");
+        }
+        for command in ["function test:missing", "function #test:empty"] {
+            assert_eq!(stored(command, "result"), (0, false), "{command}");
+        }
+        // `if function` sees the first value that is returned, and 0 when none is.
+        for (condition, passes) in [
+            ("if function #test:both", true),
+            ("if function test:none", false),
+            ("unless function test:none", true),
+            ("unless function test:fail", true),
+            ("if function #test:empty", false),
+            ("unless function #test:empty", false),
+        ] {
+            let line = format!("{condition} run return 3");
+            let ran = tree.execute(&format!("execute {line}"), source.clone());
+            assert_eq!(ran.unwrap_or(0) != 0, passes, "{condition}");
+        }
+    }
+
+    #[test]
+    fn functions_with_a_line_that_does_not_parse_are_dropped() {
+        let mut functions = store(&[
+            ("test:good", "say a\n$say $(b)"),
+            ("test:bad", "say a\nnosuchcommand"),
+            ("test:op", "op Alex"),
+        ]);
+        let tree = Arc::new(crate::game::commands::dispatcher());
+        let (mut source, _received) = source(&tree, FunctionStore::default());
+        source.permission = 2;
+        functions.verify(&tree, &source);
+        assert_eq!(
+            functions.function_names().collect::<Vec<_>>(),
+            vec!["test:good"]
         );
-        assert!(
-            actions
-                .iter()
-                .any(|action| matches!(action, Action::Broadcast(f) if f.text.contains("after"))),
-            "the line after the failure still runs: {actions:?}"
+    }
+
+    #[test]
+    fn a_function_can_call_itself_thousands_of_times() {
+        let functions = store(&[(
+            "test:loop",
+            "scoreboard players add Alice points 1\nexecute unless score Alice points matches 5000.. run function test:loop",
+        )]);
+        let tree = Arc::new(crate::game::commands::dispatcher());
+        let (source, _received) = source(&tree, functions);
+        set_points(&source, 0);
+        tree.execute("function test:loop", source.clone()).unwrap();
+        let state = source.state.lock().unwrap();
+        assert_eq!(
+            state.scores[&("Alice".to_owned(), "points".to_owned())],
+            5000
         );
     }
 
@@ -1516,14 +1809,11 @@ mod tests {
                 target: None,
             });
         }
-        assert_eq!(
-            tree.execute(
-                &format!("function test:macro_mob with entity {mob_uuid}"),
-                source,
-            )
-            .unwrap(),
-            1
-        );
+        tree.execute(
+            &format!("function test:macro_mob with entity {mob_uuid}"),
+            source,
+        )
+        .unwrap();
         let said = broadcasts(&mut received);
         assert_eq!(said.len(), 1);
         assert!(said[0].contains("Moo"), "{said:?}");

@@ -167,11 +167,10 @@ fn condition_function(ctx: &CommandContext<Source>, unless: bool) -> Result<Pass
     let name = ctx
         .string("name")
         .ok_or_else(|| CommandError::failed("Missing function name"))?;
-    let result = super::functions::run_command(ctx.source(), name, None);
-    match result {
-        Ok(value) => passed(ctx, unless, value != 0),
-        Err(CommandError::Failed(_)) => passed(ctx, unless, false),
-        Err(other) => Err(other),
+    // No function at all passes neither `if` nor `unless`.
+    match super::functions::condition(ctx.source(), name)? {
+        Some(result) => passed(ctx, unless, result != 0),
+        None => Err(CommandError::failed(super::commands_exec::TEST_FAILED)),
     }
 }
 
@@ -632,14 +631,24 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
 pub(super) fn store_bossbar(execute: NodeId, success: bool) -> NodeBuilder<Source> {
     let leaf = move |name: &'static str, max: bool| {
         literal::<Source>(name)
-            .redirect_with(execute, |ctx| Ok(ctx.source().clone()))
-            .stores(move |ctx, result| {
-                let value = if success {
-                    i32::from(result != 0)
-                } else {
-                    result
-                };
-                write_bossbar(ctx, max, value)
+            .redirect_with(execute, |ctx| {
+                let id = normalized(ctx.string("id").unwrap_or_default());
+                let state = ctx.source().state.lock().unwrap();
+                if !state.bossbars.contains_key(&id) {
+                    return Err(super::commands::failure(
+                        "commands.bossbar.unknown",
+                        vec![id],
+                    ));
+                }
+                drop(state);
+                Ok(ctx.source().clone())
+            })
+            .stores(move |ctx, succeeded, result| {
+                write_bossbar(
+                    ctx,
+                    max,
+                    super::commands_exec::stored(success, succeeded, result),
+                )
             })
     };
     literal::<Source>("bossbar").then(
@@ -712,6 +721,8 @@ mod tests {
             admin: None,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
             state,
             actions: tx,
         }
@@ -867,7 +878,7 @@ mod tests {
         }
         // `slots` asks whether the entity has the slot: every living entity answers to the eight
         // equipment slots.
-        for (command, expected) in [
+        for (n, (command, expected)) in [
             ("execute if slots entity @e[tag=pig] armor.body", 1),
             ("execute if slots entity @e[tag=pig] armor.head", 1),
             ("execute if slots entity @e[tag=pig] weapon.*", 1),
@@ -875,18 +886,23 @@ mod tests {
             ("execute if slots entity @e[tag=pig] contents", 0),
             ("execute if slots entity @e[tag=horse] armor.body", 1),
             ("execute if slots entity @e[tag=pig] mob.inventory.0", 0),
-        ] {
-            let key = 30 + expected as usize + command.len();
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
-                run(&format!("{command} run data merge storage t {{a:1}}"), key).unwrap(),
+                run(
+                    &format!("{command} run data merge storage t {{a:1}}"),
+                    30 + n
+                )
+                .unwrap(),
                 expected,
                 "{command}"
             );
         }
-        // A player's inventory is not published.
+        // Nothing is known of this player's inventory.
         let error = run("execute if items entity @s weapon.mainhand *", 21).unwrap_err();
-        assert!(error.to_string().contains("player's inventory"), "{error}");
-        assert!(error.to_string().contains("was not read"), "{error}");
+        assert_eq!(error.to_string(), "Test failed");
     }
 
     #[test]
@@ -1011,7 +1027,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("Expected '}'"), "{error}");
-        // After the command the reading is dropped; a later execution path answers an error.
+        // After the command the reading is dropped; only what the region published is left.
         source
             .state
             .lock()
@@ -1026,28 +1042,19 @@ mod tests {
                 source.clone(),
             )
             .unwrap_err();
-        assert!(error.to_string().contains("was not read"), "{error}");
+        assert_eq!(error.to_string(), "Test failed");
     }
 
     #[test]
-    fn function_condition_passes_on_a_nonzero_result() {
+    fn an_unknown_function_passes_no_condition() {
         let tree = super::super::commands::dispatcher();
         let source = source();
-        // An unknown function never passes.
-        assert_eq!(
-            tree.execute(
-                "execute if function pack:nope run data merge storage t {bad:1}",
-                source.clone()
-            )
-            .unwrap(),
-            0
-        );
-        tree.execute(
-            "execute unless function pack:nope run data merge storage t {ok:1}",
-            source.clone(),
-        )
-        .unwrap();
-        assert_eq!(storage(&source, "minecraft:t"), "{ok:1}");
+        for condition in ["if", "unless"] {
+            let line =
+                format!("execute {condition} function a:b run data merge storage t {{bad:1}}");
+            assert_eq!(tree.execute(&line, source.clone()).unwrap(), 0);
+        }
+        assert!(source.state.lock().unwrap().storage.is_empty());
     }
 
     #[test]

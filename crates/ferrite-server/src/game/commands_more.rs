@@ -2536,16 +2536,16 @@ fn run_test_instance(
                 super::structure_template::Rotation::None,
                 super::structure_template::Mirror::None,
             );
-            let _ = send(
+            let _ = super::commands_world::dispatch(
                 source,
-                Action::World(super::commands_world::WorldCommand::Template {
+                super::commands_world::WorldCommand::Template {
                     pos: abs_coords(origin),
                     name: structure.to_owned(),
                     blocks: std::sync::Arc::new(blocks),
                     entities: std::sync::Arc::new(entities),
                     spawns: std::sync::Arc::new(spawns),
                     strict: false,
-                }),
+                },
             );
             source
                 .state
@@ -2882,16 +2882,16 @@ fn test_reset_targeted(ctx: &CommandContext<Source>) -> Result<i32, CommandError
             super::structure_template::Rotation::None,
             super::structure_template::Mirror::None,
         );
-        let _ = send(
+        let _ = super::commands_world::dispatch(
             ctx.source(),
-            Action::World(super::commands_world::WorldCommand::Template {
+            super::commands_world::WorldCommand::Template {
                 pos: abs_coords(nearest.origin),
                 name: structure.clone(),
                 blocks: std::sync::Arc::new(blocks),
                 entities: std::sync::Arc::new(entities),
                 spawns: std::sync::Arc::new(spawns),
                 strict: false,
-            }),
+            },
         );
         1
     } else {
@@ -3214,6 +3214,8 @@ mod tests {
             admin,
             tree: Some(tree.clone()),
             function_depth: 0,
+            silent: false,
+            editor: None,
         };
         let result = tree.execute(input, source);
         (

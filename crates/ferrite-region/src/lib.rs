@@ -795,15 +795,14 @@ impl<D: RegionData, G: Send + 'static> Scheduler<D, G> {
     ) {
         let mut s = self.shared.state.lock();
         assert!(!s.stopping, "scheduler is stopping");
-        route(&mut s, chunk, Box::new(task));
-        if let Some(id) = s.topology.owner(chunk)
-            && let Some(r) = s.topology.regions.get_mut(&id)
-            && !r.queued_immediate
-        {
-            r.queued_immediate = true;
-            s.immediate_ready.push_back(id);
-        }
+        queue_immediate(&mut s, chunk, Box::new(task));
         self.shared.wake.notify_one();
+    }
+    /// A handle for running tasks on regions from code that cannot borrow the scheduler.
+    pub fn handle(&self) -> Handle<D, G> {
+        Handle {
+            shared: Arc::clone(&self.shared),
+        }
     }
     /// Routes several chunk tasks while acquiring the scheduler state lock once.
     pub fn schedule_at_chunks(&self, tasks: impl IntoIterator<Item = (ChunkPos, RegionTask<D>)>) {
@@ -1413,6 +1412,46 @@ fn finish_region_safe_point<D: RegionData, G>(
     enqueue(s, id);
     shared.wake.notify_one();
 }
+/// See [`Scheduler::handle`].
+pub struct Handle<D: RegionData, G: Send + 'static> {
+    shared: Arc<Shared<D, G>>,
+}
+impl<D: RegionData, G: Send + 'static> Clone for Handle<D, G> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+impl<D: RegionData, G: Send + 'static> Handle<D, G> {
+    /// Runs `task` on the region that owns `chunk` as soon as that region is not ticking.
+    /// `false` when no region owns the chunk or the scheduler is stopping.
+    pub fn run_soon(&self, chunk: ChunkPos, task: impl FnOnce(&mut D) + Send + 'static) -> bool {
+        let mut s = self.shared.state.lock();
+        if s.stopping || s.topology.owner(chunk).is_none() {
+            return false;
+        }
+        queue_immediate(&mut s, chunk, Box::new(task));
+        self.shared.wake.notify_one();
+        true
+    }
+}
+
+fn queue_immediate<D: RegionData, G: Send + 'static>(
+    s: &mut State<D, G>,
+    chunk: ChunkPos,
+    task: RegionTask<D>,
+) {
+    route(s, chunk, task);
+    if let Some(id) = s.topology.owner(chunk)
+        && let Some(r) = s.topology.regions.get_mut(&id)
+        && !r.queued_immediate
+    {
+        r.queued_immediate = true;
+        s.immediate_ready.push_back(id);
+    }
+}
+
 impl<D: RegionData, G: Send + 'static> Drop for Scheduler<D, G> {
     fn drop(&mut self) {
         {

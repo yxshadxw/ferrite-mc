@@ -150,6 +150,7 @@ mod commands_world;
 mod container;
 mod crafting;
 mod damage_source;
+mod world_edit;
 pub use crafting::campfire_recipe;
 mod dispenser;
 pub(crate) mod drops;
@@ -1854,6 +1855,20 @@ impl Default for WorldSettings {
         }
     }
 }
+/// A command job nobody waits for: the world loop queues it and runs it like a console command.
+enum Unattended {
+    /// A scheduled, `load` or `tick` function (or `#tag`).
+    Function(String),
+    /// A command that answers nobody.
+    Command(String),
+    /// What a command block's command left to do.
+    Block {
+        origin: [f64; 3],
+        world: WorldId,
+        actions: Vec<commands::Action>,
+    },
+}
+
 /// Feedback a console or RCON command produced (vanilla `CommandSourceStack.sendSuccess` /
 /// `sendFailure` as seen by an RCON client), collected while the command runs. A command that
 /// finishes on a region thread (`/setblock`, `/fill`) registers itself with [`Self::begin`] so
@@ -2344,6 +2359,13 @@ impl Worlds {
         task: impl FnOnce(&mut Region) + Send + 'static,
     ) {
         self.scheduler_world(world).schedule_at_chunk(chunk, task);
+    }
+    /// The regions of every world, for a command that waits for its block writes.
+    fn handles(&self) -> HashMap<WorldId, ferrite_region::Handle<Region, GlobalRegion>> {
+        self.schedulers
+            .iter()
+            .map(|(world, scheduler)| (*world, scheduler.handle()))
+            .collect()
     }
     fn schedule_immediate_at_world_chunk(
         &self,
@@ -2837,7 +2859,6 @@ async fn run(
         .or(fworld_sidecar.as_deref());
     let entity_world = world_path.map(std::path::Path::to_path_buf);
     let mut runtime_world_catalog = RuntimeWorldCatalog::default();
-    let disabled_packs = world_path.map(functions::read_disabled).unwrap_or_default();
     let mut initial_state = commands::GameState::new(settings.gamemode, 0, settings.max_players);
     initial_state.entities = command_entities.clone();
     if let Some(clock) = world_path.and_then(anvil::read_clock) {
@@ -2852,10 +2873,6 @@ async fn run(
     if let Some(spawn) = initial_state.more.moved_spawn {
         dimensions.set_spawn(Dimension::Overworld, spawn);
     }
-    initial_state.functions = Arc::new(functions::FunctionStore::load_with_disabled(
-        world_path,
-        &disabled_packs,
-    ));
     // `/forceload`ed chunks come back with the world: each dimension keeps its own tickets.
     for dimension in Dimension::ALL {
         for (key, x, z) in dimensions.source(dimension).load_forced_chunks() {
@@ -2870,6 +2887,7 @@ async fn run(
     initial_state.more.simulation_distance =
         chunk_level::server_simulation(settings.simulation_distance);
     let command_state = Arc::new(Mutex::new(initial_state));
+    functions::reload(world_path, &command_state, &command_tree);
     // Runtime worlds read the live command tree through the shared handle, so commands
     // registered after a world was created still reach its command blocks.
     let make_runtime_ctx =
@@ -3156,7 +3174,8 @@ async fn run(
     let mut clock = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut applied_rate = 20.0_f32;
     clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut load_ran = false;
+    let mut unattended_jobs: std::collections::VecDeque<Unattended> = Default::default();
+    let mut functions_ran: Option<Arc<functions::FunctionStore>> = None;
     let join_shared_encoder =
         settings
             .shared_compression
@@ -3239,17 +3258,7 @@ async fn run(
                           });
                       }
                   },
-                  Signal::WorldIn{dimension,origin,command}=>{
-                      let chunk = commands_world::command_chunk(&command, &origin);
-                      if let Some(source) = world_source(&dimensions, &runtime_world_catalog, WorldId::Vanilla(dimension)) {
-                          let tracking = Arc::clone(&tracking);
-                          tokio::task::spawn_blocking(move || {
-                              if source.ensure_chunk_loaded(chunk.0, chunk.1, std::time::Duration::from_secs(5)) {
-                                  let _ = commands_world::apply_world_result(&command, &origin, &*source, &tracking);
-                              }
-                          });
-                      }
-                  },
+                  Signal::BlockActions{origin,world,actions}=>{unattended_jobs.push_back(Unattended::Block { origin, world, actions }); let _ = event_tx.send(GameMessage::Unattended);},
                   Signal::LevelEvent{dimension,event,at,data,global}=>{worlds.schedule_global(move |g| g.level_event(dimension,event,at,data,global));},
                   Signal::EnderPearlTeleport{dimension,player,pos}=>{if let Some((_,mailbox,_))=mailboxes.get(&player){mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::EnderPearlTeleport{dimension,pos});}},
                   Signal::MobMelee{dimension,player,damage,from,attacker,knockback_xz,launch_y,poison_ticks}=>{if let Some((_,mailbox,_))=mailboxes.get(&player){mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::MobMelee{dimension,damage,from,attacker,knockback_xz,launch_y,poison_ticks});}},
@@ -3752,7 +3761,7 @@ async fn run(
                        let _ = outbound.send(cmd_packet.clone());
                    } else if let Some(registry) = &parser_registry {
                        let (actions, _) = mpsc::unbounded_channel();
-                       if let Ok(tree) = command_tree.serialize_commands(&commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 }, registry) {
+                       if let Ok(tree) = command_tree.serialize_commands(&commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: None }, registry) {
                            let mut packet = Vec::with_capacity(tree.body.len() + 2); VarInt(16).encode(&mut packet); packet.extend(tree.body);
                            let raw: Arc<[u8]> = packet.into();
                            let msg = match &join_shared_encoder {
@@ -3939,7 +3948,10 @@ async fn run(
                       let (actions, mut received) = mpsc::unbounded_channel();
                       let (origin, yaw, pitch) = online.get(&uuid).map_or(([0.0; 3], 0.0, 0.0), |player| (player.pos, player.yaw, player.pitch));
                       let name = command_state.lock().unwrap_or_else(|e| e.into_inner()).players.iter().find(|p| p.uuid == uuid).map(|p| p.name.clone());
-                      let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                      let home_dimension = online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension);
+                      let home_world = player_worlds.get(&uuid).copied().unwrap_or(WorldId::Vanilla(home_dimension));
+                      let home_source = world_source(&dimensions, &runtime_world_catalog, home_world).unwrap_or_else(|| Arc::clone(dimensions.source(home_dimension)));
+                      let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: Some(Arc::new(world_edit::RegionEditor { regions: worlds.handles(), dimensions: Arc::clone(&dimensions), home: (home_dimension, home_world, home_source), tracking: Arc::clone(&tracking), signals: signal_tx.clone(), state: command_state.clone() })) };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       if let Err(error) = command_tree.execute(command.trim_start_matches('/'), command_source) {
                           if let Some(plugins) = settings.plugins.clone() {
@@ -4002,7 +4014,13 @@ async fn run(
                           parser_registry: &parser_registry,
                           state_provider: settings.state_provider.as_ref(),
                       };
-                      while let Ok(action) = received.try_recv() { match action {
+                      let (nobody, _) = OutboundSender::channel(1);
+                      while let Ok(action) = received.try_recv() {
+                      // What runs inside a function answers nobody.
+                      let (action, quiet) = action.heard();
+                      let outbound = if quiet { &nobody } else { outbound };
+                      runtime.reply.outbound = Some(outbound);
+                      match action {
                           commands::Action::GameMode { mode, targets } => {
                               let mode_name = match mode {
                                   1 => "CREATIVE",
@@ -4069,7 +4087,7 @@ async fn run(
                               }
                               Err(error) => chat(outbound, &error),
                           },
-                          commands::Action::World(command) => { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::World(command)); },
+                          commands::Action::World(command) if !quiet => { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::World(command)); },
                           commands::Action::WorldIn { dimension, origin, command } => {
                               // `execute in <dimension>`: write on that dimension's region.
                               let world = WorldId::Vanilla(dimension);
@@ -4226,7 +4244,14 @@ async fn run(
                       }
                       let _ = complete.send(result);
                   },
-                  GameMessage::Console{command,complete}=>{
+                  message @ (GameMessage::Console{..} | GameMessage::Unattended)=>{
+                      let (command, complete, unattended) = match message {
+                          GameMessage::Console { command, complete } => (command, Some(complete), None),
+                          _ => match unattended_jobs.pop_front() {
+                              Some(job) => (String::new(), None, Some(job)),
+                              None => continue,
+                          },
+                      };
                       let capture = Some(console_capture.take_for(&command).unwrap_or_default());
                       if let Some(capture) = &capture {
                           let show = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("send_command_feedback").unwrap_or(true);
@@ -4238,13 +4263,32 @@ async fn run(
                       let say = |text: &str| { tracing::info!("{text}"); if let Some(capture) = &capture { capture.push(text); } };
                       let (actions, mut received) = mpsc::unbounded_channel();
                       // Vanilla `MinecraftServer.createCommandSourceStack`: the console stands at the world spawn.
-                      let console_origin = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_spawn.map(f64::from);
-                      let command_source = commands::Source { permission: 4, origin: console_origin, yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                      let (console_origin, console_world) = match &unattended {
+                          Some(Unattended::Block { origin, world, .. }) => (*origin, *world),
+                          _ => (command_state.lock().unwrap_or_else(|e| e.into_inner()).world_spawn.map(f64::from), WorldId::Vanilla(Dimension::Overworld)),
+                      };
+                      let console_dimension = world_source(&dimensions, &runtime_world_catalog, console_world).map_or(Dimension::Overworld, |source| source.dimension());
+                      let command_source = commands::Source { permission: 4, origin: console_origin, yaw: 0.0, pitch: 0.0, uuid: None, name: None, anchor: ferrite_command::EntityAnchor::Feet, dimension: Dimension::Overworld, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: Some(Arc::new(world_edit::RegionEditor { regions: worlds.handles(), dimensions: Arc::clone(&dimensions), home: (Dimension::Overworld, WorldId::Vanilla(Dimension::Overworld), Arc::clone(dimensions.source(Dimension::Overworld))), tracking: Arc::clone(&tracking), signals: signal_tx.clone(), state: command_state.clone() })) };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
                       // `Commands.performPrefixedCommand`: one slash may go; every space counts.
                       let typed = command.trim_end_matches(['\r', '\n']);
                       let typed = typed.strip_prefix('/').unwrap_or(typed);
-                      let result = match command_tree.execute(typed, command_source) {
+                      let ran = match unattended {
+                          None => command_tree.execute(typed, command_source),
+                          Some(Unattended::Command(command)) => {
+                              let _ = command_tree.execute(&command, commands::Source { silent: true, ..command_source });
+                              Ok(1)
+                          }
+                          Some(Unattended::Function(name)) => {
+                              functions::run_unattended(&command_source, &name);
+                              Ok(1)
+                          }
+                          Some(Unattended::Block { actions, .. }) => {
+                              for action in actions { let _ = command_source.actions.send(action); }
+                              Ok(1)
+                          }
+                      };
+                      let result = match ran {
                           Ok(v) => Ok(v),
                           Err(error) => {
                               if let Some(plugins) = settings.plugins.clone() {
@@ -4260,13 +4304,13 @@ async fn run(
                                                   plugin_message_text(&message.content)
                                               );
                                           }
-                                          let _ = complete.send(Ok(false));
+                                          if let Some(complete) = complete { let _ = complete.send(Ok(false)); }
                                       }
                                       Ok(_) => {
-                                          let _ = complete.send(Err(error.to_string()));
+                                          if let Some(complete) = complete { let _ = complete.send(Err(error.to_string())); }
                                       }
                                       Err(err) => {
-                                          let _ = complete.send(Err(err.to_string()));
+                                          if let Some(complete) = complete { let _ = complete.send(Err(err.to_string())); }
                                       }
                                   });
                                   command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.lock().unwrap_or_else(|e| e.into_inner()).clear_player_slots();
@@ -4298,8 +4342,8 @@ async fn run(
                           signals: &signal_tx,
                           worlds: &worlds,
                           dimensions: &dimensions,
-                          dimension: Dimension::Overworld,
-                          world_id: WorldId::Vanilla(Dimension::Overworld),
+                          dimension: console_dimension,
+                          world_id: console_world,
                           catalog: &runtime_world_catalog,
                           tracking: &tracking,
                           batch_chunk_holders: &batch_chunk_holders,
@@ -4307,7 +4351,13 @@ async fn run(
                           parser_registry: &parser_registry,
                           state_provider: settings.state_provider.as_ref(),
                       };
-                      while let Ok(action) = received.try_recv() { match action {
+                      let (nobody, _) = OutboundSender::channel(1);
+                      while let Ok(action) = received.try_recv() {
+                      let (action, quiet) = action.heard();
+                      runtime.reply.outbound = quiet.then_some(&nobody);
+                      let say = |text: &str| if !quiet { say(text) };
+                      let heard = || if quiet { CommandReply::Silent } else { CommandReply::console(capture.as_ref()) };
+                      match action {
                           commands::Action::DefaultGameMode(mode) => tracing::info!(mode, "default game mode changed"),
                           action @ (commands::Action::Difficulty(_)
                           | commands::Action::TimeSet(_)
@@ -4327,7 +4377,7 @@ async fn run(
                                       }
                                   }
                               }
-                              Err(error) => { tracing::warn!("{error}"); if let Some(capture) = &capture { capture.push(&error); } }
+                              Err(error) => { tracing::warn!("{error}"); if let Some(capture) = capture.as_ref().filter(|_| !quiet) { capture.push(&error); } }
                           },
                           commands::Action::Stop => stop = true,
                           commands::Action::Tps => for line in profiler.tps_lines_plain() { say(&line); },
@@ -4419,9 +4469,9 @@ async fn run(
                                   emit(target_outbound, &SystemChat { content: feedback.to_plain_text(), overlay: false });
                               }
                           }
-                          commands::Action::Clear { targets, item, max_count } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, tally: tally.clone(), feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
-                          commands::Action::Give { targets, item, count, item_name, components } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(if answer { CommandReply::console(capture.as_ref()) } else { CommandReply::Silent }) }); } } },
-                          commands::Action::Experience { operation, targets, amount, unit } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(if answer { CommandReply::console(capture.as_ref()) } else { CommandReply::Silent }) }); } } },
+                          commands::Action::Clear { targets, item, max_count } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Clear { target, target_name, item, max_count, tally: tally.clone(), feedback: Some(heard()) }); } } },
+                          commands::Action::Give { targets, item, count, item_name, components } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Give { target, target_name, item, count, item_name: item_name.clone(), components: components.clone(), feedback: Some(if answer { heard() } else { CommandReply::Silent }) }); } } },
+                          commands::Action::Experience { operation, targets, amount, unit } => { let many = targets.iter().filter(|t| mailboxes.contains_key(t)).count(); let mut answered = false; for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = if many > 1 { format!("{many} players") } else { names.get(&target).cloned().unwrap_or_default() }; let answer = !std::mem::replace(&mut answered, true); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target, target_name, operation, amount, unit, feedback: Some(if answer { heard() } else { CommandReply::Silent }) }); } } },
                           commands::Action::SummonEntity { entity, uuid: summoned, pos, dimension, nbt } => {
                               let label = summoned_name(&command_state, summoned, &entity);
                               let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
@@ -4446,10 +4496,10 @@ async fn run(
                                   tracing::warn!("summon target chunk is not loaded");
                               }
                           },
-                          commands::Action::Enchant { targets, enchantment, level } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, tally: tally.clone(), feedback: Some(CommandReply::console(capture.as_ref())) }); } } },
+                          commands::Action::Enchant { targets, enchantment, level } => { let tally = region::Tally::of(targets.iter().filter(|t| mailboxes.contains_key(t)).count()); for target in targets { if let Some((_, target_mailbox, _)) = mailboxes.get(&target) { let target_name = names.get(&target).cloned().unwrap_or_default(); target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Enchant { target, target_name, enchantment: enchantment.clone(), level, tally: tally.clone(), feedback: Some(heard()) }); } } },
                           other => { if runtime.apply(other).await { stop = true; } }
                       }}
-                      let _ = complete.send(result.map(|_| stop));
+                      if let Some(complete) = complete { let _ = complete.send(result.map(|_| stop)); }
                   },
                   GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); }
                          if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(playerdata::finish_saves).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_all().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
@@ -4463,6 +4513,7 @@ async fn run(
                      let _head = CoordinatorTimer::new(3);
                      let advance_time = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("advance_time").unwrap_or(true);
                      let advance_weather = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("advance_weather").unwrap_or(true);
+                     let function_ticks;
                      let (tick_control, due, idle, weather_events, time_pkt) = {
                          let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
                          let tick_control = game.more.tick.clone();
@@ -4475,6 +4526,7 @@ async fn run(
                              clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                          }
                          let runs = tick_control.begin_game_tick();
+                         function_ticks = runs;
                          game.advance_weather = advance_weather;
                          let due = if runs { game.tick(advance_time) } else { Vec::new() };
                          for uuid in active_players.drain() {
@@ -4602,7 +4654,7 @@ async fn run(
                              if points > 0 && let Some((_, mailbox, _)) = mailboxes.get(&who) { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { target: who, target_name: online.get(&who).map(|p| p.name.clone()).unwrap_or_default(), operation: commands::XpOperation::Add, amount: points, unit: commands::XpUnit::Points, feedback: None }); }
                              let Some(name) = online.get(&who).map(|p| p.name.clone()) else { continue };
                              // Loot and function rewards run as console commands aimed at the player.
-                             for command in recipe_unlock::reward_commands(&id, &name) { let (complete, _unused) = oneshot::channel(); let _ = event_tx.send(GameMessage::Console { command, complete }); }
+                             for command in recipe_unlock::reward_commands(&id, &name) { unattended_jobs.push_back(Unattended::Command(command)); let _ = event_tx.send(GameMessage::Unattended); }
                              if announce_advancements && let Some(comp) = advancement_packets::announcement_component(&name, &id) { let pkt = game::packet(&SystemChat { content: comp, overlay: false }); for player in online.values() { let _ = player.outbound.send(pkt.clone()); } }
                          }
                      }
@@ -4942,38 +4994,23 @@ async fn run(
                      }
                      for uuid in idle { if let Some((_, _, outbound)) = mailboxes.get(&uuid) { let _ = outbound.send(Outbound::Disconnect(commands::Feedback::new("multiplayer.disconnect.idling", vec![]).text)); } }
                      for function in due {
-                         let (complete, _unused) = oneshot::channel();
-                         let _ = event_tx.send(GameMessage::Console {
-                             command: format!("function {function}"),
-                             complete,
-                         });
+                         unattended_jobs.push_back(Unattended::Function(function));
+                         let _ = event_tx.send(GameMessage::Unattended);
                      }
 
-                     // Vanilla runs `minecraft:load` once at startup and `minecraft:tick` every
-                     // tick. Both go through the console command path so their actions
-                     // (setblock, say, ...) are applied like any other command.
-                     let tags: &[&str] = if load_ran {
-                         &[functions::TICK_TAG]
-                     } else {
-                         load_ran = true;
-                         &[functions::LOAD_TAG, functions::TICK_TAG]
-                     };
-                     for tag in tags {
-                         let known = command_state
-                             .lock()
-                             .unwrap()
-                             .functions
-                             .tag(tag)
-                             .is_some_and(|functions| !functions.is_empty());
-                         if !known {
-                             continue;
+                     // Vanilla runs `minecraft:load` once after every (re)load and `minecraft:tick`
+                     // every tick. Both go through the console path so their actions (setblock,
+                     // say, ...) are applied like any other command.
+                     let store = Arc::clone(&command_state.lock().unwrap_or_else(|e| e.into_inner()).functions);
+                     let loaded = !functions_ran.as_ref().is_some_and(|ran| Arc::ptr_eq(ran, &store));
+                     let tags = loaded.then_some(functions::LOAD_TAG).into_iter().chain([functions::TICK_TAG]);
+                     for tag in tags.filter(|_| function_ticks) {
+                         for function in store.tag(tag).unwrap_or_default() {
+                             unattended_jobs.push_back(Unattended::Function(function.clone()));
+                             let _ = event_tx.send(GameMessage::Unattended);
                          }
-                         let (complete, _unused) = oneshot::channel();
-                         let _ = event_tx.send(GameMessage::Console {
-                             command: format!("function #{tag}"),
-                             complete,
-                         });
-                    }
+                     }
+                     if function_ticks { functions_ran = Some(store); }
                  }
                  _=autosave.tick(), if saving_enabled => {
                      if let Some(world) = &entity_world {
@@ -5052,7 +5089,7 @@ async fn run(
                             if let (Some(registry), Some(op)) = (&parser_registry, online.get(&player)) {
                                 let (actions, _) = mpsc::unbounded_channel();
                                 let permission = *permissions.get(&player).unwrap_or(&0);
-                                let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0 };
+                                let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: None };
                                 if let Ok(tree) = command_tree.serialize_commands(&source_for, registry) {
                                     let mut packet = Vec::new();
                                     VarInt(16).encode(&mut packet);
@@ -6919,6 +6956,8 @@ impl CommandRuntime<'_> {
                     actions,
                     tree: Some(Arc::clone(self.command_tree)),
                     function_depth: 0,
+                    silent: false,
+                    editor: None,
                 };
                 if let Ok(tree) = self.command_tree.serialize_commands(&source_for, registry) {
                     let mut packet = Vec::with_capacity(tree.body.len() + 2);
@@ -6973,8 +7012,9 @@ impl CommandRuntime<'_> {
             | Action::SummonEntityChain { .. }
             | Action::GameRule(..)
             | Action::Enchant { .. } => false,
-            // Plugin commands run in the dispatch loops, which own the plugin hooks.
-            Action::Plugin { .. } => false,
+            // Plugin commands run in the dispatch loops, which own the plugin hooks and unwrap
+            // what runs quietly.
+            Action::Plugin { .. } | Action::Quiet(_) => false,
             // `execute in <dimension>`: the write runs on that dimension's region.
             Action::WorldIn {
                 dimension,
@@ -7104,7 +7144,7 @@ impl CommandRuntime<'_> {
             }
             Action::Data(command) => {
                 match commands_data::apply_block(self.source.as_deref(), &command) {
-                    Ok(feedback) => {
+                    Ok((feedback, _)) => {
                         match self.reply.outbound {
                             _ if feedback.text.is_empty() => {}
                             Some(outbound) => emit(
@@ -7135,10 +7175,9 @@ impl CommandRuntime<'_> {
                     .as_ref()
                     .and_then(|source| source.path())
                     .map(std::path::Path::to_path_buf);
-                match functions::reload(world.as_deref(), self.state) {
-                    Ok(()) => self.reply.key("commands.reload.success", &[]),
-                    Err(error) => self.reply.key("commands.reload.failure", &[&error]),
-                }
+                // `ReloadCommand` answers before the reload starts.
+                self.reply.key("commands.reload.success", &[]);
+                functions::reload(world.as_deref(), self.state, self.command_tree);
                 false
             }
             Action::DatapackList(kind) => {
@@ -7164,10 +7203,10 @@ impl CommandRuntime<'_> {
                     return false;
                 };
                 let (key, args) = match functions::datapack_set(&world, &pack, enable, &placement) {
-                    Ok(done) => match functions::reload(Some(&world), self.state) {
-                        Ok(()) => done,
-                        Err(error) => ("commands.reload.failure", vec![error]),
-                    },
+                    Ok(done) => {
+                        functions::reload(Some(&world), self.state, self.command_tree);
+                        done
+                    }
                     Err(failed) => failed,
                 };
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();

@@ -273,6 +273,8 @@ fn live_tree_serializes_with_no_unknown_parsers() {
         admin: None,
         tree: None,
         function_depth: 0,
+        silent: false,
+        editor: None,
         state: Default::default(),
         actions: tokio::sync::mpsc::unbounded_channel().0,
     };
@@ -310,6 +312,8 @@ fn op_tree_decodes_like_the_vanilla_client() {
             admin: None,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
             state: Default::default(),
             actions: tokio::sync::mpsc::unbounded_channel().0,
         };

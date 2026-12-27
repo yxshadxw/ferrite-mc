@@ -640,6 +640,8 @@ mod tests {
             actions,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
         }
     }
 

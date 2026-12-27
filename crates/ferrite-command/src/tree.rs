@@ -33,7 +33,7 @@ pub type SuggestionProvider<S> =
 /// Receives the result of the command parsed under this node (vanilla's
 /// `CommandSourceStack` result callback, used by `execute store`).
 pub type StoreHook<S> =
-    Arc<dyn Fn(&CommandContext<S>, i32) -> Result<(), CommandError> + Send + Sync>;
+    Arc<dyn Fn(&CommandContext<S>, bool, i32) -> Result<(), CommandError> + Send + Sync>;
 
 /// Sees the outcome of each command run through a redirect (vanilla's `return run`
 /// result-capturing modifier) and decides what the redirect then yields.
@@ -369,10 +369,11 @@ impl<S> NodeBuilder<S> {
         self
     }
 
-    /// Calls `hook` with the command result parsed below this node (`execute store`).
+    /// Calls `hook` with the success and result of each command that runs below this node
+    /// (`execute store`).
     pub fn stores(
         mut self,
-        hook: impl Fn(&CommandContext<S>, i32) -> Result<(), CommandError> + Send + Sync + 'static,
+        hook: impl Fn(&CommandContext<S>, bool, i32) -> Result<(), CommandError> + Send + Sync + 'static,
     ) -> Self {
         self.store = Some(Arc::new(hook));
         self

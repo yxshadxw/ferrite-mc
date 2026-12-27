@@ -672,6 +672,15 @@ pub struct Feedback {
 }
 
 impl Feedback {
+    /// A line that is already rendered.
+    pub fn plain(text: String) -> Self {
+        Self {
+            key: "",
+            args: Vec::new(),
+            text,
+        }
+    }
+
     pub fn new(key: &'static str, args: Vec<String>) -> Self {
         let text = match translate(key) {
             Some(template) => render(template, &args),
@@ -1253,6 +1262,8 @@ pub enum Action {
     Data(super::commands_data::BlockData),
     /// `/reload`: rebuild the datapack function store from disk.
     Reload,
+    /// An action whose answers nobody hears.
+    Quiet(Box<Action>),
     /// `/datapack list [available|enabled]`: report enabled and disabled packs.
     DatapackList(super::commands_server::DatapackListKind),
     /// `/datapack enable|disable`: persist the choice and reload functions.
@@ -1266,6 +1277,16 @@ pub enum Action {
         id: String,
         description: String,
     },
+}
+
+impl Action {
+    /// The action itself, and whether its answers reach nobody.
+    pub fn heard(self) -> (Self, bool) {
+        match self {
+            Self::Quiet(action) => (*action, true),
+            action => (action, false),
+        }
+    }
 }
 
 /// Who ran a command: permission level, position/orientation for relative and local
@@ -1294,6 +1315,10 @@ pub struct Source {
     pub tree: Option<Arc<CommandDispatcher<Source>>>,
     /// Current `/function` nesting depth, checked against the recursion limit.
     pub function_depth: u32,
+    /// Nobody hears what the command answers (`withSuppressedOutput`), as inside a function.
+    pub silent: bool,
+    /// Writes blocks while the command runs; without it the writes are sent as actions.
+    pub editor: Option<Arc<dyn super::world_edit::WorldEditor>>,
 }
 
 /// Vanilla's `commands/entity_selectors` permission maps to gamemasters: any `@` selector
@@ -1345,6 +1370,11 @@ pub(super) fn failure(key: &'static str, args: Vec<String>) -> CommandError {
 }
 
 pub(crate) fn send(source: &Source, action: Action) -> Result<i32, CommandError> {
+    let action = match action {
+        Action::Feedback(_) if source.silent => return Ok(1),
+        action if source.silent => Action::Quiet(Box::new(action)),
+        action => action,
+    };
     source
         .actions
         .send(action)
@@ -2419,9 +2449,7 @@ pub fn stack_name(stack: &ferrite_item::ItemStack) -> String {
     }
     name(ferrite_item::component_ids::CUSTOM_NAME)
         .or_else(|| {
-            let patched = stack
-                .components
-                .get(ferrite_item::component_ids::ITEM_NAME);
+            let patched = stack.components.get(ferrite_item::component_ids::ITEM_NAME);
             patched.and_then(|_| name(ferrite_item::component_ids::ITEM_NAME))
         })
         .unwrap_or_else(|| item_display(stack.item))
@@ -3151,6 +3179,8 @@ mod tests {
             admin: None,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
         }
     }
 
@@ -3960,6 +3990,14 @@ mod tests {
             "",
             &mut out,
         );
+        // What Ferrite adds on purpose is listed in `commands_tree_parity::ALLOWED`.
+        out.retain(|line| {
+            let own = ["backup", "mspt", "pregen", "profile", "tps"];
+            let root = line.strip_prefix(": extra ");
+            let rule = line.strip_prefix(" gamerule: extra ");
+            !root.is_some_and(|root| own.contains(&root))
+                && !rule.is_some_and(|rule| rule.contains(char::is_uppercase))
+        });
         assert!(out.is_empty(), "{}", out.join("\n"));
     }
 
@@ -4579,6 +4617,8 @@ mod tests {
                 admin: None,
                 tree: None,
                 function_depth: 0,
+                silent: false,
+                editor: None,
             },
             received,
         )
@@ -4919,6 +4959,8 @@ mod tests {
             actions: tx,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
         };
         tree.execute("testping", source.clone()).unwrap();
         assert_eq!(
@@ -5082,6 +5124,8 @@ mod tests {
                 admin: None,
                 tree: None,
                 function_depth: 0,
+                silent: false,
+                editor: None,
             },
             received,
         )

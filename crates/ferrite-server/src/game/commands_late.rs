@@ -1123,6 +1123,8 @@ mod tests {
             admin: None,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
         };
         assert_eq!(
             tree.execute(

@@ -428,7 +428,7 @@ pub(super) fn passed_count(
 }
 
 /// Message of the failed-test error; `gate` turns it into "no source continues".
-const TEST_FAILED: &str = "Test failed";
+pub(super) const TEST_FAILED: &str = "Test failed";
 
 /// Conditions fork like vanilla's: a failed test continues with no source, so `execute if ...
 /// run <command>` quietly does nothing (a function carries on to its next line), while ending
@@ -901,13 +901,8 @@ fn store_targets(execute: NodeId, success: bool) -> Vec<NodeBuilder<Source>> {
                     )?;
                     Ok(ctx.source().clone())
                 })
-                .stores(move |ctx, result| {
-                    let value = if success {
-                        i32::from(result != 0)
-                    } else {
-                        result
-                    };
-                    write_score(ctx, value)
+                .stores(move |ctx, succeeded, result| {
+                    write_score(ctx, stored(success, succeeded, result))
                 }),
         ),
     );
@@ -940,8 +935,13 @@ fn with_store_types(
         path = path.then(
             literal::<Source>(ty).then(
                 argument::<Source>("scale", ArgumentType::double())
-                    .redirect_with(execute, |ctx| Ok(ctx.source().clone()))
-                    .stores(move |ctx, result| write_store(ctx, kind, success, ty, result)),
+                    .redirect_with(execute, move |ctx| {
+                        check_store(ctx, kind)?;
+                        Ok(ctx.source().clone())
+                    })
+                    .stores(move |ctx, succeeded, result| {
+                        write_store(ctx, kind, ty, stored(success, succeeded, result))
+                    }),
             ),
         );
     }
@@ -955,16 +955,41 @@ enum StoreKind {
     Storage,
 }
 
-fn store_value(ctx: &CommandContext<Source>, ty: &str, success: bool, result: i32) -> Tag {
+/// The target a store writes to must be there before the command runs (`DataProvider.access`).
+fn check_store(ctx: &CommandContext<Source>, kind: StoreKind) -> Result<(), CommandError> {
+    match kind {
+        StoreKind::Storage => Ok(()),
+        StoreKind::Entity => match resolve_in(ctx, "target")?.is_empty() {
+            true => Err(CommandError::failed("No entity was found")),
+            false => Ok(()),
+        },
+        StoreKind::Block => {
+            let [x, y, z] = block_pos(ctx, "target")?;
+            match ctx.source().block_world() {
+                Some(world) if world.block_entity(x, y, z).is_none() => Err(
+                    super::commands::failure("commands.data.block.invalid", vec![]),
+                ),
+                _ => Ok(()),
+            }
+        }
+    }
+}
+
+/// What `execute store success|result` keeps of a command that ran.
+pub(super) fn stored(success: bool, succeeded: bool, result: i32) -> i32 {
+    if success {
+        i32::from(succeeded)
+    } else {
+        result
+    }
+}
+
+fn store_value(ctx: &CommandContext<Source>, ty: &str, value: i32) -> Tag {
     let scale = ctx
         .argument("scale")
         .and_then(ArgumentValue::as_f64)
         .unwrap_or(1.0);
-    let value = if success {
-        f64::from(i32::from(result != 0))
-    } else {
-        f64::from(result)
-    } * scale;
+    let value = f64::from(value) * scale;
     match ty {
         "byte" => Tag::Byte(value as i8),
         "short" => Tag::Short(value as i16),
@@ -978,22 +1003,21 @@ fn store_value(ctx: &CommandContext<Source>, ty: &str, success: bool, result: i3
 fn write_store(
     ctx: &CommandContext<Source>,
     kind: StoreKind,
-    success: bool,
     ty: &str,
-    result: i32,
+    value: i32,
 ) -> Result<(), CommandError> {
     let path = NbtPath::parse(ctx.string("path").unwrap_or("")).map_err(CommandError::failed)?;
-    let value = store_value(ctx, ty, success, result);
+    let value = store_value(ctx, ty, value);
     match kind {
         StoreKind::Block => {
             let pos = block_pos(ctx, "target")?;
-            send(
+            super::commands_data::block_data(
                 ctx.source(),
-                Action::Data(BlockData::Store {
+                BlockData::Store {
                     pos,
                     path: path.text().to_owned(),
                     value,
-                }),
+                },
             )?;
         }
         StoreKind::Entity => {
@@ -1092,6 +1116,8 @@ mod tests {
                 admin: None,
                 tree: None,
                 function_depth: 0,
+                silent: false,
+                editor: None,
                 state,
                 actions: tx,
             },

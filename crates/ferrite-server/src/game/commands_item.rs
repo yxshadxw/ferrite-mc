@@ -15,7 +15,6 @@ use ferrite_command::{
 };
 use ferrite_item::ItemStack;
 
-use super::commands_world::WorldCommand;
 use super::item_modifier::ItemModifier;
 use super::structure_template::{Mirror, Rotation, Template};
 
@@ -266,7 +265,7 @@ fn place_tree() -> NodeBuilder<Source> {
             literal::<Source>("jigsaw").then(
                 registry_key("pool", "minecraft:worldgen/template_pool").then(
                     resource("target").then(
-                        argument::<Source>("max_depth", ArgumentType::integer())
+                        argument::<Source>("max_depth", ArgumentType::integer_range(1, 20))
                             .executes(|ctx| host_place(ctx, "jigsaw"))
                             .then(
                                 argument::<Source>("position", ArgumentType::BlockPos)
@@ -393,9 +392,9 @@ fn host_place(ctx: &CommandContext<Source>, kind: &'static str) -> Result<i32, C
         .into_iter()
         .map(|([x, y, z], data)| ([x - base[0], y - base[1], z - base[2]], data))
         .collect();
-    send(
+    super::commands_world::dispatch(
         source,
-        Action::World(WorldCommand::Template {
+        super::commands_world::WorldCommand::Template {
             pos: Coordinates::World([
                 WorldCoordinate::absolute(f64::from(base[0])),
                 WorldCoordinate::absolute(f64::from(base[1])),
@@ -408,7 +407,7 @@ fn host_place(ctx: &CommandContext<Source>, kind: &'static str) -> Result<i32, C
             // Features, structures and jigsaws are placed by their own generators, which do not
             // run the template's edge fix-up.
             strict: true,
-        }),
+        },
     )
 }
 
@@ -458,9 +457,9 @@ fn template(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             WorldCoordinate::relative(0.0),
         ]),
     };
-    send(
+    super::commands_world::dispatch(
         ctx.source(),
-        Action::World(WorldCommand::Template {
+        super::commands_world::WorldCommand::Template {
             pos: coords,
             name: id,
             blocks: std::sync::Arc::new(blocks),
@@ -468,7 +467,7 @@ fn template(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             spawns: std::sync::Arc::new(template.place_entities(rotation, mirror)),
             // The last word of the command, `strict`, is a literal that follows the seed.
             strict: ctx.input().split_whitespace().last() == Some("strict"),
-        }),
+        },
     )
 }
 
@@ -533,6 +532,8 @@ mod tests {
             admin: None,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
             state,
             actions: tx,
         };

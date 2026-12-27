@@ -170,6 +170,8 @@ pub struct Outcome {
     /// The blocks a `destroy` mode broke: they show the break effect and drop their items.
     pub destroyed: Vec<([i32; 3], u16)>,
     pub message: String,
+    /// What `execute store result` stores.
+    pub count: i32,
 }
 
 /// The world state a command needs. Implemented for the chunk source and by tests.
@@ -377,7 +379,23 @@ pub fn register(tree: &mut CommandDispatcher<Source>) {
     tree.register(clone_tree());
 }
 
-fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, CommandError> {
+/// Runs a block command: at once when the source has an editor, or as an action.
+pub(super) fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, CommandError> {
+    if let Some(editor) = source.editor.as_ref().filter(|_| command.is_local()) {
+        let origin = Origin {
+            pos: source.origin,
+            yaw: source.yaw,
+            pitch: source.pitch,
+        };
+        let (text, count) = editor
+            .blocks(source.dimension, origin, command)
+            .map_err(CommandError::failed)?;
+        super::commands::send(
+            source,
+            Action::Feedback(super::commands::Feedback::plain(text)),
+        )?;
+        return Ok(count);
+    }
     // `execute in <dimension>` moved the source to another dimension: the write must run on
     // that dimension's region, not on the sender's.
     let elsewhere = source
@@ -397,11 +415,7 @@ fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, CommandError>
     } else {
         Action::World(command)
     };
-    source
-        .actions
-        .send(action)
-        .map_err(|_| CommandError::failed("command target unavailable"))?;
-    Ok(1)
+    super::commands::send(source, action)
 }
 
 fn position(ctx: &CommandContext<Source>, name: &str) -> Result<Coordinates, CommandError> {
@@ -775,6 +789,16 @@ impl WorldCommand {
         }
     }
 
+    /// Whether the command stays in the dimension it runs in.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Clone { options, .. } => {
+                options.source_dimension.is_none() && options.target_dimension.is_none()
+            }
+            _ => true,
+        }
+    }
+
     /// The block `/setblock` gives a block entity tag, which clients must be sent.
     pub fn tagged_block(&self, origin: &Origin) -> Option<[i32; 3]> {
         match self {
@@ -947,6 +971,7 @@ pub fn execute_with_limit(
                         &[name, &ox.to_string(), &oy.to_string(), &oz.to_string()],
                     )
                 },
+                count: 1,
             })
         }
     }
@@ -1202,6 +1227,7 @@ fn set_block(
         }],
         destroyed: destroyed.into_iter().collect(),
         message: format!("Changed the block at {x}, {y}, {z}"),
+        count: 1,
     })
 }
 
@@ -1276,6 +1302,7 @@ fn fill(
         destroyed,
         // `commands.fill.success`
         message: format!("Successfully filled {count} block(s)"),
+        count: i32::try_from(count).unwrap_or(i32::MAX),
     })
 }
 
@@ -1487,6 +1514,7 @@ pub fn apply_clone_write(
         changes,
         destroyed: Vec::new(),
         message: format!("Successfully cloned {count} block(s)"),
+        count: i32::try_from(count).unwrap_or(i32::MAX),
     })
 }
 
@@ -1541,6 +1569,7 @@ fn clone(
         destroyed: Vec::new(),
         // `commands.clone.success`
         message: format!("Successfully cloned {count} block(s)"),
+        count: i32::try_from(count).unwrap_or(i32::MAX),
     })
 }
 
@@ -1572,6 +1601,8 @@ mod tests {
             admin: None,
             tree: None,
             function_depth: 0,
+            silent: false,
+            editor: None,
         }
     }
 

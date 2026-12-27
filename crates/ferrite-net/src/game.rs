@@ -150,6 +150,8 @@ pub enum GameMessage {
         session: u64,
         uuid: Uuid,
     },
+    /// The world loop has queued a command job for itself.
+    Unattended,
     Console {
         command: String,
         complete: tokio::sync::oneshot::Sender<Result<bool, String>>,

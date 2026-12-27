@@ -132,7 +132,7 @@ fn tag_of(text: &PlainText) -> Option<Tag> {
     ferrite_nbt::binary::read_network(&bytes).ok()
 }
 
-fn text_tag(text: &str) -> Tag {
+pub(super) fn text_tag(text: &str) -> Tag {
     let mut tag = Compound::new();
     tag.insert("text".into(), Tag::String(text.into()));
     Tag::Compound(tag)
