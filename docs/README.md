@@ -3,6 +3,8 @@
 <img src="assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
+  <a href="release-notes-v1.2.23.md"><b>v1.2.23 release notes</b></a> ·
+  <a href="perf/v1.2.23/README.md"><b>v1.2.23 perf note</b></a> ·
   <a href="release-notes-v1.2.22.md"><b>v1.2.22 release notes</b></a> ·
   <a href="release-notes-v1.2.21.md"><b>v1.2.21 release notes</b></a> ·
   <a href="release-notes-v1.2.20.md"><b>v1.2.20 release notes</b></a> ·
@@ -27,9 +29,9 @@
 
 # Documentation map
 
-Current as of **2026-12-26 (`v1.2.22`; latest full benchmark matrix is `v1.2.22`)**.
+Current as of **2026-12-27 (`v1.2.23`; latest full benchmark matrix is `v1.2.22`)**.
 
-Start with the [v1.2.22 release notes](release-notes-v1.2.22.md) and the [v1.2.22 performance report](perf/v1.2.22/README.md). The older entries below describe their own releases.
+Start with the [v1.2.23 release notes](release-notes-v1.2.23.md), its [perf note](perf/v1.2.23/README.md) and the [v1.2.22 performance report](perf/v1.2.22/README.md). The older entries below describe their own releases.
 
 Earlier reports are archives;
 use the tables below to find the document for a task. The only open work queue is

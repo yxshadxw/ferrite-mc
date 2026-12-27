@@ -1,8 +1,8 @@
-# After 1.2.22 (unreleased), 2026-12-27
+# Ferrite 1.2.23, 2026-12-27
 
-Same host as the 1.2.22 report (shared 12-vCPU Xeon 8358, Linux). Release builds of the `v1.2.22` server and of the commit that adds these figures.
+Same host as the 1.2.22 report (shared 12-vCPU Xeon 8358, Linux). Release builds of the `v1.2.22` server and of the code released as 1.2.23, before the version number changed. The 13-scenario matrix and the comparison with other servers were not run again; see [v1.2.22](../v1.2.22/README.md).
 
-| Measurement | 1.2.22 | After | Runs |
+| Measurement | 1.2.22 | 1.2.23 | Runs |
 |---|---:|---:|---|
 | One player, view 6, all 169 chunks, idle machine | 0.9, 0.9, 0.9 s | 0.8, 0.9, 0.9 s | 3 each |
 | First chunk on a fresh world, join 1 s after the port opens (median) | 360 ms | 55 ms | 5 each |

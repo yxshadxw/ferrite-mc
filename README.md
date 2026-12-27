@@ -3,7 +3,7 @@
 <img src="docs/assets/ferrite-hero.svg" width="100%" alt="Ferrite — a Minecraft Java 26.3 server written in Rust">
 
 <p>
-  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.22-d9480f?style=flat-square" alt="v1.2.22"></a>
+  <a href="https://github.com/yxshadxw/ferrite-mc/releases"><img src="https://img.shields.io/badge/release-v1.2.23-d9480f?style=flat-square" alt="v1.2.23"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-Edition%202024-3f3f46?style=flat-square&logo=rust&logoColor=white" alt="Rust Edition 2024"></a>
   <a href="https://minecraft.net"><img src="https://img.shields.io/badge/Minecraft-26.3%20%C2%B7%20Proto%20777-3f3f46?style=flat-square" alt="Minecraft 26.3, protocol 777"></a>
   <a href="#workspace-28-crates"><img src="https://img.shields.io/badge/workspace-28%20crates-3f3f46?style=flat-square" alt="28 workspace crates"></a>
@@ -41,7 +41,31 @@
 **Good fit if** you want a lightweight, fast-starting 26.3 server and can live without NMS plugins.
 **Not yet a fit if** you depend on NMS plugins, need a Linux GUI, or require behaviour proven identical to vanilla in every corner.
 
-## What's new in 1.2.22
+## What's new in 1.2.23
+
+| Area | Change |
+|---|---|
+| 🚪 First join | The chunks around the spawn are ready when the first player arrives |
+| 🐧 Busy Linux machines | Chunk threads keep normal priority, so other programs no longer starve them |
+| 🌍 Worldgen | Chunk threads help each other instead of waiting, with the same blocks |
+
+Details: [release notes](docs/release-notes-v1.2.23.md).
+
+### 1.2.22 → 1.2.23
+
+| | 1.2.22 | 1.2.23 |
+|---|---:|---:|
+| 🚪 First chunk for the first player on a new world, 1 s after start | 360 ms | **55 ms** |
+| 🚪 Joining player gets all 169 chunks, every core busy with other programs (Linux) | 5.0 s | **2.1 s** |
+| 🚪 The same with three times as many busy programs | 12.8 s | **4.2 s** |
+| 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **292 chunks/s** |
+| 🔥 Nether, 12 threads | 402 chunks/s | **486 chunks/s** |
+| 🌌 End, 12 threads | 3,047 chunks/s | **3,679 chunks/s** |
+| 👥 400 bots, join p50 / p90 / p99 | 3.1 / 14 / 40 ms | 3.0 / 17 / 40 ms (p90 slightly worse) |
+
+The chunks around the spawn are now prepared when the server starts; a player who joins the moment the port opens still waits about 0.5 s for the first one. In a loaded world on an idle machine joins take the same time as before. The rest of this page was measured with 1.2.22. [Data and method](docs/perf/v1.2.23/README.md).
+
+## What was new in 1.2.22
 
 | Area | Change |
 |---|---|
@@ -62,20 +86,6 @@ Both versions ran on the same host with the same bot client. Differences within 
 </p>
 
 **Join p99 at 400 bots** rose from 161 to 207 ms in this run (median of 3 runs each), while join p50 fell from 12.6 to 5.6 ms. Most of that rise came from the bots: 1.2.22 sends chunks sooner, and unpacking them kept the bots' cores busy while others joined. With bots that unpack only what they read, join p99 is 40 ms on 1.2.21 and 48 ms on 1.2.22 (median of 4 short runs each, ranges overlap).
-
-### After 1.2.22 (on `main`, not released yet)
-
-| | 1.2.22 | `main` |
-|---|---:|---:|
-| 🚪 First chunk for the first player on a new world, 1 s after start | 360 ms | **55 ms** |
-| 🚪 Joining player gets all 169 chunks, every core busy with other programs (Linux) | 5.0 s | **2.1 s** |
-| 🚪 The same with three times as many busy programs | 12.8 s | **4.2 s** |
-| 🌍 Fresh Overworld terrain, 12 threads (256 chunks) | 252 chunks/s | **292 chunks/s** |
-| 🔥 Nether, 12 threads | 402 chunks/s | **486 chunks/s** |
-| 🌌 End, 12 threads | 3,047 chunks/s | **3,679 chunks/s** |
-| 👥 400 bots, join p50 / p90 / p99 | 3.1 / 14 / 40 ms | 3.0 / 17 / 40 ms (p90 slightly worse) |
-
-The chunks around the spawn are now prepared when the server starts; a player who joins the moment the port opens still waits about 0.5 s for the first one. In a loaded world on an idle machine joins take the same time as before. All other figures on this page are for 1.2.22. [Data and method](docs/perf/unreleased-2026-12-27/README.md).
 
 ## Pros and cons
 
