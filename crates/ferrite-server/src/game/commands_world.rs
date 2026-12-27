@@ -14,11 +14,7 @@ use ferrite_command::{
 };
 use ferrite_nbt::Tag;
 use ferrite_net::game::packet;
-use ferrite_protocol::{
-    VarInt,
-    packets::play::{BlockUpdate, SystemChat},
-    types::BlockPos,
-};
+use ferrite_protocol::{packets::play::SystemChat, types::BlockPos};
 use ferrite_region::ChunkPos;
 
 /// Vanilla's cap on the volume of a single `/fill` or `/clone`.
@@ -1118,16 +1114,7 @@ pub fn apply_world_result(
         let pos = BlockPos::unpack(change.location);
         world.place_block_entity([pos.x, pos.y, pos.z], change.state, None);
     }
-    let tracking = tracking.lock().unwrap();
-    for change in &outcome.changes {
-        let pos = BlockPos::unpack(change.location);
-        let chunk = (pos.x.div_euclid(16), pos.z.div_euclid(16));
-        let update = packet(&BlockUpdate {
-            location: change.location,
-            block_state: VarInt(change.state as i32),
-        });
-        super::region::broadcast_tracked_chunk(&tracking, world.world_id(), chunk, &update);
-    }
+    send_changes(&outcome.changes, world, tracking);
     Ok(outcome)
 }
 
@@ -1462,20 +1449,18 @@ fn broadcast_changes(changes: &[Change], world: &dyn WorldBlocks, tracking: &Tra
         let pos = BlockPos::unpack(change.location);
         world.place_block_entity([pos.x, pos.y, pos.z], change.state, None);
     }
-    let tracking = tracking.lock().unwrap();
-    for change in changes {
-        let pos = BlockPos::unpack(change.location);
-        let update = packet(&BlockUpdate {
-            location: change.location,
-            block_state: VarInt(change.state as i32),
-        });
-        super::region::broadcast_tracked_chunk(
-            &tracking,
-            world.world_id(),
-            (pos.x.div_euclid(16), pos.z.div_euclid(16)),
-            &update,
-        );
-    }
+    send_changes(changes, world, tracking);
+}
+
+fn send_changes(changes: &[Change], world: &dyn WorldBlocks, tracking: &Tracking) {
+    let changes: Vec<_> = changes
+        .iter()
+        .map(|change| {
+            let at = BlockPos::unpack(change.location);
+            ([at.x, at.y, at.z], change.state)
+        })
+        .collect();
+    super::fluid::broadcast_updates(&tracking.lock().unwrap(), world.world_id(), &changes);
 }
 
 /// The destination half of a cross-dimension clone, run on the destination's region.

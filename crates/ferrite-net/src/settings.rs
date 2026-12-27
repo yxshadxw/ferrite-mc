@@ -135,51 +135,80 @@ pub fn ping_snapshot() -> Vec<i32> {
     out
 }
 
-/// Measures the round trip of the play keepalive: the writer marks `sent`, the reader marks
-/// `answered`, and the result is smoothed like vanilla (`(old * 3 + new) / 4`).
+/// Measures the round trip of the play keepalive: the writer marks `challenge` and `sent`, the
+/// reader marks `answered`, and the result is smoothed like vanilla (`(old * 3 + new) / 4`).
 #[derive(Debug)]
 pub struct PingProbe {
     player: Uuid,
-    sent: Mutex<Option<std::time::Instant>>,
+    pending: Mutex<Option<Challenge>>,
+}
+
+/// The keepalive the client has not answered yet.
+#[derive(Clone, Copy, Debug)]
+struct Challenge {
+    id: i64,
+    /// When it was written to the socket; it may still be queued.
+    sent: Option<std::time::Instant>,
 }
 
 impl PingProbe {
     pub fn new(player: Uuid) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             player,
-            sent: Mutex::new(None),
+            pending: Mutex::new(None),
         })
     }
 
-    /// A keepalive left; an earlier unanswered one keeps its older timestamp.
+    /// The id of a new keepalive, unless one is still unanswered.
+    pub fn challenge(&self) -> Option<i64> {
+        let mut pending = self.pending.lock();
+        if pending.is_some() {
+            return None;
+        }
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64);
+        *pending = Some(Challenge { id, sent: None });
+        Some(id)
+    }
+
+    /// The keepalive is on the wire.
     pub fn sent(&self) {
-        self.sent.lock().get_or_insert_with(std::time::Instant::now);
+        if let Some(challenge) = self.pending.lock().as_mut() {
+            challenge.sent.get_or_insert_with(std::time::Instant::now);
+        }
     }
 
     /// How long the oldest unanswered keepalive has been outstanding, if one is pending.
     pub fn unanswered_for(&self) -> Option<std::time::Duration> {
-        self.sent.lock().map(|at| at.elapsed())
+        (*self.pending.lock())?.sent.map(|at| at.elapsed())
     }
 
-    /// The client answered the keepalive.
-    pub fn answered(&self) {
-        let Some(at) = self.sent.lock().take() else {
-            return;
+    /// The client answered a keepalive. `false` when it is not the one it was asked
+    /// (`ServerCommonPacketListenerImpl.handleKeepAlive`), which ends the connection.
+    #[must_use]
+    pub fn answered(&self, id: i64) -> bool {
+        let sent = {
+            let mut pending = self.pending.lock();
+            match *pending {
+                Some(challenge) if challenge.id == id => {
+                    *pending = None;
+                    challenge.sent
+                }
+                _ => return false,
+            }
         };
-        let rtt = i32::try_from(at.elapsed().as_millis()).unwrap_or(i32::MAX);
+        let rtt = sent.map_or(0, |at| {
+            i32::try_from(at.elapsed().as_millis()).unwrap_or(i32::MAX)
+        });
         let mut shard = shard_for(self.player).lock();
         let entry = shard.entry(self.player).or_default();
         entry.ping = Some(match entry.ping {
             Some(old) => ((i64::from(old) * 3 + i64::from(rtt)) / 4) as i32,
             None => rtt,
         });
+        true
     }
-}
-
-/// Whether a serverbound play frame is the keepalive answer.
-pub fn is_keepalive_answer(frame: &[u8]) -> bool {
-    let mut buf = frame;
-    matches!(<ferrite_protocol::VarInt as ferrite_protocol::Decode>::decode(&mut buf), Ok(id) if id.0 == 28)
 }
 
 #[cfg(test)]
@@ -212,13 +241,13 @@ mod tests {
         let player = Uuid::from_u128(0x9179);
         assert_eq!(ping(player), None);
         let probe = PingProbe::new(player);
-        probe.answered();
-        assert_eq!(
-            ping(player),
-            None,
-            "an answer without a keepalive is ignored"
-        );
+        assert!(!probe.answered(1), "nothing was asked");
+        assert_eq!(ping(player), None);
+        let id = probe.challenge().unwrap();
+        assert_eq!(probe.challenge(), None, "one at a time");
+        assert_eq!(probe.unanswered_for(), None, "not on the wire yet");
         probe.sent();
+        assert!(!probe.answered(id + 1), "the wrong id");
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(
             probe
@@ -226,7 +255,7 @@ mod tests {
                 .is_some_and(|age| age >= std::time::Duration::from_millis(10)),
             "a pending keepalive reports its age"
         );
-        probe.answered();
+        assert!(probe.answered(id));
         assert_eq!(probe.unanswered_for(), None, "an answer clears the age");
         let first = ping(player).unwrap();
         assert!((20..2000).contains(&first), "{first}");
@@ -240,8 +269,6 @@ mod tests {
             Some("fabric"),
             "a truncated payload is ignored"
         );
-        assert!(is_keepalive_answer(&[28, 0, 0, 0, 0, 0, 0, 0, 1]));
-        assert!(!is_keepalive_answer(&[29]));
     }
 
     /// `Player#getVirtualHost`: what the client typed, without BungeeCord's forwarding data.

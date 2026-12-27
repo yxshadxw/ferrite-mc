@@ -222,6 +222,8 @@ pub enum MenuKind {
     BrewingStand,
     /// A beacon (vanilla `BeaconMenu`).
     Beacon,
+    /// A book on a lectern (vanilla `LecternMenu`).
+    Lectern,
     /// A villager's merchant screen (vanilla `MerchantMenu`).
     Merchant,
     /// A horse, donkey, mule or llama inventory (vanilla `HorseInventoryMenu`): saddle, body
@@ -251,6 +253,7 @@ impl MenuKind {
             Self::Cartography => Some("minecraft:cartography_table".into()),
             Self::BrewingStand => Some("minecraft:brewing_stand".into()),
             Self::Beacon => Some("minecraft:beacon".into()),
+            Self::Lectern => Some("minecraft:lectern".into()),
             Self::Merchant => Some("minecraft:merchant".into()),
             Self::Horse { .. } => None,
         }
@@ -876,6 +879,7 @@ impl Menu {
             | MenuKind::Cartography
             | MenuKind::BrewingStand
             | MenuKind::Beacon
+            | MenuKind::Lectern
             | MenuKind::Merchant
             | MenuKind::Horse { .. } => 0,
         };
@@ -892,7 +896,7 @@ impl Menu {
             MenuKind::Smithing | MenuKind::Loom => vec![ItemStack::empty(); 3],
             MenuKind::Cartography => vec![ItemStack::empty(); 2],
             MenuKind::BrewingStand => vec![ItemStack::empty(); 5],
-            MenuKind::Beacon => vec![ItemStack::empty(); 1],
+            MenuKind::Beacon | MenuKind::Lectern => vec![ItemStack::empty(); 1],
             MenuKind::Horse { columns, .. } => {
                 vec![ItemStack::empty(); 2 + usize::from(columns) * 3]
             }
@@ -904,7 +908,7 @@ impl Menu {
             MenuKind::Furnace(_) => FURNACE_DATA_SLOTS,
             MenuKind::Anvil => 1,
             MenuKind::Enchanting => 10,
-            MenuKind::Stonecutter | MenuKind::Loom => 1,
+            MenuKind::Stonecutter | MenuKind::Loom | MenuKind::Lectern => 1,
             MenuKind::BrewingStand => BREWING_DATA_SLOTS,
             MenuKind::Beacon => BEACON_DATA_SLOTS,
             _ => 0,
@@ -1283,6 +1287,21 @@ impl Menu {
         }];
         standard_inventory_slots(&mut slots);
         Self::with_slots(container_id, MenuKind::Beacon, slots)
+    }
+
+    /// A lectern (vanilla `LecternMenu`): only the book, and the page it is open at as data.
+    pub fn lectern(container_id: i32) -> Self {
+        let slots = vec![SlotDef {
+            store: Store::Container(0),
+            rule: Rule::Plain,
+        }];
+        Self::with_slots(container_id, MenuKind::Lectern, slots)
+    }
+
+    /// Shows the book on the lectern and the page it is open at.
+    pub fn show_lectern(&mut self, book: ItemStack, page: i32) {
+        self.container[0] = book;
+        self.data[0] = page;
     }
 
     /// A villager merchant screen (vanilla `MerchantMenu`): offers `0` and `1` are the inputs,
@@ -3206,6 +3225,8 @@ impl Menu {
                     false
                 }
             }
+            // `LecternMenu.quickMoveStack` never moves the book.
+            MenuKind::Lectern => return ItemStack::empty(),
             MenuKind::Beacon => {
                 if i == 0 {
                     self.move_item_stack_to(p, &mut stack, 1, 37, true)

@@ -90,6 +90,8 @@ pub(super) struct Bot {
     commands: Option<Vec<u8>>,
     /// Chunks per tick sent in automatic `ChunkBatchReceived` acknowledgements.
     chunks_per_tick: f32,
+    /// Block updates taken out of a section update, handed out one by one.
+    updates: std::collections::VecDeque<Vec<u8>>,
     /// Set by a test that expects the server to close: writes to a closed socket (including
     /// the automatic replies made while reading) are then ignored instead of panicking.
     closing: bool,
@@ -147,11 +149,31 @@ impl Bot {
         }
     }
     pub(super) async fn next_play(&mut self) -> (i32, Vec<u8>) {
+        if let Some(update) = self.updates.pop_front() {
+            return (ferrite_protocol::packets::play::BlockUpdate::ID, update);
+        }
         let bytes = self.read().await;
         let mut body = bytes.as_slice();
         let id = VarInt::decode(&mut body).unwrap().0;
         let rest = body.to_vec();
         match id {
+            ferrite_protocol::packets::play::SectionBlocksUpdate::ID => {
+                // The tests look for single updates: hand a section's changes out as such.
+                let section = ferrite_protocol::packets::play::SectionBlocksUpdate::decode(
+                    &mut rest.as_slice(),
+                )
+                .unwrap();
+                for (at, state) in section.changes() {
+                    let mut single = Vec::new();
+                    ferrite_protocol::packets::play::BlockUpdate {
+                        location: ferrite_protocol::types::BlockPos::new(at[0], at[1], at[2])
+                            .pack(),
+                        block_state: VarInt(state as i32),
+                    }
+                    .encode(&mut single);
+                    self.updates.push_back(single);
+                }
+            }
             16 => self.commands = Some(rest.clone()),
             73 => {
                 let mut b = rest.as_slice();
@@ -241,6 +263,7 @@ impl Bot {
             decoder: FrameDecoder::default(),
             commands: None,
             chunks_per_tick: 64.0,
+            updates: Default::default(),
             closing: false,
         };
         b.send(&Intention {

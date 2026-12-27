@@ -128,6 +128,8 @@ pub struct EntityData {
     pub absorbed: Vec<ferrite_item::ItemStack>,
     /// Functional minecart state: furnace fuel/push, spawner NBT and command block NBT.
     pub minecart: Option<crate::vehicle::MinecartState>,
+    /// `Entity.remainingFireTicks` of a vehicle; mobs keep theirs in their own state.
+    pub burning: i32,
     /// The last paddle input a client sent for a boat.
     pub boat: Option<crate::vehicle::BoatState>,
     /// Scoreboard tags (`/tag`), which entity selectors match with `tag=`.
@@ -173,6 +175,7 @@ impl EntityData {
             allay: None,
             absorbed: Vec::new(),
             minecart: None,
+            burning: 0,
             boat: None,
             tags: BTreeSet::new(),
             cell: Cell::new(0, 0, 0),
@@ -215,6 +218,7 @@ impl EntityData {
             allay: self.allay.clone(),
             absorbed: self.absorbed.clone(),
             minecart: self.minecart.clone(),
+            burning: self.burning,
             boat: self.boat,
             tags: self.tags.clone(),
             cell: self.cell,

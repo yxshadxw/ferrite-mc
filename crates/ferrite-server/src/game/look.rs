@@ -560,10 +560,29 @@ impl Player {
 
     /// A sound at the player that everyone near hears, the player included.
     pub(super) fn play_own_sound(&self, name: &str, volume: f32, pitch: f32) {
+        if let Some(sound) = self.own_sound(name, volume, pitch) {
+            let _ = self.outbound.send(sound.clone());
+            self.broadcast_chunk_others(sound);
+        }
+    }
+
+    /// `Player.playSound` of something the player's own client plays by itself.
+    pub(super) fn sound_to_others(&self, name: &str, volume: f32, pitch: f32) {
+        if let Some(sound) = self.own_sound(name, volume, pitch) {
+            self.broadcast_chunk_others(sound);
+        }
+    }
+
+    fn own_sound(
+        &self,
+        name: &str,
+        volume: f32,
+        pitch: f32,
+    ) -> Option<ferrite_net::game::Outbound> {
         let Some(sound) = ferrite_data::registries::id("minecraft:sound_event", name) else {
-            return;
+            return None;
         };
-        let sound = packet(&SoundEffect {
+        Some(packet(&SoundEffect {
             sound: super::super::commands_extras::sound_holder(sound),
             source: VarInt(7),
             x: (self.pos[0] * 8.0) as i32,
@@ -572,9 +591,7 @@ impl Player {
             volume,
             pitch,
             seed: super::super::commands_extras::sound_seed(),
-        });
-        let _ = self.outbound.send(sound.clone());
-        self.broadcast_chunk_others(sound);
+        }))
     }
 
     /// `/attribute` changes of this player.

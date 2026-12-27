@@ -6,7 +6,11 @@ use super::{
 };
 use ferrite_fluid::FluidWorld;
 use ferrite_net::game::Outbound;
-use ferrite_protocol::{VarInt, encode_packet, packets::play::BlockUpdate, types::BlockPos};
+use ferrite_protocol::{
+    VarInt, encode_packet,
+    packets::play::{BlockUpdate, SectionBlocksUpdate},
+    types::BlockPos,
+};
 use ferrite_region::ChunkPos;
 use std::{
     cell::{Cell, RefCell},
@@ -26,13 +30,79 @@ struct ChunkBatch {
     updates: Vec<([i32; 3], u32)>,
 }
 
-#[inline]
-fn encode_block_update(buf: &mut Vec<u8>, at: [i32; 3], state: u32) {
-    let packet = BlockUpdate {
-        location: BlockPos::new(at[0], at[1], at[2]).pack(),
-        block_state: VarInt(state as i32),
-    };
-    encode_packet(&packet, buf);
+/// `ChunkHolder.broadcastChanges`: the changes of one tick section by section, the last state of
+/// each block only. A section with a single change sends a plain block update.
+pub(super) fn for_each_update(changes: &[([i32; 3], u32)], mut send: impl FnMut(BlockUpdates)) {
+    let mut sections: Vec<([i32; 3], Vec<(u16, u32)>)> = Vec::new();
+    let mut places: FxMap<([i32; 3], u16), usize> = FxMap::default();
+    let mut index: FxMap<[i32; 3], usize> = FxMap::default();
+    for &(at, state) in changes {
+        let section = at.map(|axis| axis >> 4);
+        let place = SectionBlocksUpdate::relative(at);
+        let slot = *index.entry(section).or_insert_with(|| {
+            sections.push((section, Vec::new()));
+            sections.len() - 1
+        });
+        let blocks = &mut sections[slot].1;
+        match places.entry((section, place)) {
+            std::collections::hash_map::Entry::Occupied(seen) => {
+                blocks[*seen.get()].1 = state;
+            }
+            std::collections::hash_map::Entry::Vacant(new) => {
+                new.insert(blocks.len());
+                blocks.push((place, state));
+            }
+        }
+    }
+    for (section, blocks) in sections {
+        let update = SectionBlocksUpdate { section, blocks };
+        if let [_] = update.blocks[..] {
+            for (at, state) in update.changes() {
+                send(BlockUpdates::One(BlockUpdate {
+                    location: BlockPos::new(at[0], at[1], at[2]).pack(),
+                    block_state: VarInt(state as i32),
+                }));
+            }
+        } else {
+            send(BlockUpdates::Section(update));
+        }
+    }
+}
+
+/// One packet of [`for_each_update`].
+pub(super) enum BlockUpdates {
+    One(BlockUpdate),
+    Section(SectionBlocksUpdate),
+}
+
+impl BlockUpdates {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        match self {
+            Self::One(update) => encode_packet(update, buf),
+            Self::Section(update) => encode_packet(update, buf),
+        }
+    }
+}
+
+/// Sends the changes to everyone who has their chunks loaded.
+pub(super) fn broadcast_updates(
+    tracking: &super::region::ChunkObservers,
+    world: super::WorldId,
+    changes: &[([i32; 3], u32)],
+) {
+    for_each_update(changes, |update| {
+        let (chunk, message) = match &update {
+            BlockUpdates::One(update) => {
+                let at = BlockPos::unpack(update.location);
+                ((at.x >> 4, at.z >> 4), ferrite_net::game::packet(update))
+            }
+            BlockUpdates::Section(update) => (
+                (update.section[0], update.section[2]),
+                ferrite_net::game::packet(update),
+            ),
+        };
+        super::region::broadcast_tracked_chunk(tracking, world, chunk, &message);
+    });
 }
 
 /// Per-tick chunk read cache backed by shared [`Arc<ferrite_world::Chunk>`] handles and an
@@ -299,11 +369,11 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
                         continue;
                     }
                     framed_buf.clear();
-                    for &(at, state) in &batch.updates {
+                    for_each_update(&batch.updates, |update| {
                         raw_buf.clear();
-                        encode_block_update(&mut raw_buf, at, state);
+                        update.encode(&mut raw_buf);
                         encoder.encode(&raw_buf, &mut framed_buf);
-                    }
+                    });
                     encoded.push((chunk, Arc::from(framed_buf.as_slice())));
                 }
                 encoded
@@ -379,15 +449,13 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             }
             let packets: Vec<Arc<[u8]>> = RAW_PACKET.with(|cell| {
                 let mut buf = cell.borrow_mut();
-                batch
-                    .updates
-                    .iter()
-                    .map(|&(at, state)| {
-                        buf.clear();
-                        encode_block_update(&mut buf, at, state);
-                        Arc::from(buf.as_slice())
-                    })
-                    .collect()
+                let mut packets = Vec::new();
+                for_each_update(&batch.updates, |update| {
+                    buf.clear();
+                    update.encode(&mut buf);
+                    packets.push(Arc::from(buf.as_slice()));
+                });
+                packets
             });
             for &uuid in viewers {
                 per_viewer
@@ -911,7 +979,7 @@ mod tests {
     /// chunk, as one message.
     #[tokio::test]
     async fn batched_updates_reach_only_the_viewers_of_each_chunk() {
-        use ferrite_protocol::{VarInt, packets::play::BlockUpdate, types::BlockPos};
+        use ferrite_protocol::packets::play::SectionBlocksUpdate;
         let source = super::super::anvil::AnvilChunkSource::new_memory();
         for cx in 0..2 {
             loop {
@@ -942,9 +1010,11 @@ mod tests {
             .into(),
         ));
         let water = u32::from(ferrite_data::blocks::default_state("water").unwrap());
-        let expected = |x: i32| match ferrite_net::game::packet(&BlockUpdate {
-            location: BlockPos::new(x, 65, 1).pack(),
-            block_state: VarInt(water as i32),
+        let expected = |x: i32| match ferrite_net::game::packet(&SectionBlocksUpdate {
+            section: [x >> 4, 4, 0],
+            blocks: [x, x + 1]
+                .map(|x| (SectionBlocksUpdate::relative([x, 65, 1]), water))
+                .to_vec(),
         }) {
             Outbound::Packet(bytes) => bytes,
             _ => unreachable!(),
@@ -961,13 +1031,13 @@ mod tests {
         assert!(both_rx.try_recv().is_none(), "nothing is sent before flush");
         world.flush_updates();
         let both = bodies(both_rx.try_recv().unwrap());
-        assert_eq!(both.len(), 4);
-        for x in [1, 2, 17, 18] {
+        assert_eq!(both.len(), 2);
+        for x in [1, 17] {
             assert!(both.contains(&expected(x)), "missing update for x={x}");
         }
         assert!(both_rx.try_recv().is_none(), "one message per viewer");
         let east = bodies(east_rx.try_recv().unwrap());
-        assert_eq!(east, vec![expected(17), expected(18)]);
+        assert_eq!(east, vec![expected(17)]);
         assert!(none_rx.try_recv().is_none());
     }
 }

@@ -1249,7 +1249,7 @@ fn encode_component_for(id: u16, component: &Component) -> Result<Vec<u8>, WireE
             let kind = kind.ok_or(WireError::NotRepresentable("entity_data"))?;
             write_varint(i32::from(kind), &mut out);
             let mut data = data.clone();
-            data.remove("id");
+            data.shift_remove("id");
             out.extend_from_slice(&nbt_bytes(&Tag::Compound(data))?);
         }
         Component::Opaque(_) => return Err(WireError::NotRepresentable(component.kind())),

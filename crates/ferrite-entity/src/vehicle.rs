@@ -100,6 +100,8 @@ pub struct MinecartState {
     pub explosion_speed_factor: Option<f32>,
     /// The opposite of `MinecartHopper.Enabled`.
     pub hopper_off: bool,
+    /// `Entity.fallDistance`; only a TNT cart cares.
+    pub fall_distance: f64,
 }
 
 impl MinecartState {
@@ -128,6 +130,15 @@ pub enum VehicleEvent {
     TntPrime { cart: crate::EntityKey },
     /// A `hopper_minecart` looks for items this tick (`MinecartHopper.tryConsumeItems`).
     HopperSuck { cart: crate::EntityKey },
+    /// Lava, fire, a cactus or its own flames hurt the vehicle.
+    Hurt {
+        vehicle: crate::EntityKey,
+        damage: f32,
+        /// `#minecraft:is_fire`, which lights a TNT cart.
+        fire: bool,
+        /// `Entity.lavaHurt` hisses.
+        hiss: bool,
+    },
     /// A powered activator rail throws the riders out of a plain minecart.
     Eject { vehicle: uuid::Uuid },
     /// A `command_block_minecart` on a powered activator rail is due to run its command; the
@@ -304,8 +315,10 @@ pub fn tick_vehicles_full_with_speed(
                 tick_boat(store, key, blocks);
                 clear_paddles(store, key);
             }
+            touch_blocks(store, key, blocks, &mut events);
         } else if is_minecart_name(key_name) {
             let short_name = bare(key_name);
+            touch_blocks(store, key, blocks, &mut events);
             tick_minecart(
                 store,
                 key,
@@ -313,6 +326,7 @@ pub fn tick_vehicles_full_with_speed(
                 short_name,
                 max_minecart_speed,
                 has_rider(uuid),
+                &mut events,
             );
             let activator = store
                 .pos(key)
@@ -422,6 +436,7 @@ pub fn hurt(
     key: crate::EntityKey,
     amount: f32,
     instabuild: bool,
+    ignites: bool,
 ) -> VehicleHit {
     if store
         .flags(key)
@@ -432,7 +447,8 @@ pub fn hurt(
     let Some(data) = store.data_mut(key) else {
         return VehicleHit::None;
     };
-    if !is_vehicle_name(ferrite_data::entity_props::get(data.kind).key) {
+    let name = ferrite_data::entity_props::get(data.kind).key;
+    if !is_vehicle_name(name) {
         return VehicleHit::None;
     }
     shake(data);
@@ -441,7 +457,7 @@ pub fn hurt(
         .set(vehicle_meta::DAMAGE, MetaValue::Float(total));
     if instabuild {
         VehicleHit::Discarded
-    } else if total > 40.0 {
+    } else if total > 40.0 || ignites && bare(name) == "tnt_minecart" {
         VehicleHit::Destroyed
     } else {
         VehicleHit::Shaken
@@ -469,6 +485,91 @@ fn recover(data: &mut EntityData) {
     if damage > 0.0 {
         data.metadata
             .set(vehicle_meta::DAMAGE, MetaValue::Float(damage - 1.0));
+    }
+}
+
+/// `Entity.baseTick` and the `entityInside` of the blocks the vehicle stands in: it burns, and
+/// lava, fire and cacti hurt it.
+fn touch_blocks(
+    store: &mut EntityStore,
+    key: crate::EntityKey,
+    blocks: &impl BlockGetter,
+    events: &mut Vec<VehicleEvent>,
+) {
+    let Some(area) = store.bbox(key) else {
+        return;
+    };
+    let area = area.inflate(-1.0e-5, -1.0e-5, -1.0e-5);
+    let (water, lava) = physics::fluid_heights(blocks, area);
+    let (mut flames, mut cactus) = (0.0_f32, false);
+    let min = [area.min.x, area.min.y, area.min.z].map(|axis| axis.floor() as i32);
+    let max = [area.max.x, area.max.y, area.max.z].map(|axis| axis.floor() as i32);
+    for x in min[0]..=max[0] {
+        for y in min[1]..=max[1] {
+            for z in min[2]..=max[2] {
+                match blocks
+                    .block_state(x, y, z)
+                    .filter(|&state| state != 0)
+                    .and_then(ferrite_data::blocks::state)
+                    .map(|(name, _)| name)
+                {
+                    Some("minecraft:fire") => flames = flames.max(1.0),
+                    Some("minecraft:soul_fire") => flames = flames.max(2.0),
+                    Some("minecraft:cactus") => cactus = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let Some(data) = store.data_mut(key) else {
+        return;
+    };
+    let mut hurt = |damage, fire, hiss| {
+        events.push(VehicleEvent::Hurt {
+            vehicle: key,
+            damage,
+            fire,
+            hiss,
+        });
+    };
+    if data.burning > 0 {
+        if data.burning % 20 == 0 && lava <= 0.0 {
+            hurt(1.0, true, false);
+        }
+        data.burning -= 1;
+    }
+    if lava > 0.0 {
+        data.burning = data.burning.max(300);
+        hurt(4.0, true, true);
+    } else if water > 0.0 {
+        data.burning = 0;
+    } else if flames > 0.0 {
+        data.burning = data.burning.max(160);
+        hurt(flames, true, false);
+    }
+    if cactus {
+        hurt(1.0, false, false);
+    }
+    // The client draws the flames.
+    let flags = match data.metadata.get(crate::metadata::base::SHARED_FLAGS) {
+        Some(MetaValue::Byte(flags)) => *flags,
+        _ => 0,
+    };
+    let lit = if data.burning > 0 {
+        flags | 1
+    } else {
+        flags & !1
+    };
+    if lit != flags {
+        data.metadata
+            .set(crate::metadata::base::SHARED_FLAGS, MetaValue::Byte(lit));
+    }
+    if let Some(cart) = &mut data.minecart {
+        if water > 0.0 {
+            cart.fall_distance = 0.0;
+        } else if lava > 0.0 {
+            cart.fall_distance *= 0.5;
+        }
     }
 }
 
@@ -638,6 +739,7 @@ fn tick_minecart(
     name: &str,
     max_minecart_speed: f64,
     ridden: bool,
+    events: &mut Vec<VehicleEvent>,
 ) {
     let pos = store.pos(key).unwrap_or(Vec3::ZERO);
     let mut vel = store.vel(key).unwrap_or_default();
@@ -655,6 +757,9 @@ fn tick_minecart(
     vel.y -= GRAVITY;
     if let Some(rail) = rail_at(blocks, pos) {
         push = roll_on_rail(store, key, blocks, &rail, pos, vel, push, max, ridden);
+        if let Some(cart) = store.data_mut(key).and_then(|data| data.minecart.as_mut()) {
+            cart.fall_distance = 0.0;
+        }
     } else {
         // `AbstractMinecart.comeOffTrack`.
         let on_ground = store
@@ -670,6 +775,20 @@ fn tick_minecart(
         let on_ground = store
             .flags(key)
             .is_some_and(|flags| flags.has(Flags::ON_GROUND));
+        let dropped = pos.y - store.pos(key).unwrap_or(pos).y;
+        if let Some(cart) = store.data_mut(key).and_then(|data| data.minecart.as_mut()) {
+            // `Entity.checkFallDamage`, `MinecartTNT.causeFallDamage`.
+            cart.fall_distance = (cart.fall_distance + dropped).max(0.0);
+            if on_ground {
+                let fallen = std::mem::take(&mut cart.fall_distance);
+                if name == "tnt_minecart" && fallen >= 3.0 {
+                    events.push(VehicleEvent::TntExplode {
+                        cart: key,
+                        speed_sqr: (fallen / 10.0).powi(2),
+                    });
+                }
+            }
+        }
         if !on_ground {
             let vel = store.vel(key).unwrap_or_default() * 0.95;
             store.set_vel(key, vel);

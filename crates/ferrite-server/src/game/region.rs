@@ -602,6 +602,19 @@ pub type Mailbox = Arc<Mutex<VecDeque<Command>>>;
 /// set for the duration of one tick; without `Arc` every tick deep-copied one `HashSet` per
 /// remote viewer, which at 1,000 bots was tens of thousands of entries per second.
 pub use super::observers::{ChunkObservers, LoadedChunks};
+/// How something placed (a frame, a painting, an armor stand) is struck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blow {
+    /// One hit of a player: a frame lets go of its item first, a stand only wobbles.
+    Hit,
+    /// A player in creative mode: it goes without a drop.
+    Creative,
+    /// An arrow in a stand or a lost wall: it breaks at once with everything it holds.
+    Everything,
+    /// An explosion: as [`Self::Everything`], but the stand itself is lost.
+    Blast,
+}
+
 pub type Tracking = Arc<Mutex<ChunkObservers>>;
 
 type ViewerMetaMap = ferrite_math::fx::FxMap<Uuid, (u64, i32, String)>;
@@ -3182,6 +3195,55 @@ impl Player {
         if ground {
             self.gliding = false;
         }
+    }
+
+    /// Ends the connection with a message the network layer translates.
+    fn kick(&self, reason: &str) {
+        let _ = self
+            .outbound
+            .send(ferrite_net::game::Outbound::Disconnect(reason.into()));
+    }
+
+    /// Remembers a move for the fall check of the next tick (`doCheckFallDamage`).
+    fn note_fall_step(&mut self, from: f64) {
+        if self.survival.fall_steps.len() < 64 {
+            self.survival.fall_steps.push(super::survival::FallStep {
+                from,
+                to: self.pos[1],
+                feet: self.pos.map(|axis| axis.floor() as i32),
+                ground: self.ground,
+                reset: false,
+            });
+        }
+    }
+
+    /// `Block.fallOn` of the block the player lands on: how much the landing hurts, and whether
+    /// a stalagmite does it.
+    fn landing_ground(&self, state: Option<u16>) -> (super::survival::FallGround, bool) {
+        let mut ground = super::survival::FallGround {
+            safe: self.attribute("safe_fall_distance"),
+            multiplier: self.attribute("fall_damage_multiplier"),
+            ..Default::default()
+        };
+        let mut spike = false;
+        if let Some((name, props)) = state.and_then(ferrite_data::blocks::state) {
+            match name {
+                "minecraft:slime_block" => ground.multiplier = 0.0,
+                "minecraft:hay_block" | "minecraft:honey_block" => ground.multiplier *= 0.2,
+                "minecraft:pointed_dripstone"
+                    if props.contains(&("vertical_direction", "up"))
+                        && props.contains(&("thickness", "tip")) =>
+                {
+                    ground.extra = 2.5;
+                    ground.multiplier *= 2.0;
+                    spike = true;
+                }
+                "minecraft:shelf_mushroom" => ground.distance = 0.5,
+                _ if name.ends_with("_bed") => ground.distance = 0.5,
+                _ => {}
+            }
+        }
+        (ground, spike)
     }
 
     /// Sends the riptide spin flag to this player and the other viewers in its dimension.
@@ -5991,6 +6053,24 @@ impl Player {
             || slow_falling
             || in_powder_snow
             || climbable_name.is_some();
+        if self.survival.fall_steps.len() > 1 {
+            let mut steps = std::mem::take(&mut self.survival.fall_steps);
+            for step in &mut steps {
+                step.reset = self.flying
+                    || slow_falling
+                    || blocks
+                        .block_state(step.feet[0], step.feet[1], step.feet[2])
+                        .is_some_and(stops_fall);
+            }
+            self.survival.fall_steps = steps;
+        }
+        let below = blocks.block_state(feet[0], (self.pos[1] - 0.2).floor() as i32, feet[2]);
+        let (fall_ground, spike) = if self.ground {
+            self.landing_ground(below)
+        } else {
+            Default::default()
+        };
+        self.survival.ground = fall_ground;
         let damage = self.survival.environment_tick(
             self.pos,
             self.ground,
@@ -6075,10 +6155,8 @@ impl Player {
                 }
             }
         }
-        static SLIME_BLOCK: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
         static HONEY_BLOCK: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
         static SCULK_SENSORS: std::sync::OnceLock<[Option<u16>; 2]> = std::sync::OnceLock::new();
-        let mut on_slime_block: Option<bool> = None;
         for (kind, amount) in damage.into_iter().flatten() {
             if kind == DamageKind::Drown {
                 // `EntityEvent.DROWN_PARTICLES`: the last air leaves in bubbles, whether or not
@@ -6099,34 +6177,24 @@ impl Player {
                 continue;
             }
             if kind == DamageKind::Fall {
-                let slime_safe = slow_falling
-                    || *on_slime_block.get_or_insert_with(|| {
-                        !self.sneaking
-                            && (*SLIME_BLOCK
-                                .get_or_init(|| ferrite_data::blocks::default_state("slime_block")))
-                            .is_some_and(|slime| {
-                                blocks.block_state(
-                                    feet[0],
-                                    (self.pos[1] - 0.2).floor() as i32,
-                                    feet[2],
-                                ) == Some(slime)
-                            })
-                    });
-                if slime_safe {
-                    continue;
-                }
                 let fall_loc = self.survival.last_fall_location.take();
                 let distance = self
                     .survival
                     .last_fall
                     .map_or(self.survival.fall_distance as f32, |(d, _)| d as f32);
-                let src = super::damage_source::Source::new("minecraft:fall", None, None)
-                    .with_fall(super::damage_source::FallInfo {
+                let cause = if spike {
+                    "minecraft:stalagmite"
+                } else {
+                    "minecraft:fall"
+                };
+                let src = super::damage_source::Source::new(cause, None, None).with_fall(
+                    super::damage_source::FallInfo {
                         distance,
                         damage: amount,
                         location: fall_loc,
-                    });
-                let msg = super::damage_source::props("minecraft:fall").map(|props| {
+                    },
+                );
+                let msg = super::damage_source::props(cause).map(|props| {
                     super::damage_source::death_message(&props, &self.name, &src, None)
                 });
                 self.hurt_with_message(kind, amount, msg);
@@ -6138,46 +6206,31 @@ impl Player {
         // distance and start height the survival tick just recorded.
         if let Some((distance, start_y)) = self.survival.last_fall.take() {
             self.survival.last_fall_location = None;
-            // Vanilla `FarmBlock.fallOn`: landing from a jump (> 0.5 blocks) tramples farmland to dirt.
-            if distance > 0.5
-                && matches!(self.gamemode, 0 | 2)
-                && let Some(source) = self.source.clone()
+            // `FarmlandBlock.fallOn`: the higher the fall, the likelier the soil is trampled.
+            let below_y = (self.pos[1] - 0.2).floor() as i32;
+            if self.gamemode != 3
+                && f64::from(self.rng.next_f32()) < distance - 0.5
+                && let Some(soil) = below
+                && ferrite_data::blocks::state(soil)
+                    .is_some_and(|(name, _)| name == "minecraft:farmland")
+                && let Some(dirt) = ferrite_data::blocks::default_state("dirt")
             {
-                let below_y = (self.pos[1] - 0.2).floor() as i32;
-                if let Some(cur) = source.block(feet[0], below_y, feet[2])
-                    && u16::try_from(cur)
-                        .ok()
-                        .and_then(ferrite_data::blocks::state)
-                        .is_some_and(|(name, _)| name == "minecraft:farmland")
-                    && let Some(dirt) = ferrite_data::blocks::default_state("dirt")
-                {
-                    let loc =
-                        ferrite_protocol::types::BlockPos::new(feet[0], below_y, feet[2]).pack();
-                    self.change_block(loc, Some(cur), u32::from(dirt));
-                }
+                let loc = ferrite_protocol::types::BlockPos::new(feet[0], below_y, feet[2]).pack();
+                self.change_block(loc, Some(u32::from(soil)), u32::from(dirt));
             }
-            if distance > 3.0 {
-                let fall_sound = if distance > 4.0 {
+            // `LivingEntity.causeFallDamage`: the player's own client plays both sounds itself.
+            let hurt = fall_ground.damage(distance);
+            if hurt > 0.0 && matches!(self.gamemode, 0 | 2) {
+                let cry = if hurt > 4.0 {
                     "minecraft:entity.player.big_fall"
                 } else {
                     "minecraft:entity.player.small_fall"
                 };
-                if let Some(sound) =
-                    ferrite_data::registries::id("minecraft:sound_event", fall_sound)
-                {
-                    send(
-                        self,
-                        &SoundEffect {
-                            sound: super::commands_extras::sound_holder(sound),
-                            source: VarInt(7),
-                            x: (self.pos[0] * 8.0) as i32,
-                            y: (self.pos[1] * 8.0) as i32,
-                            z: (self.pos[2] * 8.0) as i32,
-                            volume: 1.0,
-                            pitch: 1.0,
-                            seed: super::commands_extras::sound_seed(),
-                        },
-                    );
+                self.sound_to_others(cry, 1.0, 1.0);
+                if let Some(state) = below.filter(|&state| !is_air_state(state)) {
+                    let props = ferrite_data::block_props::get(state);
+                    let thud = props.place_sound.replace(".place", ".fall");
+                    self.sound_to_others(&thud, props.sound_volume * 0.5, props.sound_pitch * 0.75);
                 }
             }
             self.note_plain(super::recipe_unlock::PlainEvent {
@@ -8701,6 +8754,13 @@ impl Player {
                         self.dismount_to_safe_spot();
                     }
                 }
+                ServerboundPlay::MoveVehicle(p)
+                    if [p.x, p.y, p.z].iter().any(|v| v.is_nan())
+                        || !p.yaw.is_finite()
+                        || !p.pitch.is_finite() =>
+                {
+                    self.kick("Invalid move vehicle packet received");
+                }
                 ServerboundPlay::MoveVehicle(p) => {
                     let to = [p.x, p.y, p.z];
                     if self.pending_teleport.is_none()
@@ -8896,6 +8956,20 @@ impl Player {
                         self.awaiting_batch = false;
                     }
                 }
+                // `containsInvalidValues` ends the connection, whatever the server waits for.
+                ServerboundPlay::Position(p) if [p.x, p.y, p.z].iter().any(|v| v.is_nan()) => {
+                    self.kick("Invalid move player packet received");
+                }
+                ServerboundPlay::PositionRotation(p)
+                    if [p.x, p.y, p.z].iter().any(|v| v.is_nan())
+                        || !p.yaw.is_finite()
+                        || !p.pitch.is_finite() =>
+                {
+                    self.kick("Invalid move player packet received");
+                }
+                ServerboundPlay::Rotation(p) if !p.yaw.is_finite() || !p.pitch.is_finite() => {
+                    self.kick("Invalid move player packet received");
+                }
                 ServerboundPlay::Position(p) => {
                     if self.pending_teleport.is_none() {
                         let to = [p.x, p.y, p.z];
@@ -8920,8 +8994,9 @@ impl Player {
                                 self.teleport();
                                 continue;
                             }
-                            self.pos = to;
+                            let from = std::mem::replace(&mut self.pos, to);
                             self.set_ground(p.flags & 1 != 0);
+                            self.note_fall_step(from[1]);
                             changed = true;
                         } else {
                             self.teleport();
@@ -8952,10 +9027,11 @@ impl Player {
                                 self.teleport();
                                 continue;
                             }
-                            self.pos = to;
+                            let from = std::mem::replace(&mut self.pos, to);
                             self.yaw = p.yaw;
                             self.pitch = p.pitch;
                             self.set_ground(p.flags & 1 != 0);
+                            self.note_fall_step(from[1]);
                             changed = true;
                         } else {
                             self.teleport();
@@ -9309,6 +9385,18 @@ impl SeamSections {
     fn is_empty(self) -> bool {
         self.0 == [0; 4]
     }
+}
+
+/// Whether feet in this block end a fall: water, or something to climb or be caught in.
+fn stops_fall(state: u16) -> bool {
+    ferrite_fluid::fluid_state(u32::from(state)).kind == ferrite_fluid::FluidKind::Water
+        || ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
+            ferrite_data::tags::contains("block", "minecraft:climbable", name)
+                || matches!(
+                    name,
+                    "minecraft:cobweb" | "minecraft:sweet_berry_bush" | "minecraft:powder_snow"
+                )
+        })
 }
 
 /// `ServerExplosion.addOrAppendStack`: one blast drops equal items together, 16 to a stack.
@@ -10583,19 +10671,12 @@ impl Region {
         {
             let observers = tracking.lock().unwrap();
             let world_id = source.world_id();
-            for &(pos, state) in &applied {
-                changed_set.insert(pos);
-                let update = BlockUpdate {
-                    location: ferrite_protocol::types::BlockPos::new(pos[0], pos[1], pos[2]).pack(),
-                    block_state: VarInt(i32::from(state)),
-                };
-                broadcast_tracked_chunk(
-                    &observers,
-                    world_id,
-                    (pos[0].div_euclid(16), pos[2].div_euclid(16)),
-                    &packet(&update),
-                );
-            }
+            changed_set.extend(applied.iter().map(|&(pos, _)| pos));
+            let changes: Vec<_> = applied
+                .iter()
+                .map(|&(pos, state)| (pos, u32::from(state)))
+                .collect();
+            super::fluid::broadcast_updates(&observers, world_id, &changes);
         }
         for (pos, data) in entities {
             if changed_set.contains(pos) {
@@ -19868,7 +19949,15 @@ impl Region {
                 p.wear_slot_by(selected, cost, false);
             }
             for key in punched {
-                self.punch_placed(ctx, key, gamemode == 1);
+                self.punch_placed(
+                    ctx,
+                    key,
+                    if gamemode == 1 {
+                        Blow::Creative
+                    } else {
+                        Blow::Hit
+                    },
+                );
             }
             for (key, damage) in rammed {
                 let ignites = fire_aspect > 0 && gamemode != 1;
@@ -20978,14 +21067,23 @@ impl Region {
                 }
             }
         }
-        for hit in arrow::take_vehicle_hits() {
-            let tnt = self.entities.data(hit.vehicle).is_some_and(|data| {
+        for hit in arrow::take_thing_hits() {
+            if self.is_placed_entity(hit.thing) {
+                let damage_type = if hit.kind == arrow::Kind::Trident {
+                    "minecraft:trident"
+                } else {
+                    "minecraft:arrow"
+                };
+                self.shoot_placed(ctx, hit.thing, damage_type, hit.owner);
+                continue;
+            }
+            let tnt = self.entities.data(hit.thing).is_some_and(|data| {
                 ferrite_data::entity_props::get(data.kind).key == "minecraft:tnt_minecart"
             });
             if tnt && hit.burning {
-                self.explode_tnt_cart(ctx, hit.vehicle, hit.speed_sqr);
+                self.explode_tnt_cart(ctx, hit.thing, hit.speed_sqr);
             } else {
-                self.hurt_vehicle(ctx, hit.vehicle, hit.damage, false, false);
+                self.hurt_vehicle(ctx, hit.thing, hit.damage, false, false);
             }
         }
         for impact in block_hits {
@@ -21059,6 +21157,9 @@ impl Region {
             .extend(shot);
         let mut fires: Vec<[i32; 3]> = Vec::new();
         for landing in arrow::tick_thrown(&mut self.entities, &blocks, &players) {
+            if let arrow::HitTarget::Thing(thing) = landing.hit {
+                self.throw_at_thing(ctx, thing, landing.kind, landing.owner);
+            }
             if let Some(block) = landing.block {
                 let allowed = projectiles_can_break_blocks
                     && self.projectile_may_break(ctx, landing.owner, block);
@@ -21205,6 +21306,7 @@ impl Region {
                             m.fire = prev_fire;
                         }
                     }
+                    arrow::HitTarget::Thing(_) => {}
                     arrow::HitTarget::Block { adjacent } => {
                         let mob_owner = landing.owner.is_some();
                         if !mob_owner || Self::mob_griefing(ctx) {
@@ -23013,8 +23115,7 @@ impl Region {
         }
         for key in fallen {
             // Once for a framed item, once for the frame itself.
-            self.punch_placed(ctx, key, false);
-            self.punch_placed(ctx, key, false);
+            self.punch_placed(ctx, key, Blow::Everything);
         }
     }
 
@@ -23127,9 +23228,76 @@ impl Region {
         })
     }
 
+    /// A projectile struck something placed (`ArmorStand.hurtServer`,
+    /// `BlockAttachedEntity.hurtServer`).
+    fn shoot_placed(
+        &mut self,
+        ctx: &TickContext,
+        key: ferrite_entity::EntityKey,
+        damage_type: &str,
+        owner: Option<Uuid>,
+    ) {
+        let shooter = owner.and_then(|owner| self.players.get(&owner));
+        let creative = shooter.is_some_and(|p| p.gamemode == 1);
+        let by_mob = owner.is_some_and(|owner| mob::kind_of_uuid(&self.entities, owner).is_some());
+        if by_mob && !Self::mob_griefing(ctx) {
+            return;
+        }
+        let stand = self.entities.data(key).is_some_and(|data| {
+            ferrite_data::entity_props::get(data.kind).key == "minecraft:armor_stand"
+        });
+        let blow = if creative {
+            Blow::Creative
+        } else if stand {
+            Blow::Everything
+        } else {
+            Blow::Hit
+        };
+        if stand
+            && (shooter.is_some_and(|p| p.gamemode == 2)
+                || !matches!(
+                    damage_type,
+                    "minecraft:arrow"
+                        | "minecraft:trident"
+                        | "minecraft:fireball"
+                        | "minecraft:wither_skull"
+                        | "minecraft:wind_charge"
+                ))
+        {
+            return;
+        }
+        self.punch_placed(ctx, key, blow);
+    }
+
+    /// What a thrown item, a fireball or a wind charge does to a vehicle or something placed.
+    fn throw_at_thing(
+        &mut self,
+        ctx: &TickContext,
+        key: ferrite_entity::EntityKey,
+        kind: arrow::Kind,
+        owner: Option<Uuid>,
+    ) {
+        use arrow::Kind;
+        let (damage_type, damage, burns) = match kind {
+            Kind::Snowball | Kind::Egg | Kind::EnderPearl => ("minecraft:thrown", 0.0, false),
+            Kind::SmallFireball => ("minecraft:fireball", 5.0, true),
+            Kind::Fireball => ("minecraft:fireball", 6.0, true),
+            Kind::WitherSkull => ("minecraft:wither_skull", 8.0, false),
+            Kind::WindCharge | Kind::BreezeWindCharge => ("minecraft:wind_charge", 1.0, false),
+            Kind::ShulkerBullet => ("minecraft:mob_projectile", 4.0, false),
+            // Bottles and dragon fireballs only break.
+            _ => return,
+        };
+        if self.is_placed_entity(key) {
+            self.shoot_placed(ctx, key, damage_type, owner);
+        } else {
+            self.hurt_vehicle(ctx, key, damage, false, burns);
+        }
+    }
+
     /// `HangingEntity.hurtServer`, `ItemFrame.hurtServer` and `ArmorStand.hurtServer`: what a
-    /// player's hit does to something placed. Nothing is dropped in creative mode.
-    fn punch_placed(&mut self, ctx: &TickContext, key: ferrite_entity::EntityKey, creative: bool) {
+    /// hit does to something placed. Nothing is dropped in creative mode.
+    fn punch_placed(&mut self, ctx: &TickContext, key: ferrite_entity::EntityKey, blow: Blow) {
         use ferrite_entity::non_mob::ITEM_FRAME_ITEM_INDEX;
         let (Some(data), Some(pos)) = (self.entities.data(key), self.entities.pos(key)) else {
             return;
@@ -23152,9 +23320,15 @@ impl Region {
             }
             _ => None,
         };
+        let creative = blow == Blow::Creative;
         let mut drops = Vec::new();
         let mut broken = true;
-        if let Some(item) = framed {
+        if blow == Blow::Everything
+            && let Some(item) = framed.and_then(|item| u16::try_from(item).ok())
+        {
+            drops.push(ferrite_item::ItemStack::with_count(item, 1));
+        }
+        if let Some(item) = framed.filter(|_| blow != Blow::Everything && blow != Blow::Blast) {
             // The first hit takes the item out and leaves the frame.
             broken = false;
             if let Some(data) = self.entities.data_mut(key) {
@@ -23170,7 +23344,12 @@ impl Region {
                 drops.push(ferrite_item::ItemStack::with_count(item, 1));
             }
         } else {
-            if kind == "minecraft:armor_stand" && !creative {
+            if blow == Blow::Blast
+                && let Some(item) = framed.and_then(|item| u16::try_from(item).ok())
+            {
+                drops.push(ferrite_item::ItemStack::with_count(item, 1));
+            }
+            if kind == "minecraft:armor_stand" && blow == Blow::Hit {
                 let now = ctx.state.lock().map_or(0, |state| state.game_time);
                 let again = self
                     .stand_hits
@@ -23181,6 +23360,8 @@ impl Region {
                     self.broadcast_status(ctx, key, 32);
                     return;
                 }
+            }
+            if kind == "minecraft:armor_stand" {
                 drops.extend(
                     [
                         ferrite_entity::EquipmentSlot::Feet,
@@ -23196,6 +23377,8 @@ impl Region {
             // A knot gives nothing itself: the leads go back to the mobs' own drop.
             let own = match kind {
                 "minecraft:leash_knot" => None,
+                // `ArmorStand.brokenByAnything`: a blast leaves only what it wore.
+                "minecraft:armor_stand" if blow == Blow::Blast => None,
                 other => ferrite_item::item_id(other),
             };
             drops.extend(own.map(|item| ferrite_item::ItemStack::with_count(item, 1)));
@@ -23277,7 +23460,7 @@ impl Region {
         ignites: bool,
     ) {
         use ferrite_entity::vehicle::{self, VehicleHit};
-        let hit = vehicle::hurt(&mut self.entities, key, damage, creative);
+        let hit = vehicle::hurt(&mut self.entities, key, damage, creative, ignites);
         if !matches!(hit, VehicleHit::Destroyed | VehicleHit::Discarded) {
             return;
         }
@@ -25711,6 +25894,15 @@ impl Region {
             center[2] + radius,
         );
         let mut chained = Vec::new();
+        // What hangs on a wall survives a blast that starts in water.
+        let drenched = source
+            .block(
+                center[0].floor() as i32,
+                center[1].floor() as i32,
+                center[2].floor() as i32,
+            )
+            .and_then(|state| u16::try_from(state).ok())
+            .is_some_and(|state| ferrite_data::block_props::get(state).fluid.is_some());
         for key in self.entities.query_vec(area) {
             if self
                 .entities
@@ -25726,6 +25918,18 @@ impl Region {
             // `VehicleEntity.ignoreExplosion`: a creeper that may not grief leaves them alone.
             if damage > 0.0 && breaks {
                 self.hurt_vehicle(ctx, key, damage, false, true);
+            }
+            // `Explosion.shouldAffectBlocklikeEntities`, `BlockAttachedEntity.ignoreExplosion`.
+            if damage > 0.0
+                && self.is_placed_entity(key)
+                && (breaks || Self::mob_griefing(ctx))
+                && !(drenched
+                    && self.entities.data(key).is_some_and(|data| {
+                        ferrite_data::entity_props::get(data.kind).key != "minecraft:armor_stand"
+                    }))
+            {
+                self.punch_placed(ctx, key, Blow::Blast);
+                continue;
             }
             if damage > 0.0 {
                 let hooks = self.damage_hooks(ctx);
@@ -27477,6 +27681,23 @@ impl Region {
                             } => self.explode_tnt_cart(ctx, cart, speed_sqr),
                             ferrite_entity::vehicle::VehicleEvent::TntPrime { cart } => {
                                 self.prime_tnt_cart(ctx, cart);
+                            }
+                            ferrite_entity::vehicle::VehicleEvent::Hurt {
+                                vehicle,
+                                damage,
+                                fire,
+                                hiss,
+                            } => {
+                                if hiss && let Some(pos) = self.entities.pos(vehicle) {
+                                    let pitch = 2.0 + self.rng.next_f32() * 0.4;
+                                    self.play_sound_near(
+                                        pos,
+                                        "minecraft:entity.generic.burn",
+                                        0.4,
+                                        pitch,
+                                    );
+                                }
+                                self.hurt_vehicle(ctx, vehicle, damage, false, fire);
                             }
                             ferrite_entity::vehicle::VehicleEvent::HopperSuck { cart } => {
                                 super::hopper::cart_suck(
@@ -34855,7 +35076,7 @@ mod tests {
         let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap();
         let at = |x: i32| [x, 80, 8];
         let block = |x: i32| source.block(x, 80, 8).unwrap() as u16;
-        let mut pour = |player: &mut Player, item: &str, x: i32, face: i32| {
+        let pour = |player: &mut Player, item: &str, x: i32, face: i32| {
             player
                 .inventory
                 .set(slot, ferrite_item::ItemStack::from_name(item).unwrap());
@@ -35614,22 +35835,22 @@ mod tests {
                 item_id: i32::from(ferrite_item::item_id("minecraft:apple").unwrap()),
             }),
         );
-        region.punch_placed(&ctx, frame, false);
+        region.punch_placed(&ctx, frame, Blow::Hit);
         assert!(!gone(&region, frame), "the item comes out first");
         assert_eq!(dropped(&region), 2);
-        region.punch_placed(&ctx, frame, false);
+        region.punch_placed(&ctx, frame, Blow::Hit);
         assert!(gone(&region, frame));
         assert_eq!(dropped(&region), 3);
 
         let stand = place(&mut region, "minecraft:armor_stand");
-        region.punch_placed(&ctx, stand, false);
+        region.punch_placed(&ctx, stand, Blow::Hit);
         assert!(!gone(&region, stand), "one tap only shakes it");
-        region.punch_placed(&ctx, stand, false);
+        region.punch_placed(&ctx, stand, Blow::Hit);
         assert!(gone(&region, stand));
         assert_eq!(dropped(&region), 4);
 
         let creative = place(&mut region, "minecraft:armor_stand");
-        region.punch_placed(&ctx, creative, true);
+        region.punch_placed(&ctx, creative, Blow::Creative);
         assert!(gone(&region, creative));
         assert_eq!(dropped(&region), 4);
     }

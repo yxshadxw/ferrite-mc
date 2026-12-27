@@ -107,74 +107,87 @@ pub fn brush_block(
     Some((plain_state, Some(loot)))
 }
 
-/// Vanilla `LecternBlock.useItemOn` / `LecternBlockEntity`: places a written/writable book onto
-/// an empty lectern, or turns the page (and extracts when sneaking) when a book is present.
-/// Returns `(new_state, extracted_book, consumed_held)`.
-pub fn interact_lectern(
+/// `LecternBlock.tryPlaceBook`: puts a book on an empty lectern. The new block state.
+pub fn place_lectern_book(
     source: &AnvilChunkSource,
     pos: [i32; 3],
     state: u16,
     held: &ItemStack,
-    sneaking: bool,
-) -> Option<(u16, Option<ItemStack>, bool)> {
-    let (name, _) = ferrite_data::blocks::state(state)?;
-    if name != "minecraft:lectern" {
+) -> Option<u16> {
+    let is_book = held
+        .name()
+        .is_some_and(|name| ferrite_data::tags::contains("item", "minecraft:lectern_books", name));
+    if !is_book || property(state, "has_book") != Some("false") {
         return None;
     }
-    let has_book = property(state, "has_book") == Some("true");
-    if !has_book {
-        if !matches!(
-            held.name(),
-            Some("minecraft:written_book" | "minecraft:writable_book")
-        ) {
-            return None;
-        }
-        let mut book = held.clone();
-        book.count = 1;
-        ensure_by_block(source, pos, "minecraft:lectern");
-        if let Ok(book_nbt) = book.to_nbt() {
-            let _ = source.update_block_entity(pos[0], pos[1], pos[2], |be| {
-                if let Some(be) = be.as_mut() {
-                    be.data
-                        .insert("Book".into(), Tag::Compound(book_nbt.clone()));
-                    be.data.insert("Page".into(), Tag::Int(0));
-                    return (true, ());
-                }
-                (false, ())
-            });
-        }
-        let next = with_props(state, &[("has_book", "true")])?;
-        let _ = source.set_block(pos[0], pos[1], pos[2], u32::from(next));
-        Some((next, None, true))
-    } else if sneaking {
-        let mut taken = None;
-        let _ = source.update_block_entity(pos[0], pos[1], pos[2], |be| {
-            if let Some(be) = be.as_mut() {
-                if let Some(Tag::Compound(book_nbt)) = be.data.shift_remove("Book") {
-                    taken = ItemStack::from_nbt(&book_nbt).ok();
-                }
-                be.data.insert("Page".into(), Tag::Int(0));
-                return (true, ());
+    let book = held.copy_with_count(1).to_nbt().ok()?;
+    ensure_by_block(source, pos, "minecraft:lectern");
+    source
+        .update_block_entity(pos[0], pos[1], pos[2], |entity| {
+            let Some(entity) = entity.as_mut() else {
+                return (false, ());
+            };
+            entity.data.insert("Book".into(), Tag::Compound(book));
+            entity.data.insert("Page".into(), Tag::Int(0));
+            (true, ())
+        })
+        .ok()?;
+    with_props(state, &[("has_book", "true"), ("powered", "false")])
+}
+
+/// Takes the book off a lectern (`LecternMenu.clickMenuButton` 3).
+pub fn take_lectern_book(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<ItemStack> {
+    source
+        .update_block_entity(pos[0], pos[1], pos[2], |entity| {
+            let Some(entity) = entity.as_mut() else {
+                return (false, None);
+            };
+            let Some(Tag::Compound(book)) = entity.data.shift_remove("Book") else {
+                return (false, None);
+            };
+            entity.data.shift_remove("Page");
+            (true, ItemStack::from_nbt(&book).ok())
+        })
+        .ok()
+        .flatten()
+}
+
+/// The book on a lectern and the page it is open at.
+pub fn lectern_book(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<(ItemStack, i32)> {
+    let entity = source.block_entity(pos[0], pos[1], pos[2])?;
+    let Some(Tag::Compound(book)) = entity.data.get("Book") else {
+        return None;
+    };
+    let last = (lectern_pages(book) - 1).max(0);
+    let page = match entity.data.get("Page") {
+        Some(Tag::Int(page)) => (*page).clamp(0, last),
+        _ => 0,
+    };
+    Some((ItemStack::from_nbt(book).ok()?, page))
+}
+
+/// `LecternBlockEntity.setPage`: whether the book is now open at another page.
+pub fn turn_lectern_page(source: &AnvilChunkSource, pos: [i32; 3], page: i32) -> bool {
+    source
+        .update_block_entity(pos[0], pos[1], pos[2], |entity| {
+            let Some(entity) = entity.as_mut() else {
+                return (false, false);
+            };
+            let Some(Tag::Compound(book)) = entity.data.get("Book") else {
+                return (false, false);
+            };
+            let page = page.clamp(0, (lectern_pages(book) - 1).max(0));
+            let old = match entity.data.get("Page") {
+                Some(Tag::Int(old)) => *old,
+                _ => 0,
+            };
+            if old == page {
+                return (false, false);
             }
-            (false, ())
-        });
-        let next = with_props(state, &[("has_book", "false")])?;
-        let _ = source.set_block(pos[0], pos[1], pos[2], u32::from(next));
-        Some((next, taken, false))
-    } else {
-        let _ = source.update_block_entity(pos[0], pos[1], pos[2], |be| {
-            if let Some(be) = be.as_mut() {
-                let page = match be.data.get("Page") {
-                    Some(Tag::Int(p)) => (*p + 1) % 15,
-                    _ => 1,
-                };
-                be.data.insert("Page".into(), Tag::Int(page));
-                return (true, ());
-            }
-            (false, ())
-        });
-        Some((state, None, false))
-    }
+            entity.data.insert("Page".into(), Tag::Int(page));
+            (true, true)
+        })
+        .unwrap_or(false)
 }
 
 /// Vanilla `DecoratedPotBlock.useItemOn`: stores up to one full stack of a single item type in
@@ -215,6 +228,22 @@ pub fn insert_decorated_pot(
         (false, ())
     });
     Some(inserted)
+}
+
+/// Takes the stack out of a decorated pot that breaks.
+pub fn take_pot_item(source: &AnvilChunkSource, pos: [i32; 3]) -> Option<ItemStack> {
+    source
+        .update_block_entity(pos[0], pos[1], pos[2], |entity| {
+            let stored = entity
+                .as_mut()
+                .and_then(|entity| entity.data.shift_remove("item"));
+            match stored {
+                Some(Tag::Compound(item)) => (true, ItemStack::from_nbt(&item).ok()),
+                _ => (false, None),
+            }
+        })
+        .ok()
+        .flatten()
 }
 
 /// The comparator strength of a decorated pot.
@@ -512,21 +541,51 @@ mod tests {
         );
         assert!(loot.is_some_and(|s| !s.is_empty()));
 
-        // 2. Lectern place book + turn page + sneak extract.
+        // 2. A lectern takes a book, turns its pages and gives it back.
         let lectern = ferrite_data::blocks::default_state("lectern").unwrap();
+        let at = [4, 64, 4];
         source.set_block(4, 64, 4, u32::from(lectern)).unwrap();
-        let book = ItemStack::from_name("minecraft:written_book").unwrap();
-        let (placed_st, _, consumed) =
-            interact_lectern(&source, [4, 64, 4], lectern, &book, false).unwrap();
-        assert!(consumed);
-        assert_eq!(property(placed_st, "has_book"), Some("true"));
-        let (removed_st, taken, _) =
-            interact_lectern(&source, [4, 64, 4], placed_st, &ItemStack::empty(), true).unwrap();
-        assert_eq!(property(removed_st, "has_book"), Some("false"));
-        assert_eq!(
-            taken.as_ref().and_then(ItemStack::name),
-            Some("minecraft:written_book")
+        let page = |text: &str| {
+            let mut page = Compound::new();
+            page.insert("raw".into(), Tag::String(text.into()));
+            page
+        };
+        let mut content = Compound::new();
+        content.insert(
+            "pages".into(),
+            Tag::List(List::Compound(vec![page("a"), page("b"), page("c")])),
         );
+        let mut components = Compound::new();
+        components.insert(
+            "minecraft:writable_book_content".into(),
+            Tag::Compound(content),
+        );
+        let mut book = Compound::new();
+        book.insert("id".into(), Tag::String("minecraft:writable_book".into()));
+        book.insert("count".into(), Tag::Int(1));
+        book.insert("components".into(), Tag::Compound(components));
+        let book = ItemStack::from_nbt(&book).unwrap();
+        assert_eq!(
+            place_lectern_book(
+                &source,
+                at,
+                lectern,
+                &ItemStack::from_name("minecraft:book").unwrap()
+            ),
+            None
+        );
+        let placed = place_lectern_book(&source, at, lectern, &book).unwrap();
+        assert_eq!(property(placed, "has_book"), Some("true"));
+        assert_eq!(place_lectern_book(&source, at, placed, &book), None);
+        assert_eq!(lectern_signal(&source, at), 1);
+        assert!(!turn_lectern_page(&source, at, -1));
+        assert!(turn_lectern_page(&source, at, 1));
+        assert_eq!(lectern_signal(&source, at), 8);
+        assert!(turn_lectern_page(&source, at, 9));
+        assert_eq!(lectern_book(&source, at), Some((book.clone(), 2)));
+        assert_eq!(lectern_signal(&source, at), 15);
+        assert_eq!(take_lectern_book(&source, at), Some(book));
+        assert_eq!(lectern_book(&source, at), None);
 
         // 3. Decorated pot stores matching stack.
         let pot = ferrite_data::blocks::default_state("decorated_pot").unwrap();

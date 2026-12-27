@@ -35,6 +35,48 @@ pub const FIRE_BLOCK_TICKS: i32 = 160;
 pub const STARVE_INTERVAL: i32 = 80;
 /// `Player.causeFallDamage`: `safe_fall_distance` attribute default.
 pub const SAFE_FALL_DISTANCE: f64 = 3.0;
+
+/// One accepted move of a client: the heights it went between and whether it ended on the ground.
+#[derive(Clone, Copy, Debug)]
+pub struct FallStep {
+    pub from: f64,
+    pub to: f64,
+    /// The feet after the move.
+    pub feet: [i32; 3],
+    pub ground: bool,
+    /// The feet ended in something that stops a fall.
+    pub reset: bool,
+}
+
+/// What a landing hurts (`Block.fallOn` and `LivingEntity.calculateFallDamage`).
+#[derive(Clone, Copy, Debug)]
+pub struct FallGround {
+    /// Part of the distance that counts, less than one for beds.
+    pub distance: f64,
+    /// Blocks added to the distance, for a stalagmite.
+    pub extra: f64,
+    pub multiplier: f64,
+    /// The `safe_fall_distance` attribute.
+    pub safe: f64,
+}
+
+impl Default for FallGround {
+    fn default() -> Self {
+        Self {
+            distance: 1.0,
+            extra: 0.0,
+            multiplier: 1.0,
+            safe: SAFE_FALL_DISTANCE,
+        }
+    }
+}
+
+impl FallGround {
+    pub fn damage(&self, fallen: f64) -> f32 {
+        ((fallen * self.distance + self.extra + 1.0e-6 - self.safe) * self.multiplier).floor()
+            as f32
+    }
+}
 /// `Player.isBelowWorld`: `level.getMinBuildHeight() - 64` (min height -64 in the overworld).
 pub const VOID_Y: f64 = -128.0;
 /// `minecraft:consumable` default `consume_seconds` (1.6 s) in ticks.
@@ -47,7 +89,7 @@ const MAX_EXHAUSTION: f32 = 40.0;
 /// needs the type tags, the death message and the invulnerability bypass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DamageKind {
-    /// `DamageTypes.FALL`: `ceil(fallDistance - safeFallDistance)`.
+    /// `DamageTypes.FALL`: see [`FallGround::damage`].
     Fall,
     /// `DamageTypes.DROWN`: 2 damage when the air supply reaches -20.
     Drown,
@@ -435,6 +477,11 @@ pub struct Survival {
     /// Set by the caller each tick when the player is in a medium that cancels a fall
     /// (water, climbable block, cobweb, powder snow, gliding, slow falling).
     pub fall_reset: bool,
+    /// Where the client went since the last tick, when it sent more than one move: a late
+    /// connection delivers a whole fall and its landing at once.
+    pub fall_steps: Vec<FallStep>,
+    /// The ground a landing of this tick hits.
+    pub ground: FallGround,
     /// The distance and start height of the last landing, for `fall_from_height`.
     pub last_fall: Option<(f64, f64)>,
     /// Last climbable block or water touched before a fall (`CombatTracker.recordFallLocation`).
@@ -543,6 +590,8 @@ impl Default for Survival {
             sleep_ticks: 0,
             fall_distance: 0.0,
             fall_reset: false,
+            fall_steps: Vec::new(),
+            ground: FallGround::default(),
             last_fall: None,
             last_fall_location: None,
             explosion_push: None,
@@ -750,6 +799,7 @@ impl Survival {
         if self.invulnerable > 0 {
             self.invulnerable -= 1;
         }
+        let steps = std::mem::take(&mut self.fall_steps);
         if self.dead || gamemode == 3 {
             self.last_pos = pos;
             self.was_ground = on_ground;
@@ -775,9 +825,28 @@ impl Survival {
         // (`Entity.checkFallDamage`).
         // A drop larger than any real fall in one tick is a teleport (terminal velocity is
         // ~3.9 blocks/tick); creative players never accumulate a fall.
-        let teleported = (self.last_pos[1] - pos[1]).abs() > 8.0;
-        if pos[1] < self.last_pos[1] && !teleported && gamemode != 3 {
-            self.fall_distance += self.last_pos[1] - pos[1];
+        let teleported = steps.len() < 2 && (self.last_pos[1] - pos[1]).abs() > 8.0;
+        let mut landing = 0.0_f64;
+        // `handleMovePlayer` checks the fall with every packet; only the last one is left to
+        // the block and fluid state of this tick.
+        let last = steps.len().saturating_sub(1);
+        for step in &steps[..last] {
+            if step.reset || self.fall_reset && step.ground {
+                self.fall_distance = 0.0;
+            } else {
+                self.fall_distance += (step.from - step.to).max(0.0);
+            }
+            if step.ground {
+                if self.fall_distance > landing {
+                    landing = self.fall_distance;
+                    self.last_fall = Some((landing, step.to + landing));
+                }
+                self.fall_distance = 0.0;
+            }
+        }
+        let from = steps.last().map_or(self.last_pos[1], |step| step.from);
+        if pos[1] < from && !teleported && gamemode != 3 {
+            self.fall_distance += from - pos[1];
         }
         if teleported || gamemode == 3 || self.fall_reset {
             self.fall_distance = 0.0;
@@ -787,14 +856,17 @@ impl Survival {
             self.explosion_push = None;
         }
         if on_ground {
-            if self.fall_distance > 0.0 {
-                self.last_fall = Some((self.fall_distance, pos[1] + self.fall_distance));
-            }
-            if self.fall_distance > SAFE_FALL_DISTANCE && survival {
-                let damage = (self.fall_distance - SAFE_FALL_DISTANCE).ceil() as f32;
-                queue_damage(&mut queue, DamageKind::Fall, damage);
+            if self.fall_distance > landing {
+                landing = self.fall_distance;
+                self.last_fall = Some((landing, pos[1] + landing));
             }
             self.fall_distance = 0.0;
+        }
+        if landing > 0.0 && survival {
+            let damage = self.ground.damage(landing);
+            if damage > 0.0 {
+                queue_damage(&mut queue, DamageKind::Fall, damage);
+            }
         }
         self.last_pos = pos;
         self.was_ground = on_ground;
@@ -1216,11 +1288,11 @@ mod tests {
         let queue = s.environment_tick([0.5, 67.0, 0.5], true, false, false, false, 0, false);
         assert!(damage(queue).is_empty());
         assert_eq!(s.fall_distance, 0.0);
-        // 6.2 blocks: ceil(3.2) = 4 damage.
+        // 6.2 blocks: floor(3.2) = 3 damage.
         s.last_pos = [0.5, 70.0, 0.5];
         s.was_ground = false;
         let queue = s.environment_tick([0.5, 63.8, 0.5], true, false, false, false, 0, false);
-        assert_eq!(damage(queue), [(DamageKind::Fall, 4.0)]);
+        assert_eq!(damage(queue), [(DamageKind::Fall, 3.0)]);
         // Falling into water takes no fall damage.
         s.last_pos = [0.5, 70.0, 0.5];
         s.was_ground = false;

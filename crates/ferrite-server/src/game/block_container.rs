@@ -621,7 +621,8 @@ pub fn take_contents(
     else {
         return Vec::new();
     };
-    if inventory_slots(name).is_none() {
+    let shows_items = name == super::bookshelf::BLOCK || name.ends_with("_shelf");
+    if inventory_slots(name).is_none() && !shows_items {
         return Vec::new();
     }
     source
@@ -659,6 +660,12 @@ pub fn take_all_contents(
     }
     if name == Some("minecraft:jukebox") {
         out.extend(super::jukebox::take(source, pos));
+    }
+    if name == Some("minecraft:lectern") {
+        out.extend(super::block_entities_extra::take_lectern_book(source, pos));
+    }
+    if name == Some("minecraft:decorated_pot") {
+        out.extend(super::block_entities_extra::take_pot_item(source, pos));
     }
     out
 }

@@ -201,6 +201,10 @@ mod play_tests {
             pitch: 0.0,
         });
         rt(PlayKeepAlive { id: 5 });
+        rt(SectionBlocksUpdate {
+            section: [-3, -4, 7],
+            blocks: vec![(0, 0), (4095, 1), (0x3a5, 40_000)],
+        });
         rt(ClientKeepAlive { id: 5 });
         rt(ChunkData {
             x: 0,

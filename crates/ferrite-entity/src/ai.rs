@@ -5683,11 +5683,32 @@ pub fn tick_full_with_scratch(
             vel.x *= 0.4;
             vel.z *= 0.4;
         }
-        let fall_multiplier = match landing_block {
-            Some("minecraft:slime_block") => 0.0,
-            Some("minecraft:hay_block" | "minecraft:honey_block") => 0.2,
-            Some(name) if name.ends_with("_bed") => 0.5,
-            _ => 1.0,
+        // `Block.fallOn`: the part of the distance that counts, blocks added to it and the
+        // multiplier.
+        let (fall_share, fall_extra, fall_multiplier) = match landing_block {
+            Some("minecraft:slime_block") => (1.0, 0.0, 0.0),
+            Some("minecraft:hay_block" | "minecraft:honey_block") => (1.0, 0.0, 0.2),
+            Some("minecraft:shelf_mushroom") => (0.5, 0.0, 1.0),
+            Some(name) if name.ends_with("_bed") => (0.5, 0.0, 1.0),
+            Some("minecraft:pointed_dripstone") => {
+                let tip = blocks
+                    .block_state(
+                        end_pos.x.floor() as i32,
+                        (end_pos.y - 0.2).floor() as i32,
+                        end_pos.z.floor() as i32,
+                    )
+                    .and_then(ferrite_data::blocks::state)
+                    .is_some_and(|(_, props)| {
+                        props.contains(&("vertical_direction", "up"))
+                            && props.contains(&("thickness", "tip"))
+                    });
+                if tip {
+                    (1.0, 2.5, 2.0)
+                } else {
+                    (1.0, 0.0, 1.0)
+                }
+            }
+            _ => (1.0, 0.0, 1.0),
         };
         if on_ground
             && !in_water
@@ -5754,7 +5775,12 @@ pub fn tick_full_with_scratch(
             let distance = state.fall_distance + fallen;
             state.fall_distance = 0.0;
             if distance > 0.0 && fall_multiplier > 0.0 {
-                mob::apply_fall_damage_scaled(store, key, distance, fall_multiplier);
+                mob::apply_fall_damage_scaled(
+                    store,
+                    key,
+                    distance * fall_share + fall_extra,
+                    fall_multiplier,
+                );
                 // `Creeper.causeFallDamage`: a landing winds the fuse forward.
                 if let Some(state) = mob::state_mut(store, key)
                     && state.kind == MobKind::Creeper

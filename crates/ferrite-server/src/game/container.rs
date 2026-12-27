@@ -106,6 +106,8 @@ pub enum OpenAt {
     BrewingStand([i32; 3]),
     /// A beacon, whose pyramid level and effects live in its block entity.
     Beacon([i32; 3]),
+    /// A lectern, whose book and page live in its block entity.
+    Lectern([i32; 3]),
     /// An anvil, which has no block entity.
     Anvil([i32; 3]),
     /// A crafter, whose nine inputs and disabled bits live in its block entity.
@@ -503,6 +505,11 @@ impl Player {
                 block_name(source, [*x, *y, *z]) == Some("minecraft:beacon")
                     && self.within_reach([*x, *y, *z])
             }
+            Some(OpenAt::Lectern(pos)) => {
+                super::block_entities_extra::lectern_book(source, *pos).is_some()
+                    && block_name(source, *pos) == Some("minecraft:lectern")
+                    && self.within_reach(*pos)
+            }
             Some(OpenAt::Anvil([x, y, z])) => {
                 block_name(source, [*x, *y, *z]) == Some("minecraft:anvil")
                     && self.within_reach([*x, *y, *z])
@@ -586,7 +593,8 @@ impl Player {
         if menu.container_id() != p.window.0 {
             return;
         }
-        if self.gamemode == 3 {
+        // The book of a lectern only leaves through its button.
+        if self.gamemode == 3 || menu.kind() == ferrite_inventory::MenuKind::Lectern {
             let full = menu.broadcast_full_state(&self.inventory);
             emit(self, vec![full]);
             return;
@@ -932,6 +940,10 @@ impl Player {
         else {
             return;
         };
+        if menu.kind() == ferrite_inventory::MenuKind::Lectern {
+            self.press_lectern_button(p.button.0);
+            return;
+        }
         // Vanilla `EnchantmentMenu.doClick` refuses a choice the player cannot pay for.
         if self.gamemode != 1 {
             let cost = menu.enchant_cost(p.button.0);
@@ -963,6 +975,56 @@ impl Player {
                 );
             }
         }
+    }
+
+    /// `LecternMenu.clickMenuButton`: the page buttons and "take book".
+    fn press_lectern_button(&mut self, button: i32) {
+        let (Some(OpenAt::Lectern(at)), Some(source)) =
+            (self.menus.open_at.clone(), self.source.clone())
+        else {
+            return;
+        };
+        let Some(state) = source
+            .block(at[0], at[1], at[2])
+            .and_then(|state| u16::try_from(state).ok())
+        else {
+            return;
+        };
+        let Some((_, page)) = super::block_entities_extra::lectern_book(&source, at) else {
+            return;
+        };
+        let to = match button {
+            100.. => button - 100,
+            1 => page - 1,
+            2 => page + 1,
+            3 if self.gamemode != 2 => {
+                if let Some(mut book) = super::block_entities_extra::take_lectern_book(&source, at)
+                {
+                    self.inventory.add(&mut book, false);
+                    if !book.is_empty() {
+                        self.menus.thrown.push(book);
+                    }
+                }
+                if let Some(empty) =
+                    super::blocks::with_props(state, &[("has_book", "false"), ("powered", "false")])
+                {
+                    super::blocks::change(self, at, empty);
+                }
+                return;
+            }
+            _ => return,
+        };
+        if super::block_entities_extra::turn_lectern_page(&source, at, to) {
+            // `LecternBlock.signalPageChange`: a pulse of two ticks and the sound of the page.
+            if let Some(powered) = super::blocks::with_props(state, &[("powered", "true")]) {
+                super::blocks::change(self, at, powered);
+                self.changed_blocks.push(at);
+            }
+            self.button_press.push((at, 2));
+            super::blocks::broadcast_level_event(self, at, 1043, 0);
+        }
+        self.load_shared_contents();
+        self.sync_containers();
     }
 
     /// `Player#openMerchant`: a trading screen for offers a plugin defined. The open menu tracks
@@ -1315,6 +1377,12 @@ impl Player {
                 let items = block_container::load(source, opened);
                 if items.len() == menu.container().len() {
                     menu.container_mut().clone_from_slice(&items);
+                }
+            }
+            (Some(OpenAt::Lectern(pos)), Some(source), Some(menu)) => {
+                if let Some((book, page)) = super::block_entities_extra::lectern_book(source, *pos)
+                {
+                    menu.show_lectern(book, page);
                 }
             }
             (Some(OpenAt::EntityChest(id)), _, Some(menu)) => {
@@ -2381,47 +2449,41 @@ impl Player {
             return true;
         }
         if block_name(&source, [pos.x, pos.y, pos.z]) == Some("minecraft:lectern")
-            && let Some(cur_state) = state.and_then(|s| u16::try_from(s).ok())
+            && let Some(lectern) = state.and_then(|s| u16::try_from(s).ok())
         {
-            let hand_slot = self.hand_slot(hand);
-            let held = self.inventory.get(hand_slot).clone();
-            if let Some((next_state, taken, consumed)) =
-                super::block_entities_extra::interact_lectern(
-                    &source,
-                    [pos.x, pos.y, pos.z],
-                    cur_state,
-                    &held,
-                    self.sneaking,
-                )
-            {
-                if next_state != cur_state {
-                    self.change_block(location, state, u32::from(next_state));
-                    self.changed_blocks.push([pos.x, pos.y, pos.z]);
+            let at = [pos.x, pos.y, pos.z];
+            if super::blocks::property(lectern, "has_book") == Some("true") {
+                if hand != 0 {
+                    return false;
                 }
-                if consumed {
-                    super::blocks::broadcast_block_sound(
-                        self,
-                        [pos.x, pos.y, pos.z],
-                        "minecraft:item.book.put",
-                        1.0,
-                        1.0,
+                if let Some((book, page)) = super::block_entities_extra::lectern_book(&source, at) {
+                    self.open_menu(
+                        |id| {
+                            let mut menu = Menu::lectern(id);
+                            menu.show_lectern(book, page);
+                            menu
+                        },
+                        "container.lectern",
+                        Some(OpenAt::Lectern(at)),
                     );
-                }
-                if consumed && self.gamemode != 1 {
-                    self.inventory.remove(hand_slot, 1);
-                }
-                if let Some(mut book) = taken {
-                    if self.inventory.get(hand_slot).is_empty() {
-                        self.inventory.set(hand_slot, book);
-                    } else {
-                        self.inventory.add(&mut book, false);
-                        if !book.is_empty() {
-                            self.menus.thrown.push(book);
-                        }
-                    }
                 }
                 return true;
             }
+            let hand_slot = self.hand_slot(hand);
+            let held = self.inventory.get(hand_slot).clone();
+            if let Some(next) =
+                super::block_entities_extra::place_lectern_book(&source, at, lectern, &held)
+            {
+                self.change_block(location, state, u32::from(next));
+                self.changed_blocks.push(at);
+                super::blocks::broadcast_block_sound(self, at, "minecraft:item.book.put", 1.0, 1.0);
+                if self.gamemode != 1 {
+                    self.inventory.remove(hand_slot, 1);
+                }
+                return true;
+            }
+            // `useWithoutItem` consumes the click of any other item.
+            return hand == 0 && !held.is_empty();
         }
         if block_name(&source, [pos.x, pos.y, pos.z]) == Some("minecraft:decorated_pot") {
             let hand_slot = self.hand_slot(hand);

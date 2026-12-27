@@ -775,7 +775,9 @@ fn signal_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
         "redstone_block" => 15,
         "redstone_torch" => lit(property_bool(state, "lit") && toward != Direction::Up),
         "redstone_wall_torch" => lit(property_bool(state, "lit") && facing(state) != Some(toward)),
-        "lever" | "detector_rail" | "tripwire_hook" => lit(property_bool(state, "powered")),
+        "lever" | "detector_rail" | "tripwire_hook" | "lectern" => {
+            lit(property_bool(state, "powered"))
+        }
         // `TrappedChestBlock.getSignal`: the number of viewers, clamped to 0..=15.
         "trapped_chest" => output.min(15),
         "observer" | "repeater" => {
@@ -844,7 +846,10 @@ fn direct_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
             signal_toward(state, output, toward, wires)
         }
         // `TrappedChestBlock.getDirectSignal`: only upwards.
-        "trapped_chest" if toward == Direction::Up => signal_toward(state, output, toward, wires),
+        // `LecternBlock.getDirectSignal`: a turned page powers the block below.
+        "trapped_chest" | "lectern" if toward == Direction::Up => {
+            signal_toward(state, output, toward, wires)
+        }
         name if name.ends_with("_pressure_plate") && toward == Direction::Up => {
             signal_toward(state, output, toward, wires)
         }
@@ -2255,11 +2260,14 @@ impl Redstone {
         let Some(state) = world.block(pos) else {
             return;
         };
-        if is_button(state)
+        let lectern = name(state) == Some("lectern");
+        if (is_button(state) || lectern)
             && property_bool(state, "powered")
             && let Some(next) = with_properties(state, &[("powered", "false")])
         {
-            self.click_sound(pos, state, false);
+            if !lectern {
+                self.click_sound(pos, state, false);
+            }
             self.write(world, pos, next);
         }
     }

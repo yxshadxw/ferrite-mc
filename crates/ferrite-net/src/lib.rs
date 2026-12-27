@@ -28,10 +28,12 @@ use wire::Wire;
 pub const STATUS_SAMPLE_LIMIT: usize = 12;
 /// Vanilla's Netty `ReadTimeoutHandler` drops a client that sends nothing for 30 seconds.
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often the play writer sends a keepalive.
-pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-/// Vanilla disconnects a play client that leaves a keepalive unanswered for 30 seconds.
-pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the play writer sends a keepalive (`ServerCommonPacketListenerImpl`).
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Vanilla disconnects a play client whose keepalive is still unanswered when the next one is
+/// due. The age starts once the packet is on the wire, a little after the interval's tick, so
+/// the limit stays under the interval.
+pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(14);
 
 /// One entry of the server-list player sample (`ServerStatus.Players.SamplePlayer`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -373,7 +375,7 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<()> {
 async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
     decoder: &mut FrameDecoder,
-) -> Result<(bool, Option<game::ServerboundPlay>)> {
+) -> Result<(Option<i64>, Option<game::ServerboundPlay>)> {
     loop {
         if let Some(frame) = decoder.next_frame_ref()? {
             // Read the packet id once: keepalive answers are handled here and the decoder
@@ -391,7 +393,9 @@ async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
                 }
             };
             if packet_id == 28 {
-                return Ok((true, None));
+                let id = i64::decode(&mut body)
+                    .map_err(|error| anyhow::anyhow!("malformed keepalive: {error}"))?;
+                return Ok((Some(id), None));
             }
             let pkt = match game::decode_play_after_id(packet_id, body) {
                 Ok(pkt) => pkt,
@@ -407,7 +411,7 @@ async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
                     ));
                 }
             };
-            return Ok((false, pkt));
+            return Ok((None, pkt));
         }
         let n = stream.read_buf(decoder.read_buf_mut()).await?;
         if n == 0 {
@@ -1128,9 +1132,13 @@ async fn play(
                     return res;
                 }
                 frame = read_play_packet(&mut reader, &mut decoder) => {
-                    let (is_ka, decoded) = frame?;
-                    if is_ka {
-                        probe.answered();
+                    let (keepalive, decoded) = frame?;
+                    if let Some(id) = keepalive
+                        && !probe.answered(id)
+                        && !kicked
+                    {
+                        kicked = true;
+                        let _ = outbound.send(game::Outbound::Disconnect("Timed out".into()));
                     }
                     if let Some(packet) = decoded {
                         if kicked {
@@ -1294,11 +1302,6 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
         types::PlainText,
     };
     let encoder = Arc::new(encoder);
-    let keepalive_body: Arc<[u8]> = {
-        let mut buf = Vec::new();
-        encode_packet(&PlayKeepAlive { id: 1 }, &mut buf);
-        buf.into()
-    };
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + keepalive_interval,
         keepalive_interval,
@@ -1327,9 +1330,11 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                     .is_some_and(|age| age >= keepalive_timeout)
                 {
                     close = Some("Timed out".to_string());
-                } else if !keepalive_in_flight {
+                } else if let Some(id) = probe.challenge() {
                     keepalive_in_flight = true;
-                    bodies.push(QueuedBody::Raw(Arc::clone(&keepalive_body)));
+                    let mut body = Vec::new();
+                    encode_packet(&PlayKeepAlive { id }, &mut body);
+                    bodies.push(QueuedBody::Raw(body.into()));
                 }
             }
             incoming = queue.next() => match incoming {
@@ -1415,6 +1420,18 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                 ),
                 "You logged in from another location" => PlainText::translatable(
                     "multiplayer.disconnect.duplicate_login",
+                    &[],
+                    None,
+                    Some(&reason),
+                ),
+                "Invalid move player packet received" => PlainText::translatable(
+                    "multiplayer.disconnect.invalid_player_movement",
+                    &[],
+                    None,
+                    Some(&reason),
+                ),
+                "Invalid move vehicle packet received" => PlainText::translatable(
+                    "multiplayer.disconnect.invalid_vehicle_movement",
                     &[],
                     None,
                     Some(&reason),
@@ -3377,7 +3394,7 @@ mod keepalive_tests {
     }
 
     /// An unanswered keepalive must end the writer (and with it the connection), like vanilla's
-    /// keepalive timeout. The short interval/timeout keep the test fast; the server uses 10 s/30 s.
+    /// keepalive timeout. The short interval/timeout keep the test fast; the server uses 15 s/14 s.
     #[tokio::test]
     async fn unanswered_keepalive_disconnects_the_client() {
         struct RecordingWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);

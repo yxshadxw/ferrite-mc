@@ -815,6 +815,69 @@ impl Packet for SetEntityData {
 packet!(PlayerAction,41,Serverbound,{status:VarInt,location:i64,face:i8,sequence:VarInt});
 packet!(UseItemOn,66,Serverbound,{hand:VarInt,location:i64,face:VarInt,cursor_x:f32,cursor_y:f32,cursor_z:f32,inside:bool,world_border_hit:bool,sequence:VarInt});
 packet!(BlockUpdate,8,Clientbound,{location:i64,block_state:VarInt});
+/// Vanilla `ClientboundSectionBlocksUpdatePacket`: two or more changes of one chunk section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionBlocksUpdate {
+    pub section: [i32; 3],
+    /// The place in the section (`x << 8 | z << 4 | y`) and the new state.
+    pub blocks: Vec<(u16, u32)>,
+}
+impl SectionBlocksUpdate {
+    /// `SectionPos.sectionRelativePos`.
+    pub fn relative(at: [i32; 3]) -> u16 {
+        let [x, y, z] = at.map(|axis| (axis & 15) as u16);
+        x << 8 | z << 4 | y
+    }
+
+    /// The world positions and states of the changes.
+    pub fn changes(&self) -> impl Iterator<Item = ([i32; 3], u32)> + '_ {
+        let [x, y, z] = self.section.map(|axis| axis * 16);
+        self.blocks.iter().map(move |&(place, state)| {
+            let place = i32::from(place);
+            let at = [
+                x + (place >> 8 & 15),
+                y + (place & 15),
+                z + (place >> 4 & 15),
+            ];
+            (at, state)
+        })
+    }
+}
+impl Encode for SectionBlocksUpdate {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let [x, y, z] = self.section.map(i64::from);
+        ((x & 0x3f_ffff) << 42 | (z & 0x3f_ffff) << 20 | y & 0xf_ffff).encode(out);
+        VarInt(self.blocks.len() as i32).encode(out);
+        for &(place, state) in &self.blocks {
+            VarLong(i64::from(state) << 12 | i64::from(place)).encode(out);
+        }
+    }
+}
+impl Decode for SectionBlocksUpdate {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        let packed = i64::decode(buf)?;
+        let section = [
+            (packed >> 42) as i32,
+            (packed << 44 >> 44) as i32,
+            (packed << 22 >> 42) as i32,
+        ];
+        let count = VarInt::decode(buf)?.0;
+        if !(0..=4096).contains(&count) {
+            return Err(DecodeError::Invalid("section block count"));
+        }
+        let mut blocks = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let value = VarLong::decode(buf)?.0;
+            blocks.push(((value & 0xfff) as u16, (value >> 12) as u32));
+        }
+        Ok(Self { section, blocks })
+    }
+}
+impl Packet for SectionBlocksUpdate {
+    const ID: i32 = 86;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Clientbound;
+}
 /// Vanilla `ClientboundBlockEntityDataPacket`: the block position, the block entity type's
 /// registry id and the block entity's NBT. The tag is the last field and is sent without the
 /// chunk-local `x`/`y`/`z` keys the save format stores.

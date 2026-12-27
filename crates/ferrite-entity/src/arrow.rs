@@ -564,6 +564,8 @@ pub enum HitTarget {
     Player(Uuid),
     /// Collided with a mob in the local region.
     Mob(EntityKey),
+    /// Collided with a painting, a frame, a knot, an armor stand, a boat or a minecart.
+    Thing(EntityKey),
 }
 
 /// Where a thrown projectile ended.
@@ -793,6 +795,13 @@ pub fn tick_thrown(
             land(store, &mut landings, HitTarget::Mob(target), None);
             continue;
         }
+        let thing = store.query_vec(bbox).into_iter().find(|&other| {
+            stops_projectiles(store, other) && !(grace && store.data(other).is_some_and(is_vehicle))
+        });
+        if let Some(thing) = thing {
+            land(store, &mut landings, HitTarget::Thing(thing), None);
+            continue;
+        }
         if let Some(data) = store.data_mut(key) {
             data.arrow = Some(state);
         }
@@ -897,27 +906,30 @@ thread_local! {
     /// Mobs a player's arrow killed on this region worker thread since last drained.
     static KILLS: std::cell::RefCell<Vec<(Uuid, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    /// Boats and minecarts a projectile hit on this region worker thread since last drained.
-    static VEHICLE_HITS: std::cell::RefCell<Vec<VehicleHit>> =
+    /// What neither lives nor is a block and an arrow hit on this region worker thread since
+    /// last drained.
+    static THING_HITS: std::cell::RefCell<Vec<ThingHit>> =
         const { std::cell::RefCell::new(Vec::new()) };
     /// Mobs a player's projectile hurt on this region worker thread since last drained.
     static HURT: std::cell::RefCell<Vec<(Uuid, &'static str)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A projectile that struck a boat or minecart; the region hurts the vehicle.
+/// An arrow that struck a vehicle or something placed; the region hurts it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VehicleHit {
-    pub vehicle: EntityKey,
+pub struct ThingHit {
+    pub thing: EntityKey,
+    pub kind: Kind,
+    pub owner: Option<Uuid>,
     pub damage: f32,
     /// A burning arrow sets off a TNT minecart, the faster the stronger.
     pub burning: bool,
     pub speed_sqr: f64,
 }
 
-/// Drains the vehicle hits recorded on the current region thread.
-pub fn take_vehicle_hits() -> Vec<VehicleHit> {
-    VEHICLE_HITS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+/// Drains the hits on vehicles and placed things recorded on the current region thread.
+pub fn take_thing_hits() -> Vec<ThingHit> {
+    THING_HITS.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
 }
 
 /// Drains arrow-kill credits recorded on the current region thread (race-free across regions).
@@ -979,7 +991,41 @@ fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<([i3
 enum Struck {
     Player(Uuid),
     Mob(EntityKey, Option<crate::dragon::DragonPart>),
-    Vehicle(EntityKey),
+    /// Whatever else [`stops_projectiles`].
+    Thing(EntityKey),
+}
+
+/// `ArmorStand.DATA_CLIENT_FLAGS` and its `CLIENT_FLAG_MARKER`.
+const ARMOR_STAND_FLAGS: u8 = 15;
+const ARMOR_STAND_MARKER: i8 = 16;
+
+fn is_vehicle(data: &EntityData) -> bool {
+    crate::vehicle::is_vehicle_name(ferrite_data::entity_props::get(data.kind).key)
+}
+
+/// `Entity.canBeHitByProjectile` for what is neither a mob nor a player: vehicles, everything
+/// that hangs on a block and armor stands without the marker flag.
+fn stops_projectiles(store: &EntityStore, key: EntityKey) -> bool {
+    if store
+        .flags(key)
+        .is_none_or(|flags| flags.has(Flags::REMOVED))
+    {
+        return false;
+    }
+    store.data(key).is_some_and(|data| {
+        let name = ferrite_data::entity_props::get(data.kind).key;
+        match name {
+            "minecraft:painting"
+            | "minecraft:item_frame"
+            | "minecraft:glow_item_frame"
+            | "minecraft:leash_knot" => true,
+            "minecraft:armor_stand" => !matches!(
+                data.metadata.get(ARMOR_STAND_FLAGS),
+                Some(MetaValue::Byte(flags)) if flags & ARMOR_STAND_MARKER != 0
+            ),
+            _ => crate::vehicle::is_vehicle_name(name),
+        }
+    })
 }
 
 /// `Math.signum`: zero stays zero.
@@ -1188,24 +1234,14 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                             .is_some_and(|d| arrow.owner == Some(d.uuid)))
             })
             .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Mob(other, None))));
-        // `Entity.canBeHitByProjectile`: boats and minecarts are pickable, so they stop arrows.
-        let vehicles = near
+        let things = near
             .iter()
             .copied()
-            .filter(|_| !owner_grace)
-            .filter(|&other| {
-                store.data(other).is_some_and(|data| {
-                    crate::vehicle::is_vehicle_name(ferrite_data::entity_props::get(data.kind).key)
-                }) && store
-                    .flags(other)
-                    .is_none_or(|flags| !flags.has(Flags::REMOVED))
-            })
-            .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Vehicle(other))));
-        let struck = player
-            .chain(part)
-            .chain(mobs)
-            .chain(vehicles)
-            .min_by(nearest);
+            .filter(|&other| stops_projectiles(store, other))
+            // The archer's own boat does not catch the arrow that leaves it.
+            .filter(|&other| !owner_grace || store.data(other).is_none_or(|data| !is_vehicle(data)))
+            .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Thing(other))));
+        let struck = player.chain(part).chain(mobs).chain(things).min_by(nearest);
         if let (None, Some((block, at))) = (&struck, wall) {
             // `AbstractArrow.onHitBlock` backs out of the block a little.
             let pos = Vec3::new(
@@ -1282,14 +1318,16 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             remove(store, key);
             continue;
         }
-        if let Some((_, Struck::Vehicle(vehicle))) = struck {
-            let hit = VehicleHit {
-                vehicle,
+        if let Some((_, Struck::Thing(thing))) = struck {
+            let hit = ThingHit {
+                thing,
+                kind,
+                owner: arrow.owner,
                 damage: hit_damage,
                 burning: arrow.flame,
                 speed_sqr: vel.length_sqr(),
             };
-            VEHICLE_HITS.with(|cell| cell.borrow_mut().push(hit));
+            THING_HITS.with(|cell| cell.borrow_mut().push(hit));
             remove(store, key);
             continue;
         }

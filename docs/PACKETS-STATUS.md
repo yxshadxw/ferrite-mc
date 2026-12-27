@@ -17,7 +17,7 @@ dropped without a reply:
 | 23 | `minecraft:debug_subscription_request` | The debug HUD cannot subscribe to entity or game-event debug data. |
 | 25 | `minecraft:entity_tag_query` | F3+I on an entity shows no NBT. |
 | 27 | `minecraft:jigsaw_generate` | The jigsaw block editor's **Generate** button does nothing. |
-| 28 | `minecraft:keep_alive` | Nothing: the timeout still resets. `settings::is_keepalive_answer` matches this id before decoding. |
+| 28 | `minecraft:keep_alive` | The id must be the one last asked (`settings::PingProbe::answered`); any other ends the connection with `disconnect.timeout`. |
 | 51 | `minecraft:seen_advancements` | Closing the advancement screen does not clear the "new" highlight server-side. |
 | 56 | `minecraft:set_command_minecart` | The command-block minecart editor does not save. |
 | 60 | `minecraft:set_structure_block` | The structure block editor does not save. |
