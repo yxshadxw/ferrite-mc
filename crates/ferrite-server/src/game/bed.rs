@@ -87,8 +87,8 @@ pub(super) fn stand_up(
     // pick the other side.
     let angle = f64::from(yaw * (std::f32::consts::PI / 180.0));
     let (sin, cos) = (
-        super::rust_ore_features::sin_table(angle),
-        super::rust_ore_features::cos_table(angle),
+        super::rust_gen::sin_table(angle),
+        super::rust_gen::cos_table(angle),
     );
     if sx as f32 * -sin + sz as f32 * cos > 0.0 {
         [sx, sz] = [-sx, -sz];
