@@ -74,6 +74,10 @@ pub struct Containers {
     /// Mobs poured out of their buckets this tick, spawned by the region: kind, position and
     /// the bucket that held them.
     pub released: Vec<(ferrite_entity::mob::MobKind, [f64; 3], ItemStack)>,
+    /// Blocks a poured bucket washed away this tick, whose loot the region drops.
+    pub washed: Vec<([i32; 3], u16)>,
+    /// Bottles filled with dragon breath this tick.
+    pub bottled_breath: u32,
     /// Paintings used on a wall this tick: the cell in front, the facing and the hand slot.
     pub hung: Vec<([i32; 3], i32, usize)>,
     /// Fences clicked with a lead or an empty hand: led mobs are tied to them.
@@ -166,6 +170,8 @@ impl Default for Containers {
             orbs: Vec::new(),
             launched: Vec::new(),
             released: Vec::new(),
+            washed: Vec::new(),
+            bottled_breath: 0,
             hung: Vec::new(),
             tied: Vec::new(),
             shoulders: Vec::new(),

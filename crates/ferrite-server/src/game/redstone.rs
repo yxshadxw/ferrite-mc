@@ -131,8 +131,54 @@ impl<H: std::hash::BuildHasher> RedstoneWorld for RegionFluidWorld<'_, H> {
     fn container_signal(&self, pos: [i32; 3]) -> Option<u8> {
         let state = self.signal_block(pos)?;
         let (name, _) = blocks::state(state)?;
+        match name.strip_prefix("minecraft:").unwrap_or(name) {
+            // `CrafterBlockEntity.getRedstoneSignal`: every filled or disabled slot counts.
+            "crafter" => return Some(super::dispenser::crafter_signal(self.source, pos)),
+            "chiseled_bookshelf" => {
+                return Some(super::bookshelf::load(self.source, pos).comparator_signal());
+            }
+            "jukebox" => return Some(super::jukebox::comparator_signal(self.source, pos)),
+            "lectern" => {
+                return Some(if property_bool(state, "has_book") {
+                    super::block_entities_extra::lectern_signal(self.source, pos)
+                } else {
+                    0
+                });
+            }
+            "decorated_pot" => {
+                return Some(super::block_entities_extra::pot_signal(self.source, pos));
+            }
+            "command_block" | "chain_command_block" | "repeating_command_block" => {
+                let entity = self.source.block_entity(pos[0], pos[1], pos[2]);
+                return Some(
+                    match entity.as_ref().and_then(|e| e.data.get("SuccessCount")) {
+                        Some(ferrite_nbt::Tag::Int(count)) => (*count).clamp(0, 15) as u8,
+                        _ => 0,
+                    },
+                );
+            }
+            _ if is_shelf(state) => {
+                let items = super::block_container::load_slots(self.source, pos, 3);
+                return Some(
+                    (0..3)
+                        .filter(|&slot| !items[slot].is_empty())
+                        .map(|slot| 1 << slot)
+                        .sum(),
+                );
+            }
+            _ => {}
+        }
         let size = super::block_container::inventory_slots(name)?;
-        let items = super::block_container::load_slots(self.source, pos, size);
+        let mut items = super::block_container::load_slots(self.source, pos, size);
+        // `ChestBlock.getContainer`: both halves of a large chest.
+        if let Some(other) = super::block_container::chest_partner(state)
+            && let step = offset(pos, other)
+            && let Some(half) = self.signal_block(step)
+            && blocks::state(half).is_some_and(|(other, _)| other == name)
+            && super::block_container::chest_partner(half) == Some(other.opposite())
+        {
+            items.extend(super::block_container::load_slots(self.source, step, size));
+        }
         Some(super::hopper::comparator_signal(&items))
     }
 }
@@ -432,6 +478,167 @@ fn is_observer(state: u16) -> bool {
     name(state) == Some("observer")
 }
 
+/// Whether `state` is one of the wooden shelves.
+pub(super) fn is_shelf(state: u16) -> bool {
+    name(state).is_some_and(|name| name.ends_with("_shelf"))
+}
+
+/// The rows powered shelves form (`SideChainPartBlock`). Left and right are as seen from the
+/// front: the left neighbour is clockwise of the way the shelf faces.
+pub(super) mod shelf {
+    use super::{
+        Direction, RedstoneWorld, clockwise, counter_clockwise, facing, is_shelf, offset, property,
+        property_bool, with_properties,
+    };
+
+    /// `ShelfBlock.getMaxChainLength`.
+    const LONGEST: usize = 3;
+
+    /// Whether a shelf holds on to its left and to its right.
+    fn links(state: u16) -> (bool, bool) {
+        match property(state, "side_chain") {
+            Some("center") => (true, true),
+            Some("right") => (true, false),
+            Some("left") => (false, true),
+            _ => (false, false),
+        }
+    }
+
+    fn with_links(state: u16, (left, right): (bool, bool)) -> u16 {
+        let part = match (left, right) {
+            (true, true) => "center",
+            (true, false) => "right",
+            (false, true) => "left",
+            (false, false) => "unconnected",
+        };
+        with_properties(state, &[("side_chain", part)]).unwrap_or(state)
+    }
+
+    /// The powered shelf at `pos`, if it faces `front`.
+    fn member(
+        read: &impl Fn([i32; 3]) -> Option<u16>,
+        pos: [i32; 3],
+        front: Direction,
+    ) -> Option<u16> {
+        read(pos).filter(|&state| {
+            is_shelf(state) && property_bool(state, "powered") && facing(state) == Some(front)
+        })
+    }
+
+    /// `getAllBlocksConnectedTo`: the row the shelf at `pos` is part of, from left to right.
+    pub(crate) fn row(read: &impl Fn([i32; 3]) -> Option<u16>, pos: [i32; 3]) -> Vec<[i32; 3]> {
+        let Some(front) = read(pos)
+            .filter(|&state| is_shelf(state) && property_bool(state, "powered"))
+            .and_then(facing)
+        else {
+            return Vec::new();
+        };
+        let walk = |side: Direction, leftwards: bool| {
+            let mut found = Vec::new();
+            let mut at = pos;
+            for _ in 1..LONGEST {
+                at = offset(at, side);
+                let Some(state) = member(read, at, front) else {
+                    break;
+                };
+                let (left, right) = links(state);
+                // The neighbour has to hold on to this side too.
+                if if leftwards { right } else { left } {
+                    found.push(at);
+                }
+                if !(left && right) {
+                    break;
+                }
+            }
+            found
+        };
+        let mut row = walk(clockwise(front), true);
+        row.reverse();
+        row.push(pos);
+        row.extend(walk(counter_clockwise(front), false));
+        row
+    }
+
+    /// `updateSelfAndNeighborsOnPoweringUp`: the states a newly powered shelf changes.
+    pub(super) fn connect(
+        world: &impl RedstoneWorld,
+        pos: [i32; 3],
+        state: u16,
+    ) -> Vec<([i32; 3], u16)> {
+        let Some(front) = facing(state) else {
+            return Vec::new();
+        };
+        let read = |at| world.block(at);
+        let mut changes = Vec::new();
+        let mut own = (false, false);
+        let mut length = 1;
+        for (side, leftwards) in [(clockwise(front), true), (counter_clockwise(front), false)] {
+            let at = offset(pos, side);
+            let Some(neighbour) = member(&read, at, front) else {
+                continue;
+            };
+            let chain = row(&read, at).len();
+            if length + chain > LONGEST {
+                continue;
+            }
+            let (left, right) = links(neighbour);
+            if leftwards {
+                own.0 = true;
+                length += chain;
+                changes.push((at, with_links(neighbour, (left, true))));
+            } else {
+                own.1 = true;
+                changes.push((at, with_links(neighbour, (true, right))));
+            }
+        }
+        changes.push((pos, with_links(state, own)));
+        changes
+    }
+
+    /// `updateNeighborsAfterPoweringDown`.
+    pub(super) fn disconnect(
+        world: &impl RedstoneWorld,
+        pos: [i32; 3],
+        state: u16,
+    ) -> Vec<([i32; 3], u16)> {
+        let Some(front) = facing(state) else {
+            return Vec::new();
+        };
+        let read = |at| world.block(at);
+        let mut changes = Vec::new();
+        for (side, leftwards) in [(clockwise(front), true), (counter_clockwise(front), false)] {
+            let at = offset(pos, side);
+            if let Some(neighbour) = member(&read, at, front) {
+                let (left, right) = links(neighbour);
+                let kept = if leftwards {
+                    (left, false)
+                } else {
+                    (false, right)
+                };
+                changes.push((at, with_links(neighbour, kept)));
+            }
+        }
+        changes
+    }
+
+    /// The shelf at `pos` without the sides whose neighbour is no longer in the row.
+    pub(super) fn settled(world: &impl RedstoneWorld, pos: [i32; 3], state: u16) -> u16 {
+        let (left, right) = links(state);
+        let Some(front) = facing(state).filter(|_| left || right) else {
+            return state;
+        };
+        let read = |at| world.block(at);
+        let holds = |side| member(&read, offset(pos, side), front).is_some();
+        with_links(
+            state,
+            (
+                left && holds(clockwise(front)),
+                right && holds(counter_clockwise(front)),
+            ),
+        )
+    }
+}
+
 fn is_torch(state: u16) -> bool {
     matches!(name(state), Some("redstone_torch" | "redstone_wall_torch"))
 }
@@ -457,6 +664,10 @@ fn reacts(name: &str) -> bool {
         "_door",
         "_trapdoor",
         "_fence_gate",
+        "_shelf",
+        "copper_bulb",
+        "_head",
+        "_skull",
     ]
     .iter()
     .any(|suffix| name.ends_with(suffix))
@@ -654,6 +865,20 @@ fn analog_property_signal(state: u16) -> Option<u8> {
             property_u8(state, "charges").map(|c| (f32::from(c) / 4.0 * 15.0) as u8)
         }
         "beehive" | "bee_nest" => property_u8(state, "honey_level"),
+        // `CakeBlock.FULL_CAKE_SIGNAL`.
+        candle_cake if candle_cake.ends_with("candle_cake") => Some(14),
+        bulb if bulb.ends_with("copper_bulb") => {
+            Some(if property_bool(state, "lit") { 15 } else { 0 })
+        }
+        statue if statue.ends_with("copper_golem_statue") => {
+            // `Pose.ordinal() + 1`.
+            Some(match property(state, "copper_golem_pose")? {
+                "standing" => 1,
+                "sitting" => 2,
+                "running" => 3,
+                _ => 4,
+            })
+        }
         "cauldron" => Some(0),
         "lava_cauldron" => Some(3),
         "water_cauldron" | "powder_snow_cauldron" => property_u8(state, "level"),
@@ -771,6 +996,14 @@ impl<'a, W: RedstoneWorld> Probe<'a, W> {
         analog_property_signal(state).or_else(|| self.world.container_signal(pos))
     }
 
+    /// [`Self::analog_block`] for a comparator looking towards `toward`: a shelf only shows its
+    /// back (`ShelfBlock.getAnalogOutputSignal`).
+    fn analog_towards(&self, pos: [i32; 3], state: u16, toward: Direction) -> Option<u8> {
+        let signal = self.analog_block(pos, state)?;
+        let hidden = is_shelf(state) && facing(state) != Some(toward);
+        Some(if hidden { 0 } else { signal })
+    }
+
     /// `ComparatorBlock.getInputSignal`: containers and other analog blocks directly behind,
     /// or one block further behind through a conductor.
     fn comparator_input(&self, pos: [i32; 3], facing: Direction) -> u8 {
@@ -779,13 +1012,13 @@ impl<'a, W: RedstoneWorld> Probe<'a, W> {
         let Some(state) = self.world.signal_block(behind) else {
             return input;
         };
-        if let Some(analog) = self.analog_block(behind, state) {
+        if let Some(analog) = self.analog_towards(behind, state, facing) {
             input = analog;
         } else if input < 15 && is_conductor(state) {
             let far = offset(behind, facing);
             if let Some(far_state) = self.world.signal_block(far) {
                 // `Math.max(block analog, item frame analog)`; either one alone counts.
-                let block = self.analog_block(far, far_state);
+                let block = self.analog_towards(far, far_state, facing);
                 let frame = self.analog.get(&frame_key(far, facing)).copied();
                 if let Some(best) = block.into_iter().chain(frame).max() {
                     input = best;
@@ -867,6 +1100,54 @@ fn ignores_its_own_placement(state: u16) -> bool {
 /// Every direction an adjacent block can power `pos` from (`Level.getBestNeighborSignal`).
 fn input_power(world: &impl RedstoneWorld, pos: [i32; 3], analog: &FxMap<[i32; 3], u8>) -> u8 {
     Probe::new(world, analog).neighbor_signal(pos)
+}
+
+/// A chunk source read as a redstone world, for blocks about to be placed.
+struct Placing<'a>(&'a super::anvil::AnvilChunkSource);
+
+impl RedstoneWorld for Placing<'_> {
+    fn block(&self, pos: [i32; 3]) -> Option<u16> {
+        self.0
+            .block(pos[0], pos[1], pos[2])
+            .and_then(|state| u16::try_from(state).ok())
+    }
+
+    fn set_block(&mut self, _pos: [i32; 3], _state: u16) {}
+
+    fn brightness(&self, _pos: [i32; 3]) -> u8 {
+        0
+    }
+}
+
+/// `getStateForPlacement` of the blocks that already look powered when they are placed beside a
+/// signal: they open without a sound.
+pub(super) fn placement_state(
+    source: &super::anvil::AnvilChunkSource,
+    pos: [i32; 3],
+    state: u16,
+) -> u16 {
+    let Some(name) = name(state) else {
+        return state;
+    };
+    let door = name.ends_with("_door");
+    let opens = door || name.ends_with("_trapdoor") || name.ends_with("_fence_gate");
+    let powers = name.ends_with("_shelf") || name.ends_with("_head") || name.ends_with("_skull");
+    if !opens && !powers && name != "redstone_lamp" {
+        return state;
+    }
+    let world = Placing(source);
+    let analog = FxMap::default();
+    let powered = input_power(&world, pos, &analog) > 0
+        || door && input_power(&world, offset(pos, Direction::Up), &analog) > 0;
+    if !powered {
+        return state;
+    }
+    let changes: &[_] = match name {
+        "redstone_lamp" => &[("lit", "true")],
+        _ if opens => &[("open", "true"), ("powered", "true")],
+        _ => &[("powered", "true")],
+    };
+    with_properties(state, changes).unwrap_or(state)
 }
 
 /// `RedStoneWireBlock.shouldConnectTo`.
@@ -1357,6 +1638,16 @@ impl Redstone {
     pub fn blocks_changed(&mut self, world: &mut impl RedstoneWorld, positions: &[[i32; 3]]) {
         for &pos in positions {
             self.after_change(world, pos, true);
+            // `ShelfBlock.onPlace`: a shelf placed with power joins the row beside it.
+            if let Some(state) = world.block(pos)
+                && is_shelf(state)
+                && property_bool(state, "powered")
+                && property(state, "side_chain") == Some("unconnected")
+            {
+                for (at, state) in shelf::connect(world, pos, state) {
+                    self.write(world, at, state);
+                }
+            }
         }
         self.set_by_command.clear();
     }
@@ -1803,7 +2094,90 @@ impl Redstone {
             _ if name.ends_with("_trapdoor") || name.ends_with("_fence_gate") => {
                 self.update_openable(world, pos, state);
             }
+            _ if name.ends_with("_shelf") => self.update_shelf(world, pos, state),
+            _ if name.ends_with("copper_bulb") => self.update_bulb(world, pos, state),
+            _ if name.ends_with("_head") || name.ends_with("_skull") => {
+                // `AbstractSkullBlock.neighborChanged`: powered dragon and piglin heads move.
+                let powered = input_power(world, pos, &self.analog) > 0;
+                if property(state, "powered").is_some()
+                    && powered != property_bool(state, "powered")
+                    && let Some(next) = with_properties(
+                        state,
+                        &[("powered", if powered { "true" } else { "false" })],
+                    )
+                {
+                    self.write(world, pos, next);
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// `CopperBulbBlock.checkAndFlip`: every rising signal switches the bulb.
+    fn update_bulb(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], state: u16) {
+        let powered = input_power(world, pos, &self.analog) > 0;
+        if powered == property_bool(state, "powered") {
+            return;
+        }
+        let lit = property_bool(state, "lit") != powered;
+        let flag = |on: bool| if on { "true" } else { "false" };
+        if powered {
+            self.sounds.push(BlockCue {
+                pos,
+                sound: if lit {
+                    "minecraft:block.copper_bulb.turn_on".to_owned()
+                } else {
+                    "minecraft:block.copper_bulb.turn_off".to_owned()
+                },
+                random_pitch: false,
+            });
+        }
+        if let Some(next) =
+            with_properties(state, &[("lit", flag(lit)), ("powered", flag(powered))])
+        {
+            self.write(world, pos, next);
+        }
+    }
+
+    /// `ShelfBlock.neighborChanged` and `onPlace`: a powered shelf joins the powered shelves
+    /// beside it into a row of up to three, and leaves the row when the power goes.
+    fn update_shelf(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], state: u16) {
+        let powered = input_power(world, pos, &self.analog) > 0;
+        if powered == property_bool(state, "powered") {
+            if powered {
+                // A shelf that was broken or turned leaves its neighbours behind.
+                self.write(world, pos, shelf::settled(world, pos, state));
+            }
+            return;
+        }
+        let next = if powered {
+            with_properties(state, &[("powered", "true")])
+        } else {
+            with_properties(
+                state,
+                &[("powered", "false"), ("side_chain", "unconnected")],
+            )
+        };
+        let Some(next) = next else {
+            return;
+        };
+        self.write(world, pos, next);
+        self.sounds.push(BlockCue {
+            pos,
+            sound: if powered {
+                "minecraft:block.shelf.activate".to_owned()
+            } else {
+                "minecraft:block.shelf.deactivate".to_owned()
+            },
+            random_pitch: false,
+        });
+        let changes = if powered {
+            shelf::connect(world, pos, next)
+        } else {
+            shelf::disconnect(world, pos, next)
+        };
+        for (at, state) in changes {
+            self.write(world, at, state);
         }
     }
 
@@ -3055,6 +3429,80 @@ mod tests {
 
     fn lamp() -> u16 {
         make("redstone_lamp", &[("lit", "false")])
+    }
+
+    #[test]
+    fn powered_shelves_form_rows_of_up_to_three() {
+        let mut grid = Grid::new();
+        let mut redstone = Redstone::default();
+        let shelf = make("oak_shelf", &[("facing", "north")]);
+        let block = make("redstone_block", &[]);
+        for x in 0..4 {
+            grid.add([x, 64, 0], shelf);
+        }
+        let mut set = |grid: &mut Grid, x: i32, state: u16| {
+            grid.add([x, 65, 0], state);
+            redstone.blocks_changed(grid, &[[x, 65, 0]]);
+            tick(&mut redstone, grid, 1);
+        };
+        let parts = |grid: &Grid| -> Vec<&'static str> {
+            (0..4)
+                .map(|x| property(grid.state([x, 64, 0]), "side_chain").unwrap())
+                .collect()
+        };
+        // Facing north, east is the left side of the front.
+        set(&mut grid, 0, block);
+        assert_eq!(parts(&grid)[0], "unconnected");
+        set(&mut grid, 1, block);
+        assert_eq!(parts(&grid)[..2], ["right", "left"]);
+        set(&mut grid, 2, block);
+        assert_eq!(parts(&grid)[..3], ["right", "center", "left"]);
+        set(&mut grid, 3, block);
+        assert_eq!(parts(&grid)[3], "unconnected", "a fourth stays alone");
+        let read = |at| grid.block(at);
+        assert_eq!(
+            shelf::row(&read, [0, 64, 0]),
+            [[2, 64, 0], [1, 64, 0], [0, 64, 0]]
+        );
+        assert_eq!(shelf::row(&read, [3, 64, 0]), [[3, 64, 0]]);
+        set(&mut grid, 1, air());
+        assert_eq!(parts(&grid), ["unconnected"; 4]);
+        assert!(!property_bool(grid.state([1, 64, 0]), "powered"));
+    }
+
+    #[test]
+    fn a_copper_bulb_switches_on_every_rising_signal() {
+        let mut grid = Grid::new();
+        let mut redstone = Redstone::default();
+        grid.add([0, 64, 0], make("copper_bulb", &[]));
+        let block = make("redstone_block", &[]);
+        for (state, lit, powered) in [
+            (block, true, true),
+            (air(), true, false),
+            (block, false, true),
+            (air(), false, false),
+        ] {
+            grid.add([1, 64, 0], state);
+            redstone.blocks_changed(&mut grid, &[[1, 64, 0]]);
+            tick(&mut redstone, &mut grid, 1);
+            let bulb = grid.state([0, 64, 0]);
+            assert_eq!(
+                (property_bool(bulb, "lit"), property_bool(bulb, "powered")),
+                (lit, powered)
+            );
+        }
+        let sounds: Vec<_> = redstone
+            .take_sounds()
+            .into_iter()
+            .map(|cue| cue.sound)
+            .collect();
+        assert_eq!(
+            sounds,
+            [
+                "minecraft:block.copper_bulb.turn_on",
+                "minecraft:block.copper_bulb.turn_off"
+            ]
+        );
     }
 
     #[test]

@@ -174,6 +174,8 @@ pub struct Look {
     pub(super) delayed_break: Option<(i64, u32)>,
     /// The block click being handled.
     pub(in super::super) clicked: Option<super::super::block_use::Click>,
+    /// The dragon's breath is within reach of a bottle.
+    pub(in super::super) breath_near: bool,
     /// Arrows sticking in the body, and the ticks until one falls out.
     pub(super) arrows: i32,
     pub(super) arrow_ticks: i32,

@@ -7,24 +7,37 @@ use ferrite_world::BlockEntity;
 
 const KEY: &str = "RecordItem";
 
-/// Puts a record into the jukebox at `pos`. `false` when the chunk is not loaded.
 /// How long the song of a disc plays, in ticks (`JukeboxSong.lengthInTicks`).
 pub fn ticks(record: &ItemStack) -> u32 {
-    let song = record
-        .name()
-        .and_then(|name| name.strip_prefix("minecraft:music_disc_"));
-    let seconds = song.and_then(|song| {
-        let file = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-            "CARGO_MANIFEST_DIR"
-        ))))
-        .join(format!("data/minecraft/jukebox_song/{song}.json"));
-        let song: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-        song.get("length_in_seconds")?.as_f64()
-    });
+    let seconds = song(record).and_then(|song| song.get("length_in_seconds")?.as_f64());
     // Whole seconds, so that a note rises when it starts.
     seconds.unwrap_or(180.0).ceil() as u32 * 20
 }
 
+/// The registry entry of a disc's song.
+fn song(record: &ItemStack) -> Option<serde_json::Value> {
+    let song = record.name()?.strip_prefix("minecraft:music_disc_")?;
+    let file = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
+        "CARGO_MANIFEST_DIR"
+    ))))
+    .join(format!("data/minecraft/jukebox_song/{song}.json"));
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
+/// `JukeboxBlockEntity.getComparatorOutput`: every song has its own strength.
+pub fn comparator_signal(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> u8 {
+    let record = source.block_entity(x, y, z).and_then(|entity| {
+        let Some(Tag::Compound(stack)) = entity.data.get(KEY) else {
+            return None;
+        };
+        ItemStack::from_nbt(stack).ok()
+    });
+    record
+        .and_then(|record| song(&record)?.get("comparator_output")?.as_u64())
+        .map_or(0, |strength| strength.min(15) as u8)
+}
+
+/// Puts a record into the jukebox at `pos`. `false` when the chunk is not loaded.
 pub fn insert(source: &AnvilChunkSource, [x, y, z]: [i32; 3], record: &ItemStack) -> bool {
     let Some(type_id) =
         ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:jukebox")

@@ -314,6 +314,14 @@ pub fn load(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> DispenserData {
     }
 }
 
+/// `CrafterBlockEntity.getRedstoneSignal`: how many slots are filled or disabled.
+pub fn crafter_signal(source: &AnvilChunkSource, pos: [i32; 3]) -> u8 {
+    let data = load(source, pos);
+    (0..SIZE)
+        .filter(|&slot| !data.items[slot].is_empty() || data.disabled & (1 << slot) != 0)
+        .count() as u8
+}
+
 /// Writes the items back, keeping the block entity's other NBT. A crafter also stores its
 /// disabled slots as vanilla's `disabled_slots` int array.
 pub fn store(source: &AnvilChunkSource, [x, y, z]: [i32; 3], kind: Kind, data: &DispenserData) {

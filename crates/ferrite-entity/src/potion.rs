@@ -546,6 +546,24 @@ impl PotionCloud {
         self.owner
     }
 
+    /// The box of the cloud entity.
+    pub fn bounds(&self) -> ferrite_math::AABB {
+        let radius = f64::from(self.radius);
+        ferrite_math::AABB::new(
+            self.center.x - radius,
+            self.center.y,
+            self.center.z - radius,
+            self.center.x + radius,
+            self.center.y + Self::BOX_HEIGHT,
+            self.center.z + radius,
+        )
+    }
+
+    /// `AreaEffectCloud.setRadius` to a smaller cloud.
+    pub fn shrink(&mut self, by: f32) {
+        self.radius = (self.radius - by).max(0.0);
+    }
+
     pub fn is_dragon_breath(&self) -> bool {
         self.dragon_breath_particle
     }

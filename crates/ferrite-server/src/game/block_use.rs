@@ -465,8 +465,8 @@ fn dye_sign(player: &mut Player, pos: [i32; 3], state: u16, slot: usize, item: &
     true
 }
 
-/// `ShelfBlock.useItemOn`: the held stack swaps with the clicked third of the front; a powered
-/// shelf swaps with the last three hotbar slots.
+/// `ShelfBlock.useItemOn`: the held stack swaps with the clicked third of the front; a row of
+/// powered shelves swaps with the last slots of the hotbar.
 fn use_shelf(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bool {
     let facing = property(state, "facing").unwrap_or("north");
     let Some(third) = player
@@ -479,21 +479,34 @@ fn use_shelf(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> boo
     let Some(source) = player.source.clone() else {
         return false;
     };
-    let mut items = super::block_container::load_slots(&source, pos, 3);
-    let powered = property(state, "powered") == Some("true");
-    let sound = if powered {
+    if property(state, "powered") == Some("true") {
+        // `swapHotbar`: the whole row swaps with as many slots at the end of the hotbar.
+        let row = super::redstone::shelf::row(&|at| state_at(player, at), pos);
+        let first = 9 - 3 * row.len().min(3);
         let mut swapped = false;
-        for (index, item) in items.iter_mut().enumerate() {
-            let from = 6 + index;
-            let stack = player.inventory.get(from).clone();
-            swapped |= !stack.is_empty() || !item.is_empty();
-            player.inventory.set(from, std::mem::replace(item, stack));
+        for (index, &at) in row.iter().enumerate() {
+            let mut items = super::block_container::load_slots(&source, at, 3);
+            let mut touched = false;
+            for (slot, item) in items.iter_mut().enumerate() {
+                let from = first + index * 3 + slot;
+                let stack = player.inventory.get(from).clone();
+                touched |= !stack.is_empty() || !item.is_empty();
+                player.inventory.set(from, std::mem::replace(item, stack));
+            }
+            if touched {
+                swapped = true;
+                super::block_container::store_slots(&source, at, "minecraft:shelf", &items);
+                player.sync_block_entity(at);
+                player.changed_blocks.push(at);
+            }
         }
-        if !swapped {
-            return true;
+        if swapped {
+            broadcast_block_sound(player, pos, "minecraft:block.shelf.multi_swap", 1.0, 1.0);
         }
-        "minecraft:block.shelf.multi_swap"
-    } else {
+        return true;
+    }
+    let mut items = super::block_container::load_slots(&source, pos, 3);
+    let sound = {
         let held = player.inventory.get(slot).clone();
         let taken = std::mem::replace(&mut items[third], held.clone());
         if held.is_empty() && taken.is_empty() {
@@ -636,6 +649,19 @@ impl Player {
             }
             return true;
         }
+        if item == "minecraft:glass_bottle" && self.look.breath_near && self.gamemode != 3 {
+            // `BottleItem.use`: the breath of the dragon goes first.
+            let at = [self.pos[0], self.pos[1], self.pos[2]];
+            super::blocks::turn_bottle_into(
+                self,
+                at.map(|axis| axis.floor() as i32),
+                slot,
+                ItemStack::from_name("minecraft:dragon_breath").expect("vanilla dragon breath"),
+            );
+            self.menus.bottled_breath += 1;
+            self.swing_arm(p.hand.0 == 1, None, false);
+            return true;
+        }
         let fills = matches!(item, "minecraft:water_bucket" | "minecraft:lava_bucket")
             || ferrite_entity::bucket::mob_in(item).is_some();
         let floats = matches!(item, "minecraft:lily_pad" | "minecraft:frogspawn");
@@ -695,14 +721,13 @@ impl Player {
             water_bottle(self, aim.pos, slot);
             true
         } else if fills {
-            // The clicked block takes the water when it can hold it.
-            let fluid = item != "minecraft:lava_bucket"
-                && super::blocks::can_waterlog(state)
-                && use_fluid_block(self, aim.pos, state, slot);
-            if !fluid {
-                self.place(&on, true);
+            if self.empty_bucket(aim.pos, aim.face, slot) {
+                self.swing_arm(p.hand.0 == 1, None, false);
             }
-            fluid
+            for at in [aim.pos, front(aim.pos, aim.face)] {
+                self.send_block_snapshot(BlockPos::new(at[0], at[1], at[2]).pack());
+            }
+            return true;
         } else if floats {
             let above = [aim.pos[0], aim.pos[1] + 1, aim.pos[2]];
             if ferrite_fluid::fluid_state(u32::from(state)).kind == FluidKind::Water {
@@ -723,6 +748,110 @@ impl Player {
         for at in [aim.pos, front(aim.pos, on.face.0)] {
             self.send_block_snapshot(BlockPos::new(at[0], at[1], at[2]).pack());
         }
+        true
+    }
+
+    /// `BucketItem.use` with a full bucket aimed at `clicked`: a block that holds water takes it,
+    /// anything else gets the fluid in front of it.
+    pub(super) fn empty_bucket(&mut self, clicked: [i32; 3], face: i32, slot: usize) -> bool {
+        let held = self.inventory.get(slot).clone();
+        let Some(item) = held.name() else {
+            return false;
+        };
+        let water = item != "minecraft:lava_bucket";
+        let mob = ferrite_entity::bucket::mob_in(item);
+        let beside = front(clicked, face);
+        let holds = |state| super::blocks::property(state, "waterlogged").is_some();
+        let Some(state) = state_at(self, clicked) else {
+            return false;
+        };
+        let plant = matches!(
+            block_name(state).map(short),
+            Some("kelp" | "kelp_plant" | "seagrass" | "tall_seagrass")
+        );
+        let aimed = if water && (holds(state) || plant) {
+            clicked
+        } else {
+            beside
+        };
+        // `emptyContents`: sneaking players and full blocks send the fluid to the side.
+        let mut target = None;
+        for (at, direct) in [(aimed, true), (beside, false)] {
+            let Some(old) = state_at(self, at) else {
+                break;
+            };
+            let air = ferrite_data::block_props::get(old).is_air;
+            let takes =
+                super::blocks::washes_away(old) || water && super::blocks::can_waterlog(old);
+            if air || takes && !(direct && self.sneaking) {
+                target = Some((at, old));
+                break;
+            }
+        }
+        let Some((at, old)) = target else {
+            return false;
+        };
+        let fluid = if water && holds(old) {
+            super::blocks::with_props(old, &[("waterlogged", "true")])
+        } else {
+            ferrite_data::blocks::default_state(if water { "water" } else { "lava" })
+        };
+        let Some(fluid) = fluid else {
+            return false;
+        };
+        if !self.block_place_allowed(at, face, fluid, old) {
+            return false;
+        }
+        if water && self.dimension == super::Dimension::Nether {
+            // `WATER_EVAPORATES`: nothing but steam, though a mob still comes out.
+            let pitch = 2.6 + (self.rng.next_f32() - self.rng.next_f32()) * 0.8;
+            super::blocks::broadcast_block_sound_to_others(
+                self,
+                at,
+                "minecraft:block.fire.extinguish",
+                0.5,
+                pitch,
+            );
+            for _ in 0..8 {
+                let spot = at.map(|at| f64::from(at) + self.rng.next_f64());
+                particles(self, "minecraft:large_smoke", spot, [0.0; 3], 0.0, 1);
+            }
+        } else {
+            let kind = ferrite_fluid::fluid_state(u32::from(old)).kind;
+            let washed = !(water && holds(old))
+                && !ferrite_data::block_props::get(old).is_air
+                && !matches!(
+                    block_name(old).map(short),
+                    Some("water" | "lava" | "bubble_column")
+                );
+            if washed {
+                // `Level.destroyBlock` with drops, before the fluid takes its place.
+                broadcast_level_event(self, at, 2001, i32::from(old));
+                self.menus.washed.push((at, old));
+            }
+            if !change(self, at, fluid) && kind == FluidKind::Empty {
+                return false;
+            }
+            let sound = match item {
+                "minecraft:axolotl_bucket" => "minecraft:item.bucket.empty_axolotl",
+                "minecraft:tadpole_bucket" => "minecraft:item.bucket.empty_tadpole",
+                "minecraft:water_bucket" => "minecraft:item.bucket.empty",
+                "minecraft:lava_bucket" => "minecraft:item.bucket.empty_lava",
+                _ => "minecraft:item.bucket.empty_fish",
+            };
+            super::blocks::broadcast_block_sound_to_others(self, at, sound, 1.0, 1.0);
+        }
+        if let Some(kind) = mob {
+            // `checkExtraContent` lets the mob out where the bucket was aimed.
+            let at = [
+                f64::from(aimed[0]) + 0.5,
+                f64::from(aimed[1]),
+                f64::from(aimed[2]) + 0.5,
+            ];
+            self.menus.released.push((kind, at, held.clone()));
+        }
+        super::blocks::empty_bucket_in_hand(self, at, slot, held.count);
+        self.send_block_snapshot(BlockPos::new(at[0], at[1], at[2]).pack());
         true
     }
 

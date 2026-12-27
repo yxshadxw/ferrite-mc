@@ -4391,12 +4391,10 @@ impl Player {
             return;
         }
         // Buckets of fluid only aim by themselves; clicking a block does nothing.
-        if !aimed
-            && item.name().is_some_and(|name| {
-                matches!(name, "minecraft:water_bucket" | "minecraft:lava_bucket")
-                    || ferrite_entity::bucket::mob_in(name).is_some()
-            })
-        {
+        if item.name().is_some_and(|name| {
+            matches!(name, "minecraft:water_bucket" | "minecraft:lava_bucket")
+                || ferrite_entity::bucket::mob_in(name).is_some()
+        }) {
             return;
         }
         // Vanilla `FrogspawnBlock` sits on the water surface: using frogspawn on water targets
@@ -4427,25 +4425,10 @@ impl Player {
             return;
         }
         let item_id = i32::from(item.item);
-        // Vanilla `BucketItem.place` / `SolidBucketItem.useOn`: fluid and powder snow buckets
-        // place their block.
-        let bucketed_mob = item.name().and_then(ferrite_entity::bucket::mob_in);
-        let bucket_name = match item.name() {
-            Some("minecraft:water_bucket") => Some("water"),
-            Some("minecraft:lava_bucket") => Some("lava"),
-            Some("minecraft:powder_snow_bucket") => Some("powder_snow"),
-            _ if bucketed_mob.is_some() => Some("water"),
-            _ => None,
-        };
-        let state = if let Some(fluid) = bucket_name {
-            if fluid == "water"
-                && super::blocks::can_waterlog(old)
-                && let Some(wet) = super::blocks::with_props(old, &[("waterlogged", "true")])
-            {
-                wet
-            } else {
-                ferrite_data::blocks::default_state(fluid).expect("vanilla bucket block")
-            }
+        // Vanilla `SolidBucketItem.useOn` places its block.
+        let powder_snow = item.name() == Some("minecraft:powder_snow_bucket");
+        let state = if powder_snow {
+            ferrite_data::blocks::default_state("powder_snow").expect("vanilla powder snow")
         } else {
             let Some(state) =
                 super::interaction::placement_state(item_id, p.face.0, p.cursor_y, self.yaw, old)
@@ -4454,29 +4437,6 @@ impl Player {
             };
             state
         };
-        // `BucketItem.emptyContents`: water boils away in the nether.
-        if bucket_name == Some("water") && self.dimension == super::Dimension::Nether {
-            let at = [target.x, target.y, target.z];
-            let pitch = 2.6 + (self.rng.next_f32() - self.rng.next_f32()) * 0.8;
-            super::blocks::broadcast_block_sound_to_others(
-                self,
-                at,
-                "minecraft:block.fire.extinguish",
-                0.5,
-                pitch,
-            );
-            for _ in 0..8 {
-                let spot = at.map(|at| f64::from(at) + self.rng.next_f64());
-                super::block_use::particles(self, "minecraft:large_smoke", spot, [0.0; 3], 0.0, 1);
-            }
-            if self.gamemode == 0 {
-                self.inventory.set(
-                    slot,
-                    ferrite_item::ItemStack::from_name("bucket").expect("vanilla bucket"),
-                );
-            }
-            return;
-        }
         // Vanilla `NoteBlock.getStateForPlacement` -> `NoteBlock.setInstrument`: the block under
         // (or, for a head, over) the new note block decides how it sounds.
         let state = if ferrite_data::blocks::state(state)
@@ -4499,25 +4459,17 @@ impl Player {
         } else {
             state
         };
+        let state = super::redstone::placement_state(
+            source.as_ref(),
+            [target.x, target.y, target.z],
+            state,
+        );
         // Vanilla `BlockItem.place` -> `BlockPlaceContext.canPlace` -> `canSurvive`.
         if !super::neighbors::can_survive(state, [target.x, target.y, target.z], source.as_ref()) {
             self.send_block_snapshot(target.pack());
             return;
         }
-        if !self.plugin_allows(|plugins| {
-            plugins.block_placed(
-                self.uuid,
-                &self.name,
-                crate::game::plugin_types::BlockPosition {
-                    x: target.x,
-                    y: target.y,
-                    z: target.z,
-                },
-                u8::try_from(p.face.0.clamp(0, 5)).unwrap_or(0),
-                material_name(u32::from(state)),
-                material_name(u32::from(old)),
-            )
-        }) {
+        if !self.block_place_allowed([target.x, target.y, target.z], p.face.0, state, old) {
             self.send_block_snapshot(target.pack());
             return;
         }
@@ -4545,15 +4497,6 @@ impl Player {
         }
         let placed = self.change_block(target.pack(), Some(u32::from(old)), u32::from(state));
         drop(positions);
-        // `MobBucketItem.checkExtraContent`: the mob comes out with the water.
-        if placed && let Some(kind) = bucketed_mob {
-            let at = [
-                f64::from(target.x) + 0.5,
-                f64::from(target.y),
-                f64::from(target.z) + 0.5,
-            ];
-            self.menus.released.push((kind, at, item.clone()));
-        }
         if placed {
             self.changed_blocks.push([target.x, target.y, target.z]);
             if ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
@@ -4699,7 +4642,7 @@ impl Player {
         // Survival uses the item up (vanilla `BlockItem.place`: `shrink(1)` unless the player
         // has infinite materials); the client gets the slot with the tick's `broadcastChanges`.
         if placed && self.gamemode == 0 {
-            if bucket_name.is_some() {
+            if powder_snow {
                 self.inventory.set(
                     slot,
                     ferrite_item::ItemStack::from_name("bucket").expect("vanilla bucket"),
@@ -4710,6 +4653,31 @@ impl Player {
             }
         }
     }
+
+    /// Whether the plugins let the player turn `old` at `at` into `state`.
+    pub(super) fn block_place_allowed(
+        &self,
+        at: [i32; 3],
+        face: i32,
+        state: u16,
+        old: u16,
+    ) -> bool {
+        self.plugin_allows(|plugins| {
+            plugins.block_placed(
+                self.uuid,
+                &self.name,
+                crate::game::plugin_types::BlockPosition {
+                    x: at[0],
+                    y: at[1],
+                    z: at[2],
+                },
+                u8::try_from(face.clamp(0, 5)).unwrap_or(0),
+                material_name(u32::from(state)),
+                material_name(u32::from(old)),
+            )
+        })
+    }
+
     /// Runs an event hook; a missing bridge or a failed call is decided by the
     /// configured [`PluginEventPolicy`]. Callers cancel the action on `false`,
     /// which resends the original block or teleport state.
@@ -5040,6 +5008,34 @@ impl Player {
             self.broken.push((pos, state));
             // Breaking a block costs 0.005 exhaustion in survival.
             self.survival.food.add_exhaustion(0.005);
+        }
+    }
+
+    /// `BlockState.attack`: what a block does at the first hit of a player that digs. Creative
+    /// players break the block instead.
+    fn hit_block(&mut self, pos: [i32; 3], state: u16) {
+        let Some((name, _)) = ferrite_data::blocks::state(state) else {
+            return;
+        };
+        match name {
+            // `NoteBlock.attack` plays the note without tuning it.
+            "minecraft:note_block" => {
+                let above_air = self
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.block(pos[0], pos[1] + 1, pos[2]))
+                    .and_then(|state| u16::try_from(state).ok())
+                    .is_none_or(is_air_state);
+                self.note_blocks.push((pos, state, above_air));
+            }
+            "minecraft:dragon_egg" => {
+                super::block_use::teleport_egg(self, pos, state);
+            }
+            _ => {
+                if let Some(lit) = super::blocks::lit_ore(state) {
+                    super::blocks::change(self, pos, lit);
+                }
+            }
         }
     }
 
@@ -6084,6 +6080,16 @@ impl Player {
         static SCULK_SENSORS: std::sync::OnceLock<[Option<u16>; 2]> = std::sync::OnceLock::new();
         let mut on_slime_block: Option<bool> = None;
         for (kind, amount) in damage.into_iter().flatten() {
+            if kind == DamageKind::Drown {
+                // `EntityEvent.DROWN_PARTICLES`: the last air leaves in bubbles, whether or not
+                // drowning hurts.
+                let bubbles = packet(&EntityEvent {
+                    entity_id: self.entity,
+                    status: 67,
+                });
+                let _ = self.outbound.send(bubbles.clone());
+                self.broadcast_chunk_others(bubbles);
+            }
             if (fire_resistance && matches!(kind, DamageKind::Lava | DamageKind::Fire))
                 || (water_breathing && kind == DamageKind::Drown)
                 || (!rules.fire_damage && matches!(kind, DamageKind::Lava | DamageKind::Fire))
@@ -8552,23 +8558,10 @@ impl Player {
                                 )
                             });
                             if allowed && let Some(state) = state {
-                                // Vanilla `NoteBlock.attack`: the first hit plays the note without
-                                // tuning it, in every game mode.
-                                if let Ok(note_state) = u16::try_from(state)
-                                    && ferrite_data::blocks::state(note_state)
-                                        .is_some_and(|(name, _)| name == "minecraft:note_block")
+                                if self.gamemode == 0
+                                    && let Ok(state) = u16::try_from(state)
                                 {
-                                    let above_air = self
-                                        .source
-                                        .as_ref()
-                                        .and_then(|source| source.block(pos.x, pos.y + 1, pos.z))
-                                        .and_then(|state| u16::try_from(state).ok())
-                                        .is_none_or(is_air_state);
-                                    self.note_blocks.push((
-                                        [pos.x, pos.y, pos.z],
-                                        note_state,
-                                        above_air,
-                                    ));
+                                    self.hit_block([pos.x, pos.y, pos.z], state);
                                 }
                                 if self.gamemode == 1 {
                                     if self.plugin_allows(|plugins| {
@@ -12433,6 +12426,7 @@ impl Region {
         drop(ai_scope);
         let trader_scope = timings.as_ref().map(|t| t.scope("mobs/trader"));
         self.trample_turtle_eggs(ctx, blocks, &falling);
+        self.light_ore_under_mobs(ctx, blocks);
         self.scratch_mob_falling = falling;
         let day_time = lock_game_state(&ctx.state, ctx.profiler.as_deref()).clock_time;
         self.tick_trader_drinks(day_time, &trading, ctx);
@@ -14480,6 +14474,41 @@ impl Region {
                 );
                 turtle_egg_break_particles(&ctx.tracking, ctx.world_id, at, block);
             }
+        }
+    }
+
+    /// `RedStoneOreBlock.stepOn` for mobs: the ore glows under their feet.
+    fn light_ore_under_mobs(&mut self, ctx: &TickContext, blocks: &TickBlocks<'_>) {
+        let mut writes: Vec<([i32; 3], u16)> = Vec::new();
+        for &key in self.entities.keys() {
+            let (Some(flags), Some(pos), Some(vel)) = (
+                self.entities.flags(key),
+                self.entities.pos(key),
+                self.entities.vel(key),
+            ) else {
+                continue;
+            };
+            if !flags.has(Flags::ON_GROUND)
+                || vel.x * vel.x + vel.z * vel.z <= 1e-6
+                || mob::state(&self.entities, key).is_none()
+            {
+                continue;
+            }
+            let at = [
+                pos.x.floor() as i32,
+                (pos.y - 0.2).floor() as i32,
+                pos.z.floor() as i32,
+            ];
+            if let Some(lit) = blocks
+                .block_state(at[0], at[1], at[2])
+                .and_then(super::blocks::lit_ore)
+                && !writes.iter().any(|(other, _)| *other == at)
+            {
+                writes.push((at, lit));
+            }
+        }
+        if !writes.is_empty() {
+            self.place_blocks(ctx, &writes);
         }
     }
 
@@ -25185,7 +25214,51 @@ impl Region {
 
     /// Ticks every area effect cloud (lingering potions and dragon breath) and applies what it
     /// reaches to the players and mobs of this region.
+    /// The dragon's cloud within reach of a player's glass bottle (`BottleItem.use`).
+    fn breath_cloud(&self, pos: [f64; 3], height: f64) -> Option<usize> {
+        let reach = ferrite_math::AABB::new(
+            pos[0] - 2.3,
+            pos[1] - 2.0,
+            pos[2] - 2.3,
+            pos[0] + 2.3,
+            pos[1] + height + 2.0,
+            pos[2] + 2.3,
+        );
+        self.potion_clouds
+            .iter()
+            .position(|cloud| cloud.is_dragon_breath() && cloud.bounds().intersects(reach))
+    }
+
+    /// `BottleItem.use` near the dragon's breath: every bottle shrinks the cloud.
+    fn bottle_breath(&mut self, p: &Player) {
+        let height = if p.sneaking { 1.5 } else { 1.8 };
+        if let Some(index) = self.breath_cloud(p.pos, height) {
+            let cloud = &mut self.potion_clouds[index];
+            cloud.shrink(0.5);
+            self.play_sound_late(
+                ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]),
+                "minecraft:item.bottle.fill_dragonbreath",
+                1.0,
+                1.0,
+                6,
+            );
+        }
+    }
+
     fn tick_potion_clouds(&mut self) {
+        let near: Vec<(Uuid, bool)> = self
+            .players
+            .values()
+            .map(|p| {
+                let height = if p.sneaking { 1.5 } else { 1.8 };
+                (p.uuid, self.breath_cloud(p.pos, height).is_some())
+            })
+            .collect();
+        for (uuid, near) in near {
+            if let Some(p) = self.players.get_mut(&uuid) {
+                p.look.breath_near = near;
+            }
+        }
         if self.potion_clouds.is_empty() {
             return;
         }
@@ -25828,6 +25901,14 @@ impl Region {
             for record in item::drop_from_container_stack(block, &stack, &mut self.rng) {
                 self.entities.insert(record);
             }
+        }
+        if let Some(source) = ctx.source.as_deref() {
+            for (at, state) in std::mem::take(&mut p.menus.washed) {
+                self.spawn_block_drops(source, at, state);
+            }
+        }
+        for _ in 0..std::mem::take(&mut p.menus.bottled_breath) {
+            self.bottle_breath(p);
         }
         for (kind, at, bucket) in p.menus.released.drain(..) {
             self.release_bucket_mob(kind, at, &bucket);
@@ -26759,6 +26840,14 @@ impl Region {
                     p.dimension == super::Dimension::End && !self.gateway_accepts_teleport(feet);
                 p.tick_portal_inner(gateway_blocked, &rules, feet, feet_opt);
                 let mut feet_state = feet_opt.unwrap_or(0);
+                if p.ground
+                    && !p.sneaking
+                    && p.gamemode != 3
+                    && (p.pos[0] != p.survival.last_pos[0] || p.pos[2] != p.survival.last_pos[2])
+                    && let Some(lit) = super::blocks::lit_ore(below_state)
+                {
+                    super::blocks::change(p, [feet[0], below_y, feet[2]], lit);
+                }
                 if let Some(sound) = self.trample_turtle_eggs_for_player(
                     p,
                     ctx,
@@ -34756,6 +34845,131 @@ mod tests {
 
     /// An exploding shulker box (every colour, and the undyed one) drops one item that carries
     /// its contents; nothing spills loose and no other copy is made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bucket_fills_washes_away_and_goes_beside_when_sneaking() {
+        let source = loaded_source().await;
+        let ctx = bare_context(&source);
+        let mut player = test_player(Uuid::from_u128(0xb0c), 3010, [8.5, 90.0, 8.5], 0, &ctx);
+        player.source = Some(source.clone());
+        let slot = player.hand_slot(0);
+        let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap();
+        let at = |x: i32| [x, 80, 8];
+        let block = |x: i32| source.block(x, 80, 8).unwrap() as u16;
+        let mut pour = |player: &mut Player, item: &str, x: i32, face: i32| {
+            player
+                .inventory
+                .set(slot, ferrite_item::ItemStack::from_name(item).unwrap());
+            let used = player.empty_bucket(at(x), face, slot);
+            let left = player.inventory.get(slot).name();
+            assert_eq!(left == Some("minecraft:bucket"), used);
+            used
+        };
+        for x in 2..12 {
+            source.set_block(x, 80, 8, 0).unwrap();
+        }
+        let fence = state("oak_fence");
+        source.set_block(3, 80, 8, u32::from(fence)).unwrap();
+        // A fish bucket fills the fence too, and the fish comes out there.
+        assert!(pour(&mut player, "minecraft:cod_bucket", 3, 5));
+        assert_eq!(
+            super::super::blocks::property(block(3), "waterlogged"),
+            Some("true")
+        );
+        assert_eq!(player.menus.released[0].1, [3.5, 80.0, 8.5]);
+        // Sneaking sends the water in front of the block.
+        source.set_block(3, 80, 8, u32::from(fence)).unwrap();
+        player.sneaking = true;
+        assert!(pour(&mut player, "minecraft:water_bucket", 3, 5));
+        assert_eq!((block(3), block(4)), (fence, state("water")));
+        player.sneaking = false;
+        // A torch is washed away with its loot.
+        source
+            .set_block(7, 80, 8, u32::from(state("stone")))
+            .unwrap();
+        source
+            .set_block(8, 80, 8, u32::from(state("torch")))
+            .unwrap();
+        assert!(pour(&mut player, "minecraft:lava_bucket", 7, 5));
+        assert_eq!(block(8), state("lava"));
+        assert_eq!(player.menus.washed, [([8, 80, 8], state("torch"))]);
+        // Stone in front takes nothing.
+        source
+            .set_block(8, 80, 8, u32::from(state("stone")))
+            .unwrap();
+        assert!(!pour(&mut player, "minecraft:water_bucket", 7, 5));
+    }
+
+    #[test]
+    fn a_bottle_takes_the_dragons_breath_from_the_nearest_cloud() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0xb0d);
+        let mut player = test_player(uuid, 3011, [0.5, 64.0, 0.5], 0, &ctx);
+        let slot = player.hand_slot(0);
+        player.inventory.set(
+            slot,
+            ferrite_item::ItemStack::from_name("minecraft:glass_bottle").unwrap(),
+        );
+        region.players.insert(uuid, player);
+        region
+            .potion_clouds
+            .push(ferrite_entity::potion::PotionCloud::dragon_breath(
+                ferrite_math::Vec3::new(6.0, 64.0, 0.5),
+            ));
+        region.tick_potion_clouds();
+        let mut player = region.players.remove(&uuid).unwrap();
+        assert!(player.look.breath_near);
+        let before = region.potion_clouds[0].bounds();
+        assert!(player.use_aimed(&ServerboundUseItem {
+            hand: ferrite_protocol::VarInt(0),
+            sequence: ferrite_protocol::VarInt(1),
+            yaw: 0.0,
+            pitch: 0.0,
+        }));
+        assert_eq!(
+            player.inventory.get(slot).name(),
+            Some("minecraft:dragon_breath")
+        );
+        region.spawn_thrown(&mut player, &ctx);
+        let after = region.potion_clouds[0].bounds();
+        assert!((before.max.x - after.max.x - 0.5).abs() < 1e-6);
+        region.players.insert(uuid, player);
+        region.potion_clouds.clear();
+        region.tick_potion_clouds();
+        assert!(!region.players[&uuid].look.breath_near);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hitting_a_dragon_egg_moves_it_and_hitting_ore_lights_it() {
+        let source = loaded_source().await;
+        let ctx = bare_context(&source);
+        let mut player = test_player(Uuid::from_u128(0xb0e), 3012, [8.5, 90.0, 8.5], 0, &ctx);
+        player.source = Some(source.clone());
+        let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap();
+        source
+            .set_block(8, 80, 8, u32::from(state("redstone_ore")))
+            .unwrap();
+        player.hit_block([8, 80, 8], state("redstone_ore"));
+        let lit = source.block(8, 80, 8).unwrap() as u16;
+        assert_eq!(super::super::blocks::property(lit, "lit"), Some("true"));
+        for x in 0..16 {
+            for z in 0..16 {
+                source
+                    .set_block(x, 79, z, u32::from(state("stone")))
+                    .unwrap();
+            }
+        }
+        source
+            .set_block(8, 80, 8, u32::from(state("dragon_egg")))
+            .unwrap();
+        player.hit_block([8, 80, 8], state("dragon_egg"));
+        assert_eq!(
+            source.block(8, 80, 8),
+            Some(0),
+            "the egg is gone from there"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_explosion_keeps_a_shulker_boxs_contents_in_its_item() {
         let source = loaded_source().await;

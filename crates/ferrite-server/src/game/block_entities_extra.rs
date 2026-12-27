@@ -12,7 +12,7 @@ use ferrite_entity::mob;
 use ferrite_entity::{EntityKey, EntityStore};
 use ferrite_item::ItemStack;
 use ferrite_math::AABB;
-use ferrite_nbt::{Compound, Tag};
+use ferrite_nbt::{Compound, List, Tag};
 use ferrite_world::BlockEntity;
 
 use super::anvil::AnvilChunkSource;
@@ -215,6 +215,55 @@ pub fn insert_decorated_pot(
         (false, ())
     });
     Some(inserted)
+}
+
+/// The comparator strength of a decorated pot.
+pub fn pot_signal(source: &AnvilChunkSource, pos: [i32; 3]) -> u8 {
+    let fill = pot_fill(source, pos);
+    if fill <= 0.0 {
+        0
+    } else {
+        1 + (fill * 14.0).floor().min(14.0) as u8
+    }
+}
+
+/// `LecternBlockEntity.getRedstoneSignal`: how far the book is opened.
+pub fn lectern_signal(source: &AnvilChunkSource, pos: [i32; 3]) -> u8 {
+    let Some(entity) = source.block_entity(pos[0], pos[1], pos[2]) else {
+        return 0;
+    };
+    let Some(Tag::Compound(book)) = entity.data.get("Book") else {
+        return 0;
+    };
+    let pages = lectern_pages(book);
+    let page = match entity.data.get("Page") {
+        Some(Tag::Int(page)) => (*page).clamp(0, (pages - 1).max(0)),
+        _ => 0,
+    };
+    let progress = if pages > 1 {
+        page as f32 / (pages as f32 - 1.0)
+    } else {
+        1.0
+    };
+    (progress * 14.0).floor() as u8 + 1
+}
+
+/// `LecternBlockEntity.getPageCount` of a stored book.
+pub fn lectern_pages(book: &Compound) -> i32 {
+    let Some(Tag::Compound(components)) = book.get("components") else {
+        return 0;
+    };
+    ["written_book_content", "writable_book_content"]
+        .into_iter()
+        .find_map(|key| match components.get(&format!("minecraft:{key}")) {
+            Some(Tag::Compound(content)) => match content.get("pages") {
+                Some(Tag::List(List::Compound(pages))) => i32::try_from(pages.len()).ok(),
+                Some(Tag::List(List::String(pages))) => i32::try_from(pages.len()).ok(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 /// How full a decorated pot is, 0 to 1.

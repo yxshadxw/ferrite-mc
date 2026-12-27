@@ -284,6 +284,21 @@ fn connected_direction(facing: &str, kind: &str) -> Option<&'static str> {
     }
 }
 
+/// The way from one half of a large chest to the other, by its own state.
+pub fn chest_partner(state: u16) -> Option<ferrite_math::Direction> {
+    use ferrite_math::Direction;
+    let (name, props) = ferrite_data::blocks::state(state)?;
+    if !matches!(name, "minecraft:chest" | "minecraft:trapped_chest") {
+        return None;
+    }
+    match connected_direction(prop(props, "facing")?, prop(props, "type")?)? {
+        "north" => Some(Direction::North),
+        "south" => Some(Direction::South),
+        "west" => Some(Direction::West),
+        _ => Some(Direction::East),
+    }
+}
+
 /// The inventory block at a position, if it is one.
 ///
 /// A chest whose `type` is `left` or `right` joins the neighbour it points at when that is the

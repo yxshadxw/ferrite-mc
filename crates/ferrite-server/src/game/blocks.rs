@@ -489,6 +489,17 @@ pub(super) fn washes_away(state: u16) -> bool {
         && !matches!(name(state).map(short), Some("end_portal" | "end_gateway"))
 }
 
+/// The glowing state of a redstone ore that does not glow yet (`RedStoneOreBlock.interact`).
+pub(super) fn lit_ore(state: u16) -> Option<u16> {
+    let ore = name(state)
+        .is_some_and(|name| matches!(short(name), "redstone_ore" | "deepslate_redstone_ore"));
+    if ore && property(state, "lit") == Some("false") {
+        with_props(state, &[("lit", "true")])
+    } else {
+        None
+    }
+}
+
 /// Whether `state` is a waterlogged block holding source water.
 fn is_waterlogged_source(state: u16) -> bool {
     let fluid = ferrite_fluid::fluid_state(u32::from(state));
@@ -497,7 +508,12 @@ fn is_waterlogged_source(state: u16) -> bool {
         && fluid.source
 }
 
-fn empty_bucket_in_hand(player: &mut Player, pos: [i32; 3], slot: usize, held_count: i32) {
+pub(super) fn empty_bucket_in_hand(
+    player: &mut Player,
+    pos: [i32; 3],
+    slot: usize,
+    held_count: i32,
+) {
     if player.gamemode == 1 {
         return;
     }
@@ -606,6 +622,16 @@ pub(super) fn water_bottle(player: &mut Player, pos: [i32; 3], slot: usize) {
             ..Default::default()
         }),
     );
+    turn_bottle_into(player, pos, slot, bottle);
+}
+
+/// `ItemUtils.createFilledResult`: the glass bottle in `slot` becomes `bottle`.
+pub(super) fn turn_bottle_into(
+    player: &mut Player,
+    pos: [i32; 3],
+    slot: usize,
+    mut bottle: ItemStack,
+) {
     if player.gamemode != 1 && player.inventory.get(slot).count <= 1 {
         player.inventory.set(slot, bottle);
         return;
@@ -1121,14 +1147,6 @@ fn bucket_on(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> boo
                     change(player, pos, air);
                 }
                 exchange_held(player, pos, slot, "minecraft:lava_bucket");
-            }
-            true
-        }
-        ("minecraft:water_bucket", _) if can_waterlog(state) => {
-            if let Some(next) = with_props(state, &[("waterlogged", "true")])
-                && change(player, pos, next)
-            {
-                empty_bucket_in_hand(player, pos, slot, held.count);
             }
             true
         }

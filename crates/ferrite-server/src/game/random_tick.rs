@@ -1570,6 +1570,16 @@ pub(super) fn validate_tree_placement(
     Some(ValidatedTree { blocks, entities })
 }
 
+/// `RedStoneOreBlock.randomTick`: the glow fades.
+fn redstone_ore_tick(world: &mut dyn RandomWorld, pos: Pos, state: u32, _rng: &mut Rng) {
+    if let Some(dark) = u16::try_from(state)
+        .ok()
+        .and_then(|state| super::blocks::with_props(state, &[("lit", "false")]))
+    {
+        world.set_block(pos, u32::from(dark));
+    }
+}
+
 /// Vanilla `BuddingAmethystBlock.randomTick`: 1/5 chance to grow an amethyst bud on one random face.
 fn budding_amethyst_tick(world: &mut dyn RandomWorld, pos: Pos, _state: u32, rng: &mut Rng) {
     if rng.next_f32() >= 0.2 {
@@ -1838,6 +1848,8 @@ fn handlers() -> &'static [Option<Handler>] {
                     Some(budding_amethyst_tick)
                 } else if named(state, "pointed_dripstone") {
                     Some(dripstone_tick)
+                } else if named(state, "redstone_ore") || named(state, "deepslate_redstone_ore") {
+                    Some(redstone_ore_tick)
                 } else if named(state, "sniffer_egg") {
                     Some(sniffer_egg_tick)
                 } else if short_name(state).and_then(next_copper_oxidation).is_some() {
@@ -3136,6 +3148,17 @@ mod tests {
         assert_eq!(lit.requests.len(), 1);
         assert_eq!(lit.requests[0].origin, [0, 64, 0]);
         assert_eq!(lit.block(p), stage1, "sapling waits for host placement");
+    }
+
+    #[test]
+    fn lit_redstone_ore_goes_dark_on_a_random_tick() {
+        let dark = default_block("redstone_ore");
+        let lit = super::super::blocks::lit_ore(dark as u16).unwrap();
+        assert!(super::handlers()[usize::from(lit)].is_some());
+        let mut g = Grid::default();
+        g.set_block((0, 64, 0), u32::from(lit));
+        redstone_ore_tick(&mut g, (0, 64, 0), u32::from(lit), &mut Rng::new(1));
+        assert_eq!(g.block((0, 64, 0)), dark);
     }
 
     #[test]
