@@ -66,6 +66,9 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// How much later than that the watchdog is armed, so that most reads leave it alone.
 const READ_TIMEOUT_SLACK: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How much of a large play packet the bots inflate. Every packet they decode is far smaller.
+const FRAME_PREFIX: usize = 1024;
+
 struct Bot {
     stream: TcpStream,
     encoder: FrameEncoder,
@@ -118,8 +121,10 @@ impl Bot {
         loop {
             // Inspect the frame in place. Movement and chunk-batch packets make up nearly all
             // traffic; copying every frame into a fresh `Vec` (and then copying the body again)
-            // made the bot clients a large share of the measured CPU at 800 players.
-            let Some(frame) = self.decoder.next_frame_ref().unwrap() else {
+            // made the bot clients a large share of the measured CPU at 800 players. Chunk bodies
+            // are inflated only as far as they are read: with 400 bots, inflating all of them
+            // saturated the bots' cores and showed up as join latency the server did not cause.
+            let Some(frame) = self.decoder.next_frame_prefix(FRAME_PREFIX).unwrap() else {
                 self.read_more().await;
                 continue;
             };

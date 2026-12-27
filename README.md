@@ -61,7 +61,7 @@ Both versions ran on the same host with the same bot client. Differences within 
   <img src="docs/perf/v1.2.22/improvement.svg" alt="1.2.22 against 1.2.21: tick stalls, join latency, memory, CPU and world generation" width="100%">
 </p>
 
-**The one regression:** join p99 at 400 bots rose from 161 to 207 ms (median of 3 runs each), while join p50 fell from 12.6 to 5.6 ms.
+**Join p99 at 400 bots** rose from 161 to 207 ms in this run (median of 3 runs each), while join p50 fell from 12.6 to 5.6 ms. Most of that rise came from the bots: 1.2.22 sends chunks sooner, and unpacking them kept the bots' cores busy while others joined. With bots that unpack only what they read, join p99 is 40 ms on 1.2.21 and 48 ms on 1.2.22 (median of 4 short runs each, ranges overlap).
 
 ## Pros and cons
 
@@ -80,7 +80,7 @@ Both versions ran on the same host with the same bot client. Differences within 
 
 | Weakness | Detail |
 |---|---|
-| Join p99 at 400 bots | 207 ms, up from 161 ms in 1.2.21 |
+| Join p99 at 400 bots | 207 ms, up from 161 ms in 1.2.21; mostly the bots' own CPU use, see above |
 | Fresh terrain is the slow path | 54 Overworld chunks/s on one thread, 252 on twelve (4.7×) |
 | NMS plugins do not run | Plugin coverage is partial, not the whole ecosystem |
 | GUI is Windows only | Linux runs `--headless` |

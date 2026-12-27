@@ -172,6 +172,8 @@ pub struct FrameDecoder {
     cursor: usize,
     threshold: Option<usize>,
     decompressor: compress::Decoder,
+    /// Created by the first [`Self::next_frame_prefix`] that stops early.
+    prefix_inflater: Option<flate2::Decompress>,
     scratch: Vec<u8>,
 }
 
@@ -332,6 +334,49 @@ impl FrameDecoder {
         Ok(Some(&self.scratch[..data_len]))
     }
 
+    /// Like [`Self::next_frame_ref`], but a compressed body declared longer than `max` bytes
+    /// yields only its first `max` bytes and the rest is neither inflated nor checked. For load
+    /// generators, which read a packet's first fields and must not spend the measured machine's
+    /// CPU on the rest of it.
+    pub fn next_frame_prefix(&mut self, max: usize) -> Result<Option<&[u8]>, DecodeError> {
+        let unread = &self.buf[self.cursor..];
+        let Some((len, header)) = VarInt::decode_partial(unread)? else {
+            return Ok(None);
+        };
+        let len =
+            usize::try_from(len).map_err(|_| DecodeError::Invalid("negative frame length"))?;
+        if self.threshold.is_none() || len > MAX_FRAME_LEN || unread.len() < header + len {
+            return self.next_frame_ref();
+        }
+        let end = header + len;
+        let mut body = &unread[header..end];
+        let declared = VarInt::decode(&mut body)?.0;
+        if usize::try_from(declared).is_ok_and(|n| n <= max || n > MAX_UNCOMPRESSED_LEN)
+            || declared < 0
+        {
+            return self.next_frame_ref();
+        }
+        if self.scratch.len() < max {
+            self.scratch.resize(max, 0);
+        }
+        let inflater = self
+            .prefix_inflater
+            .get_or_insert_with(|| flate2::Decompress::new(true));
+        inflater.reset(true);
+        inflater
+            .decompress(
+                body,
+                &mut self.scratch[..max],
+                flate2::FlushDecompress::None,
+            )
+            .map_err(|_| DecodeError::Invalid("bad zlib data"))?;
+        if inflater.total_out() != max as u64 {
+            return Err(DecodeError::Invalid("decompressed length mismatch"));
+        }
+        self.consume(end);
+        Ok(Some(&self.scratch[..max]))
+    }
+
     /// Pop the next complete packet body (ID + fields), or `None` if more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<Vec<u8>>, DecodeError> {
         let Some(slice) = self.next_frame_ref()? else {
@@ -401,6 +446,35 @@ mod tests {
         VarInt(frame.len() as i32).encode(&mut wire);
         wire.extend_from_slice(&frame);
         wire
+    }
+
+    #[test]
+    fn frame_prefix_matches_the_full_frame_and_keeps_the_stream_in_step() {
+        for threshold in [None, Some(0), Some(256)] {
+            let mut enc = FrameEncoder::default();
+            enc.set_compression(threshold, 6);
+            let mut wire = Vec::new();
+            for (_, body) in payloads() {
+                enc.encode(&body, &mut wire);
+            }
+            let (mut full, mut prefix) = (FrameDecoder::default(), FrameDecoder::default());
+            full.set_compression(threshold);
+            prefix.set_compression(threshold);
+            for part in wire.chunks(1000) {
+                full.feed(part);
+                prefix.feed(part);
+                while let Some(want) = full.next_frame().unwrap() {
+                    let got = prefix.next_frame_prefix(64).unwrap().unwrap();
+                    assert!(got.len() >= want.len().min(64));
+                    assert_eq!(got, &want[..got.len()], "threshold {threshold:?}");
+                }
+                assert!(prefix.next_frame_prefix(64).unwrap().is_none());
+            }
+        }
+        let mut dec = FrameDecoder::default();
+        dec.set_compression(Some(256));
+        dec.feed(&wire_frame(5000, &[0xff; 40]));
+        assert!(dec.next_frame_prefix(64).is_err());
     }
 
     fn roundtrip(threshold: Option<usize>, body: &[u8], label: &str) {
