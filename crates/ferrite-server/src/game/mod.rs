@@ -1859,6 +1859,8 @@ pub struct WorldSettings {
     /// Optional server wire-compression params `(threshold, level, skip_incompressible)` for
     /// shared multi-viewer frame encoding in [`GlobalRegion`].
     pub shared_compression: Option<(Option<usize>, u32, bool)>,
+    /// Load the chunks around the spawn when the world starts, for the first player (default off).
+    pub prepare_spawn: bool,
     /// `spigot.yml` `settings.moved-too-quickly-multiplier`, applied to the player movement
     /// speed check (default 10).
     pub moved_too_quickly_multiplier: f64,
@@ -1898,6 +1900,7 @@ impl Default for WorldSettings {
             threads: None,
             lighting_pool: false,
             shared_compression: None,
+            prepare_spawn: false,
             moved_too_quickly_multiplier: movement::DEFAULT_MULTIPLIER,
             moved_wrongly_threshold: movement::DEFAULT_MOVED_WRONGLY_THRESHOLD,
             spawn_protection: 16,
@@ -2963,6 +2966,10 @@ async fn run(
             );
         }
         let dimension_spawn = dimensions.spawn(dimension);
+        // Only now: the chunks are cached as packets in the compression set above.
+        if settings.prepare_spawn && dimension == settings.dimension {
+            dimensions.source(dimension).prepare_spawn(dimension_spawn);
+        }
         let ctx = TickContext {
             signals: signal_tx.clone(),
             tracking: tracking.clone(),

@@ -2768,6 +2768,20 @@ impl AnvilChunkSource {
         !matches!(self.lookup(x, z, biome), Lookup::Loading)
     }
 
+    /// Starts loading the 5×5 chunks around the world spawn in the background, so the first player
+    /// does not wait for them, nor for the tables and structure files the first chunk reads.
+    pub fn prepare_spawn(self: &Arc<Self>, spawn: [i32; 3]) {
+        if self.is_flat() {
+            return;
+        }
+        let (x, z) = (spawn[0] >> 4, spawn[2] >> 4);
+        let mut chunks: Vec<(i32, i32)> = (-2..=2)
+            .flat_map(|dz| (-2..=2).map(move |dx| (x + dx, z + dz)))
+            .collect();
+        chunks.sort_by_key(|&(cx, cz)| (cx - x).pow(2) + (cz - z).pow(2));
+        self.prefetch_batch(&chunks, self.biome_hint.load(Ordering::Relaxed));
+    }
+
     /// Prefetch a slice of chunks, grouping cache misses into 4-chunk worker batches
     /// so `EvalCache`, `GEN_BLOCKS`, and `shared_encoder` stay hot per worker thread.
     /// Returns `true` if any chunk in `coords` is already ready or failed.
@@ -3811,6 +3825,116 @@ pub(super) fn flat_chunk(
 
 #[cfg(test)]
 mod tests {
+    /// Flat terrain that records which chunks it was asked for.
+    struct RecordingTerrain {
+        registry: std::sync::Arc<ferrite_world::RuntimeRegistry>,
+        generated: parking_lot::Mutex<std::collections::BTreeSet<(i32, i32)>>,
+    }
+
+    impl super::ChunkGenerator for RecordingTerrain {
+        fn generate(
+            &self,
+            dimension: super::Dimension,
+            x: i32,
+            z: i32,
+        ) -> anyhow::Result<super::super::generator::Generated> {
+            self.generated.lock().insert((x, z));
+            let empty = vec![ferrite_world::LightSection::Empty; dimension.light_sections()];
+            Ok(super::super::generator::Generated {
+                chunk: super::flat_chunk(&self.registry, 0, dimension)?,
+                light: ferrite_world::LightData {
+                    sky: empty.clone(),
+                    block: empty,
+                },
+            })
+        }
+
+        fn spawn_height(&self, _: super::Dimension, _: i32, _: i32) -> anyhow::Result<i32> {
+            Ok(65)
+        }
+
+        fn locate_biome(
+            &self,
+            _: super::Dimension,
+            _: &str,
+            _: i32,
+            _: i32,
+            _: i32,
+        ) -> anyhow::Result<Option<(i32, i32, i32)>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn prepare_spawn_generates_the_chunks_around_the_spawn() {
+        let flat = super::AnvilChunkSource::new_memory();
+        flat.prepare_spawn([-20, 65, 40]);
+        assert_eq!(flat.cache_stats().lookups, 0, "a flat world needs no start");
+
+        let terrain = std::sync::Arc::new(RecordingTerrain {
+            registry: flat.registry(),
+            generated: Default::default(),
+        });
+        let source = super::AnvilChunkSource::new_memory_with_terrain(Some(terrain.clone()));
+        source.prepare_spawn([-20, 65, 40]);
+
+        // Block (-20, 40) is in chunk (-2, 2).
+        let expected: std::collections::BTreeSet<(i32, i32)> = (0..=4)
+            .flat_map(|z| (-4..=0).map(move |x| (x, z)))
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while terrain.generated.lock().len() < expected.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "spawn chunks were not generated"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(*terrain.generated.lock(), expected);
+    }
+
+    /// Packets cached with other compression settings than the connections use are compressed
+    /// again for every player who joins.
+    #[tokio::test]
+    async fn spawn_chunks_are_cached_in_the_compression_of_the_server() {
+        let terrain = std::sync::Arc::new(RecordingTerrain {
+            registry: super::AnvilChunkSource::new_memory().registry(),
+            generated: Default::default(),
+        });
+        let source = super::AnvilChunkSource::new_memory_with_terrain(Some(terrain));
+        let _world = super::super::World::start_configured(
+            Some(source.clone()),
+            [0, 65, 0],
+            super::super::WorldSettings {
+                shared_compression: Some((Some(100), 1, false)),
+                prepare_spawn: true,
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Only watches the cache: a lookup would load or encode the chunk itself.
+        let cached = |x, z| match source.shard(x, z).read().entries.get(&(x, z)) {
+            Some(super::Entry::Ready(Ok(column), _)) => column.frame.frame.get().cloned(),
+            _ => None,
+        };
+        for (x, z) in (-2..=2).flat_map(|z| (-2..=2).map(move |x| (x, z))) {
+            let frame = loop {
+                if let Some(frame) = cached(x, z) {
+                    break frame;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "chunk {x},{z} was not prepared"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            assert_eq!(
+                (frame.threshold, frame.level, frame.skip_incompressible),
+                (Some(100), 1, false)
+            );
+        }
+    }
+
     #[test]
     fn prefetch_batch_returns_immediately_at_the_pending_cap() {
         let source = super::AnvilChunkSource::new_memory();

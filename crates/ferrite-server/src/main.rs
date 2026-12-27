@@ -1438,6 +1438,7 @@ async fn run_server(
         state_provider: None,
         threads: effective_threads,
         lighting_pool: launch.lighting_pool.unwrap_or(config.lighting_pool),
+        prepare_spawn: true,
         shared_compression: Some((
             shared_threshold,
             network.compression_level,
