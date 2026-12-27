@@ -695,7 +695,7 @@ fn waypoint_names(ctx: &CommandContext<Source>) -> Vec<String> {
                 .and_then(|icon| icon.color.as_deref())
                 .and_then(super::waypoints::color_of)
                 .map_or_else(|| "#FFFFFF".to_owned(), |color| format!("#{color:06X}"));
-            name.insert("color".into(), ferrite_nbt::Tag::String(color.into()));
+            name.insert("color".into(), ferrite_nbt::Tag::String(color));
             Some(super::text_components::argument(name))
         })
         .collect()

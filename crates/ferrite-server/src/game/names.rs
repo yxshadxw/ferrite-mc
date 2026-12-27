@@ -23,7 +23,7 @@ fn text(text: &str) -> Compound {
 }
 
 fn translated(key: String) -> Compound {
-    compound([("translate", Tag::String(key.into()))])
+    compound([("translate", Tag::String(key))])
 }
 
 /// A name or prefix as commands keep it (`commands_extras::kept_component`).
@@ -80,7 +80,7 @@ pub(super) fn player_named(
 ) -> String {
     let click = compound([
         ("action", Tag::String("suggest_command".into())),
-        ("command", Tag::String(format!("/tell {name} ").into())),
+        ("command", Tag::String(format!("/tell {name} "))),
     ]);
     let name = text(name);
     let hover = hover("minecraft:player", uuid, &name);
@@ -119,7 +119,7 @@ pub(super) fn entity(state: &GameState, entity: &CommandEntity) -> String {
         [
             ("click_event", nothing),
             ("hover_event", hover),
-            ("insertion", Tag::String(holder.into())),
+            ("insertion", Tag::String(holder)),
         ],
     )
 }
