@@ -3,12 +3,13 @@
 //! the world border. It is kept in
 //! `data/ferrite/command_state.dat` and sent to every player who joins.
 
+use ferrite_worldgen::random::XoroshiroRandom;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ferrite_nbt::{Compound, List, Tag, binary};
 use ferrite_net::game::{Outbound, packet};
-use ferrite_protocol::{Decode, Encode, VarInt, packets::play::*, types::PlainText};
+use ferrite_protocol::{Decode, Encode, VarInt, packets::play::*};
 use uuid::Uuid;
 
 use super::Dimension;
@@ -232,8 +233,18 @@ pub(super) fn to_nbt(state: &GameState) -> Compound {
         let entries = values.into_iter().map(|(id, v)| (id.clone(), Tag::Long(v)));
         Tag::Compound(entries.collect())
     };
-    let sequences = state.more.sequences.iter().map(|(id, v)| (id, *v as i64));
-    root.insert("sequences".into(), longs(sequences.collect()));
+    let sequences = state.more.sequences.iter().map(|(id, random)| {
+        let (lo, hi) = random.state();
+        (id.clone(), Tag::LongArray(vec![lo as i64, hi as i64]))
+    });
+    root.insert("sequences".into(), Tag::Compound(sequences.collect()));
+    let seeded = state.more.sequence_defaults;
+    root.insert("sequence_salt".into(), Tag::Int(seeded.salt));
+    root.insert(
+        "sequence_world_seed".into(),
+        Tag::Byte(seeded.include_world.into()),
+    );
+    root.insert("sequence_id".into(), Tag::Byte(seeded.include_id.into()));
     // The start is a game time, which `level.dat` carries over a restart.
     let stopwatches = state.more.stopwatches.iter().map(|(id, v)| (id, *v));
     root.insert("stopwatches".into(), longs(stopwatches.collect()));
@@ -408,8 +419,23 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
             .collect(),
         _ => Vec::new(),
     };
-    for (id, value) in longs("sequences") {
-        state.more.sequences.insert(id, value as u64);
+    if let Some(Tag::Compound(sequences)) = root.get("sequences") {
+        for (id, saved) in sequences {
+            // Older saves hold one number of a generator that is gone.
+            if let Tag::LongArray(parts) = saved
+                && let &[lo, hi] = parts.as_slice()
+            {
+                let random = XoroshiroRandom::from_128bit(lo as u64, hi as u64);
+                state.more.sequences.insert(id.clone(), random);
+            }
+        }
+    }
+    if let Some(salt) = int(root, "sequence_salt") {
+        state.more.sequence_defaults = super::commands_more::SequenceDefaults {
+            salt,
+            include_world: flag(root, "sequence_world_seed"),
+            include_id: flag(root, "sequence_id"),
+        };
     }
     for (id, start) in longs("stopwatches") {
         state.more.stopwatches.insert(id, start);
@@ -520,7 +546,7 @@ pub(super) fn join_packets(state: &GameState, joiner: Uuid) -> Vec<Outbound> {
         out.push(packet(&SetObjective {
             name: name.clone(),
             mode: 0,
-            display_name: Some(PlainText(objective.display_name.clone())),
+            display_name: Some(super::commands_extras::styled(&objective.display_name)),
             render_type: Some(VarInt(objective.render_type)),
             number_format: state.more.objective_number_format.get(name).cloned(),
         }));
@@ -540,8 +566,7 @@ pub(super) fn join_packets(state: &GameState, joiner: Uuid) -> Vec<Outbound> {
                 .more
                 .score_display_name
                 .get(key)
-                .cloned()
-                .map(PlainText),
+                .map(|name| super::commands_extras::styled(name)),
             number_format: state.more.score_number_format.get(key).cloned(),
         }));
     }
@@ -555,16 +580,10 @@ pub(super) fn join_packets(state: &GameState, joiner: Uuid) -> Vec<Outbound> {
         }));
     }
     for bar in state.bossbars.values() {
-        if bar.visible && (bar.players.is_empty() || bar.players.contains(&joiner)) {
+        if bar.visible && bar.players.contains(&joiner) {
             out.push(packet(&BossBar {
                 uuid: bar.uuid,
-                action: BossBarAction::Add {
-                    name: PlainText(bar.name.clone()),
-                    progress: bar.progress,
-                    color: VarInt(bar.color),
-                    overlay: bar.overlay as _,
-                    flags: 0,
-                },
+                action: bar.add_action(),
             }));
         }
     }
@@ -645,7 +664,9 @@ mod tests {
         state
             .more
             .sequences
-            .insert("minecraft:dice".into(), u64::MAX - 1);
+            .insert("minecraft:dice".into(), XoroshiroRandom::from_seed(7));
+        state.more.sequence_defaults.salt = 5;
+        state.more.sequence_defaults.include_id = false;
         state
             .more
             .stopwatches
@@ -680,6 +701,7 @@ mod tests {
         assert_eq!(loaded.schedules, state.schedules);
         assert_eq!(loaded.borders, state.borders);
         assert_eq!(loaded.more.sequences, state.more.sequences);
+        assert_eq!(loaded.more.sequence_defaults, state.more.sequence_defaults);
         assert_eq!(loaded.more.stopwatches, state.more.stopwatches);
         assert_eq!(loaded.more.attributes, state.more.attributes);
         assert_eq!(loaded.more.moved_spawn, Some([7, 70, -9]));
@@ -707,7 +729,7 @@ mod tests {
     #[test]
     fn a_joining_player_is_told_about_the_scoreboard() {
         let (state, alice) = filled();
-        // Objective, display slot, score, team and boss bar.
-        assert_eq!(join_packets(&state, alice).len(), 5);
+        // Objective, display slot, score and team; the boss bar names no players.
+        assert_eq!(join_packets(&state, alice).len(), 4);
     }
 }

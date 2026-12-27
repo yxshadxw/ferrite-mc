@@ -5551,7 +5551,7 @@ pub fn tick_full_with_scratch(
             } else {
                 GRAVITY
             };
-            vel.y -= gravity;
+            vel.y -= store.gravity(key, gravity);
         }
         // `Spider` climbs a wall it is pushed against (the collision of the last move).
         if kind.is_spider_like() && flags.has(Flags::HORIZONTAL_COLLISION) {
@@ -5609,9 +5609,14 @@ pub fn tick_full_with_scratch(
                 .map(|data| data.absorbed.clone())
                 .unwrap_or_default()
         });
-        let fall_speed = vel.y;
-        store.set_vel(key, vel);
-        physics::move_entity_with_step(store, key, vel, blocks, MOB_STEP_HEIGHT);
+        // `LivingEntity.aiStep` travels only with an effective AI: a mob with `NoAI` stays where
+        // it is, even in the air. One that a rider steers still moves.
+        let frozen = no_ai && !mob::state(store, key).is_some_and(|state| state.ride_controlled);
+        let fall_speed = if frozen { 0.0 } else { vel.y };
+        if !frozen {
+            store.set_vel(key, vel);
+            physics::move_entity_with_step(store, key, vel, blocks, MOB_STEP_HEIGHT);
+        }
         if kind.is_spider_like() {
             let climbing = store
                 .flags(key)
@@ -5724,7 +5729,9 @@ pub fn tick_full_with_scratch(
                 vel.y = (-fall_speed * bounce * 0.9).min(1.0);
             }
         }
-        store.set_vel(key, vel);
+        if !frozen {
+            store.set_vel(key, vel);
+        }
 
         // `Mob.baseTick` calls, `Entity.applyMovementEmissionAndPlaySound` steps and, for the
         // cubes, `AbstractCubeMob.tick` landings.
@@ -5770,7 +5777,9 @@ pub fn tick_full_with_scratch(
         let Some(state) = mob::state_mut(store, key) else {
             continue;
         };
-        if slow_falling || in_water || in_cobweb || in_powder_snow {
+        if frozen {
+            // It did not travel, so it neither falls nor lands.
+        } else if slow_falling || in_water || in_cobweb || in_powder_snow {
             state.fall_distance = 0.0;
         } else if in_lava {
             state.fall_distance = (state.fall_distance + fallen) * 0.5;
@@ -9029,6 +9038,27 @@ mod tests {
     }
 
     #[test]
+    fn no_ai_and_no_gravity_keep_a_mob_in_the_air() {
+        let world = TestWorld::flat(64);
+        let height = |no_ai: bool, no_gravity: bool| {
+            let (mut store, key) = cow(0.5, 90.0, 0.5);
+            mob::state_mut(&mut store, key).unwrap().no_ai = no_ai;
+            store
+                .flags_mut(key)
+                .unwrap()
+                .set(Flags::NO_GRAVITY, no_gravity);
+            let mut rng = Rng::new(8);
+            for _ in 0..20 {
+                tick(&mut store, &world, &[], &mut rng);
+            }
+            store.pos(key).unwrap().y
+        };
+        assert_eq!(height(true, false), 90.0);
+        assert_eq!(height(false, true), 90.0);
+        assert!(height(false, false) < 85.0);
+    }
+
+    #[test]
     fn a_hurt_cow_flees_from_its_attacker() {
         let world = TestWorld::flat(64);
         let (mut store, key) = cow(0.5, 64.0, 0.5);
@@ -11433,7 +11463,11 @@ mod tests {
         world.blocks.insert((1, 64, 0), w2);
         world.blocks.insert((2, 64, 0), w4);
         let (mut flow_store, floater) = cow(0.5, 64.0, 0.5);
+        // Moved by the water alone: no AI of its own, but not frozen like a `NoAI` mob either.
         mob::state_mut(&mut flow_store, floater).unwrap().no_ai = true;
+        mob::state_mut(&mut flow_store, floater)
+            .unwrap()
+            .ride_controlled = true;
         let mut rng = Rng::new(1);
         for _ in 0..20 {
             tick(&mut flow_store, &world, &[], &mut rng);

@@ -1800,6 +1800,8 @@ pub struct WorldSettings {
     /// Paper's `misc.disable-end-credits`: suppress the credits screen after the exit portal
     /// while still moving the player home.
     pub disable_end_credits: bool,
+    /// The world seed, as `/seed` shows it.
+    pub seed: i64,
     /// Optional plugin host v2 state provider for syncing live player inventories.
     pub state_provider: Option<Arc<crate::plugin_host::WorldStateProvider>>,
     /// Worker thread count for region schedulers (`None` = hardware parallelism).
@@ -1846,6 +1848,7 @@ impl Default for WorldSettings {
             plugin_commands: None,
             dimensions: None,
             disable_end_credits: false,
+            seed: 0,
             state_provider: None,
             threads: None,
             lighting_pool: false,
@@ -2212,6 +2215,71 @@ impl World {
         result
     }
 }
+/// The live game rules and what a change of them reaches.
+pub struct RuleBook {
+    rules: Arc<Mutex<ferrite_command::gamerule::GameRules>>,
+    source: Option<Arc<anvil::AnvilChunkSource>>,
+    speed: Arc<AtomicU32>,
+}
+
+impl std::fmt::Debug for RuleBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RuleBook")
+    }
+}
+
+impl RuleBook {
+    /// Reads the rule, or changes it to `value`; the line to answer with.
+    pub fn apply(&self, name: &str, value: Option<&str>) -> Result<String, String> {
+        apply_game_rule(&self.rules, self.source.as_ref(), &self.speed, name, value)
+    }
+
+    pub fn value(&self, name: &str) -> Option<ferrite_command::gamerule::RuleValue> {
+        let rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        rules.get(&ferrite_command::gamerule::canonical_name(name))
+    }
+
+    fn tell_clients(&self, name: &str, online: &HashMap<Uuid, commands::OnlinePlayer>) {
+        if let Some(value) = self.value(name) {
+            let name = ferrite_command::gamerule::canonical_name(name);
+            broadcast_game_rule_updates(online, vec![(format!("minecraft:{name}"), value.text())]);
+        }
+    }
+}
+
+/// `WorldOptions.parseSeed`: a number, or the Java hash of any other text. Empty text is 0 here.
+pub fn parse_seed(text: &str) -> i64 {
+    let text = text.trim();
+    if text.is_empty() {
+        return 0;
+    }
+    text.parse::<i64>()
+        .or_else(|_| text.parse::<u64>().map(|seed| seed as i64))
+        .unwrap_or_else(|_| {
+            i64::from(text.encode_utf16().fold(0i32, |hash, unit| {
+                hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+            }))
+        })
+}
+
+/// `BiomeManager.obfuscateSeed`: what clients learn of the seed.
+fn obfuscate_seed(seed: i64) -> i64 {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(seed.to_le_bytes());
+    i64::from_le_bytes(std::array::from_fn(|at| hash[at]))
+}
+
+#[cfg(test)]
+#[test]
+fn seeds_read_like_vanilla() {
+    assert_eq!(parse_seed(" 42 "), 42);
+    assert_eq!(parse_seed("-7"), -7);
+    assert_eq!(parse_seed("hello"), 99_162_322);
+    assert_eq!(parse_seed(""), 0);
+    // `Hashing.sha256().hashLong(0).asLong()`
+    assert_eq!(obfuscate_seed(0), 8_794_265_229_978_523_055);
+}
+
 fn apply_game_rule(
     rules: &Mutex<ferrite_command::gamerule::GameRules>,
     source: Option<&Arc<anvil::AnvilChunkSource>>,
@@ -2863,6 +2931,12 @@ async fn run(
     let mut runtime_world_catalog = RuntimeWorldCatalog::default();
     let mut initial_state = commands::GameState::new(settings.gamemode, 0, settings.max_players);
     initial_state.entities = command_entities.clone();
+    initial_state.seed = settings.seed;
+    initial_state.rules = Some(Arc::new(RuleBook {
+        rules: Arc::clone(&game_rules),
+        source: source.clone(),
+        speed: Arc::clone(&random_tick_speed),
+    }));
     if let Some(clock) = world_path.and_then(anvil::read_clock) {
         initial_state.restore_world_clock(&clock);
     }
@@ -3710,7 +3784,7 @@ async fn run(
                        }
                        game.set_position(uuid, start_pos, start_yaw, start_pitch);
                        game.set_dimension(uuid, start_dimension);
-                       (mode, game.seed, game.difficulty, set_time_packet(&game), game.join_weather())
+                       (mode, obfuscate_seed(game.seed), game.difficulty, set_time_packet(&game), game.join_weather())
                    };
                    if let Some(vehicle) = saved.as_ref().and_then(|s| s.vehicle) { ride::restore(uuid, vehicle); }
                    let start_chunk = ChunkPos((start_pos[0].floor() as i32).div_euclid(16), (start_pos[2].floor() as i32).div_euclid(16));
@@ -4074,6 +4148,10 @@ async fn run(
                                   });
                               }
                           },
+                          commands::Action::GameRuleChanged(name) => {
+                              let book = command_state.lock().unwrap_or_else(|e| e.into_inner()).rules.clone();
+                              if let Some(book) = book { book.tell_clients(&name, runtime.online); }
+                          }
                           commands::Action::GameRule(name, value) => match apply_game_rule(&game_rules, source.as_ref(), &command_speed, &name, value.as_deref()) {
                               Ok(message) => {
                                   chat(outbound, &message);
@@ -4368,6 +4446,10 @@ async fn run(
                           }
                           commands::Action::Feedback(feedback) => say(&feedback.text),
                           commands::Action::Broadcast(feedback) => { let text = feedback.text; tracing::info!("{text}"); worlds.schedule_global(move |g| g.broadcast_text(&text)); },
+                          commands::Action::GameRuleChanged(name) => {
+                              let book = command_state.lock().unwrap_or_else(|e| e.into_inner()).rules.clone();
+                              if let Some(book) = book { book.tell_clients(&name, runtime.online); }
+                          }
                           commands::Action::GameRule(name, value) => match apply_game_rule(&game_rules, source.as_ref(), &command_speed, &name, value.as_deref()) {
                               Ok(message) => {
                                   say(&message);
@@ -6746,6 +6828,7 @@ impl CommandRuntime<'_> {
             | Action::SummonEntity { .. }
             | Action::SummonChain { .. }
             | Action::SummonEntityChain { .. }
+            | Action::GameRuleChanged(_)
             | Action::GameRule(..) => false,
             // Plugin commands run in the dispatch loops, which own the plugin hooks and unwrap
             // what runs quietly.

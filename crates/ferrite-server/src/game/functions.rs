@@ -547,6 +547,15 @@ fn pack_name(raw: &str) -> &str {
     raw.strip_prefix("file/").unwrap_or(raw)
 }
 
+/// `Pack.getChatLink`: packs with where they come from.
+fn pack_labels(packs: &[String]) -> String {
+    let label = |pack: &String| match pack.as_str() {
+        "vanilla" => "[vanilla (built-in)]".to_owned(),
+        _ => format!("[file/{pack} (world)]"),
+    };
+    packs.iter().map(label).collect::<Vec<_>>().join(", ")
+}
+
 /// `/datapack list [available|enabled]`. Includes the built-in `vanilla` pack alongside the
 /// world's `datapacks` folder.
 pub fn datapack_list(
@@ -568,7 +577,7 @@ pub fn datapack_list(
         } else {
             out.push((
                 "commands.datapack.list.enabled.success",
-                vec![enabled.len().to_string(), enabled.join(", ")],
+                vec![enabled.len().to_string(), pack_labels(&enabled)],
             ));
         }
     }
@@ -578,7 +587,7 @@ pub fn datapack_list(
         } else {
             out.push((
                 "commands.datapack.list.available.success",
-                vec![available.len().to_string(), available.join(", ")],
+                vec![available.len().to_string(), pack_labels(&available)],
             ));
         }
     }
@@ -648,7 +657,7 @@ pub fn datapack_set(
     } else {
         "commands.datapack.modify.disable"
     };
-    Ok((key, vec![pack]))
+    Ok((key, vec![pack_labels(&[pack])]))
 }
 
 /// `/datapack create <id> <description>`: an empty pack with the current data-pack format.
@@ -1301,7 +1310,7 @@ mod tests {
             list,
             vec![(
                 "commands.datapack.list.available.success",
-                vec!["1".into(), "b".into()]
+                vec!["1".into(), "[file/b (world)]".into()]
             )]
         );
         assert_eq!(

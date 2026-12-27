@@ -25,6 +25,14 @@ pub trait WorldEditor: Send + Sync {
         command: WorldCommand,
     ) -> Result<(String, i32), String>;
 
+    /// Runs a `/clone` from one dimension into another; its feedback line and result.
+    fn clone_between(
+        &self,
+        from: Dimension,
+        to: Dimension,
+        command: &WorldCommand,
+    ) -> Result<(String, i32), String>;
+
     /// Runs a `/data ... block` operation; its feedback and result.
     fn data(&self, dimension: Dimension, command: &BlockData) -> Result<(Feedback, i32), String>;
 }
@@ -50,6 +58,27 @@ impl RegionEditor {
             WorldId::Vanilla(dimension),
             Arc::clone(self.dimensions.source(dimension)),
         )
+    }
+
+    /// Runs `work` on the region that owns `chunk` and waits for its result.
+    fn on_region<T: Send + 'static>(
+        &self,
+        world: WorldId,
+        chunk: ChunkPos,
+        work: impl FnOnce(&mut Region) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (reply, answer) = mpsc::channel();
+        let queued = self.regions.get(&world).is_some_and(|handle| {
+            handle.run_soon(chunk, move |region| {
+                let _ = reply.send(work(region));
+            })
+        });
+        if !queued {
+            return Err("That position is not loaded".to_owned());
+        }
+        answer
+            .recv_timeout(REGION_WAIT)
+            .map_err(|_| "The region of that position did not answer".to_owned())?
     }
 
     /// A chunk that was only just force-loaded counts as loaded, as in vanilla where the ticket
@@ -118,10 +147,115 @@ impl WorldEditor for RegionEditor {
         answer
     }
 
+    fn clone_between(
+        &self,
+        from: Dimension,
+        to: Dimension,
+        command: &WorldCommand,
+    ) -> Result<(String, i32), String> {
+        let areas = CloneAreas::of(command)?;
+        let (from_world, source) = self.world(from);
+        let (to_world, target) = self.world(to);
+        self.load_forced(from, chunk_of(areas.begin), &source);
+        self.load_forced(to, chunk_of(areas.destination), &target);
+        let read = areas.read(&source)?;
+        if areas.moves() {
+            let (read, tracking) = (read.clone(), Arc::clone(&self.tracking));
+            let signals = self.signals.clone();
+            self.on_region(from_world, chunk_of(areas.begin), move |region| {
+                let changes = commands_world::apply_clone_clear(&read, &*source, &tracking)?;
+                wake(region, from, &signals, &changes);
+                Ok(())
+            })?;
+        }
+        let (destination, tracking) = (areas.destination, Arc::clone(&self.tracking));
+        let (signals, strict) = (self.signals.clone(), command.is_strict());
+        self.on_region(to_world, chunk_of(destination), move |region| {
+            let outcome =
+                commands_world::apply_clone_write(&read, destination, &*target, &tracking)?;
+            if !strict {
+                wake(region, to, &signals, &outcome.changes);
+            }
+            Ok((outcome.message, outcome.count))
+        })
+    }
+
     fn data(&self, dimension: Dimension, command: &BlockData) -> Result<(Feedback, i32), String> {
         let (_, source) = self.world(dimension);
         run_data(&source, &self.tracking, dimension, command)
     }
+}
+
+/// What a clone between dimensions copies, and where to.
+struct CloneAreas<'a> {
+    begin: [i32; 3],
+    end: [i32; 3],
+    destination: [i32; 3],
+    mode: commands_world::CloneMode,
+    options: &'a commands_world::CloneOptions,
+}
+
+impl<'a> CloneAreas<'a> {
+    /// The positions are absolute by now.
+    fn of(command: &'a WorldCommand) -> Result<Self, String> {
+        let WorldCommand::Clone {
+            begin,
+            end,
+            destination,
+            mode,
+            options,
+        } = command
+        else {
+            return Err("Only clones reach another dimension".to_owned());
+        };
+        let at = |coords| commands_world::resolve(coords, &Origin::default());
+        Ok(Self {
+            begin: at(begin),
+            end: at(end),
+            destination: at(destination),
+            mode: *mode,
+            options,
+        })
+    }
+
+    fn read(&self, world: &AnvilChunkSource) -> Result<commands_world::CloneRead, String> {
+        let limit = ferrite_command::limits::max_block_modifications() as u128;
+        commands_world::clone_read_with_limit(
+            self.begin,
+            self.end,
+            self.mode,
+            self.options,
+            world,
+            limit,
+        )
+    }
+
+    fn moves(&self) -> bool {
+        self.options.mover == commands_world::CloneMove::Move
+    }
+}
+
+fn chunk_of(pos: [i32; 3]) -> ChunkPos {
+    ChunkPos(pos[0] >> 4, pos[2] >> 4)
+}
+
+/// Wakes redstone and fluids around changed blocks.
+fn wake(
+    region: &mut Region,
+    dimension: Dimension,
+    signals: &tokio::sync::mpsc::UnboundedSender<Signal>,
+    changes: &[Change],
+) {
+    for change in changes {
+        let at = ferrite_protocol::types::BlockPos::unpack(change.location);
+        let _ = signals.send(Signal::FluidChange {
+            dimension,
+            x: at.x,
+            y: at.y,
+            z: at.z,
+        });
+    }
+    region.queue_command_updates(changes);
 }
 
 /// Wakes redstone and fluids around the changed blocks and drops what a `destroy` mode broke.
@@ -211,6 +345,25 @@ impl WorldEditor for BlockEditor {
             }
             edited.destroyed.extend(outcome.destroyed);
         }
+        Ok((outcome.message, outcome.count))
+    }
+
+    fn clone_between(
+        &self,
+        from: Dimension,
+        to: Dimension,
+        command: &WorldCommand,
+    ) -> Result<(String, i32), String> {
+        let areas = CloneAreas::of(command)?;
+        let (Some(source), Some(target)) = (self.world(from), self.world(to)) else {
+            return Err("That position is not loaded".to_owned());
+        };
+        let read = areas.read(&source)?;
+        if areas.moves() {
+            commands_world::apply_clone_clear(&read, &*source, &self.tracking)?;
+        }
+        let outcome =
+            commands_world::apply_clone_write(&read, areas.destination, &*target, &self.tracking)?;
         Ok((outcome.message, outcome.count))
     }
 

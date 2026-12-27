@@ -840,7 +840,10 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
             Tag::Byte(mob.persistent as i8),
         );
         c.insert("LootDropped".into(), Tag::Byte(mob.loot_dropped as i8));
-        c.insert("NoAI".into(), Tag::Byte(mob.no_ai as i8));
+        c.insert(
+            "NoAI".into(),
+            Tag::Byte((mob.no_ai && !mob.ride_controlled) as i8),
+        );
         c.insert("WanderTimer".into(), Tag::Int(mob.wander_timer as i32));
         if mob.kind == MobKind::EnderDragon {
             c.insert(
@@ -1043,7 +1046,7 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
             c.insert("variant".into(), Tag::String(name.to_owned()));
         }
         c.insert("Age".into(), Tag::Int(mob.age));
-        if let Some(owner) = mob.owner {
+        if let Some(owner) = mob.owner.filter(|owner| !owner.is_nil()) {
             c.insert("Owner".into(), Tag::IntArray(uuid_words(owner)));
         }
         if let Some(variant) = mob
@@ -1580,7 +1583,9 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
             mob.air = int(c, "Air").unwrap_or(4800);
             mob.moisture = int(c, "Moistness").unwrap_or(2400);
         }
-        mob.owner = uuid_field(c, "Owner");
+        // A horse can be tame without belonging to anyone: the nil owner stands for that.
+        mob.owner = uuid_field(c, "Owner")
+            .or_else(|| (mob.kind.is_equine() && boolean(c, "Tame")).then(Uuid::nil));
         mob.variant = match c.get("variant") {
             Some(Tag::String(name)) => ferrite_entity::variant::index(mob.kind, name),
             _ => None,

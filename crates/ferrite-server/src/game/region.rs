@@ -589,6 +589,11 @@ enum Blow {
     Blast,
 }
 
+/// `ItemFrame.fixed`: such a frame needs no wall, and survival players can't change it.
+fn is_fixed_frame(data: &ferrite_entity::EntityData) -> bool {
+    matches!(data.extra.get("Fixed"), Some(ferrite_nbt::Tag::Byte(fixed)) if *fixed != 0)
+}
+
 pub type Tracking = Arc<Mutex<ChunkObservers>>;
 
 type ViewerMetaMap = ferrite_math::fx::FxMap<Uuid, (u64, i32, String)>;
@@ -15821,6 +15826,9 @@ impl Region {
         }
         let gamemode = p.gamemode;
         let sneaking = p.sneaking;
+        if self.entities.data(key).is_some_and(is_fixed_frame) {
+            return;
+        }
         // Vanilla `ItemFrame.interact`: insert 1 held item or rotate existing framed item.
         if let Some(consumed) =
             ferrite_entity::non_mob::interact_item_frame(&mut self.entities, key, &held)
@@ -18220,6 +18228,7 @@ impl Region {
         super::ride::set_controlled(horse, steerable);
         if let Some(state) = ferrite_entity::mob::state_mut(&mut self.entities, key) {
             state.no_ai = true;
+            state.ride_controlled = true;
         }
         self.send_saddle(ctx, key);
         self.send_stats(ctx, key);
@@ -18354,6 +18363,7 @@ impl Region {
         super::ride::set_controlled(strider, true);
         if let Some(state) = ferrite_entity::mob::state_mut(&mut self.entities, key) {
             state.no_ai = true;
+            state.ride_controlled = true;
         }
         self.send_saddle(ctx, key);
         self.send_passengers(ctx, key);
@@ -22372,7 +22382,8 @@ impl Region {
             let Some(state) = mob::state(&self.entities, key).copied() else {
                 continue;
             };
-            if state.is_dead() {
+            // An allay summoned with `NoAI` runs no errands.
+            if state.is_dead() || (state.no_ai && !state.ride_controlled) {
                 continue;
             }
             let Some(uuid) = self.entities.data(key).map(|data| data.uuid) else {
@@ -22504,11 +22515,13 @@ impl Region {
             let Some(target) = target else {
                 if let Some(state) = mob::state_mut(&mut self.entities, key) {
                     state.no_ai = false;
+                    state.ride_controlled = false;
                 }
                 continue;
             };
             if let Some(state) = mob::state_mut(&mut self.entities, key) {
                 state.no_ai = true;
+                state.ride_controlled = true;
             }
             let delta = target - pos;
             if delta.horizontal_distance() > 1.5 || delta.y.abs() > 2.0 {
@@ -22555,6 +22568,7 @@ impl Region {
                 data.allay = Some(allay_state.clone());
                 if let Some(state) = data.mob.as_mut() {
                     state.no_ai = false;
+                    state.ride_controlled = false;
                 }
             }
             if note.is_some() {
@@ -22965,7 +22979,12 @@ impl Region {
                 continue;
             };
             let cells = match ferrite_data::entity_props::get(data.kind).key {
-                "minecraft:item_frame" | "minecraft:glow_item_frame" => vec![origin],
+                "minecraft:item_frame" | "minecraft:glow_item_frame" => {
+                    if is_fixed_frame(data) {
+                        continue;
+                    }
+                    vec![origin]
+                }
                 "minecraft:painting" => {
                     let Some(MetaValue::PaintingVariant(id)) =
                         data.metadata.get(super::painting::VARIANT_INDEX)
@@ -23196,10 +23215,16 @@ impl Region {
         }
         let kind = ferrite_data::entity_props::get(data.kind).key;
         let uuid = data.uuid;
+        // `ItemFrame.canHurtWhenFixed`: only creative mode removes a fixed frame, item and all.
+        let fixed = is_fixed_frame(data);
+        if fixed && blow != Blow::Creative {
+            return;
+        }
         let framed = match data.metadata.get(ITEM_FRAME_ITEM_INDEX) {
             Some(MetaValue::ItemStack(item))
                 if matches!(kind, "minecraft:item_frame" | "minecraft:glow_item_frame")
-                    && item.count > 0 =>
+                    && item.count > 0
+                    && !fixed =>
             {
                 Some(item.item_id)
             }
@@ -25162,7 +25187,7 @@ impl Region {
         }
     }
 
-    /// Ticks the effects of every mob that has any (wandering traders do their own in
+    /// Ticks the effects of every mob and armour stand that has any (wandering traders do their own in
     /// [`Self::tick_trader_drinks`]) and tells trackers about what was added or expired.
     fn tick_mob_effects(&mut self, ctx: &TickContext) {
         let mut keys = std::mem::take(&mut self.scratch_effect_keys);
@@ -25173,7 +25198,7 @@ impl Region {
                     && data
                         .mob
                         .as_ref()
-                        .is_some_and(|mob| mob.kind != MobKind::WanderingTrader)
+                        .is_none_or(|mob| mob.kind != MobKind::WanderingTrader)
             })
         }));
         for &key in &keys {

@@ -5,6 +5,7 @@
 //! jar. Feedback strings come from the translations extracted from that jar
 //! (`reports/lang_en_us.json`), so no Mojang text is kept here.
 
+use ferrite_worldgen::random::XoroshiroRandom;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::OnceLock;
 
@@ -26,7 +27,10 @@ pub struct MoreState {
     /// `/tag` names of players who are offline, restored when they join.
     pub player_tags: BTreeMap<uuid::Uuid, std::collections::BTreeSet<String>>,
     /// `/random` sequences: id -> generator state.
-    pub sequences: BTreeMap<String, u64>,
+    pub sequences: BTreeMap<String, XoroshiroRandom>,
+    /// The salt, and whether the world seed and the id count, of a sequence nobody has reset
+    /// with its own (`/random reset * ...` sets it).
+    pub sequence_defaults: SequenceDefaults,
     /// `/setidletimeout`: minutes before an idle player is kicked; 0 disables it.
     pub idle_timeout_minutes: i32,
     /// `/stopwatch`: id -> game time it was (re)started at.
@@ -78,6 +82,30 @@ pub struct MoreState {
     pub waypoints_rev: u64,
     /// Active placed test areas (`/test create` and placed `/test run`).
     pub placed_tests: Vec<PlacedTest>,
+}
+
+/// What a new `/random` sequence is seeded with (`RandomSequences`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceDefaults {
+    pub salt: i32,
+    pub include_world: bool,
+    pub include_id: bool,
+}
+
+impl SequenceDefaults {
+    fn parts(self) -> (i32, bool, bool) {
+        (self.salt, self.include_world, self.include_id)
+    }
+}
+
+impl Default for SequenceDefaults {
+    fn default() -> Self {
+        Self {
+            salt: 0,
+            include_world: true,
+            include_id: true,
+        }
+    }
 }
 
 /// One placed game-test bounding box (`/test create` or `/test run`).
@@ -405,6 +433,31 @@ pub fn load_version(reports: &std::path::Path) {
     }
 }
 
+/// `Date.toString` of an ISO time in UTC: `Tue Sep 15 11:20:48 UTC 2026`.
+fn java_date(iso: &str) -> String {
+    let numbers: Vec<i64> = iso
+        .trim_end_matches("+00:00")
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    let &[year, month @ 1..=12, day, hour, minute, second, ..] = numbers.as_slice() else {
+        return iso.to_owned();
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    // Sakamoto's day of the week.
+    const SHIFT: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let index = month as usize - 1;
+    let y = if month < 3 { year - 1 } else { year };
+    let weekday = (y + y / 4 - y / 100 + y / 400 + SHIFT[index] + day).rem_euclid(7);
+    format!(
+        "{} {} {day:02} {hour:02}:{minute:02}:{second:02} UTC {year}",
+        DAYS[weekday as usize], MONTHS[index]
+    )
+}
+
 fn version(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let info = VERSION.get().ok_or_else(|| {
         CommandError::failed("version information is not loaded (python tools/fetch_vanilla.py)")
@@ -449,7 +502,11 @@ fn version(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         "commands.version.protocol",
         vec![protocol.to_string(), format!("{protocol:#x}")],
     )?;
-    feedback(ctx, "commands.version.build_time", vec![text("build_time")])?;
+    feedback(
+        ctx,
+        "commands.version.build_time",
+        vec![java_date(&text("build_time"))],
+    )?;
     feedback(
         ctx,
         "commands.version.pack.resource",
@@ -479,37 +536,14 @@ fn version_tree() -> NodeBuilder<Source> {
 // /random
 // ---------------------------------------------------------------------------------------------
 
-/// SplitMix64: a small, well-mixed generator for command sequences.
-fn next_random(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-fn hash_text(text: &str) -> u64 {
-    // FNV-1a: stable across runs, which makes a seeded sequence repeatable.
-    text.bytes().fold(0xCBF2_9CE4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
-    })
-}
-
-fn sequence_seed(
+/// `RandomSequence`: the generator of one named sequence.
+fn new_sequence(
     world_seed: i64,
     id: &str,
-    seed: i64,
-    include_world: bool,
-    include_id: bool,
-) -> u64 {
-    let mut value = seed as u64;
-    if include_world {
-        value ^= (world_seed as u64).rotate_left(17);
-    }
-    if include_id {
-        value ^= hash_text(id);
-    }
-    value
+    (salt, include_world, include_id): (i32, bool, bool),
+) -> XoroshiroRandom {
+    let seed = if include_world { world_seed } else { 0 } ^ i64::from(salt);
+    XoroshiroRandom::from_sequence(seed as u64, include_id.then_some(id))
 }
 
 /// An `int_range` argument: `n`, `a..b`, `a..` or `..b`, as vanilla writes it.
@@ -545,7 +579,7 @@ fn range_argument(ctx: &CommandContext<Source>) -> Result<(i32, i32), CommandErr
     let (low, high) =
         parse_range(&raw).ok_or_else(|| CommandError::failed(format!("Invalid range '{raw}'")))?;
     let size = i64::from(high) - i64::from(low) + 1;
-    if size < 1 {
+    if size <= 1 {
         return Err(failure("commands.random.error.range_too_small", vec![]));
     }
     if size > i64::from(i32::MAX) {
@@ -559,26 +593,32 @@ fn random_roll(ctx: &CommandContext<Source>, announce: bool) -> Result<i32, Comm
     let sequence = ctx.string("sequence").map(str::to_owned);
     let mut game = ctx.source().state.lock().unwrap();
     let seed = game.seed;
-    let size = (i64::from(high) - i64::from(low) + 1) as u64;
-    let draw = match &sequence {
+    let size = (i64::from(high) - i64::from(low) + 1) as i32;
+    let id = sequence.as_deref().map(|id| {
+        if id.contains(':') {
+            id.to_owned()
+        } else {
+            format!("minecraft:{id}")
+        }
+    });
+    let draw = match id {
         Some(id) => {
-            let state = game
-                .more
-                .sequences
-                .entry(id.clone())
-                .or_insert_with(|| sequence_seed(seed, id, 0, true, true));
-            next_random(state)
+            let seeded = game.more.sequence_defaults;
+            (game.more.sequences)
+                .entry(id)
+                .or_insert_with_key(|id| new_sequence(seed, id, seeded.parts()))
+                .next_i32_bound(size)
         }
         None => {
             // No sequence: a fresh draw from the clock, like vanilla's unseeded random.
-            let mut state = std::time::SystemTime::now()
+            let clock = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos() as u64);
-            next_random(&mut state)
+            XoroshiroRandom::from_seed(clock).next_i32_bound(size)
         }
     };
     drop(game);
-    let value = (i64::from(low) + (draw % size) as i64) as i32;
+    let value = low + draw;
     if announce {
         let who = ctx.source().name.clone().unwrap_or_else(|| "Server".into());
         send(
@@ -599,27 +639,25 @@ fn random_roll(ctx: &CommandContext<Source>, announce: bool) -> Result<i32, Comm
 }
 
 fn random_reset(ctx: &CommandContext<Source>, all: bool) -> Result<i32, CommandError> {
-    let seed = ctx
+    let flag = |name: &str| {
+        ctx.argument(name)
+            .and_then(ferrite_command::ArgumentValue::as_bool)
+            .unwrap_or(true)
+    };
+    let given = ctx
         .argument("seed")
         .and_then(ferrite_command::ArgumentValue::as_i32)
-        .unwrap_or(0);
-    let include_world = ctx
-        .argument("includeWorldSeed")
-        .and_then(ferrite_command::ArgumentValue::as_bool)
-        .unwrap_or(true);
-    let include_id = ctx
-        .argument("includeSequenceId")
-        .and_then(ferrite_command::ArgumentValue::as_bool)
-        .unwrap_or(true);
+        .map(|salt| SequenceDefaults {
+            salt,
+            include_world: flag("includeWorldSeed"),
+            include_id: flag("includeSequenceId"),
+        });
     let mut game = ctx.source().state.lock().unwrap();
-    let world_seed = game.seed;
     if all {
-        let ids: Vec<String> = game.more.sequences.keys().cloned().collect();
-        for id in &ids {
-            let value = sequence_seed(world_seed, id, i64::from(seed), include_world, include_id);
-            game.more.sequences.insert(id.clone(), value);
+        if let Some(given) = given {
+            game.more.sequence_defaults = given;
         }
-        let count = ids.len();
+        let count = std::mem::take(&mut game.more.sequences).len();
         drop(game);
         feedback(
             ctx,
@@ -630,10 +668,15 @@ fn random_reset(ctx: &CommandContext<Source>, all: bool) -> Result<i32, CommandE
     } else {
         let id = ctx
             .string("sequence")
-            .map(str::to_owned)
             .ok_or_else(|| CommandError::failed("missing sequence"))?;
-        let value = sequence_seed(world_seed, &id, i64::from(seed), include_world, include_id);
-        game.more.sequences.insert(id.clone(), value);
+        let id = if id.contains(':') {
+            id.to_owned()
+        } else {
+            format!("minecraft:{id}")
+        };
+        let parts = given.unwrap_or(game.more.sequence_defaults).parts();
+        let sequence = new_sequence(game.seed, &id, parts);
+        game.more.sequences.insert(id.clone(), sequence);
         drop(game);
         feedback(ctx, "commands.random.reset.success", vec![id])?;
         Ok(1)
@@ -751,7 +794,9 @@ fn teammsg(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         };
         let state = game.teams.get(&team);
         (
-            state.map_or(team.clone(), |t| t.display_name.clone()),
+            state.map_or(team.clone(), |t| {
+                super::commands_extras::shown_text(&t.display_name)
+            }),
             (game.players.iter())
                 .filter(|p| p.team.as_ref() == Some(&team))
                 .map(|p| p.uuid)
@@ -956,15 +1001,14 @@ fn stopwatch_query(ctx: &CommandContext<Source>, scale: f64) -> Result<i32, Comm
 // /publish, /unpublish
 // ---------------------------------------------------------------------------------------------
 
-/// A dedicated server is already open to the network; there is no single-player world to
-/// publish, so vanilla's own failure message is the answer.
+/// Only the server inside the client has `/publish` and `/unpublish`: nobody can run them here.
 fn publish_unavailable(_ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     Err(failure("commands.publish.failed", vec![]))
 }
 
 fn publish_tree() -> NodeBuilder<Source> {
     literal::<Source>("publish")
-        .requires(owners())
+        .requires(|_| false)
         .restricted(true)
         .executes(publish_unavailable)
         .then(
@@ -979,7 +1023,7 @@ fn publish_tree() -> NodeBuilder<Source> {
 
 fn unpublish_tree() -> NodeBuilder<Source> {
     literal::<Source>("unpublish")
-        .requires(owners())
+        .requires(|_| false)
         .restricted(true)
         .executes(publish_unavailable)
 }
@@ -1049,6 +1093,9 @@ fn tick_tree() -> NodeBuilder<Source> {
                 .then(
                     argument::<Source>("time", ArgumentType::Time { min: 1 }).executes(|ctx| {
                         let ticks = ctx.integer("time").unwrap_or(1).max(1);
+                        if state(ctx).stop_sprint() {
+                            feedback(ctx, "commands.tick.sprint.stop.success", vec![])?;
+                        }
                         state(ctx).start_sprint(ticks as u32);
                         feedback(ctx, "commands.tick.status.sprinting", vec![])?;
                         Ok(1)
@@ -1056,14 +1103,17 @@ fn tick_tree() -> NodeBuilder<Source> {
                 ),
         )
         .then(literal::<Source>("freeze").executes(|ctx| {
-            state(ctx).set_frozen(true);
+            let control = state(ctx);
+            control.stop_sprint();
+            control.stop_steps();
+            control.set_frozen(true);
             feedback(ctx, "commands.tick.status.frozen", vec![])?;
             Ok(1)
         }))
         .then(literal::<Source>("unfreeze").executes(|ctx| {
             state(ctx).set_frozen(false);
             feedback(ctx, "commands.tick.status.running", vec![])?;
-            Ok(1)
+            Ok(0)
         }))
         .then(
             literal::<Source>("rate").then(
@@ -1080,7 +1130,11 @@ fn tick_tree() -> NodeBuilder<Source> {
                         .and_then(|value| value.as_f32())
                         .unwrap_or(20.0);
                     state(ctx).set_rate(rate);
-                    feedback(ctx, "commands.tick.rate.success", vec![format!("{rate}")])?;
+                    feedback(
+                        ctx,
+                        "commands.tick.rate.success",
+                        vec![format!("{rate:.1}")],
+                    )?;
                     Ok(rate as i32)
                 }),
             ),
@@ -1715,6 +1769,9 @@ fn persist_forced(ctx: &CommandContext<Source>) {
     }
 }
 
+/// Blocks end at 30 million either way (`Level.MAX_LEVEL_SIZE`).
+const WORLD_EDGE: i32 = 30_000_000;
+
 fn chunk_label(x: i32, z: i32) -> String {
     format!("[{x}, {z}]")
 }
@@ -1724,8 +1781,8 @@ fn column(ctx: &CommandContext<Source>, name: &str) -> Result<(i32, i32), Comman
         Some(ferrite_command::ArgumentValue::ColumnPos(pair)) => {
             let origin = ctx.source().origin;
             Ok((
-                (pair[0].resolve(origin[0]).floor() as i32) >> 4,
-                (pair[1].resolve(origin[2]).floor() as i32) >> 4,
+                pair[0].resolve(origin[0]).floor() as i32,
+                pair[1].resolve(origin[2]).floor() as i32,
             ))
         }
         _ => Err(CommandError::failed(format!("missing column {name}"))),
@@ -1741,6 +1798,10 @@ fn forceload_change(
     let to = if to { column(ctx, "to")? } else { from };
     let (x0, x1) = (from.0.min(to.0), from.0.max(to.0));
     let (z0, z1) = (from.1.min(to.1), from.1.max(to.1));
+    if x0.min(z0) < -WORLD_EDGE || x1.max(z1) >= WORLD_EDGE {
+        return Err(failure("argument.pos.outofworld", vec![]));
+    }
+    let [x0, x1, z0, z1] = [x0, x1, z0, z1].map(|block| block >> 4);
     let count = i64::from(x1 - x0 + 1) * i64::from(z1 - z0 + 1);
     if count > FORCELOAD_MAX {
         return Err(failure(
@@ -1853,8 +1914,7 @@ fn forceload_tree() -> NodeBuilder<Source> {
                         }
                         all.into_iter().map(|(_, x, z)| (x, z)).collect()
                     };
-                    let count = removed.len() as i32;
-                    if count > 0 {
+                    if !removed.is_empty() {
                         persist_forced(ctx);
                     }
                     send(
@@ -1866,7 +1926,7 @@ fn forceload_tree() -> NodeBuilder<Source> {
                         },
                     )?;
                     feedback(ctx, "commands.forceload.removed.all", vec![key])?;
-                    Ok(count)
+                    Ok(0)
                 }))
                 .then(
                     pos("from")
@@ -1878,7 +1938,7 @@ fn forceload_tree() -> NodeBuilder<Source> {
             literal::<Source>("query")
                 .executes(|ctx| {
                     let key = ctx.source().dimension.key().to_owned();
-                    let chunks: Vec<String> = ctx
+                    let mut chunks: Vec<(i32, i32)> = ctx
                         .source()
                         .state
                         .lock()
@@ -1887,10 +1947,18 @@ fn forceload_tree() -> NodeBuilder<Source> {
                         .forced
                         .iter()
                         .filter(|(k, ..)| *k == key)
-                        .map(|(_, x, z)| chunk_label(*x, *z))
+                        .map(|(_, x, z)| (*x, *z))
                         .collect();
+                    // Vanilla sorts by `ChunkPos.pack`: z above the unsigned x.
+                    chunks.sort_by_key(|&(x, z)| (z, x as u32));
+                    let chunks: Vec<String> =
+                        chunks.iter().map(|&(x, z)| chunk_label(x, z)).collect();
                     match chunks.len() {
-                        0 => Err(failure("commands.forceload.added.none", vec![key])),
+                        // Not an exception in vanilla: the line is red but the command counts as run.
+                        0 => {
+                            feedback(ctx, "commands.forceload.added.none", vec![key])?;
+                            Ok(0)
+                        }
                         1 => {
                             feedback(
                                 ctx,
@@ -1911,6 +1979,7 @@ fn forceload_tree() -> NodeBuilder<Source> {
                 })
                 .then(pos("pos").executes(|ctx| {
                     let (x, z) = column(ctx, "pos")?;
+                    let (x, z) = (x >> 4, z >> 4);
                     let key = ctx.source().dimension.key().to_owned();
                     let forced = ctx.source().state.lock().unwrap().more.forced.contains(&(
                         key.clone(),
@@ -1947,11 +2016,7 @@ fn damage_tree() -> NodeBuilder<Source> {
         let at = match ctx.argument("location") {
             Some(_) => {
                 let source = ctx.source();
-                Some(super::commands::coordinates(ctx, "location")?.resolve(
-                    source.origin,
-                    source.yaw,
-                    source.pitch,
-                ))
+                Some(source.locate(&super::commands::coordinates(ctx, "location")?))
             }
             None => None,
         };
@@ -3384,7 +3449,7 @@ mod tests {
             run("forceload remove all", 2, state.clone(), None)
                 .0
                 .unwrap(),
-            1
+            0
         );
         assert!(run("forceload remove all", 1, state, None).0.is_err());
     }

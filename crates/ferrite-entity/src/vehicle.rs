@@ -754,7 +754,7 @@ fn tick_minecart(
     };
     // Blocks per tick (`max_minecart_speed` is in blocks per second, 8 by default).
     let max = (max_minecart_speed.max(0.0) / 20.0).max(0.0);
-    vel.y -= GRAVITY;
+    vel.y -= store.gravity(key, GRAVITY);
     if let Some(rail) = rail_at(blocks, pos) {
         push = roll_on_rail(store, key, blocks, &rail, pos, vel, push, max, ridden);
         if let Some(cart) = store.data_mut(key).and_then(|data| data.minecart.as_mut()) {

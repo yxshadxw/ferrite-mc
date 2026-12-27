@@ -1247,7 +1247,7 @@ async fn run_server(
                     .as_ref()
                     .expect("shared registry loaded for rust worldgen"),
             );
-            let seed = config.worldgen.seed.trim().parse::<u64>().unwrap_or(0);
+            let seed = game::parse_seed(&config.worldgen.seed) as u64;
             tracing::info!(
                 seed,
                 simd = ferrite_worldgen::noise::simd_capability_summary(),
@@ -1395,6 +1395,7 @@ async fn run_server(
     let shared_threshold = (!disable_compression).then_some(net_compression_threshold);
     let host_dimensions = std::sync::Arc::clone(&dimensions);
     let mut settings = game::WorldSettings {
+        seed: game::parse_seed(&config.worldgen.seed),
         disable_end_credits,
         dimension: game::Dimension::Overworld,
         raining: false,

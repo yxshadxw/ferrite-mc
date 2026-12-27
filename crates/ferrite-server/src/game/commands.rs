@@ -127,8 +127,30 @@ pub struct BossBarState {
     /// 0 = progress, 1 = notched_6, 2 = notched_10, 3 = notched_12, 4 = notched_20.
     pub overlay: i32,
     pub visible: bool,
-    /// Players who see the bar; empty means every player.
+    /// Players who see the bar.
     pub players: BTreeSet<Uuid>,
+}
+
+impl BossBarState {
+    /// Who has the bar on their screen: nobody while it is hidden.
+    pub fn viewers(&self) -> Vec<Uuid> {
+        if self.visible {
+            self.players.iter().copied().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The packet body that puts the bar on a screen.
+    pub fn add_action(&self) -> ferrite_protocol::packets::play::BossBarAction {
+        ferrite_protocol::packets::play::BossBarAction::Add {
+            name: super::commands_extras::styled(&self.name),
+            progress: self.progress,
+            color: ferrite_protocol::VarInt(self.color),
+            overlay: self.overlay as u8,
+            flags: 0,
+        }
+    }
 }
 
 /// A `/team` entry.
@@ -204,6 +226,8 @@ pub struct GameState {
     pub displays: BTreeMap<i32, String>,
     /// Custom boss bars by id.
     pub bossbars: BTreeMap<String, BossBarState>,
+    /// The live game rules; `None` in tests without a world loop.
+    pub rules: Option<Arc<super::RuleBook>>,
     /// Scoreboard teams by name.
     pub teams: BTreeMap<String, TeamState>,
     /// Command storage (`/data ... storage` and `execute store ... storage`).
@@ -254,6 +278,7 @@ impl GameState {
             scores: BTreeMap::new(),
             displays: BTreeMap::new(),
             bossbars: BTreeMap::new(),
+            rules: None,
             teams: BTreeMap::new(),
             storage: BTreeMap::new(),
             functions: Arc::new(super::functions::FunctionStore::default()),
@@ -1032,6 +1057,8 @@ pub enum Action {
     SaveOn,
     SaveOff,
     GameRule(String, Option<String>),
+    /// A game rule a command already changed, for the clients that show them.
+    GameRuleChanged(String),
     GameMode {
         mode: i32,
         targets: Vec<Uuid>,
@@ -1228,6 +1255,36 @@ impl Source {
             return Some(world);
         }
         self.dimensions.as_ref().map(|d| d.source(self.dimension))
+    }
+
+    /// The height `anchored eyes` lifts this source by: the executing entity's eyes, and nothing
+    /// without one.
+    pub fn anchor_height(&self) -> f64 {
+        let (EntityAnchor::Eyes, Some(uuid)) = (self.anchor, self.uuid) else {
+            return 0.0;
+        };
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+        if state.players.iter().any(|player| player.uuid == uuid) {
+            return EntityAnchor::Eyes.offset();
+        }
+        entities
+            .get(uuid)
+            .map_or(EntityAnchor::Eyes.offset(), |entity| {
+                f64::from(ferrite_data::entity_props::get(entity.kind).eye_height)
+            })
+    }
+
+    /// Where `coordinates` lead from here. `^` coordinates start at the anchor.
+    pub fn locate(&self, coordinates: &ferrite_command::arguments::Coordinates) -> [f64; 3] {
+        let mut from = self.origin;
+        if matches!(
+            coordinates,
+            ferrite_command::arguments::Coordinates::Local { .. }
+        ) {
+            from[1] += self.anchor_height();
+        }
+        coordinates.resolve(from, self.yaw, self.pitch)
     }
 
     fn sender_name(&self) -> String {
@@ -1507,7 +1564,7 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
         .string("entity")
         .ok_or_else(|| CommandError::failed("missing entity argument 'entity'"))?;
     let pos = if with_pos {
-        coordinates(ctx, "pos")?.resolve(ctx.source().origin, ctx.source().yaw, ctx.source().pitch)
+        ctx.source().locate(&coordinates(ctx, "pos")?)
     } else {
         ctx.source().origin
     };
@@ -2044,6 +2101,27 @@ fn me(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     Ok(1)
 }
 
+/// Reads or changes a rule and answers with its value, which is also the result.
+fn game_rule(source: &Source, name: &str, value: Option<String>) -> Result<i32, CommandError> {
+    let book = source.state.lock().unwrap().rules.clone();
+    let Some(book) = book else {
+        return send(source, Action::GameRule(name.to_owned(), value));
+    };
+    let text = book
+        .apply(name, value.as_deref())
+        .map_err(CommandError::failed)?;
+    send(source, Action::Feedback(Feedback::plain(text)))?;
+    if value.is_some() {
+        send(source, Action::GameRuleChanged(name.to_owned()))?;
+    }
+    use ferrite_command::gamerule::RuleValue;
+    Ok(match book.value(name) {
+        Some(RuleValue::Boolean(on)) => i32::from(on),
+        Some(RuleValue::Integer(number)) => number,
+        _ => 0,
+    })
+}
+
 /// `gamerule <rule> [value]` for one rule, using the type and bounds from the 26.3
 /// generated command tree.
 fn gamerule_node(
@@ -2059,7 +2137,7 @@ fn gamerule_node(
         RuleKind::Integer { min, max } => ArgumentType::integer_range(min, max),
     };
     literal::<Source>(label)
-        .executes(move |ctx| send(ctx.source(), Action::GameRule(query_name.clone(), None)))
+        .executes(move |ctx| game_rule(ctx.source(), &query_name, None))
         .then(argument::<Source>("value", value).executes(move |ctx| {
             let value = match kind {
                 RuleKind::Boolean => ctx
@@ -2069,10 +2147,7 @@ fn gamerule_node(
                 RuleKind::Integer { .. } => ctx.integer("value").map(|value| value.to_string()),
             }
             .ok_or_else(|| CommandError::failed("invalid game rule value"))?;
-            send(
-                ctx.source(),
-                Action::GameRule(set_name.clone(), Some(value)),
-            )
+            game_rule(ctx.source(), &set_name, Some(value))
         }))
 }
 

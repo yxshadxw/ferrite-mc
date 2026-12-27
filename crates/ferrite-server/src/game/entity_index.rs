@@ -128,12 +128,21 @@ struct Published {
     effects_len: usize,
     mob_body_armor: Option<u16>,
     mob_eq_tag: u64,
+    /// Publishes that must not undo what a command wrote here, see [`HELD_PUBLISHES`].
+    held: u8,
 }
+
+/// A command writes its change here at once and sends it to the region that owns the entity. A
+/// region that is ticking right then still publishes the old state, and the next command would
+/// read that: so many publishes of an entity are skipped after a write.
+const HELD_PUBLISHES: u8 = 2;
 
 /// The command-visible entity snapshot, keyed by UUID.
 #[derive(Debug, Default)]
 pub struct EntityIndex {
     published: FxMap<Uuid, Published>,
+    /// Entities a command removed, with the publishes of them still to ignore.
+    removed: FxMap<Uuid, u8>,
     /// Player inventories read through each player's mailbox for the command being run
     /// (`publish_player_slots`): `(slot as `entity_slots::player_slot` numbers it, stack)`
     /// for every non-empty slot. A player with no entry has not been read for this command.
@@ -229,11 +238,15 @@ impl EntityIndex {
         let Some(entity) = entry.entity.as_mut() else {
             return false;
         };
-        if add {
+        let changed = if add {
             entity.tags.insert(name.to_owned())
         } else {
             entity.tags.remove(name)
+        };
+        if changed {
+            entry.held = HELD_PUBLISHES;
         }
+        changed
     }
 
     pub fn equipment_of(&self, uuid: Uuid) -> Option<&ferrite_entity::Equipment> {
@@ -256,6 +269,7 @@ impl EntityIndex {
     /// region has ticked.
     pub fn announce(&mut self, record: ferrite_entity::EntityRecord, dimension: super::Dimension) {
         let mut store = EntityStore::default();
+        self.removed.remove(&record.data.uuid);
         store.insert(record);
         self.sync_store(
             &store,
@@ -279,7 +293,9 @@ impl EntityIndex {
 
     /// Updates the published save-NBT compound for `uuid` after a command write.
     pub fn set_nbt(&mut self, uuid: Uuid, nbt: ferrite_nbt::Compound) {
-        self.published.entry(uuid).or_default().nbt = Some(nbt);
+        let entry = self.published.entry(uuid).or_default();
+        entry.nbt = Some(nbt);
+        entry.held = HELD_PUBLISHES;
     }
 
     /// The non-empty slots read for player `uuid` as `(slot index, stack)`; `None` when the
@@ -328,6 +344,7 @@ impl EntityIndex {
         let Some(entry) = self.published.get_mut(&uuid) else {
             return;
         };
+        entry.held = HELD_PUBLISHES;
         if let Some(entity) = &mut entry.entity {
             entity.dimension = dimension;
             entity.pos = pos;
@@ -345,9 +362,15 @@ impl EntityIndex {
         }
     }
 
-    /// Withdraws one entry (a provisional `execute summon` entry whose spawn was refused).
+    /// Withdraws one entry: the victim of a `/kill`, or a provisional `execute summon` entry
+    /// whose spawn was refused.
     pub fn forget(&mut self, uuid: Uuid) {
         self.published.remove(&uuid);
+        // Entities that never come back would pile up.
+        if self.removed.len() >= 4096 {
+            self.removed.clear();
+        }
+        self.removed.insert(uuid, HELD_PUBLISHES);
     }
 
     /// Adds or replaces one snapshot entry (used by tests and by `sync`).
@@ -504,6 +527,15 @@ impl EntityIndex {
             }
             let uuid = data.uuid;
             present.insert(uuid);
+            if !self.removed.is_empty()
+                && let Some(left) = self.removed.get_mut(&uuid)
+            {
+                *left -= 1;
+                if *left == 0 {
+                    self.removed.remove(&uuid);
+                }
+                continue;
+            }
             let meta_rev = data.metadata.revision();
             let equip_rev = data.equipment.revision();
             let effects_len = data.effects.len();
@@ -531,9 +563,15 @@ impl EntityIndex {
                 .or_else(|| data.bobber.as_ref().map(|bobber| bobber.owner))
                 .or(data.origin_owner);
             let entry = self.published.entry(uuid).or_default();
-            entry.nbt = None;
+            if entry.held > 0 {
+                entry.held -= 1;
+                continue;
+            }
+            // Data a command wrote made a new entity, whose revisions may repeat the old ones.
+            let rewritten = entry.nbt.take().is_some();
             entry.origin = origin;
-            let same_equip = entry.equip_rev == equip_rev
+            let same_equip = !rewritten
+                && entry.equip_rev == equip_rev
                 && entry.mob_body_armor == body_armor
                 && entry.mob_eq_tag == mob_eq_tag;
             if let (Some(ce), Some(snap)) = (&mut entry.entity, &mut entry.snapshot)
@@ -741,6 +779,31 @@ mod tests {
             flags: Flags::default(),
             data: EntityData::new(allocate_id(), random_uuid(), 71, 0.25, 0.25),
         }
+    }
+
+    #[test]
+    fn a_publish_of_the_old_state_does_not_undo_a_command() {
+        let mut index = EntityIndex::default();
+        let (mut owned, mut scratch) = (OwnedSet::default(), OwnedSet::default());
+        let mut store = EntityStore::default();
+        let dimension = super::super::Dimension::Overworld;
+        let kept = record(1.0, 64.0, 1.0);
+        let killed = record(2.0, 64.0, 2.0);
+        let (kept_id, killed_id) = (kept.data.uuid, killed.data.uuid);
+        store.insert(kept);
+        store.insert(killed);
+        index.sync_store(&store, dimension, &mut owned, &mut scratch);
+        index.set_place(kept_id, dimension, [9.0, 70.0, 9.0], 0.0, 0.0);
+        index.forget(killed_id);
+        index.sync_store(&store, dimension, &mut owned, &mut scratch);
+        assert_eq!(index.get(kept_id).unwrap().pos, [9.0, 70.0, 9.0]);
+        assert!(index.get(killed_id).is_none());
+        // The region has had its say: what it publishes counts again.
+        for _ in 0..HELD_PUBLISHES {
+            index.sync_store(&store, dimension, &mut owned, &mut scratch);
+        }
+        assert_eq!(index.get(kept_id).unwrap().pos, [1.0, 64.0, 1.0]);
+        assert!(index.get(killed_id).is_some());
     }
 
     #[test]

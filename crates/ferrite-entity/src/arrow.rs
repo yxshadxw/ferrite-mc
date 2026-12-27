@@ -686,7 +686,7 @@ pub fn tick_thrown(
                     vel = vel + (target_vel - vel) * 0.2;
                 } else {
                     // `ShulkerBullet.tick`: without a target it just falls.
-                    vel.y -= 0.04;
+                    vel.y -= store.gravity(key, 0.04);
                 }
             }
             Kind::WindCharge | Kind::BreezeWindCharge => {
@@ -698,7 +698,7 @@ pub fn tick_thrown(
                     .bbox(key)
                     .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
                 let drag = if in_water { 0.8 } else { DRAG };
-                vel.y -= POTION_GRAVITY;
+                vel.y -= store.gravity(key, POTION_GRAVITY);
                 vel.x *= drag;
                 vel.y *= drag;
                 vel.z *= drag;
@@ -708,7 +708,7 @@ pub fn tick_thrown(
                     .bbox(key)
                     .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
                 let drag = if in_water { 0.8 } else { DRAG };
-                vel.y -= EXPERIENCE_BOTTLE_GRAVITY;
+                vel.y -= store.gravity(key, EXPERIENCE_BOTTLE_GRAVITY);
                 vel.x *= drag;
                 vel.y *= drag;
                 vel.z *= drag;
@@ -718,7 +718,7 @@ pub fn tick_thrown(
                     .bbox(key)
                     .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
                 let drag = if in_water { 0.8 } else { DRAG };
-                vel.y -= THROWN_GRAVITY;
+                vel.y -= store.gravity(key, THROWN_GRAVITY);
                 vel.x *= drag;
                 vel.y *= drag;
                 vel.z *= drag;
@@ -1324,11 +1324,12 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             continue;
         }
         let mut next = if in_water { vel } else { scale(vel, DRAG) };
-        next.y -= if kind == Kind::LlamaSpit {
+        let gravity = if kind == Kind::LlamaSpit {
             LLAMA_SPIT_GRAVITY
         } else {
             GRAVITY
         };
+        next.y -= store.gravity(key, gravity);
         store.set_vel(key, next);
         store.set_pos(
             key,

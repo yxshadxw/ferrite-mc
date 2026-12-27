@@ -260,7 +260,7 @@ fn feedback_for_targets(
 
 fn vec3(ctx: &CommandContext<Source>, name: &str) -> Result<[f64; 3], CommandError> {
     let coordinates = coordinates(ctx, name)?;
-    Ok(coordinates.resolve(ctx.source().origin, ctx.source().yaw, ctx.source().pitch))
+    Ok(ctx.source().locate(&coordinates))
 }
 
 fn block_pos(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], CommandError> {
@@ -283,23 +283,63 @@ fn rotation(ctx: &CommandContext<Source>, name: &str) -> Result<(f32, f32), Comm
     }
 }
 
+/// What `raw` (an SNBT text component) reads as, without its style.
 pub(crate) fn component_text(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.starts_with('{')
-        && let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed)
-    {
-        return json_component_text(&value);
+    match ferrite_nbt::snbt::parse(trimmed) {
+        Ok(ferrite_nbt::Tag::String(text)) => text,
+        Ok(tag @ (ferrite_nbt::Tag::Compound(_) | ferrite_nbt::Tag::List(_))) => {
+            json_component_text(&super::commands_late::tag_to_json(&tag))
+        }
+        _ => trimmed.to_owned(),
     }
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        return trimmed[1..trimmed.len() - 1].to_owned();
+}
+
+/// A component argument the way names, titles and prefixes are kept: its own source while it has
+/// a style or parts, and only the text otherwise. [`shown_text`] and [`styled`] read it back.
+pub(crate) fn kept_component(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_component_source(trimmed) {
+        trimmed.to_owned()
+    } else {
+        component_text(trimmed)
     }
-    trimmed.to_owned()
+}
+
+fn is_component_source(kept: &str) -> bool {
+    kept.starts_with(['{', '['])
+        && matches!(
+            ferrite_nbt::snbt::parse(kept),
+            Ok(ferrite_nbt::Tag::Compound(_) | ferrite_nbt::Tag::List(_))
+        )
+}
+
+/// The plain text of a [`kept_component`].
+pub(crate) fn shown_text(kept: &str) -> String {
+    if is_component_source(kept) {
+        component_text(kept)
+    } else {
+        kept.to_owned()
+    }
+}
+
+/// A [`kept_component`] as clients get it, with its style.
+pub(crate) fn styled(kept: &str) -> PlainText {
+    if is_component_source(kept) {
+        PlainText::rich(kept)
+    } else {
+        PlainText(kept.to_owned())
+    }
 }
 
 fn json_component_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) => text.clone(),
         serde_json::Value::Array(values) => values.iter().map(json_component_text).collect(),
+        // An element of a list whose elements differ in type is wrapped under an empty name.
+        serde_json::Value::Object(fields) if fields.len() == 1 && fields.contains_key("") => {
+            json_component_text(&fields[""])
+        }
         serde_json::Value::Object(fields) => {
             let mut text = fields
                 .get("text")

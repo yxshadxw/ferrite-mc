@@ -41,6 +41,8 @@ struct Candidate {
     tags: BTreeSet<String>,
     team: Option<String>,
     level: i32,
+    /// `Entity.isAlive`: a dying mob and a player on the death screen aren't.
+    alive: bool,
 }
 
 impl Candidate {
@@ -215,6 +217,7 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             tags: player.tags.clone(),
             team: player.team.clone(),
             level: player.xp_level,
+            alive: player.health > 0.0,
         });
     }
     let team_of = |name: &str| {
@@ -244,6 +247,7 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             tags: entity.tags.clone(),
             team: team_of(&entity.uuid.to_string()),
             level: 0,
+            alive: entity.health.is_none_or(|health| health > 0.0),
         });
     }
     candidates
@@ -314,7 +318,10 @@ pub fn resolve_selection(
                     .into_iter()
                     .filter(|candidate| candidate.selected.player)
                     .collect(),
-                SelectorKind::AllEntities | SelectorKind::NearestEntity => all,
+                SelectorKind::AllEntities | SelectorKind::NearestEntity => all
+                    .into_iter()
+                    .filter(|candidate| candidate.alive)
+                    .collect(),
             };
             apply_options(&mut chosen, options, state, origin)?;
 
@@ -778,6 +785,13 @@ mod tests {
             resolve_selection(&state, &target("@e[nbt={Health:7.5f}]"), None, [0.0; 3]).unwrap();
         assert_eq!(hurt.len(), 1);
         assert_eq!(hurt[0].health, Some(7.5));
+        // `@e` leaves out what is dying (`Entity.isAlive`).
+        let uuid = hurt[0].uuid;
+        let mut dying = state.entities.lock().unwrap().get(uuid).unwrap().clone();
+        dying.health = Some(0.0);
+        state.entities.lock().unwrap().insert(dying);
+        let found = resolve_selection(&state, &target("@e"), None, [0.0; 3]).unwrap_or_default();
+        assert!(found.iter().all(|entity| entity.uuid != uuid));
         // No entity has that health: the selector finds nothing.
         assert!(
             resolve_selection(&state, &target("@e[nbt={Health:19f}]"), None, [0.0; 3]).is_err()

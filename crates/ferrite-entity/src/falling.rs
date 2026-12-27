@@ -191,7 +191,7 @@ fn tick_falling(
         }
     }
     // `applyGravity` then `move(MoverType.SELF, delta)`.
-    vel.y -= GRAVITY;
+    vel.y -= store.gravity(key, GRAVITY);
     store.set_vel(key, vel);
     physics::move_entity(store, key, vel, world);
     let mut vel = store.vel(key).unwrap_or_default();

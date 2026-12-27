@@ -97,7 +97,7 @@ fn eyes(entity: &EntityView) -> f64 {
     })
 }
 
-fn anchor_point(entity: &EntityView, anchor: EntityAnchor) -> [f64; 3] {
+pub(super) fn anchor_point(entity: &EntityView, anchor: EntityAnchor) -> [f64; 3] {
     let up = match anchor {
         EntityAnchor::Feet => 0.0,
         EntityAnchor::Eyes => eyes(entity),
@@ -136,20 +136,13 @@ pub(super) fn kill(ctx: &CommandContext<Source>) -> Answer {
 // /teleport, /rotate, /spreadplayers
 // ---------------------------------------------------------------------------------------------
 
-fn wrap_degrees(angle: f32) -> f32 {
-    let wrapped = angle % 360.0;
-    if wrapped >= 180.0 {
-        wrapped - 360.0
-    } else if wrapped < -180.0 {
-        wrapped + 360.0
-    } else {
-        wrapped
-    }
-}
-
-/// `Entity.lookAt` from the entity's eyes at `pos`.
-fn look_at(entity: &EntityView, pos: [f64; 3], point: [f64; 3]) -> (f32, f32) {
-    super::commands_exec::look_angles([pos[0], pos[1] + eyes(entity), pos[2]], point)
+/// `Entity.lookAt` with the command's anchor, for the entity standing at `pos`.
+fn look_at(source: &Source, entity: &EntityView, pos: [f64; 3], point: [f64; 3]) -> (f32, f32) {
+    let up = match source.anchor {
+        EntityAnchor::Eyes => eyes(entity),
+        EntityAnchor::Feet => 0.0,
+    };
+    super::commands_exec::look_angles([pos[0], pos[1] + up, pos[2]], point)
 }
 
 /// `Level.isInSpawnableBounds`.
@@ -167,7 +160,10 @@ fn put(
     pos: [f64; 3],
     (yaw, pitch): (f32, f32),
 ) -> Result<(), CommandError> {
-    let (yaw, pitch) = (wrap_degrees(yaw), wrap_degrees(pitch).clamp(-90.0, 90.0));
+    let (yaw, pitch) = (
+        super::commands_exec::wrap_degrees(yaw),
+        super::commands_exec::wrap_degrees(pitch).clamp(-90.0, 90.0),
+    );
     {
         let mut state = source.state.lock().unwrap_or_else(|e| e.into_inner());
         if entity.player {
@@ -220,11 +216,7 @@ fn facing_point(
     let source = ctx.source();
     Ok(match facing {
         Facing::Keep | Facing::Rotation => None,
-        Facing::Location => Some(coordinates(ctx, "facingLocation")?.resolve(
-            source.origin,
-            source.yaw,
-            source.pitch,
-        )),
+        Facing::Location => Some(source.locate(&coordinates(ctx, "facingLocation")?)),
         Facing::Entity => {
             let anchor = if ctx.argument("facingAnchor").is_some() {
                 super::commands::anchor(ctx, "facingAnchor")?
@@ -254,7 +246,7 @@ fn rotation(
 pub(super) fn teleport_to_pos(ctx: &CommandContext<Source>, facing: Facing) -> Answer {
     let source = ctx.source();
     let moved = targets_or_self(ctx)?;
-    let pos = coordinates(ctx, "location")?.resolve(source.origin, source.yaw, source.pitch);
+    let pos = source.locate(&coordinates(ctx, "location")?);
     let point = facing_point(ctx, &facing)?;
     let turned = rotation(ctx, &facing)?;
     if !spawnable(pos) {
@@ -262,7 +254,7 @@ pub(super) fn teleport_to_pos(ctx: &CommandContext<Source>, facing: Facing) -> A
     }
     for entity in &moved {
         let look = match point {
-            Some(point) => look_at(entity, pos, point),
+            Some(point) => look_at(source, entity, pos, point),
             None => turned.unwrap_or((entity.yaw, entity.pitch)),
         };
         put(source, entity, source.dimension, pos, look)?;
@@ -304,7 +296,7 @@ pub(super) fn rotate(ctx: &CommandContext<Source>, facing: Facing) -> Answer {
     let source = ctx.source();
     let target = single(ctx, "target")?;
     let look = match facing_point(ctx, &facing)? {
-        Some(point) => look_at(&target, target.pos, point),
+        Some(point) => look_at(source, &target, target.pos, point),
         None => rotation(ctx, &facing)?.unwrap_or((target.yaw, target.pitch)),
     };
     put(source, &target, target.dimension, target.pos, look)?;
@@ -1274,10 +1266,16 @@ mod tests {
         assert_eq!(zombie(&world).pos, [0.0, 69.0, 0.0]);
         world.run("tp @e[type=zombie] 0.0 64 0.0 90 -10");
         assert_eq!((zombie(&world).yaw, zombie(&world).pitch), (90.0, -10.0));
-        // South is yaw 0; the eyes of a zombie are 1.74 blocks up.
-        world.run("tp @e[type=zombie] 0.0 64 0.0 facing 0.0 65.74 10.0");
+        // South is yaw 0. The angle starts at the feet unless the command is anchored to the eyes,
+        // 1.74 blocks up on a zombie.
+        world.run("tp @e[type=zombie] 0.0 64 0.0 facing 0.0 64 10.0");
         let turned = zombie(&world);
         assert!(turned.yaw.abs() < 1.0e-3 && turned.pitch.abs() < 1.0e-3);
+        world.run("execute anchored eyes run tp @e[type=zombie] 0.0 64 0.0 facing 0.0 65.74 10.0");
+        assert!(zombie(&world).pitch.abs() < 1.0e-3);
+        // Straight at its own feet there is no direction, which reads as east.
+        world.run("tp @e[type=zombie] 0.0 64 0.0 facing 0.0 64 0.0");
+        assert_eq!((zombie(&world).yaw, zombie(&world).pitch), (-90.0, 0.0));
         world.run("tp @e[type=zombie] 0.0 64 0.0 facing entity @e[type=creeper,limit=1] eyes");
         let (_, _, sent) = world.run_as(
             None,

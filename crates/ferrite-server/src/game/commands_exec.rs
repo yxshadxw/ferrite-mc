@@ -109,7 +109,7 @@ fn coordinates(ctx: &CommandContext<Source>, name: &str) -> Result<[f64; 3], Com
     match ctx.argument(name) {
         Some(ArgumentValue::Vec3(coords)) | Some(ArgumentValue::BlockPos(coords)) => {
             let source = ctx.source();
-            Ok(coords.resolve(source.origin, source.yaw, source.pitch))
+            Ok(source.locate(coords))
         }
         _ => Err(CommandError::failed(format!("Missing position '{name}'"))),
     }
@@ -129,19 +129,53 @@ pub(super) fn look_angles(from: [f64; 3], to: [f64; 3]) -> (f32, f32) {
     let dy = to[1] - from[1];
     let dz = to[2] - from[2];
     let horizontal = (dx * dx + dz * dz).sqrt();
-    let yaw = if dx == 0.0 && dz == 0.0 {
-        0.0
+    let degrees = |radians: f64| radians * f64::from(180.0 / std::f32::consts::PI);
+    let yaw = degrees(table_atan2(dz, dx)) as f32 - 90.0;
+    let pitch = -degrees(table_atan2(dy, horizontal)) as f32;
+    (wrap_degrees(yaw), wrap_degrees(pitch))
+}
+
+/// `Mth.wrapDegrees`: into `-180.0..180.0`.
+pub(super) fn wrap_degrees(angle: f32) -> f32 {
+    let wrapped = angle % 360.0;
+    if wrapped >= 180.0 {
+        wrapped - 360.0
+    } else if wrapped < -180.0 {
+        wrapped + 360.0
     } else {
-        (dz.atan2(dx).to_degrees() - 90.0) as f32
-    };
-    let pitch = (-dy.atan2(horizontal).to_degrees()) as f32;
-    (yaw, pitch)
+        wrapped
+    }
+}
+
+/// The arc tangent `Mth.atan2` gives. It rounds a sine to 1/256, looks its angle up and corrects
+/// for the rest, so its last digits, which `/data get` shows, differ from the exact ones.
+fn table_atan2(y: f64, x: f64) -> f64 {
+    let squared = x * x + y * y;
+    if squared.is_nan() {
+        return f64::NAN;
+    }
+    // One Newton step on the usual bit-level estimate of the inverse square root.
+    let guess = f64::from_bits(6_910_469_410_427_058_090_u64.wrapping_sub(squared.to_bits() >> 1));
+    let inverse = guess * (1.5 - 0.5 * squared * guess * guess);
+    let (long, short) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+    let (cos, sin) = (long * inverse, short * inverse);
+    let step = (sin * 256.0).round_ties_even() / 256.0;
+    let base = step.min(1.0).asin();
+    let rest = sin * base.cos() - cos * step;
+    let mut angle = base + (6.0 + rest * rest) * rest / 6.0;
+    if y.abs() > x.abs() {
+        angle = std::f64::consts::FRAC_PI_2 - angle;
+    }
+    if x < 0.0 {
+        angle = std::f64::consts::PI - angle;
+    }
+    if y < 0.0 { -angle } else { angle }
 }
 
 /// The source position the anchor applies to (`anchored eyes` lifts it by the eye height).
 fn anchored(source: &Source) -> [f64; 3] {
     let mut pos = source.origin;
-    pos[1] += source.anchor.offset();
+    pos[1] += source.anchor_height();
     pos
 }
 
@@ -317,9 +351,7 @@ fn facing_branch(execute: NodeId) -> NodeBuilder<Source> {
                     resolve_in_optional(ctx, "targets")?
                         .into_iter()
                         .map(|entity| {
-                            let mut target = entity.pos;
-                            target[1] += anchor.offset();
-                            look_at(ctx, target)
+                            look_at(ctx, super::entity_ops::anchor_point(&entity, anchor))
                         })
                         .collect()
                 }),

@@ -209,7 +209,7 @@ fn block_position(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], 
     match ctx.argument(name) {
         Some(ferrite_command::ArgumentValue::BlockPos(coords)) => {
             let source = ctx.source();
-            let pos = coords.resolve(source.origin, source.yaw, source.pitch);
+            let pos = source.locate(coords);
             Ok([
                 pos[0].floor() as i32,
                 pos[1].floor() as i32,

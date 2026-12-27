@@ -19,15 +19,12 @@ use ferrite_protocol::{
         BossBar, BossBarAction, NumberFormat, NumberStyle, PlayerTeam, ResetScore,
         SetDisplayObjective, SetObjective, SetScore, TeamAction, TeamParams,
     },
-    types::PlainText,
 };
 use uuid::Uuid;
 
-use super::commands::{
-    Action, BossBarState, Objective, Source, TeamState, failure, resolved_targets, send,
-};
+use super::commands::{Action, BossBarState, Objective, Source, TeamState, failure, send};
 use super::commands_exec::EntityView;
-use super::commands_extras::{PlayerPacket, component_text, packets};
+use super::commands_extras::{PlayerPacket, kept_component, packets, shown_text, styled};
 use super::java_order;
 
 /// Registers `/scoreboard`, `/bossbar`, `/tag` and `/team` once each.
@@ -113,15 +110,15 @@ fn feedback(
     let state = ctx.source().state.lock().unwrap();
     let objective = |id: &str| {
         let shown = state.objectives.get(id).map(|o| o.display_name.as_str());
-        format!("[{}]", shown.unwrap_or(id))
+        format!("[{}]", shown_text(shown.unwrap_or(id)))
     };
     let team = |id: &str| {
         let shown = state.teams.get(id).map(|t| t.display_name.as_str());
-        format!("[{}]", shown.unwrap_or(id))
+        format!("[{}]", shown_text(shown.unwrap_or(id)))
     };
     let bossbar = |id: &str| {
         let shown = state.bossbars.get(id).map(|b| b.name.as_str());
-        format!("[{}]", shown.unwrap_or(id))
+        format!("[{}]", shown_text(shown.unwrap_or(id)))
     };
     let all = |names: &str, show: &dyn Fn(&str) -> String| {
         names.split(", ").map(show).collect::<Vec<_>>().join(", ")
@@ -149,10 +146,10 @@ fn feedback(
         match rest {
             "list.success" => args[1] = all(&args[1], &objective),
             // The new name is shown plainly in the slot message and bracketed in the rename.
-            "modify.displayname" => args[1] = format!("[{}]", args[1]),
+            "modify.displayname" => args[1] = format!("[{}]", shown_text(&args[1])),
             "display.set" => {
                 if let Some(shown) = state.objectives.get(&args[1]) {
-                    args[1].clone_from(&shown.display_name);
+                    args[1] = shown_text(&shown.display_name);
                 }
             }
             "add.success" | "remove.success" | "modify.rendertype" => args[0] = objective(&args[0]),
@@ -303,7 +300,7 @@ fn send_score(
             entity: holder.to_owned(),
             objective: objective.to_owned(),
             value: VarInt(value),
-            display_name: display_name.map(PlainText),
+            display_name: display_name.as_deref().map(styled),
             number_format,
         }),
     )
@@ -349,7 +346,7 @@ fn resend_objective(ctx: &CommandContext<Source>, name: &str) -> Result<i32, Com
         PlayerPacket::SetObjective(SetObjective {
             name: name.to_owned(),
             mode: 2,
-            display_name: Some(PlainText(display)),
+            display_name: Some(styled(&display)),
             render_type: Some(VarInt(render)),
             number_format,
         }),
@@ -598,7 +595,7 @@ fn add_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let render_type = i32::from(criteria == "health");
     let display = ctx
         .string("displayName")
-        .map(component_text)
+        .map(kept_component)
         .unwrap_or_else(|| name.clone());
     let count = {
         let mut state = ctx.source().state.lock().unwrap();
@@ -623,7 +620,7 @@ fn add_objective(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         PlayerPacket::SetObjective(SetObjective {
             name: name.clone(),
             mode: 0,
-            display_name: Some(PlainText(display)),
+            display_name: Some(styled(&display)),
             render_type: Some(VarInt(render_type)),
             number_format: None,
         }),
@@ -707,8 +704,8 @@ fn number_format_nodes(
         .then(
             literal("fixed").then(argument("contents", ArgumentType::Component).executes(
                 move |ctx| {
-                    let text = component_text(ctx.string("contents").unwrap_or_default());
-                    run(ctx, Some(NumberFormat::Fixed(PlainText(text))))
+                    let text = kept_component(ctx.string("contents").unwrap_or_default());
+                    run(ctx, Some(NumberFormat::Fixed(styled(&text))))
                 },
             )),
         )
@@ -811,7 +808,7 @@ fn set_score_display_name(
 ) -> Result<i32, CommandError> {
     let objective = objective_name(ctx);
     let holders = holders(ctx, "targets")?;
-    let text = with_name.then(|| component_text(ctx.string("name").unwrap_or_default()));
+    let text = with_name.then(|| kept_component(ctx.string("name").unwrap_or_default()));
     {
         let mut state = ctx.source().state.lock().unwrap();
         require_objective(&state, &objective)?;
@@ -824,8 +821,12 @@ fn set_score_display_name(
         }
     }
     resend_scores(ctx, &holders, &objective)?;
-    let (key, args) =
-        score_display_feedback(DisplayKind::Name, text.as_deref(), &holders, &objective);
+    let (key, args) = score_display_feedback(
+        DisplayKind::Name,
+        text.as_deref().map(shown_text).as_deref(),
+        &holders,
+        &objective,
+    );
     answer(ctx, key, args, holders.len())
 }
 
@@ -911,7 +912,7 @@ fn score_display_feedback(
 
 fn set_objective_display(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = objective_name(ctx);
-    let display = component_text(ctx.string("displayName").unwrap_or_default());
+    let display = kept_component(ctx.string("displayName").unwrap_or_default());
     {
         let mut state = ctx.source().state.lock().unwrap();
         let objective = state.objectives.get_mut(&name).ok_or_else(|| {
@@ -1513,8 +1514,7 @@ enum BossBarKind {
 
 fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let name = component_text(ctx.string("name").unwrap_or_default());
-    let uuid = Uuid::new_v4();
+    let name = kept_component(ctx.string("name").unwrap_or_default());
     let count = {
         let mut state = ctx.source().state.lock().unwrap();
         if state.bossbars.contains_key(&id) {
@@ -1525,12 +1525,12 @@ fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         state.bossbars.insert(
             id.clone(),
             BossBarState {
-                uuid,
-                name: name.clone(),
+                uuid: Uuid::new_v4(),
+                name,
                 progress: 0.0,
                 value: 0,
                 max: 100,
-                color: 0,
+                color: 6,
                 overlay: 0,
                 visible: true,
                 players: BTreeSet::new(),
@@ -1538,20 +1538,6 @@ fn add_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         );
         state.bossbars.len()
     };
-    packets(
-        ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid,
-            action: BossBarAction::Add {
-                name: PlainText(name),
-                progress: 0.0,
-                color: VarInt(0),
-                overlay: 0,
-                flags: 0,
-            },
-        }),
-    )?;
     answer(ctx, "commands.bossbar.create.success", vec![id], count)
 }
 
@@ -1565,18 +1551,13 @@ fn remove_bossbar(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
             .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?;
         (bar, state.bossbars.len())
     };
-    packets(
-        ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid: bar.uuid,
-            action: BossBarAction::Remove,
-        }),
-    )?;
+    if bar.visible {
+        tell_bossbar(ctx, &bar, bar.viewers(), BossBarAction::Remove)?;
+    }
     answer(
         ctx,
         "commands.bossbar.remove.success",
-        vec![bar.name],
+        vec![shown_text(&bar.name)],
         count,
     )
 }
@@ -1609,17 +1590,6 @@ fn bossbar_state(ctx: &CommandContext<Source>, id: &str) -> Result<BossBarState,
         .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))
 }
 
-fn online_names(ctx: &CommandContext<Source>) -> Vec<String> {
-    ctx.source()
-        .state
-        .lock()
-        .unwrap()
-        .players
-        .iter()
-        .map(|player| player.name.clone())
-        .collect()
-}
-
 fn get_bossbar(ctx: &CommandContext<Source>, kind: BossBarKind) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
     let bar = bossbar_state(ctx, &id)?;
@@ -1637,9 +1607,7 @@ fn get_bossbar(ctx: &CommandContext<Source>, kind: BossBarKind) -> Result<i32, C
             bar.value as usize,
         ),
         BossBarKind::Players => {
-            let names = if bar.players.is_empty() {
-                online_names(ctx)
-            } else {
+            let names: Vec<_> = {
                 let state = ctx.source().state.lock().unwrap();
                 bar.players
                     .iter()
@@ -1678,7 +1646,7 @@ fn get_bossbar(ctx: &CommandContext<Source>, kind: BossBarKind) -> Result<i32, C
 
 fn set_bossbar_color(ctx: &CommandContext<Source>, color: i32) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let (uuid, overlay) = {
+    let bar = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
@@ -1690,25 +1658,23 @@ fn set_bossbar_color(ctx: &CommandContext<Source>, color: i32) -> Result<i32, Co
             ));
         }
         bar.color = color;
-        (bar.uuid, bar.overlay)
+        bar.clone()
     };
-    packets(
+    tell_bossbar(
         ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid,
-            action: BossBarAction::UpdateStyle {
-                color: VarInt(color),
-                overlay: overlay as u8,
-            },
-        }),
+        &bar,
+        bar.viewers(),
+        BossBarAction::UpdateStyle {
+            color: VarInt(bar.color),
+            overlay: bar.overlay as u8,
+        },
     )?;
     answer(ctx, "commands.bossbar.set.color.success", vec![id], 0)
 }
 
 fn set_bossbar_style(ctx: &CommandContext<Source>, overlay: i32) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let (uuid, color) = {
+    let bar = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
@@ -1720,18 +1686,16 @@ fn set_bossbar_style(ctx: &CommandContext<Source>, overlay: i32) -> Result<i32, 
             ));
         }
         bar.overlay = overlay;
-        (bar.uuid, bar.color)
+        bar.clone()
     };
-    packets(
+    tell_bossbar(
         ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid,
-            action: BossBarAction::UpdateStyle {
-                color: VarInt(color),
-                overlay: overlay as u8,
-            },
-        }),
+        &bar,
+        bar.viewers(),
+        BossBarAction::UpdateStyle {
+            color: VarInt(bar.color),
+            overlay: bar.overlay as u8,
+        },
     )?;
     answer(ctx, "commands.bossbar.set.style.success", vec![id], 0)
 }
@@ -1739,7 +1703,7 @@ fn set_bossbar_style(ctx: &CommandContext<Source>, overlay: i32) -> Result<i32, 
 fn set_bossbar_max(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
     let max = ctx.integer("max").unwrap_or(1);
-    let (uuid, progress) = {
+    let bar = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
@@ -1750,15 +1714,13 @@ fn set_bossbar_max(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         }
         bar.max = max;
         bar.progress = (bar.value as f32 / max as f32).clamp(0.0, 1.0);
-        (bar.uuid, bar.progress)
+        bar.clone()
     };
-    packets(
+    tell_bossbar(
         ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid,
-            action: BossBarAction::UpdateProgress(progress),
-        }),
+        &bar,
+        bar.viewers(),
+        BossBarAction::UpdateProgress(bar.progress),
     )?;
     answer(
         ctx,
@@ -1771,7 +1733,7 @@ fn set_bossbar_max(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 fn set_bossbar_value(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
     let value = ctx.integer("value").unwrap_or(0);
-    let (uuid, progress) = {
+    let bar = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
@@ -1782,15 +1744,13 @@ fn set_bossbar_value(ctx: &CommandContext<Source>) -> Result<i32, CommandError> 
         }
         bar.value = value;
         bar.progress = (value as f32 / bar.max as f32).clamp(0.0, 1.0);
-        (bar.uuid, bar.progress)
+        bar.clone()
     };
-    packets(
+    tell_bossbar(
         ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid,
-            action: BossBarAction::UpdateProgress(progress),
-        }),
+        &bar,
+        bar.viewers(),
+        BossBarAction::UpdateProgress(bar.progress),
     )?;
     answer(
         ctx,
@@ -1802,8 +1762,8 @@ fn set_bossbar_value(ctx: &CommandContext<Source>) -> Result<i32, CommandError> 
 
 fn set_bossbar_name(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let name = component_text(ctx.string("name").unwrap_or_default());
-    let uuid = {
+    let name = kept_component(ctx.string("name").unwrap_or_default());
+    let bar = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
@@ -1814,67 +1774,91 @@ fn set_bossbar_name(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
                 "Nothing changed. That's already the name of this bossbar",
             ));
         }
-        bar.name = name.clone();
-        bar.uuid
+        bar.name = name;
+        bar.clone()
     };
-    packets(
+    tell_bossbar(
         ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid,
-            action: BossBarAction::UpdateName(PlainText(name)),
-        }),
+        &bar,
+        bar.viewers(),
+        BossBarAction::UpdateName(styled(&bar.name)),
     )?;
     answer(ctx, "commands.bossbar.set.name.success", vec![id], 0)
 }
 
 fn clear_bossbar_players(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let id = bossbar_id(ctx);
-    {
-        let mut state = ctx.source().state.lock().unwrap();
-        let bar = state
-            .bossbars
-            .get_mut(&id)
-            .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?;
-        if bar.players.is_empty() {
-            return Err(CommandError::failed(
-                "Nothing changed. Those players are already on the bossbar with nobody to add or remove",
-            ));
-        }
-        bar.players.clear();
-    }
-    feedback(ctx, "commands.bossbar.set.players.success.none", vec![id])
+    show_bossbar_to(ctx, Vec::new())
 }
 
 fn set_bossbar_players(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
+    // `getOptionalPlayers`: a selector that finds nobody empties the bar.
+    let targets = super::commands_exec::resolve_in_optional(ctx, "targets")?;
+    show_bossbar_to(ctx, targets)
+}
+
+/// `CustomBossEvent.setPlayers`: only those who come and go are told.
+fn show_bossbar_to(
+    ctx: &CommandContext<Source>,
+    targets: Vec<EntityView>,
+) -> Result<i32, CommandError> {
     let id = bossbar_id(ctx);
-    let targets = resolved_targets(ctx, "targets")?;
-    let names = {
-        let state = ctx.source().state.lock().unwrap();
-        targets
-            .iter()
-            .filter_map(|uuid| {
-                state
-                    .players
-                    .iter()
-                    .find(|player| player.uuid == *uuid)
-                    .map(|player| player.name.clone())
-            })
-            .collect::<Vec<_>>()
-    };
-    {
+    let (bar, added, removed) = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
             .get_mut(&id)
             .ok_or_else(|| CommandError::failed(format!("No bossbar exists with the ID '{id}'")))?;
-        bar.players = targets.into_iter().collect();
+        let players: BTreeSet<Uuid> = targets.iter().map(|target| target.uuid).collect();
+        let added: Vec<_> = players.difference(&bar.players).copied().collect();
+        let removed: Vec<_> = bar.players.difference(&players).copied().collect();
+        if added.is_empty() && removed.is_empty() {
+            return Err(failure(
+                "commands.bossbar.set.players.unchanged",
+                Vec::new(),
+            ));
+        }
+        bar.players = players;
+        (bar.clone(), added, removed)
+    };
+    if bar.visible {
+        tell_bossbar(ctx, &bar, removed, BossBarAction::Remove)?;
+        tell_bossbar(ctx, &bar, added, bar.add_action())?;
     }
-    feedback(
+    if targets.is_empty() {
+        return answer(
+            ctx,
+            "commands.bossbar.set.players.success.none",
+            vec![id],
+            0,
+        );
+    }
+    let names: Vec<_> = targets.into_iter().map(|target| target.name).collect();
+    answer(
         ctx,
         "commands.bossbar.set.players.success.some",
         vec![id, names.len().to_string(), names.join(", ")],
+        bar.players.len(),
     )
+}
+
+/// Sends a change of the bar to `players`; nobody else has it on their screen.
+fn tell_bossbar(
+    ctx: &CommandContext<Source>,
+    bar: &BossBarState,
+    players: Vec<Uuid>,
+    action: BossBarAction,
+) -> Result<(), CommandError> {
+    if !players.is_empty() {
+        packets(
+            ctx,
+            players,
+            PlayerPacket::BossBar(BossBar {
+                uuid: bar.uuid,
+                action,
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 fn set_bossbar_visible(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
@@ -1900,24 +1884,11 @@ fn set_bossbar_visible(ctx: &CommandContext<Source>) -> Result<i32, CommandError
         bar.clone()
     };
     let action = if visible {
-        BossBarAction::Add {
-            name: PlainText(bar.name),
-            progress: bar.progress,
-            color: VarInt(bar.color),
-            overlay: bar.overlay as u8,
-            flags: 0,
-        }
+        bar.add_action()
     } else {
         BossBarAction::Remove
     };
-    packets(
-        ctx,
-        Vec::new(),
-        PlayerPacket::BossBar(BossBar {
-            uuid: bar.uuid,
-            action,
-        }),
-    )?;
+    tell_bossbar(ctx, &bar, bar.players.iter().copied().collect(), action)?;
     answer(
         ctx,
         if visible {
@@ -2279,9 +2250,9 @@ fn rule_name(value: &str) -> &'static str {
 
 pub(super) fn team_params(team: &TeamState) -> TeamParams {
     TeamParams {
-        display_name: PlainText(team.display_name.clone()),
-        prefix: PlainText(team.prefix.clone()),
-        suffix: PlainText(team.suffix.clone()),
+        display_name: styled(&team.display_name),
+        prefix: styled(&team.prefix),
+        suffix: styled(&team.suffix),
         nametag_visibility: VarInt(rule_id(&team.nametag_visibility)),
         collision_rule: VarInt(rule_id(&team.collision_rule)),
         color: (0..=15).contains(&team.color).then_some(VarInt(team.color)),
@@ -2312,7 +2283,7 @@ fn add_team(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let name = team_name(ctx);
     let display = ctx
         .string("displayName")
-        .map(component_text)
+        .map(kept_component)
         .unwrap_or_else(|| name.clone());
     let (team, count) = {
         let mut state = ctx.source().state.lock().unwrap();
@@ -2597,7 +2568,7 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
                 args = vec![name.clone(), raw.to_owned()];
             }
             TeamModify::DisplayName => {
-                let display = component_text(ctx.string("displayName").unwrap_or_default());
+                let display = kept_component(ctx.string("displayName").unwrap_or_default());
                 if team.display_name == display {
                     return Err(failure("commands.team.option.name.unchanged", Vec::new()));
                 }
@@ -2621,12 +2592,12 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
                 args = vec![name.clone()];
             }
             TeamModify::Prefix => {
-                team.prefix = component_text(ctx.string("prefix").unwrap_or_default());
-                args = vec![team.prefix.clone()];
+                team.prefix = kept_component(ctx.string("prefix").unwrap_or_default());
+                args = vec![shown_text(&team.prefix)];
             }
             TeamModify::Suffix => {
-                team.suffix = component_text(ctx.string("suffix").unwrap_or_default());
-                args = vec![team.suffix.clone()];
+                team.suffix = kept_component(ctx.string("suffix").unwrap_or_default());
+                args = vec![shown_text(&team.suffix)];
             }
             TeamModify::SeeFriendlyInvisibles => {
                 let allowed = ctx
@@ -2701,6 +2672,7 @@ fn team_modify(ctx: &CommandContext<Source>, option: TeamModify) -> Result<i32, 
 mod tests {
     use super::super::commands::{Action, GameState};
     use super::*;
+    use ferrite_protocol::types::PlainText;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     const ALICE: u128 = 1;
@@ -2830,13 +2802,33 @@ mod tests {
             feedback_text(&actions),
             vec!["Created custom bossbar [Boss]"]
         );
+        // Nobody has it on their screen until the command names players.
+        assert!(
+            !(actions.iter()).any(|action| matches!(action, Action::Packets { .. })),
+            "{actions:?}"
+        );
+        let actions = execute(
+            &tree,
+            source.clone(),
+            &mut received,
+            "bossbar set minecraft:test players @a",
+        );
+        assert_eq!(
+            feedback_text(&actions),
+            vec!["Custom bossbar [Boss] now has 1 player(s): Alice"]
+        );
+        let alice = source.uuid.unwrap();
         assert!(actions.iter().any(|action| matches!(
             action,
             Action::Packets {
-                packet: PlayerPacket::BossBar(_),
-                ..
-            }
+                targets,
+                packet: PlayerPacket::BossBar(BossBar { action: BossBarAction::Add { color, .. }, .. }),
+            } if *targets == [alice] && color.0 == 6
         )));
+        let error = tree
+            .execute("bossbar set minecraft:test players @a", source.clone())
+            .unwrap_err();
+        assert!(error.to_string().contains("already on the bossbar"));
         let actions = execute(
             &tree,
             source.clone(),
@@ -2856,6 +2848,41 @@ mod tests {
             .execute("bossbar remove minecraft:missing", source)
             .unwrap_err();
         assert!(error.to_string().contains("No bossbar exists"));
+    }
+
+    #[test]
+    fn names_and_prefixes_keep_their_style_for_clients_and_read_plainly_in_answers() {
+        let tree = super::super::commands::dispatcher();
+        let (source, mut received) = source(2);
+        let actions = execute(
+            &tree,
+            source.clone(),
+            &mut received,
+            "scoreboard objectives add points dummy {text:\"Points\",color:\"red\"}",
+        );
+        assert_eq!(
+            feedback_text(&actions),
+            vec!["Created new objective [Points]"]
+        );
+        let red = PlainText::rich("{text:\"Points\",color:\"red\"}");
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            Action::Packets { packet: PlayerPacket::SetObjective(packet), .. }
+                if packet.display_name.as_ref() == Some(&red)
+        )));
+        execute(
+            &tree,
+            source.clone(),
+            &mut received,
+            "team add a \"A team\"",
+        );
+        let actions = execute(
+            &tree,
+            source,
+            &mut received,
+            "team modify a prefix [\"[\",{text:\"VIP\",bold:true},\"] \"]",
+        );
+        assert_eq!(feedback_text(&actions), vec!["Team prefix set to [VIP] "]);
     }
 
     #[test]

@@ -259,7 +259,7 @@ fn tick_orb(
             vel.z * 0.99 + push.z * 0.014,
         );
     } else if !blocked {
-        vel.y -= GRAVITY;
+        vel.y -= store.gravity(key, GRAVITY);
     }
     // `followNearbyPlayer`: accelerate toward the nearest player within eight blocks.
     if let Some(target) = nearest_player(players, old_pos) {

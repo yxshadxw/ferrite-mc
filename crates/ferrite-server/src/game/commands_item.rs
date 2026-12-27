@@ -30,7 +30,7 @@ pub(super) fn block_pos(
     match ctx.argument(name) {
         Some(ArgumentValue::BlockPos(coords)) | Some(ArgumentValue::Vec3(coords)) => {
             let source = ctx.source();
-            let pos = coords.resolve(source.origin, source.yaw, source.pitch);
+            let pos = source.locate(coords);
             Ok([
                 pos[0].floor() as i32,
                 pos[1].floor() as i32,
@@ -314,7 +314,7 @@ fn host_place(ctx: &CommandContext<Source>, kind: &'static str) -> Result<i32, C
             WorldCoordinate::relative(0.0),
         ]),
     };
-    let at = coords.resolve(source.origin, source.yaw, source.pitch);
+    let at = source.locate(&coords);
     let base = [
         at[0].floor() as i32,
         at[1].floor() as i32,

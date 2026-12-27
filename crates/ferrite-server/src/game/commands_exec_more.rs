@@ -22,7 +22,7 @@ fn block_position(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], 
     match ctx.argument(name) {
         Some(ArgumentValue::BlockPos(coords)) => {
             let source = ctx.source();
-            let at = coords.resolve(source.origin, source.yaw, source.pitch);
+            let at = source.locate(coords);
             Ok([
                 at[0].floor() as i32,
                 at[1].floor() as i32,
@@ -662,7 +662,7 @@ fn write_bossbar(ctx: &CommandContext<Source>, max: bool, value: i32) -> Result<
     use super::commands_extras::PlayerPacket;
     use ferrite_protocol::packets::play::{BossBar, BossBarAction};
     let id = normalized(ctx.string("id").unwrap_or_default());
-    let (uuid, progress) = {
+    let (uuid, progress, viewers) = {
         let mut state = ctx.source().state.lock().unwrap();
         let bar = state
             .bossbars
@@ -674,12 +674,15 @@ fn write_bossbar(ctx: &CommandContext<Source>, max: bool, value: i32) -> Result<
             bar.value = value;
         }
         bar.progress = (bar.value as f32 / bar.max as f32).clamp(0.0, 1.0);
-        (bar.uuid, bar.progress)
+        (bar.uuid, bar.progress, bar.viewers())
     };
+    if viewers.is_empty() {
+        return Ok(());
+    }
     send(
         ctx.source(),
         super::commands::Action::Packets {
-            targets: Vec::new(),
+            targets: viewers,
             packet: PlayerPacket::BossBar(BossBar {
                 uuid,
                 action: BossBarAction::UpdateProgress(progress),

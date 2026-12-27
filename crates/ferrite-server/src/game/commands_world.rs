@@ -149,7 +149,7 @@ pub enum WorldCommand {
 }
 
 /// A source position and rotation, used to resolve `~` and `^` coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Origin {
     pub pos: [f64; 3],
     pub yaw: f32,
@@ -381,15 +381,19 @@ pub fn register(tree: &mut CommandDispatcher<Source>) {
 
 /// Runs a block command: at once when the source has an editor, or as an action.
 pub(super) fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, CommandError> {
-    if let Some(editor) = source.editor.as_ref().filter(|_| command.is_local()) {
+    let (dimension, command) = command.within(source.dimension);
+    let runs_here = |command: &WorldCommand| command.is_local() || command.dimensions().is_some();
+    if let Some(editor) = source.editor.as_ref().filter(|_| runs_here(&command)) {
         let origin = Origin {
             pos: source.origin,
             yaw: source.yaw,
             pitch: source.pitch,
         };
-        let (text, count) = editor
-            .blocks(source.dimension, origin, command)
-            .map_err(CommandError::failed)?;
+        let done = match command.dimensions() {
+            Some((from, to)) => editor.clone_between(from, to, &command),
+            None => editor.blocks(dimension, origin, command),
+        };
+        let (text, count) = done.map_err(CommandError::failed)?;
         super::commands::send(
             source,
             Action::Feedback(super::commands::Feedback::plain(text)),
@@ -401,10 +405,10 @@ pub(super) fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, Co
     let elsewhere = source
         .world
         .as_ref()
-        .is_some_and(|world| world.dimension() != source.dimension);
+        .is_some_and(|world| world.dimension() != dimension);
     let action = if elsewhere {
         Action::WorldIn {
-            dimension: source.dimension,
+            dimension,
             origin: Origin {
                 pos: source.origin,
                 yaw: source.yaw,
@@ -418,11 +422,45 @@ pub(super) fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, Co
     super::commands::send(source, action)
 }
 
-fn position(ctx: &CommandContext<Source>, name: &str) -> Result<Coordinates, CommandError> {
-    match ctx.argument(name) {
-        Some(ferrite_command::ArgumentValue::BlockPos(coords)) => Ok(*coords),
-        _ => Err(CommandError::failed(format!("missing {name}"))),
+/// `BlockPosArgument.getLoadedBlockPos` in `dimension`: the block the argument leads to, whose
+/// chunk must be there and which must lie inside the world.
+fn loaded_position(
+    ctx: &CommandContext<Source>,
+    name: &str,
+    dimension: super::Dimension,
+) -> Result<Coordinates, CommandError> {
+    let Some(ferrite_command::ArgumentValue::BlockPos(coords)) = ctx.argument(name) else {
+        return Err(CommandError::failed(format!("missing {name}")));
+    };
+    let source = ctx.source();
+    let [x, y, z] = source.locate(coords).map(|axis| axis.floor() as i32);
+    let world = if dimension == source.dimension {
+        source.block_world()
+    } else {
+        source.dimensions.as_ref().map(|all| all.source(dimension))
+    };
+    if let Some(world) = world
+        && !world.chunk_resident(x >> 4, z >> 4)
+    {
+        // A chunk that was only just force-loaded counts as loaded.
+        let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = (dimension.key().to_owned(), x >> 4, z >> 4);
+        if !state.more.forced.contains(&chunk) {
+            return Err(super::commands::failure("argument.pos.unloaded", vec![]));
+        }
     }
+    let edge = 30_000_000;
+    let heights = dimension.min_y()..dimension.min_y() + dimension.height();
+    if !heights.contains(&y) || !(-edge..edge).contains(&x) || !(-edge..edge).contains(&z) {
+        return Err(super::commands::failure("argument.pos.outofworld", vec![]));
+    }
+    Ok(Coordinates::World([x, y, z].map(|axis| {
+        ferrite_command::arguments::WorldCoordinate::absolute(axis.into())
+    })))
+}
+
+fn position(ctx: &CommandContext<Source>, name: &str) -> Result<Coordinates, CommandError> {
+    loaded_position(ctx, name, ctx.source().dimension)
 }
 
 fn block_argument(ctx: &CommandContext<Source>, name: &str) -> Result<u16, CommandError> {
@@ -664,15 +702,22 @@ fn clone_execute(
     _with_dimensions: bool,
 ) -> impl Fn(&CommandContext<Source>) -> Result<i32, CommandError> + Send + Sync + 'static {
     move |ctx| {
-        let begin = position(ctx, "begin")?;
-        let end = position(ctx, "end")?;
-        let destination = position(ctx, "destination")?;
+        let dimension = |name: &str| ctx.string(name).map(str::to_owned);
+        let home = ctx.source().dimension;
+        let named = |name: &str| {
+            ctx.string(name)
+                .and_then(super::Dimension::from_key)
+                .unwrap_or(home)
+        };
+        let (from, to) = (named("sourceDimension"), named("targetDimension"));
+        let begin = loaded_position(ctx, "begin", from)?;
+        let end = loaded_position(ctx, "end", from)?;
+        let destination = loaded_position(ctx, "destination", to)?;
         let filter = if mode == CloneMode::Filtered {
             Some(filter_argument(ctx)?)
         } else {
             None
         };
-        let dimension = |name: &str| ctx.string(name).map(str::to_owned);
         dispatch(
             ctx.source(),
             WorldCommand::Clone {
@@ -787,6 +832,40 @@ impl WorldCommand {
             | Self::Template { strict, .. } => *strict,
             Self::Clone { options, .. } => options.strict,
         }
+    }
+
+    /// The dimension the command changes and the command without naming it, when run in `home`.
+    /// A clone between two dimensions stays as it is.
+    fn within(mut self, home: super::Dimension) -> (super::Dimension, Self) {
+        if let Self::Clone { options, .. } = &mut self {
+            let named = |name: &Option<String>| match name {
+                Some(name) => super::Dimension::from_key(name),
+                None => Some(home),
+            };
+            let from = named(&options.source_dimension);
+            if from.is_some() && from == named(&options.target_dimension) {
+                options.source_dimension = None;
+                options.target_dimension = None;
+                return (from.unwrap_or(home), self);
+            }
+            // Both sides by name, so that nothing depends on `home` any more.
+            for side in [&mut options.source_dimension, &mut options.target_dimension] {
+                side.get_or_insert_with(|| home.key().to_owned());
+            }
+        }
+        (home, self)
+    }
+
+    /// The two dimensions of a clone between vanilla dimensions.
+    fn dimensions(&self) -> Option<(super::Dimension, super::Dimension)> {
+        let Self::Clone { options, .. } = self else {
+            return None;
+        };
+        let named = |name: &Option<String>| name.as_deref().and_then(super::Dimension::from_key);
+        Some((
+            named(&options.source_dimension)?,
+            named(&options.target_dimension)?,
+        ))
     }
 
     /// Whether the command stays in the dimension it runs in.
@@ -1053,33 +1132,7 @@ fn fix_template_edges<W: WorldBlocks + ?Sized>(
 }
 
 pub fn resolve(coords: &Coordinates, origin: &Origin) -> [i32; 3] {
-    let [x, y, z] = match *coords {
-        Coordinates::World([x, y, z]) => [
-            x.resolve(origin.pos[0]),
-            y.resolve(origin.pos[1]),
-            z.resolve(origin.pos[2]),
-        ],
-        Coordinates::Local { left, up, forwards } => {
-            let yaw = f64::from(origin.yaw).to_radians();
-            let pitch = f64::from(origin.pitch).to_radians();
-            let forward = [
-                -yaw.sin() * pitch.cos(),
-                -pitch.sin(),
-                yaw.cos() * pitch.cos(),
-            ];
-            let flat = (forward[0] * forward[0] + forward[2] * forward[2]).sqrt();
-            let (right_x, right_z) = if flat == 0.0 {
-                (1.0, 0.0)
-            } else {
-                (forward[2] / flat, -forward[0] / flat)
-            };
-            [
-                origin.pos[0] + forward[0] * forwards + right_x * left,
-                origin.pos[1] + forward[1] * forwards + up,
-                origin.pos[2] + forward[2] * forwards + right_z * left,
-            ]
-        }
-    };
+    let [x, y, z] = coords.resolve(origin.pos, origin.yaw, origin.pitch);
     [x.floor() as i32, y.floor() as i32, z.floor() as i32]
 }
 
@@ -1196,20 +1249,15 @@ fn set_block(
     let old = world
         .block(x, y, z)
         .ok_or_else(|| "That position is not loaded".to_string())?;
-    if mode == SetMode::Keep
-        && u16::try_from(old).is_ok_and(|state| !ferrite_data::block_props::get(state).replaceable)
-    {
-        return Err(format!(
-            "Could not set block to {} as it is currently {}",
-            block_name(u32::from(block)),
-            block_name(old)
-        ));
+    if mode == SetMode::Keep && !is_air(old) {
+        return Err("Could not set the block".into());
     }
     if nbt.is_some()
         && !ferrite_data::blocks::state(block).is_some_and(|(name, _)| carries_block_entity(name))
     {
         return Err("The target block is not a block entity".into());
     }
+    let entity = nbt.and_then(|_| world.block_entity_at(pos));
     if !world.set_block(x, y, z, u32::from(block)) {
         return Err("That position is not loaded".into());
     }
@@ -1217,8 +1265,14 @@ fn set_block(
     if old == u32::from(block) && nbt.is_none() && destroyed.is_none() {
         return Err("Could not set the block".into());
     }
-    if nbt.is_some() && !world.place_block_entity(pos, u32::from(block), nbt) {
-        return Err("The target block is not a block entity".into());
+    if nbt.is_some() {
+        if !world.place_block_entity(pos, u32::from(block), nbt) {
+            return Err("The target block is not a block entity".into());
+        }
+        // `BlockInput.place`: the same block with data that changes nothing is a failure.
+        if old == u32::from(block) && destroyed.is_none() && world.block_entity_at(pos) == entity {
+            return Err("Could not set the block".into());
+        }
     }
     Ok(Outcome {
         changes: vec![Change {
@@ -1333,12 +1387,6 @@ pub fn validate_clone(
     max_blocks: u128,
 ) -> Result<(), String> {
     let (min, max) = bounds(begin, end);
-    let area = volume(min, max);
-    if area > max_blocks {
-        return Err(format!(
-            "Too many blocks in the specified area (maximum {max_blocks}, but specified {area})"
-        ));
-    }
     let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
     let mut destination_max = [0; 3];
     for axis in 0..3 {
@@ -1351,6 +1399,12 @@ pub fn validate_clone(
         (0..3).all(|axis| min[axis] <= destination_max[axis] && destination[axis] <= max[axis]);
     if overlap && options.mover != CloneMove::Force {
         return Err("The source and destination areas cannot overlap".into());
+    }
+    let area = volume(min, max);
+    if area > max_blocks {
+        return Err(format!(
+            "Too many blocks in the specified area (maximum {max_blocks}, but specified {area})"
+        ));
     }
     Ok(())
 }
@@ -1523,10 +1577,10 @@ pub fn apply_clone_clear(
     read: &CloneRead,
     world: &dyn WorldBlocks,
     tracking: &Tracking,
-) -> Result<(), String> {
+) -> Result<Vec<Change>, String> {
     let changes = clone_clear_source(read, world)?;
     broadcast_changes(&changes, world, tracking);
-    Ok(())
+    Ok(changes)
 }
 
 fn clone(
@@ -1748,7 +1802,7 @@ mod tests {
             &world,
         )
         .unwrap_err();
-        assert!(error.contains("Could not set block"), "{error}");
+        assert_eq!(error, "Could not set the block");
         assert_eq!(world.get(1, 64, 2), u32::from(stone()));
         // ... but replaces air.
         execute(
@@ -2001,7 +2055,7 @@ mod tests {
             &WorldCommand::Clone {
                 begin: pos(0.0, 64.0, 0.0),
                 end: pos(200.0, 64.0, 200.0),
-                destination: pos(0.0, 64.0, 0.0),
+                destination: pos(1000.0, 64.0, 0.0),
                 mode: CloneMode::Replace,
                 options: CloneOptions::default(),
             },
@@ -2190,7 +2244,9 @@ mod tests {
         let tree = super::super::commands::dispatcher();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut operator = source(2, tx);
-        operator.world = Some(super::super::anvil::AnvilChunkSource::new_memory());
+        let world = super::super::anvil::AnvilChunkSource::new_memory();
+        assert!(world.ensure_chunk_loaded(0, 0, std::time::Duration::from_secs(10)));
+        operator.world = Some(world);
         assert_eq!(
             tree.execute("setblock 0 0 0 minecraft:stone", operator.clone())
                 .unwrap(),
@@ -2240,7 +2296,7 @@ mod tests {
         assert_eq!(options.mover, CloneMove::Move);
         assert!(options.filter.is_some());
         let WorldCommand::Clone { options, .. } = seen(
-            "clone from minecraft:overworld 0 64 0 1 64 1 to minecraft:overworld 4 64 4 strict masked force",
+            "clone from minecraft:overworld 0 64 0 1 64 1 to minecraft:the_nether 4 64 4 strict masked force",
         ) else {
             panic!("clone");
         };
@@ -2252,7 +2308,7 @@ mod tests {
         );
         assert_eq!(
             options.target_dimension.as_deref(),
-            Some("minecraft:overworld")
+            Some("minecraft:the_nether")
         );
         seen("clone 0 64 0 1 64 1 to minecraft:the_end 4 64 4");
         // fill: the filter follows `replace`, with a trailing mode.

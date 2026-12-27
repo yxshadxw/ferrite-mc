@@ -730,6 +730,19 @@ impl EntityStore {
         self.dense(key).map(|i| self.flags[i])
     }
 
+    /// `Entity.getGravity`: `default`, or nothing for an entity with `NoGravity`.
+    #[inline]
+    pub fn gravity(&self, key: EntityKey, default: f64) -> f64 {
+        if self
+            .flags(key)
+            .is_some_and(|flags| flags.has(Flags::NO_GRAVITY))
+        {
+            0.0
+        } else {
+            default
+        }
+    }
+
     #[inline]
     pub fn flags_at(&self, dense: usize) -> Flags {
         self.flags[dense]

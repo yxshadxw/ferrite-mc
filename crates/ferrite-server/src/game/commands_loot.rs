@@ -539,7 +539,7 @@ fn spawn_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandEr
     send(
         source,
         Action::DropItems {
-            pos: coords.resolve(source.origin, source.yaw, source.pitch),
+            pos: source.locate(coords),
             dimension: source.dimension,
             stacks: stacks.clone(),
         },

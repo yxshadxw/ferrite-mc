@@ -2984,9 +2984,7 @@ pub fn tick_effects(
     store: &mut EntityStore,
     key: EntityKey,
 ) -> Vec<crate::effect::MobEffectInstance> {
-    if !is_mob(store, key) {
-        return Vec::new();
-    }
+    let acts = is_mob(store, key);
     let Some(data) = store.data_mut(key) else {
         return Vec::new();
     };
@@ -2997,7 +2995,10 @@ pub fn tick_effects(
     if !ticks.expired.is_empty() {
         data.effects.show(&mut data.metadata);
     }
-    apply_effect_events(store, key, ticks.events);
+    // On an armour stand effects only run out.
+    if acts {
+        apply_effect_events(store, key, ticks.events);
+    }
     ticks.expired
 }
 

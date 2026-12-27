@@ -58,17 +58,32 @@ impl Coordinates {
                 z.resolve(origin[2]),
             ],
             Self::Local { left, up, forwards } => {
-                let (sin_yaw, cos_yaw) = f64::from(yaw).to_radians().sin_cos();
-                let (sin_pitch, cos_pitch) = f64::from(pitch).to_radians().sin_cos();
-                let forward = [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch];
-                let up_axis = [sin_yaw * sin_pitch, cos_pitch, -cos_yaw * sin_pitch];
-                let left_axis = [cos_yaw, 0.0, -sin_yaw];
+                let radians = std::f32::consts::PI / 180.0;
+                let (sin_yaw, cos_yaw) = table_sin_cos((yaw + 90.0) * radians);
+                let (sin_pitch, cos_pitch) = table_sin_cos(-pitch * radians);
+                let (sin_up, cos_up) = table_sin_cos((-pitch + 90.0) * radians);
+                let forward = [cos_yaw * cos_pitch, sin_pitch, sin_yaw * cos_pitch].map(f64::from);
+                let up_axis = [cos_yaw * cos_up, sin_up, sin_yaw * cos_up].map(f64::from);
+                let left_axis = [
+                    up_axis[1] * forward[2] - up_axis[2] * forward[1],
+                    up_axis[2] * forward[0] - up_axis[0] * forward[2],
+                    up_axis[0] * forward[1] - up_axis[1] * forward[0],
+                ];
                 [0, 1, 2].map(|i| {
                     origin[i] + left_axis[i] * left + up_axis[i] * up + forward[i] * forwards
                 })
             }
         }
     }
+}
+
+/// `Mth.sin` and `Mth.cos`: sines rounded to 65536 steps a turn and to `f32`. The rounding shows
+/// in the coordinates `/teleport` answers with.
+fn table_sin_cos(angle: f32) -> (f32, f32) {
+    const STEPS: f64 = 65536.0 / std::f64::consts::TAU;
+    let entry = |index: f64| ((index as i64 & 0xFFFF) as f64 / STEPS).sin() as f32;
+    let index = f64::from(angle) * STEPS;
+    (entry(index), entry(index + 16384.0))
 }
 
 /// Resolves a `rotation` pair against the source's yaw and pitch.
@@ -312,10 +327,19 @@ mod tests {
             up: 2.0,
             forwards: 3.0,
         };
-        assert_eq!(local.resolve([0.0; 3], 0.0, 0.0), [1.0, 2.0, 3.0]);
-        let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
-        assert!(close(local.resolve([0.0; 3], 90.0, 0.0), [-3.0, 2.0, -1.0]));
-        assert!(close(local.resolve([0.0; 3], 0.0, 90.0), [1.0, -3.0, -2.0]));
+        let close = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+        assert!(close(local.resolve([0.0; 3], 0.0, 0.0), [1.0, 2.0, 3.0]));
+        assert!(close(local.resolve([0.0; 3], 90.0, 0.0), [-3.0, 2.0, 1.0]));
+        assert!(close(local.resolve([0.0; 3], 0.0, 90.0), [1.0, -3.0, 2.0]));
+        // What a vanilla server answers to `tp @s ^ ^1 ^2` from 1.5 2 3.5.
+        let tilted = Coordinates::Local {
+            left: 0.0,
+            up: 1.0,
+            forwards: 2.0,
+        };
+        let at = tilted.resolve([1.5, 2.0, 3.5], -45.000004, -35.264473);
+        let shown = at.map(|axis| (axis * 1.0e6).round() / 1.0e6);
+        assert_eq!(shown, [2.246616, 3.971128, 4.246472]);
 
         let rotation = [
             WorldCoordinate::relative(90.0),

@@ -11,7 +11,7 @@ pub fn mix_stafford13(mut z: u64) -> u64 {
 }
 
 /// Vanilla's `XoroshiroRandomSource` (`Xoroshiro128++`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XoroshiroRandom {
     lo: u64,
     hi: u64,
@@ -44,6 +44,24 @@ impl XoroshiroRandom {
         let lo = u64::from_be_bytes(digest[0..8].try_into().unwrap());
         let hi = u64::from_be_bytes(digest[8..16].try_into().unwrap());
         Self::from_128bit(lo, hi)
+    }
+
+    /// The generator of a named random sequence (vanilla `RandomSequence.createSequence`): the
+    /// unmixed 128-bit form of `seed`, combined with the hash of `name` when there is one.
+    pub fn from_sequence(seed: u64, name: Option<&str>) -> Self {
+        let mut lo = seed ^ 0x6a09_e667_f3bc_c909;
+        let mut hi = lo.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        if let Some(name) = name {
+            let digest = Md5::digest(name.as_bytes());
+            lo ^= u64::from_be_bytes(digest[0..8].try_into().unwrap());
+            hi ^= u64::from_be_bytes(digest[8..16].try_into().unwrap());
+        }
+        Self::from_128bit(mix_stafford13(lo), mix_stafford13(hi))
+    }
+
+    /// The state to save; [`Self::from_128bit`] restores it.
+    pub fn state(&self) -> (u64, u64) {
+        (self.lo, self.hi)
     }
 
     #[inline]
