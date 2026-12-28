@@ -1,0 +1,498 @@
+//! Each input file owns a private output tree and a report. Rename commits a checkpoint.
+//! Only a complete, collision-free assembly is exposed at the requested destination.
+use super::{fixes::Issues, *};
+use crate::{RegionCompression, RegionFile};
+use ferrite_nbt::{List, binary::Compression};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+};
+
+const REPORT: &str = "ferrite-upgrade.jsonl";
+fn err(s: impl Into<String>) -> io::Error {
+    io::Error::other(s.into())
+}
+fn walk(root: &Path, f: &mut impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            walk(&path, f)?;
+        } else if ty.is_file() {
+            f(&path)?;
+        } else {
+            return Err(err(format!("symlink or special file: {}", path.display())));
+        }
+    }
+    Ok(())
+}
+fn key(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
+}
+fn fingerprint(root: &Path) -> io::Result<String> {
+    // Bind every file to its relative path. XOR avoids retaining a sorted list in memory.
+    let mut total = [0u8; 32];
+    let mut buf = vec![0; 65536];
+    walk(root, &mut |path| {
+        let mut hash = Sha256::new();
+        hash.update(key(path.strip_prefix(root).unwrap()));
+        let mut file = File::open(path)?;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        for (dst, b) in total.iter_mut().zip(hash.finalize()) {
+            *dst ^= b;
+        }
+        Ok(())
+    })?;
+    Ok(format!("{:x}", Sha256::digest(total)))
+}
+fn check_empty(output: &Path) -> io::Result<()> {
+    if output.is_symlink()
+        || output.try_exists()? && fs::read_dir(output)?.next().transpose()?.is_some()
+    {
+        return Err(err("destination must be empty"));
+    }
+    Ok(())
+}
+fn prepare(source: &Path, output: &Path) -> io::Result<PathBuf> {
+    check_empty(output)?;
+    let name = output
+        .file_name()
+        .ok_or_else(|| err("missing destination name"))?;
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Require an existing parent to resolve aliases before writing anything.
+    let output = parent.canonicalize()?.join(name);
+    if output.starts_with(source) || source.starts_with(&output) {
+        return Err(err("source and destination overlap"));
+    }
+    Ok(output)
+}
+
+pub(crate) fn run(args: &[String]) -> io::Result<()> {
+    if !(args.len() == 2 || args.len() == 3 && args[2] == "--resume") {
+        return Err(err(
+            "usage: ferrite-server convert upgrade <world> <new-folder> [--resume]",
+        ));
+    }
+    let source = Path::new(&args[0]).canonicalize()?;
+    let output = prepare(&source, Path::new(&args[1]))?;
+    let stage = output.with_file_name(format!(".{}.upgrade", key(&output)));
+    if source.starts_with(&stage) || stage.is_symlink() {
+        return Err(err("unsafe staging path"));
+    }
+    let hash = fingerprint(&source)?;
+    let (_, root) = read_dat(&source.join("level.dat"))?;
+    let Some(Tag::Compound(d)) = root.get("Data") else {
+        return Err(err("missing level Data"));
+    };
+    let Some(&Tag::Int(version @ 1519..=DATA_VERSION)) = d.get("DataVersion") else {
+        return Err(err("expected Java 1.13 to 26.3 level.dat"));
+    };
+    let identity = format!("Ferrite-5023-v1 {} {hash}", key(&source));
+    let marker = stage.join("source");
+    if args.len() == 3 {
+        walk(&stage, &mut |_| Ok(()))?;
+        if fs::read_to_string(&marker)? != identity {
+            return Err(err("resume source changed"));
+        }
+    } else {
+        fs::create_dir(&stage).map_err(|e| {
+            err(format!(
+                "creating {}: {e}; use --resume for an interrupted conversion",
+                stage.display()
+            ))
+        })?;
+        fs::write(&marker, identity)?;
+    }
+    let lock = File::open(&marker)?;
+    lock.try_lock()
+        .map_err(|_| err("conversion already active"))?;
+    let job = Job {
+        source,
+        stage,
+        version,
+    };
+    job.process()?;
+    let ready = job.assemble(&hash)?;
+    if fingerprint(&job.source)? != hash {
+        return Err(err("source changed during conversion"));
+    }
+    check_empty(&output)?;
+    if output.try_exists()? {
+        fs::remove_dir(&output)?;
+    }
+    fs::rename(ready, &output)?;
+    drop(lock);
+    fs::remove_dir_all(&job.stage)?;
+    println!(
+        "Source fingerprint before and after: {hash}\nReport: {}",
+        output.join(REPORT).display()
+    );
+    Ok(())
+}
+
+struct Job {
+    source: PathBuf,
+    stage: PathBuf,
+    version: i32,
+}
+impl Job {
+    fn process(&self) -> io::Result<()> {
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut queues = Vec::new();
+            for _ in 0..thread::available_parallelism()?.get().min(4) {
+                let (tx, rx) = mpsc::sync_channel::<PathBuf>(2);
+                queues.push(tx);
+                workers.push(scope.spawn(move || -> io::Result<()> {
+                    for path in rx {
+                        self.file(&path)
+                            .map_err(|e| err(format!("{}: {e}", path.display())))?;
+                    }
+                    Ok(())
+                }));
+            }
+            let mut i = 0;
+            let result = walk(&self.source, &mut |p| {
+                let path = p.strip_prefix(&self.source).unwrap();
+                queues[i]
+                    .send(path.into())
+                    .map_err(|_| err("conversion worker stopped"))?;
+                i = (i + 1) % queues.len();
+                Ok(())
+            });
+            drop(queues);
+            for worker in workers {
+                worker
+                    .join()
+                    .map_err(|_| err("conversion worker panicked"))??;
+            }
+            result
+        })
+    }
+    fn file(&self, path: &Path) -> io::Result<()> {
+        let id = key(path);
+        let checkpoint = self.stage.join(&id);
+        if checkpoint.is_dir() {
+            return Ok(());
+        }
+        let tmp = self.stage.join(format!("{id}.tmp"));
+        if tmp.try_exists()? {
+            fs::remove_dir_all(&tmp)?;
+        }
+        fs::create_dir(&tmp)?;
+        let dir = tmp.join("tree");
+        let source = self.source.join(path);
+        let rel = metadata::destination(path);
+        let dest = dir.join(&rel);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        let mut report = File::create_new(tmp.join("report"))?;
+        let mut issues = Issues::default();
+        let name = rel.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let folder = rel
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if let Some((rx, rz)) = crate::convert::parse_mca_coords(name)
+            && matches!(folder, "region" | "entities" | "poi")
+            && rel.starts_with("dimensions")
+        {
+            self.region(&mut report, path, &dest, rx, rz)?;
+        } else if path == Path::new("level.dat") {
+            let (name, mut root) = read_dat(&source)?;
+            let Some(Tag::Compound(d)) = root.get_mut("Data") else {
+                return Err(err("invalid Data"));
+            };
+            fixes::record(d, self.version, &mut issues)?;
+            for (out, data) in metadata::level(d, self.version, &mut issues) {
+                let saved = [
+                    ("DataVersion".into(), DATA_VERSION.into()),
+                    ("data".into(), data.into()),
+                ]
+                .into_iter()
+                .collect();
+                write_dat(&dir.join(out), "", saved)?;
+            }
+            write_dat(&dest, &name, root)?;
+        } else if name.ends_with(".dat")
+            && (rel.starts_with("players/data")
+                || rel.starts_with("data/minecraft")
+                || rel.starts_with("dimensions") && folder == "minecraft")
+        {
+            let (root_name, mut root) = read_dat(&source)?;
+            let v = fixes::record(&mut root, self.version, &mut issues)?;
+            if v < DATA_VERSION
+                && let Some(Tag::Compound(data)) = root.get_mut("data")
+            {
+                metadata::saved(name, data);
+            }
+            write_dat(&dest, &root_name, root)?;
+        } else if path != Path::new("session.lock")
+            && !(name.ends_with(".mcc") && matches!(folder, "region" | "entities" | "poi"))
+        {
+            fs::copy(source, &dest)?;
+            issues.add("copied opaque file", name);
+        }
+        log(&mut report, path, None, issues)?;
+        drop(report);
+        fs::rename(tmp, checkpoint)
+    }
+    fn region(
+        &self,
+        report: &mut File,
+        path: &Path,
+        dest: &Path,
+        rx: i32,
+        rz: i32,
+    ) -> io::Result<()> {
+        if rx.checked_mul(32).is_none() || rz.checked_mul(32).is_none() {
+            return Err(err("region outside coordinate range"));
+        }
+        let src = self.source.join(path);
+        let region = RegionFile::offline(&src, rx, rz);
+        let output = RegionFile::offline(dest, rx, rz);
+        let parent = dest.parent().unwrap();
+        let terrain = parent.ends_with("region");
+        let overworld = parent.parent().unwrap().ends_with(metadata::OVERWORLD);
+        let entity_path = parent
+            .parent()
+            .unwrap()
+            .join("entities")
+            .join(dest.file_name().unwrap());
+        let entities = RegionFile::offline(&entity_path, rx, rz);
+        if fs::metadata(&src)?.len() < 8192 {
+            let mut issues = Issues::default();
+            issues.add("corrupt region", "short header");
+            return log(report, path, None, issues);
+        }
+        for (x, z) in region.present_chunks().map_err(io::Error::other)? {
+            let mut issues = Issues::default();
+            let mut decode = || -> io::Result<(String, Compound)> {
+                let raw = region
+                    .read_chunk(x, z)
+                    .map_err(io::Error::other)?
+                    .ok_or_else(|| err("missing payload"))?;
+                let (name, Tag::Compound(mut c)) =
+                    binary::read_named(&raw).map_err(io::Error::other)?
+                else {
+                    return Err(err("non-compound chunk"));
+                };
+                let v = fixes::record(&mut c, self.version, &mut issues)?;
+                if terrain {
+                    terrain::upgrade(&mut c, v, overworld, &mut issues)?;
+                    if c.get("xPos") != Some(&Tag::Int(x)) || c.get("zPos") != Some(&Tag::Int(z)) {
+                        return Err(err("chunk coordinate mismatch"));
+                    }
+                }
+                Ok((name, c))
+            };
+            match decode() {
+                Ok((name, mut c)) => {
+                    if terrain
+                        && let Some(Tag::List(List::Compound(items))) = c.get("Entities")
+                        && !items.is_empty()
+                    {
+                        fs::create_dir_all(entity_path.parent().unwrap())?;
+                        let data = [
+                            ("Entities".into(), c.shift_remove("Entities").unwrap()),
+                            ("DataVersion".into(), DATA_VERSION.into()),
+                            ("Position".into(), Tag::IntArray(vec![x, z])),
+                        ]
+                        .into_iter()
+                        .collect();
+                        write_chunk(&entities, x, z, "", data)?;
+                    }
+                    write_chunk(&output, x, z, &name, c)?;
+                }
+                Err(e) => issues.add("corrupt chunk", &e.to_string()),
+            }
+            log(report, path, Some([x, z]), issues)?;
+        }
+        Ok(())
+    }
+    fn assemble(&self, hash: &str) -> io::Result<PathBuf> {
+        let ready = self.stage.join("ready");
+        if ready.try_exists()? {
+            fs::remove_dir_all(&ready)?;
+        }
+        fs::create_dir(&ready)?;
+        let mut report = File::create_new(ready.join(REPORT))?;
+        writeln!(
+            report,
+            "{}",
+            serde_json::json!({"source_fingerprint":hash,"from":self.version,"to":DATA_VERSION})
+        )?;
+        walk(&self.source, &mut |path| {
+            let checkpoint = self
+                .stage
+                .join(key(path.strip_prefix(&self.source).unwrap()));
+            io::copy(&mut File::open(checkpoint.join("report"))?, &mut report)?;
+            let tree = checkpoint.join("tree");
+            walk(&tree, &mut |p| {
+                let out = ready.join(p.strip_prefix(&tree).unwrap());
+                fs::create_dir_all(out.parent().unwrap())?;
+                fs::hard_link(p, &out)
+                    .map_err(|e| err(format!("assembling {}: {e}", out.display())))
+            })
+        })?;
+        Ok(ready)
+    }
+}
+fn log(out: &mut File, path: &Path, chunk: Option<[i32; 2]>, issues: Issues) -> io::Result<()> {
+    for ((kind, detail), count) in issues.0 {
+        writeln!(
+            out,
+            "{}",
+            serde_json::json!({"file":path.to_string_lossy(),"chunk":chunk,"kind":kind,"detail":detail,"count":count})
+        )?;
+    }
+    Ok(())
+}
+fn read_dat(path: &Path) -> io::Result<(String, Compound)> {
+    if fs::metadata(path)?.len() > 64 << 20 {
+        return Err(err("oversize .dat"));
+    }
+    let (name, Tag::Compound(root)) =
+        binary::read_compressed(&fs::read(path)?, Compression::Gzip).map_err(io::Error::other)?
+    else {
+        return Err(err("non-compound .dat"));
+    };
+    Ok((name, root))
+}
+fn write_dat(path: &Path, name: &str, root: Compound) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(
+        path,
+        binary::write_compressed(name, &Tag::Compound(root), Compression::Gzip)
+            .map_err(io::Error::other)?,
+    )
+}
+fn write_chunk(file: &RegionFile, x: i32, z: i32, name: &str, c: Compound) -> io::Result<()> {
+    let bytes = binary::write_named(name, &Tag::Compound(c)).map_err(io::Error::other)?;
+    file.write_chunk(x, z, &bytes, RegionCompression::Zlib)
+        .map_err(io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upgrade::check_world;
+    fn setup() -> (tempfile::TempDir, Vec<String>) {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("source");
+        let out = temp.path().join("dest");
+        let Tag::Compound(level) =
+            ferrite_nbt::snbt::parse("{Data:{DataVersion:2860,SpawnX:1,SpawnY:2,SpawnZ:3}}")
+                .unwrap()
+        else {
+            panic!()
+        };
+        write_dat(&src.join("level.dat"), "", level).unwrap();
+        (
+            temp,
+            vec![src.display().to_string(), out.display().to_string()],
+        )
+    }
+    #[test]
+    fn source_safety() {
+        let (_temp, mut args) = setup();
+        let src = PathBuf::from(&args[0]);
+        let hash = fingerprint(&src).unwrap();
+        let dest = PathBuf::from(&args[1]);
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep"), "sentinel").unwrap();
+        assert!(run(&args).is_err());
+        assert_eq!(fs::read(dest.join("keep")).unwrap(), b"sentinel");
+        args[1] = src.join("nested").display().to_string();
+        assert!(run(&args).is_err());
+        assert!(!src.join("nested").exists());
+        assert_eq!(hash, fingerprint(&src).unwrap());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn rejects_aliases() {
+        let (temp, args) = setup();
+        let link = temp.path().join("alias");
+        std::os::unix::fs::symlink(&args[0], &link).unwrap();
+        assert!(prepare(Path::new(&args[0]), &link.join("out")).is_err());
+        std::os::unix::fs::symlink(&args[0], link.join("cycle")).unwrap();
+        assert!(run(&args).is_err());
+    }
+    #[test]
+    fn resume_verified_checkpoint() {
+        let (_temp, mut args) = setup();
+        let source = PathBuf::from(&args[0]);
+        let out = Path::new(&args[1]);
+        let stage = out.with_file_name(format!(".{}.upgrade", key(out)));
+        fs::create_dir(&stage).unwrap();
+        fs::write(
+            stage.join("source"),
+            format!(
+                "Ferrite-5023-v1 {} {}",
+                key(&source),
+                fingerprint(&source).unwrap()
+            ),
+        )
+        .unwrap();
+        let job = Job {
+            source,
+            stage,
+            version: 2860,
+        };
+        job.file(Path::new("level.dat")).unwrap();
+        args.push("--resume".into());
+        let extra = job.source.join("changed");
+        fs::write(&extra, b"new").unwrap();
+        assert!(run(&args).is_err());
+        fs::remove_file(extra).unwrap();
+        run(&args).unwrap();
+        check_world(Path::new(&args[1])).unwrap();
+    }
+    #[test]
+    fn damaged_neighbor_and_modded_stack() {
+        let (_temp, args) = setup();
+        let src = Path::new(&args[0]);
+        let dest = Path::new(&args[1]);
+        fs::create_dir(src.join("region")).unwrap();
+        let region = RegionFile::offline(&src.join("region/r.0.0.mca"), 0, 0);
+        region
+            .write_chunk(0, 0, b"broken", RegionCompression::Zlib)
+            .unwrap();
+        let Tag::Compound(c)=ferrite_nbt::snbt::parse(r#"{DataVersion:2860,xPos:1,zPos:0,Status:full,sections:[],block_entities:[{id:"minecraft:chest",Items:[{id:"mod:wrench",Count:1b},{id:"mod:wrench",Count:2b}]}]}"#).unwrap() else {panic!()};
+        write_chunk(&region, 1, 0, "", c).unwrap();
+        let before = fingerprint(src).unwrap();
+        run(&args).unwrap();
+        assert_eq!(before, fingerprint(src).unwrap());
+        let report = fs::read_to_string(dest.join(REPORT)).unwrap();
+        assert!(
+            report.contains("corrupt chunk")
+                && report.contains("mod:wrench")
+                && report.contains("\"count\":2")
+        );
+        let converted = RegionFile::offline(
+            &dest.join(metadata::OVERWORLD).join("region/r.0.0.mca"),
+            0,
+            0,
+        );
+        let raw = converted.read_chunk(1, 0).unwrap().unwrap();
+        let (_, Tag::Compound(root)) = binary::read_named(&raw).unwrap() else {
+            panic!()
+        };
+        assert_eq!(root["DataVersion"], Tag::Int(DATA_VERSION));
+        assert!(raw.windows(10).any(|s| s == b"mod:wrench"));
+    }
+}

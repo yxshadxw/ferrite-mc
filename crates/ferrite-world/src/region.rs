@@ -115,6 +115,16 @@ pub struct RegionFile {
     lock: Arc<Mutex<RegionInner>>,
 }
 impl RegionFile {
+    /// The offline converter owns each path exclusively. Avoid registering an unbounded
+    /// number of paths in the live server cache during a streaming traversal.
+    pub(crate) fn offline(path: &Path, rx: i32, rz: i32) -> Self {
+        Self {
+            path: path.to_owned(),
+            rx,
+            rz,
+            lock: Arc::new(Mutex::new(RegionInner::default())),
+        }
+    }
     pub fn open(path: impl AsRef<Path>, rx: i32, rz: i32) -> Result<Self, RegionError> {
         let path = path.as_ref();
         let parent = path.parent().unwrap_or(Path::new("."));

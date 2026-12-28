@@ -4,8 +4,10 @@ use std::{fs, io, path::Path};
 use crate::DATA_VERSION;
 use ferrite_nbt::{Compound, Tag, binary};
 mod fixes;
+mod job;
 mod metadata;
 mod terrain;
+pub(crate) use job::run;
 
 /// Run before any startup write (including configured difficulty).
 pub fn check_world(world: &Path) -> io::Result<()> {
