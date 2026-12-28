@@ -6,6 +6,9 @@
 //! the blocks to place; the caller applies them through the normal block-change path so
 //! every tracking client receives the update.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
 use super::{Dimension, anvil::AnvilChunkSource, world_border::WorldBorderState};
 
 pub const MIN_WIDTH: i32 = 2;
@@ -326,6 +329,76 @@ pub fn find_portal(
         }
     }
     best
+}
+
+/// Portals players have used, by world. Vanilla finds portals in unloaded chunks through its
+/// point-of-interest index; here these are the ones whose chunks a search waits for.
+static KNOWN: Mutex<Vec<(usize, [i32; 3])>> = Mutex::new(Vec::new());
+
+fn known_path(root: &Path) -> PathBuf {
+    root.join("data").join("ferrite_portals.json")
+}
+
+fn known() -> MutexGuard<'static, Vec<(usize, [i32; 3])>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records that a portal stands at `pos`, once per portal: blocks next to a recorded one
+/// belong to the same frame.
+pub fn remember(source: &AnvilChunkSource, pos: [i32; 3]) {
+    let world = std::ptr::from_ref(source) as usize;
+    let near = |other: [i32; 3]| (0..3).all(|i| (other[i] - pos[i]).abs() < 3);
+    let mut known = known();
+    if !known.iter().any(|&(of, at)| of == world && near(at)) {
+        known.push((world, pos));
+    }
+}
+
+/// The chunks of recorded portals within `radius` of `center` that still have to load before
+/// [`find_portal`] can see them. Records whose portal is gone are dropped.
+pub fn unloaded_known(source: &AnvilChunkSource, center: [i32; 3], radius: i32) -> Vec<(i32, i32)> {
+    let world = std::ptr::from_ref(source) as usize;
+    let mut unloaded = Vec::new();
+    known().retain(|&(of, [x, y, z])| {
+        if of != world || (x - center[0]).abs() > radius || (z - center[2]).abs() > radius {
+            return true;
+        }
+        match source.with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |_| ()) {
+            Some(()) => PortalWorld::block(source, x, y, z).is_some_and(is_portal),
+            None => {
+                unloaded.push((x.div_euclid(16), z.div_euclid(16)));
+                true
+            }
+        }
+    });
+    unloaded
+}
+
+/// Reads the portals recorded for the dimension stored at `root`, which `source` serves.
+pub fn load_known(root: &Path, source: &AnvilChunkSource) {
+    let Ok(bytes) = std::fs::read(known_path(root)) else {
+        return;
+    };
+    match serde_json::from_slice::<Vec<[i32; 3]>>(&bytes) {
+        Ok(portals) => portals.into_iter().for_each(|at| remember(source, at)),
+        Err(error) => tracing::warn!(%error, "ignoring corrupt portal records"),
+    }
+}
+
+pub fn save_known(root: &Path, source: &AnvilChunkSource) -> std::io::Result<()> {
+    let world = std::ptr::from_ref(source) as usize;
+    let portals: Vec<[i32; 3]> = (known().iter())
+        .filter(|(of, _)| *of == world)
+        .map(|&(_, at)| at)
+        .collect();
+    if portals.is_empty() {
+        return Ok(());
+    }
+    let path = known_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec(&portals)?)
 }
 
 /// How far `PortalForcer.createPortal` looks around the exit for room.
@@ -870,5 +943,20 @@ mod tests {
                 assert!(distinct.contains(&[x, z]), "({x}, {z})");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_used_portal_is_waited_for_and_forgotten_once_gone() {
+        let source = AnvilChunkSource::new_memory_dimension(None, Dimension::End);
+        let at = [200, 64, 200];
+        remember(&source, at);
+        remember(&source, [201, 65, 200]);
+        assert_eq!(unloaded_known(&source, [190, 64, 190], 16), [(12, 12)]);
+        assert!(unloaded_known(&source, [0, 64, 0], 16).is_empty());
+        load_chunk(&source, 12, 12).await;
+        // Loaded and no portal there: the record goes.
+        assert!(unloaded_known(&source, [190, 64, 190], 16).is_empty());
+        let world = std::ptr::from_ref(source.as_ref()) as usize;
+        assert!(known().iter().all(|&(of, _)| of != world));
     }
 }

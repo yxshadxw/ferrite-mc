@@ -171,6 +171,9 @@ pub(super) async fn persist_shutdown(
                 let ticks = (shutdown.regions.iter())
                     .flat_map(|region| region.saved_ticks())
                     .collect();
+                if let Err(error) = super::portal::save_known(&root, source) {
+                    errors.push(format!("failed to save portals of {world:?}: {error:#}"));
+                }
                 if let Err(error) = super::saved_ticks::save(&root, source, ticks) {
                     errors.push(format!(
                         "failed to save scheduled ticks of {world:?} during shutdown: {error:#}"

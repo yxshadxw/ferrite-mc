@@ -3105,6 +3105,7 @@ async fn run(
             continue;
         };
         saved_ticks::load(&root, dimensions.source(dimension));
+        portal::load_known(&root, dimensions.source(dimension));
         for raid in raid::load_raids(&root) {
             if raid.dimension != dimension {
                 continue;

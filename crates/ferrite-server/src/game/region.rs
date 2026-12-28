@@ -7119,12 +7119,24 @@ impl Player {
                     super::portal::SEARCH_RADIUS
                 };
                 let axis = left.map_or(super::portal::Axis::X, |portal| portal.axis);
+                let unloaded =
+                    super::portal::unloaded_known(target_source.as_ref(), origin, radius);
+                if !unloaded.is_empty() {
+                    for (x, z) in unloaded {
+                        target_source.prefetch(x, z, self.biome);
+                    }
+                    return;
+                }
+                if let (Some(source), Some(left)) = (self.source.as_ref(), left) {
+                    super::portal::remember(source, left.min);
+                }
                 super::portal::find_portal(target_source.as_ref(), origin, radius, &border)
                     .or_else(|| {
                         super::portal::create_portal(target_source.as_ref(), origin, axis, &border)
                     })
                     .and_then(|block| super::portal::rectangle(target_source.as_ref(), block))
                     .map(|exit| {
+                        super::portal::remember(target_source.as_ref(), exit.min);
                         if exit.axis != axis {
                             yaw += 90.0;
                         }
