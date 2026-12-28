@@ -114,7 +114,7 @@ public final class FerriteHostApi implements HostApi {
                 .version(context.server().version())
                 .minecraftVersion(context.apiVersion())
                 .maxPlayers(context.server().maxPlayers())
-                .mainThread(new HostMainThread());
+                .mainThread(new dev.ferrite.api.internal.HostedMainThread());
         worlds.forEach(builder::world);
         FerriteRuntime created = builder.build();
         FerriteApi.install(created);
@@ -1099,33 +1099,6 @@ public final class FerriteHostApi implements HostApi {
                 }
                 throw new IllegalStateException(op + " failed: " + errorText);
             }
-        }
-    }
-
-    private static final class HostMainThread implements FerriteMainThread {
-        @Override
-        public boolean isPrimaryThread() {
-            return true;
-        }
-
-        @Override
-        public <T> Future<T> submit(Callable<T> task) {
-            try {
-                return CompletableFuture.completedFuture(task.call());
-            } catch (Exception error) {
-                CompletableFuture<T> failed = new CompletableFuture<>();
-                failed.completeExceptionally(error);
-                return failed;
-            }
-        }
-
-        @Override
-        public void execute(Runnable task) {
-            task.run();
-        }
-
-        @Override
-        public void shutdown() {
         }
     }
 

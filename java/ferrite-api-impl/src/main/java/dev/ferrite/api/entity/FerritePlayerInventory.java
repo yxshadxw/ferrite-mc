@@ -54,7 +54,7 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     /** Replace inventory state from an immutable host snapshot (main thread only). */
     public void applySnapshot(PlayerInventorySnapshot snapshot) {
-        applySnapshotInternal(snapshot, "applySnapshot");
+        applySnapshotInternal(snapshot);
         publishSnapshot();
     }
 
@@ -63,12 +63,11 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
      * Used for the initial join snapshot and host-side refreshes.
      */
     public void applyHostSnapshot(PlayerInventorySnapshot snapshot) {
-        applySnapshotInternal(snapshot, "applyHostSnapshot");
+        applySnapshotInternal(snapshot);
     }
 
-    private void applySnapshotInternal(PlayerInventorySnapshot snapshot, String operation) {
+    private void applySnapshotInternal(PlayerInventorySnapshot snapshot) {
         Objects.requireNonNull(snapshot, "snapshot");
-        requirePrimaryThread(operation);
         ItemStack[] incoming = snapshot.contents();
         System.arraycopy(incoming, 0, contents, 0, contents.length);
         this.heldSlot = snapshot.heldSlot();
@@ -98,7 +97,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
     @Override
     public void setItem(int index, ItemStack item) {
         checkIndex(index);
-        requirePrimaryThread("setItem");
         contents[index] = copyOrNull(item);
         publishSnapshot();
     }
@@ -114,7 +112,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
             throw new IllegalArgumentException(
                     "A player inventory has " + contents.length + " slots, got " + items.length);
         }
-        requirePrimaryThread("setContents");
         Arrays.fill(contents, null);
         if (items != null) {
             for (int index = 0; index < items.length; index++) {
@@ -135,7 +132,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
             throw new IllegalArgumentException(
                     "A player inventory has " + MAIN_SLOTS + " storage slots, got " + items.length);
         }
-        requirePrimaryThread("setStorageContents");
         Arrays.fill(contents, 0, MAIN_SLOTS, null);
         if (items != null) {
             for (int index = 0; index < items.length; index++) {
@@ -153,7 +149,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
                 throw new IllegalArgumentException("Item cannot be null");
             }
         }
-        requirePrimaryThread("addItem");
         HashMap<Integer, ItemStack> leftover = new HashMap<>();
         boolean modified = false;
 
@@ -204,23 +199,22 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public HashMap<Integer, ItemStack> removeItem(ItemStack... items) {
-        return removeMatching(MAIN_SLOTS, "removeItem", items);
+        return removeMatching(MAIN_SLOTS, items);
     }
 
     @Override
     public HashMap<Integer, ItemStack> removeItemAnySlot(ItemStack... items) {
-        return removeMatching(contents.length, "removeItemAnySlot", items);
+        return removeMatching(contents.length, items);
     }
 
     private HashMap<Integer, ItemStack> removeMatching(
-            int slotLimit, String operation, ItemStack... items) {
+            int slotLimit, ItemStack... items) {
         Objects.requireNonNull(items, "items");
         for (ItemStack item : items) {
             if (item == null) {
                 throw new IllegalArgumentException("Item cannot be null");
             }
         }
-        requirePrimaryThread(operation);
         HashMap<Integer, ItemStack> leftover = new HashMap<>();
         boolean modified = false;
 
@@ -259,7 +253,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void clear() {
-        requirePrimaryThread("clear");
         Arrays.fill(contents, null);
         publishSnapshot();
     }
@@ -267,7 +260,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
     @Override
     public void clear(int index) {
         checkIndex(index);
-        requirePrimaryThread("clear");
         contents[index] = null;
         publishSnapshot();
     }
@@ -402,7 +394,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
         if (material == null) {
             throw new IllegalArgumentException("Material cannot be null");
         }
-        requirePrimaryThread("remove");
         boolean modified = false;
         for (int slot = 0; slot < contents.length; slot++) {
             if (contents[slot] != null && contents[slot].getType() == material) {
@@ -417,7 +408,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void remove(ItemStack item) {
-        requirePrimaryThread("remove");
         if (item == null) {
             return;
         }
@@ -469,7 +459,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void setItemInMainHand(ItemStack item) {
-        requirePrimaryThread("setItemInMainHand");
         contents[heldSlot] = copyOrNull(item);
         publishSnapshot();
     }
@@ -481,7 +470,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void setItemInOffHand(ItemStack item) {
-        requirePrimaryThread("setItemInOffHand");
         contents[OFF_HAND] = copyOrNull(item);
         publishSnapshot();
     }
@@ -508,7 +496,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
         if (slot < 0 || slot > 8) {
             throw new IllegalArgumentException("held slot must be between 0 and 8, was " + slot);
         }
-        requirePrimaryThread("setHeldItemSlot");
         this.heldSlot = slot;
         publishSnapshot();
     }
@@ -528,7 +515,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
         if (items != null && items.length > 4) {
             throw new IllegalArgumentException("Armor contents has 4 slots, got " + items.length);
         }
-        requirePrimaryThread("setArmorContents");
         Arrays.fill(contents, ARMOR_START, ARMOR_START + 4, null);
         if (items != null) {
             for (int index = 0; index < items.length; index++) {
@@ -548,7 +534,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
         if (items != null && items.length > 1) {
             throw new IllegalArgumentException("Extra contents has 1 slot, got " + items.length);
         }
-        requirePrimaryThread("setExtraContents");
         contents[OFF_HAND] = items == null || items.length == 0 ? null : copyOrNull(items[0]);
         publishSnapshot();
     }
@@ -560,7 +545,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void setHelmet(ItemStack item) {
-        requirePrimaryThread("setHelmet");
         contents[ARMOR_START + 3] = copyOrNull(item);
         publishSnapshot();
     }
@@ -572,7 +556,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void setChestplate(ItemStack item) {
-        requirePrimaryThread("setChestplate");
         contents[ARMOR_START + 2] = copyOrNull(item);
         publishSnapshot();
     }
@@ -584,7 +567,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void setLeggings(ItemStack item) {
-        requirePrimaryThread("setLeggings");
         contents[ARMOR_START + 1] = copyOrNull(item);
         publishSnapshot();
     }
@@ -596,7 +578,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
 
     @Override
     public void setBoots(ItemStack item) {
-        requirePrimaryThread("setBoots");
         contents[ARMOR_START] = copyOrNull(item);
         publishSnapshot();
     }
@@ -692,17 +673,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
         if (index < 0 || index >= contents.length) {
             throw new ArrayIndexOutOfBoundsException(
                     "slot " + index + " is outside 0.." + (contents.length - 1));
-        }
-    }
-
-    private void requirePrimaryThread(String operation) {
-        if (player != null && player.getServer() != null && !player.getServer().isPrimaryThread()) {
-            throw new IllegalStateException(
-                    "PlayerInventory#"
-                            + operation
-                            + " must run on the Ferrite server main thread; current thread is '"
-                            + Thread.currentThread().getName()
-                            + "'");
         }
     }
 

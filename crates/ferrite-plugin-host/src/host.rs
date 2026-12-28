@@ -438,7 +438,16 @@ impl PluginHost {
             native.tick_provider();
         }
         if let Some(jvm) = self.inner.jvm {
-            self.inner.scheduler.tick(Some(jvm));
+            // Tasks share the thread of the events and commands: plugins count on one main thread.
+            let scheduler = Arc::clone(&self.inner.scheduler);
+            if scheduler.has_due() {
+                self.host_call("tick", self.inner.config.call_timeout, move || {
+                    scheduler.tick(Some(jvm));
+                    Ok(())
+                })?;
+            } else {
+                scheduler.tick(None);
+            }
         }
         Ok(())
     }
@@ -1026,16 +1035,18 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct HostThread {
     jobs: Mutex<Option<Sender<Job>>>,
+    id: std::thread::ThreadId,
 }
 
 impl HostThread {
     fn start(name: &str) -> Result<Self> {
         let (sender, receiver) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || run_jobs(receiver))?;
         Ok(Self {
             jobs: Mutex::new(Some(sender)),
+            id: thread.thread().id(),
         })
     }
 
@@ -1045,6 +1056,9 @@ impl HostThread {
         timeout: Duration,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        if std::thread::current().id() == self.id {
+            return work();
+        }
         let (result_tx, result_rx) = mpsc::sync_channel(1);
         let sender = self
             .jobs

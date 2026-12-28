@@ -270,6 +270,7 @@ public final class FerriteRuntime {
         requirePrimaryThread("FerriteRuntime#tick");
         ensureOpen();
         currentTick++;
+        mainThread.runWaiting();
         scheduler.tick();
     }
 

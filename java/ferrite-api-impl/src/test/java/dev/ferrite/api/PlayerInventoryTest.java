@@ -164,7 +164,7 @@ class PlayerInventoryTest {
     }
 
     @Test
-    void outOfBoundsAndOffThreadMutationsFailExplicitly() throws Exception {
+    void outOfBoundsMutationsFailExplicitly() throws Exception {
         try (TestServer server = new TestServer()) {
             FerriteWorld world = server.runtime().world("world");
             FerritePlayer player = server.onMain(() -> server.runtime().createPlayer(
@@ -195,14 +195,9 @@ class PlayerInventoryTest {
             assertEquals(Material.APPLE, inv.getItem(0).getType());
             assertEquals(Material.SHIELD, inv.getItemInOffHand().getType());
 
-            // Mutations off the main thread fail immediately with IllegalStateException.
-            IllegalStateException offThread = assertThrows(
-                    IllegalStateException.class,
-                    () -> inv.setItem(0, new ItemStack(Material.DIRT)));
-            assertTrue(offThread.getMessage().contains("main thread"));
-            assertThrows(IllegalStateException.class, () -> inv.addItem(new ItemStack(Material.DIRT)));
-            assertThrows(IllegalStateException.class, () -> inv.removeItem(new ItemStack(Material.DIRT)));
-            assertThrows(IllegalStateException.class, inv::clear);
+            // Like Paper, an inventory does not mind which thread changes it.
+            inv.setItem(0, new ItemStack(Material.DIRT));
+            assertEquals(Material.DIRT, inv.getItem(0).getType());
         }
     }
 }
