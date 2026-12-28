@@ -240,6 +240,9 @@ impl Job {
             {
                 metadata::saved(name, data);
             }
+            if rel.starts_with("players/data") {
+                player::export(&dir, name, &root, &mut issues)?;
+            }
             write_dat(&dest, &root_name, root)?;
         } else if path != Path::new("session.lock")
             && !(name.ends_with(".mcc") && matches!(folder, "region" | "entities" | "poi"))

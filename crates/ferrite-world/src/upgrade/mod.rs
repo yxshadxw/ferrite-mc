@@ -6,6 +6,7 @@ use ferrite_nbt::{Compound, Tag, binary};
 mod fixes;
 mod job;
 mod metadata;
+mod player;
 mod terrain;
 pub(crate) use job::run;
 

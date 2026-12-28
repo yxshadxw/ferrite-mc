@@ -8,6 +8,7 @@ license.workspace = true
 ferrite-nbt.workspace = true
 ferrite-data.workspace = true
 ferrite-command = { path = "../ferrite-command" }
+ferrite-item = { path = "../ferrite-item" }
 sha2 = "0.10"
 thiserror.workspace = true
 flate2.workspace = true

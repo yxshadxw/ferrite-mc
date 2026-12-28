@@ -40,7 +40,7 @@ pub(super) fn destination(path: &Path) -> PathBuf {
         let dim = Path::new(base).join("data/minecraft");
         let global = Path::new("data/minecraft");
         return match name {
-            "raids.dat" | "raids_end.dat" => dim.join("raids.dat"),
+            "raids.dat" | "raids_nether.dat" | "raids_end.dat" => dim.join("raids.dat"),
             "world_border.dat" => dim.join(name),
             "chunks.dat" => dim.join("chunk_tickets.dat"),
             "scoreboard.dat" | "random_sequences.dat" | "stopwatches.dat" => global.join(name),
