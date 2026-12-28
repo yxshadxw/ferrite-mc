@@ -55,7 +55,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private final WorldSpec spec;
     private final BlockStore blocks;
     private final FerriteWorldBorder worldBorder;
-    private final Map<String, Object> gameRules = new HashMap<>();
+    private final Map<String, Object> gameRules = new java.util.concurrent.ConcurrentHashMap<>();
     private final Set<Long> loadedChunks = ConcurrentHashMap.newKeySet();
     private final Set<Long> generatedChunks = ConcurrentHashMap.newKeySet();
     private final Set<Long> forceLoadedChunks = ConcurrentHashMap.newKeySet();
@@ -119,13 +119,6 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.AMBIENT, 15);
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.AXOLOTL, 5);
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.MISC, 0);
-        // String keys on purpose: the Paper API GameRule constants initialize
-        // RegistryAccess, which only a CraftBukkit server installs. The facade must not
-        // trip that initializer while building its own worlds.
-        this.gameRules.put("doDaylightCycle", Boolean.TRUE);
-        this.gameRules.put("doWeatherCycle", Boolean.TRUE);
-        this.gameRules.put("doMobSpawning", Boolean.TRUE);
-        this.gameRules.put("keepInventory", Boolean.FALSE);
     }
 
     /** The block backend; the host replaces it with an adapter over its region ops. */
@@ -1067,51 +1060,72 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public String[] getGameRules() {
-        return gameRules.keySet().toArray(String[]::new);
+        return java.util.Arrays.stream(GameRule.values()).map(GameRule::getName).toArray(String[]::new);
+    }
+
+    /** The rule of that name; {@code null} when there is none. */
+    private static GameRule<?> gameRule(String name) {
+        return name == null
+                ? null
+                : org.bukkit.Registry.GAME_RULE.get(org.bukkit.NamespacedKey.minecraft(
+                        dev.ferrite.api.registry.FerriteGameRule.canonical(name)));
     }
 
     @Override
     public String getGameRuleValue(String rule) {
-        Object value = gameRules.get(rule);
-        return value == null ? null : value.toString();
+        GameRule<?> found = gameRule(rule);
+        return found == null ? null : String.valueOf(getGameRuleValue(found));
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getGameRuleValue(GameRule<T> rule) {
+        if (rule instanceof dev.ferrite.api.registry.FerriteGameRule.Legacy<?, T> legacy) {
+            return legacyValue(legacy);
+        }
         Object value = gameRules.get(rule.getName());
         return value == null ? rule.getDefaultValue() : (T) value;
+    }
+
+    private <M, L> L legacyValue(dev.ferrite.api.registry.FerriteGameRule.Legacy<M, L> rule) {
+        return rule.toLegacy(getGameRuleValue(rule.modern()));
     }
 
     @Override
     public boolean setGameRuleValue(String rule, String value) {
         Objects.requireNonNull(rule, "rule");
         Objects.requireNonNull(value, "value");
-        Object current = gameRules.get(rule);
-        if (current instanceof Boolean) {
+        GameRule<?> found = gameRule(rule);
+        if (found == null) {
+            return false;
+        }
+        if (found.getType() == Boolean.class) {
             if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
                 return false;
             }
-            gameRules.put(rule, Boolean.parseBoolean(value));
-            return true;
+            return storeGameRule(found, Boolean.parseBoolean(value));
         }
-        if (current instanceof Integer) {
-            try {
-                gameRules.put(rule, Integer.parseInt(value));
-                return true;
-            } catch (NumberFormatException invalidNumber) {
-                return false;
-            }
+        try {
+            return storeGameRule(found, Integer.parseInt(value));
+        } catch (NumberFormatException invalidNumber) {
+            return false;
         }
-        // Rules the facade does not track (and unknown names) cannot be written.
-        return false;
     }
 
     @Override
     public <T> boolean setGameRule(GameRule<T> rule, T newValue) {
         Objects.requireNonNull(rule, "rule");
         Objects.requireNonNull(newValue, "newValue");
-        gameRules.put(rule.getName(), newValue);
+        if (rule instanceof dev.ferrite.api.registry.FerriteGameRule.Legacy<?, T> legacy) {
+            return storeGameRule(legacy.modern(), legacy.toModern(newValue));
+        }
+        return storeGameRule(rule, newValue);
+    }
+
+    /** Keeps the value and has the server take it over: its rules hold for every world. */
+    private boolean storeGameRule(GameRule<?> rule, Object value) {
+        gameRules.put(rule.getName(), value);
+        dev.ferrite.api.server.FerriteConsole.run("gamerule " + rule.getName() + " " + value);
         return true;
     }
 
@@ -1829,10 +1843,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         if (rule == null || rule.isEmpty()) {
             return false;
         }
-        if (gameRules.containsKey(rule)) {
-            return true;
-        }
-        return GameRule.getByName(rule) != null;
+        return gameRule(rule) != null;
     }
 
     @Override

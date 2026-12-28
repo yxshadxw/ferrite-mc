@@ -22,10 +22,19 @@ public final class FerritePluginClassLoader extends URLClassLoader
 
     private final PluginMeta configuration;
     private JavaPlugin plugin;
+    private java.util.function.Consumer<JavaPlugin> initializer = created -> {};
 
     public FerritePluginClassLoader(URL[] urls, ClassLoader parent, PluginMeta configuration) {
         super(urls, parent);
         this.configuration = configuration;
+    }
+
+    /**
+     * What gives a plugin its server, files and description. {@link JavaPlugin}'s constructor asks
+     * for it through {@link #init}, so that the plugin's own constructor can already use them.
+     */
+    public void initializeWith(java.util.function.Consumer<JavaPlugin> initializer) {
+        this.initializer = initializer;
     }
 
     /** Define a plugin class from bytes, used by the test harness for generated subclasses. */
@@ -52,7 +61,11 @@ public final class FerritePluginClassLoader extends URLClassLoader
 
     @Override
     public void init(JavaPlugin plugin) {
+        if (this.plugin != null) {
+            throw new IllegalArgumentException("Plugin already initialized!");
+        }
         this.plugin = plugin;
+        this.initializer.accept(plugin);
     }
 
     @Override

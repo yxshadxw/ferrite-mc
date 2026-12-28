@@ -62,6 +62,15 @@ public final class FerriteCommandDispatcher {
      * @return whether the command was recognized and executed
      */
     public boolean dispatch(CommandSender sender, String line) {
+        return dispatch(sender, line, true);
+    }
+
+    /** Dispatches a line the server itself did not know, so that it must not get it back. */
+    public boolean dispatchFromServer(CommandSender sender, String line) {
+        return dispatch(sender, line, false);
+    }
+
+    private boolean dispatch(CommandSender sender, String line, boolean askServer) {
         Objects.requireNonNull(sender, "sender");
         Objects.requireNonNull(line, "line");
         runtime.requirePrimaryThread("Bukkit command dispatch");
@@ -94,6 +103,14 @@ public final class FerriteCommandDispatcher {
 
         Command command = commandMap.getCommand(label);
         if (command == null) {
+            // Not a plugin's: one of the server's own, which it runs with what the sender may do.
+            if (askServer && sender instanceof FerritePlayer player) {
+                if (dev.ferrite.api.server.FerriteConsole.runAs(player.getUniqueId(), message)) {
+                    return true;
+                }
+            } else if (askServer && dev.ferrite.api.server.FerriteConsole.run(message)) {
+                return true;
+            }
             sender.sendMessage(UNKNOWN_COMMAND);
             return false;
         }

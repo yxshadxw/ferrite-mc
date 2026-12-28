@@ -129,6 +129,12 @@ public final class FerriteHostApi implements HostApi {
                 new URL[] {spec.jar().toUri().toURL()},
                 FerriteHostApi.class.getClassLoader(),
                 description);
+        classLoader.initializeWith(created -> activeRuntime.initializePlugin(
+                created,
+                description,
+                spec.jar().toFile(),
+                spec.dataFolder().toFile(),
+                classLoader));
         try {
             Class<?> mainClass = Class.forName(spec.main(), true, classLoader);
             if (!JavaPlugin.class.isAssignableFrom(mainClass)) {
@@ -833,7 +839,7 @@ public final class FerriteHostApi implements HostApi {
         FerriteRuntime activeRuntime = requireRuntime();
         if ("console".equals(origin.type())) {
             boolean handled = activeRuntime.commandDispatcher()
-                    .dispatch(activeRuntime.consoleSender(), line);
+                    .dispatchFromServer(activeRuntime.consoleSender(), line);
             return handled ? CommandResult.handled(List.of()) : CommandResult.notHandled();
         }
         UUID uuid = UUID.fromString(origin.playerUuid());
@@ -854,7 +860,7 @@ public final class FerriteHostApi implements HostApi {
         } catch (RuntimeException ignored) {
         }
         int before = player.state().messages().size();
-        boolean handled = activeRuntime.commandDispatcher().dispatch(player, line);
+        boolean handled = activeRuntime.commandDispatcher().dispatchFromServer(player, line);
         if (!handled) {
             return CommandResult.notHandled();
         }

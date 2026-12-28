@@ -321,6 +321,11 @@ public final class Bootstrap {
         return guarded(() -> HostBridge.call("player.perform_command", requestJson));
     }
 
+    /** v3 transport helper: executes a command on the live server as its console. */
+    public static String consoleCommand(String requestJson) {
+        return guarded(() -> HostBridge.call("server.console_command", requestJson));
+    }
+
     /** Zero-JSON JNI hot-path block state read (`-1` when unavailable/unloaded). */
     public static int worldBlockGetFast(String world, int x, int y, int z) {
         try {

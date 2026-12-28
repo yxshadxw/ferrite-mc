@@ -1767,19 +1767,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public boolean performCommand(String command) {
         Objects.requireNonNull(command, "command");
-        if (runtime.commandDispatcher().dispatch(this, command)) {
-            return true;
-        }
-        try {
-            java.util.Map<String, Object> req = new java.util.LinkedHashMap<>();
-            req.put("player_uuid", state.uniqueId().toString());
-            req.put("command", command);
-            String raw = dev.ferrite.host.Bootstrap.playerPerformCommand(
-                    new com.google.gson.Gson().toJson(req));
-            return raw != null && raw.contains("\"ok\":true");
-        } catch (Throwable ignored) {
-            return false;
-        }
+        return runtime.commandDispatcher().dispatch(this, command);
     }
 
     @Override
