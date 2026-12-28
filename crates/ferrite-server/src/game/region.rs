@@ -34714,7 +34714,9 @@ mod tests {
         let record = old.remove(key).expect("villager record");
         let mut new = EntityStore::default();
         let new_key = new.insert(record);
-        assert!(old.keys().is_empty());
+        assert_eq!(old.keys().len(), 1, "the first sale left an experience orb");
+        let first_orb = old.data(old.keys()[0]).unwrap();
+        assert!((3..=6).contains(&ferrite_entity::experience::value(first_orb)));
         assert!(trader_key(&old, uuid).is_none());
         assert!(trader_key(&new, uuid).is_some());
         assert_eq!(
@@ -34751,6 +34753,16 @@ mod tests {
             "the same accepted snapshot must not be counted twice after a hand-off"
         );
 
+        assert_eq!(
+            old.keys().len(),
+            1,
+            "a stale replay adds no orb to the old owner"
+        );
+        assert_eq!(
+            new.keys().len(),
+            2,
+            "the new owner has the trader and one orb"
+        );
         let villager = new.data(new_key).unwrap().villager.as_ref().unwrap();
         assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(villager.offers[0].is_out_of_stock());
