@@ -9420,6 +9420,7 @@ impl Region {
         let mut updates = Vec::new();
         let moving = super::predicates::movement_wanted();
         for player in self.players.values_mut() {
+            player.publish_scores(state);
             let stance = super::predicates::Stance {
                 on_ground: player.ground,
                 sneaking: player.sneaking,
@@ -20902,6 +20903,7 @@ impl Region {
         };
         let message =
             Self::named_death_message(&name, &format!("minecraft:{type_id}"), party.clone(), party);
+        let attacker_name = self.players.get(&attacker).map(|p| p.name.clone());
         let id = self.players.get(&attacker).map(|p| p.entity);
         let Some(p) = self.players.get_mut(&victim) else {
             return;
@@ -20931,6 +20933,12 @@ impl Region {
         let killed = p.survival.dead;
         if killed {
             p.stats.award("minecraft:killed_by", "minecraft:player", 1);
+            if let (Some(events), Some(other)) = (&mut p.stats.changes, attacker_name) {
+                events.push(super::automatic_scores::Change::Team(
+                    "killedByTeam.",
+                    other,
+                ));
+            }
         }
         if let Some(owner) = self.players.get_mut(&attacker) {
             owner.stats.damage("minecraft:damage_dealt", dealt);
@@ -20939,6 +20947,9 @@ impl Region {
                 .damage("minecraft:damage_dealt_absorbed", absorbed);
             if killed {
                 owner.stats.killed("minecraft:player");
+                if let Some(events) = &mut owner.stats.changes {
+                    events.push(super::automatic_scores::Change::Team("teamkill.", name));
+                }
             }
         }
     }

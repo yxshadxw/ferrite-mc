@@ -55,6 +55,7 @@ mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
 mod rust_gen;
 pub use rust_gen::RustGenerator;
+mod automatic_scores;
 mod names;
 mod player_xp;
 pub mod playerdata;

@@ -1,4 +1,5 @@
 //! Region-owned counters. Only the existing player snapshot worker touches files.
+use super::automatic_scores::{Change, criterion};
 use ferrite_protocol::packets::play::{AwardStats, StatEntry};
 use std::{
     collections::BTreeMap,
@@ -35,6 +36,7 @@ pub(super) struct Counters {
     values: [Option<i32>; TYPES.len()],
     other: BTreeMap<String, BTreeMap<String, i32>>,
     read_failed: bool,
+    pub(super) changes: Option<Vec<Change>>,
 }
 
 fn path(player: &Path) -> PathBuf {
@@ -48,6 +50,12 @@ fn path(player: &Path) -> PathBuf {
 }
 impl Counters {
     fn add(&mut self, index: usize) {
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Add(
+                criterion("minecraft:custom", TYPES[index].1),
+                1,
+            ));
+        }
         let value = &mut self.values[index];
         *value = Some(value.unwrap_or_default().saturating_add(1));
     }
@@ -68,11 +76,18 @@ impl Counters {
         self.add(0)
     }
     pub(super) fn death(&mut self) {
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Add("deathCount".into(), 1));
+            events.push(Change::Reset(criterion("minecraft:custom", TYPES[3].1)));
+        }
         self.values[3] = Some(0);
         self.add(5);
         self.rest();
     }
     pub(super) fn rest(&mut self) {
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Reset(criterion("minecraft:custom", TYPES[6].1)));
+        }
         self.values[6] = Some(0);
     }
     pub(super) fn mined(&mut self, block: &str) {
@@ -91,6 +106,15 @@ impl Counters {
     pub(super) fn award(&mut self, category: &str, name: &str, count: i32) {
         if count <= 0 {
             return;
+        }
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Add(criterion(category, name), count));
+            if category == "minecraft:killed" {
+                events.push(Change::Add("totalKillCount".into(), count));
+                if name == "minecraft:player" {
+                    events.push(Change::Add("playerKillCount".into(), count));
+                }
+            }
         }
         if !self.other.contains_key(category) {
             self.other.insert(category.to_owned(), BTreeMap::new());
