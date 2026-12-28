@@ -10253,6 +10253,24 @@ impl Region {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
+        let changed = super::jukebox::take_changed(source, |at| {
+            self.held_chunks
+                .contains_key(&ChunkPos(at[0].div_euclid(16), at[2].div_euclid(16)))
+        });
+        for (at, song) in changed {
+            self.songs.retain(|(other, _)| *other != at);
+            self.songs.extend(song.map(|(_, ticks)| (at, ticks)));
+            // Level event 1010 starts the music of a song, 1011 stops it.
+            let update = packet(&LevelEvent {
+                event: if song.is_some() { 1010 } else { 1011 },
+                location: ferrite_protocol::types::BlockPos::new(at[0], at[1], at[2]).pack(),
+                data: song.map_or(0, |(id, _)| id),
+                global: false,
+            });
+            let chunk = (at[0].div_euclid(16), at[2].div_euclid(16));
+            let tracking = ctx.tracking.lock().unwrap_or_else(|e| e.into_inner());
+            broadcast_tracked_chunk(&tracking, ctx.world_id, chunk, &update);
+        }
         for (at, left) in std::mem::take(&mut self.songs) {
             let playing = source
                 .block(at[0], at[1], at[2])
