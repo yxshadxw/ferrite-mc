@@ -324,6 +324,11 @@ pub fn announcement_component(
     ))
 }
 
+/// Whether the criteria in `owned` finish the advancement; `None` when it is unknown.
+pub fn finished(id: &str, owned: &BTreeSet<String>) -> Option<bool> {
+    entries().get(id).map(|entry| is_done(entry, owned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -620,7 +620,7 @@ impl LiveMap {
                     }
                 }
                 let color = colors.most();
-                let odd = x + y & 1;
+                let odd = (x + y) & 1;
                 let brightness = if color == WATER {
                     let diff = f64::from(depth / (scale * scale)) * 0.1 + f64::from(odd) * 0.2;
                     if diff < 0.5 {
