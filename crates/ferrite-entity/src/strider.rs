@@ -43,12 +43,12 @@ pub fn sync(store: &mut EntityStore, key: EntityKey) {
 
 /// Computes horizontal steering velocity for a saddled strider given rider `yaw` (degrees) and
 /// whether the warped-fungus boost is active.
-pub fn steer_velocity(saddled: bool, yaw: f32, boost_active: bool) -> Vec3 {
+pub fn steer_velocity(speed: f64, saddled: bool, yaw: f32, boost_active: bool) -> Vec3 {
     if !saddled {
         return Vec3::ZERO;
     }
     let rad = f64::from(yaw).to_radians();
-    let base = MobKind::Strider.movement_speed() * RIDDEN_SPEED_FACTOR;
+    let base = speed * RIDDEN_SPEED_FACTOR;
     let speed = if boost_active {
         base * BOOST_MULTIPLIER
     } else {
@@ -99,7 +99,10 @@ mod tests {
             Vec3::new(0.5, 64.0, 0.5),
             &mut Rng::new(1),
         ));
-        assert_eq!(steer_velocity(false, 0.0, false), Vec3::ZERO);
+        assert_eq!(
+            steer_velocity(MobKind::Strider.movement_speed(), false, 0.0, false),
+            Vec3::ZERO
+        );
         assert!(set_saddled(&mut store, key, true));
         assert_eq!(
             store
@@ -126,8 +129,8 @@ mod tests {
             saw_long |= ticks > BOOST_TICKS_MIN;
         }
         assert!(saw_long, "the boost length is rolled per use");
-        let normal = steer_velocity(true, 0.0, false);
-        let boosted = steer_velocity(true, 0.0, true);
+        let normal = steer_velocity(MobKind::Strider.movement_speed(), true, 0.0, false);
+        let boosted = steer_velocity(MobKind::Strider.movement_speed(), true, 0.0, true);
         assert!(normal.z > 0.0);
         assert!(boosted.z > normal.z);
     }

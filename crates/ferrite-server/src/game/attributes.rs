@@ -1,8 +1,8 @@
 //! Entity attributes for `/attribute`: base values and modifiers kept per entity.
 //!
 //! Defaults and ranges are the generic vanilla ones (`Attributes`); players override a few.
-//! Mob-type specific defaults (a zombie's movement speed, say) are not modeled, and nothing in
-//! the simulation reads these values yet, so they are queryable state, not gameplay changes.
+//! Each region copies what a mob's stored values change onto the mob ([`tuned`]); the other
+//! attributes are only kept and queried.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -146,9 +146,117 @@ impl Stored {
     }
 }
 
+/// An entity's `attributes` tag (`[{id, base, modifiers: [{id, amount, operation}]}]`), by the
+/// path of each attribute an entity of type `kind` has.
+pub fn from_tag(tag: &ferrite_nbt::Compound, kind: u16) -> Vec<(String, Stored)> {
+    use ferrite_nbt::Tag;
+    let compounds = |tag: Option<&Tag>| match tag {
+        Some(Tag::List(ferrite_nbt::List::Compound(list))) => list.clone(),
+        _ => Vec::new(),
+    };
+    let text = |c: &ferrite_nbt::Compound, key: &str| match c.get(key) {
+        Some(Tag::String(text)) => Some(text.clone()),
+        _ => None,
+    };
+    let number = |c: &ferrite_nbt::Compound, key: &str| match c.get(key) {
+        Some(Tag::Byte(v)) => Some(f64::from(*v)),
+        Some(Tag::Short(v)) => Some(f64::from(*v)),
+        Some(Tag::Int(v)) => Some(f64::from(*v)),
+        Some(Tag::Long(v)) => Some(*v as f64),
+        Some(Tag::Float(v)) => Some(f64::from(*v)),
+        Some(Tag::Double(v)) => Some(*v),
+        _ => None,
+    };
+    let namespaced = |id: String| {
+        if id.contains(':') {
+            id
+        } else {
+            format!("minecraft:{id}")
+        }
+    };
+    compounds(tag.get("attributes"))
+        .iter()
+        .filter_map(|entry| {
+            let id = namespaced(text(entry, "id")?);
+            let path = id.strip_prefix("minecraft:")?.to_owned();
+            default_for_kind(&path, kind)?;
+            let mut stored = Stored {
+                base: number(entry, "base"),
+                ..Stored::default()
+            };
+            for modifier in compounds(entry.get("modifiers")) {
+                let operation = match text(&modifier, "operation").as_deref() {
+                    Some("add_value") => Operation::AddValue,
+                    Some("add_multiplied_base") => Operation::AddMultipliedBase,
+                    Some("add_multiplied_total") => Operation::AddMultipliedTotal,
+                    _ => continue,
+                };
+                if let (Some(id), Some(amount)) =
+                    (text(&modifier, "id"), number(&modifier, "amount"))
+                {
+                    stored.modifiers.insert(namespaced(id), (amount, operation));
+                }
+            }
+            Some((path, stored))
+        })
+        .collect()
+}
+
+/// What the stored attributes change of the mob `uuid`.
+pub fn tuned(
+    stored: &BTreeMap<(uuid::Uuid, String), Stored>,
+    uuid: uuid::Uuid,
+    kind: u16,
+) -> ferrite_entity::mob::Tuned {
+    let mut tuned = ferrite_entity::mob::Tuned::default();
+    let value = |path: &str| {
+        let found = stored.get(&(uuid, path.to_owned()))?;
+        let limits = default_for_kind(path, kind)?;
+        Some((found.value(limits, limits.default), limits.default))
+    };
+    let set = |path: &str| value(path).map(|(value, _)| value);
+    let bonus = |path: &str| value(path).map_or(0.0, |(value, base)| (value - base) as f32);
+    tuned.max_health = set("max_health").map(|v| v as f32);
+    tuned.movement_speed = set("movement_speed");
+    tuned.attack_damage = set("attack_damage").map(|v| v as f32);
+    tuned.follow_range = set("follow_range");
+    tuned.knockback_resistance = set("knockback_resistance");
+    tuned.armor_bonus = bonus("armor");
+    tuned.toughness_bonus = bonus("armor_toughness");
+    tuned.scale = set("scale").map(|v| v as f32);
+    tuned
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attributes_tag_tunes_the_mob_it_is_on() {
+        let ferrite_nbt::Tag::Compound(tag) = ferrite_nbt::snbt::parse(
+            "{attributes:[{id:\"max_health\",base:40.0d},{id:\"minecraft:armor\",base:12.0d},\
+             {id:\"attack_damage\",modifiers:[{id:\"a\",amount:2.0d,operation:\"add_multiplied_base\"}]},\
+             {id:\"minecraft:not_one\",base:1.0d}]}",
+        )
+        .expect("snbt") else {
+            panic!("a compound");
+        };
+        let kind = ferrite_data::entity_props::by_name("minecraft:zombie")
+            .expect("zombie")
+            .id;
+        let uuid = uuid::Uuid::from_u128(1);
+        let stored: BTreeMap<_, _> = from_tag(&tag, kind)
+            .into_iter()
+            .map(|(path, stored)| ((uuid, path), stored))
+            .collect();
+        assert_eq!(stored.len(), 3);
+        let tuned = tuned(&stored, uuid, kind);
+        assert_eq!(tuned.max_health, Some(40.0));
+        assert_eq!(tuned.attack_damage, Some(9.0));
+        // A zombie has 2 armor of its own.
+        assert_eq!(tuned.armor_bonus, 10.0);
+        assert_eq!(tuned.movement_speed, None);
+    }
 
     #[test]
     fn modifiers_apply_in_vanilla_order_and_clamp() {

@@ -120,6 +120,28 @@ pub(crate) fn find_spawn(
     fixup_height(get, suggestion, min_y, max_y)
 }
 
+/// `Level.getWorldBorderAdjustedRespawnData` and the start of `findSpawn`: a world spawn outside
+/// the border gives way to the surface at the border's center, and the search around it does not
+/// reach past the border.
+pub(crate) fn within_border(
+    border: &super::world_border::WorldBorderState,
+    spawn: [i32; 3],
+    radius: i32,
+    surface: impl FnOnce(i32, i32) -> Option<i32>,
+) -> ([i32; 3], i32) {
+    let spawn = if border.holds_block(spawn[0], spawn[2]) {
+        spawn
+    } else {
+        let [x, z] = [border.center_x, border.center_z].map(|at| at.floor() as i32);
+        [x, surface(x, z).unwrap_or(spawn[1]), z]
+    };
+    let room = border
+        .distance(f64::from(spawn[0]), f64::from(spawn[2]))
+        .floor() as i32;
+    let radius = if room <= 1 { 1 } else { radius.min(room) };
+    (spawn, radius)
+}
+
 /// The order in which vanilla `setInitialSpawn` visits the 11×11 chunks around the climate
 /// spawn origin.
 pub(crate) fn chunk_spiral() -> impl Iterator<Item = (i32, i32)> {
@@ -139,6 +161,23 @@ pub(crate) fn chunk_spiral() -> impl Iterator<Item = (i32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spawn_outside_the_border_moves_to_its_center() {
+        let border = super::super::world_border::WorldBorderState {
+            diameter: 40.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            within_border(&border, [500, 64, 0], 10, |_, _| Some(70)),
+            ([0, 70, 0], 10)
+        );
+        assert_eq!(
+            within_border(&border, [17, 64, 0], 10, |_, _| None),
+            ([17, 64, 0], 3)
+        );
+        assert_eq!(within_border(&border, [19, 64, 0], 10, |_, _| None).1, 1);
+    }
 
     const AIR: u32 = 0;
 

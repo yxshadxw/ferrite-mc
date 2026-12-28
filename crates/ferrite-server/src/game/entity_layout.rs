@@ -751,6 +751,12 @@ fn split(key: &'static str, data: &EntityData, mut raw: Compound) -> (Compound, 
         hang(bare, data, &mut raw);
     }
     if bare == "cushion"
+        && let Some(MetaValue::DyeColor(color)) = data.metadata.get(non_mob::CUSHION_COLOR_INDEX)
+        && let Some(&dye) = usize::try_from(*color).ok().and_then(|at| DYES.get(at))
+    {
+        raw.insert("color".into(), Tag::String(dye.into()));
+    }
+    if bare == "cushion"
         && let Some(cell) = raw.get("Pos").and_then(numbers)
     {
         let cell = cell.iter().map(|axis| axis.floor() as i32).collect();

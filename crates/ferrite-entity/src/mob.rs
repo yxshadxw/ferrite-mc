@@ -977,8 +977,47 @@ pub struct LastDamage {
 }
 
 /// Living state of a mob; travels with the entity across region hand-offs.
+/// What `/attribute` or an `attributes` tag changed of a mob's defaults. Armor values are the
+/// difference to the type's base, since worn armor and horse armor add to it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Tuned {
+    /// The server's attribute revision these were read at.
+    pub revision: u64,
+    pub max_health: Option<f32>,
+    pub movement_speed: Option<f64>,
+    pub attack_damage: Option<f32>,
+    pub follow_range: Option<f64>,
+    pub knockback_resistance: Option<f64>,
+    pub armor_bonus: f32,
+    pub toughness_bonus: f32,
+    pub scale: Option<f32>,
+}
+
+impl Tuned {
+    pub fn movement_speed(&self, kind: MobKind) -> f64 {
+        self.movement_speed.unwrap_or_else(|| kind.movement_speed())
+    }
+
+    pub fn attack_damage(&self, kind: MobKind) -> f32 {
+        self.attack_damage.unwrap_or_else(|| kind.attack_damage())
+    }
+
+    pub fn follow_range(&self, kind: MobKind) -> f64 {
+        self.follow_range.unwrap_or_else(|| kind.follow_range())
+    }
+}
+
+/// The changed attributes of the mob at `key`; nothing changed for anything else.
+pub fn tuned(store: &EntityStore, key: EntityKey) -> Tuned {
+    store
+        .data(key)
+        .and_then(|data| data.mob.as_ref())
+        .map_or_else(Tuned::default, |mob| mob.tuned)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MobState {
+    pub tuned: Tuned,
     /// The last recorded damage source (see [`LastDamage`]); cleared by every landed hit.
     pub last_damage: Option<LastDamage>,
     pub kind: MobKind,
@@ -1376,6 +1415,9 @@ pub struct MobState {
 impl MobState {
     /// `LivingEntity.getMaxHealth`: a cube's grows with its size, a tame wolf's is fixed.
     pub fn max_health(&self) -> f32 {
+        if let Some(max) = self.tuned.max_health {
+            return max;
+        }
         let size = f32::from(self.cube_size);
         match self.kind {
             MobKind::Slime | MobKind::MagmaCube => size * size,
@@ -1388,6 +1430,7 @@ impl MobState {
     /// A full-health mob of `kind`.
     pub fn new(kind: MobKind) -> Self {
         Self {
+            tuned: Tuned::default(),
             kind,
             health: kind.max_health(),
             hurt_time: 0,
@@ -2725,10 +2768,17 @@ pub fn hurt_with(
         } else {
             0.0
         };
-        let defense =
-            state.armor_points + armor_stats.defense + shulker_shell_armor + magma_cube_armor;
+        let defense = state.armor_points
+            + state.tuned.armor_bonus
+            + armor_stats.defense
+            + shulker_shell_armor
+            + magma_cube_armor;
         let after_armor = if defense > 0.0 {
-            crate::combat::damage_after_armor(amount, defense, armor_stats.toughness)
+            crate::combat::damage_after_armor(
+                amount,
+                defense,
+                armor_stats.toughness + state.tuned.toughness_bonus,
+            )
         } else {
             amount
         };
@@ -3363,7 +3413,11 @@ pub fn knockback_with(
     // Combine base mob knockback resistance (`IronGolem`/`Warden`/`Shulker`/`Ravager`/
     // `Hoglin`/`Zoglin`), `SulfurCube` absorbed resistance, and worn Netherite armor (+0.1 each).
     let resistance = store.data(key).map_or(0.0, |data| {
-        let base = data.mob.map_or(0.0, |mob| mob.kind.knockback_resistance());
+        let base = data.mob.map_or(0.0, |mob| {
+            mob.tuned
+                .knockback_resistance
+                .unwrap_or_else(|| mob.kind.knockback_resistance())
+        });
         let sulfur = if data.mob.is_some_and(|mob| mob.kind == MobKind::SulfurCube) {
             crate::sulfur::knockback_resistance(&data.absorbed)
         } else {

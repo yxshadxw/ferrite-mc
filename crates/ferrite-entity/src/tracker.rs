@@ -182,6 +182,11 @@ pub struct TrackerState {
 }
 
 impl TrackerState {
+    /// Makes the next viewer get the entity's attributes as they now are.
+    pub fn attributes_changed(&mut self) {
+        self.cached_attributes_pkt = None;
+    }
+
     /// Players currently tracking the entity.
     pub fn viewers(&self) -> impl Iterator<Item = ViewerKey> + '_ {
         let roster = self.seen_roster.as_deref().unwrap_or(&[]);
@@ -2266,20 +2271,36 @@ fn track_slice_with<S: std::hash::BuildHasher>(
 
 /// The syncable default attributes of a living entity. An equine's rolled movement speed and
 /// jump strength replace the type's defaults, as `AbstractHorse.randomizeAttributes` does.
-fn default_attributes(data: &crate::store::EntityData) -> Vec<AttributeSnapshot> {
+pub fn default_attributes(data: &crate::store::EntityData) -> Vec<AttributeSnapshot> {
     let Some(state) = data.mob else {
         return Vec::new();
     };
-    ferrite_data::entity_props::get(data.kind)
-        .attributes
+    let tuned = state.tuned;
+    let kind_attributes = ferrite_data::entity_props::get(data.kind).attributes;
+    // A scale someone set is sent even where the type's list leaves the default out.
+    let scale = tuned.scale.filter(|_| {
+        kind_attributes
+            .iter()
+            .all(|(name, _)| !name.ends_with("scale"))
+    });
+    kind_attributes
         .iter()
+        .copied()
+        .chain(scale.map(|scale| ("minecraft:scale", f64::from(scale))))
         .filter_map(|(name, base)| {
             let attribute = ferrite_data::registries::id("minecraft:attribute", name)?;
             let short = name.strip_prefix("minecraft:").unwrap_or(name);
             let value = match short {
+                "max_health" if tuned.max_health.is_some() => f64::from(state.max_health()),
+                "movement_speed" if tuned.movement_speed.is_some() => {
+                    tuned.movement_speed.unwrap_or(base)
+                }
+                "armor" => (base + f64::from(tuned.armor_bonus)).clamp(0.0, 30.0),
+                "armor_toughness" => (base + f64::from(tuned.toughness_bonus)).clamp(0.0, 20.0),
+                "scale" => tuned.scale.map_or(base, f64::from),
                 "movement_speed" if state.speed > 0.0 => f64::from(state.speed),
                 "jump_strength" if state.jump > 0.0 => f64::from(state.jump),
-                _ => *base,
+                _ => base,
             };
             Some(AttributeSnapshot {
                 attribute: VarInt(attribute),
@@ -3747,5 +3768,27 @@ mod tests {
             }
             assert_eq!(viewer_word_mask(&xs, &zs, px, pz, r2), expected);
         }
+    }
+
+    #[test]
+    fn changed_attributes_are_what_viewers_are_told() {
+        let mut record = crate::mob::new_mob(
+            crate::mob::MobKind::Pig,
+            Vec3::new(0.0, 64.0, 0.0),
+            &mut crate::Rng::new(1),
+        );
+        let value = |data: &crate::store::EntityData, name: &str| {
+            let id = ferrite_data::registries::id("minecraft:attribute", name)?;
+            default_attributes(data)
+                .into_iter()
+                .find(|attribute| attribute.attribute.0 == id)
+                .map(|attribute| attribute.base)
+        };
+        assert_eq!(value(&record.data, "minecraft:max_health"), Some(10.0));
+        let mob = record.data.mob.as_mut().expect("a mob");
+        mob.tuned.max_health = Some(40.0);
+        mob.tuned.scale = Some(4.0);
+        assert_eq!(value(&record.data, "minecraft:max_health"), Some(40.0));
+        assert_eq!(value(&record.data, "minecraft:scale"), Some(4.0));
     }
 }

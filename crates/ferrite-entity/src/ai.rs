@@ -1910,7 +1910,7 @@ pub fn tick_full_with_scratch(
             && crate::piglin::tick_admiring(store, key) == crate::piglin::Admire::Barter
         {
             let eye_height = f64::from(kind.props().eye_height);
-            let range = kind.follow_range();
+            let range = crate::mob::tuned(store, key).follow_range(kind);
             let toward = players
                 .iter()
                 .filter(|t| {
@@ -2035,7 +2035,11 @@ pub fn tick_full_with_scratch(
                                 store,
                                 key,
                                 hog_key,
-                                melee_damage(store, key, kind.attack_damage()),
+                                melee_damage(
+                                    store,
+                                    key,
+                                    crate::mob::tuned(store, key).attack_damage(kind)
+                                ),
                                 start,
                             ),
                             Some(mob::Hurt::Died)
@@ -2146,9 +2150,13 @@ pub fn tick_full_with_scratch(
                     &mut events,
                 );
                 if crate::creaking::is_active(store, key) {
-                    senses_target =
-                        select_target(hostile_targets, current, start, kind.follow_range())
-                            .copied();
+                    senses_target = select_target(
+                        hostile_targets,
+                        current,
+                        start,
+                        crate::mob::tuned(store, key).follow_range(kind),
+                    )
+                    .copied();
                 } else if creaking_frozen {
                     directed = true;
                 }
@@ -2181,15 +2189,26 @@ pub fn tick_full_with_scratch(
                         piglin_candidates.as_slice(),
                         valid_current,
                         start,
-                        kind.follow_range(),
+                        crate::mob::tuned(store, key).follow_range(kind),
                     )
                     .copied()
                 } else if target_grid.active {
                     target_grid
-                        .select(hostile_targets, current, start, kind.follow_range())
+                        .select(
+                            hostile_targets,
+                            current,
+                            start,
+                            crate::mob::tuned(store, key).follow_range(kind),
+                        )
                         .copied()
                 } else {
-                    select_target(hostile_targets, current, start, kind.follow_range()).copied()
+                    select_target(
+                        hostile_targets,
+                        current,
+                        start,
+                        crate::mob::tuned(store, key).follow_range(kind),
+                    )
+                    .copied()
                 };
                 // `Vex$VexCopyOwnerTargetGoal` (priority 2): attack whatever the summoning evoker
                 // targets, ahead of the nearest-player goal.
@@ -2278,8 +2297,12 @@ pub fn tick_full_with_scratch(
                     look = look_at_player(start, f64::from(kind.props().eye_height));
                 } else if kind == MobKind::Shulker
                     && target.is_none()
-                    && let Some((_, victim_pos)) =
-                        crate::golem::nearest_shulker_enemy(store, key, start, kind.follow_range())
+                    && let Some((_, victim_pos)) = crate::golem::nearest_shulker_enemy(
+                        store,
+                        key,
+                        start,
+                        crate::mob::tuned(store, key).follow_range(kind),
+                    )
                 {
                     // `ShulkerDefenseAttackGoal`: with no player in sight a shulker shoots hostile mobs.
                     directed = true;
@@ -2379,8 +2402,12 @@ pub fn tick_full_with_scratch(
                 } else if kind == MobKind::Vindicator
                     && target.is_none()
                     && crate::golem::is_johnny(store, key)
-                    && let Some((victim, victim_pos)) =
-                        crate::golem::nearest_living_mob(store, key, start, kind.follow_range())
+                    && let Some((victim, victim_pos)) = crate::golem::nearest_living_mob(
+                        store,
+                        key,
+                        start,
+                        crate::mob::tuned(store, key).follow_range(kind),
+                    )
                 {
                     // `VindicatorJohnnyAttackGoal`: Johnny attacks every living mob in range.
                     directed = true;
@@ -2394,7 +2421,11 @@ pub fn tick_full_with_scratch(
                                 store,
                                 key,
                                 victim,
-                                melee_damage(store, key, kind.attack_damage()),
+                                melee_damage(
+                                    store,
+                                    key,
+                                    crate::mob::tuned(store, key).attack_damage(kind),
+                                ),
                                 start,
                             );
                             if let Some(state) = mob::state_mut(store, key) {
@@ -2447,9 +2478,12 @@ pub fn tick_full_with_scratch(
                         // flies toward it instead of walking on the ground.
                         flying_to = Some(start.y);
                         // Attack nearby non-undead living mobs when no player target is in range.
-                        if let Some((victim, victim_pos)) =
-                            crate::golem::nearest_living_mob(store, key, start, kind.follow_range())
-                            && mob::state(store, victim).is_some_and(|s| !s.kind.is_undead())
+                        if let Some((victim, victim_pos)) = crate::golem::nearest_living_mob(
+                            store,
+                            key,
+                            start,
+                            crate::mob::tuned(store, key).follow_range(kind),
+                        ) && mob::state(store, victim).is_some_and(|s| !s.kind.is_undead())
                         {
                             let vdx = victim_pos.x - start.x;
                             let vdz = victim_pos.z - start.z;
@@ -2757,7 +2791,7 @@ pub fn tick_full_with_scratch(
                                     // Vanilla `HoglinBase.hurtAndThrowTarget`: melee + upward fling toss.
                                     events.push(MobEvent::SpecialMelee {
                                         player: target.uuid,
-                                        damage: kind.attack_damage(),
+                                        damage: crate::mob::tuned(store, key).attack_damage(kind),
                                         from: start,
                                         attacker: key,
                                         knockback_xz: 0.6,
@@ -2939,7 +2973,7 @@ pub fn tick_full_with_scratch(
                                 if in_melee_reach(kind, start, target.pos, horizontal) {
                                     events.push(MobEvent::Melee {
                                         player: target.uuid,
-                                        damage: kind.attack_damage(),
+                                        damage: crate::mob::tuned(store, key).attack_damage(kind),
                                         from: start,
                                         attacker: key,
                                     });
@@ -2990,7 +3024,7 @@ pub fn tick_full_with_scratch(
                                 if hit {
                                     events.push(MobEvent::Melee {
                                         player: target.uuid,
-                                        damage: kind.attack_damage(),
+                                        damage: crate::mob::tuned(store, key).attack_damage(kind),
                                         from: start,
                                         attacker: key,
                                     });
@@ -3670,11 +3704,12 @@ pub fn tick_full_with_scratch(
                                     if holds_spear {
                                         let d2 = start.distance_to_sqr(target.pos);
                                         mob::state_mut(store, key).map(|state| {
+                                            let damage = state.tuned.attack_damage(kind);
                                             state.spear.tick(
                                                 start,
                                                 target.pos,
                                                 d2,
-                                                f64::from(kind.attack_damage()),
+                                                f64::from(damage),
                                                 rng,
                                             )
                                         })
@@ -3725,7 +3760,8 @@ pub fn tick_full_with_scratch(
                                     if ready {
                                         events.push(MobEvent::Melee {
                                             player: target.uuid,
-                                            damage: kind.attack_damage(),
+                                            damage: crate::mob::tuned(store, key)
+                                                .attack_damage(kind),
                                             from: start,
                                             attacker: key,
                                         });
@@ -3786,7 +3822,8 @@ pub fn tick_full_with_scratch(
                             directed = true;
                             let size = mob::state(store, key).map_or(1, |s| s.cube_size.max(1));
                             walking = Some(yaw);
-                            speed = (0.2 + 0.1 * f64::from(size)) / kind.movement_speed().max(0.01);
+                            speed = (0.2 + 0.1 * f64::from(size))
+                                / crate::mob::tuned(store, key).movement_speed(kind).max(0.01);
                             let magma = kind == MobKind::MagmaCube;
                             let reach = 0.26 * f64::from(size) + 0.828 + PLAYER_WIDTH / 2.0;
                             let dy = target.pos.y - start.y;
@@ -4712,7 +4749,7 @@ pub fn tick_full_with_scratch(
                             _ => {
                                 events.push(MobEvent::Melee {
                                     player: target.uuid,
-                                    damage: kind.attack_damage(),
+                                    damage: crate::mob::tuned(store, key).attack_damage(kind),
                                     from: start,
                                     attacker: key,
                                 });
@@ -4733,8 +4770,13 @@ pub fn tick_full_with_scratch(
                     speed = chase_modifier(kind);
                 }
             } else if kind == MobKind::IronGolem
-                && let Some((victim, victim_pos)) =
-                    crate::golem::nearest_hostile_mob(store, key, start, kind.follow_range(), true)
+                && let Some((victim, victim_pos)) = crate::golem::nearest_hostile_mob(
+                    store,
+                    key,
+                    start,
+                    crate::mob::tuned(store, key).follow_range(kind),
+                    true,
+                )
             {
                 directed = true;
                 let dx = victim_pos.x - start.x;
@@ -5472,10 +5514,11 @@ pub fn tick_full_with_scratch(
             // Aquatic mobs (e.g. Nautilus with movement_speed=1.0) use SmoothSwimmingMoveControl
             // in vanilla rather than full land-style linear acceleration; cap so they don't rocket
             // across the ocean when panicking.
+            let tuned_speed = crate::mob::tuned(store, key).movement_speed(kind);
             let move_speed = if kind.is_aquatic() {
-                (kind.movement_speed() * effect_speed * speed).min(0.35)
+                (tuned_speed * effect_speed * speed).min(0.35)
             } else {
-                kind.movement_speed() * effect_speed * speed
+                tuned_speed * effect_speed * speed
             };
             let grounded = was_on_ground && !in_water && !kind.is_aquatic();
             let legacy = kind.is_aquatic() || flying_to.is_some() || is_flyer(kind);
@@ -5995,7 +6038,7 @@ fn wander_speed(kind: MobKind) -> f64 {
 }
 
 fn mob_path_range(state: &mob::MobState) -> i32 {
-    let base = state.kind.follow_range().ceil() as i32;
+    let base = state.tuned.follow_range(state.kind).ceil() as i32;
     match state.kind {
         // Vanilla `Villager`: `getNavigation().setRequiredPathLength(48.0F)`.
         MobKind::Villager => base.max(48),
@@ -7780,7 +7823,7 @@ fn tick_melee_or_chase(
         if ready {
             events.push(MobEvent::Melee {
                 player: target.uuid,
-                damage: kind.attack_damage(),
+                damage: crate::mob::tuned(store, key).attack_damage(kind),
                 from: start,
                 attacker: key,
             });
@@ -7980,7 +8023,7 @@ fn tick_blaze_goal(
     let eye_height = f64::from(kind.props().eye_height);
     let has_los = has_line_of_sight(blocks, start, eye_height, target.pos);
     let dist_sqr = start.distance_to_sqr(target.pos);
-    let follow_range = kind.follow_range();
+    let follow_range = crate::mob::tuned(store, key).follow_range(kind);
     let horizontal = (target.pos.x - start.x).hypot(target.pos.z - start.z);
 
     let last_seen = if let Some(state) = mob::state_mut(store, key) {
@@ -8004,7 +8047,7 @@ fn tick_blaze_goal(
         if ready {
             events.push(MobEvent::Melee {
                 player: target.uuid,
-                damage: kind.attack_damage(),
+                damage: crate::mob::tuned(store, key).attack_damage(kind),
                 from: start,
                 attacker: key,
             });
@@ -8302,7 +8345,7 @@ fn tick_spear(
         start,
         target.pos,
         dist_sqr,
-        f64::from(kind.attack_damage()),
+        f64::from(state.tuned.attack_damage(kind)),
         rng,
     );
     let goal = match action {

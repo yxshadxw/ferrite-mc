@@ -1403,7 +1403,8 @@ fn merchant_menu_trades_matching_inputs_and_tracks_uses() {
     f.set(0, item("emerald", 2));
     assert_eq!(f.slot(2), gives);
 
-    // The menu awards villager XP. The server spawns the player’s orb after the sale.
+    // Taking the output consumes the input, grants the villager experience and bumps the uses.
+    // The player's experience is an orb the villager drops, so the menu gives none.
     {
         let mut p = Clicker::new(&mut f.inv, false, &TestCrafter);
         f.menu.clicked(&mut p, 2, 0, Pickup);

@@ -167,7 +167,7 @@ impl<'a> BlockContainer<'a> {
             .and_then(ferrite_data::blocks::state)
             .map(|(name, _)| name)
             .unwrap_or_default();
-        let Some(size) = block_container::inventory_slots(name) else {
+        if block_container::command_slots(name).is_none() {
             return fail(
                 not_a_container,
                 &pos.map(|v| v.to_string()).each_ref().map(|v| &**v),
@@ -178,7 +178,7 @@ impl<'a> BlockContainer<'a> {
         } else {
             format!("minecraft:{name}")
         };
-        let items = block_container::load_slots(world, pos, size);
+        let items = block_container::load_command_slots(world, pos, &name);
         Ok(Self {
             world,
             pos,
@@ -188,7 +188,7 @@ impl<'a> BlockContainer<'a> {
     }
 
     fn store(&self) {
-        block_container::store_slots(self.world, self.pos, &self.name, &self.items);
+        block_container::store_command_slots(self.world, self.pos, &self.name, &self.items);
     }
 
     /// `Container.canPlaceItem`.

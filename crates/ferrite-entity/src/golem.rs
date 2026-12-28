@@ -61,8 +61,7 @@ pub fn shear(store: &mut EntityStore, key: EntityKey) -> Option<bool> {
 }
 
 /// Rolls Iron Golem melee damage: `base / 2.0 + nextInt(base as i32)` (`IronGolem.doHurtTarget`).
-pub fn iron_golem_damage(rng: &mut Rng) -> f32 {
-    let base = MobKind::IronGolem.attack_damage();
+pub fn iron_golem_damage(base: f32, rng: &mut Rng) -> f32 {
     let span = base as i32;
     if span > 0 {
         base / 2.0 + rng.next_int(span) as f32
@@ -383,8 +382,13 @@ pub fn tick_snow_golem(
     rng: &mut Rng,
     events: &mut Vec<MobEvent>,
 ) -> Option<(Option<Vec3>, Vec3)> {
-    let (target_key, target_pos) =
-        nearest_hostile_mob(store, key, start, MobKind::SnowGolem.follow_range(), false)?;
+    let (target_key, target_pos) = nearest_hostile_mob(
+        store,
+        key,
+        start,
+        mob::tuned(store, key).follow_range(MobKind::SnowGolem),
+        false,
+    )?;
     let target_eye =
         mob::state(store, target_key).map_or(1.0, |s| f64::from(s.kind.props().eye_height));
     let eye_height = f64::from(MobKind::SnowGolem.props().eye_height);
@@ -429,7 +433,10 @@ pub fn iron_golem_hit_player(
     rng: &mut Rng,
     events: &mut Vec<MobEvent>,
 ) {
-    let damage = iron_golem_damage(rng);
+    let damage = iron_golem_damage(
+        mob::tuned(store, key).attack_damage(MobKind::IronGolem),
+        rng,
+    );
     events.push(MobEvent::SpecialMelee {
         player: target.uuid,
         damage,
@@ -463,7 +470,10 @@ pub fn iron_golem_hit_mob(
     rng: &mut Rng,
     events: &mut Vec<MobEvent>,
 ) {
-    let damage = iron_golem_damage(rng);
+    let damage = iron_golem_damage(
+        mob::tuned(store, key).attack_damage(MobKind::IronGolem),
+        rng,
+    );
     let hurt = mob::bite(store, key, victim, damage, start);
     if matches!(hurt, Some(mob::Hurt::Survived { .. })) {
         // Apply vanilla `IronGolem.doHurtTarget` +0.4 vertical fling on top of knockback.
@@ -494,7 +504,7 @@ mod tests {
         let mut min = f32::MAX;
         let mut max = f32::MIN;
         for _ in 0..200 {
-            let d = iron_golem_damage(&mut rng);
+            let d = iron_golem_damage(MobKind::IronGolem.attack_damage(), &mut rng);
             assert!((7.5..=21.5).contains(&d), "unexpected damage {d}");
             min = min.min(d);
             max = max.max(d);

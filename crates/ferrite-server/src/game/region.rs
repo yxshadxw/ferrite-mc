@@ -2126,6 +2126,8 @@ pub struct Region {
     pub thrown_tridents: HashMap<Uuid, (Uuid, ferrite_item::ItemStack)>,
     /// The game time each armor stand was last hit; a second hit soon after breaks it.
     stand_hits: HashMap<Uuid, i64>,
+    /// Cushions someone sat down on, watched until they get up.
+    sat_on: Vec<Uuid>,
     /// Ravagers that a shield stunned in the running hit.
     stunned: Vec<ferrite_entity::EntityKey>,
     /// The bottle each splash potion in flight was thrown from, keyed by projectile uuid.
@@ -2401,6 +2403,7 @@ impl RegionData for Region {
             moving_pistons,
             thrown_tridents: HashMap::new(),
             stand_hits: HashMap::new(),
+            sat_on: Vec::new(),
             stunned: Vec::new(),
             thrown_potions: HashMap::new(),
             pending_swings: Vec::new(),
@@ -2850,6 +2853,23 @@ fn trader_key(entities: &EntityStore, trader: Uuid) -> Option<ferrite_entity::En
 /// Merges one player's trade snapshot into the merchant. Only new uses are applied, so a stale
 /// second screen cannot rewind another player's sale or go past `max_uses`; each applied sale
 /// credits trading gossip to the player whose menu made it.
+/// `Scoreboard.entityRemoved`: a mob that died takes its scores and team place with it.
+fn forget_dead(ctx: &TickContext, removed: &[ferrite_entity::EntityRecord]) {
+    let dead: HashSet<String> = removed
+        .iter()
+        .filter(|record| (record.data.mob.as_ref()).is_some_and(|mob| mob.health <= 0.0))
+        .map(|record| record.data.uuid.to_string())
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    let mut state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+    state.scores.retain(|(holder, _), _| !dead.contains(holder));
+    for team in state.teams.values_mut() {
+        team.members.retain(|member| !dead.contains(member));
+    }
+}
+
 fn merge_trader_trades(
     entities: &mut EntityStore,
     player: Uuid,
@@ -3973,6 +3993,21 @@ impl Player {
         }
         true
     }
+    fn border_of(&self, dimension: super::Dimension) -> super::world_border::WorldBorderState {
+        self.recipe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .borders
+            .of(dimension)
+            .clone()
+    }
+
+    /// Vanilla `ServerLevel.mayInteract`: nobody may change blocks outside the world border,
+    /// nor in the protected spawn.
+    fn may_not_touch(&self, at: [i32; 3], spawn: [f64; 3]) -> bool {
+        !self.border_of(self.dimension).holds_block(at[0], at[2]) || self.spawn_protected(at, spawn)
+    }
+
     /// Vanilla `DedicatedServer.isUnderSpawnProtection`: only operators may break, place on or
     /// use a block within `spawn-protection` blocks (on either horizontal axis) of the Overworld
     /// spawn, whatever their game mode. A server without operators protects nothing.
@@ -4151,6 +4186,48 @@ impl Player {
                 let origin = [clicked.x + dx, clicked.y + dy, clicked.z + dz];
                 let slot = self.hand_slot(p.hand.0);
                 self.menus.hung.push((origin, i32::from(face), slot));
+            }
+            return;
+        }
+        // `CushionItem.useOn`: on the top of a block only.
+        if held.name().and_then(super::cushion::color_of).is_some() {
+            let mut up = p.face.0 == 1;
+            let [x, z] = [clicked.x, clicked.z];
+            let aim = [
+                f64::from(x) + f64::from(p.cursor_x),
+                f64::from(clicked.y) + f64::from(p.cursor_y),
+                f64::from(z) + f64::from(p.cursor_z),
+            ];
+            let mut top = aim[1];
+            // `CUSHION_USES_COLLISION_SHAPE`: the aim is taken into the hollow.
+            if ferrite_data::blocks::state(clicked_state).is_some_and(|(name, _)| {
+                ferrite_data::tags::contains("block", "cushion_uses_collision_shape", name)
+            }) {
+                let feet = ferrite_math::Vec3::new(self.pos[0], self.pos[1], self.pos[2]);
+                let eye = combat::eye_position(feet);
+                let cell = [x, clicked.y, z];
+                if let Some(hit) =
+                    super::cushion::clip(clicked_state, cell, [eye.x, eye.y, eye.z], aim)
+                {
+                    (up, top) = hit;
+                }
+            }
+            if up {
+                let replaceable = ferrite_data::block_props::get(clicked_state).replaceable;
+                let y = clicked.y + i32::from(!replaceable);
+                // The entity stays in the cell the item was used on.
+                let at = [f64::from(x) + 0.5, top, f64::from(z) + 0.5];
+                let state = |[x, y, z]: [i32; 3]| {
+                    source
+                        .block(x, y, z)
+                        .and_then(|state| u16::try_from(state).ok())
+                        .filter(|state| usize::from(*state) < ferrite_data::blocks::STATE_COUNT)
+                };
+                if top.floor() as i32 <= y && super::cushion::can_be_placed(&state, at) {
+                    let yaw = (f64::from(self.yaw) / 90.0 + 0.5).floor().rem_euclid(4.0) * 90.0;
+                    let slot = self.hand_slot(p.hand.0);
+                    self.menus.seats.push((at, yaw as f32, slot));
+                }
             }
             return;
         }
@@ -6386,6 +6463,7 @@ impl Player {
             ],
             inventory: self.inventory.revision(),
             queued: self.menus.hung.len()
+                + self.menus.seats.len()
                 + self.menus.placed_entities.len()
                 + self.menus.vehicles.len()
                 + self.menus.popped.len()
@@ -6916,7 +6994,12 @@ impl Player {
             self.portal_pending = None;
             return;
         }
-        if self.portal_cooldown > 0 || self.watching_credits {
+        if self.portal_cooldown > 0 {
+            // `Entity.setAsInsidePortal`.
+            self.portal_cooldown = super::portal::COOLDOWN_TICKS;
+            return;
+        }
+        if self.watching_credits {
             return;
         }
         // The first way home from the End plays the credits (`WIN_GAME`) before anything moves.
@@ -6953,25 +7036,30 @@ impl Player {
                 return;
             }
             self.portal_ticks = 0;
+            // `ServerPlayer.findRespawnPositionAndUseSpawnBlock`: the way out of the End leads
+            // to the respawn point, in whichever dimension it is.
+            let respawn = self.spawn.filter(|&(dimension, _)| {
+                dimension != super::Dimension::End
+                    && self.dimension == super::Dimension::End
+                    && target == super::Dimension::Overworld
+            });
+            let target = respawn.map_or(target, |(dimension, _)| dimension);
             let scaled = match (self.dimension, target) {
-                (super::Dimension::End, super::Dimension::Overworld) => {
-                    // Leaving the end lands on the bed (respawn point), else at the world spawn.
-                    let spawn = self
-                        .spawn
-                        .filter(|(dimension, _)| *dimension == super::Dimension::Overworld)
-                        .map_or_else(
-                            || self.dimensions.spawn(super::Dimension::Overworld),
-                            |(_, pos)| pos,
-                        );
+                (super::Dimension::End, super::Dimension::End) => {
+                    let [x, z] = super::portal::gateway_exit(self.pos[0], self.pos[2]);
+                    [x, 0.0, z]
+                }
+                (super::Dimension::End, _) => {
+                    // Leaving the end lands on the bed or anchor, else at the world spawn.
+                    let spawn = respawn.map_or_else(
+                        || self.dimensions.spawn(super::Dimension::Overworld),
+                        |(_, pos)| pos,
+                    );
                     [
                         f64::from(spawn[0]) + 0.5,
                         f64::from(spawn[1]),
                         f64::from(spawn[2]) + 0.5,
                     ]
-                }
-                (super::Dimension::End, super::Dimension::End) => {
-                    let [x, z] = super::portal::gateway_exit(self.pos[0], self.pos[2]);
-                    [x, 0.0, z]
                 }
                 (_, super::Dimension::End) => super::portal::END_ARRIVAL,
                 _ => super::portal::scale(self.dimension, target, self.pos),
@@ -6982,13 +7070,36 @@ impl Player {
             return;
         };
         let target_source = self.dimensions.source(target).clone();
+        let border = self.border_of(target);
+        // `NetherPortalBlock.getPortalDestination`: a nether portal's exit is brought inside the
+        // border, and the chunks to load are the ones around that place.
+        let nether = self.dimension != super::Dimension::End
+            && (self.dimension == super::Dimension::Nether) != (target == super::Dimension::Nether);
+        let scaled = if nether {
+            let [x, z] = border.clamp(scaled[0], scaled[2], 0.0);
+            [x, scaled[1], z]
+        } else {
+            scaled
+        };
         target_source.prefetch(
             (scaled[0].floor() as i32).div_euclid(16),
             (scaled[2].floor() as i32).div_euclid(16),
             self.biome,
         );
+        // The chunks a new portal may look at.
+        let origin = scaled.map(|at| at.floor() as i32);
+        if nether {
+            for (x, z) in super::portal::create_chunks(origin) {
+                target_source.prefetch(x, z, self.biome);
+            }
+        }
+        // Where the player stands inside the portal they leave from.
+        let left = self
+            .source
+            .as_ref()
+            .and_then(|source| super::portal::rectangle(source.as_ref(), feet));
+        let mut yaw = self.yaw;
         let destination = match (self.dimension, target) {
-            (super::Dimension::End, super::Dimension::Overworld) => Some(scaled),
             (super::Dimension::End, super::Dimension::End) => {
                 super::end_fight::gateway_destination(
                     &target_source,
@@ -6996,6 +7107,7 @@ impl Player {
                     self.biome,
                 )
             }
+            (super::Dimension::End, _) => Some(scaled),
             (_, super::Dimension::End) => {
                 // The platform spans two chunks; both must be loaded before it is built.
                 for (x, z) in super::portal::END_PLATFORM_CHUNKS {
@@ -7003,12 +7115,26 @@ impl Player {
                 }
                 super::portal::create_end_platform(target_source.as_ref())
             }
-            _ => super::portal::find_portal(
-                target_source.as_ref(),
-                scaled,
-                super::portal::SEARCH_RADIUS,
-            )
-            .or_else(|| super::portal::create_portal(target_source.as_ref(), scaled)),
+            _ => {
+                // 16 blocks around the exit in the nether, 128 in the overworld.
+                let radius = if target == super::Dimension::Nether {
+                    16
+                } else {
+                    super::portal::SEARCH_RADIUS
+                };
+                let axis = left.map_or(super::portal::Axis::X, |portal| portal.axis);
+                super::portal::find_portal(target_source.as_ref(), origin, radius, &border)
+                    .or_else(|| {
+                        super::portal::create_portal(target_source.as_ref(), origin, axis, &border)
+                    })
+                    .and_then(|block| super::portal::rectangle(target_source.as_ref(), block))
+                    .map(|exit| {
+                        if exit.axis != axis {
+                            yaw += 90.0;
+                        }
+                        exit.place(left.map_or([0.5, 0.0], |portal| portal.relative(self.pos)))
+                    })
+            }
         };
         let Some(destination) = destination else {
             // The destination chunk is still loading; retry on the next tick.
@@ -7021,7 +7147,7 @@ impl Player {
             self.pos = destination;
             self.teleport();
         } else {
-            self.change_dimension(target, destination, self.yaw, self.pitch);
+            self.change_dimension(target, destination, yaw, self.pitch);
         }
         self.portal_cooldown = super::portal::COOLDOWN_TICKS;
         let sound =
@@ -7315,7 +7441,7 @@ impl Player {
         self.prefetched = 0;
         self.awaiting_batch = false;
         self.portal_ticks = 0;
-        self.portal_cooldown = 200;
+        self.portal_cooldown = super::portal::COOLDOWN_TICKS;
         self.survival.last_pos = pos;
         if old_dimension == dimension {
             // The client keeps its level when the dimension key is unchanged, so chunks of the
@@ -7354,7 +7480,7 @@ impl Player {
                 debug: false,
                 flat: self.flat,
                 death_location: death_location(&self.last_death),
-                portal_cooldown: VarInt(200),
+                portal_cooldown: VarInt(super::portal::COOLDOWN_TICKS as i32),
                 sea_level: VarInt(dimension.sea_level()),
                 data_to_keep: 3,
             },
@@ -8365,7 +8491,7 @@ impl Player {
                     let world = plugin_world_name(self.world_id);
                     match p.status.0 {
                         0 if self.can_interact_block(pos)
-                            && !self.spawn_protected([pos.x, pos.y, pos.z], spawn) =>
+                            && !self.may_not_touch([pos.x, pos.y, pos.z], spawn) =>
                         {
                             let clicked = crate::game::plugin_types::BlockPosition {
                                 x: pos.x,
@@ -8430,7 +8556,7 @@ impl Player {
                                 && let Some(state) = self.state_at(location)
                                 && state != 0
                                 && self.can_interact_block(pos)
-                                && !self.spawn_protected([pos.x, pos.y, pos.z], spawn)
+                                && !self.may_not_touch([pos.x, pos.y, pos.z], spawn)
                             {
                                 self.breaking = None;
                                 // `STOP_DESTROY_BLOCK`: seven tenths are enough, for a client
@@ -8476,7 +8602,7 @@ impl Player {
                             },
                         )
                     });
-                    if allowed && !self.spawn_protected([clicked.x, clicked.y, clicked.z], spawn) {
+                    if allowed && !self.may_not_touch([clicked.x, clicked.y, clicked.z], spawn) {
                         let before = self.use_mark(&p);
                         self.look.clicked = Some(super::block_use::Click::new(&p));
                         let used = (0..=1).contains(&p.hand.0)
@@ -10172,6 +10298,24 @@ impl Region {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
+        let changed = super::jukebox::take_changed(source, |at| {
+            self.held_chunks
+                .contains_key(&ChunkPos(at[0].div_euclid(16), at[2].div_euclid(16)))
+        });
+        for (at, song) in changed {
+            self.songs.retain(|(other, _)| *other != at);
+            self.songs.extend(song.map(|(_, ticks)| (at, ticks)));
+            // Level event 1010 starts the music of a song, 1011 stops it.
+            let update = packet(&LevelEvent {
+                event: if song.is_some() { 1010 } else { 1011 },
+                location: ferrite_protocol::types::BlockPos::new(at[0], at[1], at[2]).pack(),
+                data: song.map_or(0, |(id, _)| id),
+                global: false,
+            });
+            let chunk = (at[0].div_euclid(16), at[2].div_euclid(16));
+            let tracking = ctx.tracking.lock().unwrap_or_else(|e| e.into_inner());
+            broadcast_tracked_chunk(&tracking, ctx.world_id, chunk, &update);
+        }
         for (at, left) in std::mem::take(&mut self.songs) {
             let playing = source
                 .block(at[0], at[1], at[2])
@@ -11246,6 +11390,59 @@ impl Region {
         self.tick_mobs_with_owner_attacks(ctx, blocks, &[]);
     }
 
+    /// Brings every mob's attributes up to what `/attribute` and `attributes` tags last set.
+    fn tune_mobs(&mut self, ctx: &TickContext) {
+        let revision = super::attributes::REVISION.load(std::sync::atomic::Ordering::Acquire);
+        let stale: Vec<_> = (self.entities.keys().iter())
+            .copied()
+            .filter(|&key| {
+                (self.entities.data(key))
+                    .and_then(|data| data.mob.as_ref())
+                    .is_some_and(|mob| mob.tuned.revision != revision)
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+        let mut changed = Vec::new();
+        for key in stale {
+            let Some(data) = self.entities.data_mut(key) else {
+                continue;
+            };
+            let Some(mob) = data.mob.as_mut() else {
+                continue;
+            };
+            let before = mob.tuned;
+            mob.tuned = super::attributes::tuned(&state.more.attributes, data.uuid, data.kind);
+            mob.tuned.revision = revision;
+            mob.health = mob.health.min(mob.max_health());
+            if (ferrite_entity::mob::Tuned { revision, ..before }) == mob.tuned {
+                continue;
+            }
+            // The hitbox follows the `scale` attribute.
+            let ratio = mob.tuned.scale.unwrap_or(1.0) / before.scale.unwrap_or(1.0);
+            data.width *= f64::from(ratio);
+            data.height *= f64::from(ratio);
+            data.tracker.attributes_changed();
+            changed.push(key);
+        }
+        drop(state);
+        let players = &self.players;
+        for key in changed {
+            let Some(data) = self.entities.data(key) else {
+                continue;
+            };
+            let update = UpdateAttributes {
+                entity_id: VarInt(data.id),
+                attributes: ferrite_entity::tracker::default_attributes(data),
+            };
+            tracker::broadcast(&self.entities, key, &update, &mut |viewer, bytes| {
+                deliver(players, ctx, viewer, bytes);
+            });
+        }
+    }
+
     /// Locks the game state and rules for one mob pass. `Region::tick` already holds both
     /// readings and calls [`Region::tick_mobs_with_env`] directly.
     #[cfg(test)]
@@ -11287,6 +11484,7 @@ impl Region {
     ) {
         let timings = self.timings.clone();
         let prep_scope = timings.as_ref().map(|t| t.scope("mobs/prep"));
+        self.tune_mobs(ctx);
         self.tick_inhabited();
         // The villager schedule runs before AI so each villager has this tick's activity and
         // destination. `/tick freeze` already guards this call at the region level.
@@ -11550,6 +11748,9 @@ impl Region {
             for player in self.players.values_mut() {
                 player.leads_mob = false;
             }
+        }
+        if !self.sat_on.is_empty() {
+            self.note_get_ups();
         }
         // `BlockAttachedEntity.tick` looks every 100 ticks.
         if self.tick_clock % 100 == 0 {
@@ -12497,7 +12698,17 @@ impl Region {
         drop(pass_scope);
         let insert_scope = timings.as_ref().map(|t| t.scope("mobs/insert"));
         let mut natural_inserted = false;
+        // `SpawnPlacementTypes`: nothing spawns outside the world border.
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
+        let inside =
+            |at: ferrite_math::Vec3| border.holds_block(at.x.floor() as i32, at.z.floor() as i32);
         for mut record in natural {
+            if !inside(record.pos) {
+                continue;
+            }
             if let Some((hooks, _)) = &spawn_hooks
                 && !hooks
                     .mob_spawn_allowed(
@@ -12709,7 +12920,10 @@ impl Region {
                 &spawn_env,
                 &patrol_players,
                 &mut self.rng,
-            ) {
+            )
+            .into_iter()
+            .filter(|record| inside(record.pos))
+            {
                 if !spawn_allowed(&spawn_hooks, &record, ctx.dimension) {
                     continue;
                 }
@@ -15810,12 +16024,19 @@ impl Region {
             return;
         }
         let uuids: Vec<Uuid> = self.players.keys().copied().collect();
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
         for uuid in uuids {
             let Some(p) = self.players.get_mut(&uuid) else {
                 continue;
             };
             let uses = std::mem::take(&mut p.uses);
             for (id, hand) in uses {
+                if !self.target_inside(id, &border) {
+                    continue;
+                }
                 let before = self.interaction_mark(uuid, id);
                 self.resolve_use(ctx, uuid, id, hand);
                 // `handleInteract`: a use that did something swings the arm.
@@ -15826,6 +16047,22 @@ impl Region {
                 }
             }
         }
+    }
+
+    /// `handleAttack` and `handleInteract`: an entity outside the world border is out of reach.
+    fn target_inside(&self, id: i32, border: &super::world_border::WorldBorderState) -> bool {
+        let at = self
+            .entities
+            .key_of(id)
+            .and_then(|key| self.entities.pos(key))
+            .map(|pos| [pos.x, pos.z])
+            .or_else(|| {
+                self.players
+                    .values()
+                    .find(|p| p.entity == id)
+                    .map(|p| [p.pos[0], p.pos[2]])
+            });
+        at.is_none_or(|[x, z]| border.holds_block(x.floor() as i32, z.floor() as i32))
     }
 
     /// What a right-click on an entity may change.
@@ -15886,6 +16123,23 @@ impl Region {
         let gamemode = p.gamemode;
         let sneaking = p.sneaking;
         if self.entities.data(key).is_some_and(is_fixed_frame) {
+            return;
+        }
+        // `Cushion.interact`: one sitter, and a sneaking player does not sit.
+        if let Some(cushion) = self
+            .entities
+            .data(key)
+            .filter(|data| ferrite_data::entity_props::get(data.kind).key == "minecraft:cushion")
+            && !sneaking
+            && super::ride::passengers_of(cushion.uuid).is_empty()
+        {
+            let seat = cushion.uuid;
+            if super::ride::mount(uuid, seat, false).is_ok()
+                && let Some(pos) = self.entities.pos(key)
+            {
+                self.play_sound_near(pos, "minecraft:entity.cushion.sit", 1.0, 1.0);
+                self.sat_on.push(seat);
+            }
             return;
         }
         // A map with too many markers does not go into a frame.
@@ -18949,7 +19203,10 @@ impl Region {
                     .data(key)
                     .and_then(|d| d.metadata.get(ferrite_entity::pig::BOOST_TIME_INDEX))
                     .is_some_and(|v| matches!(v, MetaValue::Int(t) if *t > 0));
-                let steer = ferrite_entity::pig::steer_velocity(true, rider_yaw, boost_active);
+                let speed =
+                    ferrite_entity::mob::tuned(&self.entities, key).movement_speed(MobKind::Pig);
+                let steer =
+                    ferrite_entity::pig::steer_velocity(speed, true, rider_yaw, boost_active);
                 if let Some(state) = ferrite_entity::mob::state_mut(&mut self.entities, key) {
                     state.no_ai = true;
                     state.ride_controlled = true;
@@ -19016,7 +19273,10 @@ impl Region {
                     .data(key)
                     .and_then(|d| d.metadata.get(ferrite_entity::strider::BOOST_TIME_INDEX))
                     .is_some_and(|v| matches!(v, MetaValue::Int(t) if *t > 0));
-                let steer = ferrite_entity::strider::steer_velocity(true, rider_yaw, boost_active);
+                let speed = ferrite_entity::mob::tuned(&self.entities, key)
+                    .movement_speed(MobKind::Strider);
+                let steer =
+                    ferrite_entity::strider::steer_velocity(speed, true, rider_yaw, boost_active);
                 if let Some(state) = ferrite_entity::mob::state_mut(&mut self.entities, key) {
                     state.no_ai = true;
                     state.ride_controlled = true;
@@ -19203,6 +19463,15 @@ impl Region {
                             "item_frame" => ferrite_item::item_id("minecraft:item_frame"),
                             "glow_item_frame" => ferrite_item::item_id("minecraft:glow_item_frame"),
                             "armor_stand" => ferrite_item::item_id("minecraft:armor_stand"),
+                            "cushion" => cushion_item(
+                                match data
+                                    .metadata
+                                    .get(ferrite_entity::non_mob::CUSHION_COLOR_INDEX)
+                                {
+                                    Some(MetaValue::DyeColor(color)) => *color,
+                                    _ => 0,
+                                },
+                            ),
                             "end_crystal" => ferrite_item::item_id("minecraft:end_crystal"),
                             _ => None,
                         })?;
@@ -19236,14 +19505,19 @@ impl Region {
                 trident,
             });
         }
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
         for Pending {
             uuid,
-            attacks,
+            mut attacks,
             ticks,
             bow,
             trident,
         } in pending
         {
+            attacks.retain(|&id| self.target_inside(id, &border));
             if let Some((charge, yaw, pitch)) = bow {
                 if trident {
                     if charge * 20.0 >= arrow::TRIDENT_MIN_DRAW as f32 {
@@ -20834,7 +21108,7 @@ impl Region {
         if player.gamemode == 3 || player.gamemode == 2 {
             return false;
         }
-        !player.spawn_protected(at, ctx.spawn)
+        !player.may_not_touch(at, ctx.spawn)
     }
 
     fn projectile_hit_block(
@@ -23053,6 +23327,24 @@ impl Region {
                 continue;
             };
             let origin = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
+            if ferrite_data::entity_props::get(data.kind).key == "minecraft:cushion" {
+                let state = |[x, y, z]: [i32; 3]| {
+                    source
+                        .block(x, y, z)
+                        .and_then(|state| u16::try_from(state).ok())
+                        .filter(|state| usize::from(*state) < ferrite_data::blocks::STATE_COUNT)
+                };
+                let burns = state(origin)
+                    .and_then(ferrite_data::blocks::state)
+                    .is_some_and(|(name, _)| ferrite_data::tags::contains("block", "fire", name));
+                // An unloaded chunk proves nothing.
+                if state(origin).is_some()
+                    && (burns || !super::cushion::survives(&state, [pos.x, pos.y, pos.z]))
+                {
+                    fallen.push(key);
+                }
+                continue;
+            }
             let facing = data.spawn_data;
             let Some(&direction) = usize::try_from(facing)
                 .ok()
@@ -23252,6 +23544,68 @@ impl Region {
         }
     }
 
+    /// Sets down the cushions a player used, one to a spot.
+    fn set_cushions(&mut self, p: &mut Player) {
+        for (at, yaw, slot) in std::mem::take(&mut p.menus.seats) {
+            let held = p.inventory.get(slot).clone();
+            let Some(color) = held.name().and_then(super::cushion::color_of) else {
+                continue;
+            };
+            let pos = ferrite_math::Vec3::new(at[0], at[1], at[2]);
+            let Some(mut record) =
+                ferrite_entity::non_mob::new_non_mob("minecraft:cushion", pos, yaw)
+            else {
+                continue;
+            };
+            let taken = self.entities.keys().iter().any(|&key| {
+                let cushion =
+                    (self.entities.data(key)).is_some_and(|data| data.kind == record.data.kind);
+                cushion
+                    && self.entities.pos(key).is_some_and(|other| {
+                        (other.x - pos.x).abs() < 1.0
+                            && (other.y - pos.y).abs() < 0.25
+                            && (other.z - pos.z).abs() < 1.0
+                    })
+            });
+            if taken {
+                continue;
+            }
+            record.data.metadata.set(
+                ferrite_entity::non_mob::CUSHION_COLOR_INDEX,
+                MetaValue::DyeColor(color),
+            );
+            let record = super::entity_save::apply_item_data(record, &held, p.permission > 0);
+            self.entities.insert(record);
+            self.play_sound_late(pos, "minecraft:entity.cushion.place", 0.75, 0.8, 4);
+            if p.gamemode != 1 {
+                p.inventory.remove(slot, 1);
+                send(
+                    p,
+                    &SetPlayerInventory {
+                        slot: VarInt(slot as i32),
+                        item: p.inventory.get(slot).clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// `Cushion.removePassenger`: a cushion that stays sounds when its sitter gets up.
+    fn note_get_ups(&mut self) {
+        let mut sat_on = std::mem::take(&mut self.sat_on);
+        sat_on.retain(|&seat| {
+            let occupied = !super::ride::passengers_of(seat).is_empty();
+            if !occupied
+                && let Some(pos) =
+                    trader_key(&self.entities, seat).and_then(|key| self.entities.pos(key))
+            {
+                self.play_sound_near(pos, "minecraft:entity.cushion.get_up", 1.0, 1.0);
+            }
+            occupied
+        });
+        self.sat_on = sat_on;
+    }
+
     fn is_placed_entity(&self, key: ferrite_entity::EntityKey) -> bool {
         self.entities.data(key).is_some_and(|data| {
             matches!(
@@ -23261,6 +23615,7 @@ impl Region {
                     | "minecraft:glow_item_frame"
                     | "minecraft:armor_stand"
                     | "minecraft:leash_knot"
+                    | "minecraft:cushion"
             )
         })
     }
@@ -23347,6 +23702,14 @@ impl Region {
         }
         let kind = ferrite_data::entity_props::get(data.kind).key;
         let uuid = data.uuid;
+        let data_color = match data
+            .metadata
+            .get(ferrite_entity::non_mob::CUSHION_COLOR_INDEX)
+        {
+            Some(MetaValue::DyeColor(color)) => *color,
+            _ => 0,
+        };
+        let name = data.custom_name.clone();
         // `ItemFrame.canHurtWhenFixed`: only creative mode removes a fixed frame, item and all.
         let fixed = is_fixed_frame(data);
         if fixed && blow != Blow::Creative {
@@ -23414,11 +23777,24 @@ impl Region {
             // A knot gives nothing itself: the leads go back to the mobs' own drop.
             let own = match kind {
                 "minecraft:leash_knot" => None,
+                "minecraft:cushion" => cushion_item(data_color),
                 // `ArmorStand.brokenByAnything`: a blast leaves only what it wore.
                 "minecraft:armor_stand" if blow == Blow::Blast => None,
                 other => ferrite_item::item_id(other),
             };
-            drops.extend(own.map(|item| ferrite_item::ItemStack::with_count(item, 1)));
+            drops.extend(own.map(|item| {
+                let mut stack = ferrite_item::ItemStack::with_count(item, 1);
+                // `Cushion.getCushionItemStackWithData` keeps the name.
+                if kind == "minecraft:cushion"
+                    && let Some(name) = &name
+                {
+                    stack.components.insert(
+                        ferrite_item::component_ids::CUSTOM_NAME,
+                        ferrite_item::Component::Opaque(ferrite_nbt::Tag::String(name.clone())),
+                    );
+                }
+                stack
+            }));
         }
         let sound = match (kind, broken) {
             ("minecraft:painting", _) => "minecraft:entity.painting.break",
@@ -23427,6 +23803,7 @@ impl Region {
             ("minecraft:glow_item_frame", true) => "minecraft:entity.glow_item_frame.break",
             ("minecraft:glow_item_frame", false) => "minecraft:entity.glow_item_frame.remove_item",
             ("minecraft:armor_stand", _) => "minecraft:entity.armor_stand.break",
+            ("minecraft:cushion", _) => "minecraft:entity.cushion.break",
             _ => "minecraft:item.lead.untied",
         };
         self.play_sound_near(pos, sound, 1.0, 1.0);
@@ -23436,7 +23813,14 @@ impl Region {
                 flags.set(Flags::REMOVED, true);
             }
         }
-        if creative {
+        // Hanging things and cushions answer to the `entity_drops` rule; a stand's items don't.
+        let entity_drops = ctx
+            .rules
+            .lock()
+            .ok()
+            .and_then(|rules| rules.get_bool("entity_drops"))
+            .unwrap_or(true);
+        if creative || (!entity_drops && kind != "minecraft:armor_stand") {
             return;
         }
         let block = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
@@ -23444,6 +23828,41 @@ impl Region {
             for record in item::drop_from_container_stack(block, &stack, &mut self.rng) {
                 self.entities.insert(record);
             }
+        }
+    }
+
+    /// `Cushion.thunderHit`: a new bolt destroys the cushions around it. Frames, paintings and
+    /// armor stands stand through it.
+    fn strike_cushions(&mut self, ctx: &TickContext) {
+        let is = |key: ferrite_entity::EntityKey, name: &str| {
+            (self.entities.data(key))
+                .is_some_and(|data| ferrite_data::entity_props::get(data.kind).key == name)
+        };
+        let bolts: Vec<_> = (self.entities.keys().iter().copied())
+            .filter(|&key| {
+                is(key, "minecraft:lightning_bolt")
+                    && self.entities.data(key).is_some_and(|d| d.tick_count == 0)
+            })
+            .filter_map(|key| self.entities.pos(key))
+            .collect();
+        if bolts.is_empty() {
+            return;
+        }
+        let reach = ferrite_entity::lightning::STRIKE_RADIUS;
+        let struck: Vec<_> = (self.entities.keys().iter().copied())
+            .filter(|&key| {
+                is(key, "minecraft:cushion")
+                    && self.entities.pos(key).is_some_and(|at| {
+                        bolts.iter().any(|bolt| {
+                            (at.x - bolt.x).abs() <= reach
+                                && (at.y - bolt.y).abs() <= reach
+                                && (at.z - bolt.z).abs() <= reach
+                        })
+                    })
+            })
+            .collect();
+        for key in struck {
+            self.punch_placed(ctx, key, Blow::Everything);
         }
     }
 
@@ -26659,9 +27078,17 @@ impl Region {
         if vanilla {
             let dimension = p.dimensions.respawn_dimension();
             let [x, y, z] = p.dimensions.spawn(dimension);
+            let border = p.border_of(dimension);
+            let source = p.dimensions.source(dimension).clone();
+            let ([x, y, z], radius) =
+                super::spawn_finder::within_border(&border, [x, y, z], radius, |x, z| {
+                    source.spawn_height(x, z)
+                });
             let at = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
-            let source = Some(p.dimensions.source(dimension).as_ref());
-            return (dimension, self.spread_spawn(source, dimension, at, radius));
+            return (
+                dimension,
+                self.spread_spawn(Some(source.as_ref()), dimension, at, radius),
+            );
         }
         let at = self.spread_spawn(p.source.as_deref(), p.dimension, spawn, radius);
         (p.dimension, at)
@@ -27135,6 +27562,7 @@ impl Region {
                 deferred_golems.push(id);
             }
             self.hang_paintings(&mut *p, ctx);
+            self.set_cushions(&mut *p);
             self.tie_leads(&mut *p, ctx);
             let uuid = p.uuid;
             explosions.extend(
@@ -27707,6 +28135,7 @@ impl Region {
                     self.tick_bobbers(&blocks, ctx.raining);
                 }
                 if has_lightning || self.entities.len() != pre_redstone_entities {
+                    self.strike_cushions(ctx);
                     ferrite_entity::lightning::tick_lightning(&mut self.entities);
                 }
                 if has_vehicle {
@@ -28003,6 +28432,7 @@ impl Region {
             let _scope = timings.as_ref().map(|t| t.scope("track/sweep"));
             let removed = self.entities.sweep_removed();
             self.spill_vehicles(&removed);
+            forget_dead(ctx, &removed);
             let held = &self.held_chunks;
             self.entities
                 .take_crossing_outside(|cx, cz| held.contains_key(&ChunkPos(cx, cz)))
@@ -34709,9 +35139,12 @@ mod tests {
         let record = old.remove(key).expect("villager record");
         let mut new = EntityStore::default();
         let new_key = new.insert(record);
-        assert_eq!(old.keys().len(), 1, "the first sale left an experience orb");
-        let first_orb = old.data(old.keys()[0]).unwrap();
-        assert!((3..=6).contains(&ferrite_entity::experience::value(first_orb)));
+        // Only the orb of Alice's sale stays behind.
+        assert_eq!(old.keys().len(), 1);
+        assert!(
+            old.data(old.keys()[0])
+                .is_some_and(|data| data.orb.is_some())
+        );
         assert!(trader_key(&old, uuid).is_none());
         assert!(trader_key(&new, uuid).is_some());
         assert_eq!(
@@ -36063,6 +36496,98 @@ mod tests {
 
         assert!(region.use_leash_knot(&ctx, uuid, knot));
         assert_eq!(leash(&region), Some((uuid, 3006)));
+    }
+
+    /// `Entity.setAsInsidePortal`: the portal arrived in does nothing until it is left.
+    #[test]
+    fn standing_in_the_portal_arrived_in_never_travels_back() {
+        let ctx = tick_context();
+        let mut player = test_player(Uuid::from_u128(0x9047), 1, [4.5, 65.0, 4.5], 1, &ctx);
+        let rules = SurvivalRules::from(&ctx.rules.lock().unwrap());
+        let portal = crate::game::portal::portal_state(crate::game::portal::Axis::X);
+        player.portal_cooldown = crate::game::portal::COOLDOWN_TICKS;
+        for _ in 0..500 {
+            player.tick_portal_inner(false, &rules, [4, 65, 4], portal);
+        }
+        assert_eq!(player.portal_cooldown, crate::game::portal::COOLDOWN_TICKS);
+        assert!(player.portal_pending.is_none());
+        for _ in 0..crate::game::portal::COOLDOWN_TICKS {
+            player.tick_portal_inner(false, &rules, [4, 65, 4], Some(0));
+        }
+        assert_eq!(player.portal_cooldown, 0);
+    }
+
+    #[test]
+    fn lightning_takes_the_cushion_and_the_drop_rule_is_kept() {
+        let (mut region, ctx) = (Region::default(), tick_context());
+        ctx.rules
+            .lock()
+            .unwrap()
+            .set("entity_drops", "false")
+            .unwrap();
+        let at = ferrite_math::Vec3::new(1.5, 65.0, 2.5);
+        let cushion = region
+            .entities
+            .insert(ferrite_entity::non_mob::new_non_mob("minecraft:cushion", at, 0.0).unwrap());
+        region
+            .entities
+            .insert(ferrite_entity::lightning::new_lightning(at));
+        region.strike_cushions(&ctx);
+        assert!((region.entities.flags(cushion)).is_some_and(|flags| flags.has(Flags::REMOVED)));
+        assert!(
+            region.entities.keys().iter().all(|&key| {
+                (region.entities.data(key)).is_some_and(|data| data.item.is_none())
+            })
+        );
+    }
+
+    #[test]
+    fn a_dead_mob_loses_its_scores() {
+        let ctx = tick_context();
+        let mut record = mob::new_mob(
+            MobKind::Pig,
+            ferrite_math::Vec3::new(0.5, 64.0, 0.5),
+            &mut Rng::new(1),
+        );
+        let holder = record.data.uuid.to_string();
+        let score = (holder.clone(), "kills".to_owned());
+        ctx.state.lock().unwrap().scores.insert(score.clone(), 3);
+        forget_dead(&ctx, std::slice::from_ref(&record));
+        assert!(ctx.state.lock().unwrap().scores.contains_key(&score));
+        record.data.mob.as_mut().unwrap().health = 0.0;
+        forget_dead(&ctx, &[record]);
+        assert!(!ctx.state.lock().unwrap().scores.contains_key(&score));
+    }
+
+    #[test]
+    fn a_broken_cushion_drops_its_colour_and_name() {
+        let (mut region, ctx) = (Region::default(), tick_context());
+        let at = ferrite_math::Vec3::new(1.5, 65.0, 2.5);
+        let mut record =
+            ferrite_entity::non_mob::new_non_mob("minecraft:cushion", at, 0.0).unwrap();
+        record.data.custom_name = Some("Seat".to_owned());
+        record.data.metadata.set(
+            ferrite_entity::non_mob::CUSHION_COLOR_INDEX,
+            MetaValue::DyeColor(14),
+        );
+        let key = region.entities.insert(record);
+        assert!(region.is_placed_entity(key));
+        region.punch_placed(&ctx, key, Blow::Hit);
+        let dropped: Vec<_> = (region.entities.keys().iter())
+            .filter_map(|&key| region.entities.data(key))
+            .filter(|data| data.item.is_some())
+            .map(ferrite_entity::item::full_stack)
+            .collect();
+        let [stack] = &dropped[..] else {
+            panic!("dropped {dropped:?}");
+        };
+        assert_eq!(stack.name(), Some("minecraft:red_cushion"));
+        assert!(
+            stack
+                .components
+                .get(ferrite_item::component_ids::CUSTOM_NAME)
+                .is_some()
+        );
     }
 
     #[test]
@@ -39945,6 +40470,12 @@ fn framed_map(
         return Ok(None);
     };
     super::map::store_for(&root, ferrite_command::gamerule::DATA_VERSION)?.live(id)
+}
+
+/// The item of a cushion with the dye colour `color`.
+fn cushion_item(color: i32) -> Option<u16> {
+    let dye = super::entity_layout::DYES.get(usize::try_from(color).ok()?)?;
+    ferrite_item::item_id(&format!("minecraft:{dye}_cushion"))
 }
 
 fn is_item_frame(kind: u16) -> bool {

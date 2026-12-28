@@ -54,6 +54,8 @@ pub fn is_shulker_box(name: &str) -> bool {
 fn entity_type(block: &str) -> &str {
     if is_shulker_box(block) {
         "minecraft:shulker_box"
+    } else if block.ends_with("_shelf") {
+        "minecraft:shelf"
     } else {
         block
     }
@@ -79,6 +81,122 @@ pub fn inventory_slots(name: &str) -> Option<usize> {
         "brewing_stand" => super::brewing::SLOTS,
         _ => return None,
     })
+}
+
+fn short(name: &str) -> &str {
+    name.strip_prefix("minecraft:").unwrap_or(name)
+}
+
+/// The slot count of a block a command can reach into: the hopper inventories of
+/// [`inventory_slots`], and the blocks that only show or play what they hold.
+pub fn command_slots(name: &str) -> Option<usize> {
+    inventory_slots(name).or_else(|| {
+        Some(match short(name) {
+            "jukebox" | "decorated_pot" => 1,
+            "chiseled_bookshelf" => super::bookshelf::SLOTS,
+            name if name.ends_with("_shelf") => 3,
+            _ => return None,
+        })
+    })
+}
+
+/// The key a one-stack block keeps its stack under.
+fn single_key(name: &str) -> Option<&'static str> {
+    match short(name) {
+        "jukebox" => Some("RecordItem"),
+        "decorated_pot" => Some("item"),
+        _ => None,
+    }
+}
+
+/// The stacks of a block of [`command_slots`].
+pub fn load_command_slots(source: &AnvilChunkSource, pos: [i32; 3], name: &str) -> Vec<ItemStack> {
+    let size = command_slots(name).unwrap_or(0);
+    if let Some(key) = single_key(name) {
+        let entity = source.block_entity(pos[0], pos[1], pos[2]);
+        let stack = entity.and_then(|entity| match entity.data.get(key) {
+            Some(Tag::Compound(stack)) => ItemStack::from_nbt(stack).ok(),
+            _ => None,
+        });
+        return vec![stack.unwrap_or_else(ItemStack::empty)];
+    }
+    if short(name) == "chiseled_bookshelf" {
+        return super::bookshelf::load(source, pos).items.to_vec();
+    }
+    load_slots(source, pos, size)
+}
+
+/// `Container.setItem` on each slot of a block of [`command_slots`] that changed: what the
+/// block looks like and plays follows.
+pub fn store_command_slots(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    name: &str,
+    items: &[ItemStack],
+) {
+    let state = source
+        .block(pos[0], pos[1], pos[2])
+        .and_then(|state| u16::try_from(state).ok());
+    let set_state = |next: Option<u16>| {
+        if let Some(next) = next.filter(|&next| Some(next) != state) {
+            let _ = source.set_block(pos[0], pos[1], pos[2], u32::from(next));
+        }
+    };
+    if let Some(key) = single_key(name) {
+        let stack = items.first().cloned().unwrap_or_else(ItemStack::empty);
+        if load_command_slots(source, pos, name).first() == Some(&stack) {
+            return;
+        }
+        let Some(type_id) = ferrite_data::registries::id("minecraft:block_entity_type", name)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            return;
+        };
+        let nbt = (!stack.is_empty()).then(|| stack.to_nbt().ok()).flatten();
+        let _ = source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
+            let entity = entity.get_or_insert_with(|| {
+                let mut data = Compound::new();
+                data.insert("id".into(), Tag::String(name.into()));
+                data.insert("x".into(), Tag::Int(pos[0]));
+                data.insert("y".into(), Tag::Int(pos[1]));
+                data.insert("z".into(), Tag::Int(pos[2]));
+                BlockEntity { type_id, data }
+            });
+            match nbt {
+                Some(nbt) => drop(entity.data.insert(key.into(), Tag::Compound(nbt))),
+                None => drop(entity.data.shift_remove(key)),
+            }
+            (true, ())
+        });
+        if short(name) == "jukebox" {
+            let has = if stack.is_empty() { "false" } else { "true" };
+            set_state(state.and_then(|s| super::blocks::with_props(s, &[("has_record", has)])));
+            super::jukebox::changed(source, pos, &stack);
+        }
+        return;
+    }
+    if short(name) == "chiseled_bookshelf" {
+        let mut data = super::bookshelf::load(source, pos);
+        let mut next = state;
+        for (slot, stack) in items.iter().enumerate().take(super::bookshelf::SLOTS) {
+            // Only books go in; anything else leaves the slot as it is.
+            let book = stack
+                .name()
+                .is_some_and(super::bookshelf::is_bookshelf_book);
+            if data.items[slot] == *stack || !(book || stack.is_empty()) {
+                continue;
+            }
+            data.items[slot] = stack.clone();
+            data.last_interacted_slot = slot as i32;
+            let occupied = if stack.is_empty() { "false" } else { "true" };
+            let property = format!("slot_{slot}_occupied");
+            next = next.and_then(|s| super::blocks::with_props(s, &[(&property, occupied)]));
+        }
+        super::bookshelf::store(source, pos, &data);
+        set_state(next);
+        return;
+    }
+    store_slots(source, pos, name, items);
 }
 
 /// The items of any block entity inventory with `Items` in its NBT, sized to its slot count.

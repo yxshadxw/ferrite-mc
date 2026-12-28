@@ -1259,6 +1259,7 @@ fn gen_block_props(path: &Path) -> String {
     shape_ids.insert(FULL_SHAPE.to_string(), 1);
     let mut state_collision: Vec<usize> = Vec::with_capacity(states.len());
     let mut state_occlusion: Vec<usize> = Vec::with_capacity(states.len());
+    let mut state_outline: Vec<usize> = Vec::with_capacity(states.len());
     let mut state_faces: Vec<[usize; 6]> = Vec::with_capacity(states.len());
 
     for (index, state) in states.iter().enumerate() {
@@ -1389,6 +1390,20 @@ fn gen_block_props(path: &Path) -> String {
             "occlusion",
             id,
         ));
+        // Data extracted before outlines were: the collision shape is the closest one.
+        let outline = if state.get("outline").is_some() {
+            "outline"
+        } else {
+            if index == 0 {
+                println!(
+                    "cargo:warning={}: block states have no `outline` field, so cushions use \
+                     collision shapes; rerun `python tools/fetch_vanilla.py`",
+                    path.display()
+                );
+            }
+            "collision"
+        };
+        state_outline.push(shape_index(&mut shapes, &mut shape_ids, state, outline, id));
     }
 
     let mut out = header("ferrite/block_states.json");
@@ -1434,6 +1449,12 @@ fn gen_block_props(path: &Path) -> String {
     out.push_str("/// State id -> index into [`SHAPES`] for the occlusion shape.\n");
     out.push_str("static STATE_OCCLUSION: &[u16] = &[\n");
     let rows: Vec<String> = state_occlusion.iter().map(usize::to_string).collect();
+    items(&mut out, "    ", &rows);
+    out.push_str("\n];\n\n");
+
+    out.push_str("/// State id -> index into [`SHAPES`] for the outline shape.\n");
+    out.push_str("static STATE_OUTLINE: &[u16] = &[\n");
+    let rows: Vec<String> = state_outline.iter().map(usize::to_string).collect();
     items(&mut out, "    ", &rows);
     out.push_str("\n];\n\n");
 

@@ -412,6 +412,11 @@ pub mod block_props {
         SHAPES[usize::from(STATE_COLLISION[usize::from(state)])]
     }
 
+    /// Boxes of the shape a player aims at, which hanging and resting things also use.
+    pub fn outline_shape(state: u16) -> &'static [[f64; 6]] {
+        SHAPES[usize::from(STATE_OUTLINE[usize::from(state)])]
+    }
+
     /// Occlusion boxes of a state, used for light propagation and face culling.
     pub fn occlusion_shape(state: u16) -> &'static [[f64; 6]] {
         SHAPES[usize::from(STATE_OCCLUSION[usize::from(state)])]

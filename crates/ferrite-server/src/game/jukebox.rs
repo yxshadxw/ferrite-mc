@@ -45,6 +45,43 @@ fn song(record: &ItemStack) -> Option<&'static serde_json::Value> {
         .get(&song_name(record)?)
 }
 
+/// Jukeboxes a command put a disc into or took one from, for the region holding them: the
+/// world, the position and how long the song runs (`None` when it stops).
+static CHANGED: std::sync::Mutex<Vec<Change>> = std::sync::Mutex::new(Vec::new());
+
+type Change = (usize, [i32; 3], Option<Started>);
+
+/// The song a command started: its id for the level event, and its length in ticks.
+pub type Started = (i32, u32);
+
+/// `JukeboxBlockEntity.setTheItem`: the new disc plays, or the music stops.
+pub fn changed(source: &AnvilChunkSource, pos: [i32; 3], record: &ItemStack) {
+    let song = song_id(record).map(|song| (song, ticks(record)));
+    CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push((
+        std::ptr::from_ref(source) as usize,
+        pos,
+        song,
+    ));
+}
+
+/// Takes the changes made in `source` at positions `held` accepts.
+pub fn take_changed(
+    source: &AnvilChunkSource,
+    held: impl Fn([i32; 3]) -> bool,
+) -> Vec<([i32; 3], Option<Started>)> {
+    let world = std::ptr::from_ref(source) as usize;
+    let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut taken = Vec::new();
+    changed.retain(|&(of, pos, song)| {
+        let mine = of == world && held(pos);
+        if mine {
+            taken.push((pos, song));
+        }
+        !mine
+    });
+    taken
+}
+
 /// `JukeboxBlockEntity.getComparatorOutput`: every song has its own strength.
 pub fn comparator_signal(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> u8 {
     let record = source.block_entity(x, y, z).and_then(|entity| {
@@ -138,5 +175,61 @@ mod tests {
             ferrite_item::wire::registry_ids::jukebox_song_id("cat")
         );
         assert_eq!(ticks(&stick), 185 * 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_command_reaches_the_blocks_that_show_what_they_hold() {
+        use super::super::block_container::{load_command_slots, store_command_slots};
+        let source = AnvilChunkSource::new_memory_dimension(None, super::super::Dimension::Nether);
+        for _ in 0..2_000 {
+            if source.get(0, 0, 0).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let item = |name| ItemStack::from_name(name).expect("item");
+        let place = |at: [i32; 3], name| {
+            let state = ferrite_data::blocks::default_state(name).expect("block");
+            source
+                .set_block(at[0], at[1], at[2], u32::from(state))
+                .expect("loaded");
+        };
+        let has = |at: [i32; 3], name: &str, value: &str| {
+            let state = source.block(at[0], at[1], at[2]).expect("loaded") as u16;
+            super::super::blocks::property(state, name) == Some(value)
+        };
+
+        let jukebox = [1, 64, 1];
+        place(jukebox, "minecraft:jukebox");
+        let disc = [item("music_disc_cat")];
+        store_command_slots(&source, jukebox, "minecraft:jukebox", &disc);
+        assert!(has(jukebox, "has_record", "true"));
+        assert_eq!(
+            load_command_slots(&source, jukebox, "minecraft:jukebox"),
+            disc
+        );
+        let changed = take_changed(&source, |at| at == jukebox);
+        assert!(matches!(changed[..], [(_, Some(_))]));
+
+        let shelf = [2, 64, 1];
+        place(shelf, "minecraft:chiseled_bookshelf");
+        let mut books = vec![ItemStack::empty(); 6];
+        books[2] = item("book");
+        books[3] = item("stone");
+        store_command_slots(&source, shelf, "minecraft:chiseled_bookshelf", &books);
+        assert!(has(shelf, "slot_2_occupied", "true"));
+        assert!(has(shelf, "slot_3_occupied", "false"));
+        let held = load_command_slots(&source, shelf, "minecraft:chiseled_bookshelf");
+        assert_eq!(held[2], books[2]);
+        assert!(held[3].is_empty());
+
+        let pot = [3, 64, 1];
+        place(pot, "minecraft:decorated_pot");
+        let emeralds = [item("emerald").copy_with_count(5)];
+        store_command_slots(&source, pot, "minecraft:decorated_pot", &emeralds);
+        assert_eq!(
+            load_command_slots(&source, pot, "minecraft:decorated_pot"),
+            emeralds
+        );
     }
 }

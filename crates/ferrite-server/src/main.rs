@@ -1274,6 +1274,17 @@ async fn run_server(
         }
         WorldGenerator::Superflat => None,
     };
+    // The nether and the end of a superflat world are generated like any other.
+    let other_terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = shared_registry
+        .as_ref()
+        .filter(|_| terrain.is_none())
+        .map(|registry| {
+            std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
+                game::parse_seed(&config.worldgen.seed) as u64,
+                std::sync::Arc::clone(registry),
+                &vanilla_data,
+            )) as _
+        });
     if startup_cancelled(&cancelled) {
         tracing::info!("server startup cancelled");
         return Ok(());
@@ -1346,10 +1357,11 @@ async fn run_server(
     game::set_map_server_root(source.data_root());
     // The plugin bridge and the game loop share these sources, so a plugin write lands in the
     // same chunk data the server ticks.
-    let dimensions = game::DimensionRegistry::with_source(
+    let dimensions = game::DimensionRegistry::with_source_and_terrain(
         game::Dimension::Overworld,
         std::sync::Arc::clone(&source),
         spawn,
+        other_terrain,
     );
     let (
         disable_end_credits,

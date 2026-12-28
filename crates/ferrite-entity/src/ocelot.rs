@@ -114,7 +114,13 @@ pub fn hunt(
     if d2 <= reach_sqr {
         let ready = mob::state(store, key).is_some_and(|s| s.attack_cooldown == 0);
         if ready {
-            mob::bite(store, key, victim, state.kind.attack_damage(), start);
+            mob::bite(
+                store,
+                key,
+                victim,
+                state.tuned.attack_damage(state.kind),
+                start,
+            );
             if let Some(s) = mob::state_mut(store, key) {
                 s.attack_cooldown = 20;
             }

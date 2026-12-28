@@ -1174,6 +1174,15 @@ pub fn apply_block(
     let coords = vec![pos[0].to_string(), pos[1].to_string(), pos[2].to_string()];
     match command {
         BlockData::Get { path, scale, .. } => {
+            // `saveWithFullMetadata` writes these even when nothing set them.
+            if let Tag::Compound(data) = &mut root {
+                data.entry("components".into())
+                    .or_insert_with(|| Tag::Compound(Default::default()));
+                if matches!(data.get("id"), Some(Tag::String(id)) if id == "minecraft:shelf") {
+                    data.entry("align_items_to_bottom".into())
+                        .or_insert(Tag::Byte(0));
+                }
+            }
             let path = NbtPath::parse(path)?;
             let value = resolve_path(&root, &path).map_err(|error| error.to_string())?;
             let answer = get_feedback(

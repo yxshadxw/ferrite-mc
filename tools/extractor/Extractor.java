@@ -248,6 +248,8 @@ public final class Extractor {
         appendShape(out, collision);
         out.append(",\"occlusion\":");
         appendShape(out, occlusion);
+        out.append(",\"outline\":");
+        appendShape(out, state.getShape(EmptyBlockGetter.INSTANCE, pos, context));
         out.append(",\"faces\":[");
         Direction[] directions = {Direction.WEST, Direction.EAST, Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH};
         for (int i = 0; i < directions.length; i++) {

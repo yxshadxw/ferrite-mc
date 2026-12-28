@@ -239,7 +239,7 @@ fn condition_container(
         .map(|(name, _)| normalized(name));
     let Some(size) = name
         .as_deref()
-        .and_then(super::block_container::inventory_slots)
+        .and_then(super::block_container::command_slots)
     else {
         return Err(not_a_container());
     };
@@ -247,7 +247,8 @@ fn condition_container(
         .into_iter()
         .filter_map(|id| usize::try_from(id).ok())
         .filter(|slot| *slot < size);
-    let contents = super::block_container::load_slots(world, pos, size);
+    let name = name.unwrap_or_default();
+    let contents = super::block_container::load_command_slots(world, pos, &name);
     let wanted = wanted(ctx);
     let mut count = 0;
     for slot in slots {
