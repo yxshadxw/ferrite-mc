@@ -7,13 +7,14 @@ use std::{
 };
 
 // minecraft:custom_stat ids in the 26.3 registry report.
-const TYPES: [(i32, &str); 6] = [
+const TYPES: [(i32, &str); 7] = [
     (0, "minecraft:leave_game"),
     (1, "minecraft:play_time"),
     (2, "minecraft:total_world_time"),
     (3, "minecraft:time_since_death"),
     (5, "minecraft:sneak_time"),
     (32, "minecraft:deaths"),
+    (4, "minecraft:time_since_rest"),
 ];
 
 // Protocol order in the minecraft:stat_type registry.
@@ -31,7 +32,7 @@ const CATEGORIES: [(&str, &str); 9] = [
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(super) struct Counters {
-    values: [Option<i32>; 6],
+    values: [Option<i32>; TYPES.len()],
     other: BTreeMap<String, BTreeMap<String, i32>>,
     read_failed: bool,
 }
@@ -50,14 +51,17 @@ impl Counters {
         let value = &mut self.values[index];
         *value = Some(value.unwrap_or_default().saturating_add(1));
     }
-    pub(super) fn tick(&mut self, alive: bool, sneaking: bool) {
+    pub(super) fn tick(&mut self, alive: bool, sneaking: bool, sleeping: bool) {
         self.add(1);
         self.add(2);
         if alive {
             self.add(3)
         }
         if sneaking {
-            self.add(4)
+            self.add(4);
+        }
+        if !sleeping {
+            self.add(6);
         }
     }
     pub(super) fn leave(&mut self) {
@@ -65,7 +69,11 @@ impl Counters {
     }
     pub(super) fn death(&mut self) {
         self.values[3] = Some(0);
-        self.add(5)
+        self.add(5);
+        self.rest();
+    }
+    pub(super) fn rest(&mut self) {
+        self.values[6] = Some(0);
     }
     pub(super) fn packet(&self) -> AwardStats {
         let mut entries: Vec<_> = TYPES
@@ -154,7 +162,7 @@ fn counters_survive_restart() {
     let root = tempfile::tempdir().unwrap();
     let player = root.path().join("playerdata/user.json");
     let mut c = Counters::default();
-    c.tick(true, true);
+    c.tick(true, true, false);
     c.death();
     c.leave();
     c.write(&player).unwrap();
@@ -162,7 +170,15 @@ fn counters_survive_restart() {
     assert_eq!(loaded, c);
     assert_eq!(
         loaded.values,
-        [Some(1), Some(1), Some(1), Some(0), Some(1), Some(1)]
+        [
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(0)
+        ]
     );
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(path(&player)).unwrap()).unwrap();
@@ -216,4 +232,20 @@ fn saved_vanilla_statistics_are_sent_for_every_category() {
         assert_eq!(Some(entry.id), ferrite_data::registries::id(registry, key));
         assert_eq!(entry.value, 12);
     }
+}
+
+#[test]
+fn time_since_rest_tracks_awake_ticks_and_resets() {
+    let mut counters = Counters::default();
+    counters.tick(true, false, false);
+    assert_eq!(counters.values[6], Some(1));
+    counters.rest();
+    counters.tick(true, false, true);
+    assert_eq!(counters.values[6], Some(0));
+    counters.tick(true, false, false);
+    counters.death();
+    assert_eq!(counters.values[6], Some(0));
+    counters.tick(false, false, false);
+    assert_eq!(counters.values[6], Some(1));
+    assert_eq!(counters.values[3], Some(0));
 }

@@ -7423,7 +7423,8 @@ impl Player {
         }
         self.sync_breaking();
         self.settle_attack_strength();
-        self.stats.tick(!self.survival.dead, self.sneaking);
+        self.stats
+            .tick(!self.survival.dead, self.sneaking, self.sleeping.is_some());
         self.attack_ticks = self.attack_ticks.saturating_add(1).min(40);
         self.shield_disabled = self.shield_disabled.saturating_sub(1);
         if self.using_bow && !self.survival.dead {

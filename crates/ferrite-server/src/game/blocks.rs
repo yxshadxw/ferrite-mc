@@ -354,6 +354,7 @@ fn lie_in_bed(player: &mut Player, head: [i32; 3], foot: [i32; 3]) {
     }
     let straw = state_at(player, head).is_some_and(is_straw);
     player.sleeping = Some(head);
+    player.stats.rest();
     player.survival.shaken = false;
     player.velocity = [0.0; 3];
     player.pos = [
