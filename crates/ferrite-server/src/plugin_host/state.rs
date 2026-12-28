@@ -2030,6 +2030,18 @@ impl HostStateProvider for WorldStateProvider {
         .map_err(|_| StateError::unavailable())
     }
 
+    fn run_console_command(&self, command: &str) -> Result<(), StateError> {
+        let tx = self
+            .command_tx
+            .read()
+            .clone()
+            .ok_or_else(StateError::unavailable)?;
+        tx.send(crate::game::plugin_types::PlayerCommand::Console {
+            command: command.to_owned(),
+        })
+        .map_err(|_| StateError::unavailable())
+    }
+
     fn perform_player_command(&self, player_uuid: &str, command: &str) -> Result<(), StateError> {
         let uuid = Uuid::parse_str(player_uuid)
             .map_err(|_| StateError::invalid(format!("invalid player uuid: {player_uuid}")))?;

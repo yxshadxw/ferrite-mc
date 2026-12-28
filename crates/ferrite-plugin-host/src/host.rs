@@ -918,6 +918,10 @@ fn host_classpath(config: &PluginHostConfig) -> Result<Vec<PathBuf>> {
     }
     let mut classpath = vec![host_jar];
     for entry in &config.runtime_classpath {
+        if entry.file_name().is_some_and(|name| name == "*") {
+            classpath.extend(jars_in(&absolute(entry.parent().unwrap_or(entry))?)?);
+            continue;
+        }
         let entry = absolute(entry)?;
         if !entry.exists() {
             return Err(HostError::HostJarMissing { path: entry });
@@ -925,6 +929,22 @@ fn host_classpath(config: &PluginHostConfig) -> Result<Vec<PathBuf>> {
         classpath.push(entry);
     }
     Ok(classpath)
+}
+
+/// The jars directly in a directory, by name, for an entry such as `libs/*`.
+fn jars_in(directory: &Path) -> Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(directory).map_err(|_| HostError::HostJarMissing {
+        path: directory.to_owned(),
+    })?;
+    let mut jars = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "jar") {
+            jars.push(path);
+        }
+    }
+    jars.sort();
+    Ok(jars)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1012,6 +1032,33 @@ fn run_jobs(receiver: Receiver<Job>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_star_on_the_classpath_stands_for_the_jars_of_its_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["host.jar", "libs/b.jar", "libs/a.jar", "libs/notes.txt"] {
+            let path = directory.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let mut config = PluginHostConfig {
+            host_jar: directory.path().join("host.jar"),
+            runtime_classpath: vec![directory.path().join("libs/*")],
+            ..PluginHostConfig::default()
+        };
+        let names: Vec<_> = host_classpath(&config)
+            .unwrap()
+            .iter()
+            .map(|path| path.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["host.jar", "a.jar", "b.jar"]);
+
+        config.runtime_classpath = vec![directory.path().join("missing/*")];
+        assert!(matches!(
+            host_classpath(&config),
+            Err(HostError::HostJarMissing { .. })
+        ));
+    }
 
     /// Regression: a jar the server had already auto-converted was still loaded by the JVM
     /// host, so its handlers ran twice. Skipped jars must leave the plan; others must stay.

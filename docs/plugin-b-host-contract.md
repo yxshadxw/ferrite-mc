@@ -176,13 +176,18 @@ provider가 없으면 빈 배열이고 `state_provider=false`다. 기본 서버 
 서버의 `[plugins]` 설정은 이 JSON으로 다음과 같이 매핑된다. classpath 순서는 **`host-jar`가
 항상 첫 번째**이고, 그 뒤에 `runtime-classpath`에 나열한 순서대로 붙는다. 플러그인 jar는
 classpath에 넣지 않는다. `api-impl-class`는 이 classpath 안에서 로드 가능해야 하며, 빈
-문자열/생략이면 `NoopHostApi`다.
+문자열/생략이면 `NoopHostApi`다. `디렉터리/*`로 끝나는 항목은 그 디렉터리의 모든 jar를 이름순으로
+뜻한다. `./gradlew :ferrite-api-impl:copyServerLibraries`가 API와 함께 필요한 jar를
+`java/ferrite-api-impl/build/server-libraries/`에 모아 준다.
 
 ```toml
 [plugins]
 enabled = true
 host-jar = "java/ferrite-host/build/libs/ferrite-host.jar"
-runtime-classpath = ["java/ferrite-api-impl/build/libs/ferrite-api-impl.jar"]
+runtime-classpath = [
+  "java/ferrite-api-impl/build/libs/ferrite-api-impl.jar",
+  "java/ferrite-api-impl/build/server-libraries/*",
+]
 api-impl-class = "dev.ferrite.api.FerriteHostApi"
 ```
 

@@ -5270,6 +5270,11 @@ async fn run(
                                 }
                             }
                         }
+                         Some(crate::game::plugin_types::PlayerCommand::Console { command }) => {
+                            // What it says goes to the log, as for any console command.
+                            let (complete, _) = oneshot::channel();
+                            let _ = event_tx.send(GameMessage::Console { command, complete });
+                         }
                          Some(crate::game::plugin_types::PlayerCommand::Broadcast { message }) => {
                             let bytes = game::packet(&SystemChat {
                                 content: ferrite_protocol::types::PlainText(message),
@@ -5941,7 +5946,8 @@ fn route_plugin_command(
         PlayerCommand::Visibility { .. }
         | PlayerCommand::SetWorldTime { .. }
         | PlayerCommand::SetWorldWeather { .. }
-        | PlayerCommand::Broadcast { .. } => {}
+        | PlayerCommand::Broadcast { .. }
+        | PlayerCommand::Console { .. } => {}
         PlayerCommand::Explosion { .. }
         | PlayerCommand::Lightning { .. }
         | PlayerCommand::RideChanged { .. }

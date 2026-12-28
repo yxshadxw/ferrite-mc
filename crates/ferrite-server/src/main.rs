@@ -481,6 +481,7 @@ heap-mb = 512
 api-version = "26.3"
 host-jar = "java/ferrite-host/build/libs/ferrite-host.jar"
 # The host jar is always first; these Paper/Bukkit/Folia/NMS runtime jars follow in this order.
+# "some/directory/*" stands for every jar in it.
 runtime-classpath = []
 # A dev.ferrite.host.HostApi implementation on host-jar/runtime-classpath; empty = NoopHostApi.
 api-impl-class = ""

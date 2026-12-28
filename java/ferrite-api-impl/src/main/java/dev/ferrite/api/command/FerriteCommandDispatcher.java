@@ -70,6 +70,18 @@ public final class FerriteCommandDispatcher {
         return dispatch(sender, line, false);
     }
 
+    /**
+     * Has the server run one of its own commands, a player's with what the player may do. Only the
+     * console itself runs them as console: any other sender, such as one a plugin made up or a
+     * command block, may have less permission, and the server could not tell.
+     */
+    private boolean askServer(CommandSender sender, String command) {
+        if (sender instanceof FerritePlayer player) {
+            return dev.ferrite.api.server.FerriteConsole.runAs(player.getUniqueId(), command);
+        }
+        return sender == runtime.consoleSender() && dev.ferrite.api.server.FerriteConsole.run(command);
+    }
+
     private boolean dispatch(CommandSender sender, String line, boolean askServer) {
         Objects.requireNonNull(sender, "sender");
         Objects.requireNonNull(line, "line");
@@ -103,12 +115,7 @@ public final class FerriteCommandDispatcher {
 
         Command command = commandMap.getCommand(label);
         if (command == null) {
-            // Not a plugin's: one of the server's own, which it runs with what the sender may do.
-            if (askServer && sender instanceof FerritePlayer player) {
-                if (dev.ferrite.api.server.FerriteConsole.runAs(player.getUniqueId(), message)) {
-                    return true;
-                }
-            } else if (askServer && dev.ferrite.api.server.FerriteConsole.run(message)) {
+            if (askServer && askServer(sender, message)) {
                 return true;
             }
             sender.sendMessage(UNKNOWN_COMMAND);

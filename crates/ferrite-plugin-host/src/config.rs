@@ -52,7 +52,8 @@ pub struct PluginHostConfig {
     pub api_version: String,
     /// The `ferrite-host` jar (or a classes directory) placed on the JVM classpath.
     pub host_jar: PathBuf,
-    /// Additional host/API runtime jars (Lane 2's facade jar). Plugin jars are never added.
+    /// Additional host/API runtime jars (Lane 2's facade jar). An entry that ends in `/*` stands
+    /// for every jar in that directory. Plugin jars are never added.
     pub runtime_classpath: Vec<PathBuf>,
     /// Optional [`dev.ferrite.host.HostApi`] implementation loaded by the Java host.
     pub api_impl_class: Option<String>,

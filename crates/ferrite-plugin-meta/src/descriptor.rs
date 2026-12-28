@@ -297,7 +297,24 @@ impl RawCommand {
 struct RawPermission {
     description: Option<Scalar>,
     default: Option<Scalar>,
-    children: Option<BTreeMap<String, bool>>,
+    children: Option<RawChildren>,
+}
+
+/// The permissions a permission brings along: with a value each, or just listed.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawChildren {
+    Values(BTreeMap<String, bool>),
+    Listed(Vec<String>),
+}
+
+impl RawChildren {
+    fn into_values(self) -> BTreeMap<String, bool> {
+        match self {
+            Self::Values(values) => values,
+            Self::Listed(names) => names.into_iter().map(|name| (name, true)).collect(),
+        }
+    }
 }
 
 impl RawPermission {
@@ -314,7 +331,10 @@ impl RawPermission {
         Ok(PermissionDescription {
             description: self.description.map(Scalar::into_inner),
             default,
-            children: self.children.unwrap_or_default(),
+            children: self
+                .children
+                .map(RawChildren::into_values)
+                .unwrap_or_default(),
         })
     }
 }
@@ -385,6 +405,16 @@ mod tests {
     }
 
     const MINIMAL: &str = "name: Test\nversion: '1.0'\nmain: com.example.Test\n";
+
+    #[test]
+    fn permission_children_may_be_a_plain_list() {
+        let yaml = "name: A\nversion: '1'\nmain: a.B\npermissions:\n  a.all:\n    children: [a.one, a.two]\n  a.some:\n    children:\n      a.one: false\n";
+        let parsed = parse_ok(yaml);
+        let all = &parsed.permissions["a.all"].children;
+        assert_eq!(all.len(), 2);
+        assert!(all["a.one"] && all["a.two"]);
+        assert!(!parsed.permissions["a.some"].children["a.one"]);
+    }
 
     #[test]
     fn parses_minimal_descriptor() {

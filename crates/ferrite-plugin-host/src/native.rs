@@ -938,6 +938,13 @@ impl NativeState {
                     .map_err(RpcError::from)?;
                 Ok(json!({"sent": true}))
             }
+            "server.console_command" => {
+                let request: ServerConsoleCommandRequest = parse_v2(request)?;
+                self.provider()?
+                    .run_console_command(&request.command)
+                    .map_err(RpcError::from)?;
+                Ok(json!({"sent": true}))
+            }
             "player.perform_command" => {
                 let request: PlayerPerformCommandRequest = parse_v2(request)?;
                 self.provider()?
@@ -1426,6 +1433,12 @@ fn default_weather_duration() -> i32 {
 #[serde(deny_unknown_fields)]
 struct ServerBroadcastRequest {
     message: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerConsoleCommandRequest {
+    command: String,
 }
 
 #[derive(Debug, serde::Deserialize)]

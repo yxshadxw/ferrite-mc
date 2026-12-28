@@ -1021,6 +1021,10 @@ pub enum PlayerCommand {
     Broadcast {
         message: String,
     },
+    /// Runs a command as the server's console (`Bukkit#dispatchCommand`).
+    Console {
+        command: String,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundCategory {
