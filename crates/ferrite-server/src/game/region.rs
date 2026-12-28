@@ -16690,7 +16690,12 @@ impl Region {
         let max = ferrite_item::item_defaults(stack.item).and_then(|d| d.max_damage);
         let damage = stack.damage() + amount;
         let worn = match max {
-            Some(max) if damage >= max => Some(ferrite_item::ItemStack::default()),
+            Some(max) if damage >= max => {
+                if let Some(name) = item.as_deref() {
+                    p.stats.broken(name);
+                }
+                Some(ferrite_item::ItemStack::default())
+            }
             _ => worn_stack(stack, damage),
         };
         if let Some(worn) = worn {
@@ -19477,6 +19482,9 @@ impl Region {
         let item_name = stack.name().map(str::to_owned);
         let worn = stack.damage().saturating_add(cost);
         if worn >= max {
+            if let Some(name) = item_name.as_deref() {
+                p.stats.broken(name);
+            }
             // A broken carrot on a stick turns into a fishing rod; a warped fungus on a stick
             // simply breaks.
             if turns_into_fishing_rod
@@ -26925,6 +26933,9 @@ impl Region {
         };
         let worn = stack.damage() + damage;
         if worn >= max {
+            if let Some(name) = item.as_deref() {
+                p.stats.broken(name);
+            }
             p.inventory.remove(slot, 1);
         } else if let Some(stack) = worn_stack(stack, worn) {
             p.inventory.set(slot, stack);
@@ -32559,6 +32570,41 @@ mod tests {
                 .all(|(uuid, _)| *uuid != cloud)
         );
         assert_eq!(region.pending_mob_effects.len(), 1);
+    }
+
+    #[test]
+    fn the_final_use_of_a_rod_or_tool_counts_one_break() {
+        let ctx = tick_context();
+        let mut player = test_player(Uuid::from_u128(0xABA), 1, [0., 64., 0.], 0, &ctx);
+        for (slot, name) in ["minecraft:fishing_rod", "minecraft:shears"]
+            .into_iter()
+            .enumerate()
+        {
+            let stack = ferrite_item::ItemStack::from_name(name).unwrap();
+            let max = ferrite_item::item_defaults(stack.item)
+                .unwrap()
+                .max_damage
+                .unwrap();
+            player
+                .inventory
+                .set(slot, worn_stack(stack, max - 1).unwrap());
+            if slot == 0 {
+                Region::wear_rod(&mut player, slot, 1);
+            } else {
+                crate::game::blocks::wear_slot(&mut player, slot);
+            }
+            assert!(player.inventory.get(slot).is_empty());
+        }
+        assert_eq!(
+            player
+                .stats
+                .packet()
+                .0
+                .iter()
+                .filter(|e| e.category == 3 && e.value == 1)
+                .count(),
+            2
+        );
     }
 
     #[test]

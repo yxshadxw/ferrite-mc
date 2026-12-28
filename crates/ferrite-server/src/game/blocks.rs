@@ -686,6 +686,9 @@ pub(super) fn wear_slot(player: &mut Player, slot: usize) {
     };
     let worn = stack.damage() + 1;
     if worn >= max {
+        if let Some(name) = item.as_deref() {
+            player.stats.broken(name);
+        }
         player.inventory.remove(slot, 1);
     } else if let Some(stack) = super::region::worn_stack(stack, worn) {
         player.inventory.set(slot, stack);
