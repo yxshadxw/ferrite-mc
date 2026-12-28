@@ -116,6 +116,7 @@ pub mod block_entities_extra;
 mod block_sounds;
 mod block_use;
 pub mod bookshelf;
+mod brew_recipes;
 mod brewing;
 mod campfire;
 mod chat;

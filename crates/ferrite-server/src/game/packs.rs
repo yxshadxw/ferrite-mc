@@ -170,6 +170,7 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
     }
     let mut kinds = LootTables::kinds();
     kinds.push("advancement".to_owned());
+    kinds.push("context_int_provider".to_owned());
     kinds.extend(tag_registries().map(|registry| format!("tags/{registry}")));
     kinds.sort();
     kinds.dedup();
@@ -408,6 +409,100 @@ mod tests {
         assert!(logs.contains("minecraft:stone") && logs.contains("minecraft:oak_log"));
         let gems = tags.members("item", "test:gems").unwrap();
         assert_eq!(gems.len(), 1);
+    }
+
+    #[test]
+    fn packs_change_brewing_and_fuel() {
+        if !has_vanilla() {
+            return;
+        }
+        let (_root, pack) = pack(&[
+            (
+                "test/recipe/tea.json",
+                r##"{"type":"minecraft:brewing","input":{"item":"minecraft:potion","potion_contents":{"potions":["minecraft:water","minecraft:mundane"]}},
+                    "reagent":{"item":"#test:herbs"},"output":{"id":"minecraft:honey_bottle","components":{"minecraft:max_stack_size":3}}}"##,
+            ),
+            (
+                "test/tags/item/herbs.json",
+                r#"{"values":["fern","dandelion"]}"#,
+            ),
+            (
+                "minecraft/context_int_provider/cooking/time_coal.json",
+                r#"{"type":"minecraft:sub","left":900,"right":"minecraft:cooking/fast_burn_time_reduction_factor"}"#,
+            ),
+        ]);
+        let next = prepare(&[pack]).unwrap().recipes().unwrap();
+        let item = |name: &str| ItemStack::from_name(name).unwrap();
+        let potion = |name: &str| {
+            let mut bottle = item("minecraft:potion");
+            bottle.components.insert(
+                ferrite_item::component_ids::POTION_CONTENTS,
+                ferrite_item::Component::PotionContents(ferrite_item::PotionContents {
+                    potion: Some(name.to_owned()),
+                    ..Default::default()
+                }),
+            );
+            bottle
+        };
+        let own = Generation::vanilla().recipes().unwrap();
+        let (fern, water) = (item("minecraft:fern"), potion("minecraft:water"));
+        assert!(next.is_brewing_ingredient(&fern) && !own.is_brewing_ingredient(&fern));
+        let tea = next.brew(&fern, &water).unwrap();
+        assert_eq!(
+            (tea.name(), tea.max_stack_size()),
+            (Some("minecraft:honey_bottle"), 3)
+        );
+        assert!(next.brew(&fern, &potion("minecraft:awkward")).is_none());
+        let wart = item("minecraft:nether_wart");
+        assert_eq!(next.brew(&wart, &water), own.brew(&wart, &water));
+        assert!(own.brew(&wart, &water).is_some());
+        let coal = item("minecraft:coal");
+        assert_eq!((next.burn_time(&coal), own.burn_time(&coal)), (898, 1600));
+    }
+
+    /// The table of brewing recipes other code uses says the same as the files.
+    #[test]
+    fn brewing_files_agree_with_the_built_in_table() {
+        if !has_vanilla() {
+            return;
+        }
+        let own = Generation::vanilla().recipes().unwrap();
+        let (mut brewed, mut left_out) = (0, Vec::new());
+        for (_, file) in vanilla_data().entries("recipe") {
+            if file["type"] != "minecraft:brewing" {
+                continue;
+            }
+            let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
+            let potion = text(&file["input"]["potion_contents"]["potions"]);
+            let mut bottle = ItemStack::from_name(&text(&file["input"]["item"])).unwrap();
+            bottle.components.insert(
+                ferrite_item::component_ids::POTION_CONTENTS,
+                ferrite_item::Component::PotionContents(ferrite_item::PotionContents {
+                    potion: Some(potion.clone()),
+                    ..Default::default()
+                }),
+            );
+            let reagent = ItemStack::from_name(&text(&file["reagent"]["item"])).unwrap();
+            let made = own.brew(&reagent, &bottle).unwrap();
+            // The table leaves out some, such as those that only make mundane potions.
+            let Some(table) = ferrite_recipe::brewing::mix(
+                reagent.name().unwrap(),
+                bottle.name().unwrap(),
+                Some(&potion),
+            ) else {
+                left_out.push((potion, reagent.name()));
+                continue;
+            };
+            assert_eq!(made.name(), table.item.or(bottle.name()));
+            let Some(ferrite_item::Component::PotionContents(contents)) =
+                made.effective_component(ferrite_item::component_ids::POTION_CONTENTS)
+            else {
+                panic!("a potion");
+            };
+            assert_eq!(contents.potion.as_deref(), table.potion.or(Some(&potion)));
+            brewed += 1;
+        }
+        assert!(brewed > 200, "{brewed}, without {left_out:?}");
     }
 
     #[test]

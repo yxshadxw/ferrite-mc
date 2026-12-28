@@ -1,12 +1,12 @@
 //! Crafting recipes for container menus, matched with `ferrite-recipe`.
 
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use std::collections::{HashMap, HashSet};
 
+use super::brew_recipes::BrewRecipes;
 use ferrite_inventory::{CookingOutput, Crafter, EnchantRules, FurnaceKind, NoCrafting};
-use ferrite_item::{Component, ItemStack, PotionContents, Trim, component_ids};
+use ferrite_item::{Component, ItemStack, Trim, component_ids};
 use ferrite_nbt::{Compound, List, Tag};
 use ferrite_recipe::{CookingKind, RecipeBook, RecipeKind};
 use serde_json::Value;
@@ -17,7 +17,7 @@ use serde_json::Value;
 /// are assembled by [`special_craft`]. A transmute recipe (dyeing a shulker box or bundle,
 /// cloning a map) keeps the components of its input stack, as `TransmuteRecipe.assemble` does
 /// with `transmuteCopy`; every other ordinary result is its item and count.
-pub(super) struct RecipeCrafter(RecipeBook);
+pub(super) struct RecipeCrafter(RecipeBook, BrewRecipes);
 
 /// The stack a recipe's `result` describes.
 fn result_stack(result: &ferrite_recipe::ItemStack) -> Option<ItemStack> {
@@ -861,43 +861,28 @@ impl Crafter for RecipeCrafter {
     }
 
     fn brew(&self, ingredient: &ItemStack, bottle: &ItemStack) -> Option<ItemStack> {
-        if ingredient.is_empty() || bottle.is_empty() {
-            return None;
-        }
-        let contents = match bottle.effective_component(component_ids::POTION_CONTENTS) {
-            Some(Component::PotionContents(contents)) => contents,
-            _ => return None,
-        };
-        let brewed = ferrite_recipe::brewing::mix(
-            ingredient.name()?,
-            bottle.name()?,
-            contents.potion.as_deref(),
-        )?;
-        let mut out = bottle.clone();
-        if let Some(item) = brewed.item {
-            out.item = ItemStack::from_name(item)?.item;
-        }
-        let potion = brewed
-            .potion
-            .map_or_else(|| contents.potion.clone(), |potion| Some(potion.to_owned()));
-        out.components.insert(
-            component_ids::POTION_CONTENTS,
-            Component::PotionContents(PotionContents { potion, ..contents }),
-        );
-        Some(out)
+        self.1.brew(ingredient, bottle)
     }
 
     fn is_brewing_ingredient(&self, item: &ItemStack) -> bool {
-        item.name()
-            .is_some_and(ferrite_recipe::brewing::is_ingredient)
+        self.1.is_reagent(item)
     }
 
     fn burn_time(&self, item: &ItemStack) -> i32 {
-        fuel_burn_time(FurnaceKind::Furnace, item)
+        self.furnace_burn_time(FurnaceKind::Furnace, item)
     }
 
+    /// `FuelValues.burnDuration`: an item's `minecraft:cooking_fuel` component names the number
+    /// provider with the ticks. Blast furnaces and smokers are `#fast_cooking` blocks.
     fn furnace_burn_time(&self, kind: FurnaceKind, item: &ItemStack) -> i32 {
-        fuel_burn_time(kind, item)
+        let Some(Component::Opaque(Tag::Compound(fuel))) =
+            item.effective_component(component_ids::COOKING_FUEL)
+        else {
+            return 0;
+        };
+        let fast = kind != FurnaceKind::Furnace;
+        fuel.get("burn_time")
+            .map_or(0, |provider| self.1.burn_time(provider, fast))
     }
 
     fn stonecutting(&self, input: &ItemStack) -> Vec<ItemStack> {
@@ -1057,75 +1042,6 @@ fn trim_material_of(item: &str) -> Option<&'static str> {
     })
 }
 
-/// Burn ticks of a fuel in a furnace of `kind` (vanilla `FuelValues.burnDuration`), or 0 when the
-/// item is no fuel.
-///
-/// 26.3 moved the table into data: an item's `minecraft:cooking_fuel` component names a
-/// `context_int_provider/cooking/time_*` provider, which divides a base time by the
-/// `fast_burn_time_reduction_factor` (2) in a `block/fast_cooking` block (blast furnace and
-/// smoker) and by `normal_burn_time_reduction_factor` (1) otherwise.
-fn fuel_burn_time(kind: FurnaceKind, item: &ItemStack) -> i32 {
-    let Some(Component::Opaque(Tag::Compound(fuel))) =
-        item.effective_component(component_ids::COOKING_FUEL)
-    else {
-        return 0;
-    };
-    let Some(Tag::String(provider)) = fuel.get("burn_time") else {
-        return 0;
-    };
-    let provider = provider.strip_prefix("minecraft:").unwrap_or(provider);
-    let provider = provider.strip_prefix("cooking/").unwrap_or(provider);
-    let Some(&base) = fuel_times().get(provider) else {
-        return 0;
-    };
-    match kind {
-        FurnaceKind::Furnace => base,
-        FurnaceKind::BlastFurnace | FurnaceKind::Smoker => base / 2,
-    }
-}
-
-/// The base burn ticks of every `context_int_provider/cooking/time_*` provider.
-fn fuel_times() -> &'static HashMap<String, i32> {
-    static TIMES: OnceLock<HashMap<String, i32>> = OnceLock::new();
-    TIMES.get_or_init(|| {
-        let mut times = HashMap::new();
-        let Some(dir) = data_dir() else {
-            return times;
-        };
-        let Ok(entries) = std::fs::read_dir(dir.join("context_int_provider/cooking")) else {
-            return times;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let base = value
-                .get("left")
-                .and_then(Value::as_i64)
-                .and_then(|base| i32::try_from(base).ok());
-            if let (true, Some(base)) = (name.starts_with("time_"), base) {
-                times.insert(name.to_owned(), base);
-            }
-        }
-        times
-    })
-}
-
-/// The generated vanilla data pack: `vanilla/26.3/generated` under the working directory, or
-/// the repository checkout this binary was built from.
-fn data_dir() -> Option<PathBuf> {
-    let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft");
-    dir.join("recipe").is_dir().then_some(dir)
-}
-
 /// The recipes of `source` that can be used, with what is wrong with the others.
 pub(super) fn load(
     source: &dyn ferrite_datapack::Source,
@@ -1148,8 +1064,10 @@ pub(super) fn load(
             failures.push(format!("recipe {}: no item {}", recipe.id, result.item));
         }
     }
+    let (brewing, bad) = BrewRecipes::read(source, &files);
+    failures.extend(bad);
     tracing::info!(recipes = book.len(), "loaded crafting recipes");
-    (Some(Arc::new(RecipeCrafter(book))), failures)
+    (Some(Arc::new(RecipeCrafter(book, brewing))), failures)
 }
 
 /// Loads the recipe book on a background thread so cold boot is not blocked and the first
@@ -1302,9 +1220,11 @@ pub fn crafter() -> &'static dyn Crafter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrite_item::PotionContents;
+    use std::path::Path;
 
     fn fuel(name: &str, kind: FurnaceKind) -> i32 {
-        fuel_burn_time(kind, &ItemStack::from_name(name).expect("vanilla item"))
+        crafter().furnace_burn_time(kind, &ItemStack::from_name(name).expect("vanilla item"))
     }
 
     #[test]
@@ -1357,8 +1277,9 @@ mod tests {
 
     #[test]
     fn blast_furnaces_and_smokers_cook_twice_as_fast() {
-        let crafter =
-            RecipeCrafter(RecipeBook::load(data_dir().expect("vanilla data")).expect("recipes"));
+        let crafter = load(&super::super::packs::vanilla_data())
+            .0
+            .expect("recipes");
         let raw_iron = ItemStack::from_name("minecraft:raw_iron").unwrap();
         let beef = ItemStack::from_name("minecraft:beef").unwrap();
         // The 26.3 recipes say 200 ticks for all three; `cooking/speed_default` is 2 in a

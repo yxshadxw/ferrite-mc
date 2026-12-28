@@ -896,11 +896,7 @@ fn use_jukebox(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> b
         return true;
     }
     let held = player.inventory.selected_item().clone();
-    let Some(song) = held
-        .name()
-        .and_then(|name| name.strip_prefix("minecraft:music_disc_"))
-        .and_then(ferrite_item::wire::registry_ids::jukebox_song_id)
-    else {
+    let Some(song) = super::jukebox::song_id(&held) else {
         return false;
     };
     let Some(next) = with_props(state, &[("has_record", "true")]) else {
