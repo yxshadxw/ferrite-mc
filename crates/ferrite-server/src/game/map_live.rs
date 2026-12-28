@@ -955,7 +955,7 @@ mod tests {
             name: None,
         };
         assert!(map.toggle_banner(banner.clone()));
-        assert_eq!(map.saved.banners, [banner.clone()]);
+        assert_eq!(map.saved.banners.as_slice(), std::slice::from_ref(&banner));
         assert_eq!(map.markers[0].1.kind, "banner_light_blue");
         assert_eq!(map.markers[0].1.rotation, 8);
         assert!(map.take_unsaved().is_some());

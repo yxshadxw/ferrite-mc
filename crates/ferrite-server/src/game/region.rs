@@ -4015,7 +4015,7 @@ impl Player {
         // Vanilla `MapItem.useOn`: a banner is marked on the map, or its mark comes off.
         if super::map_menu::is_map_item(&held)
             && let Some(banner) =
-                super::map_live::banner_at(&source, [clicked.x, clicked.y, clicked.z])
+                super::map_live::banner_at(source, [clicked.x, clicked.y, clicked.z])
         {
             if let Some(id) = ferrite_item::map_id(&held)
                 && let Some(maps) = self.map_access()
