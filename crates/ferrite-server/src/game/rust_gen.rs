@@ -5098,7 +5098,7 @@ impl ChunkGenerator for RustGenerator {
                 .map(|(cx, cz)| [cx * 16, cz * 16]);
         }
         // The structures of one set share their places.
-        let mut sets: Vec<((i32, i32, u64), Vec<&StructureSpec>)> = Vec::new();
+        let mut sets: Vec<(_, Vec<&StructureSpec>)> = Vec::new();
         for spec in specs().filter(|spec| spec.id != "minecraft:stronghold") {
             let key = (spec.spacing, spec.separation, spec.salt);
             match sets.iter_mut().find(|(set, _)| *set == key) {

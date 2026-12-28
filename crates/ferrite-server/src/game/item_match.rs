@@ -250,11 +250,8 @@ fn component_predicate(stack: &ItemStack, name: &str, wanted: &Tag) -> bool {
                 .get("flight_duration")
                 .and_then(number)
                 .unwrap_or_default();
-            collection(
-                fields.get("explosions"),
-                &list("explosions"),
-                |wanted, there| explosion(wanted, there),
-            ) && within(fields.get("flight_duration"), flight)
+            collection(fields.get("explosions"), &list("explosions"), explosion)
+                && within(fields.get("flight_duration"), flight)
         }
         "writable_book_content" => {
             collection(fields.get("pages"), &list("pages"), |wanted, page| {

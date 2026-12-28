@@ -1265,6 +1265,10 @@ fn attribute_tree() -> NodeBuilder<Source> {
 /// `/spectate [<target> [<player>]]`.
 fn spectate_tree() -> NodeBuilder<Source> {
     fn spectate(ctx: &CommandContext<Source>, with_target: bool) -> Result<i32, CommandError> {
+        if with_target {
+            // Vanilla looks for the target before it asks who is to watch it.
+            super::entity_ops::single(ctx, "target")?;
+        }
         let viewer = if ctx.argument("player").is_some() {
             resolved_targets(ctx, "player")?
                 .first()

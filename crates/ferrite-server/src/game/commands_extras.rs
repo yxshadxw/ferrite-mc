@@ -27,8 +27,6 @@ use uuid::Uuid;
 use super::commands::{Action, Feedback, Source, coordinates, failure, resolved_targets, send};
 use super::world_border::{MAX_CENTER, MAX_SIZE, WorldBorderState};
 
-/// Vanilla's `Overworld` dimension key, the only dimension the server currently has.
-
 /// A packet that a command wants sent to one player, several players or everybody.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlayerPacket {

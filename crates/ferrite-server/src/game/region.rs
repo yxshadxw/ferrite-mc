@@ -9137,7 +9137,11 @@ impl Region {
                 flying: player.flying,
                 gliding: player.gliding,
                 fall_distance: player.survival.fall_distance as f32,
-                moved: moving.then(|| player.known_movement()).unwrap_or_default(),
+                moved: if moving {
+                    player.known_movement()
+                } else {
+                    Default::default()
+                },
             };
             let key = PublishedVitals {
                 health: player.survival.health.to_bits(),
@@ -23643,7 +23647,7 @@ impl Region {
             dimension: ctx.dimension,
             dimensions: ctx.dimensions.clone(),
             tree,
-            feedback: feedback,
+            feedback,
             edited: Arc::default(),
         };
         let (uuid, yaw, pitch) = match self.entities.data(key) {
@@ -29976,8 +29980,10 @@ mod tests {
     #[test]
     fn a_kill_between_two_ticks_leaves_what_it_drops_at_once() {
         let ctx = tick_context();
-        let mut region = Region::default();
-        region.context = Some(Box::new(ctx));
+        let mut region = Region {
+            context: Some(Box::new(ctx)),
+            ..Region::default()
+        };
         let mut slime = mob::new_mob(
             MobKind::Slime,
             ferrite_math::Vec3::new(1.5, 70.0, 1.5),

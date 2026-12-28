@@ -36,7 +36,7 @@ fn told(
     args: impl Fn(String) -> Vec<String>,
 ) -> Answer {
     match reached {
-        [only] => answer(source, single, args(super::names::shown(source, &only)), 1),
+        [only] => answer(source, single, args(super::names::shown(source, only)), 1),
         many => answer(source, multiple, args(many.len().to_string()), many.len()),
     }
 }
@@ -754,14 +754,14 @@ pub(super) fn enchant(ctx: &CommandContext<Source>, enchantment: &str, level: i3
         if !living(entity) {
             refused(
                 "commands.enchant.failed.entity",
-                super::names::shown(source, &entity),
+                super::names::shown(source, entity),
             )?;
             continue;
         }
         let Some(stack) = super::slot_ops::main_hand(source, entity) else {
             refused(
                 "commands.enchant.failed.itemless",
-                super::names::shown(source, &entity),
+                super::names::shown(source, entity),
             )?;
             continue;
         };
@@ -889,14 +889,14 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
             operation,
         } => {
             let args = vec![id.clone(), shown.clone(), who.clone()];
-            if stored.modifiers.contains_key(&id) {
+            if let std::collections::btree_map::Entry::Vacant(e) = stored.modifiers.entry(id) {
+                e.insert((amount, operation));
+                Ok(("commands.attribute.modifier.add.success", args, 1))
+            } else {
                 Err(failure(
                     "commands.attribute.failed.modifier_already_present",
                     args,
                 ))
-            } else {
-                stored.modifiers.insert(id, (amount, operation));
-                Ok(("commands.attribute.modifier.add.success", args, 1))
             }
         }
         AttributeOp::RemoveModifier { id } => match stored.modifiers.remove(&id) {
