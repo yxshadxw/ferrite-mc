@@ -165,6 +165,20 @@ fn status_json(config: &ServerConfig) -> String {
     response.to_string()
 }
 
+/// Optional connection-local routing at configuration, before play admission.
+/// The callback must be nonblocking. Treat cookie bytes as untrusted client input.
+#[derive(Debug, Clone)]
+pub struct CookieRoute {
+    pub key: String,
+    pub decide: fn(uuid::Uuid, Option<&[u8]>) -> CookieDecision,
+}
+
+#[derive(Debug, Default)]
+pub struct CookieDecision {
+    pub store: Option<Vec<u8>>,
+    pub transfer: Option<(String, u16)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub motd: String,
@@ -219,6 +233,7 @@ pub struct ServerConfig {
     /// own limit (1-16 characters) applies, plus a floor that rejects control characters, which
     /// would otherwise reach logs, chat and commands unescaped.
     pub perform_username_validation: bool,
+    pub cookie_route: Option<Arc<CookieRoute>>,
     pub accepts_transfers: bool,
     pub code_of_conduct: Arc<std::collections::BTreeMap<String, String>>,
     pub resource_pack: Option<Arc<ferrite_protocol::packets::configuration::ResourcePackPush>>,
@@ -258,6 +273,7 @@ impl Default for ServerConfig {
             }),
             limit_loopback_connections: false,
             perform_username_validation: true,
+            cookie_route: None,
             accepts_transfers: false,
             code_of_conduct: Default::default(),
             resource_pack: None,
@@ -966,6 +982,81 @@ async fn configure(
                     bail!("client does not know minecraft:core 26.3");
                 }
                 break;
+            }
+        }
+        if let Some(route) = &config.cookie_route {
+            use ferrite_protocol::packets::configuration::{
+                ConfigCookieRequest, ConfigCookieResponse, ConfigStoreCookie, ConfigTransfer,
+            };
+            let key = &route.key;
+            ensure!(
+                ferrite_protocol::packets::play::valid_key(key) && key.len() <= 32767,
+                "invalid cookie key"
+            );
+            send_raw(
+                &mut stream,
+                &encoder,
+                RawPacket::of(&ConfigCookieRequest { key: key.clone() }),
+            )
+            .await?;
+            let decision = tokio::time::timeout(config.read_timeout, async {
+                loop {
+                    let packet = read_config_packet(
+                        &mut stream,
+                        &mut decoder,
+                        &encoder,
+                        &mut timer,
+                        &mut read_deadline,
+                        Some(&mut profile),
+                        config.read_timeout,
+                    )
+                    .await?;
+                    let mut body = packet.as_slice();
+                    if VarInt::decode(&mut body)?.0 != ConfigCookieResponse::ID {
+                        continue;
+                    }
+                    let reply = ConfigCookieResponse::decode(&mut body)?;
+                    ensure!(
+                        body.is_empty()
+                            && reply.key == *key
+                            && reply.payload.as_ref().is_none_or(|v| v.len() <= 5120),
+                        "invalid cookie response"
+                    );
+                    return Ok::<_, anyhow::Error>((route.decide)(
+                        profile.uuid,
+                        reply.payload.as_deref(),
+                    ));
+                }
+            })
+            .await
+            .context("waiting for cookie")??;
+            if let Some(payload) = decision.store {
+                ensure!(payload.len() <= 5120, "oversized cookie");
+                send_raw(
+                    &mut stream,
+                    &encoder,
+                    RawPacket::of(&ConfigStoreCookie {
+                        key: key.clone(),
+                        payload,
+                    }),
+                )
+                .await?;
+            }
+            if let Some((host, port)) = decision.transfer {
+                ensure!(
+                    !host.is_empty() && host.len() <= 255 && port > 0,
+                    "invalid transfer destination"
+                );
+                send_raw(
+                    &mut stream,
+                    &encoder,
+                    RawPacket::of(&ConfigTransfer {
+                        host,
+                        port: VarInt(port.into()),
+                    }),
+                )
+                .await?;
+                return Ok(());
             }
         }
         if !config.code_of_conduct.is_empty() {
