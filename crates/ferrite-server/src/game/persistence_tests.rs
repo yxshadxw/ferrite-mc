@@ -455,3 +455,36 @@ async fn a_reloaded_end_gateway_keeps_its_age_and_never_replays_the_creation_bea
         "a finished gateway does not touch the chunk packet cache"
     );
 }
+
+/// Regression: `/save-all` saved the overworld alone and still reported success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn save_all_saves_every_dimension() {
+    use super::Dimension;
+    let Some(vanilla) = vanilla_root() else {
+        return;
+    };
+    let dir = temp_dir("save-all");
+    let registry = std::sync::Arc::new(ferrite_world::RuntimeRegistry::load(vanilla).unwrap());
+    let blob = dir.join("world.fworld");
+    let source = AnvilChunkSource::with_fworld(
+        blob.clone(),
+        registry,
+        None,
+        Dimension::Overworld,
+        ferrite_world::BlobCompression::Lz4,
+        [0, 65, 0],
+    )
+    .unwrap();
+    let world = super::World::start_with(Some(source), [0, 65, 0]);
+    let (_, text) = world
+        .console_command_output("save-all".into())
+        .await
+        .unwrap();
+    assert!(text.contains("Saved the game"), "{text}");
+    for dimension in Dimension::ALL {
+        let path = AnvilChunkSource::fworld_dimension_path(&blob, dimension);
+        assert!(path.is_file(), "{dimension:?} was not saved");
+    }
+    world.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

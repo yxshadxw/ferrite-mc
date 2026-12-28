@@ -7319,11 +7319,17 @@ impl CommandRuntime<'_> {
             Action::SaveAll { flush: _ } => {
                 self.reply.key("commands.save.saving", &[]);
                 let _ = tokio::task::spawn_blocking(map::flush_stores).await;
-                let result = if let Some(source) = self.source {
-                    source.flush_all().await
-                } else {
-                    Ok(())
-                };
+                // Every dimension, also after one failed; a source can serve several.
+                let mut flushed = std::collections::BTreeSet::new();
+                let sources = (Dimension::ALL.into_iter())
+                    .map(|dimension| self.dimensions.source(dimension))
+                    .chain(self.source);
+                let mut result = Ok(());
+                for source in sources {
+                    if flushed.insert(Arc::as_ptr(source) as usize) {
+                        result = result.and(source.flush_all().await);
+                    }
+                }
                 match result {
                     Ok(()) => self.reply.key("commands.save.success", &[]),
                     Err(error) => {

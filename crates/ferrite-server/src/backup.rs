@@ -147,4 +147,25 @@ mod tests {
         assert!(created.exists());
         assert!(!backups.join("world-1.fworld").exists());
     }
+
+    /// A running server keeps its saves in the journal until the blob is rewritten.
+    #[test]
+    fn a_snapshot_holds_the_saves_in_the_journal() {
+        use ferrite_world::{BlobCompression::Lz4, FworldColdStore, SaveKind};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("world.fworld");
+        let mut store = FworldColdStore::new([0, 64, 0], Lz4);
+        store.insert_raw(0, 0, &[1; 64]).unwrap();
+        store.save(&src).unwrap();
+        store.insert_raw(0, 0, &[2; 64]).unwrap();
+        store.insert_raw(1, 0, &[3; 64]).unwrap();
+        assert!(matches!(store.save(&src).unwrap(), SaveKind::Appended(_)));
+
+        let created = create_fworld_snapshot(&src, &dir.path().join("backups"), 2).unwrap();
+        // The snapshot is complete by itself.
+        assert!(!ferrite_world::fworld_journal_path(&created).exists());
+        let restored = FworldColdStore::read_file(&created, Lz4).unwrap();
+        assert_eq!(restored.get_raw(0, 0).unwrap().unwrap(), [2; 64]);
+        assert_eq!(restored.get_raw(1, 0).unwrap().unwrap(), [3; 64]);
+    }
 }

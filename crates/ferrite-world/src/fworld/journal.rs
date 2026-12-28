@@ -92,7 +92,8 @@ impl BaseId {
 pub(super) struct SaveState {
     /// Chunks changed since they were last written.
     pub(super) unsaved: HashSet<(i32, i32)>,
-    /// The blob on disk. `None` until the store was read from or written to one.
+    /// The blob on disk that saves can be appended for. `None` until the store was read from or
+    /// written to one, and after reading a journal in another compression than the store's.
     base: Option<BaseId>,
     /// Bytes of the journal that hold good data; `0` means there is no journal.
     journal_len: u64,
@@ -213,14 +214,17 @@ impl FworldColdStore {
     pub(super) fn replay(&mut self, journal: Option<Vec<u8>>) -> Result<(), BlobError> {
         let base = BaseId::of(self);
         let mut good = 0usize;
+        // A journal holds records of one compression, the one its header names.
+        let mut continues = true;
         if let Some(data) = journal
             && data.len() >= HEADER_LEN
         {
-            let compression = BlobCompression::from_u8(data[6])?;
-            let mut expected = base.header(compression);
-            // The spawn point is not in the header: it is the blob's.
-            expected[7] = data[7];
+            let mut expected = base.header(self.compression);
+            // Neither says which blob this is: the compression and a reserved byte.
+            expected[6..8].copy_from_slice(&data[6..8]);
             if data[..HEADER_LEN] == expected {
+                let compression = BlobCompression::from_u8(data[6])?;
+                continues = compression == self.compression;
                 good = HEADER_LEN;
                 while let Some(records) = next_batch(&data[good..]) {
                     good += BATCH_HEADER_LEN + records.len();
@@ -237,7 +241,8 @@ impl FworldColdStore {
             }
         }
         let state = self.save_state.get_mut().unwrap_or_else(|e| e.into_inner());
-        state.base = Some(base);
+        // Without a base the next save rewrites the blob, which ends the old journal.
+        state.base = continues.then_some(base);
         state.journal_len = good as u64;
         state.unsaved.clear();
         Ok(())
@@ -419,5 +424,37 @@ mod tests {
             .unwrap();
         assert_eq!(store.save(&path).unwrap(), SaveKind::Rewritten);
         assert!(!fworld_journal_path(&path).exists());
+    }
+
+    /// Regression: after a crash and a change of the configured compression, saves were added
+    /// to a journal whose header names the old one, and the world no longer opened.
+    #[test]
+    fn a_journal_in_another_compression_is_not_continued() {
+        use BlobCompression::{Lz4, Zstd};
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = journalled(dir.path());
+        let mut changed = FworldColdStore::read_file(&path, Zstd).unwrap();
+        chunk(&mut changed, 5, 7);
+        assert_eq!(changed.save(&path).unwrap(), SaveKind::Rewritten);
+        chunk(&mut changed, 6, 8);
+        assert!(matches!(
+            changed.save(&path).unwrap(),
+            SaveKind::Appended(_)
+        ));
+        for compression in [Zstd, Lz4] {
+            let loaded = FworldColdStore::read_file(&path, compression).unwrap();
+            for (x, expected) in [(0, 2), (1, 3), (2, 3), (5, 7), (6, 8)] {
+                assert_eq!(value(&loaded, x), Some(expected), "chunk {x}");
+            }
+        }
+    }
+
+    /// The header reaches the disk with the first save. A crash can leave anything in it.
+    #[test]
+    fn a_damaged_journal_header_does_not_keep_the_world_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = journalled(dir.path());
+        std::fs::write(fworld_journal_path(&path), [0xff; 64]).unwrap();
+        assert_eq!(value(&load(&path), 0), Some(1));
     }
 }
