@@ -8019,10 +8019,16 @@ impl Player {
                     yaw,
                     pitch,
                 } => {
-                    if dimension != self.dimension
-                        && pos.iter().all(|v| v.is_finite() && v.abs() <= 30_000_000.0)
-                    {
-                        self.change_dimension(dimension, pos, yaw, pitch);
+                    if pos.iter().all(|v| v.is_finite() && v.abs() <= 30_000_000.0) {
+                        if dimension == self.dimension {
+                            // The sender may not have heard yet that the player came here.
+                            self.pos = pos;
+                            self.yaw = yaw;
+                            self.pitch = pitch;
+                            self.teleport();
+                        } else {
+                            self.change_dimension(dimension, pos, yaw, pitch);
+                        }
                         changed = true;
                     }
                     continue;
@@ -36882,6 +36888,32 @@ mod tests {
                 .map(item::full_stack)
                 .is_some_and(|stack| stack.name() == Some("minecraft:torch"))
         }));
+    }
+
+    /// `/execute in <dimension> run tp` sent before the server heard that the player had just
+    /// arrived there asks for a change of dimension that is none; the teleport still counts.
+    #[test]
+    fn a_teleport_into_the_dimension_the_player_is_already_in_moves_them() {
+        use ferrite_protocol::packets::play::PositionSync;
+        let ctx = tick_context();
+        let mut player = test_player(Uuid::from_u128(0xD1A6), 4010, [4.5, 65.0, 4.5], 0, &ctx);
+        let (uuid, dimension) = (player.uuid, player.dimension);
+        let (tx, mut rx) = OutboundSender::channel(1 << 20);
+        player.outbound = tx;
+        let mailbox = player.mailbox.clone();
+        mailbox.lock().unwrap().push_back(Command::ChangeDimension {
+            dimension,
+            pos: [8.5, 65.0, 8.5],
+            yaw: 90.0,
+            pitch: 0.0,
+        });
+        let mut region = Region::default();
+        region.players.insert(uuid, player);
+        region.tick(&ctx);
+        let player = &region.players[&uuid];
+        assert_eq!([player.pos[0], player.pos[2]], [8.5, 8.5]);
+        assert_eq!(player.yaw, 90.0);
+        assert!(!drain_packets::<PositionSync>(&mut rx).is_empty());
     }
 
     #[test]
