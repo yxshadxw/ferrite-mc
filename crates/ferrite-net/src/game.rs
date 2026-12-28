@@ -12,6 +12,17 @@ use uuid::Uuid;
 /// Messages decoded from a play connection, with no world state in the transport.
 #[derive(Debug, Clone)]
 pub enum ServerboundPlay {
+    ConfigurationAcknowledged(ConfigurationAcknowledged),
+    DebugSubscriptionRequest(DebugSubscriptionRequest),
+    EntityTagQuery(EntityTagQuery),
+    JigsawGenerate(JigsawGenerate),
+    SeenAdvancements(SeenAdvancements),
+    SetCommandMinecart(SetCommandMinecart),
+    SetStructureBlock(Box<SetStructureBlock>),
+    SetTestBlock(SetTestBlock),
+    SpectatorAction(SpectatorAction),
+    TestInstanceBlockAction(Box<TestInstanceBlockAction>),
+    CustomClickAction(Box<CustomClickAction>),
     PlayerAction(PlayerAction),
     UseItemOn(UseItemOn),
     PlayerCommand(ServerboundPlayerCommand),
@@ -594,6 +605,37 @@ pub fn decode_play(data: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> 
 /// Decodes a play packet body when the caller already read its packet id.
 pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> {
     Ok(match id {
+        16 => Some(ServerboundPlay::ConfigurationAcknowledged(
+            ConfigurationAcknowledged::decode(&mut b)?,
+        )),
+        23 => Some(ServerboundPlay::DebugSubscriptionRequest(
+            DebugSubscriptionRequest::decode(&mut b)?,
+        )),
+        25 => Some(ServerboundPlay::EntityTagQuery(EntityTagQuery::decode(
+            &mut b,
+        )?)),
+        27 => Some(ServerboundPlay::JigsawGenerate(JigsawGenerate::decode(
+            &mut b,
+        )?)),
+        51 => Some(ServerboundPlay::SeenAdvancements(SeenAdvancements::decode(
+            &mut b,
+        )?)),
+        56 => Some(ServerboundPlay::SetCommandMinecart(
+            SetCommandMinecart::decode(&mut b)?,
+        )),
+        60 => Some(ServerboundPlay::SetStructureBlock(Box::new(
+            SetStructureBlock::decode(&mut b)?,
+        ))),
+        61 => Some(ServerboundPlay::SetTestBlock(SetTestBlock::decode(&mut b)?)),
+        63 => Some(ServerboundPlay::SpectatorAction(SpectatorAction::decode(
+            &mut b,
+        )?)),
+        65 => Some(ServerboundPlay::TestInstanceBlockAction(Box::new(
+            TestInstanceBlockAction::decode(&mut b)?,
+        ))),
+        68 => Some(ServerboundPlay::CustomClickAction(Box::new(
+            CustomClickAction::decode(&mut b)?,
+        ))),
         0 => Some(ServerboundPlay::Confirm(ConfirmTeleport::decode(&mut b)?)),
         6 => Some(ServerboundPlay::ChatAck(ServerboundChatAck::decode(
             &mut b,

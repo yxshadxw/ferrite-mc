@@ -1,3 +1,5 @@
+mod editors;
+pub use editors::*;
 mod stats;
 mod tag_query;
 use super::login::Property;
