@@ -3349,6 +3349,23 @@ impl Menu {
                 }
             }
         }
+        // Vanilla `removed` of `ItemCombinerMenu` (anvil, smithing table), `GrindstoneMenu`,
+        // `EnchantmentMenu` and `StonecutterMenu`: every input goes back to the player.
+        if matches!(
+            self.kind,
+            MenuKind::Anvil
+                | MenuKind::Smithing
+                | MenuKind::Grindstone
+                | MenuKind::Enchanting
+                | MenuKind::Stonecutter
+        ) {
+            self.result = ItemStack::empty();
+            for cell in &mut self.container {
+                if let Some(rest) = p.inventory.place_back(std::mem::take(cell)) {
+                    p.drop(rest);
+                }
+            }
+        }
         // Vanilla `MerchantMenu.removed` returns both input stacks to the player.
         if self.kind == MenuKind::Merchant {
             self.result = ItemStack::empty();

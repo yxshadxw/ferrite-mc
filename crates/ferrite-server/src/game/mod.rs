@@ -6491,24 +6491,36 @@ fn damage_kind(key: &str) -> survival::DamageKind {
 }
 
 impl CommandRuntime<'_> {
-    fn teleport_player(&mut self, uuid: Uuid, pos: [f64; 3], yaw: f32, pitch: f32) {
-        if let Some(player) = self.online.get_mut(&uuid) {
+    /// `/execute in <dimension> run tp` moves the player across dimensions through the region
+    /// that owns it, which sends `Respawn` and re-adds its tracking. That region also decides
+    /// whether this is a change at all, because `online` lags behind a portal trip.
+    fn teleport_player(
+        &mut self,
+        uuid: Uuid,
+        dimension: Dimension,
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    ) {
+        let player = self.online.get_mut(&uuid);
+        if let Some(player) = player.filter(|player| player.dimension == dimension) {
             player.pos = pos;
             player.yaw = yaw;
             player.pitch = pitch;
+            self.positions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(uuid, pos);
         }
-        self.positions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(uuid, pos);
         if let Some((_, mailbox, _)) = self.mailboxes.get(&uuid) {
             mailbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back(Command::Teleport {
+                .push_back(Command::ChangeDimension {
+                    dimension,
                     pos,
-                    yaw: Some(yaw),
-                    pitch: Some(pitch),
+                    yaw,
+                    pitch,
                 });
         }
     }
@@ -6625,23 +6637,7 @@ impl CommandRuntime<'_> {
         dimension: Dimension,
     ) {
         if target.player {
-            // `/execute in <dimension> run tp` moves the player across dimensions through
-            // the region that owns it, which sends `Respawn` and re-adds its tracking.
-            let current = self.online.get(&target.uuid).map(|player| player.dimension);
-            if current.is_some_and(|current| current != dimension) {
-                if let Some((_, mailbox, _)) = self.mailboxes.get(&target.uuid) {
-                    mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(
-                        Command::ChangeDimension {
-                            dimension,
-                            pos,
-                            yaw,
-                            pitch,
-                        },
-                    );
-                }
-                return;
-            }
-            self.teleport_player(target.uuid, pos, yaw, pitch);
+            self.teleport_player(target.uuid, dimension, pos, yaw, pitch);
             return;
         }
         let uuid = target.uuid;

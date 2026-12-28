@@ -1505,6 +1505,41 @@ fn closing_a_merchant_menu_returns_its_inputs() {
     assert!(f.menu.container().iter().all(ItemStack::is_empty));
 }
 
+#[test]
+fn closing_a_work_station_returns_every_input() {
+    for (make, inputs) in [
+        (Menu::anvil as fn(i32) -> Menu, 2),
+        (Menu::grindstone, 2),
+        (Menu::enchanting, 2),
+        (Menu::stonecutter, 1),
+        (Menu::smithing, 3),
+    ] {
+        let names = ["diamond_sword", "lapis_lazuli", "stone"];
+        for full in [false, true] {
+            let mut f = Fixture::new(make(1));
+            let kind = f.menu.kind();
+            for (slot, name) in names.iter().enumerate().take(inputs) {
+                f.menu.container_mut()[slot] = item(name, 1);
+            }
+            if full {
+                for slot in 0..36 {
+                    f.inv.set(slot, item("dirt", 64));
+                }
+            }
+            let mut p = Clicker::new(&mut f.inv, false, &TestCrafter);
+            f.menu.close(&mut p);
+            let drops = std::mem::take(&mut p.drops);
+            assert_eq!(drops.len(), if full { inputs } else { 0 }, "{kind:?}");
+            for name in &names[..inputs] {
+                let id = format!("minecraft:{name}");
+                let kept = (0..36).any(|slot| f.inv.get(slot).name() == Some(&id));
+                assert_eq!(kept, !full, "{kind:?} {name}");
+            }
+            assert!(f.menu.container().iter().all(ItemStack::is_empty));
+        }
+    }
+}
+
 fn brewing_potion(name: &str) -> ItemStack {
     let mut stack = item("potion", 1);
     stack.components.insert(
