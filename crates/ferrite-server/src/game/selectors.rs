@@ -43,6 +43,8 @@ struct Candidate {
     level: i32,
     /// `Entity.isAlive`: a dying mob and a player on the death screen aren't.
     alive: bool,
+    /// The `scale` attribute, which grows the bounding box.
+    scale: f64,
 }
 
 impl Candidate {
@@ -77,7 +79,10 @@ impl Candidate {
         }
         ferrite_entity::mob::MobKind::from_name(self.type_name()).map_or((0.25, 0.25), |kind| {
             let props = kind.props();
-            (f64::from(props.width), f64::from(props.height))
+            (
+                f64::from(props.width) * self.scale,
+                f64::from(props.height) * self.scale,
+            )
         })
     }
 
@@ -218,6 +223,7 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             team: player.team.clone(),
             level: player.xp_level,
             alive: player.health > 0.0,
+            scale: 1.0,
         });
     }
     let team_of = |name: &str| {
@@ -248,6 +254,13 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
             team: team_of(&entity.uuid.to_string()),
             level: 0,
             alive: entity.health.is_none_or(|health| health > 0.0),
+            scale: (state.more.attributes)
+                .get(&(entity.uuid, "scale".to_owned()))
+                .zip(crate::game::attributes::default_for_kind(
+                    "scale",
+                    entity.kind,
+                ))
+                .map_or(1.0, |(stored, limits)| stored.value(limits, limits.default)),
         });
     }
     candidates

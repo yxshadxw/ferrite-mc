@@ -11360,6 +11360,7 @@ impl Region {
             return;
         }
         let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+        let mut changed = Vec::new();
         for key in stale {
             let Some(data) = self.entities.data_mut(key) else {
                 continue;
@@ -11367,9 +11368,33 @@ impl Region {
             let Some(mob) = data.mob.as_mut() else {
                 continue;
             };
+            let before = mob.tuned;
             mob.tuned = super::attributes::tuned(&state.more.attributes, data.uuid, data.kind);
             mob.tuned.revision = revision;
             mob.health = mob.health.min(mob.max_health());
+            if (ferrite_entity::mob::Tuned { revision, ..before }) == mob.tuned {
+                continue;
+            }
+            // The hitbox follows the `scale` attribute.
+            let ratio = mob.tuned.scale.unwrap_or(1.0) / before.scale.unwrap_or(1.0);
+            data.width *= f64::from(ratio);
+            data.height *= f64::from(ratio);
+            data.tracker.attributes_changed();
+            changed.push(key);
+        }
+        drop(state);
+        let players = &self.players;
+        for key in changed {
+            let Some(data) = self.entities.data(key) else {
+                continue;
+            };
+            let update = UpdateAttributes {
+                entity_id: VarInt(data.id),
+                attributes: ferrite_entity::tracker::default_attributes(data),
+            };
+            tracker::broadcast(&self.entities, key, &update, &mut |viewer, bytes| {
+                deliver(players, ctx, viewer, bytes);
+            });
         }
     }
 

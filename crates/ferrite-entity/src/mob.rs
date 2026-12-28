@@ -990,6 +990,7 @@ pub struct Tuned {
     pub knockback_resistance: Option<f64>,
     pub armor_bonus: f32,
     pub toughness_bonus: f32,
+    pub scale: Option<f32>,
 }
 
 impl Tuned {

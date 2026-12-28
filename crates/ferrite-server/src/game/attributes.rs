@@ -223,6 +223,7 @@ pub fn tuned(
     tuned.knockback_resistance = set("knockback_resistance");
     tuned.armor_bonus = bonus("armor");
     tuned.toughness_bonus = bonus("armor_toughness");
+    tuned.scale = set("scale").map(|v| v as f32);
     tuned
 }
 
