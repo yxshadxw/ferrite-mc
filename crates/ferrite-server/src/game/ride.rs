@@ -368,6 +368,11 @@ pub fn controlling_vehicle_of(rider: Uuid) -> Option<Uuid> {
 
 /// Returns `true` when no entity is currently riding another.
 #[inline]
+/// Every entity somebody is riding.
+pub(super) fn vehicles() -> Vec<Uuid> {
+    rides().values().map(|seat| seat.vehicle).collect()
+}
+
 pub fn is_empty() -> bool {
     RIDE_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
 }

@@ -11817,7 +11817,7 @@ impl Region {
                 player.leads_mob = false;
             }
         }
-        if !self.sat_on.is_empty() {
+        if !self.sat_on.is_empty() || !super::ride::is_empty() {
             self.note_get_ups();
         }
         // `BlockAttachedEntity.tick` looks every 100 ticks.
@@ -23663,6 +23663,18 @@ impl Region {
     /// `Cushion.removePassenger`: a cushion that stays sounds when its sitter gets up.
     fn note_get_ups(&mut self) {
         let mut sat_on = std::mem::take(&mut self.sat_on);
+        // Cushions somebody got on without clicking them (`/ride`) sound too.
+        for seat in super::ride::vehicles() {
+            let cushion = !sat_on.contains(&seat)
+                && trader_key(&self.entities, seat)
+                    .and_then(|key| self.entities.data(key))
+                    .is_some_and(|data| {
+                        ferrite_data::entity_props::get(data.kind).key == "minecraft:cushion"
+                    });
+            if cushion {
+                sat_on.push(seat);
+            }
+        }
         sat_on.retain(|&seat| {
             let occupied = !super::ride::passengers_of(seat).is_empty();
             if !occupied
