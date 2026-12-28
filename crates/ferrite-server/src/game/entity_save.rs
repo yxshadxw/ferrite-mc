@@ -2101,6 +2101,38 @@ pub(super) fn summoned(
     uuid: Uuid,
     hard: bool,
 ) -> Option<Vec<Rider>> {
+    let mut made = summoned_untuned(entity, pos, nbt, uuid, hard)?;
+    // `LivingEntity.readAdditionalSaveData`: attributes come before health, so a mob given
+    // none starts at its new maximum.
+    for (_, record) in &mut made {
+        let data = &mut record.data;
+        let Some(mob) = data.mob.as_mut().filter(|_| data.uuid == uuid) else {
+            continue;
+        };
+        let stored: std::collections::BTreeMap<_, _> = super::attributes::from_tag(nbt, data.kind)
+            .into_iter()
+            .map(|(path, stored)| ((uuid, path), stored))
+            .collect();
+        if stored.is_empty() {
+            continue;
+        }
+        mob.tuned = super::attributes::tuned(&stored, uuid, data.kind);
+        if !nbt.contains_key("Health") {
+            mob.health = mob.max_health();
+        }
+        mob.health = mob.health.min(mob.max_health());
+        ferrite_entity::mob::sync_state_metadata(data);
+    }
+    Some(made)
+}
+
+fn summoned_untuned(
+    entity: &str,
+    pos: [f64; 3],
+    nbt: &Compound,
+    uuid: Uuid,
+    hard: bool,
+) -> Option<Vec<Rider>> {
     let at = Vec3::new(pos[0], pos[1], pos[2]);
     let mut rng = ferrite_entity::Rng::new(uuid.as_u128() as u64);
     // `Mob.finalizeSpawn` runs only for a summon without data.

@@ -1585,7 +1585,7 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
         return Err(failed("commands.summon.invalidPosition"));
     }
     let nbt = parsed_nbt.unwrap_or_default();
-    let state = ctx.source().state.lock().unwrap();
+    let mut state = ctx.source().state.lock().unwrap();
     if state.difficulty == 0 && kind.is_some_and(|kind| !kind.allowed_in_peaceful()) {
         return Err(failed("commands.summon.failed.peaceful"));
     }
@@ -1618,6 +1618,20 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
         }
         for (_, record) in made {
             entities.announce(record, ctx.source().dimension);
+        }
+        drop(entities);
+        let attributes = if kind.is_some() {
+            super::attributes::from_tag(&nbt, props.id)
+        } else {
+            Vec::new()
+        };
+        if !attributes.is_empty() {
+            state.more.attributes.extend(
+                attributes
+                    .into_iter()
+                    .map(|(path, stored)| ((uuid, path), stored)),
+            );
+            super::attributes::touch();
         }
     }
     drop(state);

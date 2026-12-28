@@ -126,7 +126,7 @@ pub fn sting_player(
 ) {
     events.push(MobEvent::SpecialMelee {
         player: target.uuid,
-        damage: MobKind::Bee.attack_damage(),
+        damage: mob::tuned(store, key).attack_damage(MobKind::Bee),
         from: start,
         attacker: key,
         knockback_xz: 0.4,

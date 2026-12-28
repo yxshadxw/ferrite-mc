@@ -11327,6 +11327,34 @@ impl Region {
         self.tick_mobs_with_owner_attacks(ctx, blocks, &[]);
     }
 
+    /// Brings every mob's attributes up to what `/attribute` and `attributes` tags last set.
+    fn tune_mobs(&mut self, ctx: &TickContext) {
+        let revision = super::attributes::REVISION.load(std::sync::atomic::Ordering::Acquire);
+        let stale: Vec<_> = (self.entities.keys().iter())
+            .copied()
+            .filter(|&key| {
+                (self.entities.data(key))
+                    .and_then(|data| data.mob.as_ref())
+                    .is_some_and(|mob| mob.tuned.revision != revision)
+            })
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+        for key in stale {
+            let Some(data) = self.entities.data_mut(key) else {
+                continue;
+            };
+            let Some(mob) = data.mob.as_mut() else {
+                continue;
+            };
+            mob.tuned = super::attributes::tuned(&state.more.attributes, data.uuid, data.kind);
+            mob.tuned.revision = revision;
+            mob.health = mob.health.min(mob.max_health());
+        }
+    }
+
     /// Locks the game state and rules for one mob pass. `Region::tick` already holds both
     /// readings and calls [`Region::tick_mobs_with_env`] directly.
     #[cfg(test)]
@@ -11368,6 +11396,7 @@ impl Region {
     ) {
         let timings = self.timings.clone();
         let prep_scope = timings.as_ref().map(|t| t.scope("mobs/prep"));
+        self.tune_mobs(ctx);
         self.tick_inhabited();
         // The villager schedule runs before AI so each villager has this tick's activity and
         // destination. `/tick freeze` already guards this call at the region level.
@@ -19091,7 +19120,10 @@ impl Region {
                     .data(key)
                     .and_then(|d| d.metadata.get(ferrite_entity::pig::BOOST_TIME_INDEX))
                     .is_some_and(|v| matches!(v, MetaValue::Int(t) if *t > 0));
-                let steer = ferrite_entity::pig::steer_velocity(true, rider_yaw, boost_active);
+                let speed =
+                    ferrite_entity::mob::tuned(&self.entities, key).movement_speed(MobKind::Pig);
+                let steer =
+                    ferrite_entity::pig::steer_velocity(speed, true, rider_yaw, boost_active);
                 if let Some(state) = ferrite_entity::mob::state_mut(&mut self.entities, key) {
                     state.no_ai = true;
                     state.ride_controlled = true;
@@ -19158,7 +19190,10 @@ impl Region {
                     .data(key)
                     .and_then(|d| d.metadata.get(ferrite_entity::strider::BOOST_TIME_INDEX))
                     .is_some_and(|v| matches!(v, MetaValue::Int(t) if *t > 0));
-                let steer = ferrite_entity::strider::steer_velocity(true, rider_yaw, boost_active);
+                let speed = ferrite_entity::mob::tuned(&self.entities, key)
+                    .movement_speed(MobKind::Strider);
+                let steer =
+                    ferrite_entity::strider::steer_velocity(speed, true, rider_yaw, boost_active);
                 if let Some(state) = ferrite_entity::mob::state_mut(&mut self.entities, key) {
                     state.no_ai = true;
                     state.ride_controlled = true;

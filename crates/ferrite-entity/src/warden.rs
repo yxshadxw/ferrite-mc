@@ -354,7 +354,11 @@ pub fn tick(
             }
             Phase::Sniffing => {
                 if done
-                    && let Some(near) = nearest(players, start)
+                    && let Some(near) = nearest(
+                        players,
+                        start,
+                        crate::mob::tuned(store, key).follow_range(MobKind::Warden),
+                    )
                     && let (dx, dz) = (near.pos.x - start.x, near.pos.z - start.z)
                 {
                     if dx * dx + dz * dz < 36.0 && (near.pos.y - start.y).abs() < 20.0 {
@@ -411,7 +415,14 @@ pub fn tick(
                 Step::Still(Some(at))
             };
         }
-        if mind.sniff_cooldown == 0 && nearest(players, start).is_some() {
+        if mind.sniff_cooldown == 0
+            && nearest(
+                players,
+                start,
+                crate::mob::tuned(store, key).follow_range(MobKind::Warden),
+            )
+            .is_some()
+        {
             mind.phase = Phase::Sniffing;
             mind.phase_ticks = SNIFF_TICKS;
             mind.sniff_cooldown = 100 + rng.next_int(101) as u16;
@@ -440,8 +451,7 @@ pub fn tick(
 }
 
 /// `WardenEntitySensor`: the nearest one it may attack within its follow range.
-fn nearest(players: &[Target], from: Vec3) -> Option<Target> {
-    let range = MobKind::Warden.follow_range();
+fn nearest(players: &[Target], from: Vec3, range: f64) -> Option<Target> {
     players
         .iter()
         .filter(|p| p.pos.distance_to_sqr(from) <= range * range)

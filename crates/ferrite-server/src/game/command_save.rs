@@ -475,6 +475,9 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
             .attributes
             .insert((uuid, name.to_owned()), stored);
     }
+    if !state.more.attributes.is_empty() {
+        super::attributes::touch();
+    }
     if let Some(Tag::IntArray(pos)) = root.get("spawn")
         && let Ok(spawn) = <[i32; 3]>::try_from(pos.as_slice())
     {
