@@ -92,6 +92,12 @@ pub trait ChunkGenerator: Send + Sync {
         radius: i32,
     ) -> anyhow::Result<Option<(i32, i32, i32)>>;
 
+    /// `BiomeManager.getBiome`: the 4-block cell whose biome a block counts as. The borders
+    /// between biomes are ragged, so it is not always the cell the block is in.
+    fn blended_quart(&self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+        (x >> 2, y >> 2, z >> 2)
+    }
+
     /// The biome id at a block position.
     fn biome_at(
         &self,

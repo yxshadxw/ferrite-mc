@@ -271,8 +271,10 @@ pub struct Trade {
     pub second_wants: Option<ItemStack>,
     pub uses: i32,
     pub max_uses: i32,
-    /// Experience both the player and the villager gain from one sale.
+    /// Experience the villager gains from one sale.
     pub xp: i32,
+    /// Vanilla `rewardExp`: whether a sale drops an experience orb for the player.
+    pub reward_exp: bool,
     /// Vanilla `specialPriceDiff`, added to the base price (negative discounts).
     pub special_price: i32,
     /// Vanilla `priceMultiplier`, applied to the demand.
@@ -291,6 +293,7 @@ impl Trade {
             uses: 0,
             max_uses,
             xp,
+            reward_exp: true,
             special_price: 0,
             price_multiplier: 0.05,
             demand: 0,
@@ -2651,7 +2654,6 @@ impl Menu {
                         self.container[1] = normalize(other);
                     }
                     trade.on_sale();
-                    p.xp += xp as f32;
                     self.villager_xp += xp;
                     self.result = ItemStack::empty();
                     self.update_merchant();

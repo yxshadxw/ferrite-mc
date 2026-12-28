@@ -2962,6 +2962,8 @@ async fn run(
     if let Some(spawn) = initial_state.more.moved_spawn {
         let dimension = (initial_state.more.spawn_dimension).unwrap_or(Dimension::Overworld);
         dimensions.move_respawn(dimension, spawn);
+    } else {
+        initial_state.world_spawn = dimensions.spawn(Dimension::Overworld);
     }
     // `/forceload`ed chunks come back with the world: each dimension keeps its own tickets.
     for dimension in Dimension::ALL {

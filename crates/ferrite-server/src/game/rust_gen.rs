@@ -5150,6 +5150,10 @@ impl ChunkGenerator for RustGenerator {
         Ok(self.biome_name_of(id).to_owned())
     }
 
+    fn blended_quart(&self, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+        zoomed_quart(self.zoom_seed, x, y, z)
+    }
+
     fn worldgen_data(&self) -> Option<std::path::PathBuf> {
         Some(self.vanilla_data.join("data/minecraft"))
     }

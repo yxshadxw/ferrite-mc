@@ -1309,22 +1309,33 @@ async fn run_server(
             }
         }
     };
-    // A new world looks for dry land like vanilla; the flat world keeps its fixed spawn.
+    // A new world looks for dry land like vanilla, once: what is built there later must not move
+    // the spawn. The flat world keeps its fixed spawn.
+    let level_root = source.data_root();
+    let saved_spawn = level_root
+        .as_deref()
+        .and_then(|root| game::load_spawn(root).ok());
     let spawn = if source.is_flat() || has_saved_spawn {
         spawn
     } else {
-        source.initial_spawn().unwrap_or(spawn)
+        saved_spawn.unwrap_or_else(|| source.initial_spawn().unwrap_or(spawn))
     };
-    if let Some(path) = &startup_dirs.world {
+    if let Some(root) = level_root
+        .as_deref()
+        .filter(|_| !source.is_flat())
+        .or(startup_dirs.world.as_deref())
+    {
         // The vanilla save format puts the world spawn in `level.dat`. Write it once for a new
         // world so a restart (and `read_spawn`) sees the same position.
-        if !path.join("level.dat").exists()
-            && let Err(error) = game::write_spawn(path, spawn)
+        if !root.join("level.dat").exists()
+            && let Err(error) = std::fs::create_dir_all(root)
+                .map_err(Into::into)
+                .and_then(|()| game::write_spawn(root, spawn))
         {
-            tracing::warn!(%error, world = %path.display(), "could not write level.dat");
+            tracing::warn!(%error, world = %root.display(), "could not write level.dat");
         }
     }
-    game::set_map_server_root(startup_dirs.world.clone());
+    game::set_map_server_root(source.data_root());
     // The plugin bridge and the game loop share these sources, so a plugin write lands in the
     // same chunk data the server ticks.
     let dimensions = game::DimensionRegistry::with_source(

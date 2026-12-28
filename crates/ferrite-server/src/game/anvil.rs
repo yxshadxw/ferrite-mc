@@ -712,7 +712,7 @@ impl AnvilChunkSource {
     /// The world directory for the `data/minecraft` files and `level.dat`: the Anvil world, or
     /// the sidecar of a `.fworld` world. The nether and end blobs (`world.end.fworld`) share
     /// the overworld's sidecar, as their entities already do.
-    pub(super) fn data_root(&self) -> Option<PathBuf> {
+    pub fn data_root(&self) -> Option<PathBuf> {
         if let Some(path) = &self.path {
             return Some(path.clone());
         }
@@ -775,6 +775,12 @@ impl AnvilChunkSource {
     /// The biome id at a block, when vanilla generation is enabled.
     pub fn biome_at(&self, x: i32, y: i32, z: i32) -> Option<anyhow::Result<String>> {
         Some(self.terrain.as_ref()?.biome_at(self.dimension, x, y, z))
+    }
+
+    /// Vanilla `Level.getBiome`: like [`Self::biome_at`], with the ragged edges between biomes.
+    pub fn blended_biome_at(&self, x: i32, y: i32, z: i32) -> Option<anyhow::Result<String>> {
+        let (x, y, z) = self.terrain.as_ref()?.blended_quart(x, y, z);
+        self.biome_at(x * 4, y * 4, z * 4)
     }
 
     /// The nearest structure of `target` (`id` or `#tag`), when vanilla generation is enabled.
@@ -1323,12 +1329,17 @@ impl AnvilChunkSource {
     /// The biome name at a block, from the chunk's biome cells. The flat test world has no
     /// biome source and reports its generated plains column.
     pub fn biome_name_ref(&self, x: i32, y: i32, z: i32) -> Option<&str> {
+        let (x, y, z) = match &self.terrain {
+            Some(terrain) => terrain.blended_quart(x, y, z),
+            None => (x >> 2, y >> 2, z >> 2),
+        };
+        let bottom = self.dimension.min_y() >> 2;
+        let y = y.clamp(bottom, bottom + (self.dimension.height() >> 2) - 1);
         let biome = self
-            .with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
-                let section = usize::try_from(y.div_euclid(16) + 4).ok()?;
-                let index = (((y.rem_euclid(16) as usize) >> 2) << 4)
-                    | (((z.rem_euclid(16) as usize) >> 2) << 2)
-                    | ((x.rem_euclid(16) as usize) >> 2);
+            .with_loaded_chunk(x >> 2, z >> 2, |chunk| {
+                // Sections are stored from y -64 in every dimension.
+                let section = usize::try_from((y >> 2) + 4).ok()?;
+                let index = ((y & 3) << 4 | (z & 3) << 2 | (x & 3)) as usize;
                 chunk.sections().get(section)?.biomes().get(index)
             })
             .flatten();

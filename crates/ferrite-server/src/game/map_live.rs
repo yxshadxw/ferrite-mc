@@ -553,7 +553,7 @@ impl LiveMap {
 
     /// Vanilla `MapItem.update`: one tick of drawing the land around a player holding the map.
     /// Chunks that are not loaded are left out.
-    pub fn draw(&mut self, carrier: &Carrier, source: &AnvilChunkSource) {
+    pub fn draw(&mut self, carrier: &Carrier, source: &Arc<AnvilChunkSource>) {
         if self.saved.locked || self.saved.dimension != carrier.world {
             return;
         }
@@ -579,7 +579,7 @@ impl LiveMap {
             if !(0..128).contains(&x) {
                 continue;
             }
-            let mut north = 0.0;
+            let mut north = Some(0.0);
             let mut chunk_at = None;
             let mut chunk = None;
             for y in (here_y - radius - 1).max(-1)..(here_y + radius).min(128) {
@@ -589,8 +589,15 @@ impl LiveMap {
                 if chunk_at != Some(at) {
                     chunk_at = Some(at);
                     chunk = source.chunk_arc(at.0, at.1);
+                    if chunk.is_none() {
+                        // Vanilla waits for the chunk; here it is drawn on a later pass.
+                        source.request(at.0, at.1);
+                    }
                 }
-                let Some(chunk) = &chunk else { continue };
+                let Some(chunk) = &chunk else {
+                    north = None;
+                    continue;
+                };
                 let mut colors = Colors::default();
                 let mut depth = 0;
                 let mut height = 0.0;
@@ -619,6 +626,10 @@ impl LiveMap {
                         }
                     }
                 }
+                // Its shade needs the height of the pixel before it.
+                let Some(before) = north.replace(height) else {
+                    continue;
+                };
                 let color = colors.most();
                 let odd = (x + y) & 1;
                 let brightness = if color == WATER {
@@ -631,7 +642,7 @@ impl LiveMap {
                         Brightness::Normal
                     }
                 } else {
-                    let diff = (height - north) * 4.0 / f64::from(scale + 4)
+                    let diff = (height - before) * 4.0 / f64::from(scale + 4)
                         + (f64::from(odd) - 0.5) * 0.4;
                     if diff > 0.6 {
                         Brightness::High
@@ -641,7 +652,6 @@ impl LiveMap {
                         Brightness::Normal
                     }
                 };
-                north = height;
                 // The edge of what the player sees is dithered.
                 if y >= 0
                     && distance < radius * radius
