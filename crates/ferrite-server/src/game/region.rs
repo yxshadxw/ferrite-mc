@@ -7018,17 +7018,22 @@ impl Player {
                 return;
             }
             self.portal_ticks = 0;
+            // `ServerPlayer.findRespawnPositionAndUseSpawnBlock`: the way out of the End leads
+            // to the respawn point, in whichever dimension it is.
+            let respawn = self.spawn.filter(|&(dimension, _)| {
+                dimension != super::Dimension::End
+                    && self.dimension == super::Dimension::End
+                    && target == super::Dimension::Overworld
+            });
+            let target = respawn.map_or(target, |(dimension, _)| dimension);
             let scaled = match (self.dimension, target) {
                 (super::Dimension::Overworld, super::Dimension::End) => super::portal::END_ARRIVAL,
-                (super::Dimension::End, super::Dimension::Overworld) => {
-                    // Leaving the end lands on the bed (respawn point), else at the world spawn.
-                    let spawn = self
-                        .spawn
-                        .filter(|(dimension, _)| *dimension == super::Dimension::Overworld)
-                        .map_or_else(
-                            || self.dimensions.spawn(super::Dimension::Overworld),
-                            |(_, pos)| pos,
-                        );
+                (super::Dimension::End, super::Dimension::Overworld | super::Dimension::Nether) => {
+                    // Leaving the end lands on the bed or anchor, else at the world spawn.
+                    let spawn = respawn.map_or_else(
+                        || self.dimensions.spawn(super::Dimension::Overworld),
+                        |(_, pos)| pos,
+                    );
                     [
                         f64::from(spawn[0]) + 0.5,
                         f64::from(spawn[1]),
@@ -7050,8 +7055,8 @@ impl Player {
         let border = self.border_of(target);
         // `NetherPortalBlock.getPortalDestination`: a nether portal's exit is brought inside the
         // border, and the chunks to load are the ones around that place.
-        let nether =
-            (self.dimension == super::Dimension::Nether) != (target == super::Dimension::Nether);
+        let nether = self.dimension != super::Dimension::End
+            && (self.dimension == super::Dimension::Nether) != (target == super::Dimension::Nether);
         let scaled = if nether {
             let [x, z] = border.clamp(scaled[0], scaled[2], 0.0);
             [x, scaled[1], z]
@@ -7084,7 +7089,9 @@ impl Player {
                 }
                 super::portal::create_end_platform(target_source.as_ref())
             }
-            (super::Dimension::End, super::Dimension::Overworld) => Some(scaled),
+            (super::Dimension::End, super::Dimension::Overworld | super::Dimension::Nether) => {
+                Some(scaled)
+            }
             (super::Dimension::End, super::Dimension::End) => {
                 super::end_fight::gateway_destination(
                     &target_source,
