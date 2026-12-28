@@ -62,7 +62,7 @@ fn sign(c: &mut Compound) {
     c.insert("front_text".into(), front.into());
     c.insert("back_text".into(), Compound::new().into());
 }
-fn plain(s: &str) -> String {
+pub(super) fn plain(s: &str) -> String {
     match serde_json::from_str(s) {
         Ok(serde_json::Value::String(v)) => v,
         Ok(serde_json::Value::Object(m))

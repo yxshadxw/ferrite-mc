@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 ferrite-nbt.workspace = true
 ferrite-data.workspace = true
+ferrite-command = { path = "../ferrite-command" }
+sha2 = "0.10"
 thiserror.workspace = true
 flate2.workspace = true
 lz4_flex = "0.11"

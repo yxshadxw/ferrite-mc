@@ -4,6 +4,7 @@ use std::{fs, io, path::Path};
 use crate::DATA_VERSION;
 use ferrite_nbt::{Compound, Tag, binary};
 mod fixes;
+mod metadata;
 mod terrain;
 
 /// Run before any startup write (including configured difficulty).
