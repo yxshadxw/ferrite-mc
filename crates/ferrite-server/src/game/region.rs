@@ -3815,6 +3815,13 @@ impl Player {
         if !self.change_block(location, Some(state), 0) {
             return false;
         }
+        if self.gamemode != 1
+            && let Ok(state) = u16::try_from(state)
+            && super::drops::harvests(state, self.inventory.selected_item())
+            && let Some((name, _)) = ferrite_data::blocks::state(state)
+        {
+            self.stats.mined(name);
+        }
         let pos = ferrite_protocol::types::BlockPos::unpack(location);
         // Broadcast vanilla `LevelEvent.PARTICLES_DESTROY_BLOCK` (2001) to other viewers tracking
         // the chunk so nearby players see block-break particles and hear the break sound.
@@ -5139,6 +5146,9 @@ impl Player {
         );
         self.sync_containers();
         if broke {
+            if let Some(name) = item_name.as_deref() {
+                self.stats.broken(name);
+            }
             // `LivingEntity.onEquippedItemBroken`: the client plays the sound and the shards.
             let status = match slot {
                 ferrite_inventory::OFFHAND => 48,
@@ -21961,6 +21971,9 @@ impl Region {
             }
             // An item an allay threw at the player completes the allay delivery advancement.
             for pickup in picked {
+                if let Some(name) = ferrite_item::item_name(pickup.item) {
+                    p.stats.picked_up(name, pickup.count);
+                }
                 if pickup.thrower_kind.is_some_and(|kind| {
                     ferrite_data::entity_props::get(kind).key == "minecraft:allay"
                 }) {

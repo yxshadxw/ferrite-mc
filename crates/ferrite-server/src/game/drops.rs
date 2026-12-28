@@ -285,7 +285,7 @@ pub(super) fn tool_speed(stack: &ferrite_item::ItemStack, block: &str) -> f32 {
 /// the tool is not correct for it. `block_entity` is what the broken block entity writes onto
 /// its item, for `copy_components`.
 /// `Player.hasCorrectToolForDrops`.
-fn harvests(state: u16, tool: &ferrite_item::ItemStack) -> bool {
+pub(super) fn harvests(state: u16, tool: &ferrite_item::ItemStack) -> bool {
     usize::from(state) < ferrite_data::blocks::STATE_COUNT
         && (!ferrite_data::block_props::get(state).requires_correct_tool
             || tool.count > 0

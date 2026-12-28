@@ -2671,6 +2671,9 @@ impl Player {
         if let Some(slot) = menu.menu_slot_of(selected) {
             menu.set_remote_slot(slot, &left);
         }
+        if let Some(name) = dropped.name() {
+            self.stats.dropped(name, dropped.count);
+        }
         self.menus.thrown.push(dropped);
     }
 

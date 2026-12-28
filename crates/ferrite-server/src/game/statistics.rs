@@ -75,6 +75,30 @@ impl Counters {
     pub(super) fn rest(&mut self) {
         self.values[6] = Some(0);
     }
+    pub(super) fn mined(&mut self, block: &str) {
+        self.award("minecraft:mined", block, 1);
+    }
+    pub(super) fn broken(&mut self, item: &str) {
+        self.award("minecraft:broken", item, 1);
+    }
+    pub(super) fn picked_up(&mut self, item: &str, count: i32) {
+        self.award("minecraft:picked_up", item, count);
+    }
+    pub(super) fn dropped(&mut self, item: &str, count: i32) {
+        self.award("minecraft:dropped", item, count);
+        self.award("minecraft:custom", "minecraft:drop", 1);
+    }
+    fn award(&mut self, category: &str, name: &str, count: i32) {
+        if count <= 0 {
+            return;
+        }
+        let values = self.other.entry(category.to_owned()).or_default();
+        if let Some(value) = values.get_mut(name) {
+            *value = value.saturating_add(count);
+        } else {
+            values.insert(name.to_owned(), count);
+        }
+    }
     pub(super) fn packet(&self) -> AwardStats {
         let mut entries: Vec<_> = TYPES
             .iter()
@@ -248,4 +272,34 @@ fn time_since_rest_tracks_awake_ticks_and_resets() {
     counters.tick(false, false, false);
     assert_eq!(counters.values[6], Some(1));
     assert_eq!(counters.values[3], Some(0));
+}
+
+#[test]
+fn gameplay_counters_use_registry_ids_and_survive_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let player = root.path().join("playerdata/user.json");
+    let mut stats = Counters::default();
+    stats.mined("minecraft:stone");
+    stats.broken("minecraft:wooden_pickaxe");
+    stats.picked_up("minecraft:stick", 2);
+    stats.picked_up("minecraft:stick", 3);
+    stats.dropped("minecraft:stick", 4);
+    stats.write(&player).unwrap();
+
+    let restored = Counters::load(&player);
+    assert_eq!(restored, stats);
+    let packet = restored.packet();
+    for (category, registry, name, value) in [
+        (0, "minecraft:block", "minecraft:stone", 1),
+        (3, "minecraft:item", "minecraft:wooden_pickaxe", 1),
+        (4, "minecraft:item", "minecraft:stick", 5),
+        (5, "minecraft:item", "minecraft:stick", 4),
+        (8, "minecraft:custom_stat", "minecraft:drop", 1),
+    ] {
+        assert!(packet.0.contains(&StatEntry {
+            category,
+            id: ferrite_data::registries::id(registry, name).unwrap(),
+            value,
+        }));
+    }
 }
