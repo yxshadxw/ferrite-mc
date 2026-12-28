@@ -1,0 +1,116 @@
+"""Build disposable Java fixtures and compare Ferrite against 26.3 --forceUpgrade.
+
+Provide local official jars, a previously accepted eula.txt and the two Rust
+binaries. Never modifies the jar directory or writes a new acceptance statement.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+def digest(world):
+    h = hashlib.sha256()
+    for path in sorted(world.rglob("*")):
+        if path.is_file():
+            h.update(path.relative_to(world).as_posix().encode())
+            h.update(b"\0")
+            with path.open("rb") as stream:
+                h.update(hashlib.file_digest(stream, "sha256").digest())
+    return h.hexdigest()
+
+
+def server(args, folder, jar, commands, *, force=False):
+    folder.mkdir(exist_ok=True)
+    shutil.copyfile(args.eula, folder / "eula.txt")
+    (folder / "server.properties").write_text(
+        "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\n"
+        "level-type=flat\nview-distance=2\nsimulation-distance=2\ngenerate-structures=false\n"
+    )
+    command = [args.java, "-XX:ActiveProcessorCount=2", "-Xmx1200m", "-jar", str(jar.resolve()), "nogui"]
+    if force:
+        command.append("--forceUpgrade")
+    log = folder / "run.log"
+    with log.open("w") as stream:
+        process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=stream,
+                                   stderr=subprocess.STDOUT, text=True)
+        try:
+            deadline = time.monotonic() + 300
+            while "Done (" not in log.read_text(errors="replace"):
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(log.read_text(errors="replace")[-3000:])
+                time.sleep(0.5)
+            process.stdin.write("forceload add 0 0\n")
+            process.stdin.flush()
+            time.sleep(3)
+            process.communicate(commands + "\nsave-all flush\nstop\n", timeout=120)
+            if process.returncode:
+                raise RuntimeError(log.read_text(errors="replace")[-3000:])
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    return log.read_text(errors="replace")
+
+
+def compare(args, root, jar):
+    original = root / "original"
+    server(args, original, jar,
+           'setworldspawn 0 72 0\n'
+           'setblock 1 70 1 minecraft:chest{Items:[{Slot:0b,id:"minecraft:apple",count:3,Count:3b}]}\n'
+           'summon minecraft:armor_stand 2 71 2 {NoGravity:1b,Tags:["test"]}\n'
+           'scoreboard objectives add upgrade dummy\nscoreboard players set Test upgrade 5')
+    source = original / "world"
+    before = digest(source)
+    reference = root / "reference"
+    shutil.copytree(source, reference / "world")
+    queries = ("data get block 1 70 1\ndata get entity @e[type=armor_stand,limit=1]\n"
+               "scoreboard players get Test upgrade")
+    server(args, reference, args.target, queries, force=True)
+    converted = root / "converted"
+    converted.mkdir()
+    world = converted / "world"
+    subprocess.run([args.ferrite, "convert", "upgrade", source, world], check=True)
+    if digest(source) != before:
+        raise RuntimeError("source changed")
+    report = json.loads(subprocess.check_output([args.compare, reference / "world", world]))
+    report["source_sha256"] = before
+    report["issues"] = [json.loads(line) for line in
+                        (world / "ferrite-upgrade.jsonl").read_text().splitlines()[1:]]
+    log = server(args, converted, args.target, queries)
+    report["checks"] = {s: s in log for s in ("minecraft:apple", "Armor Stand", "Test has 5")}
+    return report
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--eula", required=True, type=Path)
+    cli.add_argument("--target", default=Path("vanilla/26.3/server.jar"), type=Path)
+    cli.add_argument("--java", default="java")
+    cli.add_argument("--ferrite", default=Path("target/debug/ferrite-server"), type=Path)
+    cli.add_argument("--compare", default=Path("target/debug/examples/compare_upgrade"), type=Path)
+    cli.add_argument("--reports", default=Path("vanilla/upgrade-reports"), type=Path)
+    cli.add_argument("jars", nargs="+", type=Path, help="version-named local source server jars")
+    args = cli.parse_args()
+    if "eula=true" not in args.eula.read_text().splitlines():
+        cli.error("expected an already accepted EULA file")
+    args.reports.mkdir(parents=True, exist_ok=True)
+    failed = False
+    for jar in args.jars:
+        with tempfile.TemporaryDirectory(dir=args.reports) as folder:
+            try:
+                result = compare(args, Path(folder), jar)
+                failed |= not all(result["checks"].values())
+            except Exception as exc:
+                failed = True
+                result = {"error": str(exc)}
+            (args.reports / (jar.stem + ".json")).write_text(json.dumps(result, indent=2))
+    raise SystemExit(int(failed))
+
+
+if __name__ == "__main__":
+    main()
