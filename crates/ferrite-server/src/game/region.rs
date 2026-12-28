@@ -10160,6 +10160,10 @@ impl Region {
                     }
                     Some(u32::from(air))
                 }
+                super::block_ticks::BlockTick::FrostedIceMelt => {
+                    self.thin_frosted_ice(ctx, source, pos, state, changed);
+                    continue;
+                }
                 super::block_ticks::BlockTick::CoralDeath => {
                     let world = super::fluid::RegionFluidWorld::new(
                         source,
@@ -10215,6 +10219,134 @@ impl Region {
             self.updates.block_changed(pos);
             changed.push(pos);
         }
+    }
+
+    /// `onPlace` of the blocks that schedule a tick of their own.
+    fn schedule_placed(&mut self, source: &super::anvil::AnvilChunkSource, placed: &[[i32; 3]]) {
+        use super::block_ticks::BlockTick;
+        for &pos in placed {
+            let state = (source.block(pos[0], pos[1], pos[2]))
+                .and_then(|state| u16::try_from(state).ok())
+                .and_then(ferrite_data::blocks::state);
+            let (kind, least, most): (_, u32, u32) = match state {
+                Some(("minecraft:frosted_ice", _)) => (BlockTick::FrostedIceMelt, 60, 120),
+                Some(("minecraft:frogspawn", _)) => (BlockTick::FrogspawnHatch, 3600, 12_000),
+                _ => continue,
+            };
+            let delay = least + self.rng.next_int((most - least + 1) as i32) as u32;
+            self.block_ticks.schedule(pos, kind, delay);
+        }
+    }
+
+    /// `FrostedIceBlock.tick`: in enough light the ice at `pos` cracks a step further. Once it
+    /// melts, so do the pieces around it that touch fewer than two others, and the rest crack.
+    fn thin_frosted_ice(
+        &mut self,
+        ctx: &TickContext,
+        source: &super::anvil::AnvilChunkSource,
+        pos: [i32; 3],
+        state: u16,
+        changed: &mut Vec<[i32; 3]>,
+    ) {
+        const AGES: [&str; 4] = ["0", "1", "2", "3"];
+        let ice = |at: [i32; 3]| {
+            let state = u16::try_from(source.block(at[0], at[1], at[2])?).ok()?;
+            let (name, _) = ferrite_data::blocks::state(state)?;
+            (name == "minecraft:frosted_ice").then_some(state)
+        };
+        let around = |at: [i32; 3]| {
+            super::neighbors::SHAPE_ORDER.map(|side| {
+                let (x, y, z) = side.step();
+                [at[0] + x, at[1] + y, at[2] + z]
+            })
+        };
+        let touching = |at| {
+            around(at)
+                .into_iter()
+                .filter(|&at| ice(at).is_some())
+                .count()
+        };
+        let age = |state| {
+            let age = super::blocks::property(state, "age");
+            AGES.iter()
+                .position(|&known| Some(known) == age)
+                .unwrap_or(0)
+        };
+        if ice(pos).is_none() {
+            return;
+        }
+        let light = if ctx.dimension == super::Dimension::End {
+            source
+                .sky_and_block(pos[0], pos[1], pos[2])
+                .map(|(_, block)| block)
+        } else {
+            source.local_brightness(pos[0], pos[1], pos[2])
+        };
+        let opacity = i32::from(ferrite_data::block_props::get(state).light_opacity);
+        let bright = i32::from(light.unwrap_or(0)) > 11 - age(state) as i32 - opacity;
+        let mut melted = Vec::new();
+        let mut cracked = Vec::new();
+        if (self.rng.next_int(3) == 0 || touching(pos) < 4) && bright {
+            if age(state) == 3 {
+                melted.push(pos);
+                cracked.extend(around(pos).into_iter().filter(|&at| ice(at).is_some()));
+            } else {
+                cracked.push(pos);
+            }
+        }
+        if melted.is_empty() && cracked.is_empty() {
+            let delay = 20 + self.rng.next_int(21) as u32;
+            let kind = super::block_ticks::BlockTick::FrostedIceMelt;
+            self.block_ticks.schedule(pos, kind, delay);
+        }
+        let mut world =
+            super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                .with_signals(&ctx.signals);
+        let owned = |world: &super::fluid::RegionFluidWorld<'_, _>, at: [i32; 3]| {
+            super::fluid::RegionFluidWorld::owns(world, at[0], at[2])
+        };
+        let mut waiting = Vec::new();
+        // The ice beside a melted piece melts with it when it holds on to too little.
+        let mut melt = |world: &mut super::fluid::RegionFluidWorld<'_, _>, first: [i32; 3]| {
+            let mut queue = vec![first];
+            while let Some(at) = queue.pop() {
+                if ice(at).is_none() || !owned(world, at) {
+                    continue;
+                }
+                let left = if ctx.dimension == super::Dimension::Nether {
+                    0
+                } else {
+                    ferrite_data::blocks::default_state("water").map_or(0, u32::from)
+                };
+                ferrite_fluid::FluidWorld::set_block(world, at[0], at[1], at[2], left);
+                changed.push(at);
+                queue.extend(
+                    around(at)
+                        .into_iter()
+                        .filter(|&at| ice(at).is_some() && touching(at) < 2),
+                );
+            }
+        };
+        for at in melted {
+            melt(&mut world, at);
+        }
+        for at in cracked {
+            let Some(state) = ice(at).filter(|_| owned(&world, at)) else {
+                continue;
+            };
+            let age = age(state);
+            if age == 3 {
+                melt(&mut world, at);
+                continue;
+            }
+            if let Some(next) = super::blocks::with_props(state, &[("age", AGES[age + 1])]) {
+                ferrite_fluid::FluidWorld::set_block(&mut world, at[0], at[1], at[2], next.into());
+            }
+            waiting.push(at);
+        }
+        drop(world);
+        // Setting the next age runs `onPlace` again.
+        self.schedule_placed(source, &waiting);
     }
 
     /// Applies a tree placed by the worldgen feature host under region ownership: local chunks
@@ -11238,6 +11370,7 @@ impl Region {
                 if ctx.raining { 1.0 } else { 0.0 },
                 if thundering { 1.0 } else { 0.0 },
             ));
+            source.set_sun_angle(sun_angle(ctx.dimension, day_time));
         }
         let mob_griefing = env.griefing;
         let untargetable = if has_remote_players {
@@ -20640,7 +20773,7 @@ impl Region {
             return;
         }
         self.place_blocks(ctx, &[(at, 0)]);
-        self.spawn_block_drops(source, at, state);
+        self.pop_block_drops(source, at, state);
     }
 
     fn tick_arrows(&mut self, ctx: &TickContext) {
@@ -21106,20 +21239,22 @@ impl Region {
     /// here; their loot drops as item entities through the normal loot tables.
     fn tick_block_updates(&mut self, ctx: &TickContext) -> Vec<[i32; 3]> {
         let timings = self.timings.clone();
-        let mut changed = {
+        let (mut changed, queued) = {
             let _scope = timings.as_ref().map(|t| t.scope("bu/drain"));
+            // What a command changed is queued already (`queue_command_updates`).
             let mut changed = std::mem::take(&mut self.command_changes);
+            let queued = changed.len();
             for p in self.players.values_mut() {
                 changed.append(&mut p.changed_blocks);
             }
-            changed
+            (changed, queued)
         };
         let Some(source) = ctx.source.as_deref() else {
             return changed;
         };
         {
             let _scope = timings.as_ref().map(|t| t.scope("bu/queue"));
-            for pos in &changed {
+            for pos in &changed[queued..] {
                 self.updates.block_changed(*pos);
             }
         }
@@ -21128,6 +21263,7 @@ impl Region {
             let _scope = timings.as_ref().map(|t| t.scope("bu/apply"));
             self.apply_neighbor_updates(source, ctx, &mut removed);
         }
+        self.schedule_placed(source, &changed);
         for (pos, state) in removed {
             self.spawn_block_drops(source, pos, state);
             self.wake_fluid(ctx, pos);
@@ -21344,10 +21480,23 @@ impl Region {
         self.entities.insert(record);
     }
 
+    /// What a block leaves that nobody broke. The loot tables of two blocks ask for an entity.
+    fn spawn_block_drops(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        pos: [i32; 3],
+        state: u16,
+    ) {
+        let name = ferrite_data::blocks::state(state).map(|(name, _)| name);
+        if !matches!(name, Some("minecraft:chorus_flower" | "minecraft:snow")) {
+            self.pop_block_drops(source, pos, state);
+        }
+    }
+
     /// Drops what a block removed by a neighbor, gravity, piston or explosion update leaves
     /// behind: its loot table (a shulker box with its contents in the item) and the contents of
     /// any other container, which spill like a player-broken one.
-    fn spawn_block_drops(
+    fn pop_block_drops(
         &mut self,
         source: &super::anvil::AnvilChunkSource,
         pos: [i32; 3],
@@ -26822,6 +26971,9 @@ impl Region {
                     super::block_ticks::BlockTick::ComposterReady => 20,
                     super::block_ticks::BlockTick::Unsupported => 1,
                     super::block_ticks::BlockTick::CoralDeath => 60 + self.rng.next_int(40) as u32,
+                    super::block_ticks::BlockTick::FrostedIceMelt => {
+                        60 + self.rng.next_int(61) as u32
+                    }
                     super::block_ticks::BlockTick::FrogspawnHatch => {
                         // Vanilla `Mth.nextInt(random, 3600, 12000)` is inclusive.
                         3600 + self.rng.next_int(8401) as u32
@@ -29673,6 +29825,30 @@ fn sky_light_level(
     level.clamp(0.0, 15.0)
 }
 
+/// `minecraft:visual/sun_angle` in degrees (the `day` timeline): a turn from noon to noon, eased
+/// by the curve `cubic_bezier(0.362, 0.241, 0.638, 0.759)`.
+fn sun_angle(dimension: super::Dimension, clock_time: i64) -> f32 {
+    if dimension != super::Dimension::Overworld {
+        return 0.0;
+    }
+    let along = (clock_time - 6_000).rem_euclid(24_000) as f32 / 24_000.0;
+    let curve = |from: f32, to: f32, t: f32| {
+        let (a, b) = (3.0 * from - 3.0 * to + 1.0, -6.0 * from + 3.0 * to);
+        ((a * t + b) * t + 3.0 * from) * t
+    };
+    // The curve only rises, so halving finds where it is `along`.
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0;
+        if curve(0.362, 0.638, middle) < along {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    360.0 * curve(0.241, 0.759, (low + high) / 2.0)
+}
+
 /// `Level.updateSkyBrightness`: `skyDarken = (int)(15 - skyLightLevel)`.
 fn sky_darken(
     dimension: super::Dimension,
@@ -30132,6 +30308,52 @@ mod tests {
             arrow::Kind::ExperienceBottle,
             3.0
         ));
+    }
+
+    /// `FrostedIceBlock`: the ice of Frost Walker goes back to water in daylight and stays in
+    /// the dark.
+    #[tokio::test]
+    async fn frosted_ice_melts_in_the_light() {
+        for (bright, name) in [(true, "minecraft:water"), (false, "minecraft:frosted_ice")] {
+            let source = loaded_source().await;
+            let ctx = bare_context(&source);
+            let mut region = Region::default();
+            region.hold_chunk(ChunkPos(0, 0));
+            let ice = u32::from(ferrite_data::blocks::default_state("frosted_ice").unwrap());
+            let roof = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+            if !bright {
+                source.set_block(4, 80, 4, roof).unwrap();
+            }
+            source.set_block(4, 70, 4, ice).unwrap();
+            region.schedule_placed(&source, &[[4, 70, 4]]);
+            for _ in 0..500 {
+                region.tick_block_ticks(&ctx, &mut Vec::new());
+            }
+            let left = u16::try_from(source.block(4, 70, 4).unwrap()).unwrap();
+            assert_eq!(ferrite_data::blocks::state(left).unwrap().0, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn snow_and_chorus_flowers_nobody_breaks_leave_nothing() {
+        let source = crate::game::anvil::AnvilChunkSource::new_memory();
+        let mut region = Region::default();
+        for (name, left) in [("snow", 0), ("chorus_flower", 0), ("stone", 1)] {
+            let state = ferrite_data::blocks::default_state(name).unwrap();
+            region.spawn_block_drops(&source, [3, 65, 3], state);
+            assert_eq!(region.entities.keys().len(), left, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_sun_turns_once_a_day_and_is_up_at_noon() {
+        use crate::game::Dimension::{End, Overworld};
+        assert!(sun_angle(Overworld, 6_000).abs() < 0.01);
+        assert!((sun_angle(Overworld, 18_000) - 180.0).abs() < 0.01);
+        // Sunrise and sunset stand a little above the horizon, as before 26.
+        assert!((sun_angle(Overworld, 12_000) - 77.0).abs() < 2.0);
+        assert!((sun_angle(Overworld, 24_000) - 283.0).abs() < 2.0);
+        assert_eq!(sun_angle(End, 18_000), 0.0);
     }
 
     #[test]
@@ -35807,7 +36029,10 @@ mod tests {
         source.set_block(4, 70, 3, stone).unwrap();
         source.set_block(4, 70, 4, u32::from(torch)).unwrap();
         source.set_block(4, 70, 3, 0).unwrap();
-        region.command_changes.push([4, 70, 3]);
+        region.queue_command_updates(&[crate::game::commands_world::Change {
+            location: ferrite_protocol::types::BlockPos::new(4, 70, 3).pack(),
+            state: 0,
+        }]);
         region.tick(&ctx);
         assert_eq!(source.block(4, 70, 4), Some(0));
         let events = drain_packets::<LevelEvent>(&mut rx);
@@ -40700,7 +40925,7 @@ mod sapling_growth_tests {
 
             let (signals, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut grow_req = None;
-            for _ in 0..40 {
+            for _ in 0..400 {
                 region.tick_random(&source, &tracking, signals.clone(), random_options());
                 while let Ok(sig) = rx.try_recv() {
                     if let Signal::GrowSapling {

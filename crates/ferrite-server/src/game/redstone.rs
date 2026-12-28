@@ -58,7 +58,8 @@ pub type Wake = ([i32; 3], [i32; 3]);
 pub trait RedstoneWorld {
     fn block(&self, pos: [i32; 3]) -> Option<u16>;
     fn set_block(&mut self, pos: [i32; 3], state: u16);
-    fn brightness(&self, pos: [i32; 3]) -> u8;
+    /// The power a daylight detector gives at `pos`.
+    fn daylight(&self, pos: [i32; 3], inverted: bool) -> u8;
 
     /// Read a block across a region boundary for power computation. Unlike [`Self::block`],
     /// this may see a loaded chunk another region owns. The read is never accompanied by a
@@ -102,8 +103,8 @@ impl<H: std::hash::BuildHasher> RedstoneWorld for RegionFluidWorld<'_, H> {
         ferrite_fluid::FluidWorld::set_block(self, pos[0], pos[1], pos[2], u32::from(state));
     }
 
-    fn brightness(&self, pos: [i32; 3]) -> u8 {
-        RegionFluidWorld::brightness(self, pos[0], pos[1], pos[2])
+    fn daylight(&self, pos: [i32; 3], inverted: bool) -> u8 {
+        RegionFluidWorld::daylight(self, pos, inverted)
     }
 
     fn signal_block(&self, pos: [i32; 3]) -> Option<u16> {
@@ -1119,7 +1120,7 @@ impl RedstoneWorld for Placing<'_> {
 
     fn set_block(&mut self, _pos: [i32; 3], _state: u16) {}
 
-    fn brightness(&self, _pos: [i32; 3]) -> u8 {
+    fn daylight(&self, _pos: [i32; 3], _inverted: bool) -> u8 {
         0
     }
 }
@@ -1257,7 +1258,7 @@ pub(super) fn toggle_wire(
             (self.0)(pos)
         }
         fn set_block(&mut self, _: [i32; 3], _: u16) {}
-        fn brightness(&self, _: [i32; 3]) -> u8 {
+        fn daylight(&self, _: [i32; 3], _: bool) -> u8 {
             0
         }
     }
@@ -2493,12 +2494,9 @@ impl Redstone {
         if name(state) != Some("daylight_detector") {
             return;
         }
-        let light = world.brightness(pos).min(15);
-        let power = if property_bool(state, "inverted") {
-            15 - light
-        } else {
-            light
-        };
+        let power = world
+            .daylight(pos, property_bool(state, "inverted"))
+            .min(15);
         if property_u8(state, "power") == Some(power) {
             return;
         }
@@ -3115,8 +3113,12 @@ mod tests {
             self.blocks.insert(pos, state);
         }
 
-        fn brightness(&self, _pos: [i32; 3]) -> u8 {
-            self.brightness
+        fn daylight(&self, _pos: [i32; 3], inverted: bool) -> u8 {
+            if inverted {
+                15 - self.brightness
+            } else {
+                self.brightness
+            }
         }
 
         fn ticking(&self, _pos: [i32; 3]) -> bool {
@@ -3368,7 +3370,7 @@ mod tests {
             self.blocks.insert(pos, state);
         }
 
-        fn brightness(&self, _pos: [i32; 3]) -> u8 {
+        fn daylight(&self, _pos: [i32; 3], _inverted: bool) -> u8 {
             15
         }
 

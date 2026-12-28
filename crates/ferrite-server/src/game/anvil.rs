@@ -340,6 +340,8 @@ pub struct AnvilChunkSource {
     biome_hint: AtomicI32,
     /// `Level.skyDarken`: how much the time of day and the weather dim the sky light.
     sky_darken: std::sync::atomic::AtomicU8,
+    /// The bits of the `f32` in degrees `visual/sun_angle` gives.
+    sun_angle: std::sync::atomic::AtomicU32,
     stats: Stats,
     flush_lock: tokio::sync::Mutex<()>,
     pending_done: tokio::sync::Notify,
@@ -459,6 +461,7 @@ impl AnvilChunkSource {
             pending: AtomicUsize::new(0),
             biome_hint: AtomicI32::new(0),
             sky_darken: std::sync::atomic::AtomicU8::new(0),
+            sun_angle: std::sync::atomic::AtomicU32::new(0),
             stats: Stats::default(),
             flush_lock: tokio::sync::Mutex::new(()),
             pending_done: tokio::sync::Notify::new(),
@@ -506,6 +509,7 @@ impl AnvilChunkSource {
             pending: AtomicUsize::new(0),
             biome_hint: AtomicI32::new(0),
             sky_darken: std::sync::atomic::AtomicU8::new(0),
+            sun_angle: std::sync::atomic::AtomicU32::new(0),
             stats: Stats::default(),
             flush_lock: tokio::sync::Mutex::new(()),
             pending_done: tokio::sync::Notify::new(),
@@ -565,6 +569,7 @@ impl AnvilChunkSource {
             pending: AtomicUsize::new(0),
             biome_hint: AtomicI32::new(0),
             sky_darken: std::sync::atomic::AtomicU8::new(0),
+            sun_angle: std::sync::atomic::AtomicU32::new(0),
             stats: Stats::default(),
             flush_lock: tokio::sync::Mutex::new(()),
             pending_done: tokio::sync::Notify::new(),
@@ -1189,6 +1194,24 @@ impl AnvilChunkSource {
     pub(super) fn set_sky_darken(&self, darken: u8) {
         self.sky_darken.store(darken, Ordering::Relaxed);
     }
+    pub(super) fn set_sun_angle(&self, degrees: f32) {
+        self.sun_angle.store(degrees.to_bits(), Ordering::Relaxed);
+    }
+    /// What a daylight detector reads (`DaylightDetectorBlock.updateSignalStrength`): the sky
+    /// light at its place, and less of it the lower the sun stands.
+    pub(super) fn daylight(&self, x: i32, y: i32, z: i32, inverted: bool) -> Option<u8> {
+        use std::f32::consts::PI;
+        let sky =
+            (self.sky_light(x, y, z)?).saturating_sub(self.sky_darken.load(Ordering::Relaxed));
+        if inverted {
+            return Some(15 - sky.min(15));
+        }
+        let angle = f32::from_bits(self.sun_angle.load(Ordering::Relaxed)) * (PI / 180.0);
+        let top = if angle < PI { 0.0 } else { PI * 2.0 };
+        let angle = angle + (top - angle) * 0.2;
+        let power = (f32::from(sky) * angle.cos() + 0.5).floor();
+        Some(power.clamp(0.0, 15.0) as u8)
+    }
     /// `Level.isDarkOutside`, which is when a bed can be slept in.
     pub(super) fn dark_outside(&self) -> bool {
         self.sky_darken.load(Ordering::Relaxed) >= 4
@@ -1256,7 +1279,7 @@ impl AnvilChunkSource {
             || self.lighting_pool.load(Ordering::Relaxed)
     }
     /// Sky light for a chunk with no stored sky data: walk up from `y` to the build ceiling. A
-    /// column open to the sky is 15; a block above the sampled cell makes it 0. The scan clamps
+    /// column open to the sky is 15; what covers it takes light away, the sides are not looked at. The scan clamps
     /// to the dimension, so callers below the world still get the column's value.
     fn open_sky_light(&self, x: i32, y: i32, z: i32) -> Option<u8> {
         let min_y = self.dimension.min_y();
@@ -1265,13 +1288,22 @@ impl AnvilChunkSource {
         let lz = z.rem_euclid(16) as u8;
         let start = y.clamp(min_y, max_y);
         self.with_loaded_chunk(x.div_euclid(16), z.div_euclid(16), |chunk| {
+            // Below the highest block that dims it, light also loses one level a block.
+            let (mut lost, mut clear) = (0, 0);
             for scan in start..=max_y {
-                let state = chunk.block(lx, scan, lz)?;
-                if !ferrite_data::block_props::get(u16::try_from(state).ok()?).is_air {
+                let state = u16::try_from(chunk.block(lx, scan, lz)?).ok()?;
+                let opacity = u32::from(ferrite_data::block_props::get(state).light_opacity);
+                if opacity == 0 {
+                    clear += 1;
+                    continue;
+                }
+                lost += clear + opacity;
+                clear = 0;
+                if lost >= 15 {
                     return Some(0);
                 }
             }
-            Some(15)
+            Some(15 - lost as u8)
         })
         .flatten()
     }
