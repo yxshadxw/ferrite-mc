@@ -1,3 +1,5 @@
+mod editors;
+pub use editors::*;
 mod stats;
 mod tag_query;
 use super::login::Property;
@@ -1281,6 +1283,13 @@ packet!(ServerLinks,140,Clientbound,{links:Vec<ServerLinkEntry>});
 packet!(CustomPayload,24,Clientbound,{channel:String,data:crate::codec::RestBytes});
 packet!(ServerboundCustomPayload,22,Serverbound,{channel:String,data:crate::codec::RestBytes});
 packet!(Transfer,132,Clientbound,{host:String,port:VarInt});
+packet!(SelectAdvancementsTab,87,Clientbound,{tab:Option<String>});
+fields!(TestSize {
+    x: VarInt,
+    y: VarInt,
+    z: VarInt
+});
+packet!(TestInstanceBlockStatus,129,Clientbound,{message:PlainText,size:Option<TestSize>});
 packet!(SetCamera,95,Clientbound,{entity:VarInt});
 packet!(PostEffects,83,Clientbound,{effects:Vec<String>});
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2213,6 +2222,17 @@ mod interaction_tests {
             ),
             (95, 83, 142, 143)
         );
+        roundtrip(SelectAdvancementsTab {
+            tab: Some("minecraft:story/root".into()),
+        });
+        roundtrip(TestInstanceBlockStatus {
+            message: PlainText("ok".into()),
+            size: Some(TestSize {
+                x: VarInt(1),
+                y: VarInt(2),
+                z: VarInt(3),
+            }),
+        });
         roundtrip(SetCamera {
             entity: VarInt(300),
         });

@@ -64,9 +64,12 @@ mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
 mod rust_gen;
 pub use rust_gen::RustGenerator;
+mod automatic_scores;
 mod names;
+mod play_actions;
 mod player_xp;
 pub mod playerdata;
+mod stat_events;
 mod statistics;
 mod tag_query;
 mod text_components;
@@ -141,6 +144,7 @@ mod end_frame;
 mod equine_chest;
 mod flat_world;
 mod jukebox;
+pub mod level_preset;
 pub mod map;
 mod map_live;
 mod map_menu;
@@ -2016,7 +2020,10 @@ impl World {
         spawn: [i32; 3],
         settings: WorldSettings,
     ) -> Self {
-        let flat = source.as_ref().is_none_or(|source| source.is_flat());
+        let flat = source
+            .as_ref()
+            .and_then(|source| source.terrain())
+            .is_none_or(|terrain| terrain.is_flat_preset());
         let source = source.unwrap_or_else(anvil::AnvilChunkSource::new_memory);
         let dimensions = settings.dimensions.clone().unwrap_or_else(|| {
             DimensionRegistry::with_source(settings.dimension, Arc::clone(&source), spawn)
@@ -3403,6 +3410,18 @@ async fn run(
                           });
                       }
                   },
+                  Signal::KillCredit{player,victim,name}=>{
+                      if let Some((_,mailbox,_))=mailboxes.get(&player) {
+                          mailbox.lock().unwrap_or_else(|e|e.into_inner()).push_back(Command::KillCredit(victim,name));
+                      }
+                  },
+                  Signal::ExitAwards{origin,world,awards}=>{
+                      let actions=awards.apply(&mut command_state.lock().unwrap_or_else(|e|e.into_inner()));
+                      if !actions.is_empty(){
+                          unattended_jobs.push_back(Unattended::Block { origin, world, actions });
+                          let _=event_tx.send(GameMessage::Unattended);
+                      }
+                  },
                   Signal::BlockActions{origin,world,actions}=>{unattended_jobs.push_back(Unattended::Block { origin, world, actions }); let _ = event_tx.send(GameMessage::Unattended);},
                   Signal::LevelEvent{dimension,event,at,data,global}=>{worlds.schedule_global(move |g| g.level_event(dimension,event,at,data,global));},
                   Signal::EnderPearlTeleport{dimension,player,pos}=>{if let Some((_,mailbox,_))=mailboxes.get(&player){mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::EnderPearlTeleport{dimension,pos});}},
@@ -4032,7 +4051,7 @@ async fn run(
                    online_membership_rev = online_membership_rev.wrapping_add(1);
                    positions.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, start_pos);
                    tracking.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, (start_world, Arc::new(Default::default()), outbound.clone()));
-                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_carried:Vec::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,stats:saved.as_ref().map(|s|s.stats.clone()).unwrap_or_default(),attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
+                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_carried:Vec::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,stats:playerdata::join_statistics(saved.as_ref(),settings.playerdata.as_deref(),&uuid),attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
                    player.survival.moved_too_quickly_multiplier = settings.moved_too_quickly_multiplier;
                    player.survival.moved_wrongly_threshold = settings.moved_wrongly_threshold;
                    player.survival.spawn_protection = settings.spawn_protection;
@@ -4375,6 +4394,18 @@ async fn run(
                           broadcast_game_rule_updates(&online, updated);
                       }
                   }
+                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::SetJigsawBlock(_) | ServerboundPlay::JigsawGenerate(_) | ServerboundPlay::SetStructureBlock(_) | ServerboundPlay::SetTestBlock(_) | ServerboundPlay::TestInstanceBlockAction(_)) } => {
+                    if permissions.get(&uuid).copied().unwrap_or(0)>=2 && mailboxes.get(&uuid).is_some_and(|m|m.0==session)
+                       && let Some(&world)=player_worlds.get(&uuid) {
+                        region::editors::schedule(&worlds,world,uuid,session,action);
+                    }
+                  },
+                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::EntityTagQuery(_) | ServerboundPlay::SetCommandMinecart(_) | ServerboundPlay::SpectatorAction(_) | ServerboundPlay::TeleportToEntity(_)) } => {
+                    if let Some((_,mailbox,_))=mailboxes.get(&uuid).filter(|m|m.0==session) {
+                        play_actions::Actions{worlds:&worlds,dimensions:&dimensions,catalog:&runtime_world_catalog,online:&online,locations:&player_worlds,state:&command_state,index:&command_entities}
+                            .handle(uuid,permissions.get(&uuid).copied().unwrap_or(0),mailbox,action);
+                    }
+                  },
                   GameMessage::Input { session, uuid, packet: ServerboundPlay::BlockEntityTagQuery(query) } => {
                     if permissions.get(&uuid).copied().unwrap_or(0) >= 2
                       && let Some(&world) = player_worlds.get(&uuid)
@@ -5109,7 +5140,13 @@ async fn run(
                              ride::Step::Move { rider, rider_is_player, rider_pos, rider_rot, dimension, to } => {
                                  if rider_is_player {
                                      if let Some((_, mailbox, _)) = mailboxes.get(&rider) {
-                                         mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Teleport { pos: to, yaw: None, pitch: None });
+                                         let stat=ride::vehicle_of(rider).and_then(|id|command_entities.lock().ok()?.get(id).and_then(|e|stat_events::vehicle_stat(e.type_name())));
+                                         let mut commands=mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                                         if let Some(key)=stat{
+                                             let cm=((0..3).map(|i|(rider_pos[i]-to[i]).powi(2)).sum::<f64>().sqrt()*100.0).round() as i32;
+                                             commands.push_back(Command::AwardStat(key,cm));
+                                         }
+                                         commands.push_back(Command::Teleport { pos: to, yaw: None, pitch: None });
                                      }
                                  } else {
                                      let chunk = ChunkPos((rider_pos[0].floor() as i32) >> 4, (rider_pos[2].floor() as i32) >> 4);
@@ -5593,6 +5630,7 @@ fn route_plugin_command(
                         pos: [location.x, location.y, location.z],
                         yaw: location.yaw,
                         pitch: location.pitch,
+                        cause: None,
                     });
             }
         }
@@ -7170,6 +7208,14 @@ impl CommandRuntime<'_> {
                         });
                         let command = match component {
                             Some(death_component) => Command::DamageFrom {
+                                attacker: causing.as_ref().and_then(|entity| {
+                                    let kind = if entity.player {
+                                        "minecraft:player"
+                                    } else {
+                                        ferrite_data::entity_props::get(entity.kind?).key
+                                    };
+                                    Some((kind, entity.uuid, entity.name.clone()))
+                                }),
                                 kind,
                                 amount: applied,
                                 exhaustion,

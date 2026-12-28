@@ -165,6 +165,20 @@ fn status_json(config: &ServerConfig) -> String {
     response.to_string()
 }
 
+/// Optional connection-local routing at configuration, before play admission.
+/// The callback must be nonblocking. Treat cookie bytes as untrusted client input.
+#[derive(Debug, Clone)]
+pub struct CookieRoute {
+    pub key: String,
+    pub decide: fn(uuid::Uuid, Option<&[u8]>) -> CookieDecision,
+}
+
+#[derive(Debug, Default)]
+pub struct CookieDecision {
+    pub store: Option<Vec<u8>>,
+    pub transfer: Option<(String, u16)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub motd: String,
@@ -219,6 +233,9 @@ pub struct ServerConfig {
     /// own limit (1-16 characters) applies, plus a floor that rejects control characters, which
     /// would otherwise reach logs, chat and commands unescaped.
     pub perform_username_validation: bool,
+    pub cookie_route: Option<Arc<CookieRoute>>,
+    pub accepts_transfers: bool,
+    pub code_of_conduct: Arc<std::collections::BTreeMap<String, String>>,
     pub resource_pack: Option<Arc<ferrite_protocol::packets::configuration::ResourcePackPush>>,
     pub game: Option<tokio::sync::mpsc::UnboundedSender<game::GameMessage>>,
 }
@@ -256,6 +273,9 @@ impl Default for ServerConfig {
             }),
             limit_loopback_connections: false,
             perform_username_validation: true,
+            cookie_route: None,
+            accepts_transfers: false,
+            code_of_conduct: Default::default(),
             resource_pack: None,
             game: None,
         }
@@ -558,6 +578,20 @@ async fn handle_connection(
         }
     }
     if handshake.intent != Intent::Status {
+        if handshake.intent == Intent::Transfer && !config.accepts_transfers {
+            use ferrite_protocol::Encode;
+            let mut reason = Vec::new();
+            r#"{"translate":"multiplayer.disconnect.transfers_disabled"}"#
+                .to_string()
+                .encode(&mut reason);
+            send_raw(
+                &mut stream,
+                &FrameEncoder::default(),
+                RawPacket::new(0, reason),
+            )
+            .await?;
+            return Ok(());
+        }
         // BungeeCord legacy forwarding is appended to the handshake host. Paper's
         // Spigot patch in ServerHandshakePacketListenerImpl parses it before the
         // login listener is created; do the same here.
@@ -795,6 +829,7 @@ async fn send_compressed<P: Packet, W: tokio::io::AsyncWrite + Unpin>(
     stream.write_all(&wire).await?;
     Ok(())
 }
+#[derive(Clone)]
 struct Profile {
     uuid: uuid::Uuid,
     name: String,
@@ -822,6 +857,7 @@ fn config_init_wire(encoder: &FrameEncoder) -> Arc<[u8]> {
     }
     let mut brand = Vec::new();
     "Ferrite".encode(&mut brand);
+
     let pack = KnownPack {
         namespace: "minecraft".into(),
         id: "core".into(),
@@ -910,129 +946,271 @@ async fn configure(
     if VarInt::decode(&mut body)?.0 != LoginAcknowledged::ID {
         bail!("expected login acknowledgement");
     }
-    let pack = KnownPack {
-        namespace: "minecraft".into(),
-        id: "core".into(),
-        version: ferrite_protocol::GAME_VERSION.into(),
-    };
-    let init_wire = config_init_wire(&encoder);
-    stream.write_all(&init_wire).await?;
-    let mut timer = tokio::time::interval_at(
-        tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-        std::time::Duration::from_secs(10),
-    );
-    // One pinned timer for the whole configuration stage: each wait resets it instead of
-    // registering a fresh `tokio::time::timeout` future (and its timer entry) per packet.
-    let mut read_deadline = Box::pin(tokio::time::sleep(config.read_timeout));
     loop {
-        let packet = read_config_packet(
-            &mut stream,
-            &mut decoder,
-            &encoder,
-            &mut timer,
-            &mut read_deadline,
-            Some(&mut profile),
-            config.read_timeout,
-        )
-        .await?;
-        let mut body = packet.as_slice();
-        let id = VarInt::decode(&mut body)?.0;
-        if id == ServerboundKnownPacks::ID {
-            if !ServerboundKnownPacks::decode(&mut body)?
-                .packs
-                .contains(&pack)
-            {
-                bail!("client does not know minecraft:core 26.3");
-            }
-            break;
-        }
-    }
-    let vanilla = match registry::try_cached_vanilla() {
-        Some(cached) => cached,
-        None => tokio::task::spawn_blocking(registry::cached_vanilla).await??,
-    };
-    if let Some(pack) = &config.resource_pack {
-        use ferrite_protocol::packets::configuration::{
-            ConfigurationDisconnect, ResourcePackResponse,
+        let pack = KnownPack {
+            namespace: "minecraft".into(),
+            id: "core".into(),
+            version: ferrite_protocol::GAME_VERSION.into(),
         };
-        send_raw(&mut stream, &encoder, RawPacket::of(pack.as_ref())).await?;
-        let accepted = tokio::time::timeout(config.read_timeout, async {
-            loop {
-                let packet = read_config_packet(
+        let init_wire = config_init_wire(&encoder);
+        stream.write_all(&init_wire).await?;
+        let mut timer = tokio::time::interval_at(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+        );
+        // One pinned timer for the whole configuration stage: each wait resets it instead of
+        // registering a fresh `tokio::time::timeout` future (and its timer entry) per packet.
+        let mut read_deadline = Box::pin(tokio::time::sleep(config.read_timeout));
+        loop {
+            let packet = read_config_packet(
+                &mut stream,
+                &mut decoder,
+                &encoder,
+                &mut timer,
+                &mut read_deadline,
+                Some(&mut profile),
+                config.read_timeout,
+            )
+            .await?;
+            let mut body = packet.as_slice();
+            let id = VarInt::decode(&mut body)?.0;
+            if id == ServerboundKnownPacks::ID {
+                if !ServerboundKnownPacks::decode(&mut body)?
+                    .packs
+                    .contains(&pack)
+                {
+                    bail!("client does not know minecraft:core 26.3");
+                }
+                break;
+            }
+        }
+        if let Some(route) = &config.cookie_route {
+            use ferrite_protocol::packets::configuration::{
+                ConfigCookieRequest, ConfigCookieResponse, ConfigStoreCookie, ConfigTransfer,
+            };
+            let key = &route.key;
+            ensure!(
+                ferrite_protocol::packets::play::valid_key(key) && key.len() <= 32767,
+                "invalid cookie key"
+            );
+            send_raw(
+                &mut stream,
+                &encoder,
+                RawPacket::of(&ConfigCookieRequest { key: key.clone() }),
+            )
+            .await?;
+            let decision = tokio::time::timeout(config.read_timeout, async {
+                loop {
+                    let packet = read_config_packet(
+                        &mut stream,
+                        &mut decoder,
+                        &encoder,
+                        &mut timer,
+                        &mut read_deadline,
+                        Some(&mut profile),
+                        config.read_timeout,
+                    )
+                    .await?;
+                    let mut body = packet.as_slice();
+                    if VarInt::decode(&mut body)?.0 != ConfigCookieResponse::ID {
+                        continue;
+                    }
+                    let reply = ConfigCookieResponse::decode(&mut body)?;
+                    ensure!(
+                        body.is_empty()
+                            && reply.key == *key
+                            && reply.payload.as_ref().is_none_or(|v| v.len() <= 5120),
+                        "invalid cookie response"
+                    );
+                    return Ok::<_, anyhow::Error>((route.decide)(
+                        profile.uuid,
+                        reply.payload.as_deref(),
+                    ));
+                }
+            })
+            .await
+            .context("waiting for cookie")??;
+            if let Some(payload) = decision.store {
+                ensure!(payload.len() <= 5120, "oversized cookie");
+                send_raw(
                     &mut stream,
-                    &mut decoder,
                     &encoder,
-                    &mut timer,
-                    &mut read_deadline,
-                    Some(&mut profile),
-                    config.read_timeout,
+                    RawPacket::of(&ConfigStoreCookie {
+                        key: key.clone(),
+                        payload,
+                    }),
                 )
                 .await?;
-                let mut body = packet.as_slice();
-                if VarInt::decode(&mut body)?.0 != ResourcePackResponse::ID {
-                    continue;
-                }
-                let response = ResourcePackResponse::decode(&mut body)?;
+            }
+            if let Some((host, port)) = decision.transfer {
                 ensure!(
-                    body.is_empty() && (0..=7).contains(&response.action.0),
-                    "invalid resource pack response"
+                    !host.is_empty() && host.len() <= 255 && port > 0,
+                    "invalid transfer destination"
                 );
-                if response.id == pack.id
-                    && let Some(loaded) = resource_pack_complete(response.action.0)
+                send_raw(
+                    &mut stream,
+                    &encoder,
+                    RawPacket::of(&ConfigTransfer {
+                        host,
+                        port: VarInt(port.into()),
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+        if !config.code_of_conduct.is_empty() {
+            use ferrite_protocol::packets::configuration::{AcceptCodeOfConduct, CodeOfConduct};
+            let locale = settings::get(profile.uuid)
+                .map(|s| s.locale.to_ascii_lowercase())
+                .unwrap_or_default();
+            let text = config
+                .code_of_conduct
+                .get(&locale)
+                .or_else(|| config.code_of_conduct.get("en_us"))
+                .or_else(|| config.code_of_conduct.values().next())
+                .unwrap();
+            send_raw(
+                &mut stream,
+                &encoder,
+                RawPacket::of(&CodeOfConduct { text: text.clone() }),
+            )
+            .await?;
+            tokio::time::timeout(config.read_timeout, async {
+                loop {
+                    let packet = read_config_packet(
+                        &mut stream,
+                        &mut decoder,
+                        &encoder,
+                        &mut timer,
+                        &mut read_deadline,
+                        Some(&mut profile),
+                        config.read_timeout,
+                    )
+                    .await?;
+                    let mut body = packet.as_slice();
+                    if VarInt::decode(&mut body)?.0 == AcceptCodeOfConduct::ID {
+                        ensure!(body.is_empty(), "invalid code of conduct response");
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            })
+            .await
+            .context("waiting for code of conduct acceptance")??;
+        }
+        let vanilla = match registry::try_cached_vanilla() {
+            Some(cached) => cached,
+            None => tokio::task::spawn_blocking(registry::cached_vanilla).await??,
+        };
+        if let Some(pack) = &config.resource_pack {
+            use ferrite_protocol::packets::configuration::{
+                ConfigurationDisconnect, ResourcePackResponse,
+            };
+            send_raw(&mut stream, &encoder, RawPacket::of(pack.as_ref())).await?;
+            let accepted = tokio::time::timeout(config.read_timeout, async {
+                loop {
+                    let packet = read_config_packet(
+                        &mut stream,
+                        &mut decoder,
+                        &encoder,
+                        &mut timer,
+                        &mut read_deadline,
+                        Some(&mut profile),
+                        config.read_timeout,
+                    )
+                    .await?;
+                    let mut body = packet.as_slice();
+                    if VarInt::decode(&mut body)?.0 != ResourcePackResponse::ID {
+                        continue;
+                    }
+                    let response = ResourcePackResponse::decode(&mut body)?;
+                    ensure!(
+                        body.is_empty() && (0..=7).contains(&response.action.0),
+                        "invalid resource pack response"
+                    );
+                    if response.id == pack.id
+                        && let Some(loaded) = resource_pack_complete(response.action.0)
+                    {
+                        return Ok::<_, anyhow::Error>(loaded);
+                    }
+                }
+            })
+            .await
+            .context("waiting for the server resource pack")??;
+            if pack.required && !accepted {
+                send_raw(
+                    &mut stream,
+                    &encoder,
+                    RawPacket::of(&ConfigurationDisconnect {
+                        reason: ferrite_protocol::types::PlainText(
+                            "This server requires its resource pack.".into(),
+                        ),
+                    }),
+                )
+                .await?;
+                bail!("client did not load the required resource pack");
+            }
+        }
+        let (tags_version, config_wire) = config_registry_wire(&encoder, &vanilla)?;
+        stream.write_all(&config_wire).await?;
+        loop {
+            let packet = read_config_packet(
+                &mut stream,
+                &mut decoder,
+                &encoder,
+                &mut timer,
+                &mut read_deadline,
+                Some(&mut profile),
+                config.read_timeout,
+            )
+            .await?;
+            let mut body = packet.as_slice();
+            if VarInt::decode(&mut body)?.0 == AcknowledgeFinishConfiguration::ID {
+                break;
+            }
+        }
+        if !config.online_mode && config.enforce_secure_profile {
+            tracing::warn!(
+                "enforce-secure-profile is ignored in offline mode: unsigned chat is accepted"
+            );
+        }
+        let Some((mut resumed, mut buffered)) = play(
+            stream,
+            decoder,
+            encoder.clone(),
+            config.clone(),
+            profile.clone(),
+            vanilla,
+            tags_version,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        send_raw(
+            &mut resumed,
+            &encoder,
+            RawPacket::of(&ferrite_protocol::packets::play::StartConfiguration),
+        )
+        .await?;
+        // Older play frames may still be in flight. Never decode them as configuration data.
+        tokio::time::timeout(config.read_timeout, async {
+            loop {
+                let bytes = read_packet(&mut resumed, &mut buffered).await?;
+                let mut body = bytes.as_slice();
+                if VarInt::decode(&mut body)?.0
+                    == ferrite_protocol::packets::play::ConfigurationAcknowledged::ID
                 {
-                    return Ok::<_, anyhow::Error>(loaded);
+                    ensure!(body.is_empty(), "invalid reconfiguration acknowledgement");
+                    return Ok::<_, anyhow::Error>(());
                 }
             }
         })
         .await
-        .context("waiting for the server resource pack")??;
-        if pack.required && !accepted {
-            send_raw(
-                &mut stream,
-                &encoder,
-                RawPacket::of(&ConfigurationDisconnect {
-                    reason: ferrite_protocol::types::PlainText(
-                        "This server requires its resource pack.".into(),
-                    ),
-                }),
-            )
-            .await?;
-            bail!("client did not load the required resource pack");
-        }
+        .context("waiting for configuration acknowledgement")??;
+        stream = resumed;
+        decoder = buffered;
     }
-    let (tags_version, config_wire) = config_registry_wire(&encoder, &vanilla)?;
-    stream.write_all(&config_wire).await?;
-    loop {
-        let packet = read_config_packet(
-            &mut stream,
-            &mut decoder,
-            &encoder,
-            &mut timer,
-            &mut read_deadline,
-            Some(&mut profile),
-            config.read_timeout,
-        )
-        .await?;
-        let mut body = packet.as_slice();
-        if VarInt::decode(&mut body)?.0 == AcknowledgeFinishConfiguration::ID {
-            break;
-        }
-    }
-    if !config.online_mode && config.enforce_secure_profile {
-        tracing::warn!(
-            "enforce-secure-profile is ignored in offline mode: unsigned chat is accepted"
-        );
-    }
-    play(
-        stream,
-        decoder,
-        encoder,
-        config,
-        profile,
-        vanilla,
-        tags_version,
-    )
-    .await
 }
 fn resource_pack_complete(action: i32) -> Option<bool> {
     match action {
@@ -1080,6 +1258,8 @@ async fn read_config_packet(
                         0 => { let info = ClientInformation::decode(&mut body)?; if let Some(profile)=profile.as_deref_mut(){settings::record(profile.uuid,settings::ClientSettings{locale:info.locale.clone(),view_distance:info.view_distance,left_handed:info.main_hand.0==0,chat_mode:info.chat_mode.0,chat_colors:info.chat_colors,skin_parts:info.skin_parts,text_filtering:info.text_filtering,server_listing:info.server_listing,particle_status:info.particle_status.0});profile.chat_visibility=match info.chat_mode.0{1=>1,2=>2,_=>0};} },
                         2 => { let payload = ServerboundCustomPayload::decode(&mut body)?; if payload.channel == "minecraft:brand" && let Some(profile) = profile.as_deref() { settings::record_brand_payload(profile.uuid, &payload.data.0); } },
                         4 => { ServerboundKeepAlive::decode(&mut body)?; },
+                        8 => {let click=ferrite_protocol::packets::configuration::ConfigCustomClick::decode(&mut body)?;
+                            tracing::debug!(action=%click.action.id,"received configuration dialog action");},
                         _ => return Ok(packet.to_frame()),
                     }
                 }
@@ -1147,7 +1327,7 @@ async fn play(
     profile: Profile,
     vanilla: Arc<registry::VanillaData>,
     tags_version: u64,
-) -> Result<()> {
+) -> Result<Option<(Wire, FrameDecoder)>> {
     use game::GameMessage;
     tracing::info!(name = %profile.name, address = ?profile.address, "entering play");
     let game = config.game.context("game loop unavailable")?;
@@ -1213,13 +1393,16 @@ async fn play(
     // forwarding input meanwhile.
     let mut kicked = false;
     let mut graceful_close = false;
+    let mut resumed = None;
     let result = async {
         loop {
             tokio::select! {
                 biased;
                 finished = &mut writer_task => {
                     let res = match finished {
-                        Ok(result) => result,
+                        Ok(Ok(Some(writer)))=>{resumed=Some(writer);return Ok(());},
+                        Ok(Ok(None))=>Ok(()),
+                        Ok(Err(error))=>Err(error),
                         Err(error) => Err(anyhow::anyhow!("writer task failed: {error}")),
                     };
                     if res.is_ok() {
@@ -1270,6 +1453,17 @@ async fn play(
                                 continue;
                             }
                         }
+                        if let game::ServerboundPlay::CookieResponse(response)=packet {
+                            outbound.answer_cookie(response);
+                            continue;
+                        }
+                        if matches!(packet,game::ServerboundPlay::ConfigurationAcknowledged(_)){bail!("unexpected configuration acknowledgement");}
+                        if let game::ServerboundPlay::ResourcePackResponse(ref reply)=packet
+                           && config.resource_pack.as_ref().is_some_and(|pack|pack.id==reply.id && pack.required) && resource_pack_complete(reply.action.0)==Some(false){
+                            kicked=true;
+                            let _=outbound.send(game::Outbound::Disconnect("This server requires its resource pack.".into()));
+                            continue;
+                        }
                         if let game::ServerboundPlay::PingRequest(req) = packet {
                             let _ = outbound.send(game::packet(
                                 &ferrite_protocol::packets::play::PlayPongResponse {
@@ -1289,6 +1483,9 @@ async fn play(
     writer_task.abort();
     let _ = game.send(GameMessage::Left { session, uuid });
     status.leave(session);
+    if let Some(writer) = resumed {
+        return Ok(Some((Wire::reunite(reader, writer)?, decoder)));
+    }
     if graceful_close {
         // Drain client bytes in the background after `shutdown_write` (TCP FIN) without delaying
         // `GameMessage::Left` or `status.leave`. On Windows CI, a kicked client still reading
@@ -1303,7 +1500,7 @@ async fn play(
             .await;
         });
     }
-    result
+    result.map(|_| None)
 }
 /// Batches at or above this raw byte size offload compression and CFB8 encryption to
 /// `spawn_blocking` so large chunk bursts do not stall sibling tokio socket tasks.
@@ -1340,6 +1537,7 @@ async fn write_loop<W: wire::BatchWriter + Send + 'static>(
         },
     )
     .await
+    .map(|_| ())
 }
 
 /// Sharded linger tickers per `(tokio runtime, batch_linger, shard)` so 800+ writer tasks
@@ -1385,7 +1583,7 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
     encoder: FrameEncoder,
     mut queue: game::OutboundReceiver,
     options: WriterOptions,
-) -> Result<()> {
+) -> Result<Option<W>> {
     let WriterOptions {
         write_timeout,
         offload_bytes,
@@ -1414,6 +1612,9 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
     let write_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(write_timer);
     loop {
+        if queue.reconfiguring() {
+            return Ok(Some(writer));
+        }
         bodies.clear();
         let mut close = None;
         tokio::select! {
@@ -1440,7 +1641,7 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                 }
                 game::Incoming::Closed => {
                     let _ = tokio::time::timeout(write_timeout, writer.shutdown_write()).await;
-                    return Ok(());
+                    return Ok(None);
                 }
                 game::Incoming::Message(msg) => {
                     queue_body(&mut bodies, msg, &mut close);
@@ -1478,7 +1679,7 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
                                             writer.shutdown_write(),
                                         )
                                         .await;
-                                        return Ok(());
+                                        return Ok(None);
                                     }
                                 },
                             }
@@ -1579,7 +1780,7 @@ async fn write_loop_with<W: wire::BatchWriter + Send + 'static>(
             )
             .await?;
             let _ = tokio::time::timeout(write_timeout, writer.shutdown_write()).await;
-            return Ok(());
+            return Ok(None);
         }
         if !bodies.is_empty() {
             flush_bodies_with_timer(

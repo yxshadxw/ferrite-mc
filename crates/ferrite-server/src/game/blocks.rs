@@ -358,6 +358,14 @@ fn lie_in_bed(player: &mut Player, head: [i32; 3], foot: [i32; 3]) {
     let straw = state_at(player, head).is_some_and(is_straw);
     player.sleeping = Some(head);
     player.stats.rest();
+    player.stats.custom(
+        if straw {
+            "minecraft:sleep_in_straw_bed"
+        } else {
+            "minecraft:sleep_in_bed"
+        },
+        1,
+    );
     player.survival.shaken = false;
     player.velocity = [0.0; 3];
     player.pos = [
@@ -612,6 +620,8 @@ fn fill_bottle(player: &mut Player, pos: [i32; 3], state: u16) -> bool {
         return false;
     }
     let slot = player.inventory.selected_slot();
+    player.stats.custom("minecraft:use_cauldron", 1);
+    player.stats.used("minecraft:glass_bottle");
     water_bottle(player, pos, slot);
     true
 }
@@ -679,6 +689,9 @@ pub(super) fn wear_slot(player: &mut Player, slot: usize) {
     };
     let worn = stack.damage() + 1;
     if worn >= max {
+        if let Some(name) = item.as_deref() {
+            player.stats.broken(name);
+        }
         player.inventory.remove(slot, 1);
     } else if let Some(stack) = super::region::worn_stack(stack, worn) {
         player.inventory.set(slot, stack);
@@ -910,6 +923,7 @@ fn use_jukebox(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> b
         return false;
     }
     consume_held(player);
+    player.stats.custom("minecraft:play_record", 1);
     broadcast_level_event(player, pos, 1010, song);
     player.menus.songs.push((pos, super::jukebox::ticks(&held)));
     true
@@ -1058,6 +1072,27 @@ pub(super) fn use_fluid_block(player: &mut Player, pos: [i32; 3], state: u16, sl
 }
 
 fn bucket_on(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bool {
+    let held = player.inventory.get(slot).name();
+    let handled = apply_bucket(player, pos, state, slot);
+    if handled
+        && let Some(item) = held
+        && state_at(player, pos).is_some_and(|after| after != state)
+    {
+        player.stats.used(item);
+        if name(state).is_some_and(|n| n.ends_with("cauldron")) {
+            player.stats.custom(
+                if item == "minecraft:bucket" {
+                    "minecraft:use_cauldron"
+                } else {
+                    "minecraft:fill_cauldron"
+                },
+                1,
+            );
+        }
+    }
+    handled
+}
+fn apply_bucket(player: &mut Player, pos: [i32; 3], state: u16, slot: usize) -> bool {
     let held = player.inventory.get(slot).clone();
     let Some(held_name) = held.name() else {
         return false;
@@ -1272,6 +1307,12 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
             return true;
         }
     }
+    if touches
+        && name == "minecraft:water_cauldron"
+        && super::stat_events::wash(player, pos, slot, state)
+    {
+        return true;
+    }
     if touches && use_bucket(player, pos, state, slot) {
         return true;
     }
@@ -1311,6 +1352,7 @@ fn use_cake(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bool
         {
             return false;
         }
+        player.stats.custom("minecraft:eat_cake_slice", 1);
         player.feed(None, |food| food.eat(2, 0.1));
         player.sync_health();
         if let Some(stack) = ItemStack::from_name(candle) {
@@ -1347,6 +1389,7 @@ fn use_cake(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bool
     if !change(player, pos, next) {
         return false;
     }
+    player.stats.custom("minecraft:eat_cake_slice", 1);
     player.feed(None, |food| food.eat(2, 0.1));
     player.sync_health();
 
@@ -1407,6 +1450,7 @@ fn use_flower_pot(player: &mut Player, pos: [i32; 3], block: &str) -> bool {
         if !change(player, pos, next) {
             return false;
         }
+        player.stats.custom("minecraft:pot_flower", 1);
         consume_held(player);
         return true;
     }

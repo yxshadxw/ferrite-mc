@@ -366,6 +366,21 @@ fn path_in(dir: &Path, uuid: &Uuid) -> PathBuf {
     dir.join(format!("{uuid}.json"))
 }
 
+/// Import a 26.3 statistics file even when no Ferrite player JSON exists.
+pub(super) fn join_statistics(
+    saved: Option<&Saved>,
+    dir: Option<&Path>,
+    uuid: &Uuid,
+) -> super::statistics::Counters {
+    let mut counters = saved
+        .map(|s| s.stats.clone())
+        .or_else(|| dir.map(|dir| super::statistics::Counters::load(&path_in(dir, uuid))))
+        .unwrap_or_default();
+    // Pending changes belong to the session that produced the snapshot.
+    counters.changes = None;
+    counters
+}
+
 /// When the player's data file was first created, which is when they first joined.
 pub fn first_played(dir: &Path, uuid: &Uuid) -> Option<std::time::SystemTime> {
     let meta = std::fs::metadata(path_in(dir, uuid)).ok()?;

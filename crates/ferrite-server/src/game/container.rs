@@ -22,6 +22,7 @@ use super::region::{Player, send};
 /// The player's menus: the inventory menu (container 0) and the open container, if any.
 #[derive(Debug)]
 pub struct Containers {
+    pub selected_tab: Option<String>,
     /// Vanilla `inventoryMenu`.
     pub inventory: Menu,
     /// Vanilla `containerMenu` when it is not the inventory menu.
@@ -167,6 +168,7 @@ impl Default for Containers {
     fn default() -> Self {
         Self {
             inventory: Menu::inventory(),
+            selected_tab: None,
             open: None,
             counter: 0,
             thrown: Vec::new(),
@@ -834,6 +836,21 @@ impl Player {
             }
         }
         self.store_shared(&shared_before);
+        for drop in &drops {
+            if let Some(name) = drop.name() {
+                self.stats.dropped(name, drop.count);
+            }
+        }
+        if !crafted.is_empty()
+            && let Some(result) = clicked_before.as_ref()
+            && let Some(name) = result.name()
+        {
+            self.stats.award(
+                "minecraft:crafted",
+                name,
+                result.count.saturating_mul(crafted.len() as i32),
+            );
+        }
         self.menus.thrown.extend(drops);
         // `GrindstoneMenu$4.onTake` awards through `ContainerLevelAccess`: only a grindstone
         // block spawns the orbs; one opened without a block pays nothing.
@@ -945,6 +962,7 @@ impl Player {
             if self.menus.open.as_ref().map(Menu::kind)
                 == Some(ferrite_inventory::MenuKind::Enchanting)
             {
+                self.stats.custom("minecraft:enchant_item", 1);
                 super::recipe_unlock::push_plain(
                     self.uuid,
                     super::recipe_unlock::PlainEvent {
@@ -1577,6 +1595,11 @@ impl Player {
             }
         }
         if let Some(open_at) = &self.menus.open_at {
+            let furnace = match open_at {
+                OpenAt::Furnace(pos) => self.source.as_deref().and_then(|s| block_name(s, *pos)),
+                _ => None,
+            };
+            self.stats.opened(open_at, furnace);
             self.notify_container_lid(open_at, true);
         }
         if ferrite_protocol::types::PlainText(self.menus.title.clone()).is_component() {
@@ -2606,6 +2629,7 @@ impl Player {
                 let Some(face) = self.look.bell_hit(cur_state) else {
                     return false;
                 };
+                self.stats.custom("minecraft:bell_ring", 1);
                 self.survival.rung_bells.push(([pos.x, pos.y, pos.z], face));
                 return true;
             }
