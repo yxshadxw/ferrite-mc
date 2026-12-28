@@ -1,12 +1,13 @@
 //! Entity targets: player names, UUIDs and `@x[...]` selectors.
 //!
-//! Selector options are parsed for shape only (known key, `=`, a raw value); evaluating
-//! them against a world is the game's job.
+//! Selector options are checked and kept as text; evaluating them against a world is the
+//! game's job.
 
 use crate::error::{CommandSyntaxError, minecraft};
 use crate::reader::{ARGUMENT_SEPARATOR, StringReader};
 
-use super::scan::read_balanced;
+use super::scan::read_identifier;
+use super::{range, snbt};
 
 /// The `@` selector variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,60 +178,211 @@ fn is_uuid(s: &str) -> bool {
             .all(|g| !g.is_empty() && g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
-fn read_option_value(reader: &mut StringReader) -> Result<String, CommandSyntaxError> {
-    let start = reader.cursor();
-    if reader.peek_is('!') {
-        reader.skip();
-        reader.skip_whitespace();
-    }
-    while let Some(c) = reader.peek() {
-        match c {
-            ',' | ']' => break,
-            '"' | '\'' => {
-                reader.read_quoted_string()?;
-            }
-            '{' | '[' => read_balanced(reader)?,
-            _ => reader.skip(),
-        }
-    }
-    Ok(reader.string()[start..reader.cursor()]
-        .trim_end()
-        .to_owned())
+/// The options of a selector as they are read: some may be given only once.
+#[derive(Default)]
+struct OptionReader {
+    options: Vec<SelectorOption>,
+    /// Entity type tags asked for.
+    tags: Vec<String>,
 }
 
-fn parse_options(reader: &mut StringReader) -> Result<Vec<SelectorOption>, CommandSyntaxError> {
-    let mut options = Vec::new();
+impl OptionReader {
+    /// What was asked for before under `key`: a value, or something it must not be.
+    fn before(&self, key: &str) -> (bool, bool) {
+        let mut before = (false, false);
+        for option in self.options.iter().filter(|option| option.key == key) {
+            let several = option.value.starts_with('!') || option.value.starts_with('#');
+            match several {
+                true => before.1 = true,
+                false => before.0 = true,
+            }
+        }
+        before
+    }
+
+    fn applies(&self, key: &str, myself: bool) -> bool {
+        let (single, several) = self.before(key);
+        match key {
+            "name" | "gamemode" | "team" | "type" => !single,
+            "limit" | "sort" => !myself && !single,
+            "tag" | "nbt" | "predicate" => true,
+            _ => !single && !several,
+        }
+    }
+
+    /// Reads the value of the option `key`.
+    fn value(&mut self, reader: &mut StringReader, key: &str) -> Result<(), CommandSyntaxError> {
+        let start = reader.cursor();
+        let invertible = matches!(
+            key,
+            "name" | "gamemode" | "team" | "type" | "tag" | "nbt" | "predicate"
+        );
+        let inverted = invertible && reader.peek_is('!');
+        if inverted {
+            reader.skip();
+            reader.skip_whitespace();
+        }
+        let (_, several) = self.before(key);
+        let fits = inverted || !several;
+        let mut at_start = reader.clone();
+        at_start.set_cursor(start);
+        let inapplicable = minecraft::option_inapplicable(&at_start, key);
+        match key {
+            "name" => {
+                reader.read_string()?;
+                if !fits {
+                    return Err(inapplicable);
+                }
+            }
+            "team" => {
+                reader.read_unquoted_string();
+                if !fits {
+                    return Err(inapplicable);
+                }
+            }
+            "tag" => {
+                reader.read_unquoted_string();
+            }
+            "gamemode" => {
+                if !fits {
+                    return Err(inapplicable);
+                }
+                let mode = reader.read_unquoted_string();
+                if super::GameMode::from_name(mode).is_none() {
+                    return Err(minecraft::option_gamemode(&at_start, mode));
+                }
+            }
+            "type" => {
+                if reader.peek_is('#') {
+                    reader.skip();
+                    reader.skip_whitespace();
+                    let id = read_identifier(reader)?;
+                    if self.tags.contains(&id) {
+                        return Err(inapplicable);
+                    }
+                    self.tags.push(id);
+                } else {
+                    if !fits {
+                        return Err(inapplicable);
+                    }
+                    let id = read_identifier(reader)?;
+                    if super::known("minecraft:entity_type", &id) == Some(false) {
+                        return Err(minecraft::option_type(&at_start, &id));
+                    }
+                }
+            }
+            "distance" => {
+                let (min, max) = range::read_doubles(reader)?;
+                if [min, max].into_iter().flatten().any(|end| end < 0.0) {
+                    return Err(minecraft::distance_negative(&at_start));
+                }
+            }
+            "level" => {
+                let (min, max) = range::read_ints(reader)?;
+                if [min, max].into_iter().flatten().any(|end| end < 0) {
+                    return Err(minecraft::level_negative(&at_start));
+                }
+            }
+            "x_rotation" | "y_rotation" => {
+                range::read_degrees(reader)?;
+            }
+            "limit" => {
+                if reader.read_int()? < 1 {
+                    return Err(minecraft::limit_too_small(&at_start));
+                }
+            }
+            "sort" => {
+                let order = reader.read_unquoted_string();
+                if !["nearest", "furthest", "random", "arbitrary"].contains(&order) {
+                    return Err(minecraft::option_sort(&at_start, order));
+                }
+            }
+            "nbt" => snbt::read_compound(reader)?,
+            "predicate" => {
+                read_identifier(reader)?;
+            }
+            "scores" => entries(reader, |reader| {
+                reader.read_unquoted_string();
+                assigned(reader)?;
+                range::read_ints(reader).map(|_| ())
+            })?,
+            "advancements" => entries(reader, |reader| {
+                read_identifier(reader)?;
+                assigned(reader)?;
+                if !reader.peek_is('{') {
+                    return reader.read_boolean().map(|_| ());
+                }
+                entries(reader, |reader| {
+                    reader.read_unquoted_string();
+                    assigned(reader)?;
+                    reader.read_boolean().map(|_| ())
+                })
+            })?,
+            // The coordinates and sizes.
+            _ => {
+                reader.read_double()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn assigned(reader: &mut StringReader) -> Result<(), CommandSyntaxError> {
+    reader.skip_whitespace();
+    reader.expect('=')?;
+    reader.skip_whitespace();
+    Ok(())
+}
+
+/// `{a=1,b=2}`: `entry` reads one of them.
+fn entries(
+    reader: &mut StringReader,
+    entry: impl Fn(&mut StringReader) -> Result<(), CommandSyntaxError>,
+) -> Result<(), CommandSyntaxError> {
+    reader.expect('{')?;
+    reader.skip_whitespace();
+    while reader.can_read() && !reader.peek_is('}') {
+        reader.skip_whitespace();
+        entry(reader)?;
+        reader.skip_whitespace();
+        if reader.peek_is(',') {
+            reader.skip();
+        }
+    }
+    reader.expect('}')
+}
+
+fn parse_options(
+    reader: &mut StringReader,
+    kind: SelectorKind,
+) -> Result<Vec<SelectorOption>, CommandSyntaxError> {
+    let mut read = OptionReader::default();
     reader.skip(); // '['
     reader.skip_whitespace();
     while reader.can_read() && !reader.peek_is(']') {
         reader.skip_whitespace();
         let start = reader.cursor();
         let key = reader.read_string()?;
+        let mut at_start = reader.clone();
+        at_start.set_cursor(start);
         if !SELECTOR_OPTIONS.contains(&key.as_str()) {
-            reader.set_cursor(start);
-            return Err(minecraft::option_unknown(reader, &key));
+            return Err(minecraft::option_unknown(&at_start, &key));
+        }
+        if !read.applies(&key, kind == SelectorKind::Myself) {
+            return Err(minecraft::option_inapplicable(&at_start, &key));
         }
         reader.skip_whitespace();
         if !reader.peek_is('=') {
-            reader.set_cursor(start);
-            return Err(minecraft::option_valueless(reader, &key));
+            return Err(minecraft::option_valueless(&at_start, &key));
         }
         reader.skip();
         reader.skip_whitespace();
-        let value_start = reader.cursor();
-        let value = read_option_value(reader)?;
-        if key == "limit" {
-            let mut r = StringReader::new(value.clone());
-            let limit = r.read_int().map_err(|_| {
-                reader.set_cursor(value_start);
-                crate::error::builtin::invalid_int(reader, &value)
-            })?;
-            if limit < 1 {
-                reader.set_cursor(value_start);
-                return Err(minecraft::limit_too_small(reader));
-            }
-        }
-        options.push(SelectorOption { key, value });
+        let start = reader.cursor();
+        read.value(reader, &key)?;
+        let value = reader.string()[start..reader.cursor()]
+            .trim_end()
+            .to_owned();
+        read.options.push(SelectorOption { key, value });
         reader.skip_whitespace();
         match reader.peek() {
             Some(',') => reader.skip(),
@@ -242,7 +394,7 @@ fn parse_options(reader: &mut StringReader) -> Result<Vec<SelectorOption>, Comma
         return Err(minecraft::options_unterminated(reader));
     }
     reader.skip(); // ']'
-    Ok(options)
+    Ok(read.options)
 }
 
 /// Parses `@x[...]`. The reader must be at `@`.
@@ -256,7 +408,7 @@ pub fn parse_selector(reader: &mut StringReader) -> Result<EntityTarget, Command
     };
     reader.skip();
     let options = if reader.peek_is('[') {
-        parse_options(reader)?
+        parse_options(reader, kind)?
     } else {
         Vec::new()
     };
@@ -425,6 +577,49 @@ mod tests {
             "Expected end of options"
         );
         assert!(entity("@e[nbt={a:[1,2]},scores={x=1..}]", false, false).is_ok());
+    }
+
+    #[test]
+    fn selector_options_are_checked() {
+        for fine in [
+            "@e[name=!a,name=!b,x=1,y=-2.5,dx=3]",
+            "@e[type=!cow,type=!pig,type=#a:b]",
+            "@a[advancements={a:b=true,c:d={e=false}},team=]",
+            "@e[ x_rotation = 170..-170 , sort = nearest ]",
+            "@e[tag=!a,tag=b,predicate=!a:b,nbt=!{a:1}]",
+        ] {
+            entity(fine, false, false).unwrap_or_else(|error| panic!("{fine}: {error}"));
+        }
+        for (text, message, at) in [
+            ("@e[distance=-1]", "Distance cannot be negative", 12),
+            ("@e[distance=5..1]", "Min cannot be bigger than max", 12),
+            ("@e[level=-1]", "Level shouldn't be negative", 9),
+            ("@e[sort=foo]", "Invalid or unknown sort type 'foo'", 8),
+            ("@e[gamemode=foo]", "Invalid or unknown game mode 'foo'", 12),
+            (
+                "@e[type=cow,type=cow]",
+                "Option 'type' isn't applicable here",
+                12,
+            ),
+            (
+                "@e[type=!cow,type=cow]",
+                "Option 'type' isn't applicable here",
+                18,
+            ),
+            ("@s[limit=1]", "Option 'limit' isn't applicable here", 3),
+            ("@e[x=]", "Expected double", 5),
+            ("@e[limit=a]", "Expected integer", 9),
+            ("@e[scores={a=b}]", "Expected value or range of values", 13),
+            ("@e[nbt={a]", "Expected literal :", 9),
+            ("@e[nbt=5]", "Expected compound tag", 8),
+        ] {
+            let error = entity(text, false, false).unwrap_err();
+            assert_eq!(
+                (error.message(), error.cursor()),
+                (message, Some(at)),
+                "{text}"
+            );
+        }
     }
 
     #[test]

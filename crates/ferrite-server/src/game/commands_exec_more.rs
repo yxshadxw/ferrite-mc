@@ -17,6 +17,7 @@ use ferrite_world::HeightmapKind;
 use super::commands::{Source, send};
 use super::commands_exec::{Gate, Passed, passed, passed_count, resolve_in_optional};
 use super::entity_slots;
+use super::item_match;
 
 fn block_position(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], CommandError> {
     match ctx.argument(name) {
@@ -33,7 +34,7 @@ fn block_position(ctx: &CommandContext<Source>, name: &str) -> Result<[i32; 3], 
     }
 }
 
-fn normalized(id: &str) -> String {
+pub(super) fn normalized(id: &str) -> String {
     if id.contains(':') {
         id.to_owned()
     } else {
@@ -208,61 +209,13 @@ fn condition_stopwatch(ctx: &CommandContext<Source>, unless: bool) -> Result<Pas
     passed(ctx, unless, (min..=max).contains(&elapsed))
 }
 
-/// An item predicate (`*`, item id, or `#item_tag`) with optional `[component=value,...]` filters.
-pub(super) fn item_matches(
-    raw: &str,
-    stack: &ferrite_item::ItemStack,
-) -> Result<bool, CommandError> {
-    let raw = raw.trim();
-    let base_end = raw.find('[').unwrap_or(raw.len());
-    let base = raw[..base_end].trim();
-    if base.contains('{') {
-        return Err(CommandError::failed("Invalid item predicate syntax"));
-    }
-    let expected_components = super::commands::parse_item_components(raw)?;
-
-    let name = normalized(ferrite_item::item_name(stack.item).unwrap_or_default());
-    let base_ok = if base == "*" {
-        true
-    } else if let Some(tag) = base.strip_prefix('#') {
-        let members = super::block_tags::members_of("item", tag).ok_or_else(|| {
-            CommandError::failed(format!("Unknown item tag '{}'", normalized(tag)))
-        })?;
-        members.contains(&name)
-    } else {
-        normalized(base) == name
-    };
-    if !base_ok || expected_components.is_empty() {
-        return Ok(base_ok);
-    }
-
-    let actual_nbt = stack
-        .components
-        .to_nbt()
-        .map_err(|error| CommandError::failed(format!("Invalid stack components: {error}")))?;
-    for (id, expected_tag) in expected_components {
-        let Some(comp_name) = ferrite_item::component_name(id) else {
-            return Ok(false);
-        };
-        let Some(actual_val) = actual_nbt.get(comp_name) else {
-            return Ok(false);
-        };
-        let normalized_expected = ferrite_item::Component::from_nbt(id, &expected_tag)
-            .to_nbt()
-            .unwrap_or(expected_tag);
-        if !nbt_subset_matches(&normalized_expected, actual_val) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn nbt_subset_matches(expected: &ferrite_nbt::Tag, actual: &ferrite_nbt::Tag) -> bool {
-    match (expected, actual) {
-        (ferrite_nbt::Tag::Compound(exp), ferrite_nbt::Tag::Compound(act)) => exp
-            .iter()
-            .all(|(k, v)| act.get(k).is_some_and(|av| nbt_subset_matches(v, av))),
-        _ => expected == actual,
+/// Whether `stack` is one the argument `item_predicate` asks for; everything is without it.
+fn wanted<'a>(ctx: &'a CommandContext<Source>) -> impl Fn(&ferrite_item::ItemStack) -> bool + 'a {
+    let predicate = ctx.string("item_predicate").map(item_match::parse);
+    move |stack| match &predicate {
+        None => true,
+        Some(None) => false,
+        Some(Some(predicate)) => item_match::matches(predicate, stack),
     }
 }
 
@@ -295,12 +248,11 @@ fn condition_container(
         .filter_map(|id| usize::try_from(id).ok())
         .filter(|slot| *slot < size);
     let contents = super::block_container::load_slots(world, pos, size);
+    let wanted = wanted(ctx);
     let mut count = 0;
     for slot in slots {
         let stack = &contents[slot];
-        let counts = !with_items
-            || (!stack.is_empty()
-                && item_matches(ctx.string("item_predicate").unwrap_or("*"), stack)?);
+        let counts = !with_items || (!stack.is_empty() && wanted(stack));
         if counts {
             // `countItems` adds the stacks up, `countSlots` the slots.
             count += if with_items { stack.count } else { 1 };
@@ -330,7 +282,7 @@ fn condition_entity_inventory(
 ) -> Result<Passed, CommandError> {
     let entities = resolve_in_optional(ctx, "source")?;
     let ids = slot_numbers(ctx.string("slots").unwrap_or_default())?;
-    let predicate = ctx.string("item_predicate").unwrap_or("*");
+    let wanted = wanted(ctx);
     let mut stacks = Vec::new();
     {
         let state = ctx.source().state.lock().unwrap();
@@ -369,7 +321,7 @@ fn condition_entity_inventory(
     for stack in &stacks {
         if !with_items {
             matched += 1;
-        } else if !stack.is_empty() && item_matches(predicate, stack)? {
+        } else if !stack.is_empty() && wanted(stack) {
             matched += stack.count;
         }
     }
@@ -1011,12 +963,12 @@ mod tests {
         assert!(run("if items entity @s weapon.mainhand *[damage=5]", 110).unwrap());
         assert!(
             run(
-                "if items entity @s weapon.mainhand minecraft:diamond_sword[custom_data={quest:1}]",
+                "if items entity @s weapon.mainhand minecraft:diamond_sword[custom_data~{quest:1}]",
                 111
             )
             .unwrap()
         );
-        assert!(run("if items entity @s weapon.mainhand *[custom_data={}]", 112).unwrap());
+        assert!(run("if items entity @s weapon.mainhand *[custom_data~{}]", 112).unwrap());
         assert!(run("if items entity @s weapon.mainhand *[]", 113).unwrap());
         assert!(!run("if items entity @s weapon.mainhand *[damage=99]", 114).unwrap());
         assert!(
@@ -1032,7 +984,7 @@ mod tests {
                 source.clone(),
             )
             .unwrap_err();
-        assert!(error.to_string().contains("Expected '}'"), "{error}");
+        assert!(error.to_string().contains("Expected literal"), "{error}");
         // After the command the reading is dropped; only what the region published is left.
         source
             .state
@@ -1201,7 +1153,7 @@ mod tests {
         let error = tree
             .execute("execute summon minecraft:nope run say x", source.clone())
             .unwrap_err();
-        assert!(error.to_string().contains("Invalid entity"), "{error}");
+        assert!(error.to_string().contains("Can't find element"), "{error}");
         assert!(rx.try_recv().is_err(), "an unknown entity queues nothing");
     }
 

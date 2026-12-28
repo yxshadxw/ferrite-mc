@@ -6,9 +6,16 @@
 //! `Commands`-packet properties. Parsers without a dedicated implementation are kept as
 //! [`ArgumentType::Opaque`], so trees using them still serialize.
 
+pub mod block;
 pub mod coords;
 pub mod entity;
+pub mod item;
+pub mod range;
 pub mod scan;
+pub mod snbt;
+pub mod words;
+
+use std::sync::OnceLock;
 
 use ferrite_protocol::{Encode, VarInt};
 
@@ -319,38 +326,55 @@ impl GameMode {
 }
 
 /// Vanilla's `RangeArgument.intRange` syntax: `n`, `n..`, `..n` or `a..b`, whole numbers only.
-fn check_int_range(token: &str) -> Result<(), CommandSyntaxError> {
-    let error = |key: &'static str, message: &str| {
-        CommandSyntaxError::new(key, Vec::new(), message.to_owned())
+/// Whether vanilla's registry `registry` has the entry `id`. `None` when that cannot be told:
+/// ids of other namespaces come from data packs, and the vanilla data may be missing.
+pub(crate) fn known(registry: &str, id: &str) -> Option<bool> {
+    let entries = ferrite_data::registries::entries(registry)
+        .or_else(|| ferrite_data::registries::data_entries(registry))?;
+    (id.starts_with("minecraft:") && !entries.is_empty()).then(|| entries.contains(&id))
+}
+
+/// Tells whether a tag is there beyond vanilla's own: `(registry, id)`.
+pub type TagLookup = fn(&str, &str) -> bool;
+
+static MORE_TAGS: OnceLock<TagLookup> = OnceLock::new();
+
+/// Lets data packs add tags to the ones arguments accept.
+pub fn set_tag_lookup(lookup: TagLookup) {
+    let _ = MORE_TAGS.set(lookup);
+}
+
+/// Whether there is a tag `id` for `registry`; `true` without vanilla's data.
+pub(crate) fn known_tag(registry: &str, id: &str) -> bool {
+    ferrite_data::tags::all().is_empty()
+        || ferrite_data::tags::get(registry, id).is_some()
+        || !id.starts_with("minecraft:")
+        || MORE_TAGS.get().is_some_and(|lookup| lookup(registry, id))
+}
+
+fn check_resource(
+    reader: &StringReader,
+    tag: bool,
+    id: &str,
+    registry: &str,
+) -> Result<(), CommandSyntaxError> {
+    let found = match tag {
+        true => known_tag(registry, id),
+        false => known(registry, id) != Some(false),
     };
-    let whole = |text: &str| text.parse::<i32>().is_ok();
-    let (min, max) = match token.split_once("..") {
-        Some((min, max)) => (min, max),
-        None => (token, token),
+    if found {
+        return Ok(());
+    }
+    let (key, what) = match tag {
+        true => ("argument.resource_tag.not_found", "tag"),
+        false => ("argument.resource.not_found", "element"),
     };
-    if token.is_empty() || token == ".." {
-        return Err(error(
-            "argument.range.empty",
-            "Expected value or range of values",
-        ));
-    }
-    for part in [min, max].into_iter().filter(|part| !part.is_empty()) {
-        if !whole(part) {
-            return Err(error(
-                "argument.range.ints",
-                "Only whole numbers allowed, not decimals",
-            ));
-        }
-    }
-    if let (Ok(min), Ok(max)) = (min.parse::<i32>(), max.parse::<i32>())
-        && min > max
-    {
-        return Err(error(
-            "argument.range.swapped",
-            "Min cannot be bigger than max",
-        ));
-    }
-    Ok(())
+    Err(error_from(
+        key,
+        vec![id.to_owned(), registry.to_owned()],
+        format!("Can't find {what} '{id}' of type '{registry}'"),
+        reader,
+    ))
 }
 
 fn check_range<T: PartialOrd + Copy>(
@@ -560,14 +584,18 @@ impl ArgumentType {
             Self::Rotation => ArgumentValue::Rotation(coords::parse_pair(reader, false, false)?),
             Self::EntityAnchor => {
                 let name = reader.read_unquoted_string().to_owned();
-                ArgumentValue::EntityAnchor(
-                    EntityAnchor::from_name(&name)
-                        .ok_or_else(|| minecraft::anchor_invalid(reader, &name))?,
-                )
+                let anchor = EntityAnchor::from_name(&name).ok_or_else(|| {
+                    reader.set_cursor(start);
+                    minecraft::anchor_invalid(reader, &name)
+                })?;
+                ArgumentValue::EntityAnchor(anchor)
             }
-            Self::BlockState => ArgumentValue::BlockState(parse_block_state(reader)?),
-            Self::BlockPredicate => ArgumentValue::BlockState(parse_block_predicate(reader)?),
-            Self::Component => ArgumentValue::Component(scan::read_token(reader)?),
+            Self::BlockState => ArgumentValue::BlockState(block::parse_block(reader, false)?),
+            Self::BlockPredicate => ArgumentValue::BlockState(block::parse_block(reader, true)?),
+            Self::Component => {
+                snbt::read(reader)?;
+                ArgumentValue::Component(reader.string()[start..reader.cursor()].to_owned())
+            }
             Self::Message => ArgumentValue::Message(reader.read_rest().to_owned()),
             Self::ResourceLocation | Self::Dimension => {
                 ArgumentValue::ResourceLocation(scan::read_identifier(reader)?)
@@ -583,7 +611,7 @@ impl ArgumentType {
             Self::ScoreHolder { multiple } => {
                 ArgumentValue::ScoreHolder(entity::parse_score_holder(reader, *multiple)?)
             }
-            Self::Registry { parser, .. } => {
+            Self::Registry { parser, registry } => {
                 if *parser == RegistryParser::ResourceSelector {
                     ArgumentValue::Resource {
                         tag: false,
@@ -595,19 +623,18 @@ impl ArgumentType {
                         reader.skip();
                     }
                     let id = scan::read_identifier(reader)?;
+                    if matches!(
+                        parser,
+                        RegistryParser::Resource | RegistryParser::ResourceOrTag
+                    ) {
+                        check_resource(reader, tag, &id, registry)?;
+                    }
                     ArgumentValue::Resource { tag, id }
                 }
             }
             Self::Opaque { parser, .. } => {
-                let start = reader.cursor();
-                let token = scan::read_token(reader)?;
-                if parser == "minecraft:int_range"
-                    && let Err(error) = check_int_range(&token)
-                {
-                    reader.set_cursor(start);
-                    return Err(error.with_context(reader));
-                }
-                ArgumentValue::Raw(token)
+                words::read(parser, reader)?;
+                ArgumentValue::Raw(reader.string()[start..reader.cursor()].to_owned())
             }
         })
     }
@@ -867,50 +894,6 @@ fn parse_time(reader: &mut StringReader, min: i32) -> Result<i32, CommandSyntaxE
     Ok(ticks)
 }
 
-fn parse_block_predicate(reader: &mut StringReader) -> Result<BlockStateValue, CommandSyntaxError> {
-    if reader.peek_is('#') {
-        reader.skip();
-        let mut value = parse_block_state(reader)?;
-        value.id.insert(0, '#');
-        return Ok(value);
-    }
-    parse_block_state(reader)
-}
-
-fn parse_block_state(reader: &mut StringReader) -> Result<BlockStateValue, CommandSyntaxError> {
-    let id = scan::read_identifier(reader)?;
-    let mut properties = Vec::new();
-    if reader.peek_is('[') {
-        let start = reader.cursor();
-        scan::read_balanced(reader)?;
-        let inner = reader.string()[start + 1..reader.cursor() - 1].to_owned();
-        for entry in inner.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let Some((key, value)) = entry.split_once('=') else {
-                reader.set_cursor(start);
-                return Err(error_from(
-                    "argument.block.property.novalue",
-                    vec![entry.to_owned(), id.clone()],
-                    format!("Expected value for property '{entry}' on block {id}"),
-                    reader,
-                ));
-            };
-            properties.push((key.trim().to_owned(), value.trim().to_owned()));
-        }
-    }
-    let nbt = if reader.peek_is('{') {
-        let start = reader.cursor();
-        scan::read_balanced(reader)?;
-        Some(reader.string()[start..reader.cursor()].to_owned())
-    } else {
-        None
-    };
-    Ok(BlockStateValue {
-        id,
-        properties,
-        nbt,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,19 +917,12 @@ mod tests {
         }
         for (bad, key) in [
             ("7..3", "argument.range.swapped"),
-            ("1.5", "argument.range.ints"),
-            ("a..b", "argument.range.ints"),
+            ("1.5", "parsing.int.invalid"),
+            ("a..b", "argument.range.empty"),
             ("..", "argument.range.empty"),
         ] {
             assert_eq!(parse(bad).unwrap_err().translation_key(), key, "{bad}");
         }
-        // Other opaque parsers stay unchecked.
-        let mut reader = StringReader::new("7..3".to_owned());
-        assert!(
-            ArgumentType::opaque("minecraft:float_range")
-                .parse(&mut reader)
-                .is_ok()
-        );
     }
 
     #[test]

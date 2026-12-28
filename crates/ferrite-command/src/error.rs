@@ -304,6 +304,8 @@ pub mod minecraft {
         pos3d_incomplete => "argument.pos3d.incomplete", "Incomplete (expected 3 coordinates)";
         id_invalid => "argument.id.invalid", "Invalid ID";
         time_invalid_unit => "argument.time.invalid_unit", "Invalid unit";
+        distance_negative => "argument.entity.options.distance.negative", "Distance cannot be negative";
+        level_negative => "argument.entity.options.level.negative", "Level shouldn't be negative";
         limit_too_small => "argument.entity.options.limit.toosmall", "Limit must be at least 1";
     }
 
@@ -311,6 +313,10 @@ pub mod minecraft {
         selector_unknown => "argument.entity.selector.unknown", "Unknown selector type '{}'";
         gamemode_invalid => "argument.gamemode.invalid", "Unknown game mode: {}";
         option_valueless => "argument.entity.options.valueless", "Expected value for option '{}'";
+        option_inapplicable => "argument.entity.options.inapplicable", "Option '{}' isn't applicable here";
+        option_sort => "argument.entity.options.sort.irreversible", "Invalid or unknown sort type '{}'";
+        option_gamemode => "argument.entity.options.mode.invalid", "Invalid or unknown game mode '{}'";
+        option_type => "argument.entity.options.type.invalid", "Invalid or unknown entity type '{}'";
         option_unknown => "argument.entity.options.unknown", "Unknown option '{}'";
         anchor_invalid => "argument.anchor.invalid", "Invalid entity anchor position {}";
     }

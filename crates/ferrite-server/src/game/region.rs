@@ -4633,15 +4633,16 @@ impl Player {
 
     /// `/clear`: removes up to `max_count` items the predicate matches.
     fn clear_items(&mut self, item: &str, max_count: Option<i32>) {
+        let Some(predicate) = super::item_match::parse(item) else {
+            return;
+        };
         let mut left = max_count.unwrap_or(i32::MAX);
         for slot in super::commands_player::clearable_slots() {
             if left <= 0 {
                 break;
             }
             let stack = self.read_command_slot(slot);
-            if stack.is_empty()
-                || !super::commands_exec_more::item_matches(item, &stack).unwrap_or(false)
-            {
+            if stack.is_empty() || !super::item_match::matches(&predicate, &stack) {
                 continue;
             }
             let take = stack.count.min(left);

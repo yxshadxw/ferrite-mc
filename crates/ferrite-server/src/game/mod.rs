@@ -45,6 +45,7 @@ mod java_set;
 mod lighting;
 mod localize;
 mod painting;
+mod particle_options;
 #[cfg(test)]
 mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
@@ -168,6 +169,7 @@ mod entity_layout;
 mod entity_save;
 mod entity_slots;
 mod item_keep;
+mod item_match;
 mod runtime_persist;
 mod shulker;
 pub use explosion::{CHARGED_CREEPER_POWER, CREEPER_POWER, TNT_POWER};

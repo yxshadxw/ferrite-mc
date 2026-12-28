@@ -1265,6 +1265,7 @@ dependencies = [
 name = "ferrite-command"
 version = "1.2.23"
 dependencies = [
+ "ferrite-data",
  "ferrite-nbt",
  "ferrite-protocol",
  "serde",

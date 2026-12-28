@@ -18,7 +18,7 @@ use ferrite_protocol::{
         PlayerTeam, PostEffects, ResetScore, SetActionBarText, SetBorderCenter, SetBorderLerpSize,
         SetBorderSize, SetBorderWarningDelay, SetBorderWarningDistance, SetDisplayObjective,
         SetObjective, SetScore, SetSubtitleText, SetTitleText, SetTitlesAnimation, ShowDialog,
-        SoundEffect, StopSound, SystemChat, Transfer,
+        SoundEffect, SoundEffectInline, StopSound, SystemChat, Transfer,
     },
     types::{BlockPos, PlainText},
 };
@@ -40,6 +40,7 @@ pub enum PlayerPacket {
     Tellraw(SystemChat),
     Chat(ClientboundDisguisedChat),
     Sound(SoundEffect),
+    NamedSound(SoundEffectInline),
     StopSound(StopSound),
     Particles(LevelParticles),
     BorderSize(SetBorderSize),
@@ -87,6 +88,9 @@ impl PlayerPacket {
                 let _ = outbound.send(packet(p));
             }
             Self::Sound(p) => {
+                let _ = outbound.send(packet(p));
+            }
+            Self::NamedSound(p) => {
                 let _ = outbound.send(packet(p));
             }
             Self::StopSound(p) => {
@@ -796,8 +800,7 @@ fn play_sound(
     } else {
         ctx.source().uuid.into_iter().collect()
     };
-    let raw = ctx.string("sound").unwrap_or_default().to_owned();
-    let id = sound_id(&raw)?;
+    let sound = namespaced(ctx.string("sound").unwrap_or_default());
     let position = if positional {
         vec3(ctx, "pos")?
     } else {
@@ -882,9 +885,10 @@ fn play_sound(
         packets(
             ctx,
             vec![uuid],
-            PlayerPacket::Sound(SoundEffect {
-                sound: sound_holder(id),
-                source: ferrite_protocol::VarInt(source),
+            // Vanilla always sends the name itself, so that resource packs can add sounds.
+            PlayerPacket::NamedSound(SoundEffectInline {
+                sound: sound.clone(),
+                source,
                 x: (sound_pos[0] * 8.0) as i32,
                 y: (sound_pos[1] * 8.0) as i32,
                 z: (sound_pos[2] * 8.0) as i32,
@@ -902,12 +906,16 @@ fn play_sound(
     }
     if heard.len() == 1 {
         let target = target_names(ctx, &heard).remove(0);
-        feedback(ctx, "commands.playsound.success.single", vec![raw, target])?;
+        feedback(
+            ctx,
+            "commands.playsound.success.single",
+            vec![sound, target],
+        )?;
     } else {
         feedback(
             ctx,
             "commands.playsound.success.multiple",
-            vec![raw, heard.len().to_string()],
+            vec![sound, heard.len().to_string()],
         )?;
     }
     Ok(heard.len() as i32)
@@ -950,9 +958,7 @@ fn stop_sound(
 ) -> Result<i32, CommandError> {
     let targets = resolved_targets(ctx, "targets")?;
     let sound = if with_sound {
-        let raw = ctx.string("sound").unwrap_or_default().to_owned();
-        sound_id(&raw)?;
-        Some(raw)
+        Some(namespaced(ctx.string("sound").unwrap_or_default()))
     } else {
         None
     };
@@ -1035,170 +1041,6 @@ fn particle_tree() -> NodeBuilder<Source> {
         )
 }
 
-/// Reads a number tag as `f64` (SNBT writes `1`, `1.0` and `1b` alike).
-fn nbt_number(tag: &ferrite_nbt::Tag) -> Option<f64> {
-    use ferrite_nbt::Tag;
-    Some(match tag {
-        Tag::Byte(v) => f64::from(*v),
-        Tag::Short(v) => f64::from(*v),
-        Tag::Int(v) => f64::from(*v),
-        Tag::Long(v) => *v as f64,
-        Tag::Float(v) => f64::from(*v),
-        Tag::Double(v) => *v,
-        _ => return None,
-    })
-}
-
-/// A colour option: an integer, or a list of 3 (RGB) or 4 (RGBA) floats in `0..=1`. The result
-/// is `0xAARRGGBB`; a three-component colour is opaque.
-fn nbt_color(tag: &ferrite_nbt::Tag, field: &str) -> Result<i32, CommandError> {
-    use ferrite_nbt::{List, Tag};
-    let channels: Vec<f64> = match tag {
-        Tag::List(List::Float(v)) => v.iter().map(|c| f64::from(*c)).collect(),
-        Tag::List(List::Double(v)) => v.clone(),
-        Tag::List(List::Int(v)) => v.iter().map(|c| f64::from(*c)).collect(),
-        Tag::List(List::Byte(v)) => v.iter().map(|c| f64::from(*c)).collect(),
-        other => {
-            return nbt_number(other)
-                .map(|v| v as i32)
-                .ok_or_else(|| CommandError::failed(format!("Invalid particle option '{field}'")));
-        }
-    };
-    if !(3..=4).contains(&channels.len()) {
-        return Err(CommandError::failed(format!(
-            "Invalid particle option '{field}'"
-        )));
-    }
-    let byte = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as i32;
-    let alpha = channels.get(3).map_or(255, |a| byte(*a));
-    Ok(alpha << 24 | byte(channels[0]) << 16 | byte(channels[1]) << 8 | byte(channels[2]))
-}
-
-/// A block option: `"minecraft:stone"` or `{Name: "minecraft:stone", Properties: {...}}`.
-fn nbt_block_state(tag: &ferrite_nbt::Tag) -> Result<i32, CommandError> {
-    use ferrite_nbt::Tag;
-    let (name, props): (String, Vec<(String, String)>) = match tag {
-        Tag::String(name) => (name.clone(), Vec::new()),
-        Tag::Compound(compound) => {
-            let Some(Tag::String(name)) = compound.get("Name") else {
-                return Err(CommandError::failed(
-                    "Invalid particle option 'block_state'",
-                ));
-            };
-            let props = match compound.get("Properties") {
-                Some(Tag::Compound(props)) => props
-                    .iter()
-                    .filter_map(|(k, v)| match v {
-                        Tag::String(v) => Some((k.clone(), v.clone())),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            (name.clone(), props)
-        }
-        _ => {
-            return Err(CommandError::failed(
-                "Invalid particle option 'block_state'",
-            ));
-        }
-    };
-    let props: Vec<(&str, &str)> = props
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    ferrite_data::blocks::state_id(&name, &props)
-        .map(i32::from)
-        .ok_or_else(|| CommandError::failed(format!("Unknown block state '{name}'")))
-}
-
-/// Parses the `particle` argument: a particle id with an optional SNBT option compound, as in
-/// `dust{color:[1.0,0.0,0.0],scale:2.0}` or `block{block_state:"minecraft:stone"}`.
-fn particle_options(raw: &str) -> Result<ferrite_protocol::types::ParticleOptions, CommandError> {
-    use ferrite_nbt::Tag;
-    use ferrite_protocol::{particle::ParticleData, types::ParticleOptions};
-    let (name, options) = match raw.find('{') {
-        Some(at) => (&raw[..at], Some(&raw[at..])),
-        None => (raw, None),
-    };
-    let id = registry_id("minecraft:particle_type", name)?;
-    let compound = match options {
-        Some(text) => match ferrite_nbt::snbt::parse(text) {
-            Ok(Tag::Compound(compound)) => Some(compound),
-            _ => return Err(CommandError::failed("Invalid particle options")),
-        },
-        None => None,
-    };
-    if !ParticleData::has_options(id) {
-        return if compound.is_some() {
-            Err(CommandError::failed(format!(
-                "Particle '{name}' takes no options"
-            )))
-        } else {
-            Ok(ParticleOptions::new(id))
-        };
-    }
-    let compound = compound.unwrap_or_default();
-    let field = |key: &str| compound.get(key);
-    let required = |key: &str| {
-        field(key).ok_or_else(|| CommandError::failed(format!("Missing particle option '{key}'")))
-    };
-    let float = |key: &str, default: f32| -> Result<f32, CommandError> {
-        match field(key) {
-            None => Ok(default),
-            Some(tag) => nbt_number(tag)
-                .map(|v| v as f32)
-                .ok_or_else(|| CommandError::failed(format!("Invalid particle option '{key}'"))),
-        }
-    };
-    let int = |key: &str| -> Result<i32, CommandError> {
-        required(key).and_then(|tag| {
-            nbt_number(tag)
-                .map(|v| v as i32)
-                .ok_or_else(|| CommandError::failed(format!("Invalid particle option '{key}'")))
-        })
-    };
-    // Dust and its transition carry opaque RGB; the ARGB-coded types keep their alpha.
-    let rgb = |tag: &Tag, key: &str| nbt_color(tag, key).map(|c| c & 0x00FF_FFFF);
-    // Zeroed bytes decode to the option shape this particle carries.
-    let data = match ParticleData::decode_for(id, &mut [0u8; 64].as_slice()) {
-        Ok(ParticleData::Block { .. }) => ParticleData::Block {
-            state: nbt_block_state(required("block_state")?)?,
-        },
-        Ok(ParticleData::Dust { .. }) => ParticleData::Dust {
-            color: rgb(required("color")?, "color")?,
-            scale: float("scale", 1.0)?.clamp(0.01, 4.0),
-        },
-        Ok(ParticleData::DustTransition { .. }) => ParticleData::DustTransition {
-            from: rgb(required("from_color")?, "from_color")?,
-            to: rgb(required("to_color")?, "to_color")?,
-            scale: float("scale", 1.0)?.clamp(0.01, 4.0),
-        },
-        Ok(ParticleData::Color { .. }) => ParticleData::Color {
-            argb: nbt_color(required("color")?, "color")?,
-        },
-        Ok(ParticleData::Spell { .. }) => ParticleData::Spell {
-            color: nbt_color(required("color")?, "color")?,
-            power: float("power", 1.0)?,
-        },
-        Ok(ParticleData::Power { .. }) => ParticleData::Power {
-            power: float("power", 1.0)?,
-        },
-        Ok(ParticleData::Shriek { .. }) => ParticleData::Shriek {
-            delay: int("delay")?,
-        },
-        Ok(ParticleData::SculkCharge { .. }) => ParticleData::SculkCharge {
-            roll: float("roll", 0.0)?,
-        },
-        _ => {
-            return Err(CommandError::failed(format!(
-                "Particle '{name}' options are not supported by /particle"
-            )));
-        }
-    };
-    Ok(ParticleOptions::from_data(id, &data))
-}
-
 /// `force` shows the particle up to 512 blocks away, `normal` up to 32 (vanilla
 /// `ServerLevel.sendParticles`); only players in the command's dimension see it.
 fn particle(
@@ -1209,7 +1051,7 @@ fn particle(
     force: bool,
 ) -> Result<i32, CommandError> {
     let raw = ctx.string("name").unwrap_or_default().to_owned();
-    let particle = particle_options(&raw)?;
+    let particle = super::particle_options::parse(&raw)?;
     let position = if positional {
         vec3(ctx, "pos")?
     } else {
@@ -1907,15 +1749,9 @@ mod tests {
     fn playsound_resolves_the_sound_and_category() {
         let actions = success("playsound minecraft:entity.player.levelup player @s ~ ~ ~ 1 1");
         match only_packet(&actions) {
-            PlayerPacket::Sound(packet) => {
-                let id = ferrite_data::registries::id(
-                    "minecraft:sound_event",
-                    "minecraft:entity.player.levelup",
-                )
-                .unwrap();
-                // Regression: the raw registry id played the previous sound in the registry.
-                assert_eq!(packet.sound.0, id + 1);
-                assert_eq!(packet.source.0, 7);
+            PlayerPacket::NamedSound(packet) => {
+                assert_eq!(packet.sound, "minecraft:entity.player.levelup");
+                assert_eq!(packet.source, 7);
                 assert_eq!(packet.volume, 1.0);
             }
             other => panic!("expected sound, got {other:?}"),
@@ -1924,8 +1760,8 @@ mod tests {
             only_feedback(&actions).key,
             "commands.playsound.success.single"
         );
-        let error = run("playsound not_a_sound master @s", 2).0.unwrap_err();
-        assert!(error_text(error).contains("not_a_sound"));
+        // A resource pack may know a sound the server does not.
+        success("playsound not_a_sound master @s");
         denied("playsound minecraft:entity.player.levelup master @s");
     }
 
@@ -1935,7 +1771,7 @@ mod tests {
         // play to the calling player (commands.json: `sound` and each source literal).
         let actions = success("playsound minecraft:entity.player.levelup");
         match only_packet(&actions) {
-            PlayerPacket::Sound(packet) => assert_eq!(packet.source.0, 0),
+            PlayerPacket::NamedSound(packet) => assert_eq!(packet.source, 0),
             other => panic!("expected sound, got {other:?}"),
         }
         assert_eq!(
@@ -1944,7 +1780,7 @@ mod tests {
         );
         let actions = success("playsound minecraft:entity.player.levelup ui");
         match only_packet(&actions) {
-            PlayerPacket::Sound(packet) => assert_eq!(packet.source.0, 10),
+            PlayerPacket::NamedSound(packet) => assert_eq!(packet.source, 10),
             other => panic!("expected sound, got {other:?}"),
         }
     }
@@ -1965,7 +1801,7 @@ mod tests {
         let actions =
             success("playsound minecraft:entity.player.levelup master @s 0 200 0 1 1 0.5");
         match only_packet(&actions) {
-            PlayerPacket::Sound(packet) => {
+            PlayerPacket::NamedSound(packet) => {
                 assert_eq!(packet.volume, 0.5);
                 assert!((527..=528).contains(&packet.y), "{}", packet.y);
             }
@@ -2026,7 +1862,7 @@ mod tests {
                 assert_eq!(
                     packet.particle.typed().unwrap(),
                     ferrite_protocol::particle::ParticleData::Dust {
-                        color: 0xFF_0000,
+                        color: 0xFFFF_0000_u32 as i32,
                         scale: 2.0
                     }
                 );
@@ -2034,37 +1870,6 @@ mod tests {
             }
             other => panic!("expected particles, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn particle_options_parse_dust_block_and_reject_bad_input() {
-        use ferrite_protocol::particle::ParticleData;
-        let dust = particle_options("minecraft:dust{color:[1.0,0.0,0.0],scale:2.0}").unwrap();
-        assert_eq!(
-            dust.typed().unwrap(),
-            ParticleData::Dust {
-                color: 0xFF_0000,
-                scale: 2.0
-            }
-        );
-        // The scale is clamped to vanilla's 0.01..=4 range and defaults to 1.
-        let big = particle_options("dust{color:[0,0,1],scale:9}").unwrap();
-        assert_eq!(
-            big.typed().unwrap(),
-            ParticleData::Dust {
-                color: 0x00_00FF,
-                scale: 4.0
-            }
-        );
-        let block = particle_options("block{block_state:\"minecraft:stone\"}").unwrap();
-        let stone = i32::from(ferrite_data::blocks::default_state("minecraft:stone").unwrap());
-        assert_eq!(block.typed().unwrap(), ParticleData::Block { state: stone });
-        // A plain particle still works; options on one that takes none, a missing required
-        // option, and an unknown particle are errors.
-        assert!(particle_options("flame").unwrap().data.is_empty());
-        assert!(particle_options("flame{color:1}").is_err());
-        assert!(particle_options("dust{scale:1.0}").is_err());
-        assert!(particle_options("not_a_particle").is_err());
     }
 
     #[test]

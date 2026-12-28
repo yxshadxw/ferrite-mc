@@ -66,7 +66,7 @@ const COPY: &str = r#"{
   "type": "minecraft:block",
   "pools": [{"rolls": 1, "entries": [{
     "type": "minecraft:item", "name": "minecraft:white_banner",
-    "functions": [{"type": "minecraft:copy_components", "source": "block_entity",
+    "modifier": [{"type": "minecraft:copy_components", "source": "block_entity",
       "include": ["minecraft:custom_name", "minecraft:lock"]}]
   }]}]
 }"#;

@@ -4,7 +4,7 @@
 //! `/locate biome`, `/locate structure`, and `/locate poi` query the configured chunk
 //! generator and report vanilla's `not_found` translation key when absent or unconfigured.
 
-use super::commands::{Action, Feedback, Source, player_only, send};
+use super::commands::{Action, Feedback, Source, failure, player_only, send};
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, NodeBuilder, argument,
     arguments::{ArgumentValue, RegistryParser},
@@ -309,6 +309,9 @@ fn locate_poi(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
 
 fn locate_structure(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let (target, name) = resource_target(ctx, "structure")?;
+    if !super::commands_item::has_entry("worldgen/structure", &name) {
+        return Err(failure("commands.locate.structure.invalid", vec![name]));
+    }
     let Some(world) = ctx.source().world.clone() else {
         return not_found(ctx, "commands.locate.structure.not_found", vec![name]);
     };
@@ -536,7 +539,7 @@ fn schedule_tree() -> NodeBuilder<Source> {
                     })
                     .then(
                         argument("time", ArgumentType::Time { min: 0 })
-                            .executes(|ctx| schedule_function(ctx, false))
+                            .executes(|ctx| schedule_function(ctx, true))
                             .then(literal("append").executes(|ctx| schedule_function(ctx, false)))
                             .then(literal("replace").executes(|ctx| schedule_function(ctx, true))),
                     ),
@@ -568,55 +571,55 @@ fn schedule_function(ctx: &CommandContext<Source>, replace: bool) -> Result<i32,
         .integer("time")
         .ok_or_else(|| CommandError::failed("missing time argument 'time'"))?;
     let source = ctx.source();
-    let mut state = source.state.lock().unwrap();
-    let known = if tag {
-        state.functions.tag(&name).is_some()
-    } else {
-        state.functions.get(&name).is_some()
+    let due = {
+        let mut state = source.state.lock().unwrap();
+        // A tag may well be empty, or come with the next reload.
+        let function = (!tag).then(|| state.functions.get(&name).map(|function| function.macros));
+        if function == Some(None) {
+            return Err(failure("arguments.function.unknown", vec![name]));
+        }
+        if ticks == 0 {
+            return Err(failure("commands.schedule.same_tick", vec![]));
+        }
+        if function == Some(Some(true)) {
+            return Err(failure("commands.schedule.macro", vec![]));
+        }
+        let due = state.game_time.saturating_add(i64::from(ticks));
+        let id = if tag {
+            format!("#{name}")
+        } else {
+            name.clone()
+        };
+        let times = state.schedules.entry(id).or_default();
+        if replace {
+            times.clear();
+        }
+        if !times.contains(&due) {
+            times.push(due);
+        }
+        due
     };
-    if !known {
-        return Err(CommandError::failed(format!("Unknown function {raw}")));
-    }
-    if ticks <= 0 {
-        drop(state);
-        return feedback(ctx, "commands.schedule.same_tick", vec![name]);
-    }
-    let due = state.game_time.saturating_add(i64::from(ticks));
-    if replace {
-        state.schedules.insert(name.clone(), vec![due]);
-    } else {
-        state.schedules.entry(name.clone()).or_default().push(due);
-    }
-    drop(state);
-    feedback(
-        ctx,
-        "commands.schedule.created.function",
-        vec![name, ticks.to_string(), due.to_string()],
-    )
+    let key = match tag {
+        true => "commands.schedule.created.tag",
+        false => "commands.schedule.created.function",
+    };
+    feedback(ctx, key, vec![name, ticks.to_string(), due.to_string()])?;
+    Ok(due.rem_euclid(i64::from(i32::MAX)) as i32)
 }
 
 fn clear_schedule(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let raw = ctx
-        .string("function")
-        .ok_or_else(|| CommandError::failed("missing function argument 'function'"))?;
-    let name = namespaced(raw.trim_start_matches('#'));
-    let removed = ctx
-        .source()
-        .state
-        .lock()
-        .unwrap()
-        .schedules
-        .remove(&name)
-        .map_or(0, |times| times.len());
+    let name = namespaced(ctx.string("function").unwrap_or_default());
+    let source = ctx.source();
+    let removed = (source.state.lock().unwrap().schedules.remove(&name)).map_or(0, |it| it.len());
     if removed == 0 {
-        feedback(ctx, "commands.schedule.cleared.failure", vec![name])?;
-        return Ok(0);
+        return Err(failure("commands.schedule.cleared.failure", vec![name]));
     }
     feedback(
         ctx,
         "commands.schedule.cleared.success",
         vec![removed.to_string(), name],
-    )
+    )?;
+    Ok(removed as i32)
 }
 
 // ---------------------------------------------------------------------------------------------

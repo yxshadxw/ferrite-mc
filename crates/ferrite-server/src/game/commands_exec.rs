@@ -831,16 +831,12 @@ fn condition_predicate(ctx: &CommandContext<Source>, unless: bool) -> Result<Pas
     let id = ctx.string("predicate").unwrap_or_default().to_owned();
     let store = ctx.source().state.lock().unwrap().functions.clone();
     let context = super::commands_late::default_context(ctx)?;
-    // Vanilla resolves the predicate while parsing, so an unknown id is an error, not "false".
-    let Some(result) = super::commands_late::evaluate_predicate(&store, &id, &context) else {
-        return Err(CommandError::failed(format!(
-            "Unknown predicate: {}",
-            if id.contains(':') {
-                id
-            } else {
-                format!("minecraft:{id}")
-            }
-        )));
+    let result = if id.starts_with(['{', '[']) {
+        super::commands_late::evaluate_inline(&id, &context)
+            .map_err(|reason| super::commands::unreadable_element(ctx, "predicate", &reason))?
+    } else {
+        let missing = || super::commands::missing_element(ctx, "predicate", "minecraft:predicate");
+        super::commands_late::evaluate_predicate(&store, &id, &context).ok_or_else(missing)?
     };
     passed(ctx, unless, result)
 }
@@ -1188,7 +1184,7 @@ mod tests {
                 source.clone(),
             )
             .unwrap_err();
-        assert!(error.to_string().contains("Unknown axis"));
+        assert!(error.to_string().contains("Invalid swizzle"));
         let error = tree
             .execute(
                 "execute in minecraft:moon run data merge storage t {x:1}",
@@ -1232,7 +1228,7 @@ mod tests {
         std::fs::create_dir_all(&predicates).unwrap();
         std::fs::write(
             predicates.join("is_player.json"),
-            r#"{"condition":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:player"}}"#,
+            r#"{"type":"minecraft:entity_properties","entity":"this","predicate":{"type":"minecraft:player"}}"#,
         )
         .unwrap();
         let tree = super::super::commands::dispatcher();

@@ -138,12 +138,19 @@ pub fn roll_table_stacks(id: &str, context: &LootContext) -> Option<Vec<ferrite_
     } else {
         format!("minecraft:{id}")
     };
-    let table = tables()?.get(&id)?;
+    Some(roll_stacks_of(tables()?.get(&id)?, context))
+}
+
+/// What `table` gives, with a seed of its own.
+pub(super) fn roll_stacks_of(
+    table: &ferrite_loot::LootTable,
+    context: &LootContext,
+) -> Vec<ferrite_loot::LootStack> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64);
     let mut rng = ferrite_entity::Rng::new(seed);
-    Some(table.roll_stacks(context, &mut LootRng(&mut rng)))
+    table.roll_stacks(context, &mut LootRng(&mut rng))
 }
 
 /// Loads the loot tables off the tick threads, so the first broken block does not stall its

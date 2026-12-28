@@ -329,16 +329,10 @@ pub(crate) fn parse(value: &Value, definitions: &Definitions) -> Option<Function
         });
     }
     let object = value.as_object()?;
-    let conditions = ["condition", "conditions"]
-        .iter()
-        .filter_map(|key| object.get(*key))
+    let conditions = (object.get("condition").into_iter())
         .flat_map(|value| condition::parse_list(value, definitions))
         .collect();
-    let kind_name = object
-        .get("type")
-        .or_else(|| object.get("function"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind_name = object.get("type").and_then(Value::as_str).unwrap_or("");
     let kind = match kind_name {
         "minecraft:set_count" => FunctionKind::SetCount {
             count: NumberProvider::parse(object.get("count")),
@@ -1820,16 +1814,16 @@ mod tests {
         let seq = parse(
             &serde_json::json!([
                 {
-                    "function": "minecraft:set_custom_data",
+                    "type": "minecraft:set_custom_data",
                     "tag": { "tier": 2 }
                 },
                 {
-                    "function": "minecraft:set_lore",
+                    "type": "minecraft:set_lore",
                     "mode": "replace_all",
                     "lore": ["Relic"]
                 },
                 {
-                    "function": "minecraft:copy_custom_data",
+                    "type": "minecraft:copy_custom_data",
                     "source": "block_entity",
                     "ops": [{ "source": "author", "target": "by", "op": "replace" }]
                 }
@@ -1867,11 +1861,11 @@ mod tests {
         let funcs = parse(
             &serde_json::json!([
                 {
-                    "function": "minecraft:set_item",
+                    "type": "minecraft:set_item",
                     "item": "minecraft:firework_rocket"
                 },
                 {
-                    "function": "minecraft:set_fireworks",
+                    "type": "minecraft:set_fireworks",
                     "flight_duration": 2,
                     "explosions": {
                         "mode": "replace_all",
@@ -1879,14 +1873,14 @@ mod tests {
                     }
                 },
                 {
-                    "function": "minecraft:set_custom_model_data",
+                    "type": "minecraft:set_custom_model_data",
                     "floats": { "mode": "replace_all", "values": [1.5] },
                     "flags": { "mode": "replace_all", "values": [true] },
                     "strings": { "mode": "replace_all", "values": ["festive"] },
                     "colors": { "mode": "replace_all", "values": [0xFF00AA] }
                 },
                 {
-                    "function": "minecraft:set_random_dyes",
+                    "type": "minecraft:set_random_dyes",
                     "number_of_dyes": 2
                 }
             ]),

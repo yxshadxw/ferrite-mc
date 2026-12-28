@@ -6,6 +6,7 @@
 //! type. Targets other than `give` (`insert`, `replace`, `spawn`) write through the shared slot
 //! and item-entity paths.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -14,12 +15,13 @@ use ferrite_command::{
     argument, literal,
 };
 use ferrite_item::{Component, component_ids};
-use ferrite_loot::LootContext;
+use ferrite_loot::{LootContext, LootTable};
 use uuid::Uuid;
 
 use super::commands::{
     Action, Feedback, SlotTarget, Source, failure, resolved_targets, send, stack_name,
 };
+use super::commands::{missing_element, unreadable_element};
 
 /// A held item's loot-relevant data, refreshed by the region inventory scan.
 #[derive(Debug, Clone, Default)]
@@ -286,8 +288,34 @@ struct Rolled {
     table: Option<String>,
 }
 
-fn unknown_table(table: &str) -> CommandError {
-    CommandError::failed(Feedback::new("argument.id.unknown", vec![table.to_owned()]).text)
+/// The table the argument `loot_table` names or spells out.
+fn table(ctx: &CommandContext<Source>) -> Result<Cow<'static, LootTable>, CommandError> {
+    const NAME: &str = "loot_table";
+    let raw = ctx.string(NAME).unwrap_or_default();
+    let missing = || missing_element(ctx, NAME, "minecraft:loot_table");
+    let tables = super::drops::tables().ok_or_else(missing)?;
+    if !raw.starts_with(['{', '[']) {
+        return tables.get(raw).map(Cow::Borrowed).ok_or_else(missing);
+    }
+    let bad = |reason: &str| unreadable_element(ctx, NAME, reason);
+    let value = ferrite_nbt::snbt::parse(raw).map_err(|error| bad(error.message()))?;
+    let value = super::commands_late::tag_to_json(&value);
+    let table = tables
+        .parse_table(&value)
+        .map_err(|error| bad(&error.to_string()))?;
+    Ok(Cow::Owned(table))
+}
+
+/// An unknown table is told before anything else that is wrong.
+fn known_table(ctx: &CommandContext<Source>) -> Result<(), CommandError> {
+    match ctx.argument("loot_table") {
+        Some(_) => table(ctx).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+fn roll(table: &LootTable, context: &LootContext) -> Vec<ferrite_item::ItemStack> {
+    split_stacks(super::drops::roll_stacks_of(table, context))
 }
 
 /// Rolls `table`, keeping the components loot functions attached and splitting oversized stacks.
@@ -340,18 +368,16 @@ pub fn roll_reward_table(table: &str) -> Result<Vec<ferrite_item::ItemStack>, St
 fn rolled(ctx: &CommandContext<Source>, from: From) -> Result<Rolled, CommandError> {
     match from {
         From::Loot => {
-            let table = ctx.string("loot_table").unwrap_or_default().to_owned();
-            let stacks = roll_stacks(&table, &LootContext::default())
-                .ok_or_else(|| unknown_table(&table))?;
+            let stacks = roll(&*table(ctx)?, &LootContext::default());
             Ok(Rolled {
                 stacks,
                 table: None,
             })
         }
         From::Fish(tool) => {
-            let table = ctx.string("loot_table").unwrap_or_default().to_owned();
+            let table = table(ctx)?;
             let context = fishing_context(ctx, tool)?;
-            let stacks = roll_stacks(&table, &context).ok_or_else(|| unknown_table(&table))?;
+            let stacks = roll(&table, &context);
             Ok(Rolled {
                 stacks,
                 table: None,
@@ -472,6 +498,7 @@ fn report(
 /// `LootCommand.playerGive`: a stack counts for each player who had room for some of it, and
 /// what doesn't fit is lost.
 fn give(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandError> {
+    known_table(ctx)?;
     let targets = resolved_targets(ctx, "players")?;
     let Rolled { stacks, table } = rolled(ctx, from)?;
     let source = ctx.source();
@@ -524,6 +551,7 @@ fn add_to_inventory(held: &mut [ferrite_item::ItemStack], stack: &ferrite_item::
 }
 
 fn insert_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandError> {
+    known_table(ctx)?;
     let pos = super::commands_item::block_pos(ctx, "targetPos")?;
     let Rolled { stacks, table } = rolled(ctx, from)?;
     let tracked = super::slot_ops::insert_loot(ctx.source(), pos, &stacks)?;
@@ -531,6 +559,7 @@ fn insert_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandE
 }
 
 fn spawn_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandError> {
+    known_table(ctx)?;
     let Some(ArgumentValue::Vec3(coords)) = ctx.argument("targetPos") else {
         return Err(CommandError::failed("Missing position"));
     };
@@ -550,6 +579,7 @@ fn spawn_loot(ctx: &CommandContext<Source>, from: From) -> Result<i32, CommandEr
 /// `replace`: `<slot> [<count>]` names `count` consecutive slots starting at `slot`; vanilla
 /// defaults `count` to the number of rolled stacks, and slots past the stacks are emptied.
 fn replace(ctx: &CommandContext<Source>, from: From, block: bool) -> Result<i32, CommandError> {
+    known_table(ctx)?;
     let target = if block {
         SlotTarget::Block(super::commands_item::block_pos(ctx, "targetPos")?)
     } else {

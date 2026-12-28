@@ -175,6 +175,15 @@ pub(super) fn evaluate_predicate(
     Some(condition(&value, ctx, 0))
 }
 
+/// A predicate written out in the command.
+pub(super) fn evaluate_inline(text: &str, ctx: &Context) -> Result<bool, String> {
+    let tag = ferrite_nbt::snbt::parse(text).map_err(|error| error.message().to_owned())?;
+    if let ferrite_nbt::Tag::Compound(map) = &tag {
+        super::particle_options::typed(map, "minecraft:loot_condition_type")?;
+    }
+    Ok(condition(&tag_to_json(&tag), ctx, 0))
+}
+
 fn condition(value: &Value, ctx: &Context, depth: u8) -> bool {
     if depth > 16 {
         return false;
@@ -185,11 +194,7 @@ fn condition(value: &Value, ctx: &Context, depth: u8) -> bool {
     if let Some(list) = value.as_array() {
         return list.iter().all(|t| condition(t, ctx, depth + 1));
     }
-    let kind = value
-        .get("type")
-        .or_else(|| value.get("condition"))
-        .and_then(Value::as_str)
-        .map(namespaced);
+    let kind = value.get("type").and_then(Value::as_str).map(namespaced);
     match kind.as_deref() {
         Some("minecraft:match_block") => {
             let Some((name, props)) = &ctx.block else {
@@ -1207,14 +1212,14 @@ mod tests {
         };
         if ferrite_data::tags::contains("block", "logs", "oak_log") {
             let tag_match = serde_json::json!({
-                "condition": "minecraft:match_block",
+                "type": "minecraft:match_block",
                 "blocks": "#minecraft:logs",
                 "state": {"axis": "y"}
             });
             assert!(condition(&tag_match, &ctx, 0));
         }
         let prop_match = serde_json::json!({
-            "condition": "minecraft:block_state_property",
+            "type": "minecraft:block_state_property",
             "block": "minecraft:oak_log",
             "properties": {"axis": "y"}
         });
@@ -1229,18 +1234,18 @@ mod tests {
         });
         assert!(condition(&loc_match, &ctx, 0));
         let val_match = serde_json::json!({
-            "condition": "minecraft:value_check",
+            "type": "minecraft:value_check",
             "value": {"type": "minecraft:constant", "value": 5},
             "range": {"min": 3, "max": 7}
         });
         assert!(condition(&val_match, &ctx, 0));
         assert!(condition(
-            &serde_json::json!({"condition": "minecraft:random_chance", "chance": 1.0}),
+            &serde_json::json!({"type": "minecraft:random_chance", "chance": 1.0}),
             &ctx,
             0
         ));
         assert!(!condition(
-            &serde_json::json!({"condition": "minecraft:random_chance", "chance": 0.0}),
+            &serde_json::json!({"type": "minecraft:random_chance", "chance": 0.0}),
             &ctx,
             0
         ));

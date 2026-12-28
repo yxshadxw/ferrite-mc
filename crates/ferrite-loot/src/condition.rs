@@ -373,11 +373,7 @@ fn parse_object(
     definitions: &Definitions,
     resolving: &mut Vec<String>,
 ) -> Condition {
-    let kind = object
-        .get("type")
-        .or_else(|| object.get("condition"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "minecraft:random_chance" => Condition::RandomChance {
             chance: float(object.get("chance")) as f32,
@@ -868,7 +864,7 @@ mod extra_condition_tests {
         };
         let score_cond = parse(
             &serde_json::json!({
-                "condition": "minecraft:entity_scores",
+                "type": "minecraft:entity_scores",
                 "entity": "this",
                 "scores": { "kills": { "min": 2, "max": 5 } }
             }),
@@ -886,7 +882,7 @@ mod extra_condition_tests {
 
         let active_cond = parse(
             &serde_json::json!({
-                "condition": "minecraft:enchantment_active_check",
+                "type": "minecraft:enchantment_active_check",
                 "active": true
             }),
             &defs,
@@ -899,7 +895,7 @@ mod extra_condition_tests {
 
         let int_cond = parse(
             &serde_json::json!({
-                "condition": "minecraft:int_value_check",
+                "type": "minecraft:int_value_check",
                 "value": 4,
                 "range": { "min": 3, "max": 5 }
             }),
@@ -956,7 +952,7 @@ mod extra_condition_tests {
         };
         let cond = parse(
             &serde_json::json!({
-                "condition": "minecraft:location_check",
+                "type": "minecraft:location_check",
                 "predicate": {
                     "can_see_sky": true,
                     "smokey": true,

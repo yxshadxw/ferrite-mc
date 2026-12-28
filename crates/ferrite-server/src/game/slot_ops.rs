@@ -693,10 +693,9 @@ mod tests {
     #[test]
     fn a_modifier_leaves_empty_slots_empty() {
         let stone = ferrite_item::item_id("minecraft:stone").unwrap();
-        let modifier = super::super::item_modifier::ItemModifier::parse(
-            r#"{"function":"set_count","count":5}"#,
-        )
-        .unwrap();
+        let modifier =
+            super::super::item_modifier::ItemModifier::parse(r#"{"type":"set_count","count":5}"#)
+                .unwrap();
         let before = vec![
             stack(stone, 1),
             ItemStack::empty(),

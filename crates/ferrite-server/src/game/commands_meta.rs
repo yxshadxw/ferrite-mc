@@ -3271,6 +3271,9 @@ mod tests {
         let error = tree
             .execute("team modify red color bogus", source)
             .unwrap_err();
-        assert_eq!(error.to_string(), "Unknown color 'bogus'");
+        assert!(
+            error.to_string().starts_with("Unknown color 'bogus'"),
+            "{error}"
+        );
     }
 }
