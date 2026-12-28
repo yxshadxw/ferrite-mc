@@ -3962,6 +3962,21 @@ impl Player {
         }
         true
     }
+    fn border_of(&self, dimension: super::Dimension) -> super::world_border::WorldBorderState {
+        self.recipe_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .borders
+            .of(dimension)
+            .clone()
+    }
+
+    /// Vanilla `ServerLevel.mayInteract`: nobody may change blocks outside the world border,
+    /// nor in the protected spawn.
+    fn may_not_touch(&self, at: [i32; 3], spawn: [f64; 3]) -> bool {
+        !self.border_of(self.dimension).holds_block(at[0], at[2]) || self.spawn_protected(at, spawn)
+    }
+
     /// Vanilla `DedicatedServer.isUnderSpawnProtection`: only operators may break, place on or
     /// use a block within `spawn-protection` blocks (on either horizontal axis) of the Overworld
     /// spawn, whatever their game mode. A server without operators protects nothing.
@@ -6944,7 +6959,12 @@ impl Player {
             self.portal_pending = None;
             return;
         }
-        if self.portal_cooldown > 0 || self.watching_credits {
+        if self.portal_cooldown > 0 {
+            // `Entity.setAsInsidePortal`.
+            self.portal_cooldown = super::portal::COOLDOWN_TICKS;
+            return;
+        }
+        if self.watching_credits {
             return;
         }
         // The first way home from the End plays the credits (`WIN_GAME`) before anything moves.
@@ -7010,11 +7030,35 @@ impl Player {
             return;
         };
         let target_source = self.dimensions.source(target).clone();
+        let border = self.border_of(target);
+        // `NetherPortalBlock.getPortalDestination`: a nether portal's exit is brought inside the
+        // border, and the chunks to load are the ones around that place.
+        let nether =
+            (self.dimension == super::Dimension::Nether) != (target == super::Dimension::Nether);
+        let scaled = if nether {
+            let [x, z] = border.clamp(scaled[0], scaled[2], 0.0);
+            [x, scaled[1], z]
+        } else {
+            scaled
+        };
         target_source.prefetch(
             (scaled[0].floor() as i32).div_euclid(16),
             (scaled[2].floor() as i32).div_euclid(16),
             self.biome,
         );
+        // The chunks a new portal may look at.
+        let origin = scaled.map(|at| at.floor() as i32);
+        if nether {
+            for (x, z) in super::portal::create_chunks(origin) {
+                target_source.prefetch(x, z, self.biome);
+            }
+        }
+        // Where the player stands inside the portal they leave from.
+        let left = self
+            .source
+            .as_ref()
+            .and_then(|source| super::portal::rectangle(source.as_ref(), feet));
+        let mut yaw = self.yaw;
         let destination = match (self.dimension, target) {
             (super::Dimension::Overworld, super::Dimension::End) => {
                 // The platform spans two chunks; both must be loaded before it is built.
@@ -7031,12 +7075,26 @@ impl Player {
                     self.biome,
                 )
             }
-            _ => super::portal::find_portal(
-                target_source.as_ref(),
-                scaled,
-                super::portal::SEARCH_RADIUS,
-            )
-            .or_else(|| super::portal::create_portal(target_source.as_ref(), scaled)),
+            _ => {
+                // 16 blocks around the exit in the nether, 128 in the overworld.
+                let radius = if target == super::Dimension::Nether {
+                    16
+                } else {
+                    super::portal::SEARCH_RADIUS
+                };
+                let axis = left.map_or(super::portal::Axis::X, |portal| portal.axis);
+                super::portal::find_portal(target_source.as_ref(), origin, radius, &border)
+                    .or_else(|| {
+                        super::portal::create_portal(target_source.as_ref(), origin, axis, &border)
+                    })
+                    .and_then(|block| super::portal::rectangle(target_source.as_ref(), block))
+                    .map(|exit| {
+                        if exit.axis != axis {
+                            yaw += 90.0;
+                        }
+                        exit.place(left.map_or([0.5, 0.0], |portal| portal.relative(self.pos)))
+                    })
+            }
         };
         let Some(destination) = destination else {
             // The destination chunk is still loading; retry on the next tick.
@@ -7049,7 +7107,7 @@ impl Player {
             self.pos = destination;
             self.teleport();
         } else {
-            self.change_dimension(target, destination, self.yaw, self.pitch);
+            self.change_dimension(target, destination, yaw, self.pitch);
         }
         self.portal_cooldown = super::portal::COOLDOWN_TICKS;
         let sound =
@@ -7343,7 +7401,7 @@ impl Player {
         self.prefetched = 0;
         self.awaiting_batch = false;
         self.portal_ticks = 0;
-        self.portal_cooldown = 200;
+        self.portal_cooldown = super::portal::COOLDOWN_TICKS;
         self.survival.last_pos = pos;
         if old_dimension == dimension {
             // The client keeps its level when the dimension key is unchanged, so chunks of the
@@ -7382,7 +7440,7 @@ impl Player {
                 debug: false,
                 flat: self.flat,
                 death_location: death_location(&self.last_death),
-                portal_cooldown: VarInt(200),
+                portal_cooldown: VarInt(super::portal::COOLDOWN_TICKS as i32),
                 sea_level: VarInt(dimension.sea_level()),
                 data_to_keep: 3,
             },
@@ -8391,7 +8449,7 @@ impl Player {
                     let world = plugin_world_name(self.world_id);
                     match p.status.0 {
                         0 if self.can_interact_block(pos)
-                            && !self.spawn_protected([pos.x, pos.y, pos.z], spawn) =>
+                            && !self.may_not_touch([pos.x, pos.y, pos.z], spawn) =>
                         {
                             let clicked = crate::game::plugin_types::BlockPosition {
                                 x: pos.x,
@@ -8456,7 +8514,7 @@ impl Player {
                                 && let Some(state) = self.state_at(location)
                                 && state != 0
                                 && self.can_interact_block(pos)
-                                && !self.spawn_protected([pos.x, pos.y, pos.z], spawn)
+                                && !self.may_not_touch([pos.x, pos.y, pos.z], spawn)
                             {
                                 self.breaking = None;
                                 // `STOP_DESTROY_BLOCK`: seven tenths are enough, for a client
@@ -8502,7 +8560,7 @@ impl Player {
                             },
                         )
                     });
-                    if allowed && !self.spawn_protected([clicked.x, clicked.y, clicked.z], spawn) {
+                    if allowed && !self.may_not_touch([clicked.x, clicked.y, clicked.z], spawn) {
                         let before = self.use_mark(&p);
                         self.look.clicked = Some(super::block_use::Click::new(&p));
                         let used = (0..=1).contains(&p.hand.0)
@@ -12524,7 +12582,17 @@ impl Region {
         drop(pass_scope);
         let insert_scope = timings.as_ref().map(|t| t.scope("mobs/insert"));
         let mut natural_inserted = false;
+        // `SpawnPlacementTypes`: nothing spawns outside the world border.
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
+        let inside =
+            |at: ferrite_math::Vec3| border.holds_block(at.x.floor() as i32, at.z.floor() as i32);
         for mut record in natural {
+            if !inside(record.pos) {
+                continue;
+            }
             if let Some((hooks, _)) = &spawn_hooks
                 && !hooks
                     .mob_spawn_allowed(
@@ -12736,7 +12804,10 @@ impl Region {
                 &spawn_env,
                 &patrol_players,
                 &mut self.rng,
-            ) {
+            )
+            .into_iter()
+            .filter(|record| inside(record.pos))
+            {
                 if !spawn_allowed(&spawn_hooks, &record, ctx.dimension) {
                     continue;
                 }
@@ -15837,12 +15908,19 @@ impl Region {
             return;
         }
         let uuids: Vec<Uuid> = self.players.keys().copied().collect();
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
         for uuid in uuids {
             let Some(p) = self.players.get_mut(&uuid) else {
                 continue;
             };
             let uses = std::mem::take(&mut p.uses);
             for (id, hand) in uses {
+                if !self.target_inside(id, &border) {
+                    continue;
+                }
                 let before = self.interaction_mark(uuid, id);
                 self.resolve_use(ctx, uuid, id, hand);
                 // `handleInteract`: a use that did something swings the arm.
@@ -15853,6 +15931,22 @@ impl Region {
                 }
             }
         }
+    }
+
+    /// `handleAttack` and `handleInteract`: an entity outside the world border is out of reach.
+    fn target_inside(&self, id: i32, border: &super::world_border::WorldBorderState) -> bool {
+        let at = self
+            .entities
+            .key_of(id)
+            .and_then(|key| self.entities.pos(key))
+            .map(|pos| [pos.x, pos.z])
+            .or_else(|| {
+                self.players
+                    .values()
+                    .find(|p| p.entity == id)
+                    .map(|p| [p.pos[0], p.pos[2]])
+            });
+        at.is_none_or(|[x, z]| border.holds_block(x.floor() as i32, z.floor() as i32))
     }
 
     /// What a right-click on an entity may change.
@@ -19293,14 +19387,19 @@ impl Region {
                 trident,
             });
         }
+        let border = lock_game_state(&ctx.state, ctx.profiler.as_deref())
+            .borders
+            .of(ctx.dimension)
+            .clone();
         for Pending {
             uuid,
-            attacks,
+            mut attacks,
             ticks,
             bow,
             trident,
         } in pending
         {
+            attacks.retain(|&id| self.target_inside(id, &border));
             if let Some((charge, yaw, pitch)) = bow {
                 if trident {
                     if charge * 20.0 >= arrow::TRIDENT_MIN_DRAW as f32 {
@@ -20891,7 +20990,7 @@ impl Region {
         if player.gamemode == 3 || player.gamemode == 2 {
             return false;
         }
-        !player.spawn_protected(at, ctx.spawn)
+        !player.may_not_touch(at, ctx.spawn)
     }
 
     fn projectile_hit_block(
@@ -26816,9 +26915,17 @@ impl Region {
         if vanilla {
             let dimension = p.dimensions.respawn_dimension();
             let [x, y, z] = p.dimensions.spawn(dimension);
+            let border = p.border_of(dimension);
+            let source = p.dimensions.source(dimension).clone();
+            let ([x, y, z], radius) =
+                super::spawn_finder::within_border(&border, [x, y, z], radius, |x, z| {
+                    source.spawn_height(x, z)
+                });
             let at = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
-            let source = Some(p.dimensions.source(dimension).as_ref());
-            return (dimension, self.spread_spawn(source, dimension, at, radius));
+            return (
+                dimension,
+                self.spread_spawn(Some(source.as_ref()), dimension, at, radius),
+            );
         }
         let at = self.spread_spawn(p.source.as_deref(), p.dimension, spawn, radius);
         (p.dimension, at)
@@ -36208,6 +36315,25 @@ mod tests {
 
         assert!(region.use_leash_knot(&ctx, uuid, knot));
         assert_eq!(leash(&region), Some((uuid, 3006)));
+    }
+
+    /// `Entity.setAsInsidePortal`: the portal arrived in does nothing until it is left.
+    #[test]
+    fn standing_in_the_portal_arrived_in_never_travels_back() {
+        let ctx = tick_context();
+        let mut player = test_player(Uuid::from_u128(0x9047), 1, [4.5, 65.0, 4.5], 1, &ctx);
+        let rules = SurvivalRules::from(&*ctx.rules.lock().unwrap());
+        let portal = crate::game::portal::portal_state(crate::game::portal::Axis::X);
+        player.portal_cooldown = crate::game::portal::COOLDOWN_TICKS;
+        for _ in 0..500 {
+            player.tick_portal_inner(false, &rules, [4, 65, 4], portal);
+        }
+        assert_eq!(player.portal_cooldown, crate::game::portal::COOLDOWN_TICKS);
+        assert!(player.portal_pending.is_none());
+        for _ in 0..crate::game::portal::COOLDOWN_TICKS {
+            player.tick_portal_inner(false, &rules, [4, 65, 4], Some(0));
+        }
+        assert_eq!(player.portal_cooldown, 0);
     }
 
     #[test]

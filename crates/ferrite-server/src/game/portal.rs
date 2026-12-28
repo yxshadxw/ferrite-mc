@@ -6,7 +6,7 @@
 //! the blocks to place; the caller applies them through the normal block-change path so
 //! every tracking client receives the update.
 
-use super::{Dimension, anvil::AnvilChunkSource};
+use super::{Dimension, anvil::AnvilChunkSource, world_border::WorldBorderState};
 
 pub const MIN_WIDTH: i32 = 2;
 pub const MIN_HEIGHT: i32 = 3;
@@ -16,8 +16,9 @@ pub const MAX_HEIGHT: i32 = 21;
 pub const SEARCH_RADIUS: i32 = 128;
 /// Vanilla `Entity.getDimensionChangingDelay`: 4 seconds.
 pub const WAIT_TICKS: u32 = 80;
-/// Vanilla `ServerPlayer.portalCooldown`: 10 seconds after a trip.
-pub const COOLDOWN_TICKS: u32 = 200;
+/// Vanilla `Player.getDimensionChangingDelay`: how long after a trip, or after stepping out
+/// of the portal arrived in, a portal does nothing. Standing in it keeps the wait full.
+pub const COOLDOWN_TICKS: u32 = 10;
 
 const PORTAL: &str = "minecraft:nether_portal";
 const OBSIDIAN: &str = "minecraft:obsidian";
@@ -271,107 +272,319 @@ pub fn counterpart(dimension: Dimension) -> Option<Dimension> {
     }
 }
 
-/// Searches loaded chunks for a portal near `center` (vanilla `PortalForcer.findPortalAround`,
-/// 128 blocks in the target dimension). Returns the position of the lowest portal block.
-pub fn find_portal(source: &AnvilChunkSource, center: [f64; 3], radius: i32) -> Option<[f64; 3]> {
+/// `PortalForcer.findClosestPortalPosition`: the portal block nearest to `center` inside the
+/// square of `radius` and the border, the lower one of equally near ones. Loaded chunks only.
+pub fn find_portal(
+    source: &AnvilChunkSource,
+    center: [i32; 3],
+    radius: i32,
+    border: &WorldBorderState,
+) -> Option<[i32; 3]> {
     let dimension = source.dimension();
-    let cx = (center[0].floor() as i32).div_euclid(16);
-    let cz = (center[2].floor() as i32).div_euclid(16);
-    let reach = radius.div_euclid(16) + 1;
+    let distance = |p: [i32; 3]| {
+        let d = |i: usize| i64::from(p[i] - center[i]).pow(2);
+        d(0) + d(1) + d(2)
+    };
+    let columns = |at: i32| (at - radius).div_euclid(16)..=(at + radius).div_euclid(16);
     let mut best: Option<[i32; 3]> = None;
-    for x in (cx - reach)..=(cx + reach) {
-        for z in (cz - reach)..=(cz + reach) {
-            let chunk_min_y = dimension.min_y();
-            let chunk_max_y = dimension.min_y() + dimension.height() - 1;
-            if let Some(Some(found)) = source.with_loaded_chunk(x, z, |chunk| {
-                let origin_x = x * 16;
-                let origin_z = z * 16;
-                let mut found = None;
+    for x in columns(center[0]) {
+        for z in columns(center[2]) {
+            let found = source.with_loaded_chunk(x, z, |chunk| {
+                let mut found: Option<[i32; 3]> = None;
                 for local_x in 0..16 {
                     for local_z in 0..16 {
-                        let world_x = origin_x + local_x;
-                        let world_z = origin_z + local_z;
-                        if (world_x - center[0].floor() as i32).abs() > radius
-                            || (world_z - center[2].floor() as i32).abs() > radius
+                        let (world_x, world_z) = (x * 16 + local_x, z * 16 + local_z);
+                        if (world_x - center[0]).abs() > radius
+                            || (world_z - center[2]).abs() > radius
+                            || !border.holds_block(world_x, world_z)
                         {
                             continue;
                         }
-                        for y in chunk_min_y..=chunk_max_y {
-                            let Some(state) = chunk.block(local_x as u8, y, local_z as u8) else {
-                                continue;
-                            };
-                            let Some(state) = u16::try_from(state).ok() else {
-                                continue;
-                            };
-                            if is_portal(state) {
-                                found = Some([world_x, y, world_z]);
-                                break;
+                        for y in dimension.min_y()..dimension.min_y() + dimension.height() {
+                            let portal = chunk
+                                .block(local_x as u8, y, local_z as u8)
+                                .and_then(|state| u16::try_from(state).ok())
+                                .is_some_and(is_portal);
+                            let at = [world_x, y, world_z];
+                            if portal
+                                && found.is_none_or(|found| {
+                                    (distance(at), y) < (distance(found), found[1])
+                                })
+                            {
+                                found = Some(at);
                             }
                         }
                     }
                 }
                 found
-            }) && best.is_none_or(|best| {
-                let d = |p: [i32; 3]| {
-                    let dx = f64::from(p[0]) - center[0];
-                    let dy = f64::from(p[1]) - center[1];
-                    let dz = f64::from(p[2]) - center[2];
-                    dx * dx + dy * dy + dz * dz
-                };
-                d(found) < d(best)
-            }) {
-                best = Some(found);
+            });
+            if let Some(Some(at)) = found
+                && best.is_none_or(|best| (distance(at), at[1]) < (distance(best), best[1]))
+            {
+                best = Some(at);
             }
         }
     }
-    best.map(|[x, y, z]| [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5])
+    best
 }
 
-/// Builds a minimal 2x3 portal with an obsidian frame when no existing portal was found.
-/// Returns the interior standing position, or `None` when the chunk is not loaded.
-pub fn create_portal(source: &AnvilChunkSource, pos: [f64; 3]) -> Option<[f64; 3]> {
+/// How far `PortalForcer.createPortal` looks around the exit for room.
+const CREATE_RADIUS: i32 = 16;
+
+/// The chunks that have to be loaded before a portal can be built around `origin`.
+pub fn create_chunks(origin: [i32; 3]) -> impl Iterator<Item = (i32, i32)> {
+    let span =
+        |at: i32| (at - CREATE_RADIUS - 2).div_euclid(16)..=(at + CREATE_RADIUS + 2).div_euclid(16);
+    span(origin[0]).flat_map(move |x| span(origin[2]).map(move |z| (x, z)))
+}
+
+/// `BlockPos.spiralAround(center, radius, EAST, SOUTH)`, as horizontal offsets.
+fn spiral(radius: i32) -> impl Iterator<Item = [i32; 2]> {
+    const DIRECTIONS: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
+    let (mut at, mut leg, mut size, mut index) = ([0, 1], -1_i32, 0, 0);
+    std::iter::from_fn(move || {
+        let [dx, dz] = DIRECTIONS[(leg + 4).rem_euclid(4) as usize];
+        at = [at[0] + dx, at[1] + dz];
+        if index >= size {
+            if leg >= 4 * radius {
+                return None;
+            }
+            leg += 1;
+            index = 0;
+            size = leg / 2 + 1;
+        }
+        index += 1;
+        Some(at)
+    })
+}
+
+/// `PortalForcer.createPortal`: builds a portal where there is room for one near `origin`, or
+/// on a new obsidian ledge. Returns the lowest corner of its inside, or `None` while the
+/// chunks it looks at are not loaded.
+pub fn create_portal(
+    source: &AnvilChunkSource,
+    origin: [i32; 3],
+    axis: Axis,
+    border: &WorldBorderState,
+) -> Option<[i32; 3]> {
+    for (x, z) in create_chunks(origin) {
+        source.with_loaded_chunk(x, z, |_| ())?;
+    }
     let dimension = source.dimension();
-    let x = pos[0].floor() as i32;
-    let z = pos[2].floor() as i32;
-    let y = (pos[1].floor() as i32).clamp(
-        dimension.min_y() + 8,
-        dimension.min_y() + dimension.height() - 8,
-    );
-    // Check every chunk touched by the clear-and-build area before publishing any changes. A
-    // portal near a chunk edge spans two chunks along X; checking only its center can otherwise
-    // clear the loaded half before the first write to the missing half fails.
-    let first_chunk_x = (x - 2).div_euclid(16);
-    let last_chunk_x = (x + 3).div_euclid(16);
-    let chunk_z = z.div_euclid(16);
-    for chunk_x in first_chunk_x..=last_chunk_x {
-        source.with_loaded_chunk(chunk_x, chunk_z, |_| ())?;
+    let min_y = dimension.min_y();
+    let logical_height = if dimension == Dimension::Nether {
+        128
+    } else {
+        dimension.height()
+    };
+    let max_y = (min_y + dimension.height() - 1).min(min_y + logical_height - 1);
+    let (step, side) = match axis {
+        Axis::X => ([1, 0], [0, 1]),
+        Axis::Z => ([0, 1], [-1, 0]),
+    };
+    let state = |p: [i32; 3]| {
+        source
+            .block(p[0], p[1], p[2])
+            .and_then(|state| u16::try_from(state).ok())
+            .unwrap_or(0)
+    };
+    let replaceable = |p: [i32; 3]| {
+        let state = state(p);
+        ferrite_fluid::fluid_state(u32::from(state)).kind == ferrite_fluid::FluidKind::Empty
+            && ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
+                ferrite_data::tags::contains("block", "minecraft:replaceable", name)
+            })
+    };
+    let offset = |base: [i32; 3], along: i32, up: i32, across: i32| {
+        [
+            base[0] + step[0] * along + side[0] * across,
+            base[1] + up,
+            base[2] + step[1] * along + side[1] * across,
+        ]
+    };
+    let hosts_frame = |base: [i32; 3], across: i32| {
+        (-1..3).all(|along| {
+            (-1..4).all(|up| {
+                let at = offset(base, along, up, across);
+                if up < 0 {
+                    super::neighbors::is_solid(state(at))
+                } else {
+                    replaceable(at)
+                }
+            })
+        })
+    };
+    let distance = |p: [i32; 3]| {
+        let d = |i: usize| i64::from(p[i] - origin[i]).pow(2);
+        d(0) + d(1) + d(2)
+    };
+    let mut full: Option<[i32; 3]> = None;
+    let mut partial: Option<[i32; 3]> = None;
+    for [dx, dz] in spiral(CREATE_RADIUS) {
+        let (x, z) = (origin[0] + dx, origin[2] + dz);
+        if !border.holds_block(x, z) || !border.holds_block(x + step[0], z + step[1]) {
+            continue;
+        }
+        let height = source
+            .heightmap_y(x, z, ferrite_world::HeightmapKind::MotionBlocking)
+            .map_or(min_y, |top| top + 1)
+            .min(max_y);
+        let mut y = height;
+        while y >= min_y {
+            if replaceable([x, y, z]) {
+                let first_empty = y;
+                while y > min_y && replaceable([x, y - 1, z]) {
+                    y -= 1;
+                }
+                let drop = first_empty - y;
+                let at = [x, y, z];
+                if y + 4 <= max_y && (drop <= 0 || drop >= 3) && hosts_frame(at, 0) {
+                    let nearer =
+                        |best: Option<[i32; 3]>| best.is_none_or(|b| distance(at) < distance(b));
+                    if hosts_frame(at, -1) && hosts_frame(at, 1) && nearer(full) {
+                        full = Some(at);
+                    }
+                    if full.is_none() && nearer(partial) {
+                        partial = Some(at);
+                    }
+                }
+            }
+            y -= 1;
+        }
     }
     let obsidian = ferrite_data::blocks::default_state(OBSIDIAN)?;
-    let portal = portal_state(Axis::X)?;
-
-    // A 2x3 interior at x..x+1, y..y+2, z, surrounded by obsidian and an air approach. Build
-    // the final state map first, then publish it as one compare-set batch so any concurrent edit,
-    // cache-capacity failure, or encoding error leaves the whole frame untouched.
-    let mut final_blocks = std::collections::BTreeMap::new();
-    for dx in -2..=3 {
-        for dy in -2..=4 {
-            final_blocks.insert([x + dx, y + dy, z], 0_u32);
+    let portal = portal_state(axis)?;
+    let mut blocks = std::collections::BTreeMap::new();
+    let base = match full.or(partial) {
+        Some(base) => base,
+        None => {
+            let lowest = (min_y + 1).max(70);
+            let highest = max_y - 9;
+            if highest < lowest {
+                return None;
+            }
+            let [x, z] = border.clamp(
+                f64::from(origin[0] - step[0]),
+                f64::from(origin[2] - step[1]),
+                0.0,
+            );
+            let base = [
+                x.floor() as i32,
+                origin[1].clamp(lowest, highest),
+                z.floor() as i32,
+            ];
+            for across in -1..2 {
+                for along in 0..2 {
+                    for up in -1..3 {
+                        let state = if up < 0 { obsidian } else { 0 };
+                        blocks.insert(offset(base, along, up, across), u32::from(state));
+                    }
+                }
+            }
+            base
         }
-    }
-    for dx in -1..=2 {
-        for dy in -1..=3 {
-            let edge = dx == -1 || dx == 2 || dy == -1 || dy == 3;
+    };
+    for along in -1..3 {
+        for up in -1..4 {
+            let edge = along == -1 || along == 2 || up == -1 || up == 3;
             let state = if edge { obsidian } else { portal };
-            final_blocks.insert([x + dx, y + dy, z], u32::from(state));
+            blocks.insert(offset(base, along, up, 0), u32::from(state));
         }
     }
-    let changes: Option<Vec<_>> = final_blocks
+    // One batch, so that a concurrent edit or a failed write leaves no half of a frame.
+    let changes: Option<Vec<_>> = blocks
         .into_iter()
         .map(|(position @ [x, y, z], state)| Some((position, source.block(x, y, z)?, state)))
         .collect();
     source.compare_set_blocks(&changes?).ok()?;
+    Some(base)
+}
 
-    Some([f64::from(x) + 1.0, f64::from(y), f64::from(z) + 0.5])
+/// A portal's inside as `BlockUtil.getLargestRectangleAround` finds it from one of its blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rectangle {
+    pub min: [i32; 3],
+    pub axis: Axis,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// The inside of the portal `at` belongs to, or `None` when no portal block is there.
+pub fn rectangle(world: &impl PortalWorld, at: [i32; 3]) -> Option<Rectangle> {
+    let state = world.block(at[0], at[1], at[2]).filter(|&s| is_portal(s))?;
+    let axis = if portal_state(Axis::Z) == Some(state) {
+        Axis::Z
+    } else {
+        Axis::X
+    };
+    let step = match axis {
+        Axis::X => [1, 0, 0],
+        Axis::Z => [0, 0, 1],
+    };
+    let count = |from: [i32; 3], direction: [i32; 3], sign: i32| {
+        (1..MAX_WIDTH)
+            .take_while(|&n| {
+                let p: [i32; 3] = std::array::from_fn(|i| from[i] + direction[i] * sign * n);
+                world.block(p[0], p[1], p[2]) == Some(state)
+            })
+            .count() as i32
+    };
+    let below = count(at, [0, 1, 0], -1);
+    let back = count(at, step, -1);
+    let min = [
+        at[0] - step[0] * back,
+        at[1] - below,
+        at[2] - step[2] * back,
+    ];
+    Some(Rectangle {
+        min,
+        axis,
+        width: count(min, step, 1) + 1,
+        height: count(min, [0, 1, 0], 1) + 1,
+    })
+}
+
+const PLAYER_WIDTH: f64 = 0.6;
+const PLAYER_HEIGHT: f64 = 1.8;
+
+impl Rectangle {
+    /// `PortalShape.getRelativePosition` for a player: how far along and up the inside `pos`
+    /// is, each from 0 to 1.
+    pub fn relative(&self, pos: [f64; 3]) -> [f64; 2] {
+        let along = if self.axis == Axis::X { 0 } else { 2 };
+        let ratio = |at: f64, start: f64, room: f64, none: f64| {
+            if room > 0.0 {
+                ((at - start) / room).clamp(0.0, 1.0)
+            } else {
+                none
+            }
+        };
+        [
+            ratio(
+                pos[along],
+                f64::from(self.min[along]) + PLAYER_WIDTH / 2.0,
+                f64::from(self.width) - PLAYER_WIDTH,
+                0.5,
+            ),
+            ratio(
+                pos[1],
+                f64::from(self.min[1]),
+                f64::from(self.height) - PLAYER_HEIGHT,
+                0.0,
+            ),
+        ]
+    }
+
+    /// `NetherPortalBlock.createDimensionTransition`: the same place inside this portal.
+    pub fn place(&self, relative: [f64; 2]) -> [f64; 3] {
+        let right = PLAYER_WIDTH / 2.0 + (f64::from(self.width) - PLAYER_WIDTH) * relative[0];
+        let up = (f64::from(self.height) - PLAYER_HEIGHT) * relative[1];
+        let [x, y, z] = self.min.map(f64::from);
+        match self.axis {
+            Axis::X => [x + right, y + up, z + 0.5],
+            Axis::Z => [x + 0.5, y + up, z + right],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -442,8 +655,9 @@ mod tests {
                     .expect("seed center chunk");
             }
 
+            let border = WorldBorderState::default();
             assert_eq!(
-                create_portal(&source, [f64::from(x), 64.0, 0.0]),
+                create_portal(&source, [x, 64, 0], Axis::X, &border),
                 None,
                 "a missing footprint chunk must defer portal creation"
             );
@@ -459,11 +673,15 @@ mod tests {
                 .iter()
                 .map(|[x, _, z]| (x.div_euclid(16), z.div_euclid(16)))
                 .collect();
-            for (chunk_x, chunk_z) in footprint_chunks {
+            for (chunk_x, chunk_z) in footprint_chunks
+                .into_iter()
+                .chain(create_chunks([x, 64, 0]))
+            {
                 load_chunk(&source, chunk_x, chunk_z).await;
             }
 
-            assert!(create_portal(&source, [f64::from(x), 64.0, 0.0]).is_some());
+            let [bx, by, bz] =
+                create_portal(&source, [x, 64, 0], Axis::X, &border).expect("a portal is built");
             for dx in -1..=2 {
                 for dy in -1..=3 {
                     let expected = if dx == -1 || dx == 2 || dy == -1 || dy == 3 {
@@ -472,7 +690,7 @@ mod tests {
                         portal
                     };
                     assert_eq!(
-                        source.block(x + dx, 64 + dy, 0),
+                        source.block(bx + dx, by + dy, bz),
                         Some(u32::from(expected)),
                         "portal block at ({}, {}, 0)",
                         x + dx,
@@ -616,5 +834,41 @@ mod tests {
         }
         let blocks = frame_blocks(&world, [0, 0, 0]).expect("z frame");
         assert_eq!(blocks.len(), 6);
+    }
+
+    #[test]
+    fn a_player_comes_out_at_the_same_place_inside_the_other_portal() {
+        let world = MapWorld::default();
+        let portal = portal_state(Axis::Z).unwrap();
+        for z in 3..5 {
+            for y in 64..67 {
+                world.set_block(1, y, z, portal);
+            }
+        }
+        let found = rectangle(&world, [1, 65, 4]).unwrap();
+        assert_eq!(
+            found,
+            Rectangle {
+                min: [1, 64, 3],
+                axis: Axis::Z,
+                width: 2,
+                height: 3,
+            }
+        );
+        let relative = found.relative([1.5, 64.6, 4.0]);
+        assert_eq!(found.place(relative), [1.5, 64.6, 4.0]);
+        assert_eq!(rectangle(&world, [2, 64, 3]), None);
+    }
+
+    #[test]
+    fn the_spiral_starts_at_the_center_and_covers_the_square() {
+        let columns: Vec<_> = spiral(2).collect();
+        assert_eq!(columns[..4], [[0, 0], [1, 0], [1, 1], [0, 1]]);
+        let distinct: std::collections::BTreeSet<_> = columns.iter().collect();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                assert!(distinct.contains(&[x, z]), "({x}, {z})");
+            }
+        }
     }
 }

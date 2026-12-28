@@ -109,6 +109,21 @@ impl WorldBorderState {
         x >= min_x && x < max_x && z >= min_z && z < max_z
     }
 
+    /// `WorldBorder.isWithinBounds(BlockPos)`: by the block's low corner.
+    pub fn holds_block(&self, x: i32, z: i32) -> bool {
+        self.contains(f64::from(x), f64::from(z))
+    }
+
+    /// `WorldBorder.clampToBounds`, keeping `margin` blocks clear of each side where it can.
+    pub fn clamp(&self, x: f64, z: f64, margin: f64) -> [f64; 2] {
+        let [min_x, min_z, max_x, max_z] = self.bounds();
+        let within = |at: f64, low: f64, high: f64| {
+            let high = high - 1.0e-5 - margin;
+            at.clamp((low + margin).min(high), high)
+        };
+        [within(x, min_x, max_x), within(z, min_z, max_z)]
+    }
+
     /// `WorldBorder.getDistanceToBorder`: negative outside.
     pub fn distance(&self, x: f64, z: f64) -> f64 {
         let [min_x, min_z, max_x, max_z] = self.bounds();
@@ -173,6 +188,21 @@ impl Borders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_are_inside_by_their_low_corner_and_exits_are_clamped() {
+        let border = WorldBorderState {
+            diameter: 32.0,
+            ..WorldBorderState::default()
+        };
+        assert!(border.holds_block(-16, 15));
+        assert!(!border.holds_block(16, 0));
+        assert!(!border.holds_block(0, -17));
+        let [x, z] = border.clamp(100.0, -100.0, 0.0);
+        assert_eq!((x.floor(), z.floor()), (15.0, -16.0));
+        let [x, _] = border.clamp(100.0, 0.0, 2.0);
+        assert_eq!(x.floor(), 13.0);
+    }
 
     #[test]
     fn a_timed_resize_moves_every_tick_and_reports_the_ticks_left() {
