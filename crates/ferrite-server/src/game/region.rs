@@ -8146,15 +8146,9 @@ impl Player {
                     pitch,
                 } => {
                     if pos.iter().all(|v| v.is_finite() && v.abs() <= 30_000_000.0) {
-                        if dimension == self.dimension {
-                            // The sender may not have heard yet that the player came here.
-                            self.pos = pos;
-                            self.yaw = yaw;
-                            self.pitch = pitch;
-                            self.teleport();
-                        } else {
-                            self.change_dimension(dimension, pos, yaw, pitch);
-                        }
+                        // It may be no other dimension at all: the sender may not have heard
+                        // yet that the player came here.
+                        self.travel(dimension, pos, yaw, pitch, "COMMAND");
                         changed = true;
                     }
                     continue;
