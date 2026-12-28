@@ -1,6 +1,9 @@
 //! Bot-session tests for the block interactions: they drive a real connection through
 //! login/configuration and assert the `block_update` packets a tracking client receives.
 
+#[path = "tag_query_tests.rs"]
+mod tag_query_tests;
+
 use super::World;
 use super::anvil::AnvilChunkSource;
 use super::integration::Bot;

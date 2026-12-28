@@ -1162,6 +1162,12 @@ fn turtle_egg_break_particles(
     broadcast_tracked_chunk(&tracking.lock().unwrap(), world, chunk, &update);
 }
 pub enum Signal {
+    BlockTagQueryComplete {
+        world: super::WorldId,
+        player: Uuid,
+        session: u64,
+        reply: Outbound,
+    },
     /// A `/clone` between dimensions whose source half has run (see `CrossClone`).
     CrossClone(Box<super::commands_world::CrossClone>),
     /// The `move` half of a cross-dimension clone, after the destination was written.

@@ -60,6 +60,7 @@ pub enum ServerboundPlay {
     UseItem(Box<ferrite_protocol::packets::play::ServerboundUseItem>),
     /// Vanilla `ServerboundAttackPacket`: left-click on an entity.
     Attack(ferrite_protocol::packets::play::ServerboundAttack),
+    BlockEntityTagQuery(BlockEntityTagQuery),
     /// Vanilla `ServerboundInteractPacket`: use or attack an entity at a point in its box.
     Interact(ferrite_protocol::packets::play::ServerboundInteract),
     /// Vanilla `ServerboundSetCommandBlockPacket`: a command block editor's changes.
@@ -630,6 +631,9 @@ pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundP
         )),
         1 => Some(ServerboundPlay::Attack(
             ferrite_protocol::packets::play::ServerboundAttack::decode(&mut b)?,
+        )),
+        2 => Some(ServerboundPlay::BlockEntityTagQuery(
+            BlockEntityTagQuery::decode(&mut b)?,
         )),
         26 => Some(ServerboundPlay::Interact(
             ferrite_protocol::packets::play::ServerboundInteract::decode(&mut b)?,

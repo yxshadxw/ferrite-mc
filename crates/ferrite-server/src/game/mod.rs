@@ -55,6 +55,7 @@ mod names;
 mod player_xp;
 pub mod playerdata;
 mod statistics;
+mod tag_query;
 mod text_components;
 pub use brewing::BrewingData;
 pub use campfire::CampfireData;
@@ -3453,6 +3454,14 @@ async fn run(
                       });
                     }
                   },
+                  Signal::BlockTagQueryComplete { world, player, session, reply } => {
+                    if player_worlds.get(&player) == Some(&world)
+                      && permissions.get(&player).copied().unwrap_or(0) >= 2
+                      && let Some((_, _, outbound)) = mailboxes.get(&player).filter(|m| m.0 == session)
+                    {
+                      let _ = outbound.send(reply);
+                    }
+                  },
                   Signal::TreePlaceChunk{world,chunk,blocks,entities}=>{
                     if worlds.owner_world(world, chunk).is_some()
                       && let Some(source) = world_source(&dimensions, &runtime_world_catalog, world)
@@ -3660,6 +3669,7 @@ async fn run(
                               ServerboundPlay::CustomPayload(p) => { p.encode(&mut payload); ferrite_protocol::packets::play::ServerboundCustomPayload::ID }
                               ServerboundPlay::ContainerClick(p) => { p.encode(&mut payload); ferrite_protocol::packets::play::ContainerClick::<ferrite_item::HashedSlot>::ID }
                               ServerboundPlay::SetHeldItem(p) => { p.encode(&mut payload); ferrite_protocol::packets::play::SetHeldItem::ID }
+                              ServerboundPlay::BlockEntityTagQuery(p) => { p.encode(&mut payload); ferrite_protocol::packets::play::BlockEntityTagQuery::ID }
                               ServerboundPlay::Attack(p) => { p.encode(&mut payload); ferrite_protocol::packets::play::ServerboundAttack::ID }
                               _ => -1,
                           };
@@ -4253,6 +4263,26 @@ async fn run(
                           broadcast_game_rule_updates(&online, updated);
                       }
                   }
+                  GameMessage::Input { session, uuid, packet: ServerboundPlay::BlockEntityTagQuery(query) } => {
+                    if permissions.get(&uuid).copied().unwrap_or(0) >= 2
+                      && let Some(&world) = player_worlds.get(&uuid)
+                      && let Some((_, _, outbound)) = mailboxes.get(&uuid).filter(|m| m.0 == session)
+                    {
+                      let pos = ferrite_protocol::types::BlockPos::unpack(query.location);
+                      let chunk = ChunkPos(pos.x.div_euclid(16), pos.z.div_euclid(16));
+                      if worlds.owner_world(world, chunk).is_some()
+                        && let Some(source) = world_source(&dimensions, &runtime_world_catalog, world)
+                      {
+                        let signals = signal_tx.clone();
+                        worlds.schedule_at_world_chunk(world, chunk, move |_region| {
+                          let reply = tag_query::block_entity(Some(&source), &query);
+                          let _ = signals.send(Signal::BlockTagQueryComplete { world, player: uuid, session, reply });
+                        });
+                      } else {
+                        let _ = outbound.send(tag_query::block_entity(None, &query));
+                      }
+                    }
+                  },
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::Punch}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Animate{action:0});}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode)); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
