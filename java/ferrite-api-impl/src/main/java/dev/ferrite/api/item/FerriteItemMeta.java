@@ -38,6 +38,7 @@ import org.bukkit.inventory.ItemFlag;
 import org.bukkit.inventory.ItemRarity;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
+import org.bukkit.inventory.meta.Repairable;
 import org.bukkit.inventory.meta.components.CustomModelDataComponent;
 import org.bukkit.inventory.meta.components.EquippableComponent;
 import org.bukkit.inventory.meta.components.FoodComponent;
@@ -54,7 +55,7 @@ import org.bukkit.persistence.PersistentDataContainer;
  * <p>Tool, equippable, use cooldown, jukebox playable, hide tooltip and other components
  * outside the slice inherit explicit refusals from {@link UnsupportedItemMetaBase}.
  */
-public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Damageable {
+public class FerriteItemMeta extends UnsupportedItemMetaBase implements Damageable, Repairable {
 
     private static final String FIRE_DAMAGE_TAG = "minecraft:is_fire";
     private static final List<String> FIRE_DAMAGE_TYPES = List.of(
@@ -99,8 +100,53 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
     private FerriteToolComponent tool;
     private FerriteEquippableComponent equippable;
     private int version;
+    /**
+     * Item components without a field above, by namespaced id: numbers, strings, arrays, lists and
+     * string-keyed maps, as in the saved form of the item. The typed metas read and write these, and
+     * what no meta knows still survives a trip through a plugin.
+     */
+    private final Map<String, Object> components = new LinkedHashMap<>();
 
     public FerriteItemMeta() {
+    }
+
+    /** A component without a field of its own; {@code null} when absent. Not to be changed. */
+    public Object component(String id) {
+        return components.get(id);
+    }
+
+    /** Sets or, with {@code null}, removes a component without a field of its own. */
+    public void component(String id, Object value) {
+        if (value == null) {
+            components.remove(id);
+        } else {
+            components.put(id, value);
+        }
+    }
+
+    /** The components without a field of their own. */
+    public Map<String, Object> components() {
+        return Collections.unmodifiableMap(components);
+    }
+
+    /** An empty meta of the same type. */
+    protected FerriteItemMeta fresh() {
+        return new FerriteItemMeta();
+    }
+
+    @Override
+    public boolean hasRepairCost() {
+        return components.get("minecraft:repair_cost") instanceof Integer cost && cost != 0;
+    }
+
+    @Override
+    public int getRepairCost() {
+        return components.get("minecraft:repair_cost") instanceof Integer cost ? cost : 0;
+    }
+
+    @Override
+    public void setRepairCost(int cost) {
+        component("minecraft:repair_cost", cost == 0 ? null : cost);
     }
 
     @Override
@@ -1097,8 +1143,15 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
     }
 
     @Override
-    public Damageable clone() {
-        FerriteItemMeta copy = new FerriteItemMeta();
+    public FerriteItemMeta clone() {
+        FerriteItemMeta copy = fresh();
+        copyTo(copy);
+        return copy;
+    }
+
+    /** Makes {@code copy}, an empty meta of any type, hold the same as this one. */
+    final void copyTo(FerriteItemMeta copy) {
+        copy.components.putAll(components);
         copy.displayName = displayName;
         copy.itemName = itemName;
         copy.lore = lore == null ? null : new ArrayList<>(lore);
@@ -1128,7 +1181,6 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
         copy.attributeModifiers.putAll(attributeModifiers);
         copy.enchantments.putAll(enchantments);
         copy.persistentData.copyFrom(persistentData);
-        return copy;
     }
 
     /** Facade helper: no supported metadata or PDC entries are set. */
@@ -1161,6 +1213,7 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
                 && equippable == null
                 && attributeModifiers.isEmpty()
                 && enchantments.isEmpty()
+                && components.isEmpty()
                 && persistentData.isEmpty();
     }
 
@@ -1262,6 +1315,9 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
             }
             result.put("enchants", enchMap);
         }
+        if (!components.isEmpty()) {
+            result.put("components", FerriteItemNbt.encodeTree(components));
+        }
         if (!persistentData.isEmpty()) {
             result.put("persistent-data", persistentData.serialize());
         }
@@ -1272,6 +1328,9 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
         FerriteItemMeta meta = new FerriteItemMeta();
         if (args == null) {
             return meta;
+        }
+        if (args.get("components") instanceof String components) {
+            meta.components.putAll(FerriteItemNbt.decodeTree(components));
         }
         Object name = args.get("display-name");
         if (name != null) {
@@ -1495,6 +1554,7 @@ public final class FerriteItemMeta extends UnsupportedItemMetaBase implements Da
                 && Objects.equals(equippable, other.equippable)
                 && Objects.equals(attributeModifiers, other.attributeModifiers)
                 && Objects.equals(enchantments, other.enchantments)
+                && FerriteItemTree.same(components, other.components)
                 && Objects.equals(persistentData, other.persistentData);
     }
 

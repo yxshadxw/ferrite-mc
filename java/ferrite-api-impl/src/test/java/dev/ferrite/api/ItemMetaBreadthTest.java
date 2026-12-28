@@ -334,8 +334,9 @@ class ItemMetaBreadthTest {
             assertFalse(stack.getItemMeta().hasRarity());
             assertThrows(IllegalStateException.class, () -> stack.getItemMeta().getRarity());
             assertFalse(stack.hasData(gliderType));
-            assertFalse(stack.hasData(rarityType));
-            assertNull(stack.getData(rarityType));
+            // What every such item has counts as its data, but not as given to this one.
+            assertEquals(ItemRarity.COMMON, stack.getData(rarityType));
+            assertFalse(stack.isDataOverridden(rarityType));
 
             for (ItemRarity rarity : ItemRarity.values()) {
                 stack.editMeta(m -> {
@@ -372,15 +373,15 @@ class ItemMetaBreadthTest {
             assertFalse(stack.getItemMeta().isGlider());
             assertFalse(stack.getItemMeta().hasRarity());
             assertFalse(stack.hasData(gliderType));
-            assertFalse(stack.hasData(rarityType));
+            assertFalse(stack.isDataOverridden(rarityType));
             assertNull(FerriteItemNbt.encodeItemBase64(stack));
 
             stack.setData(gliderType);
             stack.setData(rarityType, ItemRarity.EPIC);
             assertTrue(stack.getItemMeta().isGlider());
             assertEquals(ItemRarity.EPIC, stack.getItemMeta().getRarity());
-            stack.unsetData(gliderType);
-            stack.unsetData(rarityType);
+            stack.resetData(gliderType);
+            stack.resetData(rarityType);
             assertFalse(stack.hasItemMeta());
         }
     }
@@ -431,7 +432,8 @@ class ItemMetaBreadthTest {
             assertFalse(stack.getItemMeta().hasUseRemainder());
             assertNull(stack.getItemMeta().getUseRemainder());
             assertFalse(stack.hasData(dmgResType));
-            assertFalse(stack.hasData(remainderType));
+            assertTrue(stack.hasData(remainderType));
+            assertFalse(stack.isDataOverridden(remainderType));
             assertFalse(stack.hasData(repairableType));
 
             ItemStack bowl = new ItemStack(Material.BOWL, 1);
