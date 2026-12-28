@@ -155,7 +155,9 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     @SuppressWarnings("deprecation")
     public double getMaxHealth() {
-        return getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH).getValue();
+        return state.world().hosted()
+                ? state.maxHealth()
+                : getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH).getValue();
     }
 
     @Override
@@ -165,6 +167,8 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
             throw new IllegalArgumentException("maxHealth must be > 0, was " + health);
         }
         getAttribute(org.bukkit.attribute.Attribute.MAX_HEALTH).setBaseValue(health);
+        state.hold("max_health");
+        state.tell("max_health", health);
         if (state.health() > health) {
             state.setHealth(health);
         }
@@ -261,20 +265,32 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         state.setWorld(world);
         state.setPosition(target.getX(), target.getY(), target.getZ(), target.getYaw(), target.getPitch());
         forwardTeleportToHost(
-                world.getName(), target.getX(), target.getY(), target.getZ(), target.getYaw(), target.getPitch());
+                world.getKey().asString(), target.getX(), target.getY(), target.getZ(), target.getYaw(), target.getPitch());
         return true;
     }
 
     @Override
     public void sendMessage(String message) {
+        if (state.world().hosted()) {
+            sendMessage(LegacyComponentSerializer.legacySection().deserialize(message));
+            return;
+        }
         state.messages().add(message);
         runtime.logger().info("[" + state.name() + "] " + message);
-        forwardMessageToHost(message);
     }
 
     @Override
     public void sendMessage(Component message) {
         if (message == null) {
+            return;
+        }
+        if (state.world().hosted()) {
+            com.google.gson.JsonObject request = new com.google.gson.JsonObject();
+            request.addProperty("uuid", getUniqueId().toString());
+            request.addProperty(
+                    "message",
+                    net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson().serialize(message));
+            FerriteEntity.ask("player.message", request);
             return;
         }
         sendMessage(LegacyComponentSerializer.legacySection().serialize(message));
@@ -304,12 +320,13 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public java.util.Locale locale() {
-        return java.util.Locale.US;
+        java.util.Locale locale = net.kyori.adventure.translation.Translator.parseLocale(state.locale());
+        return locale == null ? java.util.Locale.US : locale;
     }
 
     @Override
     public String getLocale() {
-        return "en_us";
+        return state.locale();
     }
 
     /** Stops following the permissions of a player who left. */
@@ -532,11 +549,17 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public void kick(Component message, PlayerKickEvent.Cause cause) {
+        Component said = message == null ? Component.empty() : message;
+        dev.ferrite.api.event.Answer answer = dev.ferrite.api.event.SessionEvents.kick(this, said, cause);
+        if (answer.cancelled()) {
+            return;
+        }
+        message = answer.message("reason", said);
         String legacy = message == null ? "" : LegacyComponentSerializer.legacySection().serialize(message);
         state.kick(legacy);
         state.setOnline(false);
         runtime.logger().info("[" + state.name() + "] kicked: " + legacy);
-        forwardKickToHost(legacy);
+        forwardKickToHost(message == null ? Component.empty() : message);
     }
 
     @Override
@@ -546,7 +569,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public Set<String> getListeningPluginChannels() {
-        return runtime.messenger().getIncomingChannels();
+        return java.util.Set.copyOf(state.channels());
     }
 
     @Override
@@ -1188,16 +1211,17 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         }
     }
 
-    private void forwardKickToHost(String reason) {
-        try {
-            java.util.Map<String, Object> req = new java.util.LinkedHashMap<>();
-            req.put("player_uuid", state.uniqueId().toString());
-            if (reason != null && !reason.isEmpty()) {
-                req.put("reason", reason);
-            }
-            dev.ferrite.host.Bootstrap.playerKick(HOST_GSON.toJson(req));
-        } catch (Throwable ignored) {
-            // Pure-Java unit tests have no native Rust HostBridge attached.
+    private void forwardKickToHost(Component reason) {
+        java.util.Map<String, Object> request = new java.util.LinkedHashMap<>();
+        request.put("uuid", state.uniqueId().toString());
+        request.put("reason", net.kyori.adventure.text.serializer.gson.GsonComponentSerializer.gson().serialize(reason));
+        askHost("player.disconnect", request);
+    }
+
+    /** Has the server do something about this player. In tests there may be no server. */
+    private void askHost(String operation, java.util.Map<String, Object> request) {
+        if (state.world().hosted()) {
+            FerriteEntity.call(operation, HOST_GSON.toJson(request));
         }
     }
 
@@ -1222,6 +1246,13 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
             dev.ferrite.host.Bootstrap.playerVelocitySet(HOST_GSON.toJson(req));
         } catch (Throwable ignored) {
             // Pure-Java unit tests have no native Rust HostBridge attached.
+        }
+    }
+
+    /** Whether the player sees an entity plugins said nothing else about. */
+    void showByDefault(Entity entity, boolean visible) {
+        if (!state.hiddenEntities().contains(entity.getUniqueId())) {
+            forwardVisibilityToHost(entity.getUniqueId(), !visible);
         }
     }
 
@@ -1579,6 +1610,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public boolean addPotionEffect(org.bukkit.potion.PotionEffect effect) {
         Objects.requireNonNull(effect, "effect");
+        state.hold("effects");
         state.potionEffects().put(effect.getType(), effect);
         int flags = 0;
         if (effect.isAmbient()) {
@@ -1618,6 +1650,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void removePotionEffect(org.bukkit.potion.PotionEffectType type) {
         if (type != null) {
+            state.hold("effects");
             state.potionEffects().remove(type);
             forwardPotionEffectToHost(type, true, 0, 0, 0);
         }
@@ -1635,6 +1668,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         }
         java.util.List<org.bukkit.potion.PotionEffectType> types =
                 new java.util.ArrayList<>(state.potionEffects().keySet());
+        state.hold("effects");
         state.potionEffects().clear();
         for (org.bukkit.potion.PotionEffectType type : types) {
             forwardPotionEffectToHost(type, true, 0, 0, 0);
@@ -1736,7 +1770,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public java.net.InetSocketAddress getAddress() {
-        return java.net.InetSocketAddress.createUnresolved("127.0.0.1", 0);
+        return state.address();
     }
 
     @Override
@@ -1769,6 +1803,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setSprinting(boolean sprinting) {
         state.setSprinting(sprinting);
+        state.tell("sprinting", sprinting);
     }
 
     @Override
@@ -1830,6 +1865,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setSaturation(float value) {
         state.setSaturation(value);
+        state.tell("saturation", value);
     }
 
     @Override
@@ -1840,6 +1876,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setExhaustion(float value) {
         state.setExhaustion(value);
+        state.tell("exhaustion", value);
     }
 
     @Override
@@ -1850,6 +1887,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setFireTicks(int ticks) {
         state.setFireTicks(ticks);
+        state.tell("fire", ticks);
     }
 
     @Override
@@ -1860,6 +1898,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setRemainingAir(int ticks) {
         state.setRemainingAir(ticks);
+        state.tell("air", ticks);
     }
 
     @Override
@@ -2098,7 +2137,8 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public Location getRespawnLocation() {
-        return respawnLocation == null ? null : respawnLocation.clone();
+        Location at = state.world().hosted() ? state.respawn() : respawnLocation;
+        return at == null ? null : at.clone();
     }
 
     @Override
@@ -2109,6 +2149,22 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setRespawnLocation(Location location) {
         this.respawnLocation = location == null ? null : location.clone();
+        if (state.world().hosted()) {
+            state.setRespawn(respawnLocation);
+            com.google.gson.JsonObject change = new com.google.gson.JsonObject();
+            com.google.gson.JsonObject spawn = new com.google.gson.JsonObject();
+            if (location != null) {
+                FerriteWorld in = location.getWorld() == null ? state.world() : (FerriteWorld) location.getWorld();
+                spawn.addProperty("world", in.getKey().asString());
+                com.google.gson.JsonArray at = new com.google.gson.JsonArray();
+                at.add(location.getBlockX());
+                at.add(location.getBlockY());
+                at.add(location.getBlockZ());
+                spawn.add("at", at);
+            }
+            change.add("spawn", spawn);
+            state.tell(change);
+        }
     }
 
     @Override
@@ -2445,6 +2501,9 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public boolean isOnGround() {
+        if (state.world().hosted()) {
+            return state.onGround();
+        }
         if (isFlying()) {
             return false;
         }
@@ -2511,6 +2570,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setGliding(boolean gliding) {
         state.setGliding(gliding);
+        state.tell("gliding", gliding);
     }
 
     @Override
@@ -2545,7 +2605,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public boolean isSleeping() {
-        return false;
+        return state.bed() != null;
     }
 
     @Override
@@ -2731,6 +2791,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void setFallDistance(float distance) {
         state.setFallDistance(Math.max(0.0f, distance));
+        state.tell("fall", Math.max(0.0f, distance));
     }
 
     @Override
@@ -2769,6 +2830,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public void resetFlyingTicks() {
         state.setFallDistance(0.0f);
+        state.tell("fall", 0.0f);
     }
 
     @Override
@@ -2821,6 +2883,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
             throw new IllegalArgumentException("freezeTicks must be >= 0, was " + ticks);
         }
         state.setFreezeTicks(ticks);
+        state.tell("freeze", ticks);
     }
 
     @Override
@@ -2942,6 +3005,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
             throw new IllegalArgumentException("absorption must be >= 0, was " + amount);
         }
         state.setAbsorptionAmount(amount);
+        state.tell("absorption", amount);
     }
 
     @Override
@@ -3713,6 +3777,9 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public boolean isBlocking() {
+        if (state.world().hosted()) {
+            return state.blocking();
+        }
         return hasActiveItem() && getActiveItem().getType() == org.bukkit.Material.SHIELD;
     }
 
@@ -3783,6 +3850,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public void updateCommands() {
+        askHost("player.update_commands", java.util.Map.of("uuid", state.uniqueId().toString()));
     }
 
     @Override
@@ -3835,7 +3903,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public java.net.InetSocketAddress getVirtualHost() {
-        return getAddress();
+        return state.virtualHost();
     }
 
     @Override
@@ -4594,6 +4662,22 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         return java.util.List.of(sight.get(sight.size() - 2), sight.get(sight.size() - 1));
     }
 
+    /** Whether the crosshair can rest on an entity. */
+    private static boolean pickable(Entity entity) {
+        return switch (entity) {
+            case Player player -> player.getGameMode() != GameMode.SPECTATOR;
+            case org.bukkit.entity.Fireball ball -> true;
+            case org.bukkit.entity.Item item -> false;
+            case org.bukkit.entity.ExperienceOrb orb -> false;
+            case org.bukkit.entity.Projectile projectile -> false;
+            case org.bukkit.entity.AreaEffectCloud cloud -> false;
+            case org.bukkit.entity.Display display -> false;
+            case org.bukkit.entity.Marker marker -> false;
+            case org.bukkit.entity.LightningStrike lightning -> false;
+            default -> true;
+        };
+    }
+
     @Override
     public org.bukkit.util.RayTraceResult rayTraceEntities(int maxDistance, boolean ignoreBlocks) {
         if (maxDistance <= 0) {
@@ -4613,7 +4697,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         double closestDist = limit;
         org.bukkit.util.Vector closestHit = null;
         for (Entity candidate : state.world().getEntities()) {
-            if (equals(candidate)) {
+            if (equals(candidate) || !pickable(candidate)) {
                 continue;
             }
             org.bukkit.util.BoundingBox box;
@@ -5122,15 +5206,12 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     }
 
     @Override
+    @SuppressWarnings("unchecked")
     public <T extends org.bukkit.entity.Projectile> T launchProjectile(
             Class<? extends T> projectile,
             org.bukkit.util.Vector velocity,
             java.util.function.Consumer<? super T> function) {
-        T spawned = launchProjectile(projectile, velocity);
-        if (function != null && spawned != null) {
-            function.accept(spawned);
-        }
-        return spawned;
+        return (T) EntityMethods.launch(this, getEyeLocation(), new Object[] {projectile, velocity, function});
     }
 
     @Override
@@ -5162,47 +5243,74 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         return null;
     }
 
+    /** The entities who ride with this player: on them ({@code riders}) or under them. */
+    private java.util.List<org.bukkit.entity.Entity> riding(String side) {
+        if (!state.world().hosted()) {
+            return side.equals("riders") ? passengers : vehicle == null ? java.util.List.of() : java.util.List.of(vehicle);
+        }
+        com.google.gson.JsonObject request = new com.google.gson.JsonObject();
+        request.addProperty("uuid", getUniqueId().toString());
+        java.util.List<org.bukkit.entity.Entity> found = new java.util.ArrayList<>();
+        for (var id : FerriteEntity.ask("entity.riding", request).getAsJsonObject().getAsJsonArray(side)) {
+            org.bukkit.entity.Entity one = state.world().runtime().server().getEntity(UUID.fromString(id.getAsString()));
+            if (one != null) {
+                found.add(one);
+            }
+        }
+        return found;
+    }
+
     @Override
     @SuppressWarnings("deprecation")
     public org.bukkit.entity.Entity getPassenger() {
-        return passengers.isEmpty() ? null : passengers.get(0);
+        java.util.List<org.bukkit.entity.Entity> riders = riding("riders");
+        return riders.isEmpty() ? null : riders.get(0);
     }
 
     @Override
     @SuppressWarnings("deprecation")
     public boolean setPassenger(org.bukkit.entity.Entity passenger) {
-        passengers.clear();
-        return passenger != null && passengers.add(passenger);
+        eject();
+        return passenger != null && addPassenger(passenger);
     }
 
     @Override
     public java.util.List<org.bukkit.entity.Entity> getPassengers() {
-        return java.util.List.copyOf(passengers);
+        return java.util.List.copyOf(riding("riders"));
     }
 
     @Override
     public boolean addPassenger(org.bukkit.entity.Entity passenger) {
         Objects.requireNonNull(passenger, "passenger");
-        return !passengers.contains(passenger) && passengers.add(passenger);
+        if (!state.world().hosted()) {
+            return !passengers.contains(passenger) && passengers.add(passenger);
+        }
+        com.google.gson.JsonObject request = new com.google.gson.JsonObject();
+        request.addProperty("uuid", getUniqueId().toString());
+        request.addProperty("rider", passenger.getUniqueId().toString());
+        return FerriteEntity.ask("entity.mount", request).getAsJsonObject().get("done").getAsBoolean();
     }
 
     @Override
     public boolean removePassenger(org.bukkit.entity.Entity passenger) {
-        return passengers.remove(passenger);
+        Objects.requireNonNull(passenger, "passenger");
+        return state.world().hosted()
+                ? riding("riders").contains(passenger) && EntityMethods.dismount(passenger)
+                : passengers.remove(passenger);
     }
 
     @Override
     public boolean isEmpty() {
-        return passengers.isEmpty();
+        return riding("riders").isEmpty();
     }
 
     @Override
     public boolean eject() {
-        if (passengers.isEmpty()) {
-            return false;
+        boolean any = false;
+        for (org.bukkit.entity.Entity rider : java.util.List.copyOf(riding("riders"))) {
+            any |= removePassenger(rider);
         }
-        passengers.clear();
-        return true;
+        return any;
     }
 
     @Override
@@ -5212,21 +5320,23 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public boolean isInsideVehicle() {
-        return vehicle != null;
+        return getVehicle() != null;
     }
 
     @Override
     public boolean leaveVehicle() {
-        if (vehicle == null) {
-            return false;
+        if (state.world().hosted()) {
+            return EntityMethods.dismount(this);
         }
+        boolean left = vehicle != null;
         vehicle = null;
-        return true;
+        return left;
     }
 
     @Override
     public org.bukkit.entity.Entity getVehicle() {
-        return vehicle;
+        java.util.List<org.bukkit.entity.Entity> under = riding("vehicle");
+        return under.isEmpty() ? null : under.get(0);
     }
 
     @Override

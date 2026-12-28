@@ -17,7 +17,7 @@ use crate::config::PluginHostConfig;
 use crate::error::{HostError, Result};
 
 /// Event names supported by the host contract. `HostEvents.java` is the same list.
-pub const EVENTS: [&str; 40] = [
+pub const EVENTS: [&str; 74] = [
     "player_join",
     "player_quit",
     "block_break",
@@ -43,7 +43,7 @@ pub const EVENTS: [&str; 40] = [
     "resource_pack_status",
     "inventory_drag",
     "mob_spawn",
-    "fire_spread",
+    "block_ignite",
     "entity_change_block",
     "player_teleport",
     "player_drop_item",
@@ -58,6 +58,40 @@ pub const EVENTS: [&str; 40] = [
     "player_bed_enter",
     "player_bed_leave",
     "server_loaded",
+    "entity_toggle_glide",
+    "player_toggle_flight",
+    "player_item_consume",
+    "player_interact_entity",
+    "player_item_damage",
+    "player_item_break",
+    "block_drop_item",
+    "player_bucket",
+    "block_damage",
+    "player_animation",
+    "block_spread",
+    "block_grow",
+    "block_form",
+    "block_fade",
+    "leaves_decay",
+    "block_burn",
+    "block_from_to",
+    "piston_extend",
+    "piston_retract",
+    "structure_grow",
+    "block_dispense",
+    "item_spawn",
+    "projectile_launch",
+    "entity_spawn",
+    "projectile_hit",
+    "entity_pickup_item",
+    "entity_target",
+    "potion_splash",
+    "player_changed_world",
+    "player_login",
+    "player_commands",
+    "tab_complete",
+    "player_channels",
+    "player_kick",
 ];
 
 /// Whether `name` is one of the v1 events.
@@ -156,7 +190,7 @@ pub struct CommandOutcome {
 }
 
 /// Result of firing one event.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventOutcome {
     /// Whether a listener cancelled the event.
     pub cancelled: bool,
@@ -166,6 +200,8 @@ pub struct EventOutcome {
     pub dropped_exp: Option<i32>,
     /// Optional `PlayerRespawnEvent#setRespawnLocation` override.
     pub respawn_pos: Option<[f64; 3]>,
+    /// Everything listeners changed, by the names the event uses.
+    pub changes: serde_json::Map<String, Value>,
 }
 
 /// Request of `scheduler.schedule`.
@@ -387,6 +423,7 @@ pub(crate) fn parse_event_result(response: &str) -> Result<EventOutcome> {
         keep_inventory,
         dropped_exp,
         respawn_pos,
+        changes: mutations.cloned().unwrap_or_default(),
     })
 }
 

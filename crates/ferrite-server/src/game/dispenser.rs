@@ -450,6 +450,25 @@ impl Shot<'_> {
         one
     }
 
+    /// What happens in place of the dispense because plugins want it otherwise.
+    fn offered(&mut self, plugins: Option<&super::plugin_blocks::BlockGuard>) -> Option<Action> {
+        let one = self.stack().copy_with_count(1);
+        let answer = plugins?.dispenses(self.pos, &one);
+        // A plugin may have changed what is inside.
+        self.data = load(self.source, self.pos);
+        if self.stack().item != one.item {
+            return Some(Action::Nothing);
+        }
+        match answer {
+            None => Some(Action::Nothing),
+            Some(None) => None,
+            Some(Some(other)) => {
+                self.take();
+                Some(drop_of(self.pos, self.offset, other))
+            }
+        }
+    }
+
     fn eject(&mut self) -> Action {
         let stack = self.take();
         drop_of(self.pos, self.offset, stack)
@@ -484,6 +503,7 @@ pub fn dispense(
     kind: Kind,
     peaceful: bool,
     rng: &mut Rng,
+    plugins: Option<&super::plugin_blocks::BlockGuard>,
 ) -> Action {
     let Some(offset) = facing(source, pos) else {
         return Action::Nothing;
@@ -524,7 +544,10 @@ pub fn dispense(
         // A container in front takes the item or the dropper keeps it.
         let mut one = [shot.stack().copy_with_count(1)];
         return match super::hopper::give(source, entities, pos, offset, &mut one, rng) {
-            None => shot.eject(),
+            None => match shot.offered(plugins) {
+                Some(instead) => instead,
+                None => shot.eject(),
+            },
             Some(moved) => {
                 if moved {
                     shot.take();
@@ -532,6 +555,9 @@ pub fn dispense(
                 Action::Nothing
             }
         };
+    }
+    if let Some(instead) = shot.offered(plugins) {
+        return instead;
     }
     let name = shot
         .stack()
@@ -1304,6 +1330,7 @@ impl Dispensers {
         ticking: &super::chunk_level::TickingChunks,
         peaceful: bool,
         rng: &mut Rng,
+        plugins: Option<&super::plugin_blocks::BlockGuard>,
     ) -> Fired {
         let mut fired = Fired::default();
         let mut positions: Vec<[i32; 3]> = self.known.keys().copied().collect();
@@ -1337,7 +1364,7 @@ impl Dispensers {
             }
             if fires {
                 self.due.remove(&pos);
-                let action = dispense(source, entities, pos, kind, peaceful, rng);
+                let action = dispense(source, entities, pos, kind, peaceful, rng, plugins);
                 if matches!(action, Action::Crafted { .. }) {
                     self.crafting.insert(pos, CRAFTING_TICKS);
                     next = with(next, "crafting", true);
@@ -1453,7 +1480,7 @@ mod tests {
 
     fn fire(source: &AnvilChunkSource, pos: [i32; 3], kind: Kind) -> Action {
         let entities = ferrite_entity::EntityStore::default();
-        dispense(source, &entities, pos, kind, false, &mut Rng::new(7))
+        dispense(source, &entities, pos, kind, false, &mut Rng::new(7), None)
     }
 
     /// What a dispenser at [`AT`] facing [`FRONT`] does with one `name`.
@@ -1540,7 +1567,7 @@ mod tests {
         let mut tick = |dispensers: &mut Dispensers, ticking| {
             let world = super::super::fluid::RegionFluidWorld::new(&source, &held, &tracking);
             let fired = dispensers.tick_in(
-                &source, &entities, &redstone, &world, ticking, false, &mut rng,
+                &source, &entities, &redstone, &world, ticking, false, &mut rng, None,
             );
             for (pos, state) in fired.states {
                 set(&source, pos, u32::from(state));
@@ -1779,6 +1806,7 @@ mod tests {
             Kind::Dispenser,
             true,
             &mut Rng::new(1),
+            None,
         );
         assert_eq!(action, Action::Many(Vec::new()));
         assert_eq!(first(&source).count, 1);
@@ -1864,7 +1892,8 @@ mod tests {
                 AT,
                 Kind::Dispenser,
                 true,
-                &mut Rng::new(1)
+                &mut Rng::new(1),
+                None
             ),
             Action::Equip { .. }
         ));

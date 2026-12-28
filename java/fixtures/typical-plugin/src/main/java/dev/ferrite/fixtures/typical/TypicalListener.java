@@ -116,10 +116,10 @@ public final class TypicalListener implements Listener {
                 + ":damage=" + inHand.getDurability()
                 + ":pdc=" + inHand.getPersistentDataContainer().get(key, PersistentDataType.INTEGER));
 
-        // Mutating item read from inventory must not mutate the inventory copy.
-        inHand.editMeta(m -> m.setDisplayName("MutatedRead"));
-        plugin.record("inventory:copy-isolated="
-                + "Inventory Blade".equals(inventory.getItemInMainHand().getItemMeta().getDisplayName()));
+        // The stack a plugin reads is the one in the inventory.
+        inHand.editMeta(m -> m.setDisplayName("ChangedInHand"));
+        plugin.record("inventory:same-stack="
+                + "ChangedInHand".equals(inventory.getItemInMainHand().getItemMeta().getDisplayName()));
 
         ItemStack gems = new ItemStack(Material.EMERALD, 5);
         gems.editPersistentDataContainer(pdc -> pdc.set(key, PersistentDataType.INTEGER, 9));

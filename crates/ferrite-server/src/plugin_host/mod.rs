@@ -2,6 +2,7 @@
 
 mod composite;
 mod dynamic;
+mod entities;
 mod hooks;
 mod interpreted;
 mod ops;
@@ -10,6 +11,7 @@ mod state;
 
 pub use composite::CompositeHooks;
 pub use dynamic::DynamicPluginHooks;
+pub(crate) use entities::{item_json, item_of, read_nbt, write_nbt};
 pub use hooks::HostHooks;
 pub use interpreted::interpreted_from_plan;
 pub use profiler::{PluginProfiler, ProfiledHooks};

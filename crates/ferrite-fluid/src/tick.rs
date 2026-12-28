@@ -457,8 +457,10 @@ impl FluidTicks {
                 let stone = *STONE.get_or_init(|| {
                     u32::from(ferrite_data::blocks::default_state("stone").unwrap())
                 });
-                world.set_block(down.0, down.1, down.2, stone);
-                self.changed(world, down, FluidKind::Empty);
+                if let Some(stone) = world.forms(down, stone) {
+                    world.set_block(down.0, down.1, down.2, stone);
+                    self.changed(world, down, FluidKind::Empty);
+                }
             }
             return;
         }
@@ -477,6 +479,9 @@ impl FluidTicks {
         if below_next.kind != FluidKind::Empty
             && self.can_enter(world, pos, down, current.kind, below_next.source)
         {
+            if !world.flows(pos, down) {
+                return;
+            }
             self.put(world, down, below_next);
             spread_down = true;
         }
@@ -556,7 +561,9 @@ impl FluidTicks {
             }
         }
         for i in 0..choice_len {
-            self.put(world, choices[i], spreads[i]);
+            if world.flows(pos, choices[i]) {
+                self.put(world, choices[i], spreads[i]);
+            }
         }
     }
     fn lava_reaction(
@@ -592,8 +599,10 @@ impl FluidTicks {
                 None
             };
             if let Some(result) = result {
-                w.set_block(pos.0, pos.1, pos.2, result);
-                self.changed(w, pos, FluidKind::Empty);
+                if let Some(result) = w.forms(pos, result) {
+                    w.set_block(pos.0, pos.1, pos.2, result);
+                    self.changed(w, pos, FluidKind::Empty);
+                }
                 return true;
             }
         }

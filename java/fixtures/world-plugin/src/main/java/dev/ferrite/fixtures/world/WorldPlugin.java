@@ -6,6 +6,7 @@ import java.util.TreeMap;
 import org.bukkit.Bukkit;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.event.Event;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
@@ -26,6 +27,23 @@ public final class WorldPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         new BlockChecks(this).register();
+        new EntityChecks(this).register();
+        new PlayerChecks(this).register();
+        new EventChecks(this).register();
+        new CombatChecks(this).register();
+        new NatureChecks(this).register();
+        new MotionChecks(this).register();
+        new SessionChecks(this).register();
+        check("shortcut", () -> {});
+    }
+
+    /** Says that a listener heard of an event. */
+    void heard(Event event, Object... details) {
+        StringBuilder line = new StringBuilder("heard ").append(event.getEventName());
+        for (Object detail : details) {
+            line.append(' ').append(detail);
+        }
+        getLogger().info(line.append('.').toString());
     }
 
     void check(String name, Check check) {

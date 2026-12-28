@@ -177,7 +177,7 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     public void syncEventMaskToHost() {
         try {
             dev.ferrite.host.Bootstrap.eventMaskSync(FerriteEvents.wanted().toLongArray());
-        } catch (Throwable ignored) {
+        } catch (UnsatisfiedLinkError ignored) {
             // Tests run without a server.
         }
     }

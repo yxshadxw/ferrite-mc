@@ -239,7 +239,7 @@ async fn shipped_ferrite_server_runs_typical_and_nms_fixtures_end_to_end() {
     );
     await_log_line(
         &typical_log,
-        "inventory:copy-isolated=true",
+        "inventory:same-stack=true",
         Duration::from_secs(15),
         &logs,
     );

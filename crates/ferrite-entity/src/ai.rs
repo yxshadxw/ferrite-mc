@@ -12,6 +12,7 @@
 //! explosions are a region concern.
 
 use crate::EntityKey;
+use crate::guard::Blame;
 use crate::mob::{self, MobKind};
 use crate::path;
 use crate::physics::{self, BlockGetter};
@@ -1674,6 +1675,7 @@ pub fn tick_full_with_scratch(
         if in_lava && !kind.is_fire_immune() {
             mob::ignite(store, key, 300);
             if !fire_res {
+                store.blame(Blame::of("LAVA"));
                 mob::hurt_with(store, key, 4.0, None, false);
                 if mob::state(store, key).is_none_or(|s| s.is_dead()) {
                     continue;
@@ -1947,6 +1949,7 @@ pub fn tick_full_with_scratch(
         if matches!(kind, MobKind::Blaze | MobKind::SnowGolem)
             && crate::enderman::in_water_or_rain(store, key, blocks, *raining)
         {
+            store.blame(Blame::of("DROWNING"));
             mob::hurt(store, key, crate::enderman::WATER_DAMAGE, None);
         }
         if kind == MobKind::SnowGolem {
@@ -1969,6 +1972,7 @@ pub fn tick_full_with_scratch(
             }
             // `isSensitiveToWater`: one point of drowning damage a tick in water or rain, and
             // nine hurts in ten teleport it away.
+            store.blame(Blame::of("DROWNING"));
             if crate::enderman::in_water_or_rain(store, key, blocks, *raining)
                 && matches!(
                     mob::hurt(store, key, crate::enderman::WATER_DAMAGE, None),
@@ -5640,6 +5644,7 @@ pub fn tick_full_with_scratch(
             vel.y *= 0.75;
             vel.z *= 0.8;
             if vel.x.hypot(vel.z) > 0.003 {
+                store.blame(Blame::of("CONTACT"));
                 mob::hurt_with(store, key, 1.0, None, false);
             }
         } else if in_powder_snow {
@@ -5928,6 +5933,8 @@ fn tick_sulfur_contact(
                 continue;
             }
             // Fire contact damage bypasses armor in vanilla (`DamageTypeTags.BYPASSES_ARMOR`).
+            let by = store.data(key).map(|data| data.uuid);
+            store.blame(Blame::by("CONTACT", by));
             mob::hurt_with(store, victim, contact, None, true);
         }
     }
@@ -6540,6 +6547,7 @@ fn tick_vex_life(store: &mut EntityStore, key: EntityKey) {
         state.spell_hold = state.spell_hold.saturating_sub(1);
         if state.spell_hold == 0 {
             state.spell_hold = 20;
+            store.blame(Blame::of("CUSTOM"));
             mob::hurt(store, key, 1.0, None);
         }
     }
@@ -7210,6 +7218,7 @@ fn tick_water_animal_air(store: &mut EntityStore, key: EntityKey, in_water: bool
     state.air = state.air.min(WATER_ANIMAL_MAX_AIR) - 1;
     if state.air <= -20 {
         state.air = 0;
+        store.blame(Blame::of("DROWNING"));
         mob::hurt_with(store, key, 2.0, None, true);
     }
 }
@@ -7270,6 +7279,7 @@ fn tick_land_mob_drowning(
         state.air = 0;
         // The bubbles of a drowning mob.
         events.push(MobEvent::Status { key, status: 67 });
+        store.blame(Blame::of("DROWNING"));
         mob::hurt_with(store, key, 2.0, None, true);
         return mob::state(store, key).is_none_or(|s| s.is_dead());
     }
@@ -7352,26 +7362,31 @@ fn tick_block_hazards(
             "minecraft:fire" if !fire_immune => {
                 mob::ignite(store, key, 160);
                 if !fire_res {
+                    store.blame(Blame::of("FIRE"));
                     mob::hurt_with(store, key, 1.0, None, false);
                 }
             }
             "minecraft:soul_fire" if !fire_immune => {
                 mob::ignite(store, key, 160);
                 if !fire_res {
+                    store.blame(Blame::of("FIRE"));
                     mob::hurt_with(store, key, 2.0, None, false);
                 }
             }
             "minecraft:cactus" => {
+                store.blame(Blame::of("CONTACT"));
                 mob::hurt_with(store, key, 1.0, None, false);
             }
             "minecraft:campfire"
                 if !fire_immune && !fire_res && props.contains(&("lit", "true")) =>
             {
+                store.blame(Blame::of("FIRE"));
                 mob::hurt_with(store, key, 1.0, None, false);
             }
             "minecraft:soul_campfire"
                 if !fire_immune && !fire_res && props.contains(&("lit", "true")) =>
             {
+                store.blame(Blame::of("FIRE"));
                 mob::hurt_with(store, key, 2.0, None, false);
             }
             "minecraft:wither_rose"
@@ -7422,6 +7437,7 @@ fn tick_block_hazards(
             } else {
                 1.0
             };
+            store.blame(Blame::of("FREEZE"));
             mob::hurt_with(store, key, dmg, None, true);
         }
     } else if let Some(state) = mob::state_mut(store, key)
@@ -7443,6 +7459,7 @@ fn tick_block_hazards(
         if let Some(state_id) = blocks.block_state(bx, eye_y, bz) {
             let props = ferrite_data::block_props::get(state_id);
             if props.blocks_motion && props.full_collision && props.can_occlude {
+                store.blame(Blame::of("SUFFOCATION"));
                 mob::hurt_with(store, key, 1.0, None, true);
             }
         }
@@ -7458,6 +7475,7 @@ fn tick_block_hazards(
             .and_then(ferrite_data::blocks::state)
             .is_some_and(|(name, _)| name == "minecraft:magma_block")
     {
+        store.blame(Blame::of("HOT_FLOOR"));
         mob::hurt_with(store, key, 1.0, None, false);
     }
     mob::state(store, key).is_none_or(|s| s.is_dead())

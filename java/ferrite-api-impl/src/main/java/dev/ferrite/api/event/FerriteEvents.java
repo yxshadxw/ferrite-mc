@@ -31,6 +31,10 @@ public final class FerriteEvents {
         ServerEvents.register();
         PlayerEvents.register();
         BlockEvents.register();
+        EntityEvents.register();
+        MotionEvents.register();
+        MenuEvents.register();
+        WorldEvents.register();
     }
 
     private FerriteEvents() {}

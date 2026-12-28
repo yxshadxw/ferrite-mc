@@ -13,30 +13,33 @@ import java.util.UUID;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
 
-/** Reads and writes the plain values item components are kept as. */
-final class FerriteItemTree {
+/**
+ * Reads and writes saved data as plain values: maps, lists, numbers, texts and arrays. Items,
+ * entities and block entities all use it.
+ */
+public final class FerriteItemTree {
 
     private FerriteItemTree() {}
 
     /** The entries of a map value, or an empty map. */
     @SuppressWarnings("unchecked")
-    static Map<String, Object> map(Object value) {
+    public static Map<String, Object> map(Object value) {
         return value instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();
     }
 
-    static List<?> list(Object value) {
+    public static List<?> list(Object value) {
         return value instanceof List<?> list ? list : List.of();
     }
 
-    static int integer(Object value, int otherwise) {
+    public static int integer(Object value, int otherwise) {
         return value instanceof Number number ? number.intValue() : otherwise;
     }
 
-    static boolean flag(Object value, boolean otherwise) {
+    public static boolean flag(Object value, boolean otherwise) {
         return value instanceof Number number ? number.intValue() != 0 : otherwise;
     }
 
-    static String string(Object value) {
+    public static String string(Object value) {
         return value instanceof String text ? text : null;
     }
 
@@ -56,23 +59,23 @@ final class FerriteItemTree {
         return value instanceof Map<?, ?> map && map.containsKey("raw") ? map.get("raw") : value;
     }
 
-    static Object fromText(Component component) {
+    public static Object fromText(Component component) {
         return fromJson(GsonComponentSerializer.gson().serializeToTree(component));
     }
 
-    static Component toText(Object tree) {
+    public static Component toText(Object tree) {
         return tree == null
                 ? Component.empty()
                 : GsonComponentSerializer.gson().deserializeFromTree(toJson(tree));
     }
 
-    static int[] fromUuid(UUID id) {
+    public static int[] fromUuid(UUID id) {
         long most = id.getMostSignificantBits();
         long least = id.getLeastSignificantBits();
         return new int[] {(int) (most >> 32), (int) most, (int) (least >> 32), (int) least};
     }
 
-    static UUID toUuid(Object value) {
+    public static UUID toUuid(Object value) {
         if (!(value instanceof int[] parts) || parts.length != 4) {
             return null;
         }
@@ -81,7 +84,7 @@ final class FerriteItemTree {
                 (long) parts[2] << 32 | parts[3] & 0xffffffffL);
     }
 
-    static Object fromJson(JsonElement json) {
+    public static Object fromJson(JsonElement json) {
         if (json instanceof JsonObject object) {
             Map<String, Object> map = new LinkedHashMap<>();
             object.entrySet().forEach(entry -> map.put(entry.getKey(), fromJson(entry.getValue())));
@@ -103,7 +106,7 @@ final class FerriteItemTree {
         return primitive.getAsString();
     }
 
-    static JsonElement toJson(Object tree) {
+    public static JsonElement toJson(Object tree) {
         return switch (tree) {
             case Map<?, ?> map -> {
                 JsonObject object = new JsonObject();
@@ -130,7 +133,7 @@ final class FerriteItemTree {
     }
 
     /** Equality that looks into arrays, which component values may contain. */
-    static boolean same(Object one, Object other) {
+    public static boolean same(Object one, Object other) {
         if (one instanceof Map<?, ?> left && other instanceof Map<?, ?> right) {
             return left.size() == right.size()
                     && left.entrySet().stream()

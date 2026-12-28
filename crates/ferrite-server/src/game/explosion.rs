@@ -325,31 +325,15 @@ pub fn damage(
     (((impact * impact + impact) / 2.0 * 7.0 * radius) + 1.0) as f32
 }
 
-/// Applies explosion damage to a mob as `DamageKind::Explosion`: the plugin damage event fires
-/// first (a cancel or a zero result drops the hit, a changed amount replaces it), and armour is
-/// bypassed. Returns `None` when nothing was applied (cancelled, not a mob, or already dead).
+/// Applies explosion damage to a mob. Returns `None` when nothing was
+/// applied (refused by a plugin, not a mob, or already dead).
 pub(super) fn hurt_mob(
     store: &mut ferrite_entity::EntityStore,
     key: ferrite_entity::EntityKey,
     damage: f32,
-    hooks: Option<(
-        &dyn crate::game::plugin_types::ServerHooks,
-        super::PluginEventPolicy,
-    )>,
 ) -> Option<ferrite_entity::mob::Hurt> {
-    use super::region::{damage_cause, plugin_damage};
-    use super::survival::DamageKind;
-    let kind = DamageKind::Explosion;
-    let mob = ferrite_entity::mob::state(store, key)?;
-    let name = mob.kind.name();
-    let uuid = store.data(key)?.uuid;
-    let damage = match hooks {
-        Some((plugins, policy)) => plugin_damage(Some(plugins), policy, damage, |plugins| {
-            plugins.entity_damaged(uuid, name, damage_cause(kind), f64::from(damage))
-        })?,
-        None => damage,
-    };
-    ferrite_entity::mob::hurt_with(store, key, damage, None, kind.bypasses_armor())
+    let bypass = super::survival::DamageKind::Explosion.bypasses_armor();
+    ferrite_entity::mob::hurt_with(store, key, damage, None, bypass)
 }
 
 /// Vanilla `Explosion` entity push: `(1 - distanceSqr / radius²) * getSeenPercent()` along the
@@ -614,7 +598,7 @@ pub(super) mod tests {
         let mut store = ferrite_entity::EntityStore::default();
         let key = armored_cow(&mut store);
         let before = health(&store, key);
-        hurt_mob(&mut store, key, 6.0, None).expect("the hit lands");
+        hurt_mob(&mut store, key, 6.0).expect("the hit lands");
         // Vanilla 26.3 `#minecraft:bypasses_armor` does not include explosions:
         // armor 20, toughness 0, damage 6 -> effective armor 20 - 6/2 = 17 -> 6 * (1 - 17/25) = 1.92.
         let dealt = before - health(&store, key);

@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use crate::game::plugin_types::{
-    BlockBreak, BlockInteract, BlockPosition, CommandSender, EntityTask, Error, InteractAction,
-    ItemSnapshot, PlayerDeath, PlayerDeathOutcome, PlayerLocation, PlayerMove, PlayerSnapshot,
-    PluginCommand, PluginCommandResult, RegionTask, ServerHooks, WorldSnapshot,
+    BlockBreak, BlockInteract, BlockPosition, CommandSender, EntityTask, Error, EventAnswer,
+    InteractAction, ItemSnapshot, PlayerDeath, PlayerDeathOutcome, PlayerLocation, PlayerMove,
+    PlayerSnapshot, PluginCommand, PluginCommandResult, RegionTask, ServerHooks, WorldSnapshot,
 };
 
 /// Dispatches `ServerHooks` calls across an ordered list of layers (for example: zero-overhead
@@ -36,6 +36,29 @@ impl CompositeHooks {
 }
 
 impl ServerHooks for CompositeHooks {
+    fn listens(&self, event: &str) -> bool {
+        self.layers.iter().any(|layer| layer.listens(event))
+    }
+
+    fn ask(&self, event: &'static str, data: serde_json::Value) -> Result<EventAnswer, Error> {
+        let mut answer = EventAnswer::default();
+        for layer in self.layers.iter().filter(|layer| layer.listens(event)) {
+            let next = layer.ask(event, data.clone())?;
+            answer.cancelled |= next.cancelled;
+            answer.changes.extend(next.changes);
+            if answer.cancelled {
+                break;
+            }
+        }
+        Ok(answer)
+    }
+
+    fn tell(&self, event: &'static str, data: serde_json::Value) {
+        for layer in self.layers.iter().filter(|layer| layer.listens(event)) {
+            layer.tell(event, data.clone());
+        }
+    }
+
     fn player_joined(&self, id: uuid::Uuid, name: &str) -> Result<(), Error> {
         for layer in &self.layers {
             layer.player_joined(id, name)?;

@@ -16,6 +16,12 @@ pub(crate) mod fx;
 pub mod level_dat;
 mod offload;
 mod op_feed;
+pub(crate) mod player_view;
+mod plugin_blocks;
+mod plugin_combat;
+mod plugin_entities;
+pub mod plugin_events;
+mod plugin_sessions;
 pub mod plugin_types;
 pub mod plugin_world;
 mod recipe_packets;
@@ -142,6 +148,7 @@ pub mod special_items;
 pub use map::primary_store as primary_map_store;
 /// Registers the primary world directory every world's saved maps live under.
 pub use map::set_server_root as set_map_server_root;
+pub(crate) use plugin_sessions::decide_login;
 mod portal;
 mod vault;
 pub use dimension::{
@@ -1334,7 +1341,9 @@ mod tests {
                 other => panic!("expected one disconnect, got {other:?}"),
             }
         };
-        assert_eq!(kick(Some(r#"{"text":"Go ","extra":["away"]}"#)), "Go away");
+        let away = r#"{"text":"Go ","extra":["away"]}"#;
+        let rich = ferrite_protocol::types::PlainText::rich(away).0;
+        assert_eq!(kick(Some(away)), rich);
         assert_eq!(kick(None), "Kicked by an operator");
     }
 
@@ -3162,6 +3171,9 @@ async fn run(
             std::collections::BTreeSet<String>,
         )>,
     );
+    let (admission_tx, mut admission_rx) = mpsc::unbounded_channel();
+    let mut admissions = plugin_sessions::Admissions::default();
+    let mut weather_told = None;
     let (preload_tx, mut preload_rx) =
         mpsc::unbounded_channel::<(Uuid, u64, GameMessage, PreloadedJoinData)>();
     let mut preloaded_joins: fx::FxMap<(Uuid, u64), PreloadedJoinData> = fx::FxMap::default();
@@ -3419,6 +3431,24 @@ async fn run(
                       worlds.schedule_at_chunk(dimension,chunk,move |r|r.apply_fluid_place(&source,&tracking,&signals,(x,y,z),expected,state));
                     }
                   },
+                  Signal::ModeKept { player, mode } => {
+                      let name = {
+                          let mut state = command_state.lock().unwrap_or_else(|e| e.into_inner());
+                          let changed = if mode == 3 {
+                              state.more.spectators.insert(player)
+                          } else {
+                              state.more.spectators.remove(&player)
+                          };
+                          if changed {
+                              state.more.waypoints_rev = state.more.waypoints_rev.wrapping_add(1);
+                          }
+                          ["SURVIVAL", "CREATIVE", "ADVENTURE", "SPECTATOR"][mode.clamp(0, 3) as usize]
+                      };
+                      if let Some(provider) = &settings.state_provider {
+                          provider.update_player_game_mode(player, name);
+                      }
+                      worlds.schedule_global(move |g| g.set_mode(player, mode));
+                  }
                   Signal::RedstoneChange{dimension,positions}=>{
                     for (pos,origin) in positions {
                       let chunk=ChunkPos(pos[0].div_euclid(16),pos[2].div_euclid(16));
@@ -3512,6 +3542,7 @@ async fn run(
                   },
                   Signal::ChangeDimension{player}=>{
                     let dimension=player.dimension;let world=player.world_id;let chunk=player.chunk;let id=player.uuid;
+                    player.show_again();
                     let (arrived_pos, arrived_yaw, arrived_pitch) = (player.pos, player.yaw, player.pitch);
                     let online_before = online.get(&id).map(|p| (p.dimension, p.pos));
                     worlds.add_chunk_world(world,chunk);worlds.schedule_at_world_chunk(world,chunk,move |r|{r.players.insert(id,*player);});
@@ -3520,7 +3551,12 @@ async fn run(
                         online.dimension=dimension;
                         online_spatial_rev = online_spatial_rev.wrapping_add(1);
                     }
-                    player_worlds.insert(id, world);
+                    let from = player_worlds.insert(id, world);
+                    if let (Some(from), Some(plugins)) = (from.filter(|from| *from != world), &settings.plugins)
+                        && plugins.listens("player_changed_world")
+                    {
+                        plugins.tell("player_changed_world", serde_json::json!({"player_uuid": id.to_string(), "from": region::plugin_world_name(from)}));
+                    }
                     if let Some(provider) = &settings.state_provider {
                         provider.update_player_location(id, Some(dimension.key()), arrived_pos, arrived_yaw, arrived_pitch);
                     }
@@ -3589,8 +3625,9 @@ async fn run(
                     {
                         tracing::warn!(%error, "player quit event failed");
                     }
+                    let message = (settings.plugins.as_deref()).and_then(|plugins| plugin_sessions::left(plugins, uuid, &name));
 
-                    worlds.schedule_global(move |g|g.leave(uuid));if let Some(join)=pending.remove(&uuid){let _=event_tx.send(join);}}
+                    worlds.schedule_global(move |g|g.leave_saying(uuid, message));if let Some(join)=pending.remove(&uuid){let _=event_tx.send(join);}}
                  }},
                  Some((uuid, inv)) = inv_sync_rx.recv() => {
                      if let Some(&world) = player_worlds.get(&uuid)
@@ -3676,6 +3713,13 @@ async fn run(
                          });
                      }
                  },
+                 Some((uuid, session, joined, admission)) = admission_rx.recv() => {
+                     in_flight_preloads.remove(&(uuid, session));
+                     if !aborted_preloads.remove(&(uuid, session)) {
+                         admissions.insert((uuid, session), admission);
+                         let _ = event_tx.send(joined);
+                     }
+                 },
                  Some((pre_uuid, pre_session, pre_event, pre_data)) = preload_rx.recv() => {
                      in_flight_preloads.remove(&(pre_uuid, pre_session));
                      if !aborted_preloads.remove(&(pre_uuid, pre_session)) {
@@ -3734,24 +3778,30 @@ async fn run(
                      if let Some(GameMessage::Joined { outbound: displaced, .. }) = pending.insert(uuid, GameMessage::Joined { session, uuid, name, properties, address, dimension_type, biome, view_distance, online_mode, secure_chat, chat_type, chat_visibility, max_players, outbound }) { let _ = displaced.send(Outbound::Disconnect("You logged in from another location".into())); }
                      continue;
                    }
-                   // Vanilla checks bans before the whitelist (`PlayerList.canPlayerLogin`).
-                   if let Some(ban) = admin.as_ref().and_then(|lists| lists.bans.player_ban(uuid)) {
-                     // `multiplayer.disconnect.banned.reason`.
-                     let _ = outbound.send(Outbound::Disconnect(format!("You are banned from this server!\nReason: {}", ban.reason)));
-                     continue;
-                   }
-                   if let Some(ip) = address && let Some(ban) = admin.as_ref().and_then(|lists| lists.bans.ip_ban(&ip.to_string())) {
-                     // `multiplayer.disconnect.banned_ip.reason`.
-                     let _ = outbound.send(Outbound::Disconnect(format!("Your IP address is banned from this server!\nReason: {}", ban.reason)));
-                     continue;
-                   }
-                   if command_state.lock().unwrap_or_else(|e| e.into_inner()).whitelist && let Some(lists) = &admin && !lists.whitelist.contains(uuid) && lists.ops.level_of(uuid).is_none() {
-                     let _ = outbound.send(Outbound::Disconnect("You are not white-listed on this server!".into()));
-                     continue;
-                   }
-                   if mailboxes.len() + pending.len() >= usize::try_from(max_players).unwrap_or(0) {
-                     let _ = outbound.send(Outbound::Disconnect("The server is full!".into()));
-                     continue;
+                   let whitelist = command_state.lock().unwrap_or_else(|e| e.into_inner()).whitelist;
+                   let full = || mailboxes.len() + pending.len() >= usize::try_from(max_players).unwrap_or(0);
+                   let barred = plugin_sessions::barred(admin.as_deref(), whitelist, full, uuid, address);
+                   let refused = match admissions.get(&(uuid, session)) {
+                       Some(admission) => admission.still_refused(barred),
+                       None => match settings.plugins.clone().filter(|plugins| plugins.listens("player_login")) {
+                           Some(plugins) => {
+                               in_flight_preloads.insert((uuid, session));
+                               let admission = plugin_sessions::admit(plugins, uuid, name.clone(), address, properties.clone(), barred);
+                               let deferred = GameMessage::Joined { session, uuid, name, properties, address, dimension_type, biome, view_distance, online_mode, secure_chat, chat_type, chat_visibility, max_players, outbound };
+                               let admission_tx = admission_tx.clone();
+                               tokio::spawn(async move {
+                                   let _ = admission_tx.send((uuid, session, deferred, admission.await));
+                               });
+                               continue;
+                           }
+                           None => barred.map(|(_, reason)| reason),
+                       },
+                   };
+                   if let Some(reason) = refused {
+                       admissions.remove(&(uuid, session));
+                       preloaded_joins.remove(&(uuid, session));
+                       let _ = outbound.send(Outbound::Disconnect(reason));
+                       continue;
                    }
                    let permission = settings
                      .permission(uuid)
@@ -3797,6 +3847,7 @@ async fn run(
                    } else {
                        (None, None)
                    };
+                   let properties = admissions.remove(&(uuid, session)).and_then(|admission| admission.properties).unwrap_or(properties);
                    // A player who logged out inside a runtime world rejoins there while that world is
                    // loaded; otherwise they fall back to the dimension they were saved in.
                    let saved_runtime = saved.as_ref().and_then(|s| s.world).and_then(|id| runtime_world_catalog.get(id));
@@ -3894,7 +3945,10 @@ async fn run(
                    }
                    push_pkt(&mut join_batch_pre, game::packet(&region::abilities_for_mode(start_mode)));
                    let _ = outbound.send(Outbound::Batch(join_batch_pre));
-                   if let Some(cmd_packet) = cached_commands.get(&permission) {
+                   let chosen_commands = plugin_sessions::choose_commands(settings.plugins.as_ref());
+                   if chosen_commands {
+                       // The plugins get to know the player first.
+                   } else if let Some(cmd_packet) = cached_commands.get(&permission) {
                        let _ = outbound.send(cmd_packet.clone());
                    } else if let Some(registry) = &parser_registry {
                        let (actions, _) = mpsc::unbounded_channel();
@@ -4011,8 +4065,14 @@ async fn run(
                        }
                    }
                    if let Some(plugins) = &settings.plugins && let Err(error) = plugins.player_joined(uuid, &name) { tracing::warn!(%error, "player join event failed"); }
+                   let join_message = (settings.plugins.as_deref()).and_then(|plugins| plugin_sessions::joined(plugins, uuid, &name, address, &properties));
+                   if chosen_commands && let Some(registry) = &parser_registry {
+                       let (actions, _) = mpsc::unbounded_channel();
+                       let viewer = commands::Source { permission, origin: start_pos, yaw: start_yaw, pitch: start_pitch, uuid: Some(uuid), name: Some(name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: start_dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: None };
+                       plugin_sessions::send_commands(settings.plugins.as_ref(), &command_tree, &viewer, registry, &outbound);
+                   }
 
-                   let mode = start_mode; let look = look_shared; worlds.schedule_global(move |g|{let mut player = GlobalPlayer::new(uuid,entity,name,properties,outbound,secure_chat,chat_type,chat_visibility); player.pos = start_pos; player.game_mode = mode; player.dimension = start_dimension; player.world_id = start_world; player.look = look; g.join(player)});tracing::info!(%uuid,"player joined");
+                   let mode = start_mode; let look = look_shared; worlds.schedule_global(move |g|{let mut player = GlobalPlayer::new(uuid,entity,name,properties,outbound,secure_chat,chat_type,chat_visibility); player.pos = start_pos; player.game_mode = mode; player.dimension = start_dimension; player.world_id = start_world; player.look = look; player.join_message = join_message; g.join(player)});tracing::info!(%uuid,"player joined");
                   },
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::Chat(chat)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) && chat.message.chars().count()<=256 {
                       let mut chat = chat;
@@ -4029,7 +4089,12 @@ async fn run(
                           }
                       }
 
-                      if deliver { worlds.schedule_global(move |g|g.chat(uuid,&chat)); }
+                      if deliver {
+                          let mut text = chat.message.clone();
+                          let spoken = plugin_events::chat(settings.plugins.as_deref(), settings.plugin_event_errors, uuid, &mut text);
+                          if text != chat.message { chat.message = text; chat.signature = None; }
+                          if let Some(spoken) = spoken { worlds.schedule_global(move |g|g.chat_as(uuid,&chat,spoken)); }
+                      }
                   }},
                   // Vanilla `ServerPlaceRecipe`: only recipes in the player's recipe book can be placed.
                   GameMessage::Input{uuid,packet:ServerboundPlay::PlaceRecipe(ref place),..} if !command_state.lock().unwrap_or_else(|e| e.into_inner()).more.recipes.get(&uuid).is_some_and(|owned| recipe_packets::display_is_unlocked(owned, place.display_id.0)) => {}
@@ -4052,14 +4117,17 @@ async fn run(
                       worlds.schedule_global(move |g|g.apply_chat_update(uuid,&last_seen));
                       let _ = event_tx.send(GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommand(ServerboundChatCommand{command})});
                   }},
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommand(command)}=>{let command = command.command; if let Some((_, mailbox, outbound)) = mailboxes.get(&uuid).filter(|m| m.0 == session) {
-                      let message = format!("/{}", command.trim_start_matches('/'));
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommand(command)}=>{let mut command = command.command; if let Some((_, mailbox, outbound)) = mailboxes.get(&uuid).filter(|m| m.0 == session) {
+                      let mut message = format!("/{}", command.trim_start_matches('/'));
                       if let (Some(plugins), Some(name)) = (&settings.plugins, names.get(&uuid)) {
                           match plugins.player_command(uuid, name, &message) {
                               Ok(true) => {}
                               Ok(false) => continue,
                               Err(error) => tracing::warn!(%error, "command preprocess event failed"),
                           }
+                          let written = message.clone();
+                          if !plugin_events::command(Some(plugins.as_ref()), settings.plugin_event_errors, uuid, &mut message) { continue; }
+                          if message != written { command = message.trim_start_matches('/').to_owned(); }
                       }
                       if permissions.get(&uuid).copied().unwrap_or(0) >= 2
                           && game_rules
@@ -4150,6 +4218,8 @@ async fn run(
                           command_tree: &command_tree,
                           parser_registry: &parser_registry,
                           state_provider: settings.state_provider.as_ref(),
+                          plugins: settings.plugins.as_ref(),
+                          plugin_event_errors: settings.plugin_event_errors,
                       };
                       let (nobody, _) = OutboundSender::channel(1);
                       while let Ok(action) = received.try_recv() {
@@ -4181,7 +4251,7 @@ async fn run(
                                       provider.update_player_game_mode(target, mode_name);
                                   }
                                   if let Some((_, target_mailbox, _)) = mailboxes.get(&target) {
-                                      target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode));
+                                      target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "PLUGIN"));
                                   }
                                   worlds.schedule_global(move |g| g.set_mode(target, mode));
                               }
@@ -4325,7 +4395,7 @@ async fn run(
                   },
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::Punch}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Animate{action:0});}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode)); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "GAMEMODE_SWITCHER")); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ChunkBatchReceived(rate)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) && rate.is_finite() {
                       if let Some(op) = online.get(&uuid) {
                           let world = player_worlds.get(&uuid).copied().unwrap_or(WorldId::Vanilla(Dimension::Overworld));
@@ -4342,7 +4412,7 @@ async fn run(
                       }
                   }},
                   GameMessage::Input{session,uuid,packet}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Input(packet));}},
-                  GameMessage::Left{session,uuid}=>{if in_flight_preloads.contains(&(uuid, session)) { aborted_preloads.insert((uuid, session)); continue; } preloaded_joins.remove(&(uuid, session)); if matches!(pending.get(&uuid), Some(GameMessage::Joined { session: id, .. }) if *id == session) { pending.remove(&uuid); }
+                  GameMessage::Left{session,uuid}=>{if in_flight_preloads.contains(&(uuid, session)) { aborted_preloads.insert((uuid, session)); admissions.remove(&(uuid, session)); continue; } preloaded_joins.remove(&(uuid, session)); admissions.remove(&(uuid, session)); if matches!(pending.get(&uuid), Some(GameMessage::Joined { session: id, .. }) if *id == session) { pending.remove(&uuid); }
                     // The region forgets the rides after saving the player; with no region to ask, do it now.
                     if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Leave);} else { ride::forget(uuid); }},
                   GameMessage::CreateRuntimeWorld{name,dimension,spawn,seed,complete}=>{
@@ -4511,6 +4581,8 @@ async fn run(
                           command_tree: &command_tree,
                           parser_registry: &parser_registry,
                           state_provider: settings.state_provider.as_ref(),
+                          plugins: settings.plugins.as_ref(),
+                          plugin_event_errors: settings.plugin_event_errors,
                       };
                       let (nobody, _) = OutboundSender::channel(1);
                       while let Ok(action) = received.try_recv() {
@@ -4623,7 +4695,7 @@ async fn run(
                                       provider.update_player_game_mode(target, mode_name);
                                   }
                                   if let Some((_, target_mailbox, _)) = mailboxes.get(&target) {
-                                      target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode));
+                                      target_mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "COMMAND"));
                                   }
                                   worlds.schedule_global(move |g| g.set_mode(target, mode));
                               }
@@ -4673,6 +4745,10 @@ async fn run(
                      let _head = CoordinatorTimer::new(3);
                      let advance_time = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("advance_time").unwrap_or(true);
                      let advance_weather = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("advance_weather").unwrap_or(true);
+                     match settings.plugins.as_deref().filter(|plugins| plugins.listens("weather_changing")) {
+                         Some(plugins) => plugin_sessions::weather(Some(plugins), settings.plugin_event_errors, &command_state, &mut weather_told),
+                         None => weather_told = None,
+                     }
                      let function_ticks;
                      let (tick_control, due, idle, weather_events, time_pkt) = {
                          let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5176,12 +5252,7 @@ async fn run(
                                 let (actions, _) = mpsc::unbounded_channel();
                                 let permission = *permissions.get(&player).unwrap_or(&0);
                                 let source_for = commands::Source { permission, origin: op.pos, yaw: op.yaw, pitch: op.pitch, uuid: Some(player), name: Some(op.name.clone()), anchor: ferrite_command::EntityAnchor::Feet, dimension: op.dimension, world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: None };
-                                if let Ok(tree) = command_tree.serialize_commands(&source_for, registry) {
-                                    let mut packet = Vec::new();
-                                    VarInt(16).encode(&mut packet);
-                                    packet.extend(tree.body);
-                                    let _ = op.outbound.send(Outbound::Packet(packet.into()));
-                                }
+                                plugin_sessions::send_commands(settings.plugins.as_ref(), &command_tree, &source_for, registry, &op.outbound);
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::SpawnEntity { world, owner, center, kind, block, velocity, uuid }) => {
@@ -5217,7 +5288,19 @@ async fn run(
                                 worlds.schedule_at_world_chunk(target, chunk, move |r| { r.plugin_spawn_snapshot(&snbt, uuid, pos, yaw); });
                             }
                         }
-                         Some(crate::game::plugin_types::PlayerCommand::EntityOp { .. }) => {}
+                         Some(crate::game::plugin_types::PlayerCommand::EntityOp { uuid, dimension, pos, op }) => {
+                            let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
+                            if worlds.owner(dimension, chunk).is_some() {
+                                worlds.schedule_at_chunk(dimension, chunk, move |region| { region.plugin_entity_op(uuid, &op); });
+                            }
+                        }
+                         Some(crate::game::plugin_types::PlayerCommand::Summon { dimension, entity, pos, nbt, uuid }) => {
+                            let hard = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty == 3;
+                            if !summon_entity_in_difficulty(&worlds, WorldId::Vanilla(dimension), entity, pos, nbt, Some(uuid), hard) {
+                                let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone();
+                                entities.lock().unwrap_or_else(|e| e.into_inner()).forget(uuid);
+                            }
+                        }
                          Some(crate::game::plugin_types::PlayerCommand::DropItem { world, center, item, amount, natural, uuid }) => {
                             let target = plugin_types::world_of(world);
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
@@ -5229,7 +5312,7 @@ async fn run(
                             let target = plugin_types::world_of(world);
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
                             if worlds.owner_world(target, chunk).is_some() {
-                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks, None)));
+                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks, None, None)));
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::RideChanged { vehicle }) => {
@@ -5549,7 +5632,7 @@ fn route_plugin_command(
                 mailbox
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_back(Command::SetMode(mode));
+                    .push_back(Command::SetMode(mode, "PLUGIN"));
             }
         }
         PlayerCommand::Abilities {
@@ -5617,6 +5700,12 @@ fn route_plugin_command(
                     .lock()
                     .unwrap()
                     .push_back(Command::PluginPacket(packet));
+            }
+        }
+        PlayerCommand::Change { player, change } => {
+            if let Some((_, mailbox, _)) = mailboxes.get(&player) {
+                let mut mailbox = mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                mailbox.push_back(Command::PluginChange(change));
             }
         }
         PlayerCommand::Survival {
@@ -5958,6 +6047,7 @@ fn route_plugin_command(
         | PlayerCommand::UpdateCommands { .. }
         | PlayerCommand::Chat { .. }
         | PlayerCommand::EntityOp { .. }
+        | PlayerCommand::Summon { .. }
         | PlayerCommand::DropItem { .. }
         | PlayerCommand::SpawnEntity { .. }
         | PlayerCommand::SetBlock { .. }
@@ -6013,7 +6103,10 @@ fn plugin_title_packets(
 }
 /// Paper falls back to `multiplayer.disconnect.kicked` when a plugin kicks without a reason.
 fn plugin_kick_reason(component_json: Option<&str>) -> String {
-    component_json.map_or_else(|| "Kicked by an operator".to_owned(), json_text)
+    component_json.map_or_else(
+        || "Kicked by an operator".to_owned(),
+        |json| ferrite_protocol::types::PlainText::rich(json).0,
+    )
 }
 /// Bukkit's `SoundCategory` declares the same constants in the same order as vanilla's
 /// `SoundSource`, so the ordinal is the protocol id.
@@ -6366,6 +6459,8 @@ struct CommandRuntime<'a> {
     command_tree: &'a Arc<ferrite_command::CommandDispatcher<commands::Source>>,
     parser_registry: &'a Option<ferrite_command::ParserRegistry>,
     state_provider: Option<&'a Arc<crate::plugin_host::WorldStateProvider>>,
+    plugins: Option<&'a Arc<dyn plugin_types::ServerHooks>>,
+    plugin_event_errors: PluginEventPolicy,
 }
 
 fn flush_admin(admin: &AdminLists) {
@@ -6758,12 +6853,13 @@ impl CommandRuntime<'_> {
                     silent: false,
                     editor: None,
                 };
-                if let Ok(tree) = self.command_tree.serialize_commands(&source_for, registry) {
-                    let mut packet = Vec::with_capacity(tree.body.len() + 2);
-                    VarInt(16).encode(&mut packet);
-                    packet.extend(tree.body);
-                    let _ = op.outbound.send(Outbound::Packet(packet.into()));
-                }
+                plugin_sessions::send_commands(
+                    self.plugins,
+                    self.command_tree,
+                    &source_for,
+                    registry,
+                    &op.outbound,
+                );
             }
         }
     }
@@ -7359,8 +7455,17 @@ impl CommandRuntime<'_> {
                 self.sync_player_permission(player, level);
                 false
             }
-            Action::Disconnect { player, reason } => {
-                if let Some(online) = self.online.get(&player) {
+            Action::Disconnect {
+                player,
+                reason,
+                cause,
+            } => {
+                let hooks = self.plugins.map(AsRef::as_ref);
+                let policy = self.plugin_event_errors;
+                if let Some(online) = self.online.get(&player)
+                    && let Some(reason) =
+                        plugin_sessions::kicked(hooks, policy, player, reason, cause)
+                {
                     let _ = online.outbound.send(Outbound::Disconnect(reason));
                 }
                 false

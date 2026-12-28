@@ -1,13 +1,13 @@
 //! Operations of the plugin API that need no request type of their own.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
-use ferrite_nbt::{Compound, Tag};
 use ferrite_plugin_host::StateError;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use super::entities::{self, read_nbt, write_nbt};
 use super::state::WorldStateProvider;
 use crate::game::Dimension;
+use crate::game::plugin_types::{PlayerCommand, PluginPacket};
 
 type Answer = Result<Value, StateError>;
 
@@ -18,7 +18,27 @@ pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> 
         "block.light" => light(provider, request),
         "block.entity_get" => block_entity(provider, request),
         "block.entity_set" => set_block_entity(provider, request),
-        _ => Err(StateError::unsupported(op)),
+        "login.decided" => {
+            let login = Uuid::parse_str(text(request, "login")?)
+                .map_err(|_| StateError::invalid("'login' is not a UUID".to_owned()))?;
+            Ok(json!(crate::game::decide_login(login, request.clone())))
+        }
+        "player.update_commands" => {
+            let player = entities::uuid(request)?;
+            provider.send(PlayerCommand::UpdateCommands { player })?;
+            Ok(Value::Null)
+        }
+        "player.suggestions" => suggest(provider, request),
+        "player.disconnect" => {
+            let player = entities::uuid(request)?;
+            let component_json = Some(text(request, "reason")?.to_owned());
+            provider.send(PlayerCommand::Kick {
+                player,
+                component_json,
+            })?;
+            Ok(Value::Null)
+        }
+        _ => entities::call(provider, op, request),
     }
 }
 
@@ -43,6 +63,24 @@ fn position(request: &Value) -> Result<[i32; 3], StateError> {
         whole(request, "y")?,
         whole(request, "z")?,
     ])
+}
+
+/// Answers what a player asked while typing a command.
+fn suggest(provider: &WorldStateProvider, request: &Value) -> Answer {
+    let one = |entry: &Value| {
+        let text = |name: &str| Some(entry.get(name)?.as_str()?.to_owned());
+        Some((text("text")?, text("tooltip")))
+    };
+    let texts = request.get("suggestions").and_then(Value::as_array);
+    let packet = PluginPacket::Suggestions {
+        id: whole(request, "id")?,
+        start: whole(request, "start")?,
+        length: whole(request, "length")?,
+        texts: texts.map_or_else(Vec::new, |texts| texts.iter().filter_map(one).collect()),
+    };
+    let player = entities::uuid(request)?;
+    provider.send(PlayerCommand::Packet { player, packet })?;
+    Ok(Value::Null)
 }
 
 /// The dimensions of the game and of the data packs.
@@ -109,23 +147,4 @@ fn set_block_entity(provider: &WorldStateProvider, request: &Value) -> Answer {
     let data = read_nbt(text(request, "nbt")?)?;
     provider.queue_block_entity(text(request, "world")?, position(request)?, data)?;
     Ok(json!({"queued": true}))
-}
-
-pub(super) fn write_nbt(data: Compound) -> Result<String, StateError> {
-    ferrite_nbt::binary::write_named("", &Tag::Compound(data))
-        .map(|bytes| BASE64.encode(bytes))
-        .map_err(|error| StateError::invalid(format!("cannot write the data: {error}")))
-}
-
-pub(super) fn read_nbt(encoded: &str) -> Result<Compound, StateError> {
-    let bytes = BASE64
-        .decode(encoded)
-        .map_err(|error| StateError::invalid(format!("not base64: {error}")))?;
-    match ferrite_nbt::binary::read_named(&bytes) {
-        Ok((_, Tag::Compound(data))) => Ok(data),
-        Ok(_) => Err(StateError::invalid("the data is not a compound")),
-        Err(error) => Err(StateError::invalid(format!(
-            "cannot read the data: {error}"
-        ))),
-    }
 }

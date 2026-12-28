@@ -6,6 +6,7 @@
 //! arrow against the region's blocks and entities and reports player hits, which the region
 //! applies because players are not in the entity store.
 
+use crate::guard::{Meets, Question};
 use crate::id::EntityKey;
 use crate::metadata::thrown;
 use crate::mob;
@@ -729,6 +730,11 @@ pub fn tick_thrown(
         physics::move_entity(store, key, vel, blocks);
         let pos = store.pos(key).unwrap_or_default();
         let block = store.bbox(key).map(|bbox| collision_block(pos, vel, bbox));
+        let cell = [
+            pos.x.floor() as i32,
+            pos.y.floor() as i32,
+            pos.z.floor() as i32,
+        ];
         let land = |store: &mut EntityStore,
                     landings: &mut Vec<Landing>,
                     hit: HitTarget,
@@ -790,16 +796,31 @@ pub fn tick_thrown(
             .chain(hit_other)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, what)| what);
+        let allows = |what: Meets| {
+            store.allows(Question::Strikes {
+                projectile: key,
+                what,
+            })
+        };
+        let hit = hit.filter(|hit| match *hit {
+            HitTarget::Player(uuid) => allows(Meets::Player(uuid)),
+            HitTarget::Mob(target) | HitTarget::Thing(target) => allows(Meets::Entity(target)),
+            HitTarget::Block { .. } => true,
+        });
         if hit.is_none()
             && store.flags(key).is_some_and(|flags| {
                 flags.has(Flags::HORIZONTAL_COLLISION) || flags.has(Flags::VERTICAL_COLLISION)
             })
+            && {
+                let (at, face) = match block_on_path(blocks, from, from + vel) {
+                    Some(wall) => (wall.block, Some(wall.face)),
+                    None => (block.unwrap_or(cell), None),
+                };
+                // The edge of the loaded world stops it too, but is no block.
+                blocks.block_state(at[0], at[1], at[2]).is_none() || allows(Meets::Block(at, face))
+            }
         {
-            let adjacent = [
-                pos.x.floor() as i32,
-                pos.y.floor() as i32,
-                pos.z.floor() as i32,
-            ];
+            let adjacent = cell;
             land(store, &mut landings, HitTarget::Block { adjacent }, block);
             continue;
         }
@@ -816,6 +837,11 @@ pub fn tick_thrown(
             if kind == Kind::Snowball
                 && mob::state(store, target).is_some_and(|s| s.kind == mob::MobKind::Blaze)
             {
+                store.blame(crate::guard::Blame {
+                    cause: "PROJECTILE",
+                    by: state.owner,
+                    direct: Some(data_uuid),
+                });
                 mob::hurt(store, target, 3.0, Some(pos));
             }
             if matches!(
@@ -874,6 +900,7 @@ pub fn wind_burst(store: &mut EntityStore, center: Vec3) -> Vec<PlayerHit> {
         if let Some(flags) = store.flags_mut(key) {
             flags.set(Flags::NEEDS_SYNC, true);
         }
+        store.blame(crate::guard::Blame::of("PROJECTILE"));
         mob::hurt(store, key, WIND_CHARGE_DAMAGE, Some(center));
     }
     Vec::new()
@@ -1011,7 +1038,7 @@ fn collision_block(pos: Vec3, vel: Vec3, bbox: AABB) -> [i32; 3] {
 }
 
 /// Where the segment `from..to` first meets a block (`Level.clip` with the collision shapes).
-fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<([i32; 3], Vec3)> {
+fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<BlockOnPath> {
     let path = to - from;
     let hit = ferrite_math::raycast_shapes(from, path, path.length(), |at| {
         physics::shape(blocks.block_state(at.x, at.y, at.z))
@@ -1019,7 +1046,17 @@ fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<([i3
             .map(|b| AABB::new(b[0], b[1], b[2], b[3], b[4], b[5]))
             .collect::<Vec<_>>()
     })?;
-    Some(([hit.pos.x, hit.pos.y, hit.pos.z], hit.location))
+    Some(BlockOnPath {
+        block: [hit.pos.x, hit.pos.y, hit.pos.z],
+        face: hit.face,
+        at: hit.location,
+    })
+}
+
+struct BlockOnPath {
+    block: [i32; 3],
+    face: ferrite_math::Direction,
+    at: Vec3,
 }
 
 /// What an arrow met on its path.
@@ -1231,7 +1268,7 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         let from = store.pos(key).unwrap_or_default();
         let to = from + vel;
         let wall = block_on_path(blocks, from, to);
-        let end = wall.map_or(to, |(_, at)| at);
+        let end = wall.as_ref().map_or(to, |wall| wall.at);
         // `ProjectileUtil.computeMargin`: targets grow while the arrow flies.
         let margin = ((f64::from(arrow.age) - 2.0) / 20.0).clamp(0.0, 0.3);
         let struck = |target: AABB| {
@@ -1281,7 +1318,26 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             .filter(|&other| !owner_grace || store.data(other).is_none_or(|data| !is_vehicle(data)))
             .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Thing(other))));
         let struck = player.chain(part).chain(mobs).chain(things).min_by(nearest);
-        if let (None, Some((block, at))) = (&struck, wall) {
+        let allows = |what: Meets| {
+            store.allows(Question::Strikes {
+                projectile: key,
+                what,
+            })
+        };
+        let struck = struck.filter(|(_, struck)| {
+            allows(match struck {
+                Struck::Player(uuid) => Meets::Player(*uuid),
+                Struck::Mob(target, _) | Struck::Thing(target) => Meets::Entity(*target),
+            })
+        });
+        let wall = wall.filter(|wall| {
+            let [x, y, z] = wall.block;
+            struck.is_some()
+                || blocks.block_state(x, y, z).is_none()
+                || allows(Meets::Block(wall.block, Some(wall.face)))
+        });
+        let end = wall.as_ref().map_or(to, |wall| wall.at);
+        if let (None, Some(BlockOnPath { block, at, .. })) = (&struck, wall) {
             // `AbstractArrow.onHitBlock` backs out of the block a little.
             let pos = Vec3::new(
                 at.x - signum(vel.x) * 0.05,
@@ -1396,6 +1452,11 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             let hurt = if wither_armored {
                 Some(mob::Hurt::Immune)
             } else {
+                store.blame(crate::guard::Blame {
+                    cause: "PROJECTILE",
+                    by: arrow.owner,
+                    direct: store.data(key).map(|data| data.uuid),
+                });
                 mob::hurt(store, target, damage, None)
             };
             if hurt.is_some_and(|h| !matches!(h, mob::Hurt::Immune)) {

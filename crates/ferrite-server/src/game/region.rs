@@ -9,6 +9,7 @@ use super::{
     valid_move,
 };
 use crate::game::plugin_types::InteractAction;
+use ferrite_entity::guard::Blame;
 use ferrite_entity::{
     BlockGetter, EntityRecord, EntityStore, Flags, Rng, ai, arrow, bobber, chunk_of, combat,
     effect::{ActiveEffects, Effect, EffectEvent, MobEffectInstance},
@@ -252,7 +253,8 @@ pub enum Command {
     },
     Input(ServerboundPlay),
     Leave,
-    SetMode(i32),
+    /// The game mode, and what changed it as plugins call it.
+    SetMode(i32, &'static str),
     SetPermission(u8),
     /// `Player.Spigot#respawn`: respawn the player if they are dead.
     /// `/spawnpoint` changes the player's respawn position.
@@ -284,6 +286,8 @@ pub enum Command {
     },
     /// A packet a plugin sends to this player.
     PluginPacket(crate::game::plugin_types::PluginPacket),
+    /// What a plugin changed of the state of this player.
+    PluginChange(serde_json::Value),
     /// A plugin's direct change to a survival number.
     PluginSurvival {
         stat: crate::game::plugin_types::SurvivalStat,
@@ -1260,6 +1264,11 @@ pub enum Signal {
         origin: [i32; 3],
         target: [i32; 3],
     },
+    /// A plugin kept the player in the game mode they were in.
+    ModeKept {
+        player: Uuid,
+        mode: i32,
+    },
     /// Redstone blocks on the other side of a region boundary need a re-evaluation.
     RedstoneChange {
         dimension: super::Dimension,
@@ -1359,8 +1368,9 @@ pub enum Signal {
         entities: Vec<([i32; 3], ferrite_nbt::Compound)>,
     },
 }
-/// A queued explosion: center, power, fire, block damage, player credit.
-type PendingExplosion = ([f64; 3], f32, bool, bool, Option<Uuid>);
+/// A queued explosion: center, power, fire, block damage, player credit,
+/// and the entity that blows up.
+type PendingExplosion = ([f64; 3], f32, bool, bool, Option<Uuid>, Option<Uuid>);
 
 /// What a region tick needs from the world loop.
 #[derive(Clone)]
@@ -1427,19 +1437,22 @@ fn spawn_allowed(
         Arc<dyn crate::game::plugin_types::ServerHooks>,
         PluginEventPolicy,
     )>,
-    record: &ferrite_entity::EntityRecord,
-    dimension: super::Dimension,
+    record: &mut ferrite_entity::EntityRecord,
+    world: super::WorldId,
+    reason: &'static str,
 ) -> bool {
-    hooks.as_ref().is_none_or(|(hooks, _)| {
-        hooks
-            .mob_spawn_allowed(
-                dimension.key(),
-                record.pos.x.floor() as i32,
-                record.pos.y.floor() as i32,
-                record.pos.z.floor() as i32,
-            )
-            .unwrap_or(true)
-    })
+    let Some((hooks, policy)) = hooks else {
+        return true;
+    };
+    hooks
+        .mob_spawn_allowed(
+            &plugin_world_name(world),
+            record.pos.x.floor() as i32,
+            record.pos.y.floor() as i32,
+            record.pos.z.floor() as i32,
+        )
+        .unwrap_or(true)
+        && super::plugin_events::mob_spawns(hooks.as_ref(), *policy, record, world, reason)
 }
 
 /// Every player of this region as `(uuid, position)`, for `universal_anger` targeting.
@@ -2280,6 +2293,12 @@ pub struct Region {
     cached_plate_chunks: (u64, FxSet<(i32, i32)>),
     /// The mob whose blast is being applied, named in the death message of a player it kills.
     explosion_source: Option<Uuid>,
+    /// The entity that blows up next, such as the primed TNT.
+    exploding: Option<Uuid>,
+    /// The plugins that decide about blocks, while any does.
+    natural: Option<super::plugin_blocks::BlockGuard>,
+    /// Whom the mobs hunt as far as plugins know.
+    plugin_targets: super::plugin_entities::Targets,
 }
 
 #[derive(Default)]
@@ -2497,6 +2516,9 @@ impl RegionData for Region {
             redstone_probe_feet: FxMap::default(),
             scratch_redstone_probe: Vec::new(),
             explosion_source: None,
+            exploding: None,
+            natural: None,
+            plugin_targets: Default::default(),
             scratch_mob_falling: Vec::new(),
             scratch_seam_inside: Vec::new(),
             scratch_seam_outside: Vec::new(),
@@ -2669,7 +2691,7 @@ pub(super) fn send<P: ferrite_protocol::Packet>(p: &Player, msg: &P) {
     let _ = p.outbound.send(raw);
 }
 /// Namespaced block id of a global state id, for Bukkit event materials.
-fn material_name(state: u32) -> &'static str {
+pub(super) fn material_name(state: u32) -> &'static str {
     u16::try_from(state)
         .ok()
         .and_then(ferrite_data::blocks::state)
@@ -2677,7 +2699,7 @@ fn material_name(state: u32) -> &'static str {
 }
 /// World key sent in deferred block-event payloads: the vanilla dimension key, or the UUID of a
 /// runtime world (the same identity `register_world` publishes to plugins).
-fn plugin_world_name(world_id: super::WorldId) -> String {
+pub(super) fn plugin_world_name(world_id: super::WorldId) -> String {
     match world_id {
         super::WorldId::Vanilla(dimension) => dimension.key().to_owned(),
         super::WorldId::Runtime(id) => id.to_string(),
@@ -3299,13 +3321,73 @@ impl Player {
                 let y = by + oy;
                 let z = bz + oz;
                 if is_solid(x, y - 1, z) && is_free(x, y, z) && is_free(x, y + 1, z) {
-                    self.pos = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
-                    self.teleport();
+                    let to = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
+                    self.travel(
+                        self.dimension,
+                        to,
+                        self.yaw,
+                        self.pitch,
+                        "CONSUMABLE_EFFECT",
+                    );
                     return;
                 }
             }
         }
     }
+    /// Teleports the player, unless a plugin keeps them or sends them elsewhere. Returns whether
+    /// they went.
+    pub(super) fn travel(
+        &mut self,
+        dimension: super::Dimension,
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+        cause: &str,
+    ) -> bool {
+        use super::plugin_events::Way;
+        match self.teleports_to(dimension, pos, yaw, pitch, cause) {
+            Way::On => self.go(Some(dimension), pos, yaw, pitch),
+            Way::Stay => return false,
+            Way::Elsewhere {
+                world,
+                pos,
+                yaw,
+                pitch,
+            } => self.go(world.or(Some(dimension)), pos, yaw, pitch),
+        }
+        true
+    }
+
+    /// Whether a plugin stopped a step of the player, or put them somewhere else.
+    fn kept_from_moving(&mut self, to: [f64; 3], yaw: f32, pitch: f32) -> bool {
+        use super::plugin_events::Way;
+        match self.moves_to(to, yaw, pitch) {
+            Way::On => return false,
+            Way::Stay => self.teleport(),
+            Way::Elsewhere {
+                world,
+                pos,
+                yaw,
+                pitch,
+            } => self.go(world, pos, yaw, pitch),
+        }
+        true
+    }
+
+    /// The abilities of the game mode, with those a plugin granted.
+    pub(super) fn send_abilities(&self) {
+        let mut abilities = abilities_for_mode(self.gamemode);
+        if let Some(granted) = &self.look.granted {
+            abilities.flags |= granted.flags;
+            abilities.flying_speed = granted.flying_speed;
+            abilities.walking_speed = granted.walking_speed;
+        }
+        if self.flying {
+            abilities.flags |= 0x02;
+        }
+        send(self, &abilities);
+    }
+
     pub(super) fn teleport(&mut self) {
         let id = self.next_teleport;
         self.next_teleport += 1;
@@ -3333,8 +3415,9 @@ impl Player {
         {
             return false;
         }
-        self.pos = pos;
-        self.teleport();
+        if !self.travel(self.dimension, pos, self.yaw, self.pitch, "ENDER_PEARL") {
+            return false;
+        }
         if !matches!(self.gamemode, 1 | 3) {
             self.hurt(DamageKind::Fall, 5.0);
         }
@@ -3964,23 +4047,7 @@ impl Player {
         if !super::interaction::may_break(self.gamemode, self.permission, state) {
             return false;
         }
-        let clicked = crate::game::plugin_types::BlockPosition {
-            x: position[0],
-            y: position[1],
-            z: position[2],
-        };
-        let world = plugin_world_name(self.world_id);
-        if !self.plugin_allows(|plugins| {
-            plugins.block_broken(
-                self.uuid,
-                &self.name,
-                crate::game::plugin_types::BlockBreak {
-                    world: &world,
-                    block: clicked,
-                    material: material_name(state),
-                },
-            )
-        }) {
+        if !self.breaks(position, state) {
             return false;
         }
         let at = ferrite_protocol::types::BlockPos::new(position[0], position[1], position[2]);
@@ -4415,9 +4482,23 @@ impl Player {
                 }
                 return;
             }
+            let cause = if held.name() == Some("minecraft:fire_charge") {
+                "FIREBALL"
+            } else {
+                "FLINT_AND_STEEL"
+            };
             // Vanilla `BaseFireBlock.getState`: soul fire over soul sand or soul soil.
             if let Some(state) =
                 super::fire::placement_state(source.as_ref(), [target.x, target.y, target.z])
+                && self.may("block_ignite", || {
+                    serde_json::json!({
+                        "x": target.x,
+                        "y": target.y,
+                        "z": target.z,
+                        "cause": cause,
+                        "by": {"uuid": self.uuid.to_string()},
+                    })
+                })
                 && self.change_block(target.pack(), Some(u32::from(old)), u32::from(state))
             {
                 self.changed_blocks.push([target.x, target.y, target.z]);
@@ -4550,7 +4631,14 @@ impl Player {
             self.send_block_snapshot(target.pack());
             return;
         }
-        if !self.block_place_allowed([target.x, target.y, target.z], p.face.0, state, old) {
+        if !self.may_place(
+            [target.x, target.y, target.z],
+            p.face.0,
+            state,
+            old,
+            p.hand.0 == 1,
+        ) {
+            self.sync_containers();
             self.send_block_snapshot(target.pack());
             return;
         }
@@ -4735,34 +4823,10 @@ impl Player {
         }
     }
 
-    /// Whether the plugins let the player turn `old` at `at` into `state`.
-    pub(super) fn block_place_allowed(
-        &self,
-        at: [i32; 3],
-        face: i32,
-        state: u16,
-        old: u16,
-    ) -> bool {
-        self.plugin_allows(|plugins| {
-            plugins.block_placed(
-                self.uuid,
-                &self.name,
-                crate::game::plugin_types::BlockPosition {
-                    x: at[0],
-                    y: at[1],
-                    z: at[2],
-                },
-                u8::try_from(face.clamp(0, 5)).unwrap_or(0),
-                material_name(u32::from(state)),
-                material_name(u32::from(old)),
-            )
-        })
-    }
-
     /// Runs an event hook; a missing bridge or a failed call is decided by the
     /// configured [`PluginEventPolicy`]. Callers cancel the action on `false`,
     /// which resends the original block or teleport state.
-    fn plugin_allows(
+    pub(super) fn plugin_allows(
         &self,
         event: impl FnOnce(
             &dyn crate::game::plugin_types::ServerHooks,
@@ -5048,23 +5112,7 @@ impl Player {
     /// `ServerPlayerGameMode.destroyBlock` for a block this player mined through.
     fn finish_break(&mut self, location: i64, state: u32) {
         let pos = ferrite_protocol::types::BlockPos::unpack(location);
-        let world = plugin_world_name(self.world_id);
-        if self.plugin_allows(|plugins| {
-            plugins.block_broken(
-                self.uuid,
-                &self.name,
-                crate::game::plugin_types::BlockBreak {
-                    world: &world,
-                    block: crate::game::plugin_types::BlockPosition {
-                        x: pos.x,
-                        y: pos.y,
-                        z: pos.z,
-                    },
-                    material: material_name(state),
-                },
-            )
-        }) && self.break_block(location, state)
-        {
+        if self.breaks([pos.x, pos.y, pos.z], state) && self.break_block(location, state) {
             self.broken.push((pos, state));
             // Breaking a block costs 0.005 exhaustion in survival.
             self.survival.food.add_exhaustion(0.005);
@@ -5199,12 +5247,18 @@ impl Player {
                 applied += 1;
             }
         }
+        if applied > 0 {
+            applied = self.item_wear(&stack, applied);
+        }
         if applied == 0 {
             return;
         }
         let item_name = stack.name().map(str::to_owned);
         let next_damage = stack.damage() + applied;
         let broke = next_damage >= max;
+        if broke {
+            self.item_breaks(&stack);
+        }
         let updated = if broke {
             ferrite_item::ItemStack::empty()
         } else {
@@ -5285,7 +5339,13 @@ impl Player {
             total: self.experience_total,
         };
         let done = change(&mut bar);
-        self.experience_level = bar.level;
+        let old_level = std::mem::replace(&mut self.experience_level, bar.level);
+        if old_level != bar.level {
+            self.tell(
+                "player_level_changed",
+                || serde_json::json!({"old_level": old_level, "new_level": bar.level}),
+            );
+        }
         self.experience_progress = bar.progress;
         self.experience_total = bar.total;
         send(
@@ -5307,7 +5367,8 @@ impl Player {
         if !points.is_finite() || points <= 0.0 {
             return;
         }
-        self.change_experience(|bar| bar.give_points(points as i32));
+        let points = self.points_gained(points as i32);
+        self.change_experience(|bar| bar.give_points(points));
     }
 
     /// Spends experience levels, as taking an anvil result does (vanilla
@@ -5321,30 +5382,8 @@ impl Player {
 
     /// `/experience`.
     fn apply_experience(&mut self, operation: XpOperation, amount: i32, unit: XpUnit) {
-        let (old_level, old_total) = (self.experience_level, self.experience_total);
         self.xp_commands = self.xp_commands.wrapping_add(1);
         self.change_experience(|bar| operation.apply(unit, amount, bar));
-        let Some(plugins) = self.plugins.clone() else {
-            return;
-        };
-        if self.experience_level != old_level
-            && let Ok(level) = plugins.player_level_changed(
-                self.uuid,
-                &self.name,
-                old_level,
-                self.experience_level,
-            )
-            && level != self.experience_level
-        {
-            self.change_experience(|bar| bar.level = level.max(0));
-        }
-        let gained = self.experience_total - old_total;
-        if gained != 0
-            && let Ok(amount) = plugins.player_exp_changed(self.uuid, &self.name, gained)
-            && amount != gained
-        {
-            self.change_experience(|bar| bar.give_points(amount - gained));
-        }
     }
     /// Applies damage through the vanilla `LivingEntity.hurt` rules, with the game-mode
     /// immunity checks of `Player.isInvulnerableTo`.
@@ -5368,6 +5407,46 @@ impl Player {
             self.survival.death_message = None;
         }
         hurt
+    }
+
+    /// What is left of a hit after armor, Resistance and Protection.
+    fn softened(&self, kind: DamageKind, amount: f32) -> f32 {
+        let armor = combat::armor_stats(&[
+            self.inventory.get(ferrite_inventory::FEET),
+            self.inventory.get(ferrite_inventory::LEGS),
+            self.inventory.get(ferrite_inventory::CHEST),
+            self.inventory.get(ferrite_inventory::HEAD),
+        ]);
+        let amount = if kind.bypasses_armor() {
+            amount
+        } else {
+            combat::damage_after_armor(amount, armor.defense, armor.toughness)
+        };
+        if kind.bypasses_effects() {
+            amount
+        } else {
+            let after_res = if kind.bypasses_resistance() {
+                amount
+            } else {
+                let reduction = self.effects.attributes().damage_reduction as f32;
+                (amount * (1.0 - reduction)).max(0.0)
+            };
+            if kind.bypasses_enchantments() {
+                after_res
+            } else {
+                let extra_epf = if kind.is_fire() {
+                    armor.epf_fire
+                } else {
+                    match kind {
+                        DamageKind::Explosion => armor.epf_blast,
+                        DamageKind::Arrow => armor.epf_projectile,
+                        DamageKind::Fall => armor.epf_fall,
+                        _ => 0,
+                    }
+                };
+                combat::damage_after_protection(after_res, armor.epf_generic + extra_epf)
+            }
+        }
     }
 
     pub(crate) fn hurt_with_exhaustion(
@@ -5405,52 +5484,11 @@ impl Player {
         let Some(amount) = self.survival.uncovered(dealt) else {
             return false;
         };
-        let armor = combat::armor_stats(&[
-            self.inventory.get(ferrite_inventory::FEET),
-            self.inventory.get(ferrite_inventory::LEGS),
-            self.inventory.get(ferrite_inventory::CHEST),
-            self.inventory.get(ferrite_inventory::HEAD),
-        ]);
-        let amount = if kind.bypasses_armor() {
-            amount
-        } else {
-            combat::damage_after_armor(amount, armor.defense, armor.toughness)
-        };
-        let amount = if kind.bypasses_effects() {
-            amount
-        } else {
-            let after_res = if kind.bypasses_resistance() {
-                amount
-            } else {
-                let reduction = self.effects.attributes().damage_reduction as f32;
-                (amount * (1.0 - reduction)).max(0.0)
-            };
-            if kind.bypasses_enchantments() {
-                after_res
-            } else {
-                let extra_epf = if kind.is_fire() {
-                    armor.epf_fire
-                } else {
-                    match kind {
-                        DamageKind::Explosion => armor.epf_blast,
-                        DamageKind::Arrow => armor.epf_projectile,
-                        DamageKind::Fall => armor.epf_fall,
-                        _ => 0,
-                    }
-                };
-                combat::damage_after_protection(after_res, armor.epf_generic + extra_epf)
-            }
-        };
-        let Some(amount) = plugin_damage(
-            self.plugins.as_deref(),
-            self.plugin_event_errors,
-            amount,
-            |plugins| {
-                plugins.entity_damaged(self.uuid, &self.name, damage_cause(kind), f64::from(amount))
-            },
-        ) else {
+        let Some(amount) = self.hit_lands(kind, &hit, amount, |p, amount| p.softened(kind, amount))
+        else {
             return false;
         };
+        let amount = self.softened(kind, amount);
         let full = self.survival.take_hit(kind, dealt, amount);
         // Vanilla `LivingEntity.hurtArmor`: non-bypassing damage wears equipped armor pieces.
         if !kind.bypasses_armor() && raw_amount > 0.0 {
@@ -5662,7 +5700,7 @@ impl Player {
 
     /// Feeds `Attributes.MAX_HEALTH` (health boost), `water_movement_efficiency` (Depth Strider),
     /// and `sneaking_speed` (Swift Sneak) into the survival state and client attributes.
-    fn refresh_attributes(&mut self) {
+    pub(super) fn refresh_attributes(&mut self) {
         let key = (
             self.inventory.revision(),
             self.effects.revision(),
@@ -6178,11 +6216,15 @@ impl Player {
             }
         }
         if !self.survival.dead {
-            match self.survival.food_tick(
+            let old_food = self.survival.food.food;
+            let fed = self.survival.food_tick(
                 rules.natural_regeneration,
                 self.gamemode,
                 rules.hard_difficulty,
-            ) {
+            );
+            let food = std::mem::replace(&mut self.survival.food.food, old_food);
+            self.survival.food.food = self.food_changes(food, None);
+            match fed {
                 FoodTick::Heal(amount) => {
                     self.survival.heal(amount);
                 }
@@ -6203,7 +6245,14 @@ impl Player {
     /// can eat the stack. The item is consumed by [`Player::tick_eating`] after
     /// `minecraft:consumable`'s 1.6 s.
     fn use_item(&mut self, p: &ferrite_protocol::packets::play::ServerboundUseItem) {
-        if !self.use_aimed(p) {
+        let use_item = match self.look.used_on.take() {
+            // The click on a block that came before has already been asked about.
+            Some((hand, use_item)) if hand == p.hand.0 => use_item,
+            _ => self.interacts(InteractAction::RightClickAir, None, p.hand.0 == 1)[1],
+        };
+        if !use_item {
+            self.sync_containers();
+        } else if !self.use_aimed(p) {
             self.start_use(p.hand.0);
         }
         self.look.clicked = None;
@@ -6637,7 +6686,20 @@ impl Player {
             self.survival.eating = None;
             return;
         }
-        let stack = self.inventory.get(eating.slot).clone();
+        let mut stack = self.inventory.get(eating.slot).clone();
+        if eating.remaining == 1 && !stack.is_empty() {
+            let off_hand = eating.slot == ferrite_inventory::OFFHAND;
+            let Some(consumed) = self.consumes(stack.clone(), off_hand) else {
+                self.survival.eating = None;
+                self.sync_health();
+                self.sync_containers();
+                return;
+            };
+            if consumed != stack {
+                self.inventory.set(eating.slot, consumed.clone());
+                stack = consumed;
+            }
+        }
         let milk = stack.name() == Some("minecraft:milk_bucket");
         let food = match stack.effective_component(ferrite_item::component_ids::FOOD) {
             Some(ferrite_item::Component::Food(food)) => Some(food),
@@ -6704,7 +6766,7 @@ impl Player {
         if milk {
             // Cleared by its `clear_all_effects` consume effect below.
         } else if let Some(food) = food {
-            self.survival.food.add(food.nutrition, food.saturation);
+            self.feed(Some(&stack), |fed| fed.add(food.nutrition, food.saturation));
             // `FoodProperties.onConsume`: the last bite, then a burp.
             let bite = 1.0 + (self.rng.next_f32() - self.rng.next_f32()) * 0.4;
             let burp = 0.9 + self.rng.next_f32() * 0.1;
@@ -7168,12 +7230,18 @@ impl Player {
         self.portal_ticks = 0;
         if gateway {
             self.gateway_used = Some(feet);
-            self.pos = destination;
-            self.teleport();
-        } else {
-            self.change_dimension(target, destination, yaw, self.pitch);
         }
         self.portal_cooldown = super::portal::COOLDOWN_TICKS;
+        let cause = if gateway {
+            "END_GATEWAY"
+        } else if super::Dimension::End == target || super::Dimension::End == self.dimension {
+            "END_PORTAL"
+        } else {
+            "NETHER_PORTAL"
+        };
+        if !self.travel(target, destination, yaw, self.pitch, cause) {
+            return;
+        }
         let sound =
             ferrite_data::registries::id("minecraft:sound_event", "minecraft:block.portal.travel")
                 .unwrap_or(0);
@@ -7196,12 +7264,7 @@ impl Player {
     /// discards every chunk on `respawn`, so the loaded set is released and re-queued.
     pub(crate) fn respawn(&mut self, dimension: super::Dimension, spawn: [f64; 3]) {
         self.stop_spin();
-        let spawn = match self.plugins.clone() {
-            Some(plugins) => plugins
-                .player_respawned(self.uuid, &self.name, spawn, 0.0, 0.0)
-                .unwrap_or(spawn),
-            None => spawn,
-        };
+        let (dimension, spawn, yaw, pitch) = self.respawns_at(dimension, spawn);
         let old_loaded = self.loaded.take();
         for (x, z) in old_loaded {
             let _ = self.signals.send(Signal::Hold {
@@ -7266,8 +7329,8 @@ impl Player {
         self.portal_pending = None;
         self.portal_ticks = 0;
         self.pos = spawn;
-        self.yaw = 0.0;
-        self.pitch = 0.0;
+        self.yaw = yaw;
+        self.pitch = pitch;
         self.ground = true;
         // Keep the old chunk here so the tick loop notices `next != chunk`, refreshes the
         // window and hands the player to the region owning the spawn chunk (Folia ownership).
@@ -7688,7 +7751,14 @@ impl Player {
                     super::ride::forget(self.uuid);
                     return false;
                 }
-                Command::SetMode(mode) => {
+                Command::SetMode(mode, cause) => {
+                    if !self.may_change_mode(mode, cause) {
+                        let _ = self.signals.send(Signal::ModeKept {
+                            player: self.uuid,
+                            mode: self.gamemode,
+                        });
+                        continue;
+                    }
                     self.gamemode = mode;
                     if mode != 1 && mode != 3 {
                         self.flying = false;
@@ -7708,7 +7778,7 @@ impl Player {
                             value: mode as f32,
                         },
                     );
-                    send(self, &abilities_for_mode(mode));
+                    self.send_abilities();
                     continue;
                 }
                 Command::SetPermission(level) => {
@@ -7767,6 +7837,10 @@ impl Player {
                 }
                 Command::PluginPacket(packet) => {
                     self.send_plugin_packet(packet);
+                    continue;
+                }
+                Command::PluginChange(change) => {
+                    self.change(&change);
                     continue;
                 }
                 Command::PluginSurvival { stat, value } => {
@@ -7897,14 +7971,14 @@ impl Player {
                         | (u8::from(flying && may_fly) << 1)
                         | (u8::from(may_fly) << 2)
                         | (u8::from(creative) << 3);
-                    send(
-                        self,
-                        &PlayerAbilities {
-                            flags,
-                            flying_speed: fly_speed / 2.0,
-                            walking_speed: walk_speed / 2.0,
-                        },
-                    );
+                    self.flying = flags & 0x02 != 0;
+                    self.look.granted = Some(PlayerAbilities {
+                        // What the game mode gives comes and goes with it.
+                        flags: u8::from(invulnerable) | (u8::from(allow_flight) << 2),
+                        flying_speed: fly_speed / 2.0,
+                        walking_speed: walk_speed / 2.0,
+                    });
+                    self.send_abilities();
                     continue;
                 }
                 Command::SetHealth { health } => {
@@ -7978,14 +8052,10 @@ impl Player {
                 }
                 Command::Teleport { pos, yaw, pitch } => {
                     if pos.iter().all(|v| v.is_finite() && v.abs() <= 30_000_000.0) {
-                        self.pos = pos;
-                        if let Some(yaw) = yaw {
-                            self.yaw = yaw;
-                        }
-                        if let Some(pitch) = pitch {
-                            self.pitch = pitch;
-                        }
-                        self.teleport();
+                        let (yaw, pitch) = (yaw.unwrap_or(self.yaw), pitch.unwrap_or(self.pitch));
+                        self.travel(self.dimension, pos, yaw, pitch, "COMMAND");
+                        // The command counts on it, so say where the player is even if a
+                        // plugin kept them from going.
                         changed = true;
                     }
                     continue;
@@ -8016,6 +8086,7 @@ impl Player {
                             });
                         } else {
                             self.look.hit = Some(look::Hit {
+                                by: Some(attacker),
                                 extra: extra_push(knockback_xz),
                                 launch: launch_y,
                                 ..self.hit_from(from)
@@ -8512,58 +8583,43 @@ impl Player {
                 }
                 ServerboundPlay::PlayerAction(p) => {
                     let pos = ferrite_protocol::types::BlockPos::unpack(p.location);
-                    let world = plugin_world_name(self.world_id);
                     match p.status.0 {
                         0 if self.can_interact_block(pos)
                             && !self.may_not_touch([pos.x, pos.y, pos.z], spawn) =>
                         {
-                            let clicked = crate::game::plugin_types::BlockPosition {
-                                x: pos.x,
-                                y: pos.y,
-                                z: pos.z,
-                            };
                             let state = self
                                 .source
                                 .as_ref()
                                 .and_then(|s| s.block(pos.x, pos.y, pos.z));
-                            let allowed = self.plugin_allows(|plugins| {
-                                plugins.player_interacted(
-                                    self.uuid,
-                                    &self.name,
-                                    InteractAction::LeftClickBlock,
-                                    crate::game::plugin_types::BlockInteract {
-                                        world: &world,
-                                        block: clicked,
-                                        face: u8::try_from(p.face.clamp(0, 5)).unwrap_or(0),
-                                        material: material_name(state.unwrap_or(0)),
-                                    },
-                                )
+                            let [allowed, _] = self.interacts(
+                                InteractAction::LeftClickBlock,
+                                Some(([pos.x, pos.y, pos.z], i32::from(p.face))),
+                                false,
+                            );
+                            let instant = state.is_some_and(|state| {
+                                self.gamemode == 1 || self.destroy_progress(state) >= 1.0
                             });
-                            if allowed && let Some(state) = state {
+                            let mines = if allowed && self.gamemode != 1 {
+                                self.may_mine([pos.x, pos.y, pos.z], i32::from(p.face), instant)
+                            } else {
+                                allowed.then_some(instant)
+                            };
+                            if let (Some(instant), Some(state)) = (mines, state) {
                                 if self.gamemode == 0
                                     && let Ok(state) = u16::try_from(state)
                                 {
                                     self.hit_block([pos.x, pos.y, pos.z], state);
                                 }
                                 if self.gamemode == 1 {
-                                    if self.plugin_allows(|plugins| {
-                                        plugins.block_broken(
-                                            self.uuid,
-                                            &self.name,
-                                            crate::game::plugin_types::BlockBreak {
-                                                world: &world,
-                                                block: clicked,
-                                                material: material_name(state),
-                                            },
-                                        )
-                                    }) && self.break_block(p.location, state)
+                                    if self.breaks([pos.x, pos.y, pos.z], state)
+                                        && self.break_block(p.location, state)
                                     {
                                         self.drop_creative_shulker(p.location, state);
                                     }
                                 } else if self.gamemode == 0 {
                                     // Zero hardness or 1-tick tool breaks finish on the first hit
                                     // (vanilla: destroy progress >= 1 on START), so no STOP follows.
-                                    if self.destroy_progress(state) >= 1.0 {
+                                    if instant {
                                         self.finish_break(p.location, state);
                                     } else {
                                         self.look.breaking_face = i32::from(p.face);
@@ -8604,40 +8660,28 @@ impl Player {
                 }
                 ServerboundPlay::UseItemOn(p) => {
                     let clicked = ferrite_protocol::types::BlockPos::unpack(p.location);
-                    let world = plugin_world_name(self.world_id);
-                    let state = self
-                        .source
-                        .as_ref()
-                        .and_then(|s| s.block(clicked.x, clicked.y, clicked.z));
-                    let allowed = self.plugin_allows(|plugins| {
-                        plugins.player_interacted(
-                            self.uuid,
-                            &self.name,
-                            InteractAction::RightClickBlock,
-                            crate::game::plugin_types::BlockInteract {
-                                world: &world,
-                                block: crate::game::plugin_types::BlockPosition {
-                                    x: clicked.x,
-                                    y: clicked.y,
-                                    z: clicked.z,
-                                },
-                                face: u8::try_from(p.face.0.clamp(0, 5)).unwrap_or(0),
-                                material: material_name(state.unwrap_or(0)),
-                            },
-                        )
-                    });
-                    if allowed && !self.may_not_touch([clicked.x, clicked.y, clicked.z], spawn) {
+                    let [use_block, use_item] = self.interacts(
+                        InteractAction::RightClickBlock,
+                        Some(([clicked.x, clicked.y, clicked.z], p.face.0)),
+                        p.hand.0 == 1,
+                    );
+                    self.look.used_on = Some((p.hand.0, use_item));
+                    if (use_block || use_item)
+                        && !self.may_not_touch([clicked.x, clicked.y, clicked.z], spawn)
+                    {
                         let before = self.use_mark(&p);
                         self.look.clicked = Some(super::block_use::Click::new(&p));
-                        let used = (0..=1).contains(&p.hand.0)
+                        let used = use_block
+                            && (0..=1).contains(&p.hand.0)
                             && self.can_interact_block(clicked)
                             && self.use_block(p.location, p.hand.0);
-                        if !used {
+                        if !used && use_item {
                             self.place(&p, false);
                         }
                         self.after_use_on(&p, &before, used);
                     } else {
-                        self.send_block_snapshot(p.location);
+                        // The client already used the item up on its side.
+                        self.sync_containers();
                     }
                     self.send_block_snapshot(p.location);
                     if let Some(face) = usize::try_from(p.face.0)
@@ -8664,7 +8708,14 @@ impl Player {
                 }
                 ServerboundPlay::CookieResponse(_) => {}
                 ServerboundPlay::CustomPayload(p) => {
-                    if let Some(plugins) = &self.plugins {
+                    if let Some(plugins) = &self.plugins
+                        && !super::plugin_sessions::channels(
+                            plugins.as_ref(),
+                            self.uuid,
+                            &p.channel,
+                            &p.data.0,
+                        )
+                    {
                         let _ = plugins
                             .plugin_message_received(self.uuid, &self.name, &p.channel, &p.data.0);
                     }
@@ -8677,7 +8728,15 @@ impl Player {
                 }
                 ServerboundPlay::PlayerInput(p) => {
                     // Input bit 5 is sneak: it gets a rider off its vehicle and places it safely.
-                    self.sneaking = p.flags & 0x20 != 0;
+                    let sneaking = p.flags & 0x20 != 0;
+                    if sneaking == self.sneaking
+                        || self.may(
+                            "player_toggle_sneak",
+                            || serde_json::json!({"sneaking": sneaking}),
+                        )
+                    {
+                        self.sneaking = sneaking;
+                    }
                     if p.flags & 0x20 != 0 && super::ride::vehicle_of(self.uuid).is_some() {
                         super::ride::request_dismount(self.uuid);
                         self.dismount_to_safe_spot();
@@ -8717,14 +8776,25 @@ impl Player {
                     // `ServerboundPlayerCommandPacket.Action.START_SPRINTING/STOP_SPRINTING`.
                     if p.entity_id.0 == self.entity {
                         match p.action.0 {
-                            1 => {
-                                self.survival.sprinting = true;
-                            }
-                            2 => {
-                                self.survival.sprinting = false;
+                            1 | 2 => {
+                                let sprinting = p.action.0 == 1;
+                                if sprinting == self.survival.sprinting
+                                    || self.may(
+                                        "player_toggle_sprint",
+                                        || serde_json::json!({"sprinting": sprinting}),
+                                    )
+                                {
+                                    self.survival.sprinting = sprinting;
+                                }
                             }
                             // START_FALL_FLYING; vanilla refuses it on the ground.
-                            6 if !self.ground => {
+                            6 if !self.ground
+                                && (self.gliding
+                                    || self.may(
+                                        "entity_toggle_glide",
+                                        || serde_json::json!({"gliding": true}),
+                                    )) =>
+                            {
                                 self.gliding = true;
                             }
                             _ => {}
@@ -8750,19 +8820,35 @@ impl Player {
                     }
                 }
                 ServerboundPlay::PlayerAbilities(p) => {
-                    if self.gamemode == 1 || self.gamemode == 3 {
-                        self.flying = p.flags & 0x02 != 0;
+                    let flying = p.flags & 0x02 != 0;
+                    let may_fly = matches!(self.gamemode, 1 | 3)
+                        || self
+                            .look
+                            .granted
+                            .as_ref()
+                            .is_some_and(|a| a.flags & 0x04 != 0);
+                    if may_fly
+                        && (flying == self.flying
+                            || self.may(
+                                "player_toggle_flight",
+                                || serde_json::json!({"flying": flying}),
+                            ))
+                    {
+                        self.flying = flying;
                         if !self.flying {
                             self.gliding = false;
                         }
                     } else {
-                        self.flying = false;
-                        send(self, &abilities_for_mode(self.gamemode));
+                        self.flying &= may_fly;
+                        self.send_abilities();
                     }
                 }
                 ServerboundPlay::BundleItemSelected(p) => self.handle_bundle_select(p),
                 ServerboundPlay::ChangeGameMode(p) => {
-                    if self.permission >= 2 && (0..=3).contains(&p.mode.0) {
+                    if self.permission >= 2
+                        && (0..=3).contains(&p.mode.0)
+                        && self.may_change_mode(p.mode.0, "GAMEMODE_SWITCHER")
+                    {
                         self.gamemode = p.mode.0;
                         if !matches!(self.gamemode, 1 | 3) {
                             self.flying = false;
@@ -8774,7 +8860,7 @@ impl Player {
                                 value: self.gamemode as f32,
                             },
                         );
-                        send(self, &abilities_for_mode(self.gamemode));
+                        self.send_abilities();
                     }
                 }
                 ServerboundPlay::ClientInfo(_) => {}
@@ -8818,6 +8904,24 @@ impl Player {
                     }
                     entries.sort_by(|a, b| a.text.cmp(&b.text));
                     entries.truncate(MAX_SUGGESTIONS);
+                    if let Some(plugins) = &self.plugins
+                        && plugins.listens("tab_complete")
+                    {
+                        // What a plugin suggests comes when it has thought about it.
+                        let names: Vec<_> = entries.iter().map(|entry| &entry.text).collect();
+                        plugins.tell(
+                            "tab_complete",
+                            serde_json::json!({
+                                "player_uuid": self.uuid.to_string(),
+                                "id": p.id.0,
+                                "command": p.command,
+                                "start": offset,
+                                "length": length,
+                                "names": names,
+                            }),
+                        );
+                        continue;
+                    }
                     send(
                         self,
                         &ferrite_protocol::packets::play::CommandSuggestions {
@@ -8837,8 +8941,7 @@ impl Player {
                             .ok()
                             .and_then(|map| map.get(&p.target).copied())
                     {
-                        self.pos = target_pos;
-                        self.teleport();
+                        self.travel(self.dimension, target_pos, self.yaw, self.pitch, "SPECTATE");
                     }
                 }
                 ServerboundPlay::ContainerSlotStateChanged(p) => {
@@ -8846,12 +8949,15 @@ impl Player {
                 }
                 ServerboundPlay::Punch => {
                     let held = self.inventory.selected_item().clone();
-                    self.swing_arm(false, Some(&held), false);
+                    self.clicks_air();
+                    if self.may("player_animation", || serde_json::json!({})) {
+                        self.swing_arm(false, Some(&held), false);
+                    }
                 }
                 ServerboundPlay::ClientTickEnd => {}
                 ServerboundPlay::SetHeldItem(p) => {
                     // Vanilla `handleSetCarriedItem` ignores slots outside the hotbar.
-                    if (0..=8).contains(&p.slot) {
+                    if (0..=8).contains(&p.slot) && self.may_hold(p.slot as usize) {
                         let changed = p.slot as usize != self.inventory.selected;
                         self.using_bow = false;
                         self.bow_charge = 0;
@@ -8907,20 +9013,8 @@ impl Player {
                                 self.teleport();
                                 continue;
                             }
-                            let movement = crate::game::plugin_types::PlayerMove {
-                                from: self.pos,
-                                to,
-                                from_yaw: self.yaw,
-                                from_pitch: self.pitch,
-                                to_yaw: self.yaw,
-                                to_pitch: self.pitch,
-                            };
-                            if to != self.pos
-                                && !self.plugin_allows(|plugins| {
-                                    plugins.player_moved(self.uuid, &self.name, &movement)
-                                })
-                            {
-                                self.teleport();
+                            if self.kept_from_moving(to, self.yaw, self.pitch) {
+                                changed = true;
                                 continue;
                             }
                             let from = std::mem::replace(&mut self.pos, to);
@@ -8940,20 +9034,8 @@ impl Player {
                                 self.teleport();
                                 continue;
                             }
-                            let movement = crate::game::plugin_types::PlayerMove {
-                                from: self.pos,
-                                to,
-                                from_yaw: self.yaw,
-                                from_pitch: self.pitch,
-                                to_yaw: p.yaw,
-                                to_pitch: p.pitch,
-                            };
-                            if to != self.pos
-                                && !self.plugin_allows(|plugins| {
-                                    plugins.player_moved(self.uuid, &self.name, &movement)
-                                })
-                            {
-                                self.teleport();
+                            if self.kept_from_moving(to, p.yaw, p.pitch) {
+                                changed = true;
                                 continue;
                             }
                             let from = std::mem::replace(&mut self.pos, to);
@@ -9397,6 +9479,7 @@ impl Region {
         let mut updates = Vec::new();
         let moving = super::predicates::movement_wanted();
         for player in self.players.values_mut() {
+            player.show();
             let stance = super::predicates::Stance {
                 on_ground: player.ground,
                 sneaking: player.sneaking,
@@ -10283,6 +10366,7 @@ impl Region {
             signals,
             options,
             &mut self.fire,
+            self.natural.as_ref(),
         );
         for event in turtle_eggs {
             use super::random_tick::TurtleEggEvent;
@@ -10720,7 +10804,7 @@ impl Region {
             Ok(placed) => super::random_tick::validate_tree_placement(source, saplings, placed),
             Err(_) => None,
         };
-        let Some(validated) = validated else {
+        let Some(mut validated) = validated else {
             // Vanilla `TreeGrower.growTree` removes all four saplings before placing a
             // 2x2/mega feature and never restores them; a failed single sapling stays at stage 1.
             if saplings.len() == 4 {
@@ -10728,6 +10812,11 @@ impl Region {
             }
             return;
         };
+        if let Some(plugins) = &self.natural
+            && !plugins.grows(origin, saplings, &mut validated.blocks)
+        {
+            return;
+        }
         let mut local_blocks = Vec::new();
         let mut foreign_blocks: HashMap<ChunkPos, Vec<([i32; 3], u32, u16)>> = HashMap::new();
         for entry in validated.blocks {
@@ -10947,6 +11036,7 @@ impl Region {
         )
         .with_signals(signals)
         .with_batched_updates()
+        .with_plugins(self.natural.as_ref())
         .with_ticking(&self.ticking);
         let timings = self.timings.clone();
         {
@@ -11871,6 +11961,7 @@ impl Region {
                             ferrite_entity::golem::melts_in_biome(biome.as_deref())
                         });
                     if melts {
+                        self.entities.blame(Blame::of("MELTING"));
                         mob::hurt(&mut self.entities, key, 1.0, None);
                     }
                 } else if mob_state.kind == MobKind::Piglin
@@ -11892,6 +11983,9 @@ impl Region {
             &mut self.rng,
             &mut self.ai_scratch,
         );
+        let hooks = self.damage_hooks(ctx);
+        self.plugin_targets
+            .check(hooks, &mut self.entities, ctx.world_id);
         let mut positions = std::mem::take(&mut self.scratch_mob_positions);
         positions.clear();
         positions.extend(targets.iter().map(|target| target.pos));
@@ -12475,6 +12569,7 @@ impl Region {
                         })
                         .unwrap_or((true, true));
                     self.explosion_source = by;
+                    self.exploding = by;
                     self.explode_with_decay(
                         [center.x, center.y, center.z],
                         power,
@@ -12798,16 +12893,7 @@ impl Region {
             if !inside(record.pos) {
                 continue;
             }
-            if let Some((hooks, _)) = &spawn_hooks
-                && !hooks
-                    .mob_spawn_allowed(
-                        ctx.dimension.key(),
-                        record.pos.x.floor() as i32,
-                        record.pos.y.floor() as i32,
-                        record.pos.z.floor() as i32,
-                    )
-                    .unwrap_or(true)
-            {
+            if !spawn_allowed(&spawn_hooks, &mut record, ctx.world_id, "NATURAL") {
                 continue;
             }
             let kind = record.data.mob.as_ref().map(|s| s.kind);
@@ -13005,7 +13091,7 @@ impl Region {
                     ),
                 })
                 .collect();
-            for record in spawn::spawn_patrol_with_local_difficulty(
+            for mut record in spawn::spawn_patrol_with_local_difficulty(
                 &spawn_env,
                 &patrol_players,
                 &mut self.rng,
@@ -13013,7 +13099,7 @@ impl Region {
             .into_iter()
             .filter(|record| inside(record.pos))
             {
-                if !spawn_allowed(&spawn_hooks, &record, ctx.dimension) {
+                if !spawn_allowed(&spawn_hooks, &mut record, ctx.world_id, "PATROL") {
                     continue;
                 }
                 self.entities.insert(record);
@@ -13071,10 +13157,10 @@ impl Region {
                     ),
                 ));
             }
-            for record in
+            for mut record in
                 spawn::spawn_phantoms_with_local_difficulty(&spawn_env, &candidates, &mut self.rng)
             {
-                if !spawn_allowed(&spawn_hooks, &record, ctx.dimension) {
+                if !spawn_allowed(&spawn_hooks, &mut record, ctx.world_id, "NATURAL") {
                     continue;
                 }
                 self.entities.insert(record);
@@ -13126,7 +13212,14 @@ impl Region {
                 ))
             })
             .collect();
+        let hooks = self
+            .damage_hooks(ctx)
+            .filter(|(hooks, _)| hooks.listens("entity_died"));
         for (key, kind, pos, baby, killer, burning, carried, captain, last_damage) in dead {
+            // Plugins may keep a mob from dying, with all it had.
+            let before = hooks
+                .as_ref()
+                .and_then(|_| Some(self.entities.data(key)?.clone_for_snapshot()));
             if kind == MobKind::Villager {
                 if let Some(bed) = self
                     .entities
@@ -13164,7 +13257,6 @@ impl Region {
                         vehicle = Some(name.strip_prefix("minecraft:").unwrap_or(name).to_owned());
                     }
                 }
-                super::ride::forget(dead_uuid);
             }
             // A sheep's table picks its wool by colour and sheared state.
             let facts = mob::state(&self.entities, key)
@@ -13177,32 +13269,13 @@ impl Region {
                     _ => Vec::new(),
                 })
                 .unwrap_or_default();
-            if let Some(killer) = killer {
-                super::recipe_unlock::KILLS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((killer, kind.name()));
-                // `Raider.isCaptain` -> `Raids` Bad Omen for the killer.
-                if captain && let Some(player) = self.players.get_mut(&killer) {
-                    player.apply_effect(MobEffectInstance::new(
-                        Effect::BadOmen.id(),
-                        super::raid::BAD_OMEN_DURATION,
-                        0,
-                    ));
-                }
-            }
-            if mob::state(&self.entities, key).is_some_and(|s| s.leash.is_some()) {
-                self.drop_lead(key);
-                if let Some(state) = mob::state_mut(&mut self.entities, key) {
-                    state.leash = None;
-                }
-            }
             // A horse drops its saddle and body armour; a donkey, mule or llama drops its
             // chest, what is in it, and its saddle. A baby equine drops no gear at all.
             let cube_size = mob::state(&self.entities, key).map_or(1, |s| s.cube_size);
             if let Some(mob) = mob::state_mut(&mut self.entities, key) {
                 mob.loot_dropped = true;
             }
+            let mut children = Vec::new();
             let sulfur = kind == MobKind::SulfurCube;
             // `SulfurCube.getSplitCount`: a primed one leaves nothing.
             let primed =
@@ -13228,7 +13301,7 @@ impl Region {
                         }
                     }
                     mob::sync_state_metadata(&mut child.data);
-                    self.entities.insert(child);
+                    children.push(child);
                 }
             }
             let gear = if baby || !kind.is_equine() {
@@ -13268,10 +13341,6 @@ impl Region {
                     &mut self.rng,
                 )
             };
-            // Nothing may stay behind to be saved, reopened or dropped a second time.
-            if let Some(data) = self.entities.data(key) {
-                super::equine_chest::clear(data.uuid);
-            }
             // `Villager.dropCustomDeathLoot` drops the inventory like a piglin does.
             let piglin_drops = if matches!(kind, MobKind::Piglin | MobKind::Villager) {
                 ferrite_entity::piglin::take_inventory(&mut self.entities, key)
@@ -13295,9 +13364,6 @@ impl Region {
                 } else {
                     (Vec::new(), Vec::new())
                 };
-            if kind == ferrite_entity::mob::MobKind::EnderDragon {
-                self.dragon_died(ctx, pos);
-            }
             // A baby animal drops nothing; `mob_drops` gamerule gates all mob loot drops.
             let mob_drops_enabled = ctx
                 .rules
@@ -13321,6 +13387,7 @@ impl Region {
                 };
                 super::drops::mob_drops_caused(kind, &mut self.rng, killer, burning, &facts, &cause)
             };
+            let mut experience = 0;
             // `LivingEntity.dropExperience`: a mob a player hurt in the last five seconds drops
             // its `xpReward` (plus vanilla equipment/chicken-jockey bonuses) as orbs while
             // `mob_drops` is on.
@@ -13343,7 +13410,7 @@ impl Region {
                             .is_some_and(|chance| chance <= 1.0)
                 })
                 .count();
-                let reward = experience::mob_reward_with_equipment(
+                experience = experience::mob_reward_with_equipment(
                     kind,
                     baby,
                     cube_size,
@@ -13351,9 +13418,6 @@ impl Region {
                     equipment_slots,
                     &mut self.rng,
                 );
-                for orb in experience::award(pos, reward) {
-                    self.entities.insert(orb);
-                }
             }
             // `EnderMan.dropCustomDeathLoot` drops the carried block even when the loot table
             // itself is empty.
@@ -13375,9 +13439,79 @@ impl Region {
                         item_id: i32::from(item),
                     });
                 }
-                for orb in experience::award(pos, 50) {
-                    self.entities.insert(orb);
+                experience += 50;
+            }
+            let mut remains = super::plugin_combat::Remains {
+                drops: drops
+                    .iter()
+                    .filter_map(|stack| {
+                        let id = u16::try_from(stack.item_id).ok()?;
+                        let mut item = ferrite_item::ItemStack::new(id);
+                        item.count = stack.count;
+                        Some(item)
+                    })
+                    .chain(gear)
+                    .chain(equipment_drops)
+                    .chain(piglin_drops)
+                    .chain(allay_drops)
+                    .chain(absorbed_drops)
+                    .filter(|stack| !stack.is_empty())
+                    .collect(),
+                experience,
+            };
+            if let Some(hooks) = hooks.as_ref()
+                && let Some(health) = super::plugin_combat::mob_dies(
+                    hooks,
+                    &self.entities,
+                    key,
+                    ctx.world_id,
+                    killer,
+                    &mut remains,
+                )
+            {
+                if let (Some(data), Some(before)) = (self.entities.data_mut(key), before) {
+                    data.replace_state(before);
+                    if let Some(mob) = data.mob.as_mut() {
+                        mob.health = health.min(mob.max_health());
+                        mob.death_time = 0;
+                        mob.last_killer = None;
+                    }
                 }
+                continue;
+            }
+            if let Some(data) = self.entities.data(key) {
+                super::ride::forget(data.uuid);
+                // Nothing may stay behind to be saved, reopened or dropped a second time.
+                super::equine_chest::clear(data.uuid);
+            }
+            if let Some(killer) = killer {
+                super::recipe_unlock::KILLS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((killer, kind.name()));
+                // `Raider.isCaptain` -> `Raids` Bad Omen for the killer.
+                if captain && let Some(player) = self.players.get_mut(&killer) {
+                    player.apply_effect(MobEffectInstance::new(
+                        Effect::BadOmen.id(),
+                        super::raid::BAD_OMEN_DURATION,
+                        0,
+                    ));
+                }
+            }
+            if mob::state(&self.entities, key).is_some_and(|s| s.leash.is_some()) {
+                self.drop_lead(key);
+                if let Some(state) = mob::state_mut(&mut self.entities, key) {
+                    state.leash = None;
+                }
+            }
+            if kind == ferrite_entity::mob::MobKind::EnderDragon {
+                self.dragon_died(ctx, pos);
+            }
+            for child in children {
+                self.entities.insert(child);
+            }
+            for orb in experience::award(pos, remains.experience) {
+                self.entities.insert(orb);
             }
             let block = [
                 pos.x.floor() as i32,
@@ -13414,18 +13548,7 @@ impl Region {
                     }
                 }
             }
-            for stack in drops {
-                let record = item::pop_resource(block, stack, &mut self.rng);
-                self.entities.insert(record);
-            }
-            for stack in gear
-                .into_iter()
-                .chain(equipment_drops)
-                .chain(piglin_drops)
-                .chain(allay_drops)
-                .chain(absorbed_drops)
-                .filter(|s| !s.is_empty())
-            {
+            for stack in remains.drops {
                 let record = item::pop_resource_stack(block, &stack, &mut self.rng);
                 self.entities.insert(record);
             }
@@ -16206,6 +16329,13 @@ impl Region {
         let slot = p.hand_slot(hand);
         let held = p.inventory.get(slot).clone();
         let name = held.name().unwrap_or("minecraft:air");
+        let used = self.entities.data(key).map(|data| data.uuid);
+        if used.is_some_and(|used| !p.may_use_entity(used, hand == 1)) {
+            if let Some(p) = self.players.get_mut(&uuid) {
+                p.sync_containers();
+            }
+            return;
+        }
         if let Some(event) = self.interaction_event(key, held.name(), uuid) {
             super::recipe_unlock::push_plain(uuid, event);
         }
@@ -19852,7 +19982,8 @@ impl Region {
                     if let Some(flags) = self.entities.flags_mut(key) {
                         flags.set(ferrite_entity::Flags::REMOVED, true);
                     }
-                    crystals.push(target);
+                    let crystal = self.entities.data(key).map(|data| data.uuid);
+                    crystals.push((target, crystal));
                     continue;
                 }
                 let health = mob::state(&self.entities, key).map_or(0.0, |m| m.health);
@@ -19863,6 +19994,7 @@ impl Region {
                         flags.set(ferrite_entity::Flags::INVULNERABLE, false);
                         set
                     });
+                self.entities.blame(Blame::by("ENTITY_ATTACK", Some(uuid)));
                 let hurt = mob::hurt_with(
                     &mut self.entities,
                     key,
@@ -19939,6 +20071,7 @@ impl Region {
                         }
                         extra.sort_by(|a, b| a.0.total_cmp(&b.0));
                         for (_, other) in extra.into_iter().take(room) {
+                            self.entities.blame(Blame::by("ENTITY_ATTACK", Some(uuid)));
                             let Some(other_hurt) = mob::hurt_with(
                                 &mut self.entities,
                                 other,
@@ -20032,6 +20165,8 @@ impl Region {
                         {
                             continue;
                         }
+                        self.entities
+                            .blame(Blame::by("ENTITY_SWEEP_ATTACK", Some(uuid)));
                         let hurt = mob::hurt(&mut self.entities, other, sweep_dmg, Some(feet));
                         if !matches!(hurt, Some(mob::Hurt::Survived { .. } | mob::Hurt::Died)) {
                             continue;
@@ -20278,7 +20413,8 @@ impl Region {
                 self.play_sound_near(feet, sound, 1.0, 1.0);
             }
             // A broken end crystal explodes with power 6 and no fire.
-            for at in crystals {
+            for (at, crystal) in crystals {
+                self.exploding = crystal;
                 self.explode_by([at.x, at.y + 1.0, at.z], 6.0, true, Some(uuid), ctx);
             }
         }
@@ -20427,6 +20563,7 @@ impl Region {
                 let mut struck = false;
                 if damage_ok {
                     let damage = combat::kinetic_damage(combat::BASE_ATTACK_DAMAGE, relative);
+                    self.entities.blame(Blame::by("ENTITY_ATTACK", Some(uuid)));
                     if let Some(hurt) =
                         mob::hurt_with(&mut self.entities, key, damage, Some(feet), false)
                     {
@@ -20531,6 +20668,7 @@ impl Region {
                 continue;
             };
             for (key, target) in spin_victims(&self.entities, bbox, &mut p.spin_hit) {
+                self.entities.blame(Blame::by("ENTITY_ATTACK", Some(uuid)));
                 if mob::hurt(&mut self.entities, key, damage, Some(origin)).is_some() {
                     mob::credit(&mut self.entities, key, uuid);
                     mob::retaliate_with(
@@ -20877,6 +21015,7 @@ impl Region {
             kind: Some(type_id),
             causing: id,
             direct: id,
+            by: Some(attacker),
             extra,
             ..p.hit_from([from.x, from.y, from.z])
         });
@@ -20928,6 +21067,7 @@ impl Region {
         if let Some(attacker) = attacker.and_then(|key| self.entities.data(key)) {
             hit.causing = Some(attacker.id);
             hit.direct = Some(attacker.id);
+            hit.by = Some(attacker.uuid);
         }
         p.look.hit = Some(hit);
         if p.hurt_with_message(kind, amount, message) {
@@ -20953,6 +21093,7 @@ impl Region {
                 && let Some(attacker_key) = attacker
             {
                 let reflect = 1.0 + thorns.min(4) as f32;
+                self.entities.blame(Blame::by("THORNS", Some(uuid)));
                 mob::hurt(&mut self.entities, attacker_key, reflect, Some(player_pos));
             }
         }
@@ -21355,6 +21496,11 @@ impl Region {
                     p.look.hit = Some(look::Hit {
                         causing: owner,
                         direct: Some(hit.entity),
+                        by: hit.owner,
+                        touched: self
+                            .entities
+                            .key_of(hit.entity)
+                            .and_then(|key| Some(self.entities.data(key)?.uuid)),
                         towards: [-hit.push[0], -hit.push[1]],
                         extra: 0.6 * f64::from(hit.punch),
                         ..Default::default()
@@ -21496,6 +21642,11 @@ impl Region {
                 // `LargeFireball.onHitEntity`: a fireball a player sent back hurts what it
                 // hits for 6 as a `fireball` source owned by the player, which is what lets
                 // a killed ghast drop its tear music disc.
+                self.entities.blame(Blame {
+                    cause: "PROJECTILE",
+                    by: landing.owner,
+                    direct: Some(landing.uuid),
+                });
                 if landing.kind == arrow::Kind::Fireball
                     && let arrow::HitTarget::Mob(target) = landing.hit
                     && let Some(owner) = landing.owner
@@ -21522,6 +21673,7 @@ impl Region {
                     fire,
                     true,
                     owner,
+                    Some(landing.uuid),
                 ));
                 if landing.kind == arrow::Kind::WitherSkull {
                     for p in self.players.values_mut() {
@@ -21578,6 +21730,11 @@ impl Region {
                     at.z + 1.0,
                 );
                 for key in self.entities.query_vec(reach) {
+                    self.entities.blame(Blame {
+                        cause: "PROJECTILE",
+                        by: landing.owner,
+                        direct: Some(landing.uuid),
+                    });
                     mob::hurt(&mut self.entities, key, 4.0, Some(at));
                 }
             }
@@ -21598,7 +21755,11 @@ impl Region {
                         {
                             let prev_fire = p.survival.fire_ticks;
                             p.survival.fire_ticks = prev_fire.max(100);
-                            p.look.hit = Some(p.hit_from([at.x, at.y, at.z]));
+                            p.look.hit = Some(look::Hit {
+                                by: landing.owner,
+                                touched: Some(landing.uuid),
+                                ..p.hit_from([at.x, at.y, at.z])
+                            });
                             if !p.hurt_with_message(DamageKind::Fireball, 5.0, message) {
                                 p.survival.fire_ticks = prev_fire;
                             }
@@ -21607,6 +21768,11 @@ impl Region {
                     arrow::HitTarget::Mob(target) => {
                         let prev_fire = mob::state(&self.entities, target).map_or(0, |m| m.fire);
                         mob::ignite(&mut self.entities, target, 100);
+                        self.entities.blame(Blame {
+                            cause: "PROJECTILE",
+                            by: landing.owner,
+                            direct: Some(landing.uuid),
+                        });
                         let hurt = mob::hurt(&mut self.entities, target, 5.0, Some(at));
                         if !hurt.is_some_and(|h| !matches!(h, mob::Hurt::Immune))
                             && let Some(m) = mob::state_mut(&mut self.entities, target)
@@ -21626,11 +21792,12 @@ impl Region {
             if landing.kind == arrow::Kind::SplashPotion
                 && let Some(bottle) = self.take_thrown_potion(landing.uuid)
             {
-                self.splash_potion_owned(
-                    [landing.pos.x, landing.pos.y, landing.pos.z],
-                    &bottle,
-                    landing.owner,
-                );
+                let center = [landing.pos.x, landing.pos.y, landing.pos.z];
+                let hooks = self.damage_hooks(ctx);
+                let decide = |entities: &EntityStore, wet: &mut Vec<(Uuid, f64)>| {
+                    super::plugin_entities::splash(hooks, entities, ctx.world_id, landing.uuid, wet)
+                };
+                self.splash_potion_by(center, &bottle, landing.owner, decide);
             }
             if landing.kind == arrow::Kind::LingeringPotion
                 && let Some(bottle) = self.take_thrown_potion(landing.uuid)
@@ -21720,9 +21887,10 @@ impl Region {
                     flags.set(ferrite_entity::Flags::REMOVED, true);
                 }
             }
-            blasts.push(pos);
+            blasts.push((pos, self.entities.data(crystal).map(|data| data.uuid)));
         }
-        for pos in blasts {
+        for (pos, crystal) in blasts {
+            self.exploding = crystal;
             self.explode([pos.x, pos.y + 1.0, pos.z], 6.0, true, ctx);
         }
     }
@@ -22233,11 +22401,11 @@ impl Region {
 
     /// Spawns the loot of the blocks a player broke in survival as item entities.
     fn drop_broken_blocks(&mut self, p: &mut Player, ctx: &TickContext, block_drops: bool) {
-        let held = p.inventory.selected_item();
-        for (pos, state) in p.broken.drain(..) {
+        for (pos, state) in std::mem::take(&mut p.broken) {
             let Ok(state) = u16::try_from(state) else {
                 continue;
             };
+            let held = p.inventory.selected_item();
             let at = [pos.x, pos.y, pos.z];
             let entity = p.menus.broken_entities.remove(&at).unwrap_or_default();
             // `InfestedBlock.spawnAfterBreak`: breaking an infested block without Silk Touch
@@ -22249,15 +22417,26 @@ impl Region {
             {
                 self.spawn_infested_silverfish(at);
             }
+            let broken = p.look.broken.remove(&at).unwrap_or_default();
             if block_drops {
-                for stack in super::drops::block_drop_stacks(state, held, &mut self.rng, &entity) {
-                    let record = item::pop_resource_stack(at, &stack, &mut self.rng);
+                let mut dropped = Vec::new();
+                if !broken.no_items {
+                    for stack in
+                        super::drops::block_drop_stacks(state, held, &mut self.rng, &entity)
+                    {
+                        dropped.push(item::pop_resource_stack(at, &stack, &mut self.rng));
+                    }
+                }
+                p.drops_of_block(at, state, &mut dropped);
+                for record in dropped {
                     self.entities.insert(record);
                 }
                 // `Block.spawnAfterBreak` -> `popExperience` at the block's centre (ores,
                 // spawners, sculk); survival players only.
                 if p.gamemode == 0 {
-                    let xp = super::drops::block_experience(state, held, &mut self.rng);
+                    let xp = broken.experience.unwrap_or_else(|| {
+                        super::drops::block_experience(state, held, &mut self.rng)
+                    });
                     let center = block_sound_center(at);
                     for orb in experience::award(center, xp) {
                         self.entities.insert(orb);
@@ -22686,6 +22865,24 @@ impl Region {
             let Some((item_key, name, thrower, stack)) = found else {
                 continue;
             };
+            if self.entities.questioned() {
+                let fits = |data: &ferrite_entity::EntityData| match state.kind {
+                    MobKind::SulfurCube => data.absorbed.is_empty(),
+                    _ => (data.piglin_inventory.as_ref())
+                        .is_some_and(|inventory| inventory.can_add(&stack)),
+                };
+                let by = (self.entities.data(key).filter(|data| fits(data))).map(|data| data.uuid);
+                let Some(by) = by else {
+                    continue;
+                };
+                if !(self.entities).allows(ferrite_entity::guard::Question::Picks {
+                    item: item_key,
+                    by,
+                    left: 0,
+                }) {
+                    continue;
+                }
+            }
             // A piglin stores the stack in its eight-slot inventory and leaves it on the ground
             // when the inventory is full; a sulfur cube absorbs one stack into its contents.
             let rest = match state.kind {
@@ -24721,6 +24918,14 @@ impl Region {
             }) {
                 continue;
             }
+            if let Some(plugins) = &self.natural {
+                let blocks: Vec<[i32; 3]> = (operation.moves.iter().map(|moved| moved.source))
+                    .chain(operation.destroyed.iter().map(|&(at, _)| at))
+                    .collect();
+                if !plugins.piston(pos, facing, extending, &blocks) {
+                    continue;
+                }
+            }
             if let Err(error) = source.compare_set_blocks(&operation.edits) {
                 tracing::warn!(?pos, %error, "piston movement rejected");
                 continue;
@@ -25019,10 +25224,20 @@ impl Region {
                 ticking,
                 entities,
                 rng,
+                natural,
                 ..
             } = self;
             let world = super::fluid::RegionFluidWorld::new(source, held_chunks, &ctx.tracking);
-            dispensers.tick_in(source, entities, redstone, &world, ticking, peaceful, rng)
+            dispensers.tick_in(
+                source,
+                entities,
+                redstone,
+                &world,
+                ticking,
+                peaceful,
+                rng,
+                natural.as_ref(),
+            )
         };
         if !fired.states.is_empty() {
             self.place_blocks(ctx, &fired.states);
@@ -25214,6 +25429,16 @@ impl Region {
                 if let Some(frame) = frame {
                     self.place_blocks(ctx, &frame);
                 } else if let Some(state) = place {
+                    if super::fire::is_fire(*state)
+                        && !self.may_light(
+                            *at,
+                            "FLINT_AND_STEEL",
+                            Some(dispenser),
+                            serde_json::Value::Null,
+                        )
+                    {
+                        return false;
+                    }
                     self.place_blocks(ctx, &[(*at, *state)]);
                     if super::fire::is_fire(*state) {
                         let delay = super::fire::tick_delay(&mut self.rng);
@@ -25723,8 +25948,8 @@ impl Region {
             .copied()
             .find(|&key| self.entities.data(key).is_some_and(|d| d.uuid == uuid))?;
         self.entities
-            .data_mut(key)
-            .and_then(|d| d.thrown_potion.take())
+            .data(key)
+            .and_then(|d| d.thrown_potion.clone())
     }
 
     /// Vanilla `ThrownSplashPotion.onHitAsPotion`: every living entity whose box (grown by the
@@ -25737,11 +25962,23 @@ impl Region {
         self.splash_potion_owned(center, stack, None);
     }
 
+    #[cfg(test)]
     fn splash_potion_owned(
         &mut self,
         center: [f64; 3],
         stack: &ferrite_item::ItemStack,
         owner: Option<Uuid>,
+    ) {
+        self.splash_potion_by(center, stack, owner, |_, _| true);
+    }
+
+    /// `decide` may change how much of it everybody gets, or refuse all of it.
+    fn splash_potion_by(
+        &mut self,
+        center: [f64; 3],
+        stack: &ferrite_item::ItemStack,
+        owner: Option<Uuid>,
+        decide: impl FnOnce(&EntityStore, &mut Vec<(Uuid, f64)>) -> bool,
     ) {
         let effects = Self::bottle_effects(stack);
         if effects.is_empty() {
@@ -25764,7 +26001,8 @@ impl Region {
         let inside = |min: [f64; 3], max: [f64; 3]| {
             (0..3).all(|axis| min[axis] < reach.1[axis] && max[axis] > reach.0[axis])
         };
-        for p in self.players.values_mut() {
+        let mut wet: Vec<(Uuid, f64)> = Vec::new();
+        for p in self.players.values() {
             let (half, height) = (0.3, if p.sneaking { 1.5 } else { 1.8 });
             let min = [p.pos[0] - half, p.pos[1], p.pos[2] - half];
             let max = [p.pos[0] + half, p.pos[1] + height, p.pos[2] + half];
@@ -25773,6 +26011,33 @@ impl Region {
             }
             let Some(scale) = ferrite_entity::potion::splash_scale(center, (min, max), MARGIN)
             else {
+                continue;
+            };
+            wet.push((p.uuid, scale));
+        }
+        let bounds = ferrite_math::AABB::new(
+            reach.0[0], reach.0[1], reach.0[2], reach.1[0], reach.1[1], reach.1[2],
+        );
+        let near = self.entities.query_vec(bounds);
+        for &key in &near {
+            let (Some(pos), Some(data)) = (self.entities.pos(key), self.entities.data(key)) else {
+                continue;
+            };
+            let half = data.width / 2.0;
+            let min = [pos.x - half, pos.y, pos.z - half];
+            let max = [pos.x + half, pos.y + data.height, pos.z + half];
+            if inside(min, max)
+                && let Some(scale) =
+                    ferrite_entity::potion::splash_scale(center, (min, max), MARGIN)
+            {
+                wet.push((data.uuid, scale));
+            }
+        }
+        if !decide(&self.entities, &mut wet) {
+            return;
+        }
+        for &(id, scale) in &wet {
+            let Some(p) = self.players.get_mut(&id) else {
                 continue;
             };
             for instance in &effects {
@@ -25785,23 +26050,13 @@ impl Region {
                 }
             }
         }
-        let bounds = ferrite_math::AABB::new(
-            reach.0[0], reach.0[1], reach.0[2], reach.1[0], reach.1[1], reach.1[2],
-        );
-        for key in self.entities.query_vec(bounds) {
-            let (Some(pos), Some(data)) = (self.entities.pos(key), self.entities.data(key)) else {
+        for key in near {
+            let Some(data) = self.entities.data(key) else {
                 continue;
             };
             let mob_uuid = data.uuid;
             let mob_kind = data.mob.as_ref().map(|m| m.kind);
-            let half = data.width / 2.0;
-            let min = [pos.x - half, pos.y, pos.z - half];
-            let max = [pos.x + half, pos.y + data.height, pos.z + half];
-            if !inside(min, max) {
-                continue;
-            }
-            let Some(scale) = ferrite_entity::potion::splash_scale(center, (min, max), MARGIN)
-            else {
+            let Some(&(_, scale)) = wet.iter().find(|(id, _)| *id == mob_uuid) else {
                 continue;
             };
             for instance in &effects {
@@ -26079,6 +26334,17 @@ impl Region {
         self.pending_mob_effects.extend(pending);
     }
 
+    /// Whether plugins let a fire start at `at`.
+    fn may_light(
+        &self,
+        at: [i32; 3],
+        cause: &'static str,
+        from: Option<[i32; 3]>,
+        by: serde_json::Value,
+    ) -> bool {
+        (self.natural.as_ref()).is_none_or(|plugins| plugins.lights(at, cause, from, by))
+    }
+
     /// A fire charge: light the facing block when fire may be placed there.
     fn ignite_block(&mut self, pos: [i32; 3], ctx: &TickContext) {
         let fire_radius = ctx
@@ -26114,7 +26380,9 @@ impl Region {
             let mut world =
                 super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
                     .with_signals(&ctx.signals);
-            super::fire::placement_state(&world, pos).map(|state| {
+            let state = super::fire::placement_state(&world, pos)
+                .filter(|_| self.may_light(pos, "FIREBALL", None, serde_json::Value::Null));
+            state.map(|state| {
                 ferrite_fluid::FluidWorld::set_block(
                     &mut world,
                     pos[0],
@@ -26188,6 +26456,7 @@ impl Region {
                         })
                         .collect();
                     for k in mobs {
+                        self.entities.blame(Blame::of("MAGIC"));
                         mob::hurt_with(&mut self.entities, k, fangs::DAMAGE, Some(pos), true);
                     }
                 }
@@ -26217,7 +26486,8 @@ impl Region {
         if !tnt_explodes {
             return;
         }
-        for (center, owner) in centers {
+        for (center, owner, tnt) in centers {
+            self.exploding = Some(tnt);
             self.explode_by_decay(
                 [center.x, center.y, center.z],
                 super::explosion::TNT_POWER,
@@ -26266,11 +26536,27 @@ impl Region {
                 from,
                 to,
             )
+        }) && super::plugin_events::ask(Some(hooks.as_ref()), policy, "entity_change_block", || {
+            serde_json::json!({
+                "entity": super::plugin_events::stored_json(&self.entities, key, ctx.world_id),
+                "world": plugin_world_name(ctx.world_id),
+                "x": at[0], "y": at[1], "z": at[2],
+                "to_material": to,
+            })
         })
+        .is_none_or(|answer| !answer.cancelled)
     }
 
     /// The plugin bridge for events about non-player entities: the live handle on the tick
     /// context first (it works in a region without players), else a player's own handle.
+    /// Shows plugins what came into the world since the last time.
+    fn show_newcomers(&mut self, ctx: &TickContext) {
+        let hooks = self.damage_hooks(ctx);
+        let players = &self.players;
+        super::plugin_entities::arrive(hooks, &mut self.entities, ctx.world_id, |id| {
+            Some(players.get(&id)?.inventory.selected_item().clone())
+        });
+    }
     fn damage_hooks(
         &self,
         ctx: &TickContext,
@@ -26382,6 +26668,7 @@ impl Region {
         decay: bool,
         ctx: &TickContext,
     ) {
+        let exploding = self.exploding.take();
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
@@ -26431,6 +26718,11 @@ impl Region {
             if let Some(p) = self.players.get_mut(&uuid)
                 && damage > 0.0
             {
+                p.look.hit = Some(look::Hit {
+                    by: self.explosion_source.or(killer),
+                    touched: exploding,
+                    ..Default::default()
+                });
                 p.hurt_with_message(DamageKind::Explosion, damage, explosion_message);
             }
             if let Some(impulse) = impulse {
@@ -26486,11 +26778,18 @@ impl Region {
                 continue;
             }
             if damage > 0.0 {
-                let hooks = self.damage_hooks(ctx);
-                let hooks = hooks
-                    .as_ref()
-                    .map(|(hooks, policy)| (hooks.as_ref(), *policy));
-                if super::explosion::hurt_mob(&mut self.entities, key, damage, hooks).is_some() {
+                let by = self.explosion_source.or(killer);
+                let entity = exploding.or(by).is_some();
+                self.entities.blame(Blame {
+                    cause: if entity {
+                        "ENTITY_EXPLOSION"
+                    } else {
+                        "BLOCK_EXPLOSION"
+                    },
+                    by,
+                    direct: exploding,
+                });
+                if super::explosion::hurt_mob(&mut self.entities, key, damage).is_some() {
                     mob::record_damage(
                         &mut self.entities,
                         key,
@@ -26528,10 +26827,11 @@ impl Region {
                 if let Some(flags) = self.entities.flags_mut(key) {
                     flags.set(ferrite_entity::Flags::REMOVED, true);
                 }
-                chained.push(pos);
+                chained.push((pos, self.entities.data(key).map(|data| data.uuid)));
             }
         }
-        for pos in chained {
+        for (pos, crystal) in chained {
+            self.exploding = crystal;
             self.explode_by_decay([pos.x, pos.y + 1.0, pos.z], 6.0, true, killer, decay, ctx);
         }
         if !breaks {
@@ -26540,6 +26840,11 @@ impl Region {
         }
         // Destroyed blocks, with the state read before it turns into air.
         let air = u32::from(ferrite_data::blocks::default_state("air").expect("vanilla air"));
+        let mut yields = if decay && power > 1.0 {
+            1.0 / power
+        } else {
+            1.0
+        };
         let mut destroyed;
         let mut removed = Vec::new();
         {
@@ -26582,6 +26887,22 @@ impl Region {
                         }
                     }
                 }
+                let blast = super::plugin_combat::Blast {
+                    world: ctx.world_id,
+                    center,
+                    source: exploding,
+                    yields,
+                };
+                yields = super::plugin_combat::explodes(
+                    &(hooks, policy),
+                    &self.entities,
+                    &blast,
+                    &mut destroyed,
+                    |pos| {
+                        super::neighbors::BlockWorld::block(&world, pos[0], pos[1], pos[2])
+                            .is_none_or(|state| u32::from(state) == air)
+                    },
+                );
             }
             for pos in &destroyed {
                 // Never touch another region's blocks.
@@ -26609,7 +26930,7 @@ impl Region {
             if !block_drops {
                 continue;
             }
-            if decay && power > 1.0 && self.rng.next_f32() > (1.0 / power) {
+            if yields < 1.0 && self.rng.next_f32() > yields {
                 continue;
             }
             for stack in self.block_drops(source, pos, state) {
@@ -26756,10 +27077,17 @@ impl Region {
                 },
             );
         }
-        for stack in p.menus.thrown.drain(..) {
+        for stack in std::mem::take(&mut p.menus.thrown) {
             let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
             let mut record =
                 item::thrown_by_player_stack(feet, 1.62, p.yaw, p.pitch, &stack, &mut self.rng);
+            if let Some(left) = p.keeps(&mut record, &stack) {
+                if left.is_empty() {
+                    continue;
+                }
+                record =
+                    item::thrown_by_player_stack(feet, 1.62, p.yaw, p.pitch, &left, &mut self.rng);
+            }
             // Remember the thrower for `thrown_item_picked_up_by_entity`/`_by_player`.
             if let Some(state) = &mut record.data.item {
                 state.thrower = Some(p.uuid);
@@ -27296,23 +27624,9 @@ impl Region {
         self.release_shoulders(p);
         p.stop_spin();
         p.survival.death_processed = true;
-        p.stats.death();
-        p.last_death = Some((
-            p.dimension.key().to_owned(),
-            [
-                p.pos[0].floor() as i32,
-                p.pos[1].floor() as i32,
-                p.pos[2].floor() as i32,
-            ],
-        ));
         p.survival.eating = None;
         p.breaking = None;
         p.close_container();
-        // `LivingEntity.die`: others see the body fall over.
-        p.broadcast_chunk_others(packet(&EntityEvent {
-            entity_id: p.entity,
-            status: 3,
-        }));
         if rules.forgive_dead_players {
             for key in self.entities.keys().to_vec() {
                 if let Some(m) = mob::state_mut(&mut self.entities, key)
@@ -27391,29 +27705,63 @@ impl Region {
             let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
             super::names::in_line(&state, death_component)
         };
-        let initial = crate::game::plugin_types::PlayerDeath {
+        let mut initial = crate::game::plugin_types::PlayerDeath {
             drops: initial_drops,
             dropped_exp: initial_exp,
             keep_inventory: !drop_allowed,
             message: message.clone(),
         };
-        let mut outcome = crate::game::plugin_types::PlayerDeathOutcome {
-            drops: initial.drops.clone(),
-            dropped_exp: initial.dropped_exp,
-            keep_inventory: initial.keep_inventory,
-        };
-        if let Some(plugins) = p.plugins.clone() {
-            match plugins.player_died(p.uuid, &p.name, damage_cause(kind), &initial) {
-                Ok(modified) => outcome = modified,
-                Err(error) => {
+        let outcome = p.plugins.clone().and_then(|plugins| {
+            plugins
+                .player_died(p.uuid, &p.name, damage_cause(kind), &initial)
+                .inspect_err(|error| {
                     tracing::warn!(%error, "plugin death event failed; using vanilla drops");
-                }
+                })
+                .ok()
+        });
+        if let Some(outcome) = outcome {
+            if outcome.keep_inventory && drop_allowed {
+                dropped_stacks.clear();
+            } else if outcome.drops != initial.drops {
+                dropped_stacks = super::item_keep::drop_stacks(dropped_stacks, &outcome.drops)
+                    .into_iter()
+                    .flatten()
+                    .collect();
             }
+            initial.dropped_exp = outcome.dropped_exp;
+            initial.keep_inventory = outcome.keep_inventory;
         }
-        let keep_inventory = outcome.keep_inventory || !drop_allowed;
-        if !keep_inventory {
-            let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
-            let eyes = p.eye_height();
+        let death = p.dies(
+            &dropped_stacks,
+            initial.dropped_exp,
+            initial.keep_inventory,
+            &death_component,
+            damage_cause(kind),
+        );
+        if death.cancelled {
+            p.survival.dead = false;
+            p.survival.death_processed = false;
+            p.survival.death_cause = None;
+            p.survival.health = p.survival.max_health;
+            p.sync_health();
+            return;
+        }
+        p.stats.death();
+        p.last_death = Some((
+            p.dimension.key().to_owned(),
+            [
+                p.pos[0].floor() as i32,
+                p.pos[1].floor() as i32,
+                p.pos[2].floor() as i32,
+            ],
+        ));
+        // `LivingEntity.die`: others see the body fall over.
+        p.broadcast_chunk_others(packet(&EntityEvent {
+            entity_id: p.entity,
+            status: 3,
+        }));
+        let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
+        if !death.keep_inventory {
             for slot in 0..ferrite_inventory::SIZE {
                 p.inventory.set(slot, ferrite_item::ItemStack::empty());
             }
@@ -27421,42 +27769,31 @@ impl Region {
                 .inventory
                 .set_carried(ferrite_item::ItemStack::empty());
             p.init_inventory_menu();
-            for stack in super::item_keep::drop_stacks(dropped_stacks, &outcome.drops) {
-                match stack {
-                    Ok(stack) => {
-                        self.entities.insert(item::scattered_by_player(
-                            feet,
-                            eyes,
-                            &stack,
-                            &mut self.rng,
-                        ));
-                    }
-                    Err(dropped) => {
-                        let _ = dropped;
-                    }
-                }
-            }
-            // `ServerPlayer.dropExperience`: `min(level * 7, 100)` points, split by
-            // `ExperienceOrb.award` and spawned where the player died.
-            let dropped = outcome.dropped_exp.max(0);
-            if dropped > 0 {
-                let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
-                for record in experience::award(feet, dropped) {
-                    self.entities.insert(record);
-                }
-            }
-            p.experience_level = 0;
+        }
+        // A kept inventory leaves nothing here unless a plugin added it.
+        let eyes = p.eye_height();
+        for stack in &death.drops {
+            self.entities
+                .insert(item::scattered_by_player(feet, eyes, stack, &mut self.rng));
+        }
+        // `ServerPlayer.dropExperience`: `min(level * 7, 100)` points, split by
+        // `ExperienceOrb.award` and spawned where the player died.
+        for record in experience::award(feet, death.experience) {
+            self.entities.insert(record);
+        }
+        if !death.keep_level {
+            p.experience_level = death.new_level;
             p.experience_progress = 0.0;
             p.experience_total = 0;
             send(
                 p,
                 &SetExperience {
                     progress: 0.0,
-                    level: VarInt(0),
+                    level: VarInt(death.new_level),
                     total: VarInt(0),
                 },
             );
-            tracing::info!(player = %p.name, dropped, "player died; experience orbs dropped");
+            tracing::info!(player = %p.name, dropped = death.experience, "player died; experience orbs dropped");
         }
         // `ServerPlayer.die` stops riding: the world loop detaches the corpse on its next plan.
         super::ride::request_dismount(p.uuid);
@@ -27464,11 +27801,16 @@ impl Region {
             p,
             &PlayerCombatKill {
                 player_id: VarInt(p.entity),
-                message: death_component.clone(),
+                message: death
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| ferrite_protocol::types::PlainText(String::new())),
             },
         );
         p.sync_health();
-        if rules.show_death_messages {
+        if rules.show_death_messages
+            && let Some(death_component) = death.message
+        {
             let update = packet(&SystemChat {
                 content: death_component,
                 overlay: false,
@@ -27516,6 +27858,11 @@ impl Region {
             }
         };
         self.universal_anger = rules.universal_anger;
+        let hooks = self.damage_hooks(ctx);
+        self.natural = super::plugin_blocks::BlockGuard::new(hooks.clone(), ctx.world_id);
+        super::plugin_entities::attend(&hooks, &mut self.entities, ctx.world_id);
+        self.entities
+            .set_guard(super::plugin_combat::guard(hooks, ctx.world_id));
         {
             let _scope = timings.as_ref().map(|t| t.scope("region/refresh"));
             self.refresh_ticking(ctx, spectator_chunks);
@@ -27669,7 +28016,7 @@ impl Region {
             explosions.extend(
                 p.explosions
                     .drain(..)
-                    .map(move |(c, power, fire)| (c, power, fire, true, Some(uuid))),
+                    .map(move |(c, power, fire)| (c, power, fire, true, Some(uuid), None)),
             );
             for (pos, delay) in p.button_press.drain(..) {
                 self.buttons.schedule(pos, delay);
@@ -27830,7 +28177,8 @@ impl Region {
         }
         stage!("explosions");
         // Vanilla `BedBlock.explodeBed` runs the ordinary `Explosion` and leaves fire behind.
-        for (center, power, fire, breaks, killer) in explosions {
+        for (center, power, fire, breaks, killer, exploding) in explosions {
+            self.exploding = exploding;
             self.explode_by(center, power, breaks, killer, ctx);
             if fire && let Some(source) = ctx.source.as_deref() {
                 let pos = [
@@ -27841,7 +28189,9 @@ impl Region {
                 let mut world =
                     super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
                         .with_signals(&ctx.signals);
-                if let Some(state) = super::fire::placement_state(&world, pos) {
+                if let Some(state) = super::fire::placement_state(&world, pos)
+                    && self.may_light(pos, "EXPLOSION", None, serde_json::Value::Null)
+                {
                     ferrite_fluid::FluidWorld::set_block(
                         &mut world,
                         pos[0],
@@ -28065,6 +28415,7 @@ impl Region {
             let mut world =
                 super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
                     .with_signals(&ctx.signals)
+                    .with_plugins(self.natural.as_ref())
                     .with_ticking(&self.ticking);
             self.fire.tick(
                 &mut world,
@@ -28229,6 +28580,7 @@ impl Region {
             // End gateways and crystal respawns live in blocks, not the entity store.
             self.tick_dragon_effects(ctx);
             if !self.entities.is_empty() {
+                self.show_newcomers(ctx);
                 if has_arrow {
                     self.tick_arrows(ctx);
                 }
@@ -28527,6 +28879,8 @@ impl Region {
                 }
             }
         }
+        self.show_newcomers(ctx);
+        self.entities.watch_newcomers(false);
         stage!("track-entities");
         self.track_entities(ctx);
         let crossing = {
@@ -29435,6 +29789,7 @@ impl Region {
                     mob::state(&self.entities, k)
                         .is_some_and(|m| !m.is_dead() && m.kind.is_hostile())
                 }) {
+                    self.entities.blame(Blame::of("MAGIC"));
                     mob::hurt_with(
                         &mut self.entities,
                         target,
@@ -29728,6 +30083,7 @@ impl Region {
         if let Some(player) = credit {
             mob::credit(&mut self.entities, key, player);
         }
+        self.entities.blame(Blame::by("CUSTOM", aggro.or(credit)));
         if mob::hurt_with(&mut self.entities, key, amount, source, bypass_armor).is_some() {
             if let Some(player) = aggro {
                 let anger_targets = player_anger_targets(&self.players);
@@ -29871,7 +30227,6 @@ impl Region {
     }
 
     /// A plugin's operation on one entity of this region. Returns whether the entity was here.
-    #[cfg(test)]
     pub fn plugin_entity_op(
         &mut self,
         uuid: Uuid,
@@ -29887,8 +30242,33 @@ impl Region {
             return false;
         };
         match op {
-            Op::Remove => return self.kill_entity(uuid),
-            Op::SetVelocity(v) => self.entities.set_vel(key, Vec3::new(v[0], v[1], v[2])),
+            Op::Remove => {
+                self.published_facts.remove(&uuid);
+                if let Some(flags) = self.entities.flags_mut(key) {
+                    flags.set(Flags::REMOVED, true);
+                    flags.set(Flags::NEEDS_SYNC, true);
+                }
+            }
+            Op::Kill => return self.kill_entity(uuid),
+            Op::SetVelocity(v) => {
+                self.entities.set_vel(key, Vec3::new(v[0], v[1], v[2]));
+                if let Some(flags) = self.entities.flags_mut(key) {
+                    flags.set(Flags::NEEDS_SYNC, true);
+                }
+            }
+            Op::Place { pos, yaw, pitch } => {
+                return self.teleport_entity(uuid, *pos, *yaw, *pitch);
+            }
+            Op::Merge(fields) => {
+                return super::plugin_events::change_entity(&mut self.entities, key, fields);
+            }
+            Op::AddEffect(effect, ticks, amplifier) => {
+                self.give_effect(
+                    uuid,
+                    ferrite_entity::effect::MobEffectInstance::new(*effect, *ticks, *amplifier),
+                );
+            }
+            Op::RemoveEffect(effect) => self.remove_effect(uuid, *effect),
             Op::Teleport(p) => {
                 let (yaw, pitch) = self
                     .entities
@@ -29896,8 +30276,14 @@ impl Region {
                     .map_or((0.0, 0.0), |data| (data.yaw, data.pitch));
                 return self.teleport_entity(uuid, *p, yaw, pitch);
             }
-            Op::Damage(amount) => {
-                mob::hurt(&mut self.entities, key, *amount, None);
+            Op::Damage { amount, by } => {
+                let from = by.and_then(|by| self.place_of(by));
+                self.entities.blame(Blame::by("CUSTOM", *by));
+                mob::hurt(&mut self.entities, key, *amount, from);
+                let mob = self.entities.data_mut(key);
+                if let (Some(by), Some(mob)) = (by, mob.and_then(|data| data.mob.as_mut())) {
+                    mob.last_killer = Some(*by);
+                }
             }
             Op::SetItem { material, amount } => {
                 let Some(item_id) = ferrite_item::item_id(material) else {
@@ -30011,6 +30397,21 @@ impl Region {
             }
         }
         true
+    }
+
+    /// Where an entity or a player of this region is.
+    fn place_of(&self, uuid: Uuid) -> Option<ferrite_math::Vec3> {
+        let player = self.players.get(&uuid);
+        let pos = player
+            .map(|player| ferrite_math::Vec3::new(player.pos[0], player.pos[1], player.pos[2]));
+        pos.or_else(|| {
+            let mut keys = self.entities.keys().iter();
+            let key = keys.find(|key| {
+                let data = self.entities.data(**key);
+                data.is_some_and(|data| data.uuid == uuid)
+            })?;
+            self.entities.pos(*key)
+        })
     }
 
     pub fn kill_entity(&mut self, uuid: Uuid) -> bool {
@@ -40855,13 +41256,16 @@ mod event_policy_tests {
                 tree: None,
                 hooks: Some(shared),
             };
+            // The start of a tick does this.
+            let guard = super::super::plugin_combat::guard(region.damage_hooks(&ctx), ctx.world_id);
+            region.entities.set_guard(guard);
             region.explode([8.5, 66.5, 8.5], 4.0, false, &ctx);
         };
 
         let cancel = Arc::new(Scripted::new(Some(0.0)));
         blast(&mut region, &cancel);
         assert_eq!(cancel.seen.lock().unwrap().len(), 1, "the event fired");
-        assert_eq!(cancel.seen.lock().unwrap()[0].2, "ENTITY_EXPLOSION");
+        assert_eq!(cancel.seen.lock().unwrap()[0].2, "BLOCK_EXPLOSION");
         assert_eq!(mob::state(&region.entities, cow).unwrap().health, full);
 
         let pass = Arc::new(Scripted::new(None));
@@ -40889,14 +41293,23 @@ mod event_policy_tests {
         };
         // No shared handle: the player's bridge is used.
         let hooks = resolve_damage_hooks(None, from_players(&player)).expect("player hooks");
-        super::super::explosion::hurt_mob(&mut store, key, 3.0, Some((hooks.0.as_ref(), hooks.1)));
+        store.set_guard(super::super::plugin_combat::guard(
+            Some(hooks),
+            super::super::WorldId::Vanilla(super::super::Dimension::Overworld),
+        ));
+        super::super::explosion::hurt_mob(&mut store, key, 3.0);
         assert_eq!(player.seen.lock().unwrap().len(), 1);
         // A shared handle wins, and the player's bridge is not asked as well.
         let shared = SharedPluginHooks::default();
         let live = Arc::new(Scripted::new(None));
         shared.publish(Some(live.clone()), PluginEventPolicy::Allow);
         let hooks = resolve_damage_hooks(Some(&shared), from_players(&player)).expect("hooks");
-        super::super::explosion::hurt_mob(&mut store, key, 3.0, Some((hooks.0.as_ref(), hooks.1)));
+        store.set_guard(super::super::plugin_combat::guard(
+            Some(hooks),
+            super::super::WorldId::Vanilla(super::super::Dimension::Overworld),
+        ));
+        // Harder than the last one, so it lands right after it.
+        super::super::explosion::hurt_mob(&mut store, key, 5.0);
         assert_eq!(live.seen.lock().unwrap().len(), 1);
         assert_eq!(player.seen.lock().unwrap().len(), 1, "no second event");
         // Nothing attached anywhere: no bridge.

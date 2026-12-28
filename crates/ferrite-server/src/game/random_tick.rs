@@ -68,19 +68,64 @@ trait RandomWorld {
         true
     }
     fn request_tree(&mut self, _request: TreeGrowthRequest) {}
+    /// Whether the block at `from` may light a fire at `at`.
+    fn kindles(&mut self, _at: [i32; 3], _from: [i32; 3], state: u16) -> Option<u16> {
+        Some(state)
+    }
 }
 struct RegionRandomWorld<'a, H = std::collections::hash_map::RandomState> {
     fluid: RegionFluidWorld<'a, H>,
     tree_requests: Vec<TreeGrowthRequest>,
     raining: bool,
     max_snow_height: i32,
+    /// The block that has its random tick now.
+    turn: Option<(Pos, u32)>,
+    /// What plugins said to the change this block makes. Its other changes go with that one.
+    allowed: Option<bool>,
+}
+impl<H: std::hash::BuildHasher> RegionRandomWorld<'_, H> {
+    fn starts(&mut self, turn: Option<(Pos, u32)>) {
+        self.turn = turn;
+        self.allowed = None;
+    }
+
+    /// What `p` turns into once plugins heard of it, or `None` when it stays.
+    fn decided(&mut self, p: Pos, state: u32) -> Option<u32> {
+        let at = |p: Pos| [p.0, p.1, p.2];
+        let origin = self.turn.map(|(from, old)| (at(from), old));
+        let from = self.turn.map_or(p, |(from, _)| from);
+        let Some(event) = super::plugin_blocks::natural_event(origin, at(p), state) else {
+            return (self.allowed != Some(false)).then_some(state);
+        };
+        // Grass spreads to four places on its own account; anything else is one change.
+        let each = self.turn.is_none_or(|(_, old)| named(old, "grass_block"));
+        if let Some(allowed) = self.allowed.filter(|_| !each) {
+            return allowed.then_some(state);
+        }
+        let next = self.fluid.decide(Some(state), |plugins| {
+            plugins.turns(event, at(p), at(from), state)
+        });
+        self.allowed = Some(next.is_some());
+        next
+    }
 }
 impl<H: std::hash::BuildHasher> RandomWorld for RegionRandomWorld<'_, H> {
     fn block(&self, p: Pos) -> u32 {
         FluidWorld::block(&self.fluid, p.0, p.1, p.2)
     }
     fn set_block(&mut self, p: Pos, state: u32) {
+        let state = if self.fluid.asks_plugins() {
+            let Some(state) = self.decided(p, state) else {
+                return;
+            };
+            state
+        } else {
+            state
+        };
         FluidWorld::set_block(&mut self.fluid, p.0, p.1, p.2, state);
+    }
+    fn kindles(&mut self, at: [i32; 3], from: [i32; 3], state: u16) -> Option<u16> {
+        super::fire::FireWorld::kindles(&mut self.fluid, at, from, state)
     }
     fn brightness(&self, p: Pos) -> u8 {
         RegionFluidWorld::brightness(&self.fluid, p.0, p.1, p.2)
@@ -145,6 +190,9 @@ impl super::fire::FireWorld for FireView<'_> {
     }
     fn owns(&self, _: i32, _: i32) -> bool {
         true
+    }
+    fn kindles(&mut self, at: [i32; 3], from: [i32; 3], state: u16) -> Option<u16> {
+        self.0.kindles(at, from, state)
     }
 }
 
@@ -846,16 +894,15 @@ fn grow_bamboo(world: &mut dyn RandomWorld, p: Pos, state: u32, rng: &mut Rng, h
     let below = world.block(below_pos);
     let below2 = world.block(below2_pos);
     let mut leaves = "none";
+    let mut fewer = [None, None];
     if height >= 1 {
         if named(below, "bamboo") && !property(below, "leaves", "none") {
             leaves = "large";
             if named(below2, "bamboo") {
-                if let Some(small) = with_property(below, "leaves", "small") {
-                    world.set_block(below_pos, small);
-                }
-                if let Some(none) = with_property(below2, "leaves", "none") {
-                    world.set_block(below2_pos, none);
-                }
+                fewer = [
+                    with_property(below, "leaves", "small").map(|small| (below_pos, small)),
+                    with_property(below2, "leaves", "none").map(|none| (below2_pos, none)),
+                ];
             }
         } else {
             leaves = "small";
@@ -873,6 +920,9 @@ fn grow_bamboo(world: &mut dyn RandomWorld, p: Pos, state: u32, rng: &mut Rng, h
     };
     if let Some(next) = bamboo_state(age, leaves, stage) {
         world.set_block((p.0, p.1 + 1, p.2), next);
+    }
+    for (at, state) in fewer.into_iter().flatten() {
+        world.set_block(at, state);
     }
 }
 
@@ -922,11 +972,11 @@ fn kelp_tick(world: &mut dyn RandomWorld, p: Pos, state: u32, rng: &mut Rng) {
     if column_height(world, p, &["kelp", "kelp_plant"], 25) >= 25 {
         return;
     }
-    world.set_block(p, default_block("kelp_plant"));
     let next_age = (age(state) + 1).min(25).to_string();
     if let Some(head) = ferrite_data::blocks::state_id("kelp", &[("age", next_age.as_str())]) {
         world.set_block(above, u32::from(head));
     }
+    world.set_block(p, default_block("kelp_plant"));
 }
 
 /// Vanilla `StemBlock.randomTick`. While the stem is young it uses the crop growth speed; at age
@@ -1966,6 +2016,7 @@ impl RandomTicks {
         signals: UnboundedSender<Signal>,
         options: RandomTickOptions,
         fire: &mut super::fire::FireTicks,
+        plugins: Option<&super::plugin_blocks::BlockGuard>,
     ) -> Vec<TurtleEggEvent> {
         let RandomTickOptions {
             speed,
@@ -1978,10 +2029,13 @@ impl RandomTicks {
             fluid: RegionFluidWorld::new(source, held, tracking)
                 .with_spread_vines(spread_vines)
                 .with_signals(&signals)
-                .with_batched_updates(),
+                .with_batched_updates()
+                .with_plugins(plugins),
             tree_requests: Vec::new(),
             raining,
             max_snow_height,
+            turn: None,
+            allowed: None,
         };
         grow_bone_mealed_saplings(
             &mut world,
@@ -2001,6 +2055,7 @@ impl RandomTicks {
                 for _ in 0..speed {
                     if self.rng.next_int(48) == 0 {
                         let index = self.rng.next_int(4096) as usize;
+                        world.starts(None);
                         tick_precipitation(
                             &mut world,
                             chunk.0 * 16 + (index & 15) as i32,
@@ -2077,6 +2132,7 @@ impl RandomTicks {
                             base_y + ((index >> 8) & 15) as i32,
                             base_z + ((index >> 4) & 15) as i32,
                         );
+                        world.starts(Some((pos, state)));
                         if action & ACTION_EGG != 0 {
                             // `TurtleEggBlock.randomTick`: crack twice, then hatch on a night roll.
                             use ferrite_entity::turtle::HatchStep;

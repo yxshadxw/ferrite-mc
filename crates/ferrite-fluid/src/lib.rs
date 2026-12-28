@@ -26,6 +26,14 @@ pub trait FluidWorld {
                 .iter()
                 .all(|&(dx, _, dz)| source_water(self.block(x + dx, y, z + dz)))
     }
+    /// Whether a liquid may flow from one cell into the next.
+    fn flows(&mut self, _from: Position, _to: Position) -> bool {
+        true
+    }
+    /// The block that lava and water make at a place; `None` leaves the liquid there.
+    fn forms(&mut self, _at: Position, state: u32) -> Option<u32> {
+        Some(state)
+    }
     /// Whether the lava source conversion game rule is enabled.
     fn lava_conversion(&self) -> bool {
         false

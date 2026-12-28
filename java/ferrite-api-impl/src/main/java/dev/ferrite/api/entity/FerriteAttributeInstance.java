@@ -19,8 +19,15 @@ public final class FerriteAttributeInstance implements AttributeInstance {
     private final double defaultValue;
     private double baseValue;
     private final Map<Key, AttributeModifier> modifiers = new LinkedHashMap<>();
+    private final Runnable changed;
 
     public FerriteAttributeInstance(Attribute attribute, double defaultValue) {
+        this(attribute, defaultValue, () -> {});
+    }
+
+    /** An attribute that says when it changed, so that its holder can save it. */
+    FerriteAttributeInstance(Attribute attribute, double defaultValue, Runnable changed) {
+        this.changed = changed;
         this.attribute = Objects.requireNonNull(attribute, "attribute");
         this.defaultValue = defaultValue;
         this.baseValue = defaultValue;
@@ -39,6 +46,7 @@ public final class FerriteAttributeInstance implements AttributeInstance {
     @Override
     public void setBaseValue(double value) {
         this.baseValue = value;
+        changed.run();
     }
 
     @Override
@@ -54,6 +62,7 @@ public final class FerriteAttributeInstance implements AttributeInstance {
             throw new IllegalArgumentException("Modifier already applied: " + key);
         }
         modifiers.put(key, modifier);
+        changed.run();
     }
 
     @Override
@@ -64,20 +73,24 @@ public final class FerriteAttributeInstance implements AttributeInstance {
     @Override
     public void removeModifier(AttributeModifier modifier) {
         Objects.requireNonNull(modifier, "modifier");
-        modifiers.remove(modifier.getKey());
+        removeModifier((Key) modifier.getKey());
     }
 
     @Override
     @SuppressWarnings("removal")
     public void removeModifier(UUID uuid) {
         Objects.requireNonNull(uuid, "uuid");
-        modifiers.values().removeIf(m -> uuid.equals(m.getUniqueId()));
+        if (modifiers.values().removeIf(m -> uuid.equals(m.getUniqueId()))) {
+            changed.run();
+        }
     }
 
     @Override
     public void removeModifier(Key key) {
         Objects.requireNonNull(key, "key");
-        modifiers.remove(key);
+        if (modifiers.remove(key) != null) {
+            changed.run();
+        }
     }
 
     @Override

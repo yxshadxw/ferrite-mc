@@ -60,6 +60,8 @@ pub struct BlockInteract<'a> {
 pub enum InteractAction {
     LeftClickBlock = 0,
     RightClickBlock = 1,
+    LeftClickAir = 2,
+    RightClickAir = 3,
 }
 /// Where a player was and where a movement packet takes it; Bukkit's `PlayerMoveEvent`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -313,8 +315,24 @@ pub enum EntityOperation {
     Remove,
     SetVelocity([f64; 3]),
     Teleport([f64; 3]),
-    /// Hurts a mob by this many health points.
-    Damage(f32),
+    /// Moves and turns the entity in the world it is in.
+    Place {
+        pos: [f64; 3],
+        yaw: f32,
+        pitch: f32,
+    },
+    /// Writes these fields of the entity's saved data, as `/data merge entity` does.
+    Merge(super::plugin_events::EntityChange),
+    /// Gives a mob an effect: id, ticks, amplifier.
+    AddEffect(i32, i32, i32),
+    RemoveEffect(i32),
+    /// Kills the entity, with its loot.
+    Kill,
+    /// Hurts a mob by this many health points, on behalf of `by`.
+    Damage {
+        amount: f32,
+        by: Option<uuid::Uuid>,
+    },
     /// Replaces the stack of an item entity (`Item#setItemStack`).
     SetItem {
         material: String,
@@ -447,6 +465,14 @@ pub enum PluginPacket {
     PluginMessage {
         channel: String,
         data: Vec<u8>,
+    },
+    /// What the client may put in place of a part of the command it types: texts, some with the
+    /// JSON of a tooltip.
+    Suggestions {
+        id: i32,
+        start: i32,
+        length: i32,
+        texts: Vec<(String, Option<String>)>,
     },
     Transfer {
         host: String,
@@ -637,6 +663,11 @@ pub struct MapDecoration {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
+    /// Changes the state of a player, by the names `player_view` uses.
+    Change {
+        player: uuid::Uuid,
+        change: serde_json::Value,
+    },
     /// Blocks a plugin wrote, in order.
     Blocks {
         dimension: super::Dimension,
@@ -770,7 +801,18 @@ pub enum PlayerCommand {
     /// An operation on a spawned or known entity, run by the region that owns it.
     EntityOp {
         uuid: uuid::Uuid,
+        dimension: super::Dimension,
+        /// Where the entity was when the plugin asked.
+        pos: [f64; 3],
         op: EntityOperation,
+    },
+    /// A new entity, as `/summon` makes one, that plugins and commands already see.
+    Summon {
+        dimension: super::Dimension,
+        entity: String,
+        pos: [f64; 3],
+        nbt: ferrite_nbt::Compound,
+        uuid: uuid::Uuid,
     },
     /// `World#dropItem` / `dropItemNaturally`.
     DropItem {
@@ -1196,47 +1238,79 @@ pub struct PluginCommandResult {
     pub messages: Vec<PluginMessage>,
 }
 /// Server hooks the game loop forwards to plugins.
+/// What the listeners of an event answered.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EventAnswer {
+    pub cancelled: bool,
+    /// What they changed, by the names the event uses.
+    pub changes: serde_json::Map<String, serde_json::Value>,
+}
 pub trait ServerHooks: Send + Sync {
+    /// Whether a plugin listens to the event of this name. Cheap enough to ask every time.
+    fn listens(&self, _event: &str) -> bool {
+        false
+    }
+    /// Fires an event and waits for its listeners. Only call it when [`Self::listens`] says so,
+    /// and never while holding a lock: a listener may read the world.
+    fn ask(&self, _event: &'static str, _data: serde_json::Value) -> Result<EventAnswer, Error> {
+        Ok(EventAnswer::default())
+    }
+    /// Fires an event that nothing can change any more on the next tick, without waiting.
+    fn tell(&self, _event: &'static str, _data: serde_json::Value) {}
     /// Fires Bukkit's `PlayerJoinEvent` for a player that just joined.
-    fn player_joined(&self, id: uuid::Uuid, name: &str) -> Result<(), Error>;
+    fn player_joined(&self, _id: uuid::Uuid, _name: &str) -> Result<(), Error> {
+        Ok(())
+    }
     /// Fires Bukkit's `PlayerQuitEvent` before the player is removed.
-    fn player_left(&self, id: uuid::Uuid, name: &str) -> Result<(), Error>;
+    fn player_left(&self, _id: uuid::Uuid, _name: &str) -> Result<(), Error> {
+        Ok(())
+    }
     /// Fires Paper's `AsyncChatEvent` and Bukkit's `AsyncPlayerChatEvent`.
     ///
     /// Returns the message after listeners ran, or `None` when one cancelled chat.
-    fn chat(&self, id: uuid::Uuid, name: &str, message: &str) -> Result<Option<String>, Error>;
+    fn chat(&self, _id: uuid::Uuid, _name: &str, message: &str) -> Result<Option<String>, Error> {
+        Ok(Some(message.to_owned()))
+    }
     /// Fires Bukkit's `PlayerMoveEvent`; `false` means a listener cancelled the move.
     fn player_moved(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        movement: &PlayerMove,
-    ) -> Result<bool, Error>;
+        _id: uuid::Uuid,
+        _name: &str,
+        _movement: &PlayerMove,
+    ) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Fires Bukkit's `PlayerInteractEvent` for a block click; `false` means cancelled.
     fn player_interacted(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        action: InteractAction,
-        event: BlockInteract<'_>,
-    ) -> Result<bool, Error>;
+        _id: uuid::Uuid,
+        _name: &str,
+        _action: InteractAction,
+        _event: BlockInteract<'_>,
+    ) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Fires Bukkit's `BlockBreakEvent` before a block is removed; `false` means cancelled.
     fn block_broken(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        event: BlockBreak<'_>,
-    ) -> Result<bool, Error>;
+        _id: uuid::Uuid,
+        _name: &str,
+        _event: BlockBreak<'_>,
+    ) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Fires Bukkit's `BlockPlaceEvent` before a block is placed; `false` means cancelled.
     fn block_placed(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        block: BlockPosition,
-        face: u8,
-        placed: &str,
-        replaced: &str,
-    ) -> Result<bool, Error>;
+        _id: uuid::Uuid,
+        _name: &str,
+        _block: BlockPosition,
+        _face: u8,
+        _placed: &str,
+        _replaced: &str,
+    ) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Fires Bukkit's `EntityChangeBlockEvent` before a non-player entity changes a block;
     /// `false` means cancelled. The default allows the change.
     fn entity_changed_block(
@@ -1262,7 +1336,9 @@ pub trait ServerHooks: Send + Sync {
         Ok(None)
     }
     /// Fires Bukkit's `PlayerCommandPreprocessEvent`; `false` means cancelled.
-    fn player_command(&self, id: uuid::Uuid, name: &str, message: &str) -> Result<bool, Error>;
+    fn player_command(&self, _id: uuid::Uuid, _name: &str, _message: &str) -> Result<bool, Error> {
+        Ok(true)
+    }
     /// Fires Bukkit's `ChunkLoadEvent` after the chunk's packet was queued.
     fn chunk_loaded(&self, _world: uuid::Uuid, _x: i32, _z: i32, _new: bool) -> Result<(), Error> {
         Ok(())
@@ -1421,7 +1497,9 @@ pub trait ServerHooks: Send + Sync {
         Ok(false)
     }
     /// Commands declared by enabled plugins.
-    fn plugin_commands(&self) -> Result<Vec<PluginCommand>, Error>;
+    fn plugin_commands(&self) -> Result<Vec<PluginCommand>, Error> {
+        Ok(Vec::new())
+    }
     /// Runs plugin scheduler tasks and flushes plugin logs for one server tick.
     fn tick(&self) -> Result<(), Error> {
         Ok(())
@@ -1453,9 +1531,11 @@ pub trait ServerHooks: Send + Sync {
     /// Runs a plugin command for `sender`, returning captured `sendMessage` output.
     fn run_plugin_command(
         &self,
-        sender: CommandSender,
-        line: &str,
-    ) -> Result<PluginCommandResult, Error>;
+        _sender: CommandSender,
+        _line: &str,
+    ) -> Result<PluginCommandResult, Error> {
+        Ok(PluginCommandResult::default())
+    }
     /// Region-scheduler tasks that became due this tick; the server routes them to the chunk.
     fn take_region_tasks(&self) -> Vec<RegionTask> {
         Vec::new()

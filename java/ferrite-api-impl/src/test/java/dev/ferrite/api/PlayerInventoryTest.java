@@ -37,8 +37,8 @@ class PlayerInventoryTest {
                     "InvAlice", UUID.randomUUID(), false, GameMode.SURVIVAL, world, 0.5, 65, 0.5));
             FerritePlayerInventory inv = (FerritePlayerInventory) player.getInventory();
 
-            List<PlayerInventorySnapshot> published = new ArrayList<>();
-            inv.setSnapshotSink(published::add);
+            List<com.google.gson.JsonObject> published = new ArrayList<>();
+            inv.setSink(published::add);
 
             NamespacedKey key = new NamespacedKey("ferrite", "soulbound");
             ItemStack sword = new ItemStack(Material.DIAMOND_SWORD, 1);
@@ -70,12 +70,21 @@ class PlayerInventoryTest {
             assertEquals(101, stored.getItemMeta().getCustomModelData());
             assertEquals(true, stored.getPersistentDataContainer().get(key, PersistentDataType.BOOLEAN));
 
-            // Mutating item read from inventory must not affect stored state.
-            stored.editMeta(meta -> meta.setDisplayName("MutatedRead"));
-            assertEquals("Host Blade", inv.getItem(0).getItemMeta().getDisplayName());
-            assertEquals("Host Blade", inv.getItemInMainHand().getItemMeta().getDisplayName());
+            // The stack a plugin reads is the one in the inventory: changing it changes the slot.
+            stored.editMeta(meta -> meta.setLore(List.of("line 1", "line 2")));
+            assertEquals(List.of("line 1", "line 2"), inv.getItemInMainHand().getLore());
+            stored.editMeta(meta -> meta.setLore(List.of("line 1")));
             assertEquals(Material.DIAMOND_HELMET, inv.getHelmet().getType());
-            assertFalse(published.isEmpty());
+
+            // Only the slots that changed go to the server, and only once.
+            published.clear();
+            inv.flush();
+            assertTrue(published.isEmpty());
+            stored.setAmount(3);
+            inv.flush();
+            assertEquals(1, published.size());
+            assertEquals(java.util.Set.of("0"), published.get(0).getAsJsonObject("slots").keySet());
+            stored.setAmount(1);
 
             // Snapshot & serialize boundary round-trip.
             Map<String, Object> serializedSnapshot = inv.serializeSnapshot();

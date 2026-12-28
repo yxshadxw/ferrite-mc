@@ -1770,6 +1770,28 @@ impl Player {
                     data: RestBytes(data),
                 },
             ),
+            PluginPacket::Suggestions {
+                id,
+                start,
+                length,
+                texts,
+            } => send(
+                self,
+                &ferrite_protocol::packets::play::CommandSuggestions {
+                    id: VarInt(id),
+                    start: VarInt(start),
+                    length: VarInt(length),
+                    suggestions: (texts.into_iter())
+                        .map(|(text, tooltip)| {
+                            ferrite_protocol::packets::play::CommandSuggestionEntry {
+                                text,
+                                tooltip: tooltip
+                                    .map(|json| ferrite_protocol::types::PlainText::rich(&json)),
+                            }
+                        })
+                        .collect(),
+                },
+            ),
             PluginPacket::Transfer { host, port } => send(
                 self,
                 &ferrite_protocol::packets::play::Transfer {
@@ -2689,8 +2711,11 @@ impl Player {
         let selected = self.inventory.selected_slot();
         let main = self.inventory.get(selected).clone();
         let off = self.inventory.get(ferrite_inventory::OFFHAND).clone();
-        self.inventory.set(selected, off);
-        self.inventory.set(ferrite_inventory::OFFHAND, main);
+        let Some((main, off)) = self.swapped(off, main) else {
+            return;
+        };
+        self.inventory.set(selected, main);
+        self.inventory.set(ferrite_inventory::OFFHAND, off);
     }
 
     /// The stack in a hand: 0 the main hand, 1 the offhand.

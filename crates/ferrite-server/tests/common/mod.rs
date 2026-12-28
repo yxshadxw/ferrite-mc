@@ -38,6 +38,10 @@ pub struct Bot {
     pub encoder: FrameEncoder,
     pub decoder: FrameDecoder,
     pub inventory: Vec<ferrite_item::ItemStack>,
+    /// The open window, and which of its slots is where the crafting grid's first would be.
+    pub window: (i32, i32),
+    /// The packets [`Bot::during`] read, as far as they are text.
+    pub seen: Vec<String>,
 }
 
 impl Bot {
@@ -71,6 +75,8 @@ impl Bot {
             encoder: FrameEncoder::default(),
             decoder: FrameDecoder::default(),
             inventory: vec![ferrite_item::ItemStack::empty(); 46],
+            window: (0, 0),
+            seen: Vec::new(),
         };
         bot.send(&Intention {
             protocol_version: ferrite_protocol::PROTOCOL_VERSION,
@@ -123,25 +129,96 @@ impl Bot {
         bot
     }
 
+    /// Answers what the server sends for as long as `work` takes.
+    pub async fn during<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            let frame = tokio::select! {
+                biased;
+                done = &mut work => return done,
+                frame = self.read() => frame,
+            };
+            self.answer(&frame).await;
+        }
+    }
+
+    /// Reads until a packet has `needle` in it, and returns that packet as text.
+    pub async fn until_reads(&mut self, needle: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            let frame = self.read().await;
+            let text = String::from_utf8_lossy(&frame).into_owned();
+            if text.contains(needle) {
+                return text;
+            }
+            self.answer(&frame).await;
+        }
+        panic!("nothing with '{needle}' came");
+    }
+
+    async fn answer(&mut self, frame: &[u8]) {
+        let mut body = frame;
+        let id = VarInt::decode(&mut body).unwrap().0;
+        match id {
+            PositionSync::ID => {
+                let sync = PositionSync::decode(&mut body).unwrap();
+                self.send(&ConfirmTeleport {
+                    id: sync.teleport_id,
+                    x: sync.x,
+                    y: sync.y,
+                    z: sync.z,
+                    yaw: sync.yaw,
+                    pitch: sync.pitch,
+                })
+                .await;
+            }
+            11 => {
+                self.send(&ChunkBatchReceived {
+                    chunks_per_tick: 64.0,
+                })
+                .await;
+            }
+            PlayKeepAlive::ID => {
+                let keepalive = PlayKeepAlive::decode(&mut body).unwrap();
+                self.send(&ClientKeepAlive { id: keepalive.id }).await;
+            }
+            _ => {
+                self.seen.push(String::from_utf8_lossy(frame).into_owned());
+                self.record_inventory_packet(id, body);
+            }
+        }
+    }
+
     pub fn record_inventory_packet(&mut self, id: i32, mut body: &[u8]) {
         if id == ContainerContent::<ferrite_item::ItemStack>::ID {
             let content = ContainerContent::<ferrite_item::ItemStack>::decode(&mut body)
                 .expect("decode ContainerContent");
-            if content.window.0 == 0 {
-                for (idx, stack) in content.slots.into_iter().enumerate() {
-                    if idx < self.inventory.len() {
-                        self.inventory[idx] = stack;
-                    }
-                }
+            // Every other window ends with the 36 slots of the player, which the client keeps when
+            // the window closes.
+            let own = content.window.0 == 0;
+            let first = if own {
+                0
+            } else {
+                content.slots.len() as i32 - 45
+            };
+            self.window = (content.window.0, first);
+            for (idx, stack) in content.slots.into_iter().enumerate() {
+                self.show(idx as i32 - first, own, stack);
             }
         } else if id == ContainerSlot::<ferrite_item::ItemStack>::ID {
             let slot = ContainerSlot::<ferrite_item::ItemStack>::decode(&mut body)
                 .expect("decode ContainerSlot");
-            if slot.window.0 == 0
-                && usize::try_from(slot.slot).is_ok_and(|i| i < self.inventory.len())
-            {
-                self.inventory[slot.slot as usize] = slot.item;
+            let own = slot.window.0 == 0;
+            if own || slot.window.0 == self.window.0 {
+                let first = if own { 0 } else { self.window.1 };
+                self.show(i32::from(slot.slot) - first, own, slot.item);
             }
+        }
+    }
+
+    fn show(&mut self, slot: i32, own: bool, item: ferrite_item::ItemStack) {
+        if (if own { 0 } else { 9 }..45).contains(&slot) || (own && slot == 45) {
+            self.inventory[slot as usize] = item;
         }
     }
 
@@ -234,7 +311,10 @@ impl Bot {
                     self.send(&ClientKeepAlive { id: keepalive.id }).await;
                 }
                 CHUNK_DATA => seen += 1,
-                _ => self.record_inventory_packet(id, body),
+                _ => {
+                    self.seen.push(String::from_utf8_lossy(&frame).into_owned());
+                    self.record_inventory_packet(id, body);
+                }
             }
         }
         synced.expect("spawn position")
@@ -502,6 +582,11 @@ impl Console {
         self.wait_from(from, needle).await
     }
 
+    /// Where the log is now, for [`Self::wait_from`].
+    pub fn mark(&self) -> usize {
+        self.logs.lock().unwrap().len()
+    }
+
     /// Waits for a line with `needle` among those from number `from` on.
     pub async fn wait_from(&self, from: usize, needle: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -514,6 +599,8 @@ impl Console {
                     .cloned()
             };
             if let Some(line) = found {
+                // It may come before the region of a player or a block has done its part.
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 return line;
             }
             assert!(
@@ -540,5 +627,13 @@ impl Console {
             .run(&format!("check {name}"), &format!("check {name}: "))
             .await;
         (!line.ends_with(": ok")).then_some(line)
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}", self.log());
+        }
     }
 }

@@ -941,7 +941,9 @@ mod tests {
         let settings = BTreeMap::from([(uuid, flags)]);
 
         let mut sync = RecipeSync::default();
-        let packets = sync.sync(&online, &owned, &settings, None);
+        // Tests that reload packs run at the same time and must not count here.
+        let packs = super::super::packs::current();
+        let packets = sync.sync_from(&packs, &online, &owned, &settings, None);
         let kinds: Vec<i32> = packets.iter().map(|(_, bytes)| split(bytes).0).collect();
         assert_eq!(
             kinds,
@@ -960,7 +962,10 @@ mod tests {
             Some(1),
             "initial join sends replace=true"
         );
-        assert!(sync.sync(&online, &owned, &settings, None).is_empty());
+        assert!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .is_empty()
+        );
         highlights().remove(&uuid);
     }
 

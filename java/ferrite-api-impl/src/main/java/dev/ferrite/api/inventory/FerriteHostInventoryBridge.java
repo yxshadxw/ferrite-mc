@@ -27,14 +27,12 @@ public final class FerriteHostInventoryBridge {
     private FerriteHostInventoryBridge() {}
 
     /**
-     * Attach a snapshot sink and seed the Java inventory from the host's current state.
-     * Later mutations queue to the host without blocking the server thread.
+     * Seeds the Java inventory from the host's current state.
      */
     public static void attach(FerritePlayer player) {
         Objects.requireNonNull(player, "player");
         if (player.getInventory() instanceof FerritePlayerInventory ferriteInventory) {
             UUID uuid = player.getUniqueId();
-            ferriteInventory.setSnapshotSink(snapshot -> pushAsync(uuid, snapshot));
             try {
                 ferriteInventory.applyHostSnapshot(pullSnapshot(uuid));
             } catch (RuntimeException | UnsatisfiedLinkError error) {
@@ -113,27 +111,6 @@ public final class FerriteHostInventoryBridge {
             }
         }
         return PlayerInventorySnapshot.capture(contents, heldSlot);
-    }
-
-    /** Queue an asynchronous inventory update to the embedded Rust host without blocking. */
-    public static String pushAsync(UUID playerUuid, PlayerInventorySnapshot snapshot) {
-        String response = Bootstrap.playerInventorySetAsync(encodeSetRequest(playerUuid, snapshot));
-        try {
-            unwrapResult(JsonParser.parseString(response).getAsJsonObject(), "player.inventory_set_async");
-        } catch (IllegalStateException error) {
-            if (isMissingNativeHost(response)) {
-                // Pure-Java harnesses have no JNI host; a plugin join must still succeed there.
-                System.err.println("Ferrite: inventory write skipped for " + playerUuid + " (no native host)");
-                return response;
-            }
-            throw error;
-        }
-        return response;
-    }
-
-    private static boolean isMissingNativeHost(String response) {
-        return response.contains("\"code\":\"java_exception\"")
-                && (response.contains("UnsatisfiedLinkError") || response.contains("NoClassDefFoundError"));
     }
 
     /**

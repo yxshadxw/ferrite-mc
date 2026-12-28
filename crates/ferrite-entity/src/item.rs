@@ -596,6 +596,20 @@ pub fn pick_up_items(
         if full.is_empty() {
             continue;
         }
+        if store.questioned() {
+            let mut rest = full.clone();
+            if !(picker.inventory.clone()).add(&mut rest, picker.infinite) {
+                continue;
+            }
+            let left = if rest.is_empty() { 0 } else { rest.count };
+            if !store.allows(crate::guard::Question::Picks {
+                item: key,
+                by: picker.uuid,
+                left,
+            }) {
+                continue;
+            }
+        }
         if !picker.inventory.add(&mut full, picker.infinite) {
             continue;
         }

@@ -111,6 +111,77 @@ public final class FerriteItemNbt {
         return stack == null ? ItemStack.empty() : stack;
     }
 
+    /** An item the way the server takes it: {@code id}, {@code count} and all its data; {@code null} for none. */
+    public static Map<String, Object> toServer(ItemStack stack) {
+        if (stack == null || stack.getType() == Material.AIR || stack.getAmount() <= 0) {
+            return null;
+        }
+        Map<String, Object> item = new java.util.LinkedHashMap<>();
+        item.put("id", stack.getType().getKey().toString());
+        item.put("count", stack.getAmount());
+        String data = encodeItemBase64(stack);
+        if (data != null) {
+            item.put("nbt_base64", data);
+        }
+        return item;
+    }
+
+    /** The item the server sent; an empty stack for none. */
+    public static ItemStack fromServer(com.google.gson.JsonElement sent) {
+        if (sent == null || sent.isJsonNull()) {
+            return ItemStack.empty();
+        }
+        JsonObject item = sent.getAsJsonObject();
+        Material material = Material.matchMaterial(item.get("id").getAsString());
+        int count = item.get("count").getAsInt();
+        if (material == null || count <= 0) {
+            return ItemStack.empty();
+        }
+        ItemStack stack = item.has("nbt_base64") && !item.get("nbt_base64").isJsonNull()
+                ? decodeItemBase64(item.get("nbt_base64").getAsString(), material, count)
+                : null;
+        return stack == null ? new ItemStack(material, count) : stack;
+    }
+
+    /** Named binary data in Base64, the form entities and block entities cross to the server in. */
+    public static String writeTree(Map<String, Object> tree) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            out.writeByte(TAG_COMPOUND);
+            writeUtf(out, "");
+            fromTree(tree).write(out);
+        } catch (IOException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return Base64.getEncoder().encodeToString(bytes.toByteArray());
+    }
+
+    /** What {@link #writeTree} wrote. */
+    public static Map<String, Object> readTree(String base64) {
+        byte[] bytes = Base64.getDecoder().decode(base64);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            if (in.readByte() != TAG_COMPOUND) {
+                throw new IllegalArgumentException("the data is not a compound");
+            }
+            readUtf(in);
+            return asMap(toTree(new NbtCompound(readCompoundBody(in))));
+        } catch (IOException corrupt) {
+            throw new IllegalArgumentException("corrupt data", corrupt);
+        }
+    }
+
+    /** The saved form of what plugins keep on something. */
+    public static Map<String, Object> storedTree(PersistentDataContainer stored) {
+        return asMap(toTree(new NbtCompound(encodePdc(stored))));
+    }
+
+    /** Reads what {@link #storedTree} wrote. */
+    public static void readStored(Object tree, PersistentDataContainer into) {
+        if (tree instanceof Map<?, ?> && fromTree(tree) instanceof NbtCompound compound) {
+            decodePdc(compound.entries(), into);
+        }
+    }
+
     static String encodeTree(Map<String, Object> tree) {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(bytes)) {

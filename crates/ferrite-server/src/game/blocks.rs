@@ -343,6 +343,9 @@ pub(super) fn sleep_at(player: &mut Player, head: [i32; 3]) {
 
 /// Both bed halves turn occupied and the player starts sleeping, its head on the pillow.
 fn lie_in_bed(player: &mut Player, head: [i32; 3], foot: [i32; 3]) {
+    if !player.may_enter_bed(head) {
+        return;
+    }
     let mut height = 0.5625;
     for part in [head, foot] {
         if let Some(part_state) = state_at(player, part)
@@ -1308,7 +1311,7 @@ fn use_cake(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bool
         {
             return false;
         }
-        player.survival.food.eat(2, 0.1);
+        player.feed(None, |food| food.eat(2, 0.1));
         player.sync_health();
         if let Some(stack) = ItemStack::from_name(candle) {
             player.menus.popped.push((pos, stack));
@@ -1344,7 +1347,7 @@ fn use_cake(player: &mut Player, pos: [i32; 3], state: u16, block: &str) -> bool
     if !change(player, pos, next) {
         return false;
     }
-    player.survival.food.eat(2, 0.1);
+    player.feed(None, |food| food.eat(2, 0.1));
     player.sync_health();
 
     true
@@ -1450,7 +1453,6 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
     else {
         return;
     };
-    let messages = update.lines.to_vec();
     let side = if update.is_front_text {
         "front_text"
     } else {
@@ -1460,6 +1462,11 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
         player.editing_sign = None;
         return;
     }
+    let Some(messages) = player.sign_lines(pos, update.is_front_text, &update.lines) else {
+        player.editing_sign = None;
+        player.sync_block_entity(pos);
+        return;
+    };
     let result = source.update_block_entity(pos[0], pos[1], pos[2], |entity| {
         let entity = entity.get_or_insert_with(|| {
             let mut data = ferrite_nbt::Compound::new();
@@ -1482,10 +1489,7 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
                 text
             }
         };
-        text.insert(
-            "messages".into(),
-            ferrite_nbt::Tag::List(ferrite_nbt::List::String(messages.clone())),
-        );
+        text.insert("messages".into(), messages.clone());
         entity
             .data
             .insert(side.into(), ferrite_nbt::Tag::Compound(text));
@@ -1502,9 +1506,13 @@ pub fn edit_sign(player: &mut Player, update: &SignUpdate) {
 /// player stands up next to it, facing it.
 pub fn wake(player: &mut Player) {
     player.survival.ticks_since_rest = 0;
-    let Some(pos) = player.sleeping.take() else {
+    let Some(pos) = player.sleeping else {
         return;
     };
+    if !player.may("player_bed_leave", || super::plugin_events::at(pos)) {
+        return;
+    }
+    player.sleeping = None;
     player.survival.shaken = false;
     let up = ferrite_net::game::packet(&ferrite_protocol::packets::play::Animate {
         id: ferrite_protocol::VarInt(player.entity),

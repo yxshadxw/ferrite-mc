@@ -13,7 +13,6 @@ import com.destroystokyo.paper.ClientOption;
 import com.destroystokyo.paper.SkinParts;
 import com.destroystokyo.paper.block.TargetBlockInfo;
 import com.destroystokyo.paper.profile.ProfileProperty;
-import dev.ferrite.api.entity.FerriteEntitySnapshot;
 import dev.ferrite.api.entity.FerritePlayer;
 import dev.ferrite.api.test.TestPlugin;
 import dev.ferrite.api.test.TestServer;

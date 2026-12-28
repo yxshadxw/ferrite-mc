@@ -10,10 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrite_plugin_host::{PluginHost, PluginHostConfig};
-use ferrite_server::game::plugin_types::{
-    BlockBreak, BlockInteract, BlockPosition, CommandSender, InteractAction, MessageContent,
-    ServerHooks,
-};
+use ferrite_server::game::plugin_types::{CommandSender, MessageContent, ServerHooks};
 use ferrite_server::plugin_host::HostHooks;
 
 fn java_tool(home: &Path, name: &str) -> PathBuf {
@@ -323,39 +320,24 @@ fn plugin_host_hooks_round_trip_events_command_scheduler_and_shutdown() {
     let events = data.join("hooks-events.txt");
     let player = uuid::Uuid::from_u128(7);
 
-    hooks.player_joined(player, "Alice").expect("player_joined");
+    let alice = serde_json::json!({"player_uuid": player.to_string(), "player_name": "Alice"});
+    hooks.ask("player_join", alice.clone()).expect("join");
     assert!(read(&events).contains("event:player_join:Alice:null:null"));
-    hooks.player_left(player, "Alice").expect("player_left");
+    hooks.ask("player_quit", alice).expect("quit");
     assert!(read(&events).contains("event:player_quit:Alice:null:null"));
-    let block = BlockPosition { x: 1, y: 64, z: 2 };
+    let at = |action: Option<&str>| {
+        serde_json::json!({
+            "player_uuid": player.to_string(), "player_name": "Alice",
+            "world": "minecraft:the_nether", "x": 1, "y": 64, "z": 2, "action": action,
+        })
+    };
     assert!(
-        !hooks
-            .block_broken(
-                player,
-                "Alice",
-                BlockBreak {
-                    world: "minecraft:the_nether",
-                    block,
-                    material: "minecraft:stone",
-                },
-            )
-            .unwrap(),
+        hooks.ask("block_break", at(None)).unwrap().cancelled,
         "a cancelling block_break listener blocks the break synchronously"
     );
+    let clicked = hooks.ask("player_interact", at(Some("right_click_block")));
     assert!(
-        hooks
-            .player_interacted(
-                player,
-                "Alice",
-                InteractAction::RightClickBlock,
-                BlockInteract {
-                    world: "minecraft:the_nether",
-                    block,
-                    face: 1,
-                    material: "minecraft:stone",
-                },
-            )
-            .unwrap(),
+        !clicked.unwrap().cancelled,
         "a non-cancelling player_interact listener allows the interaction synchronously"
     );
     assert!(

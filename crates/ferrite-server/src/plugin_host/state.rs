@@ -435,6 +435,28 @@ impl WorldStateProvider {
     }
 
     /// Queues new data for the block entity at a position; the block itself stays.
+    /// Reads or writes what is known of the entities of the game.
+    pub(super) fn with_entities<T>(
+        &self,
+        run: impl FnOnce(&mut EntityIndex) -> T,
+    ) -> Result<T, StateError> {
+        let index = self.entity_index.lock().clone();
+        let index = index.ok_or_else(StateError::unavailable)?;
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(run(&mut index))
+    }
+
+    /// Has the game loop do something.
+    pub(super) fn send(
+        &self,
+        command: crate::game::plugin_types::PlayerCommand,
+    ) -> Result<(), StateError> {
+        let sender = self.command_tx.read().clone();
+        sender
+            .and_then(|sender| sender.send(command).ok())
+            .ok_or_else(StateError::unavailable)
+    }
+
     pub(super) fn queue_block_entity(
         &self,
         world: &str,
@@ -576,7 +598,9 @@ impl WorldStateProvider {
     }
 }
 
-fn encode_slot_patch(stack: &ferrite_item::ItemStack) -> Result<InventorySlotPatch, StateError> {
+pub(crate) fn encode_slot_patch(
+    stack: &ferrite_item::ItemStack,
+) -> Result<InventorySlotPatch, StateError> {
     let id = stack
         .name()
         .ok_or_else(|| StateError::invalid(format!("unregistered item id {}", stack.item)))?
@@ -598,7 +622,9 @@ fn encode_slot_patch(stack: &ferrite_item::ItemStack) -> Result<InventorySlotPat
     })
 }
 
-fn decode_slot_patch(patch: &InventorySlotPatch) -> Result<ferrite_item::ItemStack, StateError> {
+pub(crate) fn decode_slot_patch(
+    patch: &InventorySlotPatch,
+) -> Result<ferrite_item::ItemStack, StateError> {
     if patch.count <= 0 || patch.count > 99 {
         return Err(StateError::invalid(format!(
             "slot count {} out of range 1..=99",

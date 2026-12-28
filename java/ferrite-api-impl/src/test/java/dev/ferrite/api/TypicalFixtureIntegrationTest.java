@@ -108,7 +108,7 @@ class TypicalFixtureIntegrationTest {
                 assertTrue(lowest >= 0, "missing lowest-priority join: " + log);
                 assertTrue(monitor > lowest, "LOWEST must run before MONITOR: " + log);
                 assertHas(log, "inventory:main-hand=Inventory Blade:lore=[inv lore]:damage=4:pdc=77");
-                assertHas(log, "inventory:copy-isolated=true");
+                assertHas(log, "inventory:same-stack=true");
                 assertHas(log, "inventory:add-remove=addOverflow=0:removeOverflow=0:remaining=3");
                 assertHas(log, "player-feedback:scoreboard=true");
 

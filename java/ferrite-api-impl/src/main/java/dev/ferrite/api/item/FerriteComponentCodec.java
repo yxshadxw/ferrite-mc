@@ -209,7 +209,8 @@ public final class FerriteComponentCodec {
         return ((ParameterizedType) type).getActualTypeArguments()[index];
     }
 
-    private static Object write(Type declared, Object value) {
+    /** The saved form of a value the API declares as {@code declared}; {@code null} for none. */
+    public static Object write(Type declared, Object value) {
         Class<?> type = raw(declared);
         return switch (value) {
             case null -> null;
@@ -403,7 +404,8 @@ public final class FerriteComponentCodec {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static Object read(Type declared, Object tree) {
+    /** The value whose saved form is {@code tree}. */
+    public static Object read(Type declared, Object tree) {
         Class<?> type = raw(declared);
         if (type == int.class || type == Integer.class) {
             return integer(tree, 0);

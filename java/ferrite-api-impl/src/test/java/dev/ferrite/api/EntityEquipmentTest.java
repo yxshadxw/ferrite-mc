@@ -2,16 +2,14 @@ package dev.ferrite.api;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.ferrite.api.entity.FerriteEntitySnapshot;
 import dev.ferrite.api.entity.FerritePlayer;
+import dev.ferrite.api.test.TestEntities;
 import dev.ferrite.api.test.TestServer;
 import dev.ferrite.api.world.FerriteWorld;
-import java.util.Map;
 import java.util.UUID;
 import org.bukkit.GameMode;
 import org.bukkit.Material;
@@ -50,12 +48,11 @@ class EntityEquipmentTest {
                 equipment.setBoots(boots);
             });
 
-            // Defensive copy on set & get.
+            // The inventory keeps its own copy of what is set.
             sword.setAmount(42);
             ItemStack readSword = equipment.getItemInMainHand();
             assertEquals(Material.DIAMOND_SWORD, readSword.getType());
             assertEquals(1, readSword.getAmount());
-            assertNotSame(readSword, equipment.getItemInMainHand());
 
             assertEquals(Material.SHIELD, equipment.getItem(EquipmentSlot.OFF_HAND).getType());
             assertEquals(Material.DIAMOND_HELMET, equipment.getHelmet().getType());
@@ -90,33 +87,17 @@ class EntityEquipmentTest {
     }
 
     @Test
-    void livingEntitySnapshotEquipmentSupportsAllSixSlotsAndDefensiveCopies() throws Exception {
+    void livingEntityEquipmentSupportsAllSixSlotsAndDefensiveCopies() throws Exception {
         try (TestServer server = new TestServer()) {
             FerriteWorld world = server.runtime().world("world");
-            Entity entity = FerriteEntitySnapshot.create(
-                    world,
-                    UUID.randomUUID(),
-                    EntityType.ZOMBIE,
-                    "Zombie",
-                    null,
-                    2.5,
-                    65.0,
-                    3.5,
-                    0.0f,
-                    0.0f,
-                    0.0,
-                    0.0,
-                    0.0,
-                    20.0,
-                    12,
-                    Map.of(
-                            EquipmentSlot.HAND, new ItemStack(Material.IRON_SWORD, 1),
-                            EquipmentSlot.HEAD, new ItemStack(Material.GOLDEN_HELMET, 1)));
-
+            Entity entity = TestEntities.create(
+                    world, UUID.randomUUID(), EntityType.ZOMBIE, 2.5, 65.0, 3.5, 12);
             assertTrue(entity instanceof LivingEntity);
             LivingEntity living = (LivingEntity) entity;
             EntityEquipment equipment = living.getEquipment();
             assertNotNull(equipment);
+            equipment.setItemInMainHand(new ItemStack(Material.IRON_SWORD, 1));
+            equipment.setHelmet(new ItemStack(Material.GOLDEN_HELMET, 1));
 
             assertEquals(Material.IRON_SWORD, equipment.getItemInMainHand().getType());
             assertEquals(Material.GOLDEN_HELMET, equipment.getHelmet().getType());

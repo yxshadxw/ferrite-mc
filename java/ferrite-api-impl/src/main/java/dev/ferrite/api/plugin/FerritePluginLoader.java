@@ -65,20 +65,18 @@ public final class FerritePluginLoader implements PluginLoader {
     public Map<Class<? extends Event>, Set<RegisteredListener>> createRegisteredListeners(
             Listener listener, Plugin plugin) {
         Map<Class<? extends Event>, Set<RegisteredListener>> result = new LinkedHashMap<>();
-        for (Method method : listener.getClass().getMethods()) {
+        for (Method method : methods(listener, plugin)) {
             EventHandler annotation = method.getAnnotation(EventHandler.class);
             if (annotation == null || method.isBridge() || method.isSynthetic()) {
                 continue;
             }
-            if (Modifier.isStatic(method.getModifiers())) {
-                throw new IllegalArgumentException(
-                        "Listener method " + method + " must not be static");
-            }
             Class<?>[] parameters = method.getParameterTypes();
             if (parameters.length != 1 || !Event.class.isAssignableFrom(parameters[0])) {
-                throw new IllegalArgumentException("Listener method " + method
-                        + " must have exactly one Event parameter");
+                plugin.getLogger().severe("Listener method " + method.toGenericString()
+                        + " must have exactly one Event parameter; it is ignored");
+                continue;
             }
+            method.setAccessible(true);
             @SuppressWarnings("unchecked")
             Class<? extends Event> eventClass = (Class<? extends Event>) parameters[0];
             EventExecutor executor = EventExecutor.create(method, eventClass);
@@ -91,6 +89,19 @@ public final class FerritePluginLoader implements PluginLoader {
             result.computeIfAbsent(eventClass, ignored -> new LinkedHashSet<>()).add(registered);
         }
         return result;
+    }
+
+    /** All methods of a listener: the public ones of its parents too, and its own whatever they are. */
+    private static Set<Method> methods(Listener listener, Plugin plugin) {
+        Set<Method> methods = new LinkedHashSet<>();
+        try {
+            methods.addAll(java.util.Arrays.asList(listener.getClass().getMethods()));
+            methods.addAll(java.util.Arrays.asList(listener.getClass().getDeclaredMethods()));
+        } catch (NoClassDefFoundError missing) {
+            plugin.getLogger().severe("The events of " + listener.getClass().getName()
+                    + " are ignored because " + missing.getMessage() + " does not exist");
+        }
+        return methods;
     }
 
     @Override
