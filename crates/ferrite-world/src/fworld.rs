@@ -110,7 +110,10 @@ impl CompressedChunkRecord {
             max: MAX_FWORLD_UNCOMPRESSED_BYTES,
         })?;
         let checksum = xxh32(raw, 0);
-        let stored = compress_payload(compression, raw)?;
+        let mut stored = compress_payload(compression, raw)?;
+        // The LZ4 and Zstd one-shot compressors reserve the worst-case output size, about the
+        // raw size. The record stays in RAM for as long as the world is open.
+        stored.shrink_to_fit();
         Ok(Self {
             raw_len,
             checksum,
@@ -1380,6 +1383,25 @@ fn read_bounded_stream<R: Read>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stored_record_does_not_keep_the_compressors_worst_case_buffer() {
+        let raw = vec![7u8; 128 * 1024];
+        for compression in [
+            super::BlobCompression::Lz4,
+            super::BlobCompression::Zlib,
+            super::BlobCompression::Gzip,
+            super::BlobCompression::Zstd,
+        ] {
+            let record = super::CompressedChunkRecord::compress(&raw, compression).unwrap();
+            assert!(
+                record.stored.capacity() < raw.len() / 8,
+                "{compression:?} keeps {} bytes for {}",
+                record.stored.capacity(),
+                record.stored.len()
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

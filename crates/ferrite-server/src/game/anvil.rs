@@ -2436,9 +2436,11 @@ impl AnvilChunkSource {
                     if fworld.dirty.swap(false, Ordering::AcqRel) {
                         let store = Arc::clone(fworld);
                         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            // A read lock: chunk loads go on while the blob is written, and
+                            // `flush_lock` already keeps two writes of it apart.
                             store
                                 .world
-                                .write()
+                                .read()
                                 .unwrap()
                                 .write_file_atomic(&store.blob_path)?;
                             Ok(())
