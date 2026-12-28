@@ -1,3 +1,4 @@
+pub(super) mod editors;
 use super::{
     PluginEventPolicy,
     chunk::{ChunkSource, FlatGenerator},
@@ -3591,54 +3592,6 @@ impl Player {
         if super::command_block::edit(source, pos, packet) {
             self.sync_block_entity(pos);
         }
-    }
-
-    fn edit_jigsaw_block(&mut self, packet: &ServerboundSetJigsawBlock) {
-        if self.permission < 2 || self.gamemode == 3 || !self.infinite_materials() {
-            return;
-        }
-        let Some(source) = &self.source else {
-            return;
-        };
-        let pos = [packet.pos.x, packet.pos.y, packet.pos.z];
-        let mut be = ferrite_nbt::Compound::new();
-        be.insert(
-            "id".to_owned(),
-            ferrite_nbt::Tag::String("minecraft:jigsaw".to_owned()),
-        );
-        be.insert("x".to_owned(), ferrite_nbt::Tag::Int(pos[0]));
-        be.insert("y".to_owned(), ferrite_nbt::Tag::Int(pos[1]));
-        be.insert("z".to_owned(), ferrite_nbt::Tag::Int(pos[2]));
-        be.insert(
-            "name".to_owned(),
-            ferrite_nbt::Tag::String(packet.name.clone()),
-        );
-        be.insert(
-            "target".to_owned(),
-            ferrite_nbt::Tag::String(packet.target.clone()),
-        );
-        be.insert(
-            "pool".to_owned(),
-            ferrite_nbt::Tag::String(packet.pool.clone()),
-        );
-        be.insert(
-            "final_state".to_owned(),
-            ferrite_nbt::Tag::String(packet.final_state.clone()),
-        );
-        be.insert(
-            "joint".to_owned(),
-            ferrite_nbt::Tag::String(packet.joint.clone()),
-        );
-        be.insert(
-            "selection_priority".to_owned(),
-            ferrite_nbt::Tag::Int(packet.selection_priority.0),
-        );
-        be.insert(
-            "placement_priority".to_owned(),
-            ferrite_nbt::Tag::Int(packet.placement_priority.0),
-        );
-        super::commands_world::WorldBlocks::set_block_entity(source.as_ref(), pos, &be);
-        self.sync_block_entity(pos);
     }
 
     pub(crate) fn give_picked_item(&mut self, stack: ferrite_item::ItemStack) {
@@ -8762,7 +8715,6 @@ impl Player {
                 }
                 ServerboundPlay::SignUpdate(p) => super::blocks::edit_sign(self, &p),
                 ServerboundPlay::SetCommandBlock(p) => self.edit_command_block(&p),
-                ServerboundPlay::SetJigsawBlock(p) => self.edit_jigsaw_block(&p),
                 ServerboundPlay::EditBook(p) => self.handle_edit_book(&p),
                 ServerboundPlay::PickItemFromBlock(p) => self.pick_item_from_block(&p),
                 ServerboundPlay::PickItemFromEntity(p) => {

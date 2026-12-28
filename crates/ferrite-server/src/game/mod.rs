@@ -4305,6 +4305,12 @@ async fn run(
                           broadcast_game_rule_updates(&online, updated);
                       }
                   }
+                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::SetJigsawBlock(_) | ServerboundPlay::JigsawGenerate(_) | ServerboundPlay::SetStructureBlock(_) | ServerboundPlay::SetTestBlock(_) | ServerboundPlay::TestInstanceBlockAction(_)) } => {
+                    if permissions.get(&uuid).copied().unwrap_or(0)>=2 && mailboxes.get(&uuid).is_some_and(|m|m.0==session)
+                       && let Some(&world)=player_worlds.get(&uuid) {
+                        region::editors::schedule(&worlds,world,uuid,session,action);
+                    }
+                  },
                   GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::EntityTagQuery(_) | ServerboundPlay::SetCommandMinecart(_) | ServerboundPlay::SpectatorAction(_) | ServerboundPlay::TeleportToEntity(_)) } => {
                     if let Some((_,mailbox,_))=mailboxes.get(&uuid).filter(|m|m.0==session) {
                         play_actions::Actions{worlds:&worlds,dimensions:&dimensions,catalog:&runtime_world_catalog,online:&online,locations:&player_worlds,state:&command_state,index:&command_entities}
