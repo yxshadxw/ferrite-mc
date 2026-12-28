@@ -1140,7 +1140,7 @@ fn dress(bare: &str, data: &mut EntityData, saved: &Compound) {
     }
 }
 
-const DYES: [&str; 16] = [
+pub(super) const DYES: [&str; 16] = [
     "white",
     "orange",
     "magenta",

@@ -15,6 +15,7 @@ use ferrite_command::{
 use serde_json::Value;
 
 use super::commands::{Action, Feedback, Source, entity, failure, send};
+use super::predicates::{BlockFacts, Context, EntityFacts, condition};
 
 fn namespaced(raw: &str) -> String {
     if raw.contains(':') {
@@ -24,7 +25,7 @@ fn namespaced(raw: &str) -> String {
     }
 }
 
-fn data_file(kind: &str, id: &str) -> Option<Value> {
+pub(super) fn data_file(kind: &str, id: &str) -> Option<Value> {
     let id = id.strip_prefix("minecraft:").unwrap_or(id);
     if id.contains("..") {
         return None;
@@ -38,130 +39,8 @@ fn data_file(kind: &str, id: &str) -> Option<Value> {
         .and_then(|text| serde_json::from_str(&text).ok())
 }
 
-/// What a provider can look at about an entity: its type, position and dimension. The command
-/// entity snapshot carries nothing else (no health, equipment or flags), so predicates that ask
-/// for more never match.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EntityFacts {
-    /// Entity type id (`minecraft:pig`), `minecraft:player` for a player.
-    pub kind: String,
-    pub pos: [f64; 3],
-    /// Dimension id (`minecraft:overworld`).
-    pub dimension: String,
-    /// A mob's current health (the NBT `Health` a `minecraft:nbt` predicate can match).
-    pub health: Option<f32>,
-}
-
-/// What a provider can look at: the block it is evaluated for, if any, and the entity of the
-/// `entity` source (vanilla's `TARGET_ENTITY`) or the executing entity of the `default` source
-/// (`THIS_ENTITY`).
-#[derive(Default, Clone)]
-pub struct Context {
-    pub block: Option<(String, Vec<(String, String)>)>,
-    pub target_entity: Option<EntityFacts>,
-    pub this_entity: Option<EntityFacts>,
-}
-
-fn in_range(range: &Value, value: f64) -> bool {
-    match range {
-        Value::Number(exact) => exact.as_f64() == Some(value),
-        Value::Object(bounds) => {
-            bounds
-                .get("min")
-                .and_then(Value::as_f64)
-                .is_none_or(|min| value >= min)
-                && bounds
-                    .get("max")
-                    .and_then(Value::as_f64)
-                    .is_none_or(|max| value <= max)
-        }
-        _ => false,
-    }
-}
-
-/// `entity_properties`: the `minecraft:entity_type` and `minecraft:location` (position and
-/// dimension) entries are evaluated; any other entry fails because the data is not there.
-fn entity_matches(facts: &EntityFacts, predicate: &Value) -> bool {
-    let Some(entries) = predicate.as_object() else {
-        return false;
-    };
-    entries.iter().all(|(key, wanted)| match key.as_str() {
-        "minecraft:entity_type" => {
-            let one = |name: &str| match name.strip_prefix('#') {
-                Some(tag) => ferrite_data::tags::contains(
-                    "entity_type",
-                    tag.strip_prefix("minecraft:").unwrap_or(tag),
-                    facts.kind.strip_prefix("minecraft:").unwrap_or(&facts.kind),
-                ),
-                None => namespaced(name) == facts.kind,
-            };
-            match wanted {
-                Value::String(name) => one(name),
-                Value::Array(names) => names.iter().filter_map(Value::as_str).any(one),
-                _ => false,
-            }
-        }
-        // `NbtPredicate`: the SNBT (a string, or a compound) must be contained in the entity's
-        // data. Only the fields the command view has are there: `id`, `Pos` and `Health` (mobs).
-        "minecraft:nbt" => {
-            let expected = match wanted {
-                Value::String(text) => ferrite_nbt::snbt::parse(text).ok(),
-                _ => None,
-            };
-            expected.is_some_and(|expected| {
-                super::selectors::nbt_matches(&expected, &entity_nbt(facts))
-            })
-        }
-        "minecraft:location" => wanted.as_object().is_some_and(|location| {
-            location.iter().all(|(field, value)| match field.as_str() {
-                "dimension" => value.as_str().map(namespaced).as_deref() == Some(&facts.dimension),
-                "position" => value.as_object().is_some_and(|axes| {
-                    axes.iter().all(|(axis, range)| match axis.as_str() {
-                        "x" => in_range(range, facts.pos[0]),
-                        "y" => in_range(range, facts.pos[1]),
-                        "z" => in_range(range, facts.pos[2]),
-                        _ => false,
-                    })
-                }),
-                _ => false,
-            })
-        }),
-        _ => false,
-    })
-}
-
-/// The NBT a `minecraft:nbt` entity predicate is matched against.
-fn entity_nbt(facts: &EntityFacts) -> ferrite_nbt::Tag {
-    use ferrite_nbt::{Compound, List, Tag};
-    let mut nbt = Compound::new();
-    nbt.insert("id".into(), Tag::String(facts.kind.clone()));
-    nbt.insert("Pos".into(), Tag::List(List::Double(facts.pos.to_vec())));
-    if let Some(health) = facts.health {
-        nbt.insert("Health".into(), Tag::Float(health));
-    }
-    Tag::Compound(nbt)
-}
-
-fn blocks_match(blocks: &Value, name: &str) -> bool {
-    match blocks {
-        Value::String(one) => match one.strip_prefix('#') {
-            Some(tag) => ferrite_data::tags::contains(
-                "block",
-                tag.strip_prefix("minecraft:").unwrap_or(tag),
-                name.strip_prefix("minecraft:").unwrap_or(name),
-            ),
-            None => namespaced(one) == name,
-        },
-        Value::Array(many) => many.iter().any(|b| blocks_match(b, name)),
-        _ => false,
-    }
-}
-
 /// Evaluates the predicate `id` for `/execute if|unless predicate`. Datapack predicates win over
 /// the extracted vanilla ones; `None` means no pack and no vanilla data defines it.
-/// Condition types outside the supported set (`match_block`, `block_state_property`,
-/// `entity_properties`, `location_check`, `value_check`, `reference`, `inverted`, `all_of`,
-/// `any_of`) evaluate false, like a context that lacks the data they need.
 pub(super) fn evaluate_predicate(
     store: &super::functions::FunctionStore,
     id: &str,
@@ -184,232 +63,23 @@ pub(super) fn evaluate_inline(text: &str, ctx: &Context) -> Result<bool, String>
     Ok(condition(&tag_to_json(&tag), ctx, 0))
 }
 
-fn condition(value: &Value, ctx: &Context, depth: u8) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    if let Some(id) = value.as_str() {
-        return data_file("predicate", id).is_some_and(|v| condition(&v, ctx, depth + 1));
-    }
-    if let Some(list) = value.as_array() {
-        return list.iter().all(|t| condition(t, ctx, depth + 1));
-    }
-    let kind = value.get("type").and_then(Value::as_str).map(namespaced);
-    match kind.as_deref() {
-        Some("minecraft:match_block") => {
-            let Some((name, props)) = &ctx.block else {
-                return false;
-            };
-            blocks_match(&value["blocks"], name)
-                && value["state"].as_object().is_none_or(|wanted| {
-                    wanted.iter().all(|(k, v)| {
-                        props
-                            .iter()
-                            .any(|(pk, pv)| pk == k && Some(pv.as_str()) == v.as_str())
-                    })
-                })
-        }
-        Some("minecraft:block_state_property") => {
-            let Some((name, props)) = &ctx.block else {
-                return false;
-            };
-            value["block"]
-                .as_str()
-                .is_some_and(|b| namespaced(b) == *name)
-                && value["properties"].as_object().is_none_or(|wanted| {
-                    wanted.iter().all(|(k, v)| {
-                        props
-                            .iter()
-                            .any(|(pk, pv)| pk == k && Some(pv.as_str()) == v.as_str())
-                    })
-                })
-        }
-        Some("minecraft:entity_properties") => {
-            let facts = match value["entity"].as_str() {
-                Some("this") => ctx.this_entity.as_ref(),
-                Some("target_entity") => ctx.target_entity.as_ref(),
-                _ => None,
-            };
-            facts.is_some_and(|facts| entity_matches(facts, &value["predicate"]))
-        }
-        Some("minecraft:location_check") => {
-            let Some(predicate) = value.get("predicate").and_then(Value::as_object) else {
-                return false;
-            };
-            predicate
-                .iter()
-                .all(|(field, expected)| match field.as_str() {
-                    "dimension" => ctx.this_entity.as_ref().is_some_and(|facts| {
-                        expected.as_str().map(namespaced).as_deref() == Some(&facts.dimension)
-                    }),
-                    "position" => ctx.this_entity.as_ref().is_some_and(|facts| {
-                        expected.as_object().is_some_and(|axes| {
-                            axes.iter().all(|(axis, range)| match axis.as_str() {
-                                "x" => in_range(range, facts.pos[0]),
-                                "y" => in_range(range, facts.pos[1]),
-                                "z" => in_range(range, facts.pos[2]),
-                                _ => false,
-                            })
-                        })
-                    }),
-                    "block" => ctx.block.as_ref().is_some_and(|(name, props)| {
-                        expected.as_object().is_some_and(|b| {
-                            b.get("blocks")
-                                .is_none_or(|blocks| blocks_match(blocks, name))
-                                && b.get("state")
-                                    .and_then(Value::as_object)
-                                    .is_none_or(|wanted| {
-                                        wanted.iter().all(|(k, v)| {
-                                            props.iter().any(|(pk, pv)| {
-                                                pk == k && Some(pv.as_str()) == v.as_str()
-                                            })
-                                        })
-                                    })
-                        })
-                    }),
-                    _ => false,
-                })
-        }
-        Some("minecraft:value_check") => {
-            let val = value["value"]
-                .as_f64()
-                .or_else(|| value["value"]["value"].as_f64());
-            val.is_some_and(|v| in_range(&value["range"], v))
-        }
-        Some("minecraft:random_chance") => {
-            let Some(chance) = value["chance"]
-                .as_f64()
-                .or_else(|| value["chance"]["value"].as_f64())
-            else {
-                return false;
-            };
-            if chance <= 0.0 {
-                return false;
-            }
-            if chance >= 1.0 {
-                return true;
-            }
-            let bits = std::hash::BuildHasher::hash_one(
-                &std::collections::hash_map::RandomState::new(),
-                depth,
-            );
-            let roll = ((bits >> 11) as f64) / ((1u64 << 53) as f64);
-            roll < chance
-        }
-        Some("minecraft:reference") => value["name"]
-            .as_str()
-            .and_then(|id| data_file("predicate", id))
-            .is_some_and(|v| condition(&v, ctx, depth + 1)),
-        Some("minecraft:inverted") => !condition(&value["term"], ctx, depth + 1),
-        Some("minecraft:all_of") => value["terms"]
-            .as_array()
-            .is_some_and(|terms| terms.iter().all(|t| condition(t, ctx, depth + 1))),
-        Some("minecraft:any_of") => value["terms"]
-            .as_array()
-            .is_some_and(|terms| terms.iter().any(|t| condition(t, ctx, depth + 1))),
-        _ => false,
-    }
-}
-
-/// Evaluates a provider JSON value; `kind` is `context_int_provider` or `context_float_provider`.
-pub fn evaluate(
-    value: &Value,
+/// The provider written in the command as the JSON the evaluator reads: a registry id
+/// (`minecraft:brewing/x`) or an inline SNBT compound.
+fn provider_json(
+    ctx: &CommandContext<Source>,
+    raw: &str,
     kind: &str,
-    ctx: &Context,
-    rng: &mut dyn FnMut(u64) -> u64,
-    depth: u8,
-) -> Option<f64> {
-    if depth > 16 {
-        return None;
-    }
-    match value {
-        Value::Number(n) => n.as_f64(),
-        Value::String(id) => {
-            let inner = data_file(kind, id)?;
-            evaluate(&inner, kind, ctx, rng, depth + 1)
-        }
-        Value::Object(_) => match value["type"].as_str()? {
-            "minecraft:conditional" => {
-                let branch = if condition(&value["condition"], ctx, 0) {
-                    &value["on_true"]
-                } else {
-                    &value["on_false"]
-                };
-                evaluate(branch, kind, ctx, rng, depth + 1)
-            }
-            "minecraft:div" => {
-                let left = evaluate(&value["left"], kind, ctx, rng, depth + 1)?;
-                let right = evaluate(&value["right"], kind, ctx, rng, depth + 1)?;
-                Some(if right == 0.0 { 0.0 } else { left / right })
-            }
-            "minecraft:number_dispatcher" => {
-                for case in value["cases"].as_array().into_iter().flatten() {
-                    if condition(&case["condition"], ctx, 0) {
-                        return evaluate(&case["value"], kind, ctx, rng, depth + 1);
-                    }
-                }
-                evaluate(&value["default"], kind, ctx, rng, depth + 1)
-            }
-            "minecraft:weighted_list" => {
-                let entries = value["distribution"].as_array()?;
-                let total: u64 = entries.iter().filter_map(|e| e["weight"].as_u64()).sum();
-                if total == 0 {
-                    return None;
-                }
-                let mut roll = rng(total);
-                for entry in entries {
-                    let weight = entry["weight"].as_u64().unwrap_or(0);
-                    if roll < weight {
-                        return evaluate(&entry["data"], kind, ctx, rng, depth + 1);
-                    }
-                    roll -= weight;
-                }
-                None
-            }
-            "minecraft:constant" => evaluate(&value["value"], kind, ctx, rng, depth + 1),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn facts_of(entity: &super::selectors::SelectedEntity) -> EntityFacts {
-    EntityFacts {
-        kind: entity
-            .kind
-            .map_or("minecraft:player", |kind| {
-                ferrite_data::entity_props::get(kind).key
-            })
-            .to_owned(),
-        pos: entity.pos,
-        dimension: entity.dimension.key().to_owned(),
-        health: entity.health,
-    }
-}
-
-/// A provider argument as the JSON the evaluator reads: a registry id (`minecraft:brewing/x`)
-/// or an inline SNBT/JSON compound.
-fn provider_json(raw: &str, kind: &str) -> Result<Value, CommandError> {
+) -> Result<Value, CommandError> {
     let raw = raw.trim();
-    // A bare number is a constant provider (an int provider takes whole numbers only).
-    if kind == "context_int_provider"
-        && let Ok(value) = raw.parse::<i64>()
-    {
-        return Ok(Value::from(value));
-    }
-    if kind == "context_float_provider"
-        && let Ok(value) = raw.parse::<f64>()
-        && value.is_finite()
-    {
-        return Ok(Value::from(value));
-    }
-    if raw.starts_with('{') {
-        let tag = ferrite_nbt::snbt::parse(raw)
-            .map_err(|error| CommandError::failed(format!("Invalid provider: {error}")))?;
+    if raw.starts_with(['{', '[']) {
+        let tag = ferrite_nbt::snbt::parse(raw).map_err(|error| {
+            super::commands::unreadable_element(ctx, "provider", error.message())
+        })?;
         return Ok(tag_to_json(&tag));
     }
-    let id = namespaced(raw);
-    data_file(kind, &id).ok_or_else(|| failure("argument.id.unknown", vec![id]))
+    data_file(kind, &namespaced(raw)).ok_or_else(|| {
+        super::commands::missing_element(ctx, "provider", &format!("minecraft:{kind}"))
+    })
 }
 
 /// An NBT value as the JSON the data-pack codecs read. SNBT's `true` and `false` are bytes.
@@ -453,98 +123,108 @@ pub(super) fn tag_to_json(tag: &ferrite_nbt::Tag) -> Value {
     }
 }
 
-/// Evaluates the provider named by `raw` (`float` picks the float registry). The error is the
-/// vanilla `commands.compute.failed` when the provider has no value in this context.
+/// A roll for the random providers.
+pub(super) fn dice() -> impl FnMut(u64) -> u64 {
+    let mut rng = ferrite_entity::Rng::new(uuid::Uuid::new_v4().as_u128() as u64);
+    move |bound| (rng.next_f64() * bound as f64) as u64
+}
+
+/// The error of a provider without a value (`ComputeCommand.throwInvalidValue`).
+fn invalid_value(raw: &str, reason: String) -> CommandError {
+    if raw.starts_with('{') {
+        failure("command.compute.result.unnamed.invalid", vec![reason])
+    } else {
+        failure(
+            "command.compute.result.named.invalid",
+            vec![namespaced(raw), reason],
+        )
+    }
+}
+
+/// Evaluates the provider argument (`float` picks the float registry).
 pub(super) fn provider_value(
-    raw: &str,
+    ctx: &CommandContext<Source>,
     float: bool,
     context: &Context,
-) -> Result<f64, CommandError> {
+) -> Result<Number, CommandError> {
+    use super::context_numbers::{self, Trouble};
+    let raw = ctx.string("provider").unwrap_or_default().trim();
     let kind = if float {
         "context_float_provider"
     } else {
         "context_int_provider"
     };
-    let json = provider_json(raw, kind)?;
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.as_nanos() as u64)
-        | 1;
-    let mut roll = move |bound: u64| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed % bound
+    let json = provider_json(ctx, raw, kind)?;
+    let mut dice = dice();
+    let value = if float {
+        context_numbers::float(&json, context, &mut dice, 0).map(Number::Float)
+    } else {
+        context_numbers::int(&json, context, &mut dice, 0).map(Number::Int)
     };
-    evaluate(&json, kind, context, &mut roll, 0)
-        .ok_or_else(|| failure("commands.compute.failed", vec![raw.to_owned()]))
+    match value {
+        Ok(Number::Float(value)) if !value.is_finite() => Err(invalid_value(
+            raw,
+            ferrite_command::error::java_float(value),
+        )),
+        Ok(value) => Ok(value),
+        Err(Trouble::Arithmetic(reason)) => Err(invalid_value(raw, reason)),
+        Err(Trouble::Malformed(reason)) => Err(super::commands::unreadable_element(
+            ctx, "provider", &reason,
+        )),
+    }
 }
 
-pub(super) fn block_context(ctx: &CommandContext<Source>) -> Result<Context, CommandError> {
-    let Some(ArgumentValue::BlockPos(coords)) = ctx.argument("computePos") else {
-        return Err(CommandError::failed("missing computePos"));
-    };
-    let source = ctx.source();
-    let origin = super::commands_world::Origin {
-        pos: source.origin,
-        yaw: source.yaw,
-        pitch: source.pitch,
-    };
-    let [x, y, z] = super::commands_world::resolve(coords, &origin);
-    let block = source
-        .world
-        .as_ref()
-        .and_then(|world| world.block(x, y, z))
-        .and_then(|state| u16::try_from(state).ok())
-        .and_then(ferrite_data::blocks::state)
-        .map(|(name, props)| {
-            (
-                namespaced(name),
-                props
-                    .iter()
-                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                    .collect(),
-            )
-        });
-    Ok(Context {
-        block,
-        ..Context::default()
-    })
+/// What a provider came to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Number {
+    Int(i32),
+    Float(f32),
 }
-pub(super) fn entity_context(ctx: &CommandContext<Source>) -> Result<Context, CommandError> {
-    let target = entity(ctx, "computeTarget")?;
-    let source = ctx.source();
-    let found = {
-        let state = source.state.lock().unwrap();
-        super::selectors::resolve_selection(&state, &target, source.uuid, source.origin)?
-    };
-    let Some(first) = found.first() else {
-        return Err(CommandError::failed(
-            Feedback::new("argument.entity.notfound.entity", vec![]).text,
-        ));
-    };
-    Ok(Context {
-        target_entity: Some(facts_of(first)),
-        ..Context::default()
-    })
-}
+
+/// What every condition of a command can look at: the executor, and where it runs.
 pub(super) fn default_context(ctx: &CommandContext<Source>) -> Result<Context, CommandError> {
-    // `THIS_ENTITY` is the executing entity, when it is one the command view knows.
     let source = ctx.source();
     let this_entity = source.uuid.and_then(|uuid| {
         let state = source.state.lock().unwrap();
-        super::selectors::resolve_selection(
-            &state,
-            &ferrite_command::arguments::EntityTarget::Uuid(uuid.to_string()),
-            source.uuid,
-            source.origin,
-        )
-        .ok()
-        .and_then(|found| found.first().map(facts_of))
+        EntityFacts::of(&state, uuid)
     });
     Ok(Context {
         this_entity,
+        origin: Some(source.origin),
+        dimension: source.dimension,
+        world: source.block_world().cloned(),
+        state: Some(source.state.clone()),
         ..Context::default()
+    })
+}
+
+/// The context of `block <pos>`.
+pub(super) fn block_context(ctx: &CommandContext<Source>) -> Result<Context, CommandError> {
+    let context = default_context(ctx)?;
+    let pos = super::commands_world::loaded_block(ctx, "computePos")?;
+    let block = (context.world.as_ref()).and_then(|world| super::predicates::block_at(world, pos));
+    Ok(Context {
+        block: Some(block.unwrap_or_else(|| BlockFacts {
+            name: "minecraft:air".into(),
+            ..BlockFacts::default()
+        })),
+        ..context
+    })
+}
+
+/// The context of `entity <target>`.
+pub(super) fn entity_context(ctx: &CommandContext<Source>) -> Result<Context, CommandError> {
+    let target = entity(ctx, "computeTarget")?;
+    let source = ctx.source();
+    let state = source.state.lock().unwrap();
+    let found = super::selectors::resolve_selection(&state, &target, source.uuid, source.origin)?;
+    let target_entity = (found.first())
+        .and_then(|first| EntityFacts::of(&state, first.uuid))
+        .ok_or_else(|| failure("argument.entity.notfound.entity", vec![]))?;
+    drop(state);
+    Ok(Context {
+        target_entity: Some(target_entity),
+        ..default_context(ctx)?
     })
 }
 
@@ -553,31 +233,32 @@ fn compute(
     float: bool,
     context: Context,
 ) -> Result<i32, CommandError> {
-    let Some(ArgumentValue::Raw(raw)) = ctx.argument("provider") else {
-        return Err(CommandError::failed("missing provider"));
-    };
-    let value = provider_value(raw, float, &context)?;
+    let raw = ctx.string("provider").unwrap_or_default().trim();
     let scale = match ctx.argument("scale") {
-        Some(ArgumentValue::Float(scale)) => f64::from(*scale),
+        Some(ArgumentValue::Float(scale)) => *scale,
         _ => 1.0,
     };
-    let result = if float {
-        (value * scale).floor() as i32
-    } else {
-        value as i32
+    let (result, rounded) = match provider_value(ctx, float, &context)? {
+        Number::Int(value) => (value, None),
+        Number::Float(value) => {
+            let result = (value * scale).floor() as i32;
+            (result, (result as f32 != value).then_some(value))
+        }
     };
-    let text = if float {
-        format!("{value}")
-    } else {
-        format!("{}", value as i64)
+    let mut args = Vec::new();
+    let named = !raw.starts_with('{');
+    if named {
+        args.push(namespaced(raw));
+    }
+    args.extend(rounded.map(ferrite_command::error::java_float));
+    args.push(result.to_string());
+    let key = match (named, rounded.is_some()) {
+        (true, false) => "command.compute.result.named.exact",
+        (true, true) => "command.compute.result.named.rounded",
+        (false, false) => "command.compute.result.unnamed.exact",
+        (false, true) => "command.compute.result.unnamed.rounded",
     };
-    send(
-        ctx.source(),
-        Action::Feedback(Feedback::new(
-            "commands.compute.success",
-            vec![raw.clone(), text],
-        )),
-    )?;
+    send(ctx.source(), Action::Feedback(Feedback::new(key, args)))?;
     Ok(result)
 }
 
@@ -865,9 +546,28 @@ pub fn register(tree: &mut CommandDispatcher<Source>) {
 mod tests {
     use super::*;
 
+    /// The value of a provider, `None` when it has none.
+    fn evaluate(
+        value: &Value,
+        kind: &str,
+        ctx: &Context,
+        rng: &mut dyn FnMut(u64) -> u64,
+        depth: u8,
+    ) -> Option<f64> {
+        use super::super::context_numbers::{float, int};
+        if kind == "context_int_provider" {
+            int(value, ctx, rng, depth).ok().map(f64::from)
+        } else {
+            float(value, ctx, rng, depth).ok().map(f64::from)
+        }
+    }
+
     fn run(json: &str, kind: &str, block: Option<&str>) -> Option<f64> {
         let ctx = Context {
-            block: block.map(|name| (name.to_owned(), vec![])),
+            block: block.map(|name| BlockFacts {
+                name: name.to_owned(),
+                ..BlockFacts::default()
+            }),
             ..Context::default()
         };
         let mut rng = |_bound: u64| 0;
@@ -918,17 +618,19 @@ mod tests {
                 "type":"minecraft:match_block","blocks":"minecraft:furnace","state":{"lit":"true"}},
                 "on_true":10,"on_false":20}"#;
             let lit = Context {
-                block: Some((
-                    "minecraft:furnace".into(),
-                    vec![("lit".into(), "true".into())],
-                )),
+                block: Some(BlockFacts {
+                    name: "minecraft:furnace".into(),
+                    properties: vec![("lit".into(), "true".into())],
+                    entity: None,
+                }),
                 ..Context::default()
             };
             let unlit = Context {
-                block: Some((
-                    "minecraft:furnace".into(),
-                    vec![("lit".into(), "false".into())],
-                )),
+                block: Some(BlockFacts {
+                    name: "minecraft:furnace".into(),
+                    properties: vec![("lit".into(), "false".into())],
+                    entity: None,
+                }),
                 ..Context::default()
             };
             let eval = |json: &str, ctx: &Context, roll: u64| {
@@ -938,11 +640,15 @@ mod tests {
             assert_eq!(eval(conditional, &lit, 0), Some(10.0));
             assert_eq!(eval(conditional, &unlit, 0), Some(20.0));
             assert_eq!(eval(conditional, &Context::default(), 0), Some(20.0));
-            // div, including vanilla-style division by zero giving 0 rather than a failure
             let div =
                 |l: &str, r: &str| format!(r#"{{"type":"minecraft:div","left":{l},"right":{r}}}"#);
             assert_eq!(eval(&div("9", "3"), &lit, 0), Some(3.0));
-            assert_eq!(eval(&div("1", "0"), &lit, 0), Some(0.0));
+            // Only floats divide by zero.
+            let endless = eval(&div("1", "0"), &lit, 0);
+            assert_eq!(
+                endless,
+                (kind == "context_float_provider").then_some(f64::INFINITY)
+            );
             // number_dispatcher: the first matching case wins, `default` otherwise
             let dispatcher = r#"{"type":"minecraft:number_dispatcher","cases":[
                 {"condition":{"type":"minecraft:match_block","blocks":["minecraft:stone"]},"value":1},
@@ -995,116 +701,6 @@ mod tests {
             Some("minecraft:stone"),
         );
         assert!(value.is_some());
-    }
-
-    fn with_target(json: &str, target: Option<EntityFacts>) -> Option<f64> {
-        let ctx = Context {
-            target_entity: target,
-            ..Context::default()
-        };
-        let mut rng = |_bound: u64| 0;
-        evaluate(
-            &serde_json::from_str(json).unwrap(),
-            "context_int_provider",
-            &ctx,
-            &mut rng,
-            0,
-        )
-    }
-
-    fn pig(pos: [f64; 3]) -> EntityFacts {
-        EntityFacts {
-            kind: "minecraft:pig".to_owned(),
-            pos,
-            dimension: "minecraft:overworld".to_owned(),
-            health: Some(10.0),
-        }
-    }
-
-    #[test]
-    fn the_entity_context_gives_providers_type_and_position() {
-        let by_type = r#"{"type":"minecraft:conditional","condition":{
-            "type":"minecraft:entity_properties","entity":"target_entity",
-            "predicate":{"minecraft:entity_type":"minecraft:pig"}},"on_true":5,"on_false":1}"#;
-        assert_eq!(with_target(by_type, Some(pig([0.0; 3]))), Some(5.0));
-        let cow = EntityFacts {
-            kind: "minecraft:cow".to_owned(),
-            ..pig([0.0; 3])
-        };
-        assert_eq!(with_target(by_type, Some(cow)), Some(1.0));
-        // Without an entity (the `default` source) the condition cannot hold.
-        assert_eq!(with_target(by_type, None), Some(1.0));
-
-        let by_height = r#"{"type":"minecraft:conditional","condition":{
-            "type":"minecraft:entity_properties","entity":"target_entity",
-            "predicate":{"minecraft:location":{"position":{"y":{"min":64}},
-            "dimension":"minecraft:overworld"}}},"on_true":8,"on_false":2}"#;
-        assert_eq!(
-            with_target(by_height, Some(pig([0.0, 70.0, 0.0]))),
-            Some(8.0)
-        );
-        assert_eq!(
-            with_target(by_height, Some(pig([0.0, 10.0, 0.0]))),
-            Some(2.0)
-        );
-        // A predicate entry this server has no data for (equipment, flags, ...) never matches.
-        let by_health = r#"{"type":"minecraft:conditional","condition":{
-            "type":"minecraft:entity_properties","entity":"target_entity",
-            "predicate":{"minecraft:health":{"min":1}}},"on_true":1,"on_false":0}"#;
-        assert_eq!(with_target(by_health, Some(pig([0.0; 3]))), Some(0.0));
-        // `minecraft:nbt` sees the mob's real `Health` (vanilla `NbtPredicate`, a partial match).
-        let by_nbt = |nbt: &str| {
-            format!(
-                r#"{{"type":"minecraft:conditional","condition":{{
-            "type":"minecraft:entity_properties","entity":"target_entity",
-            "predicate":{{"minecraft:nbt":"{nbt}"}}}},"on_true":1,"on_false":0}}"#
-            )
-        };
-        assert_eq!(
-            with_target(&by_nbt("{Health:10f}"), Some(pig([0.0; 3]))),
-            Some(1.0)
-        );
-        assert_eq!(
-            with_target(&by_nbt("{Health:20f}"), Some(pig([0.0; 3]))),
-            Some(0.0)
-        );
-        let unhurt = EntityFacts {
-            health: None,
-            ..pig([0.0; 3])
-        };
-        assert_eq!(
-            with_target(&by_nbt("{Health:10f}"), Some(unhurt)),
-            Some(0.0)
-        );
-        assert_eq!(
-            with_target(&by_nbt("{oops"), Some(pig([0.0; 3]))),
-            Some(0.0)
-        );
-        // `this` only exists in the `default` source, not in the `entity` one.
-        let this = by_type.replace("target_entity", "this");
-        assert_eq!(with_target(&this, Some(pig([0.0; 3]))), Some(1.0));
-    }
-
-    #[test]
-    fn facts_name_players_and_region_entities() {
-        let selected = |kind: Option<u16>| super::super::selectors::SelectedEntity {
-            uuid: uuid::Uuid::nil(),
-            name: String::new(),
-            player: kind.is_none(),
-            kind,
-            dimension: super::super::Dimension::Nether,
-            pos: [1.0, 2.0, 3.0],
-            yaw: 0.0,
-            pitch: 0.0,
-            health: None,
-        };
-        assert_eq!(facts_of(&selected(None)).kind, "minecraft:player");
-        assert_eq!(facts_of(&selected(None)).dimension, "minecraft:the_nether");
-        let zombie = ferrite_data::entity_props::by_name("minecraft:zombie").unwrap();
-        assert_eq!(
-            facts_of(&selected(Some(zombie.id))).kind,
-            "minecraft:zombie"
-        );
     }
 
     #[test]
@@ -1193,61 +789,5 @@ mod tests {
                 .any(|a| matches!(a, Action::Feedback(f) if f.text.contains("Bessie"))),
             "{actions:?}"
         );
-    }
-
-    #[test]
-    fn predicate_evaluates_block_tags_location_check_and_value_check() {
-        let ctx = Context {
-            block: Some((
-                "minecraft:oak_log".to_owned(),
-                vec![("axis".to_owned(), "y".to_owned())],
-            )),
-            this_entity: Some(EntityFacts {
-                kind: "minecraft:player".to_owned(),
-                pos: [10.0, 64.0, -5.0],
-                dimension: "minecraft:overworld".to_owned(),
-                health: Some(20.0),
-            }),
-            target_entity: None,
-        };
-        if ferrite_data::tags::contains("block", "logs", "oak_log") {
-            let tag_match = serde_json::json!({
-                "type": "minecraft:match_block",
-                "blocks": "#minecraft:logs",
-                "state": {"axis": "y"}
-            });
-            assert!(condition(&tag_match, &ctx, 0));
-        }
-        let prop_match = serde_json::json!({
-            "type": "minecraft:block_state_property",
-            "block": "minecraft:oak_log",
-            "properties": {"axis": "y"}
-        });
-        assert!(condition(&prop_match, &ctx, 0));
-        let loc_match = serde_json::json!({
-            "type": "minecraft:location_check",
-            "predicate": {
-                "dimension": "minecraft:overworld",
-                "position": {"y": {"min": 60.0, "max": 70.0}},
-                "block": {"blocks": "minecraft:oak_log", "state": {"axis": "y"}}
-            }
-        });
-        assert!(condition(&loc_match, &ctx, 0));
-        let val_match = serde_json::json!({
-            "type": "minecraft:value_check",
-            "value": {"type": "minecraft:constant", "value": 5},
-            "range": {"min": 3, "max": 7}
-        });
-        assert!(condition(&val_match, &ctx, 0));
-        assert!(condition(
-            &serde_json::json!({"type": "minecraft:random_chance", "chance": 1.0}),
-            &ctx,
-            0
-        ));
-        assert!(!condition(
-            &serde_json::json!({"type": "minecraft:random_chance", "chance": 0.0}),
-            &ctx,
-            0
-        ));
     }
 }

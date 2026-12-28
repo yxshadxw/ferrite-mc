@@ -454,7 +454,7 @@ pub(super) fn passed_count(
 ) -> Result<Passed, CommandError> {
     if unless && count > 0 {
         return Err(CommandError::failed(format!(
-            "{TEST_FAILED}, count: {count}"
+            "{TEST_FAILED}. Count: {count}"
         )));
     }
     let mut test = passed(ctx, unless, count > 0)?;
@@ -731,7 +731,7 @@ fn condition_blocks(
     }
     let mut test = if matches && unless {
         return Err(CommandError::failed(format!(
-            "{TEST_FAILED}, count: {count}"
+            "{TEST_FAILED}. Count: {count}"
         )));
     } else {
         passed(ctx, unless, matches)?
@@ -854,14 +854,11 @@ fn condition_data(
     kind: DataKind,
 ) -> Result<Passed, CommandError> {
     let path = NbtPath::parse(ctx.string("path").unwrap_or("")).map_err(CommandError::failed)?;
-    let exists = match kind {
+    let count = match kind {
         DataKind::Storage => {
             let id = namespaced(ctx.string("source").unwrap_or(""));
             let state = ctx.source().state.lock().unwrap();
-            state
-                .storage
-                .get(&id)
-                .is_some_and(|root| path.count(root) > 0)
+            state.storage.get(&id).map_or(0, |root| path.count(root))
         }
         DataKind::Entity => {
             let target = match ctx.argument("source") {
@@ -887,20 +884,17 @@ fn condition_data(
                         })
                         .map(Tag::Compound)
                 })
-                .is_some_and(|root| path.count(&root) > 0)
+                .map_or(0, |root| path.count(&root))
         }
         DataKind::Block => {
-            let Some(world) = ctx.source().block_world() else {
-                return passed(ctx, unless, false);
-            };
-            let pos = block_pos(ctx, "source")?;
-            world
-                .block_entity(pos[0], pos[1], pos[2])
-                .map(|entity| Tag::Compound(entity.data))
-                .is_some_and(|root| path.count(&root) > 0)
+            let pos = super::commands_world::loaded_block(ctx, "source")?;
+            let entity = (ctx.source().block_world())
+                .and_then(|world| world.block_entity(pos[0], pos[1], pos[2]))
+                .ok_or_else(|| super::commands::failure("commands.data.block.invalid", vec![]))?;
+            path.count(&Tag::Compound(entity.data))
         }
     };
-    passed_count(ctx, unless, i32::from(exists))
+    passed_count(ctx, unless, i32::try_from(count).unwrap_or(i32::MAX))
 }
 
 fn store_targets(execute: NodeId, success: bool) -> Vec<NodeBuilder<Source>> {

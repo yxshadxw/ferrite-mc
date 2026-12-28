@@ -78,7 +78,7 @@ use std::sync::Arc;
 pub use condition::{BlockPredicate, Condition, EnchantmentPredicate, ToolPredicate};
 pub use entity::{DamageFacts, EntityFacts};
 pub use entry::{Entry, EntryKind, LootPool};
-pub use function::{BonusFormula, ComponentSource, Function, FunctionKind};
+pub use function::{BonusFormula, ComponentSource, Function, FunctionKind, json_to_tag};
 pub use number::{IntRange, NumberProvider};
 pub use table::{LootTable, LootTables};
 

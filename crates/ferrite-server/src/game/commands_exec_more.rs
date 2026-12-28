@@ -452,6 +452,21 @@ fn related_uuid(
         .collect()
 }
 
+/// Shows a summoned entity to the rest of the chain with the data it starts with, or as the bare
+/// `entry` when it has none to read.
+fn appear(source: &Source, name: &str, entry: super::entity_index::CommandEntity) {
+    let state = source.state.lock().unwrap();
+    let mut entities = state.entities.lock().unwrap();
+    let (uuid, pos, none) = (entry.uuid, entry.pos, Default::default());
+    entities.insert(entry);
+    let key = ferrite_data::entity_props::by_name(name).map_or(name, |props| props.key);
+    let hard = state.difficulty == 3;
+    let made = super::entity_save::summoned(key, pos, &none, uuid, hard);
+    for (_, record) in made.into_iter().flatten() {
+        entities.announce(record, source.dimension);
+    }
+}
+
 /// `summon <entity>`: a two-phase hand-off, because the region that owns the chunk creates the
 /// entity asynchronously.
 ///
@@ -478,30 +493,27 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
             let source = ctx.source();
             let uuid = ferrite_entity::random_uuid();
             if let Some(kind) = ferrite_entity::mob::MobKind::from_name(name) {
-                {
-                    let state = source.state.lock().unwrap();
-                    state
-                        .entities
-                        .lock()
-                        .unwrap()
-                        .insert(super::entity_index::CommandEntity {
-                            called: Default::default(),
-                            uuid,
-                            network_id: 0,
-                            kind: kind.entity_type(),
-                            pos: source.origin,
-                            yaw: 0.0,
-                            pitch: 0.0,
-                            dimension: source.dimension,
-                            tags: Default::default(),
-                            custom_name: None,
-                            health: None,
-                            attacker: None,
-                            owner: None,
-                            leasher: None,
-                            target: None,
-                        });
-                }
+                appear(
+                    source,
+                    name,
+                    super::entity_index::CommandEntity {
+                        called: Default::default(),
+                        uuid,
+                        network_id: 0,
+                        kind: kind.entity_type(),
+                        pos: source.origin,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        dimension: source.dimension,
+                        tags: Default::default(),
+                        custom_name: None,
+                        health: None,
+                        attacker: None,
+                        owner: None,
+                        leasher: None,
+                        target: None,
+                    },
+                );
                 if send(
                     source,
                     super::commands::Action::SummonChain {
@@ -543,10 +555,7 @@ pub(super) fn summon_branch(execute: NodeId) -> NodeBuilder<Source> {
                     target: None,
                 };
                 let display = entry.display_name();
-                {
-                    let state = source.state.lock().unwrap();
-                    state.entities.lock().unwrap().insert(entry);
-                }
+                appear(source, props.key, entry);
                 if send(
                     source,
                     super::commands::Action::SummonEntityChain {
@@ -1114,7 +1123,7 @@ mod tests {
         source.actions = tx;
         let ran = tree
             .execute(
-                "execute summon minecraft:pig if entity @s[type=minecraft:pig] run data merge storage t {pig:1}",
+                "execute summon minecraft:pig if entity @s[type=minecraft:pig] if data entity @s Health run data merge storage t {pig:1}",
                 source.clone(),
             )
             .unwrap();

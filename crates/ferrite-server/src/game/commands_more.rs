@@ -150,6 +150,14 @@ struct Sprint {
     report: Option<(f64, f64)>,
 }
 
+impl Sprint {
+    /// The seconds since its first tick.
+    fn spent(&self) -> f64 {
+        self.started
+            .map_or(1e-6, |started| started.elapsed().as_secs_f64().max(1e-6))
+    }
+}
+
 impl Default for TickControl {
     fn default() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -206,6 +214,13 @@ impl TickControl {
         if sprint.left == 0 {
             return false;
         }
+        // What it managed so far is reported like a finished one.
+        let (ticks, spent) = (f64::from(sprint.total - sprint.left), sprint.spent());
+        sprint.report = Some(if ticks > 0.0 {
+            (ticks / spent, spent * 1000.0 / ticks)
+        } else {
+            (0.0, 1000.0 / f64::from(self.rate()))
+        });
         sprint.left = 0;
         sprint.done = false;
         self.frozen.store(sprint.was_frozen, Self::RELAXED);
@@ -224,9 +239,7 @@ impl TickControl {
             return;
         }
         sprint.done = false;
-        let seconds = sprint
-            .started
-            .map_or(1e-6, |started| started.elapsed().as_secs_f64().max(1e-6));
+        let seconds = sprint.spent();
         let ticks = f64::from(sprint.total);
         sprint.report = Some((ticks / seconds, seconds * 1000.0 / ticks));
         self.frozen.store(sprint.was_frozen, Self::RELAXED);

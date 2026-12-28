@@ -59,6 +59,7 @@ pub struct PlayerVitals {
     pub selected_slot: i32,
     /// [`Survival::hurt_guard`](super::survival::Survival::hurt_guard).
     pub hurt_guard: Option<f32>,
+    pub stance: super::predicates::Stance,
     /// Vanilla `Inventory` entries (`{Slot, id, count, components}`), non-empty slots only.
     /// `Some` only when the region saw the inventory revision change; `None` keeps the
     /// command state's stored copy so a scalar-only change does not rebuild the NBT.
@@ -112,6 +113,8 @@ pub struct PlayerEntry {
     pub selected_slot: i32,
     /// The last hit while its cooldown holds off weaker ones, as the region last reported it.
     pub hurt_guard: Option<f32>,
+    /// What the player is doing, for predicates.
+    pub stance: super::predicates::Stance,
     /// Vanilla `Inventory`: `{Slot, id, count, components}` for each non-empty slot.
     pub inventory: Vec<Tag>,
 }
@@ -361,6 +364,7 @@ impl GameState {
             xp_total: 0,
             xp_commands: 0,
             hurt_guard: None,
+            stance: Default::default(),
             air: 300,
             fire: 0,
             selected_slot: 0,
@@ -434,6 +438,7 @@ impl GameState {
             player.fire = vitals.fire;
             player.selected_slot = vitals.selected_slot;
             player.hurt_guard = vitals.hurt_guard;
+            player.stance = vitals.stance;
             if let Some(inventory) = &vitals.inventory {
                 player.inventory.clone_from(inventory);
             }
@@ -2566,26 +2571,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn locate_without_a_world_reports_not_found_feedback() {
-        let (result, actions) = run("locate biome minecraft:plains", 2);
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(
-            feedback_key(&actions),
-            Some("commands.locate.biome.not_found")
-        );
-
-        let (result, actions) = run("locate structure minecraft:village_plains", 2);
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(
-            feedback_key(&actions),
-            Some("commands.locate.structure.not_found")
-        );
-        let (result, actions) = run("locate poi minecraft:home", 2);
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(
-            feedback_key(&actions),
-            Some("commands.locate.poi.not_found")
-        );
+    fn locate_without_a_world_finds_nothing() {
+        for (what, text) in [
+            ("biome minecraft:plains", "a biome of type"),
+            ("structure minecraft:village_plains", "a structure of type"),
+            ("poi minecraft:home", "a point of interest of type"),
+        ] {
+            let (result, actions) = run(&format!("locate {what}"), 2);
+            assert!(result.unwrap_err().to_string().contains(text), "{what}");
+            assert!(actions.is_empty(), "{what}: {actions:?}");
+        }
 
         denied("locate biome minecraft:plains");
         assert!(run("locate biome", 2).0.is_err());
@@ -2652,7 +2647,10 @@ pub(super) mod tests {
         if super::super::commands_progress::has_data() {
             let (result, actions) = run("compute default integer minecraft:cooking/time_wool", 2);
             assert_eq!(result.unwrap(), 100);
-            assert_eq!(feedback_key(&actions), Some("commands.compute.success"));
+            assert_eq!(
+                feedback_key(&actions),
+                Some("command.compute.result.named.exact")
+            );
         }
         assert!(run("waypoint modify @s style set", 2).0.is_err());
     }

@@ -318,7 +318,7 @@ fn nested(tag: &Tag) -> Option<ItemStack> {
 }
 
 /// `ItemPredicate`: `{items:..,count:..,components:{..},predicates:{..}}`.
-fn item(wanted: &Tag, stack: &ItemStack) -> bool {
+pub(super) fn item(wanted: &Tag, stack: &ItemStack) -> bool {
     let Tag::Compound(wanted) = wanted else {
         return false;
     };

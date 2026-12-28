@@ -1177,7 +1177,7 @@ fn spawnpoint(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         vec![ctx.source().uuid.ok_or_else(super::commands::player_only)?]
     };
     let position = if ctx.argument("pos").is_some() {
-        block_pos(ctx, "pos")?
+        spawnable_pos(ctx)?
     } else {
         [
             ctx.source().origin[0].floor() as i32,
@@ -1224,7 +1224,20 @@ fn spawnpoint(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         feedback(ctx, "commands.spawnpoint.success.single.new", args)
     } else {
         args.push(targets.len().to_string());
-        feedback(ctx, "commands.spawnpoint.success.multiple.new", args)
+        feedback(ctx, "commands.spawnpoint.success.multiple.new", args)?;
+        Ok(i32::try_from(targets.len()).unwrap_or(i32::MAX))
+    }
+}
+
+/// `BlockPosArgument.getSpawnablePos`.
+fn spawnable_pos(ctx: &CommandContext<Source>) -> Result<[i32; 3], CommandError> {
+    let [x, y, z] = block_pos(ctx, "pos")?;
+    let edge = 30_000_000;
+    let flat = -edge..edge;
+    if flat.contains(&x) && flat.contains(&z) && (-20_000_000..20_000_000).contains(&y) {
+        Ok([x, y, z])
+    } else {
+        Err(super::commands::failure("argument.pos.outofbounds", vec![]))
     }
 }
 
@@ -1246,7 +1259,7 @@ fn setworldspawn_default(ctx: &CommandContext<Source>) -> Result<i32, CommandErr
 
 fn setworldspawn(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let position = if ctx.argument("pos").is_some() {
-        block_pos(ctx, "pos")?
+        spawnable_pos(ctx)?
     } else {
         [
             ctx.source().origin[0].floor() as i32,
@@ -1376,6 +1389,9 @@ fn worldborder_tree() -> NodeBuilder<Source> {
 
 /// Java `String.format("%.<places>f")`: rounds the shortest decimal form half up.
 pub(super) fn java_fixed(value: f64, places: usize) -> String {
+    if !value.is_finite() {
+        return ferrite_command::error::java_double(value);
+    }
     let text = format!("{}", value.abs());
     let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
     let mut digits: Vec<u8> = whole.bytes().collect();

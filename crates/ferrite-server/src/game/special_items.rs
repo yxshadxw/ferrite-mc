@@ -1149,8 +1149,7 @@ mod tests {
             &self,
             _dimension: Dimension,
             _target: &str,
-            _x: i32,
-            _z: i32,
+            _: [i32; 3],
             _radius: i32,
         ) -> anyhow::Result<Option<(i32, i32, i32)>> {
             Ok(None)

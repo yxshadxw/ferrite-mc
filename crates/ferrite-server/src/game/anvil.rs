@@ -707,7 +707,7 @@ impl AnvilChunkSource {
     /// The world directory for the `data/minecraft` files and `level.dat`: the Anvil world, or
     /// the sidecar of a `.fworld` world. The nether and end blobs (`world.end.fworld`) share
     /// the overworld's sidecar, as their entities already do.
-    fn data_root(&self) -> Option<PathBuf> {
+    pub(super) fn data_root(&self) -> Option<PathBuf> {
         if let Some(path) = &self.path {
             return Some(path.clone());
         }
@@ -761,11 +761,10 @@ impl AnvilChunkSource {
     pub fn locate_biome(
         &self,
         target: &str,
-        x: i32,
-        z: i32,
+        origin: [i32; 3],
     ) -> Option<anyhow::Result<Option<(i32, i32, i32)>>> {
         let terrain = self.terrain.as_ref()?;
-        Some(terrain.locate_biome(self.dimension, target, x, z, 6_400))
+        Some(terrain.locate_biome(self.dimension, target, origin, 6_400))
     }
 
     /// The biome id at a block, when vanilla generation is enabled.
@@ -785,17 +784,50 @@ impl AnvilChunkSource {
         Some(terrain.locate_structure(self.dimension, target, x, z, radius))
     }
 
-    /// The nearest point of interest of a type (`id` or `#tag`), when vanilla generation is on.
-    pub fn locate_poi(
+    /// The block of the loaded chunks nearest to `center`, within `radius` of it, whose state is
+    /// in `wanted` (indexed by state id).
+    pub fn nearest_block(
         &self,
-        target: &str,
-        x: i32,
-        y: i32,
-        z: i32,
+        center: [i32; 3],
         radius: i32,
-    ) -> Option<anyhow::Result<Option<(i32, i32, i32)>>> {
-        let terrain = self.terrain.as_ref()?;
-        Some(terrain.locate_poi(self.dimension, target, x, y, z, radius))
+        wanted: &[bool],
+    ) -> Option<([i32; 3], u16)> {
+        let mut best: Option<(i64, [i32; 3], u16)> = None;
+        let away = |a: i32, b: i32| i64::from(a - b) * i64::from(a - b);
+        let limit = i64::from(radius) * i64::from(radius);
+        let chunks = |at: i32| (at - radius) >> 4..=(at + radius) >> 4;
+        for cx in chunks(center[0]) {
+            for cz in chunks(center[2]) {
+                let Some(chunk) = self.chunk_arc(cx, cz) else {
+                    continue;
+                };
+                let base = chunk.min_y();
+                for (index, section) in chunk.sections().iter().enumerate() {
+                    if section.block_count() == 0 {
+                        continue;
+                    }
+                    let blocks = section.blocks();
+                    for cell in 0..4096_usize {
+                        let state = blocks.get(cell).and_then(|state| u16::try_from(state).ok());
+                        let Some(state) = state.filter(|state| {
+                            wanted.get(usize::from(*state)).copied().unwrap_or(false)
+                        }) else {
+                            continue;
+                        };
+                        let pos = [
+                            cx * 16 + (cell & 15) as i32,
+                            base + index as i32 * 16 + (cell >> 8) as i32,
+                            cz * 16 + ((cell >> 4) & 15) as i32,
+                        ];
+                        let distance = (0..3).map(|i| away(pos[i], center[i])).sum::<i64>();
+                        if distance <= limit && best.is_none_or(|(least, ..)| distance < least) {
+                            best = Some((distance, pos, state));
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|(_, pos, state)| (pos, state))
     }
 
     /// Runs a vanilla placement in the worldgen host, when vanilla generation is enabled.
@@ -3903,8 +3935,7 @@ mod tests {
             &self,
             _: super::Dimension,
             _: &str,
-            _: i32,
-            _: i32,
+            _: [i32; 3],
             _: i32,
         ) -> anyhow::Result<Option<(i32, i32, i32)>> {
             Ok(None)
@@ -4654,7 +4685,7 @@ mod tests {
             assert!(biome.starts_with("minecraft:"), "unexpected biome {biome}");
         }
         let located = generator
-            .locate_biome(Dimension::End, "minecraft:the_end", 0, 0, 128)
+            .locate_biome(Dimension::End, "minecraft:the_end", [0, 64, 0], 128)
             .unwrap();
         assert_eq!(located, Some((0, 64, 0)));
 
@@ -4664,24 +4695,15 @@ mod tests {
         assert!(!placed.blocks.is_empty());
 
         let village = generator
-            .locate_structure(Dimension::Overworld, "#minecraft:village", 0, 0, 4096)
+            .locate_structure(Dimension::Overworld, "#minecraft:village", 0, 0, 100)
             .unwrap();
         let (vx, vy, vz) = village.expect("village found within radius");
-        assert!(
-            generator
-                .structure_at(Dimension::Overworld, "#minecraft:village", vx, vy, vz)
-                .unwrap()
-        );
+        // Where its start chunk begins.
+        assert_eq!((vx & 15, vy, vz & 15), (0, 0, 0));
         let starts = generator
             .structure_starts(Dimension::Overworld, vx.div_euclid(16), vz.div_euclid(16))
             .unwrap();
-        assert!(!starts.is_empty());
-        assert!(
-            generator
-                .locate_poi(Dimension::Overworld, "minecraft:meeting", 0, 64, 0, 4096)
-                .unwrap()
-                .is_some()
-        );
+        assert!(starts.iter().any(|(id, _)| id.contains("village")));
         let placed_struct = generator
             .place(Dimension::Overworld, "structure;minecraft:igloo;0;64;0")
             .unwrap();

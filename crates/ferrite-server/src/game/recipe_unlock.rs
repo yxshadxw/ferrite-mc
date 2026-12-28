@@ -4,11 +4,13 @@
 //! (`tick`). Counts and components are not evaluated. The rules are read from the extracted
 //! advancement data.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 use uuid::Uuid;
+
+use super::commands_more::MoreState;
 
 /// Item names each player holds, refreshed by the region threads on `Command::ScanInventory`.
 pub static HELD: Mutex<BTreeMap<Uuid, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
@@ -1773,18 +1775,6 @@ fn matches(entry: &[String], held: &BTreeSet<String>) -> bool {
     })
 }
 
-/// Recipes the rule gives to a player holding `held` who already has `owned`.
-pub fn unlocked(rule: &Rule, held: &BTreeSet<String>, owned: &BTreeSet<String>) -> bool {
-    let met = |name: &String| match rule.criteria.get(name) {
-        Some(Criterion::Holds(entries)) => {
-            !entries.is_empty() && entries.iter().all(|e| matches(e, held))
-        }
-        Some(Criterion::Recipe(id)) => owned.contains(id),
-        _ => false,
-    };
-    !rule.requirements.is_empty() && rule.requirements.iter().all(|g| g.iter().any(met))
-}
-
 /// Per trigger id: how many criteria of the extracted advancements this server evaluates and how
 /// many it leaves as [`Criterion::Other`], over `recipes/**` (`recipes = true`) or everything
 /// else. Used by the status document and its test.
@@ -1898,34 +1888,96 @@ fn rules() -> &'static Vec<Rule> {
     })
 }
 
-/// Adds the recipes `held` unlocks to `owned`; returns whether anything was added.
-pub fn apply(held: &BTreeSet<String>, owned: &mut BTreeSet<String>) -> bool {
-    let before = owned.len();
-    // Repeat: a recipe given by one rule can satisfy another's `recipe_unlocked`.
-    loop {
-        let size = owned.len();
+/// Which rule an advancement is, and the criteria waiting for each recipe (`recipe_unlocked`).
+struct Index {
+    by_id: HashMap<&'static str, &'static Rule>,
+    on_recipe: HashMap<&'static str, Vec<String>>,
+}
+
+fn index() -> &'static Index {
+    static INDEX: OnceLock<Index> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut on_recipe: HashMap<&str, Vec<String>> = HashMap::new();
         for rule in rules() {
-            if rule.recipes.is_empty() || rule.recipes.iter().all(|r| owned.contains(r)) {
-                continue;
-            }
-            if unlocked(rule, held, owned) {
-                owned.extend(rule.recipes.iter().cloned());
+            for (name, criterion) in &rule.criteria {
+                if let Criterion::Recipe(recipe) = criterion {
+                    let waiting = on_recipe.entry(recipe).or_default();
+                    waiting.push(format!("{}#{name}", rule.id));
+                }
             }
         }
-        if owned.len() == size {
-            break;
+        Index {
+            by_id: rules().iter().map(|rule| (&*rule.id, rule)).collect(),
+            on_recipe,
+        }
+    })
+}
+
+/// `PlayerAdvancements.award` for each `advancement#criterion`: an advancement this finishes
+/// gives its recipes at once. Its other rewards follow when its completion is noticed.
+pub fn earn(more: &mut MoreState, who: Uuid, criteria: impl IntoIterator<Item = String>) {
+    let owned = more.advancements.entry(who).or_default();
+    let known = more.recipes.entry(who).or_default();
+    let (criteria_before, recipes_before) = (owned.len(), known.len());
+    let mut waiting: Vec<String> = criteria.into_iter().collect();
+    while let Some(key) = waiting.pop() {
+        if owned.contains(&key) {
+            continue;
+        }
+        let rule = (key.split_once('#')).and_then(|(id, _)| index().by_id.get(id));
+        let finished = |owned: &BTreeSet<String>| {
+            rule.is_some_and(|rule| {
+                let met = |name: &String| owned.contains(&format!("{}#{name}", rule.id));
+                rule.requirements.iter().all(|group| group.iter().any(met))
+            })
+        };
+        let before = finished(owned);
+        owned.insert(key.clone());
+        if before || !finished(owned) {
+            continue;
+        }
+        for recipe in rule.into_iter().flat_map(|rule| &rule.recipes) {
+            if known.insert(recipe.clone()) {
+                waiting.extend(
+                    index()
+                        .on_recipe
+                        .get(&**recipe)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
+            }
         }
     }
-    owned.len() != before
+    if owned.len() != criteria_before {
+        more.advancements_rev = more.advancements_rev.wrapping_add(1);
+    }
+    if known.len() != recipes_before {
+        more.recipes_rev = more.recipes_rev.wrapping_add(1);
+    }
+}
+
+/// `ServerRecipeBook.addRecipes`: the ones that were new, which may complete advancements.
+pub fn learn<'a>(
+    more: &mut MoreState,
+    who: Uuid,
+    recipes: impl IntoIterator<Item = &'a String>,
+) -> Vec<&'a String> {
+    let known = more.recipes.entry(who).or_default();
+    let new: Vec<_> = (recipes.into_iter())
+        .filter(|recipe| known.insert((*recipe).clone()))
+        .collect();
+    if !new.is_empty() {
+        more.recipes_rev = more.recipes_rev.wrapping_add(1);
+        let criteria = (new.iter()).filter_map(|recipe| index().on_recipe.get(&***recipe));
+        earn(more, who, criteria.flatten().cloned());
+    }
+    new
 }
 
 /// Recipes an advancement rewards when completed.
-pub fn reward_recipes(advancement: &str) -> Vec<String> {
-    rules()
-        .iter()
-        .find(|r| r.id == advancement)
-        .map(|r| r.recipes.clone())
-        .unwrap_or_default()
+pub fn reward_recipes(advancement: &str) -> &'static [String] {
+    (index().by_id.get(advancement)).map_or(&[], |rule| &rule.recipes)
 }
 
 /// Experience points an advancement rewards when completed.
@@ -1962,13 +2014,10 @@ pub fn reward_commands(advancement: &str, player: &str) -> Vec<String> {
 }
 
 /// Advancement criteria (`<advancement>#<criterion>`) that holding `held` completes, for every
-/// advancement with an `inventory_changed` criterion except the recipe ones.
+/// advancement with an `inventory_changed` criterion.
 pub fn criteria_for(held: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     for rule in rules() {
-        if rule.id.starts_with("minecraft:recipes/") {
-            continue;
-        }
         for (name, criterion) in &rule.criteria {
             if let Criterion::Holds(entries) = criterion
                 && !entries.is_empty()
@@ -2280,32 +2329,18 @@ mod tests {
     }
 
     #[test]
-    fn a_held_item_or_the_recipe_itself_satisfies_the_rule() {
+    fn a_held_item_satisfies_its_criteria() {
         let rule = rule();
-        let held = |names: &[&str]| {
-            names
-                .iter()
-                .map(|n| (*n).to_owned())
-                .collect::<BTreeSet<_>>()
+        let holds = |item: &str| {
+            let held = BTreeSet::from([item.to_owned()]);
+            (rule.criteria.values()).any(|criterion| match criterion {
+                Criterion::Holds(entries) => entries.iter().all(|entry| matches(entry, &held)),
+                _ => false,
+            })
         };
-        let none = BTreeSet::new();
-        assert!(!unlocked(&rule, &held(&["minecraft:stone"]), &none));
-        assert!(unlocked(&rule, &held(&["minecraft:birch_planks"]), &none));
-        assert!(unlocked(&rule, &held(&["minecraft:oak_log"]), &none));
-        assert!(unlocked(&rule, &none, &held(&["minecraft:stick"])));
-    }
-
-    #[test]
-    fn criteria_for_skips_recipe_advancements() {
-        let held = BTreeSet::from([
-            "minecraft:oak_planks".to_owned(),
-            "minecraft:iron_ingot".to_owned(),
-        ]);
-        assert!(
-            criteria_for(&held)
-                .iter()
-                .all(|c| !c.starts_with("minecraft:recipes/"))
-        );
+        assert!(!holds("minecraft:stone"));
+        assert!(holds("minecraft:birch_planks"));
+        assert!(holds("minecraft:oak_log"));
     }
 
     #[test]
@@ -2877,13 +2912,38 @@ mod tests {
     }
 
     #[test]
-    fn apply_unlocks_the_rewarded_recipes_once() {
-        // The extracted data may be absent on this machine; with it, oak planks unlock recipes.
-        let mut owned = BTreeSet::new();
+    fn finished_recipe_advancements_teach_their_recipes_once() {
+        // The extracted data may be absent on this machine.
+        if rules().is_empty() {
+            return;
+        }
+        let mut more = MoreState::default();
+        let who = Uuid::nil();
         let held = BTreeSet::from(["minecraft:oak_planks".to_owned()]);
-        let changed = apply(&held, &mut owned);
-        assert_eq!(changed, !rules().is_empty());
-        assert!(!apply(&held, &mut owned));
+        earn(&mut more, who, criteria_for(&held));
+        assert!(more.recipes[&who].contains("minecraft:stick"));
+        assert_eq!((more.advancements_rev, more.recipes_rev), (1, 1));
+        // What was taken away stays away: its advancement is finished.
+        let book = more.recipes.get_mut(&who).unwrap();
+        book.remove("minecraft:stick");
+        earn(&mut more, who, criteria_for(&held));
+        assert!(!more.recipes[&who].contains("minecraft:stick"));
+        // The table every player knows comes with the first tick, and again once it is revoked.
+        let table = "minecraft:crafting_table".to_owned();
+        for _ in 0..2 {
+            earn(&mut more, who, criteria_for_tick().iter().cloned());
+            assert!(more.recipes.get_mut(&who).unwrap().remove(&table));
+            let done = more.advancements.get_mut(&who).unwrap();
+            done.retain(|key| !key.contains("/crafting_table#"));
+        }
+        // A recipe learnt in another way finishes the advancement for it.
+        assert_eq!(learn(&mut more, who, [&table]), [&table]);
+        let done = &more.advancements[&who];
+        assert!(
+            done.iter()
+                .any(|key| key.ends_with("/crafting_table#has_the_recipe"))
+        );
+        assert!(learn(&mut more, who, [&table]).is_empty());
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub struct TreeContext {
 pub type StructureStart = (String, [i32; 6]);
 
 /// Search radius, in blocks, of `/locate structure` and eyes of ender.
-pub(super) const STRUCTURE_SEARCH_BLOCKS: i32 = 6_400;
+pub(super) const STRUCTURE_SEARCH_RADIUS: i32 = 100;
 
 pub trait ChunkGenerator: Send + Sync {
     /// Generates the full column at chunk coordinates `(x, z)` for `dimension`.
@@ -79,8 +79,7 @@ pub trait ChunkGenerator: Send + Sync {
         &self,
         dimension: super::Dimension,
         target: &str,
-        x: i32,
-        z: i32,
+        origin: [i32; 3],
         radius: i32,
     ) -> anyhow::Result<Option<(i32, i32, i32)>>;
 
@@ -101,8 +100,9 @@ pub trait ChunkGenerator: Send + Sync {
         None
     }
 
-    /// The nearest structure of `target` (`id` or `#tag`) around block `(x, z)`, within
-    /// `radius` blocks.
+    /// The nearest structure of `target` (`id` or `#tag`) around block `(x, z)`, at most `radius`
+    /// steps of its spacing away (`ChunkGenerator.findNearestMapStructure`): where its start
+    /// chunk begins, at height 0.
     fn locate_structure(
         &self,
         _dimension: super::Dimension,
@@ -133,19 +133,6 @@ pub trait ChunkGenerator: Send + Sync {
             dimension,
             &format!("feature;{feature};{};{};{}", pos[0], pos[1], pos[2]),
         )
-    }
-
-    /// The nearest point of interest of type `target` (`id` or `#tag`) within `radius` blocks.
-    fn locate_poi(
-        &self,
-        _dimension: super::Dimension,
-        _target: &str,
-        _x: i32,
-        _y: i32,
-        _z: i32,
-        _radius: i32,
-    ) -> anyhow::Result<Option<(i32, i32, i32)>> {
-        anyhow::bail!("this generator has no points of interest")
     }
 
     /// The structures that start in a chunk: `(id, [minX, minY, minZ, maxX, maxY, maxZ])`.

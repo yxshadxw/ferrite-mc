@@ -1856,6 +1856,7 @@ pub(super) struct PublishedVitals {
     fire: i32,
     selected: i32,
     hurt_guard: Option<u32>,
+    stance: super::predicates::Stance,
     inventory: u64,
 }
 
@@ -9126,7 +9127,18 @@ impl Region {
     /// is written, so a quiet region costs one compare per player, not an NBT build.
     fn publish_player_data(&mut self, state: &mut super::commands::GameState) {
         let mut updates = Vec::new();
+        let moving = super::predicates::movement_wanted();
         for player in self.players.values_mut() {
+            let stance = super::predicates::Stance {
+                on_ground: player.ground,
+                sneaking: player.sneaking,
+                sprinting: player.survival.sprinting,
+                swimming: player.swimming,
+                flying: player.flying,
+                gliding: player.gliding,
+                fall_distance: player.survival.fall_distance as f32,
+                moved: moving.then(|| player.known_movement()).unwrap_or_default(),
+            };
             let key = PublishedVitals {
                 health: player.survival.health.to_bits(),
                 food: player.survival.food.food,
@@ -9140,6 +9152,7 @@ impl Region {
                 fire: player.survival.fire_ticks,
                 selected: player.inventory.selected_slot() as i32,
                 hurt_guard: player.survival.hurt_guard().map(f32::to_bits),
+                stance,
                 inventory: player.inventory.revision(),
             };
             if player.published_vitals == Some(key) {
@@ -9162,6 +9175,7 @@ impl Region {
                 fire: player.survival.fire_ticks,
                 selected_slot: player.inventory.selected_slot() as i32,
                 hurt_guard: player.survival.hurt_guard(),
+                stance,
                 inventory: inventory_changed.then(|| player.inventory_nbt()),
             };
             updates.push((player.uuid, vitals));
@@ -15267,7 +15281,7 @@ impl Region {
                 ferrite_entity::dolphin::TREASURE_TAG,
                 pos.x.floor() as i32,
                 pos.z.floor() as i32,
-                ferrite_entity::dolphin::TREASURE_SEARCH_CHUNKS * 16,
+                ferrite_entity::dolphin::TREASURE_SEARCH_CHUNKS,
             ) {
                 Some(Ok(Some((x, y, z)))) => Some([x, y, z]),
                 _ => None,
@@ -15427,12 +15441,12 @@ impl Region {
                 "minecraft:stronghold",
                 pos.x.floor() as i32,
                 pos.z.floor() as i32,
-                super::generator::STRUCTURE_SEARCH_BLOCKS,
+                super::generator::STRUCTURE_SEARCH_RADIUS,
             ) {
                 Some(Ok(Some((x, y, z)))) => Some(ferrite_math::Vec3::new(
-                    f64::from(x) + 0.5,
+                    f64::from(x),
                     f64::from(y),
-                    f64::from(z) + 0.5,
+                    f64::from(z),
                 )),
                 _ => None,
             };
@@ -40237,8 +40251,7 @@ mod sapling_growth_tests {
             &self,
             _dimension: Dimension,
             _target: &str,
-            _x: i32,
-            _z: i32,
+            _: [i32; 3],
             _radius: i32,
         ) -> anyhow::Result<Option<(i32, i32, i32)>> {
             Ok(None)

@@ -191,8 +191,14 @@ fn template(key: &str) -> Option<&'static str> {
         "commands.recipe.take.success.multiple" => "Took %s recipe(s) from %s players",
         "commands.recipe.give.failed" => "No new recipes were learned",
         "commands.recipe.take.failed" => "No recipes could be forgotten",
-        "commands.compute.success" => "Computed %s: %s",
-        "commands.compute.failed" => "Could not compute %s",
+        "command.compute.result.named.exact" => "%s returned value %s",
+        "command.compute.result.named.invalid" => "%s returned invalid value (%s)",
+        "command.compute.result.named.rounded" => "%s returned value %s (rounded to %s)",
+        "command.compute.result.unnamed.exact" => "Number provider returned value %s",
+        "command.compute.result.unnamed.invalid" => "Number provider returned invalid value (%s)",
+        "command.compute.result.unnamed.rounded" => {
+            "Number provider returned value %s (rounded to %s)"
+        }
         "argument.id.unknown" => "Unknown ID: %s",
         "commands.waypoint.list.empty" => "No waypoints in %s",
         "commands.waypoint.list.success" => "%s waypoint(s) in %s: %s",

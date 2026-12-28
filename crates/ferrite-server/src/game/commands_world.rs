@@ -422,13 +422,32 @@ pub(super) fn dispatch(source: &Source, command: WorldCommand) -> Result<i32, Co
     super::commands::send(source, action)
 }
 
-/// `BlockPosArgument.getLoadedBlockPos` in `dimension`: the block the argument leads to, whose
-/// chunk must be there and which must lie inside the world.
+/// `BlockPosArgument.getLoadedBlockPos` in the source's dimension.
+pub(super) fn loaded_block(
+    ctx: &CommandContext<Source>,
+    name: &str,
+) -> Result<[i32; 3], CommandError> {
+    loaded_block_in(ctx, name, ctx.source().dimension)
+}
+
 fn loaded_position(
     ctx: &CommandContext<Source>,
     name: &str,
     dimension: super::Dimension,
 ) -> Result<Coordinates, CommandError> {
+    let pos = loaded_block_in(ctx, name, dimension)?;
+    Ok(Coordinates::World(pos.map(|axis| {
+        ferrite_command::arguments::WorldCoordinate::absolute(axis.into())
+    })))
+}
+
+/// `BlockPosArgument.getLoadedBlockPos` in `dimension`: the block the argument leads to, whose
+/// chunk must be there and which must lie inside the world.
+fn loaded_block_in(
+    ctx: &CommandContext<Source>,
+    name: &str,
+    dimension: super::Dimension,
+) -> Result<[i32; 3], CommandError> {
     let Some(ferrite_command::ArgumentValue::BlockPos(coords)) = ctx.argument(name) else {
         return Err(CommandError::failed(format!("missing {name}")));
     };
@@ -454,9 +473,7 @@ fn loaded_position(
     if !heights.contains(&y) || !(-edge..edge).contains(&x) || !(-edge..edge).contains(&z) {
         return Err(super::commands::failure("argument.pos.outofworld", vec![]));
     }
-    Ok(Coordinates::World([x, y, z].map(|axis| {
-        ferrite_command::arguments::WorldCoordinate::absolute(axis.into())
-    })))
+    Ok([x, y, z])
 }
 
 fn position(ctx: &CommandContext<Source>, name: &str) -> Result<Coordinates, CommandError> {

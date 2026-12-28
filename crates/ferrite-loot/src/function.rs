@@ -860,7 +860,7 @@ fn filter_matches(filter: &Value, stack: &LootStack, data: &GameData) -> bool {
 /// JSON to NBT, with integers as `Int` (or `Long` when large), fractions as `Double`, booleans
 /// as `Byte` and arrays of one element kind as typed lists. `None` for shapes NBT cannot hold
 /// (null, mixed arrays).
-pub(crate) fn json_to_tag(value: &Value) -> Option<Tag> {
+pub fn json_to_tag(value: &Value) -> Option<Tag> {
     Some(match value {
         Value::String(text) => Tag::String(text.clone()),
         Value::Bool(flag) => Tag::Byte(i8::from(*flag)),
