@@ -12,6 +12,16 @@ use ferrite_nbt::Tag;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// The component that carries what an enchantment adds to a trade's price.
+const ADDED_COST: &str = "minecraft:additional_trade_cost";
+
+fn adds_cost(object: &serde_json::Map<String, Value>) -> bool {
+    object
+        .get("include_additional_cost_component")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// One loot function and the conditions guarding it.
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -81,6 +91,8 @@ pub enum FunctionKind {
         options: Option<Vec<String>>,
         /// Only enchantments the item supports (books take any).
         only_compatible: bool,
+        /// Notes the added price on a villager's offer.
+        adds_cost: bool,
         /// Enchantment registry.
         data: Arc<GameData>,
     },
@@ -90,6 +102,8 @@ pub enum FunctionKind {
         levels: NumberProvider,
         /// Candidate ids; `None` means every enchantment.
         options: Option<Vec<String>>,
+        /// Notes the added price on a villager's offer.
+        adds_cost: bool,
         /// Enchantment registry.
         data: Arc<GameData>,
     },
@@ -101,16 +115,7 @@ pub enum FunctionKind {
         add: bool,
     },
     /// Points a map at the closest structure when the host can find one.
-    ExplorationMap {
-        /// Structure ids of the destination tag.
-        destinations: Vec<String>,
-        /// Marker shown on the map (`minecraft:red_x`, `minecraft:mansion`, ...).
-        decoration: String,
-        /// Zoom level of the map.
-        zoom: i32,
-        /// Skip chunks that were already generated.
-        skip_existing_chunks: bool,
-    },
+    ExplorationMap(crate::ExplorationMap),
     /// Runs `on_fail` for stacks that do not match the item filter.
     Filtered {
         /// The raw `item_filter`.
@@ -329,16 +334,10 @@ pub(crate) fn parse(value: &Value, definitions: &Definitions) -> Option<Function
         });
     }
     let object = value.as_object()?;
-    let conditions = ["condition", "conditions"]
-        .iter()
-        .filter_map(|key| object.get(*key))
+    let conditions = (object.get("condition").into_iter())
         .flat_map(|value| condition::parse_list(value, definitions))
         .collect();
-    let kind_name = object
-        .get("type")
-        .or_else(|| object.get("function"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let kind_name = object.get("type").and_then(Value::as_str).unwrap_or("");
     let kind = match kind_name {
         "minecraft:set_count" => FunctionKind::SetCount {
             count: NumberProvider::parse(object.get("count")),
@@ -387,6 +386,7 @@ pub(crate) fn parse(value: &Value, definitions: &Definitions) -> Option<Function
             id: normalize_id(object.get("id").and_then(Value::as_str).unwrap_or("")),
         },
         "minecraft:enchant_randomly" => FunctionKind::EnchantRandomly {
+            adds_cost: adds_cost(object),
             options: object
                 .get("options")
                 .map(|options| definitions.data.resolve_ids("enchantment", options)),
@@ -401,13 +401,14 @@ pub(crate) fn parse(value: &Value, definitions: &Definitions) -> Option<Function
             options: object
                 .get("options")
                 .map(|options| definitions.data.resolve_ids("enchantment", options)),
+            adds_cost: adds_cost(object),
             data: definitions.data.clone(),
         },
         "minecraft:set_damage" => FunctionKind::SetDamage {
             damage: NumberProvider::parse(object.get("damage")),
             add: object.get("add").and_then(Value::as_bool).unwrap_or(false),
         },
-        "minecraft:exploration_map" => FunctionKind::ExplorationMap {
+        "minecraft:exploration_map" => FunctionKind::ExplorationMap(crate::ExplorationMap {
             destinations: definitions.data.resolve_ids(
                 "worldgen/structure",
                 object
@@ -420,11 +421,15 @@ pub(crate) fn parse(value: &Value, definitions: &Definitions) -> Option<Function
                 .unwrap_or("minecraft:mansion")
                 .to_owned(),
             zoom: object.get("zoom").and_then(Value::as_i64).unwrap_or(2) as i32,
-            skip_existing_chunks: object
+            search_radius: object
+                .get("search_radius")
+                .and_then(Value::as_i64)
+                .unwrap_or(50) as i32,
+            skip_known: object
                 .get("skip_existing_chunks")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-        },
+        }),
         "minecraft:filtered" if filter_supported(object.get("item_filter")) => {
             FunctionKind::Filtered {
                 filter: object.get("item_filter").cloned().unwrap_or(Value::Null),
@@ -839,10 +844,29 @@ fn filter_supported(filter: Option<&Value>) -> bool {
     object.iter().all(|(key, value)| match key.as_str() {
         "items" | "count" => true,
         "predicates" => value.as_object().is_some_and(|map| {
-            map.values()
-                .all(|v| v.as_object().is_some_and(|o| o.is_empty()))
+            map.iter().all(|(name, value)| match value {
+                Value::Object(fields) => fields.is_empty(),
+                Value::Array(_) => name.ends_with("enchantments"),
+                _ => false,
+            })
         }),
         _ => false,
+    })
+}
+
+/// Vanilla `EnchantmentPredicate.containedIn`.
+fn has_enchantment(levels: &ferrite_nbt::Compound, wanted: &Value, data: &GameData) -> bool {
+    let names = wanted
+        .get("enchantments")
+        .map(|names| data.resolve_ids("enchantment", names));
+    let range = IntRange::parse(wanted.get("levels"));
+    levels.iter().any(|(name, level)| {
+        let Tag::Int(level) = level else { return false };
+        *level > 0
+            && range.clamp(*level) == *level
+            && names
+                .as_ref()
+                .is_none_or(|names| names.contains(&normalize_id(name)))
     })
 }
 
@@ -856,8 +880,14 @@ fn filter_matches(filter: &Value, stack: &LootStack, data: &GameData) -> bool {
             .contains(&normalize_id(&stack.item)),
         "count" => IntRange::parse(Some(value)).clamp(stack.count) == stack.count,
         "predicates" => value.as_object().is_some_and(|map| {
-            map.keys()
-                .all(|component| stack.components.contains_key(&normalize_id(component)))
+            map.iter().all(|(component, wanted)| {
+                match (stack.components.get(&normalize_id(component)), wanted) {
+                    (Some(Tag::Compound(levels)), Value::Array(wanted)) => wanted
+                        .iter()
+                        .all(|wanted| has_enchantment(levels, wanted, data)),
+                    (present, _) => present.is_some(),
+                }
+            })
         }),
         _ => false,
     })
@@ -866,7 +896,7 @@ fn filter_matches(filter: &Value, stack: &LootStack, data: &GameData) -> bool {
 /// JSON to NBT, with integers as `Int` (or `Long` when large), fractions as `Double`, booleans
 /// as `Byte` and arrays of one element kind as typed lists. `None` for shapes NBT cannot hold
 /// (null, mixed arrays).
-pub(crate) fn json_to_tag(value: &Value) -> Option<Tag> {
+pub fn json_to_tag(value: &Value) -> Option<Tag> {
     Some(match value {
         Value::String(text) => Tag::String(text.clone()),
         Value::Bool(flag) => Tag::Byte(i8::from(*flag)),
@@ -1072,11 +1102,21 @@ impl FunctionKind {
             Self::EnchantRandomly {
                 options,
                 only_compatible,
+                adds_cost,
                 data,
-            } => crate::enchant::randomly(stack, options, *only_compatible, data, rng),
+            } => {
+                let level = crate::enchant::randomly(stack, options, *only_compatible, data, rng);
+                if let Some(level) = level.filter(|_| *adds_cost && context.trade) {
+                    let cost = 2 + rng.next_int(5 + level * 10) + 3 * level;
+                    stack
+                        .components
+                        .insert(ADDED_COST.to_owned(), Tag::Int(cost));
+                }
+            }
             Self::EnchantWithLevels {
                 levels,
                 options,
+                adds_cost,
                 data,
             } => {
                 let levels = levels.get_int(rng);
@@ -1088,6 +1128,11 @@ impl FunctionKind {
                     context.host.as_deref(),
                     rng,
                 );
+                if *adds_cost && context.trade && levels > 0 {
+                    stack
+                        .components
+                        .insert(ADDED_COST.to_owned(), Tag::Int(levels));
+                }
             }
             Self::SetDamage { damage, add } => {
                 let Some(max) = context
@@ -1113,25 +1158,16 @@ impl FunctionKind {
                     .components
                     .insert("minecraft:damage".to_owned(), Tag::Int(value));
             }
-            Self::ExplorationMap {
-                destinations,
-                decoration,
-                zoom,
-                skip_existing_chunks,
-            } => {
+            Self::ExplorationMap(map) => {
                 // 26.3 checks only for an empty stack and the origin, not for the item.
                 let Some(origin) = context.origin else {
                     return;
                 };
-                let Some(components) = context.host.as_ref().and_then(|host| {
-                    host.exploration_map(
-                        origin,
-                        destinations,
-                        decoration,
-                        *zoom,
-                        *skip_existing_chunks,
-                    )
-                }) else {
+                let Some(components) = context
+                    .host
+                    .as_ref()
+                    .and_then(|host| host.exploration_map(origin, map))
+                else {
                     return;
                 };
                 for (name, value) in components {
@@ -1820,16 +1856,16 @@ mod tests {
         let seq = parse(
             &serde_json::json!([
                 {
-                    "function": "minecraft:set_custom_data",
+                    "type": "minecraft:set_custom_data",
                     "tag": { "tier": 2 }
                 },
                 {
-                    "function": "minecraft:set_lore",
+                    "type": "minecraft:set_lore",
                     "mode": "replace_all",
                     "lore": ["Relic"]
                 },
                 {
-                    "function": "minecraft:copy_custom_data",
+                    "type": "minecraft:copy_custom_data",
                     "source": "block_entity",
                     "ops": [{ "source": "author", "target": "by", "op": "replace" }]
                 }
@@ -1867,11 +1903,11 @@ mod tests {
         let funcs = parse(
             &serde_json::json!([
                 {
-                    "function": "minecraft:set_item",
+                    "type": "minecraft:set_item",
                     "item": "minecraft:firework_rocket"
                 },
                 {
-                    "function": "minecraft:set_fireworks",
+                    "type": "minecraft:set_fireworks",
                     "flight_duration": 2,
                     "explosions": {
                         "mode": "replace_all",
@@ -1879,14 +1915,14 @@ mod tests {
                     }
                 },
                 {
-                    "function": "minecraft:set_custom_model_data",
+                    "type": "minecraft:set_custom_model_data",
                     "floats": { "mode": "replace_all", "values": [1.5] },
                     "flags": { "mode": "replace_all", "values": [true] },
                     "strings": { "mode": "replace_all", "values": ["festive"] },
                     "colors": { "mode": "replace_all", "values": [0xFF00AA] }
                 },
                 {
-                    "function": "minecraft:set_random_dyes",
+                    "type": "minecraft:set_random_dyes",
                     "number_of_dyes": 2
                 }
             ]),

@@ -1049,7 +1049,12 @@ fn build_pairing_packets(
     let meta_pkt = match &data.tracker.cached_meta_pkt {
         Some((rev, cached)) if *rev == meta_rev => cached.clone(),
         _ => {
-            let values = data.metadata.non_default();
+            let values = crate::store::with_item_components(
+                data.metadata.non_default(),
+                data.item.as_ref(),
+                data.framed.as_deref(),
+                data.thrown_potion.as_ref(),
+            );
             let encoded = (!values.is_empty()).then(|| {
                 encode_arc(
                     &SetEntityData {
@@ -2483,6 +2488,12 @@ fn send_changes_arc(
         }
         if has_present {
             if let Some(values) = data.metadata.pack_dirty() {
+                let values = crate::store::with_item_components(
+                    values,
+                    data.item.as_ref(),
+                    data.framed.as_deref(),
+                    data.thrown_potion.as_ref(),
+                );
                 let pkt = encode_arc(&SetEntityData { id, values }, pkt_buf);
                 broadcast_pkt(&pkt);
             }

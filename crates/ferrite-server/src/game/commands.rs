@@ -59,6 +59,7 @@ pub struct PlayerVitals {
     pub selected_slot: i32,
     /// [`Survival::hurt_guard`](super::survival::Survival::hurt_guard).
     pub hurt_guard: Option<f32>,
+    pub stance: super::predicates::Stance,
     /// Vanilla `Inventory` entries (`{Slot, id, count, components}`), non-empty slots only.
     /// `Some` only when the region saw the inventory revision change; `None` keeps the
     /// command state's stored copy so a scalar-only change does not rebuild the NBT.
@@ -112,6 +113,8 @@ pub struct PlayerEntry {
     pub selected_slot: i32,
     /// The last hit while its cooldown holds off weaker ones, as the region last reported it.
     pub hurt_guard: Option<f32>,
+    /// What the player is doing, for predicates.
+    pub stance: super::predicates::Stance,
     /// Vanilla `Inventory`: `{Slot, id, count, components}` for each non-empty slot.
     pub inventory: Vec<Tag>,
 }
@@ -361,6 +364,7 @@ impl GameState {
             xp_total: 0,
             xp_commands: 0,
             hurt_guard: None,
+            stance: Default::default(),
             air: 300,
             fire: 0,
             selected_slot: 0,
@@ -434,6 +438,7 @@ impl GameState {
             player.fire = vitals.fire;
             player.selected_slot = vitals.selected_slot;
             player.hurt_guard = vitals.hurt_guard;
+            player.stance = vitals.stance;
             if let Some(inventory) = &vitals.inventory {
                 player.inventory.clone_from(inventory);
             }
@@ -820,6 +825,9 @@ fn english(key: &str) -> &'static str {
         "commands.schedule.created.function" => {
             "Scheduled function '%s' in %s tick(s) at gametime %s"
         }
+        "commands.schedule.created.tag" => "Scheduled tag '%s' in %s tick(s) at gametime %s",
+        "commands.schedule.macro" => "Can't schedule a macro",
+        "commands.locate.structure.invalid" => "There is no structure with type \"%s\"",
         "commands.schedule.cleared.success" => "Removed %s schedule(s) with ID %s",
         "commands.schedule.cleared.failure" => "No schedules with ID %s",
         "commands.schedule.same_tick" => "Can't schedule for current tick",
@@ -1642,6 +1650,41 @@ fn syntax_error(key: &'static str, args: Vec<String>, message: impl Into<String>
     CommandError::Syntax(CommandSyntaxError::new(key, args, message.into()))
 }
 
+/// A reader standing right behind the argument `name` in the command.
+pub(super) fn behind(ctx: &CommandContext<Source>, name: &str) -> ferrite_command::StringReader {
+    let mut reader = ferrite_command::StringReader::new(ctx.input());
+    let end = ctx.parsed_argument(name).map_or(0, |at| at.range.end);
+    reader.set_cursor(end);
+    reader
+}
+
+/// Vanilla's complaint about an argument (an id or an inline value) naming nothing in `registry`.
+/// Vanilla makes it while parsing; data packs can add entries, so here the command itself does.
+pub(super) fn missing_element(
+    ctx: &CommandContext<Source>,
+    name: &str,
+    registry: &str,
+) -> CommandError {
+    let id = super::commands_exec_more::normalized(ctx.string(name).unwrap_or_default());
+    let reader = behind(ctx, name);
+    ferrite_command::arguments::words::no_such_element(&reader, &id, registry).into()
+}
+
+/// Vanilla's complaint about an inline value that does not describe what it should.
+pub(super) fn unreadable_element(
+    ctx: &CommandContext<Source>,
+    name: &str,
+    reason: &str,
+) -> CommandError {
+    ferrite_command::error::error_from(
+        "argument.resource_or_id.failed_to_parse",
+        vec![reason.to_owned()],
+        format!("Failed to parse structure: {reason}"),
+        &behind(ctx, name),
+    )
+    .into()
+}
+
 pub(crate) fn player_only() -> CommandError {
     syntax_error(
         "permissions.requires.player",
@@ -1656,6 +1699,18 @@ pub(crate) fn player_not_found() -> CommandError {
         Vec::new(),
         "No player was found",
     )
+}
+
+/// What a player argument says where an entity argument finds nothing.
+pub(super) fn players_only(error: CommandError) -> CommandError {
+    match &error {
+        CommandError::Syntax(syntax)
+            if syntax.translation_key() == "argument.entity.notfound.entity" =>
+        {
+            player_not_found()
+        }
+        _ => error,
+    }
 }
 
 fn game_mode_id(mode: GameMode) -> i32 {
@@ -2004,104 +2059,6 @@ pub fn parse_item(raw: &str) -> Result<u16, CommandError> {
         .ok_or_else(|| CommandError::failed(format!("Unknown item '{base}'")))
 }
 
-/// Parses the `[component={...}]` suffix of a `/give` item argument into raw component NBT.
-pub(crate) fn parse_item_components(
-    raw: &str,
-) -> Result<Vec<(u16, ferrite_nbt::Tag)>, CommandError> {
-    let Some(start) = raw.find('[') else {
-        return Ok(Vec::new());
-    };
-    let end = raw
-        .rfind(']')
-        .filter(|end| *end > start)
-        .ok_or_else(|| CommandError::failed("Unclosed item component list"))?;
-    let inner = &raw[start + 1..end];
-    if inner.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    // Vanilla spells the list `item[a=1,b=2]`; SNBT needs braces and `:` separators.
-    let text = brigadier_to_snbt(inner);
-    let tag = ferrite_nbt::snbt::parse(&text)
-        .map_err(|error| CommandError::failed(format!("Invalid item components: {error}")))?;
-    let ferrite_nbt::Tag::Compound(compound) = tag else {
-        return Err(CommandError::failed("Invalid item components"));
-    };
-    let mut components = Vec::new();
-    for (name, value) in &compound {
-        let id = ferrite_item::component_id(name)
-            .ok_or_else(|| CommandError::failed(format!("Unknown item component '{name}'")))?;
-        components.push((id, value.clone()));
-    }
-    Ok(components)
-}
-
-/// Rewrites a `/give` component list (`a=1,minecraft:b={c:"x"}`) as an SNBT compound. A top-level
-/// key is quoted, so a namespaced component id (`minecraft:damage`) survives SNBT's `:` separator.
-fn brigadier_to_snbt(inner: &str) -> String {
-    let mut out = String::with_capacity(inner.len() + 2);
-    out.push('{');
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut key = String::new();
-    let mut in_key = true;
-    for c in inner.chars() {
-        if quoted {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                quoted = false;
-            }
-            continue;
-        }
-        if in_key && depth == 0 {
-            match c {
-                '=' => {
-                    let name = key.trim();
-                    if name.starts_with('"') {
-                        out.push_str(name);
-                    } else {
-                        out.push('"');
-                        out.push_str(name);
-                        out.push('"');
-                    }
-                    out.push(':');
-                    key.clear();
-                    in_key = false;
-                }
-                _ => key.push(c),
-            }
-            continue;
-        }
-        match c {
-            '"' => {
-                quoted = true;
-                out.push(c);
-            }
-            '[' | '{' => {
-                depth += 1;
-                out.push(c);
-            }
-            ']' | '}' => {
-                depth = depth.saturating_sub(1);
-                out.push(c);
-            }
-            ',' if depth == 0 => {
-                in_key = true;
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    // A key with no `=` (vanilla's `!component` removal is one) is left for the SNBT parser to reject.
-    out.push_str(key.trim());
-    out.push('}');
-    out
-}
-
 /// Vanilla's item display name for a stack, e.g. `diamond_sword` -> "Diamond Sword".
 /// `ItemStack.getHoverName`: the name given to the stack, or its item's.
 pub fn stack_name(stack: &ferrite_item::ItemStack) -> String {
@@ -2156,6 +2113,7 @@ pub(crate) fn resolved_targets(
 pub fn dispatcher() -> CommandDispatcher<Source> {
     let mut tree = CommandDispatcher::new();
     tree.set_selector_requirement(|source: &Source| source.permission >= SELECTOR_PERMISSION);
+    ferrite_command::arguments::set_tag_lookup(super::block_tags::has_tag);
 
     // ---- teleport ----
     let teleport = tree.register(teleport_builder());
@@ -2501,22 +2459,22 @@ pub(super) mod tests {
         std::fs::create_dir_all(data.join("nested")).unwrap();
         std::fs::write(
             data.join("five.json"),
-            r#"{"function":"minecraft:set_count","count":5}"#,
+            r#"{"type":"minecraft:set_count","count":5}"#,
         )
         .unwrap();
         std::fs::write(
             data.join("nested/fancy.json"),
-            r#"[{"function":"set_name","name":"Fancy"},{"function":"set_count","count":2}]"#,
+            r#"[{"type":"set_name","name":"Fancy"},{"type":"set_count","count":2}]"#,
         )
         .unwrap();
         std::fs::write(
             data.join("enchanted.json"),
-            r#"{"function":"minecraft:enchant_randomly"}"#,
+            r#"{"type":"minecraft:enchant_randomly"}"#,
         )
         .unwrap();
         std::fs::write(
             data.join("broken.json"),
-            r#"{"function":"minecraft:not_a_function"}"#,
+            r#"{"type":"minecraft:not_a_function"}"#,
         )
         .unwrap();
         let mut game = GameState::default();
@@ -2562,7 +2520,7 @@ pub(super) mod tests {
         assert_eq!(stack_name(&fancy[0].1), "Fancy");
         assert_eq!(fancy[0].1.count, 2);
         writes("item modify entity @s hotbar.0 test:enchanted");
-        let inline = r#"item modify entity @s hotbar.0 {"function":"set_count","count":3}"#;
+        let inline = r#"item modify entity @s hotbar.0 {"type":"set_count","count":3}"#;
         assert_eq!(writes(inline)[0].1.count, 3);
         let snbt = "item modify entity @s hotbar.0 {type:set_count,count:1,add:true}";
         assert_eq!(writes(snbt)[0].1.count, 4);
@@ -2613,51 +2571,16 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn item_component_lists_accept_namespaced_and_bare_ids_and_commas_inside_values() {
-        let parsed = parse_item_components(
-            "minecraft:diamond_pickaxe[minecraft:damage=5,custom_name=\"a,b=c\",minecraft:unbreakable={}]",
-        )
-        .unwrap();
-        let ids: Vec<u16> = parsed.iter().map(|(id, _)| *id).collect();
-        let expected: Vec<u16> = [
-            "minecraft:damage",
-            "minecraft:custom_name",
-            "minecraft:unbreakable",
-        ]
-        .iter()
-        .map(|name| ferrite_item::component_id(name).unwrap())
-        .collect();
-        assert_eq!(ids, expected);
-        assert_eq!(parsed[1].1, ferrite_nbt::Tag::String("a,b=c".into()));
-        assert!(
-            parse_item_components("minecraft:stone[]")
-                .unwrap()
-                .is_empty()
-        );
-        assert!(parse_item_components("minecraft:stone[!minecraft:damage]").is_err());
-    }
-
-    #[test]
-    fn locate_without_a_world_reports_not_found_feedback() {
-        let (result, actions) = run("locate biome minecraft:plains", 2);
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(
-            feedback_key(&actions),
-            Some("commands.locate.biome.not_found")
-        );
-
-        let (result, actions) = run("locate structure minecraft:village_plains", 2);
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(
-            feedback_key(&actions),
-            Some("commands.locate.structure.not_found")
-        );
-        let (result, actions) = run("locate poi minecraft:home", 2);
-        assert_eq!(result.unwrap(), 0);
-        assert_eq!(
-            feedback_key(&actions),
-            Some("commands.locate.poi.not_found")
-        );
+    fn locate_without_a_world_finds_nothing() {
+        for (what, text) in [
+            ("biome minecraft:plains", "a biome of type"),
+            ("structure minecraft:village_plains", "a structure of type"),
+            ("poi minecraft:home", "a point of interest of type"),
+        ] {
+            let (result, actions) = run(&format!("locate {what}"), 2);
+            assert!(result.unwrap_err().to_string().contains(text), "{what}");
+            assert!(actions.is_empty(), "{what}: {actions:?}");
+        }
 
         denied("locate biome minecraft:plains");
         assert!(run("locate biome", 2).0.is_err());
@@ -2685,7 +2608,7 @@ pub(super) mod tests {
             .0
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Expected whitespace"), "{error}");
+        assert!(error.contains("Can't find element"), "{error}");
     }
 
     #[test]
@@ -2724,7 +2647,10 @@ pub(super) mod tests {
         if super::super::commands_progress::has_data() {
             let (result, actions) = run("compute default integer minecraft:cooking/time_wool", 2);
             assert_eq!(result.unwrap(), 100);
-            assert_eq!(feedback_key(&actions), Some("commands.compute.success"));
+            assert_eq!(
+                feedback_key(&actions),
+                Some("command.compute.result.named.exact")
+            );
         }
         assert!(run("waypoint modify @s style set", 2).0.is_err());
     }
@@ -2741,7 +2667,7 @@ pub(super) mod tests {
             .0
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Unknown ID"), "{error}");
+        assert!(error.contains("Can't find element"), "{error}");
         // spawn and insert now route through the same roll; a bad table fails the same way.
         for line in [
             "loot spawn 0 64 0 loot minecraft:nope/none",
@@ -2749,7 +2675,7 @@ pub(super) mod tests {
             "loot replace entity @s hotbar.0 3 loot minecraft:nope/none",
         ] {
             let error = run(line, 2).0.unwrap_err().to_string();
-            assert!(error.contains("Unknown ID"), "{line}: {error}");
+            assert!(error.contains("Can't find element"), "{line}: {error}");
         }
         // Without a loaded world there is no block to mine.
         assert!(run("loot insert 0 64 0 mine 0 64 0", 2).0.is_err());
@@ -2772,7 +2698,7 @@ pub(super) mod tests {
             .0
             .unwrap_err()
             .to_string();
-        assert!(error.contains("Unknown ID"), "{error}");
+        assert!(error.contains("Can't find element"), "{error}");
         for (line, slots, answer) in [
             (
                 "item fill entity @s hotbar.* with minecraft:stone 3",
@@ -3001,11 +2927,11 @@ pub(super) mod tests {
         );
         let (result, actions) =
             run_with_state("schedule clear minecraft:foo", 2, state.clone(), None, None);
-        assert_eq!(result.unwrap(), 0);
         assert_eq!(
-            feedback_key(&actions),
-            Some("commands.schedule.cleared.failure")
+            result.unwrap_err().to_string(),
+            "No schedules with ID minecraft:foo"
         );
+        assert!(actions.is_empty());
 
         // A schedule becomes due once and leaves the map.
         assert!(
@@ -3059,7 +2985,7 @@ pub(super) mod tests {
         let uuid = Uuid::new_v4();
         game.join(uuid, "Alice".into(), 0, 20);
         game.objectives.insert(
-            "test:obj".into(),
+            "test.obj".into(),
             Objective {
                 criteria: "minecraft:trigger".into(),
                 display_name: "Obj".into(),
@@ -3070,7 +2996,7 @@ pub(super) mod tests {
 
         // The scoreboard enable command primes the trigger for Alice.
         let (result, _) = run_with_state(
-            "scoreboard players enable Alice test:obj",
+            "scoreboard players enable Alice test.obj",
             2,
             state.clone(),
             None,
@@ -3082,11 +3008,11 @@ pub(super) mod tests {
                 .lock()
                 .unwrap()
                 .trigger_enabled
-                .contains(&("test:obj".into(), "Alice".into()))
+                .contains(&("test.obj".into(), "Alice".into()))
         );
 
         let (result, actions) = run_with_state(
-            "trigger test:obj add 5",
+            "trigger test.obj add 5",
             0,
             state.clone(),
             Some(uuid),
@@ -3094,7 +3020,7 @@ pub(super) mod tests {
         );
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(
-            state.lock().unwrap().scores[&("Alice".into(), "test:obj".into())],
+            state.lock().unwrap().scores[&("Alice".into(), "test.obj".into())],
             5
         );
         assert!(
@@ -3107,13 +3033,13 @@ pub(super) mod tests {
                 .lock()
                 .unwrap()
                 .trigger_enabled
-                .contains(&("test:obj".into(), "Alice".into()))
+                .contains(&("test.obj".into(), "Alice".into()))
         );
 
         // A used (or never primed) trigger is disabled, and unknown objectives fail.
         assert!(
             run_with_state(
-                "trigger test:obj add 1",
+                "trigger test.obj add 1",
                 0,
                 state.clone(),
                 Some(uuid),
@@ -3134,7 +3060,7 @@ pub(super) mod tests {
             .is_err()
         );
         assert!(
-            run_with_state("trigger test:obj add 1", 0, state.clone(), None, None)
+            run_with_state("trigger test.obj add 1", 0, state.clone(), None, None)
                 .0
                 .is_err()
         );
@@ -4127,7 +4053,11 @@ pub(super) mod tests {
             run("give @s diamond_sword 101").1,
             "Can't give more than 100 of [Diamond Sword]"
         );
-        assert_eq!(run("give @s not_an_item").1, "Unknown item 'not_an_item'");
+        let unknown = run("give @s not_an_item").1;
+        assert!(
+            unknown.starts_with("Unknown item 'minecraft:not_an_item'"),
+            "{unknown}"
+        );
         let (_, _, sent) = run(r#"give @s potion[potion_contents={potion:"minecraft:swiftness"}]"#);
         let [Action::LootGive { stacks, .. }] = &sent[..] else {
             panic!("{sent:?}");

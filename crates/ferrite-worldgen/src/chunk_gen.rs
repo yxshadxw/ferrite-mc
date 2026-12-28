@@ -1561,45 +1561,55 @@ impl NoiseChunkGenerator {
         })
     }
 
-    /// Searches outward in 32-block steps up to `radius` for a biome matching `target_ids`.
+    /// `BiomeSource.findClosestBiome3d` as `/locate biome` asks it: walks columns 32 blocks apart
+    /// in a spiral, in each one the heights 64 blocks apart from the origin's outwards, and gives
+    /// the first position with a biome of `target_ids`.
     pub fn locate_biome(
         &self,
         target_ids: &[u32],
-        origin_x: i32,
-        origin_y: i32,
-        origin_z: i32,
+        origin: [i32; 3],
         radius: i32,
+        heights: std::ops::Range<i32>,
     ) -> Option<(i32, i32, i32)> {
-        if target_ids.is_empty() {
+        const ACROSS: i32 = 32;
+        const UP: i32 = 64;
+        let settings = &self.settings;
+        let possible = |id: &u32| match &settings.end_biomes {
+            Some(end) => [
+                end.the_end,
+                end.highlands,
+                end.midlands,
+                end.islands,
+                end.barrens,
+            ]
+            .contains(id),
+            None => settings
+                .biome_source
+                .entries
+                .iter()
+                .any(|(_, there)| there == id),
+        };
+        let wanted: Vec<u32> = target_ids.iter().copied().filter(possible).collect();
+        if wanted.is_empty() {
             return None;
         }
-        let step = 32;
-        let max_ring = radius.max(0) / step;
+        let heights = out_from(origin[1], heights.start + 1, heights.end, UP);
+        // The biome of a block is that of its 4x4x4 cell.
+        let cell = |block: i32| block & !3;
         with_eval_cache(self.cache_count, |cache| {
-            for ring in 0..=max_ring {
-                for dz in -ring..=ring {
-                    for dx in -ring..=ring {
-                        if ring > 0 && dx.abs() != ring && dz.abs() != ring {
-                            continue;
-                        }
-                        let wx = origin_x + dx * step;
-                        let wz = origin_z + dz * step;
-                        if (wx - origin_x).abs() > radius || (wz - origin_z).abs() > radius {
-                            continue;
-                        }
-                        let target = self.settings.climate.sample_cached(
-                            FunctionContext::new(wx, origin_y, wz),
-                            &self.noises,
-                            cache,
-                        );
-                        let id = self.biome_from_sample(wx, wz, target);
-                        if target_ids.contains(&id) {
-                            return Some((wx, origin_y, wz));
-                        }
-                    }
-                }
-            }
-            None
+            spiral(radius.max(0) / ACROSS).find_map(|(dx, dz)| {
+                let (x, z) = (origin[0] + dx * ACROSS, origin[2] + dz * ACROSS);
+                let y = heights.iter().copied().find(|&y| {
+                    let (x, y, z) = (cell(x), cell(y), cell(z));
+                    let target = settings.climate.sample_cached(
+                        FunctionContext::new(x, y, z),
+                        &self.noises,
+                        cache,
+                    );
+                    wanted.contains(&self.biome_from_sample(x, z, target))
+                })?;
+                Some((x, y, z))
+            })
         })
     }
 
@@ -3399,8 +3409,75 @@ unsafe fn density_pos_mask_4x_avx2(z0: f64, d_x: f64) -> u8 {
     _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_GT_OQ>(vals, zero)) as u8
 }
 
+/// `Mth.outFromOrigin`: `origin` and the numbers `step` apart from it within the bounds, the
+/// nearest first and the higher of two before the lower.
+fn out_from(origin: i32, low: i32, high: i32, step: i32) -> Vec<i32> {
+    let origin = origin.clamp(low, high);
+    let mut found = vec![origin];
+    for distance in (1..).map(|n| n * step) {
+        let (up, down) = (origin + distance, origin - distance);
+        if up > high && down < low {
+            break;
+        }
+        found.extend(
+            [up, down]
+                .into_iter()
+                .filter(|at| (low..=high).contains(at)),
+        );
+    }
+    found
+}
+
+/// `BlockPos.spiralAround` from the origin, first east and then south: every column within
+/// `radius`, ring after ring.
+fn spiral(radius: i32) -> impl Iterator<Item = (i32, i32)> {
+    let legs = 4 * radius;
+    let (mut x, mut z) = (0, 0);
+    let walk = (0..=legs).flat_map(move |leg| {
+        let steps = leg / 2 + 1;
+        // The last leg only closes the ring.
+        let steps = if leg == legs { steps - 1 } else { steps };
+        std::iter::repeat_n(leg % 4, usize::try_from(steps).unwrap_or(0))
+    });
+    std::iter::once((0, 0)).chain(walk.map(move |direction| {
+        match direction {
+            0 => x += 1,
+            1 => z += 1,
+            2 => x -= 1,
+            _ => z -= 1,
+        }
+        (x, z)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn biomes_are_searched_in_the_order_vanilla_searches() {
+        assert_eq!(
+            super::out_from(100, -63, 320, 64),
+            [100, 164, 36, 228, -28, 292]
+        );
+        assert_eq!(super::out_from(500, 0, 100, 64), [100, 36]);
+        let ring: Vec<_> = super::spiral(1).collect();
+        assert_eq!(
+            ring,
+            [
+                (0, 0),
+                (1, 0),
+                (1, 1),
+                (0, 1),
+                (-1, 1),
+                (-1, 0),
+                (-1, -1),
+                (0, -1),
+                (1, -1)
+            ]
+        );
+        assert_eq!(super::spiral(2).count(), 25);
+        assert_eq!(super::spiral(0).count(), 1);
+    }
+
     use super::*;
 
     /// Regression: a cell with eight solid corners was filled with stone even when a noodle cave

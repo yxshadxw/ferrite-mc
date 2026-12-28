@@ -4,7 +4,7 @@
 //! Vanilla ships no item modifiers (the generated data has no `item_modifier` directory), so
 //! everything here is exercised with fixtures. A modifier is one function object or a list of
 //! them (a `minecraft:sequence` nests more). In 26.3 the function and condition type is the
-//! `"type"` key (older data used `"function"`/`"condition"`, still accepted).
+//! `"type"` key (older data used `"function"`/`"condition"`).
 //!
 //! Supported functions: `set_count`, `limit_count`, `set_damage`, `set_components`, `set_name`
 //! (`custom_name` and `item_name`), `set_lore` (all four list modes), `set_enchantments`,
@@ -227,7 +227,6 @@ impl Cond {
     fn parse(value: &Value) -> Result<Self, String> {
         let kind = value
             .get("type")
-            .or_else(|| value.get("condition"))
             .and_then(Value::as_str)
             .map(id_of)
             .ok_or("a condition needs a 'type'")?;
@@ -382,7 +381,7 @@ pub struct ItemModifier {
     functions: Vec<Function>,
 }
 
-fn tag_of(value: &Value) -> Result<Tag, String> {
+pub(super) fn tag_of(value: &Value) -> Result<Tag, String> {
     ferrite_nbt::snbt::parse(&value.to_string()).map_err(|error| format!("invalid value: {error}"))
 }
 
@@ -416,32 +415,6 @@ const NATIVE: [&str; 18] = [
     "minecraft:filtered",
 ];
 
-/// Rewrites the pre-26 `function`/`condition` keys of a (nested) function to `type`, the key the
-/// loot crate reads.
-fn with_type_keys(value: &Value) -> Value {
-    match value {
-        Value::Array(list) => Value::Array(list.iter().map(with_type_keys).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::new();
-            for (key, inner) in map {
-                let legacy = matches!(key.as_str(), "function" | "condition")
-                    && !map.contains_key("type")
-                    && inner.is_string();
-                if legacy {
-                    out.insert(
-                        "type".to_owned(),
-                        Value::String(id_of(inner.as_str().unwrap_or(""))),
-                    );
-                } else {
-                    out.insert(key.clone(), with_type_keys(inner));
-                }
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
-}
-
 fn parse_into(value: &Value, out: &mut Vec<Function>) -> Result<(), String> {
     if let Value::Array(list) = value {
         return list.iter().try_for_each(|entry| parse_into(entry, out));
@@ -449,18 +422,14 @@ fn parse_into(value: &Value, out: &mut Vec<Function>) -> Result<(), String> {
     let object = value
         .as_object()
         .ok_or("an item modifier is a function or a list of functions")?;
-    let native_kind = object
-        .get("type")
-        .or_else(|| object.get("function"))
-        .and_then(Value::as_str)
-        .map(id_of);
+    let native_kind = object.get("type").and_then(Value::as_str).map(id_of);
     if let Some(kind) = native_kind.as_deref()
         && !NATIVE.contains(&kind)
     {
         let tables = super::drops::tables()
             .ok_or_else(|| format!("'{kind}' needs the vanilla loot data, which is not loaded"))?;
         let function = tables
-            .parse_function(&with_type_keys(&Value::Object(object.clone())))
+            .parse_function(&Value::Object(object.clone()))
             .map_err(|error| format!("unsupported item modifier function: {error}"))?;
         out.push(Function {
             conditions: Vec::new(),
@@ -469,21 +438,18 @@ fn parse_into(value: &Value, out: &mut Vec<Function>) -> Result<(), String> {
         return Ok(());
     }
     let mut conditions = Vec::new();
-    for key in ["conditions", "condition"] {
-        match object.get(key) {
-            None => {}
-            Some(Value::Array(list)) => {
-                for condition in list {
-                    conditions.push(Cond::parse(condition)?);
-                }
+    match object.get("condition") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for condition in list {
+                conditions.push(Cond::parse(condition)?);
             }
-            Some(single @ Value::Object(_)) => conditions.push(Cond::parse(single)?),
-            Some(_) => return Err(format!("'{key}' must be a condition or a list of them")),
         }
+        Some(single @ Value::Object(_)) => conditions.push(Cond::parse(single)?),
+        Some(_) => return Err("'condition' must be a condition or a list of them".to_owned()),
     }
     let kind = object
         .get("type")
-        .or_else(|| object.get("function"))
         .and_then(Value::as_str)
         .map(id_of)
         .ok_or("a function object needs a 'type'")?;
@@ -1020,7 +986,7 @@ mod tests {
             };
             for (min, max) in [(0.0, 2147483647.0), (-1e100, 1e100)] {
                 let definition = serde_json::json!({
-                    "function": function,
+                    "type": function,
                     (field): {"type": "uniform", "min": min, "max": max}
                 });
                 assert!(ItemModifier::parse(&definition.to_string()).is_err());
@@ -1035,21 +1001,21 @@ mod tests {
     #[test]
     fn set_count_sets_adds_clamps_and_empties() {
         assert_eq!(
-            run(r#"{"function":"minecraft:set_count","count":5}"#, stone(1)).count,
+            run(r#"{"type":"minecraft:set_count","count":5}"#, stone(1)).count,
             5
         );
         assert_eq!(
-            run(r#"{"function":"set_count","count":3,"add":true}"#, stone(4)).count,
+            run(r#"{"type":"set_count","count":3,"add":true}"#, stone(4)).count,
             7
         );
         assert_eq!(
-            run(r#"{"function":"set_count","count":500}"#, stone(1)).count,
+            run(r#"{"type":"set_count","count":500}"#, stone(1)).count,
             64,
             "max stack"
         );
-        assert!(run(r#"{"function":"set_count","count":0}"#, stone(9)).is_empty());
+        assert!(run(r#"{"type":"set_count","count":0}"#, stone(9)).is_empty());
         let ranged = run(
-            r#"{"function":"set_count","count":{"type":"minecraft:uniform","min":2,"max":4}}"#,
+            r#"{"type":"set_count","count":{"type":"minecraft:uniform","min":2,"max":4}}"#,
             stone(1),
         );
         assert!((2..=4).contains(&ranged.count));
@@ -1058,15 +1024,11 @@ mod tests {
     #[test]
     fn limit_count_bounds_the_stack() {
         assert_eq!(
-            run(
-                r#"{"function":"limit_count","limit":{"max":10}}"#,
-                stone(40)
-            )
-            .count,
+            run(r#"{"type":"limit_count","limit":{"max":10}}"#, stone(40)).count,
             10
         );
         assert_eq!(
-            run(r#"{"function":"limit_count","limit":{"min":3}}"#, stone(1)).count,
+            run(r#"{"type":"limit_count","limit":{"min":3}}"#, stone(1)).count,
             3
         );
     }
@@ -1074,10 +1036,10 @@ mod tests {
     #[test]
     fn components_name_lore_and_enchantments_are_applied_in_list_order() {
         let modifier = r#"[
-            {"function":"set_components","components":{"minecraft:damage":7}},
-            {"function":"set_name","name":"Fancy"},
-            {"function":"set_enchantments","enchantments":{"minecraft:sharpness":3}},
-            {"function":"set_enchantments","enchantments":{"minecraft:sharpness":2,"unbreaking":1},"add":true}
+            {"type":"set_components","components":{"minecraft:damage":7}},
+            {"type":"set_name","name":"Fancy"},
+            {"type":"set_enchantments","enchantments":{"minecraft:sharpness":3}},
+            {"type":"set_enchantments","enchantments":{"minecraft:sharpness":2,"unbreaking":1},"add":true}
         ]"#;
         let out = run(modifier, pickaxe());
         assert_eq!(out.damage(), 7);
@@ -1096,25 +1058,25 @@ mod tests {
             .max_damage
             .unwrap();
         assert_eq!(
-            run(r#"{"function":"set_damage","damage":0.5}"#, pickaxe()).damage(),
+            run(r#"{"type":"set_damage","damage":0.5}"#, pickaxe()).damage(),
             max / 2
         );
         assert_eq!(
-            run(r#"{"function":"set_damage","damage":1.0}"#, pickaxe()).damage(),
+            run(r#"{"type":"set_damage","damage":1.0}"#, pickaxe()).damage(),
             0
         );
         // Non-damageable items are left alone.
         assert_eq!(
-            run(r#"{"function":"set_damage","damage":0.5}"#, stone(2)),
+            run(r#"{"type":"set_damage","damage":0.5}"#, stone(2)),
             stone(2)
         );
     }
 
     #[test]
     fn chance_and_sequence_gate_functions() {
-        let never = r#"{"function":"set_count","count":9,"conditions":[{"condition":"minecraft:random_chance","chance":0}]}"#;
+        let never = r#"{"type":"set_count","count":9,"condition":[{"type":"minecraft:random_chance","chance":0}]}"#;
         assert_eq!(run(never, stone(1)).count, 1);
-        let always = r#"{"function":"sequence","conditions":[{"condition":"random_chance","chance":1}],"functions":[{"function":"set_count","count":2},{"function":"set_count","count":3,"add":true}]}"#;
+        let always = r#"{"type":"sequence","condition":[{"type":"random_chance","chance":1}],"functions":[{"type":"set_count","count":2},{"type":"set_count","count":3,"add":true}]}"#;
         assert_eq!(run(always, stone(1)).count, 5);
     }
 
@@ -1124,20 +1086,17 @@ mod tests {
         let modifier = r#"[
             {"type":"minecraft:set_count","count":5},
             {"type":"minecraft:set_count","count":2,"add":true,
-             "conditions":[{"type":"minecraft:random_chance","chance":1}]}
+             "condition":[{"type":"minecraft:random_chance","chance":1}]}
         ]"#;
         assert_eq!(run(modifier, stone(1)).count, 7);
         // The legacy keys keep working.
-        assert_eq!(
-            run(r#"{"function":"set_count","count":4}"#, stone(1)).count,
-            4
-        );
+        assert_eq!(run(r#"{"type":"set_count","count":4}"#, stone(1)).count, 4);
     }
 
     #[test]
     fn inverted_all_of_and_any_of_combine_conditions() {
         let gated = |condition: &str| {
-            let json = format!(r#"{{"type":"set_count","count":9,"conditions":[{condition}]}}"#);
+            let json = format!(r#"{{"type":"set_count","count":9,"condition":[{condition}]}}"#);
             run(&json, stone(1)).count
         };
         let always = r#"{"type":"random_chance","chance":1}"#;
@@ -1262,18 +1221,18 @@ mod tests {
     fn unsupported_or_invalid_parts_fail_loading_with_their_name() {
         for (json, needle) in [
             (
-                r#"{"function":"minecraft:set_contents","component":"minecraft:container","entries":[]}"#,
+                r#"{"type":"minecraft:set_contents","component":"minecraft:container","entries":[]}"#,
                 "set_contents",
             ),
             (
-                r#"{"function":"set_count","count":1,"conditions":[{"condition":"minecraft:weather_check"}]}"#,
+                r#"{"type":"set_count","count":1,"condition":[{"type":"minecraft:weather_check"}]}"#,
                 "weather_check",
             ),
             (
-                r#"{"function":"set_components","components":{"minecraft:nope":1}}"#,
+                r#"{"type":"set_components","components":{"minecraft:nope":1}}"#,
                 "minecraft:nope",
             ),
-            (r#"{"function":"set_count"}"#, "count"),
+            (r#"{"type":"set_count"}"#, "count"),
             (r#"{"count":1}"#, "type"),
             (r#"[1]"#, "function"),
             ("not json", "expected"),
@@ -1357,7 +1316,7 @@ mod tests {
         ));
         // A condition of a delegated function is evaluated by the loot crate.
         let never = run(
-            r#"{"type":"minecraft:furnace_smelt","conditions":[{"condition":"minecraft:random_chance","chance":0.0}]}"#,
+            r#"{"type":"minecraft:furnace_smelt","condition":[{"type":"minecraft:random_chance","chance":0.0}]}"#,
             item("minecraft:beef", 1),
         );
         assert_eq!(never.item, ferrite_item::item_id("minecraft:beef").unwrap());

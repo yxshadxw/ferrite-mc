@@ -1,6 +1,7 @@
 //! Block drops: vanilla loot tables rolled when a survival player breaks a block.
 
 use ferrite_loot::{LootContext, LootTables};
+use ferrite_nbt::{Compound, Tag};
 use ferrite_protocol::packets::play::ItemStack;
 use std::sync::OnceLock;
 
@@ -110,6 +111,71 @@ impl ferrite_loot::LootHost for ServerLootHost {
                 .collect(),
         ))
     }
+
+    /// Vanilla `ExplorationMapFunction.run`.
+    fn exploration_map(
+        &self,
+        origin: [f64; 3],
+        map: &ferrite_loot::ExplorationMap,
+    ) -> Option<Vec<(String, Tag)>> {
+        let world = self.world.as_ref()?;
+        let store =
+            super::map::store_for(&world.data_root()?, ferrite_command::gamerule::DATA_VERSION)
+                .inspect_err(|error| tracing::warn!("saved maps are unavailable: {error}"))
+                .ok()?;
+        let key = super::map_menu::world_key(world.world_id());
+        let [x, y, z] = origin.map(|axis| axis.floor() as i32);
+        if map.skip_known {
+            // The structure the loot is found in does not get a map of its own.
+            for id in &map.destinations {
+                if let Some(Ok(true)) = world.structure_at(id, x, y, z)
+                    && let Some(here) =
+                        world.find_structure(std::slice::from_ref(id), [x, z], 1, &|_, _| false)
+                {
+                    store.set_mapped(&key, here.id, here.chunk);
+                }
+            }
+        }
+        let taken = |id: &str, chunk| map.skip_known && store.is_mapped(&key, id, chunk);
+        let found = world.find_structure(&map.destinations, [x, z], map.search_radius, &taken)?;
+        if map.skip_known {
+            store.set_mapped(&key, found.id, found.chunk);
+        }
+        let [x, z] = found.at;
+        let mut saved = super::map::SavedMap::fresh(
+            f64::from(x),
+            f64::from(z),
+            map.zoom.clamp(0, 4) as u8,
+            true,
+            true,
+            &key,
+        );
+        let level = world.dimension().sea_level();
+        super::map_live::draw_outlines(&mut saved, |x, z| {
+            world.biome_at(x, level, z).is_some_and(|biome| {
+                biome.is_ok_and(|biome| {
+                    ferrite_data::tags::contains("worldgen/biome", "water_on_map_outlines", &biome)
+                })
+            })
+        });
+        let id = store
+            .allocate(saved)
+            .inspect_err(|error| tracing::warn!("cannot create a map: {error}"))
+            .ok()?;
+        let target = Compound::from_iter([
+            ("type".into(), Tag::String(map.decoration.clone())),
+            ("x".into(), Tag::Double(f64::from(x))),
+            ("z".into(), Tag::Double(f64::from(z))),
+            ("rotation".into(), Tag::Float(180.0)),
+        ]);
+        Some(vec![
+            ("minecraft:map_id".into(), Tag::Int(id)),
+            (
+                "minecraft:map_decorations".into(),
+                Tag::Compound(Compound::from_iter([("+".into(), Tag::Compound(target))])),
+            ),
+        ])
+    }
 }
 
 /// The default host (no world), shared.
@@ -138,12 +204,19 @@ pub fn roll_table_stacks(id: &str, context: &LootContext) -> Option<Vec<ferrite_
     } else {
         format!("minecraft:{id}")
     };
-    let table = tables()?.get(&id)?;
+    Some(roll_stacks_of(tables()?.get(&id)?, context))
+}
+
+/// What `table` gives, with a seed of its own.
+pub(super) fn roll_stacks_of(
+    table: &ferrite_loot::LootTable,
+    context: &LootContext,
+) -> Vec<ferrite_loot::LootStack> {
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64);
     let mut rng = ferrite_entity::Rng::new(seed);
-    Some(table.roll_stacks(context, &mut LootRng(&mut rng)))
+    table.roll_stacks(context, &mut LootRng(&mut rng))
 }
 
 /// Loads the loot tables off the tick threads, so the first broken block does not stall its
@@ -302,7 +375,9 @@ pub fn block_drops(
         .collect()
 }
 
-fn loot_stack_to_item(rolled: ferrite_loot::LootStack) -> Option<ferrite_item::ItemStack> {
+pub(super) fn loot_stack_to_item(
+    rolled: ferrite_loot::LootStack,
+) -> Option<ferrite_item::ItemStack> {
     let item = ferrite_item::item_id(&rolled.item)?;
     if rolled.count <= 0 {
         return None;
@@ -957,20 +1032,23 @@ mod tests {
     #[tokio::test]
     async fn an_exploration_map_without_a_structure_search_stays_unchanged() {
         use ferrite_loot::LootHost;
-        let destinations = ["minecraft:buried_treasure".to_owned()];
+        let map = ferrite_loot::ExplorationMap {
+            destinations: vec!["minecraft:buried_treasure".to_owned()],
+            decoration: "minecraft:red_x".to_owned(),
+            zoom: 1,
+            search_radius: 50,
+            skip_known: false,
+        };
         // No world at all, and no vanilla terrain behind a world: nothing is found, so the
         // stack is left as it is, like vanilla's "no structure found".
         assert!(
             ServerLootHost::default()
-                .exploration_map([0.0; 3], &destinations, "minecraft:red_x", 1, false)
+                .exploration_map([0.0; 3], &map)
                 .is_none()
         );
         let world = crate::game::anvil::AnvilChunkSource::new_memory();
         let host = ServerLootHost { world: Some(world) };
-        assert!(
-            host.exploration_map([0.0; 3], &destinations, "minecraft:red_x", 1, false)
-                .is_none()
-        );
+        assert!(host.exploration_map([0.0; 3], &map).is_none());
     }
 
     #[test]

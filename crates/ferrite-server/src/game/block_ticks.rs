@@ -21,6 +21,8 @@ pub(super) enum BlockTick {
     Unsupported,
     /// `CoralBlock.tick`: a coral without water dies.
     CoralDeath,
+    /// `FrostedIceBlock.tick`: the ice of Frost Walker gets thinner and melts.
+    FrostedIceMelt,
 }
 
 #[derive(Debug, Default)]

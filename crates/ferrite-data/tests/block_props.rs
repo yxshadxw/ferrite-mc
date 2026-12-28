@@ -23,6 +23,20 @@ fn air_is_air() {
 }
 
 #[test]
+fn blocks_have_the_colour_vanilla_draws_on_maps() {
+    for (name, colour) in [
+        ("air", 0),
+        ("grass_block", 1),
+        ("stone", 11),
+        ("water", 12),
+        ("glass", 0),
+        ("glow_lichen", 61),
+    ] {
+        assert_eq!(default(name).1.map_color, colour, "{name}");
+    }
+}
+
+#[test]
 fn stone_is_opaque_and_blocks_motion() {
     let (state, stone) = default("stone");
     assert_eq!(stone.light_opacity, 15);

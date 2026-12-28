@@ -150,6 +150,14 @@ struct Sprint {
     report: Option<(f64, f64)>,
 }
 
+impl Sprint {
+    /// The seconds since its first tick.
+    fn spent(&self) -> f64 {
+        self.started
+            .map_or(1e-6, |started| started.elapsed().as_secs_f64().max(1e-6))
+    }
+}
+
 impl Default for TickControl {
     fn default() -> Self {
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
@@ -206,6 +214,13 @@ impl TickControl {
         if sprint.left == 0 {
             return false;
         }
+        // What it managed so far is reported like a finished one.
+        let (ticks, spent) = (f64::from(sprint.total - sprint.left), sprint.spent());
+        sprint.report = Some(if ticks > 0.0 {
+            (ticks / spent, spent * 1000.0 / ticks)
+        } else {
+            (0.0, 1000.0 / f64::from(self.rate()))
+        });
         sprint.left = 0;
         sprint.done = false;
         self.frozen.store(sprint.was_frozen, Self::RELAXED);
@@ -224,9 +239,7 @@ impl TickControl {
             return;
         }
         sprint.done = false;
-        let seconds = sprint
-            .started
-            .map_or(1e-6, |started| started.elapsed().as_secs_f64().max(1e-6));
+        let seconds = sprint.spent();
         let ticks = f64::from(sprint.total);
         sprint.report = Some((ticks / seconds, seconds * 1000.0 / ticks));
         self.frozen.store(sprint.was_frozen, Self::RELAXED);
@@ -1252,6 +1265,10 @@ fn attribute_tree() -> NodeBuilder<Source> {
 /// `/spectate [<target> [<player>]]`.
 fn spectate_tree() -> NodeBuilder<Source> {
     fn spectate(ctx: &CommandContext<Source>, with_target: bool) -> Result<i32, CommandError> {
+        if with_target {
+            // Vanilla looks for the target before it asks who is to watch it.
+            super::entity_ops::single(ctx, "target")?;
+        }
         let viewer = if ctx.argument("player").is_some() {
             resolved_targets(ctx, "player")?
                 .first()
@@ -1280,16 +1297,15 @@ fn spectate_tree() -> NodeBuilder<Source> {
 /// the fields the vanilla codec requires are checked here (verified against `Dialog.CODEC`):
 /// every dialog needs `type` and `title`, `confirmation` needs `yes` and `no`, `multi_action`
 /// needs a non-empty `actions` list, and each button needs a `label`.
-pub(super) fn inline_dialog(text: &str) -> Result<ferrite_nbt::Compound, CommandError> {
+pub(super) fn inline_dialog(text: &str) -> Result<ferrite_nbt::Compound, String> {
     use ferrite_nbt::Tag;
-    let bad = |why: &str| CommandError::failed(format!("Invalid dialog: {why}"));
-    let Tag::Compound(dialog) = ferrite_nbt::snbt::parse(text).map_err(|e| bad(&e.to_string()))?
+    let bad = str::to_owned;
+    let Tag::Compound(dialog) =
+        ferrite_nbt::snbt::parse(text).map_err(|e| e.message().to_owned())?
     else {
         return Err(bad("expected a compound"));
     };
-    let Some(Tag::String(kind)) = dialog.get("type") else {
-        return Err(bad("missing type"));
-    };
+    let kind = super::particle_options::typed(&dialog, "minecraft:dialog_type")?;
     if dialog.get("title").is_none() {
         return Err(bad("missing title"));
     }
@@ -1374,7 +1390,9 @@ fn dialog_tree() -> NodeBuilder<Source> {
                             return Err(CommandError::failed("missing dialog"));
                         };
                         if name.starts_with('{') {
-                            let dialog = inline_dialog(name)?;
+                            let dialog = inline_dialog(name).map_err(|reason| {
+                                super::commands::unreadable_element(ctx, "dialog", &reason)
+                            })?;
                             let players = targets(ctx)?;
                             send(
                                 ctx.source(),
@@ -1403,9 +1421,10 @@ fn dialog_tree() -> NodeBuilder<Source> {
                             .get()
                             .and_then(|all| all.iter().position(|d| *d == id))
                         else {
-                            return Err(failure(
-                                "argument.resource.not_found",
-                                vec![id, "minecraft:dialog".into()],
+                            return Err(super::commands::missing_element(
+                                ctx,
+                                "dialog",
+                                "minecraft:dialog",
                             ));
                         };
                         let players = targets(ctx)?;

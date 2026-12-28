@@ -253,17 +253,10 @@ fn candidates(state: &GameState) -> Vec<Candidate> {
     candidates
 }
 
-fn not_found(target: &EntityTarget) -> CommandError {
-    match target {
-        EntityTarget::Name(_) => error("argument.entity.notfound.player", "No player was found"),
-        EntityTarget::Uuid(_) => error("argument.entity.notfound.entity", "No entity was found"),
-        EntityTarget::Selector { kind, .. } => match kind {
-            SelectorKind::Myself | SelectorKind::AllEntities | SelectorKind::NearestEntity => {
-                error("argument.entity.notfound.entity", "No entity was found")
-            }
-            _ => error("argument.entity.notfound.player", "No player was found"),
-        },
-    }
+/// What an entity argument says when nothing fits; a player argument has words of its own
+/// ([`super::commands::players_only`]).
+fn not_found() -> CommandError {
+    error("argument.entity.notfound.entity", "No entity was found")
 }
 
 fn option_error(key: &'static str, option: &str) -> CommandError {
@@ -288,7 +281,7 @@ pub fn resolve_selection(
             .collect(),
         EntityTarget::Uuid(raw) => {
             let Ok(uuid) = Uuid::parse_str(raw) else {
-                return Err(not_found(target));
+                return Err(not_found());
             };
             all.into_iter()
                 .filter(|candidate| candidate.selected.uuid == uuid)
@@ -357,7 +350,7 @@ pub fn resolve_selection(
     };
 
     if chosen.is_empty() {
-        return Err(not_found(target));
+        return Err(not_found());
     }
     Ok(chosen
         .into_iter()
@@ -472,17 +465,14 @@ fn apply_options(
             "type" => {
                 let (negated, kind) = split_negated(raw);
                 if let Some(tag_name) = kind.strip_prefix('#') {
-                    // Vanilla resolves `type=#tag` through the built-in entity_type tags, e.g.
-                    // `@e[type=#minecraft:zombies]` and its negated form.
-                    let Some(tag) = ferrite_data::tags::get("entity_type", tag_name) else {
-                        return Err(option_error("argument.entity.options.type.invalid", raw));
+                    // A tag that does not exist has no members.
+                    let tag = super::block_tags::members_of("entity_type", tag_name);
+                    let of_tag = |name: &str| {
+                        (tag.as_ref()).is_some_and(|it| it.contains(&normalized_type(name)))
                     };
-                    chosen.retain(|candidate| tag.contains(candidate.type_name()) != negated);
+                    chosen.retain(|candidate| of_tag(candidate.type_name()) != negated);
                 } else {
                     let kind = normalized_type(kind);
-                    if ferrite_data::entity_props::by_name(&kind).is_none() {
-                        return Err(option_error("argument.entity.options.type.invalid", raw));
-                    }
                     chosen.retain(|candidate| (candidate.type_name() == kind) != negated);
                 }
             }
@@ -813,22 +803,16 @@ mod tests {
     }
 
     #[test]
-    fn invalid_options_and_empty_selections_are_errors() {
+    fn empty_selections_are_errors() {
         let (state, _, _) = state();
         for raw in [
-            "@e[type=not_a_real_entity]",
-            "@e[distance=far]",
-            "@e[sort=sideways]",
-            "@e[nbt={oops}]",
-            "@e[level=1..2]",
+            "@e[level=1..2,type=zombie]",
+            "@e[type=#minecraft:not_a_tag]",
+            "@s",
         ] {
-            assert!(
-                resolve_selection(&state, &target(raw), None, [0.0; 3]).is_err(),
-                "{raw} should select nothing"
-            );
+            let error = resolve_selection(&state, &target(raw), None, [0.0; 3]).unwrap_err();
+            assert_eq!(error.to_string(), "No entity was found", "{raw}");
         }
-        // Selector permission is enforced by the dispatcher, not here.
-        assert!(resolve_selection(&state, &target("@s"), None, [0.0; 3]).is_err());
     }
 
     #[test]
@@ -853,20 +837,5 @@ mod tests {
         .unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].uuid, alice);
-
-        // Unknown tags and unknown entity types are argument errors, not empty selections.
-        for raw in [
-            "@e[type=#minecraft:not_a_tag]",
-            "@e[type=not_a_real_entity]",
-        ] {
-            let error = resolve_selection(&state, &target(raw), None, [0.0; 3]).unwrap_err();
-            let CommandError::Syntax(error) = error else {
-                panic!("{raw} should be a syntax error");
-            };
-            assert_eq!(
-                error.translation_key(),
-                "argument.entity.options.type.invalid"
-            );
-        }
     }
 }

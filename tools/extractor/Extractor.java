@@ -204,6 +204,9 @@ public final class Extractor {
         out.append(",\"lightEmission\":").append(state.getLightEmission());
         // 26.3 renamed the old `getLightBlock` to `getLightDampening`.
         out.append(",\"lightOpacity\":").append(state.getLightDampening());
+        // `BlockState.getMapColor`: no block of 26.3 looks at the world for it.
+        out.append(",\"mapColor\":")
+            .append(state.getMapColor(EmptyBlockGetter.INSTANCE, pos).id);
         out.append(",\"canOcclude\":").append(state.canOcclude());
         out.append(",\"useShapeForLightOcclusion\":").append(state.useShapeForLightOcclusion());
         out.append(",\"propagatesSkylightDown\":").append(state.propagatesSkylightDown());

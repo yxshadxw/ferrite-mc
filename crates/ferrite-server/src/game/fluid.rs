@@ -490,6 +490,13 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             0
         }
     }
+    pub(super) fn daylight(&self, [x, y, z]: [i32; 3], inverted: bool) -> u8 {
+        if self.owns(x, z) {
+            self.source.daylight(x, y, z, inverted).unwrap_or(0)
+        } else {
+            0
+        }
+    }
     #[inline]
     pub(super) fn owns(&self, x: i32, z: i32) -> bool {
         let cx = x >> 4;

@@ -3,7 +3,7 @@
 
 use super::commands::{Action, Feedback, Source, XpOperation, XpUnit, failure, send};
 use super::commands_exec::{EntityView, resolve_in};
-use super::commands_exec_more::item_matches;
+use super::item_match;
 use super::player_xp::Experience;
 use super::{entity_slots, slot_ops};
 use ferrite_command::{ArgumentType, CommandContext, CommandError, NodeBuilder, argument, literal};
@@ -71,16 +71,23 @@ pub(super) fn clearable_slots() -> impl Iterator<Item = i16> {
     (0..=40).chain(500..=503).chain(std::iter::once(499))
 }
 
+fn players(ctx: &CommandContext<Source>, name: &str) -> Result<Vec<EntityView>, CommandError> {
+    resolve_in(ctx, name).map_err(super::commands::players_only)
+}
+
 fn clear(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
     let targets = if ctx.argument("targets").is_some() {
-        resolve_in(ctx, "targets")?
+        players(ctx, "targets")?
     } else {
         let myself = super::entity_ops::own_entity(source).ok();
         let myself = myself.filter(|entity| entity.player);
         vec![myself.ok_or_else(|| failure("permissions.requires.player", vec![]))?]
     };
     let item = ctx.string("item").unwrap_or("*").to_owned();
+    let predicate = item_match::parse(&item);
+    let wanted =
+        |stack: &ItemStack| (predicate.as_ref()).is_some_and(|it| item_match::matches(it, stack));
     let max_count = ctx.integer("maxCount");
     let mut removed = Vec::new();
     for target in &targets {
@@ -92,7 +99,7 @@ fn clear(ctx: &CommandContext<Source>) -> Answer {
             let Some((_, stack)) = held.iter().find(|(at, _)| *at == slot) else {
                 continue;
             };
-            if left == 0 || stack.is_empty() || !item_matches(&item, stack)? {
+            if left == 0 || stack.is_empty() || !wanted(stack) {
                 continue;
             }
             let take = stack.count.min(left);
@@ -162,14 +169,11 @@ fn give_tree() -> NodeBuilder<Source> {
 
 fn give(ctx: &CommandContext<Source>) -> Answer {
     let source = ctx.source();
-    let targets = resolve_in(ctx, "targets")?;
+    let targets = players(ctx, "targets")?;
     let raw = ctx
         .string("item")
         .ok_or_else(|| CommandError::failed("Missing item"))?;
-    let mut stack = ItemStack::with_count(super::commands::parse_item(raw)?, 1);
-    for (id, tag) in super::commands::parse_item_components(raw)? {
-        (stack.components).insert(id, ferrite_item::Component::from_nbt(id, &tag));
-    }
+    let stack = super::commands_item::described(raw)?;
     let shown = slot_ops::shown(&stack);
     let count = ctx.integer("count").unwrap_or(1);
     // `GiveCommand.MAX_ALLOWED_ITEMSTACKS`: a hundred full stacks.
@@ -292,7 +296,7 @@ pub(super) fn change_bar(
 
 fn change(ctx: &CommandContext<Source>, operation: XpOperation, unit: XpUnit) -> Answer {
     let source = ctx.source();
-    let targets = resolve_in(ctx, "target")?;
+    let targets = players(ctx, "target")?;
     let amount = ctx.integer("amount").unwrap_or(0);
     let mut reached = Vec::new();
     for target in &targets {

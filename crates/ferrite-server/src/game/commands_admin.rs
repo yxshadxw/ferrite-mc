@@ -44,7 +44,8 @@ fn profiles(ctx: &CommandContext<Source>) -> Result<Vec<Profile>, CommandError> 
     let raw = match &target {
         EntityTarget::Selector { .. } => {
             let found =
-                super::selectors::resolve_selection(&state, &target, source.uuid, source.origin)?;
+                super::selectors::resolve_selection(&state, &target, source.uuid, source.origin)
+                    .map_err(super::commands::players_only)?;
             return Ok(found
                 .into_iter()
                 .filter(|entity| entity.player)

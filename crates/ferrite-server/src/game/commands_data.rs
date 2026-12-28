@@ -462,9 +462,11 @@ fn operations(target: Target) -> Vec<ferrite_command::NodeBuilder<Source>> {
 /// `compute block <pos>|default|entity <target> float|integer <provider>`: the value of a
 /// context number provider (`commands_late`), as a float or int tag.
 fn compute_node(target: Target, make: MakeOp) -> ferrite_command::NodeBuilder<Source> {
-    use super::commands_late::{block_context, default_context, entity_context, provider_value};
+    use super::commands_late::{
+        Number, block_context, default_context, entity_context, provider_value,
+    };
     type ContextFn =
-        fn(&CommandContext<Source>) -> Result<super::commands_late::Context, CommandError>;
+        fn(&CommandContext<Source>) -> Result<super::predicates::Context, CommandError>;
     let kinds = move |context: ContextFn| {
         let leaf = move |float: bool| {
             argument::<Source>(
@@ -476,12 +478,10 @@ fn compute_node(target: Target, make: MakeOp) -> ferrite_command::NodeBuilder<So
                 }),
             )
             .executes(move |ctx| {
-                let raw = ctx.string("provider").unwrap_or_default().to_owned();
-                let value = provider_value(&raw, float, &context(ctx)?)?;
-                let tag = if float {
-                    Tag::Float(value as f32)
-                } else {
-                    Tag::Int(value as i32)
+                let value = provider_value(ctx, float, &context(ctx)?)?;
+                let tag = match value {
+                    Number::Float(value) => Tag::Float(value),
+                    Number::Int(value) => Tag::Int(value),
                 };
                 modify(ctx, target, move |_| Ok(make(ctx, vec![tag.clone()])))
             })
@@ -1522,8 +1522,8 @@ mod tests {
         let (source, _received) = source();
         let run = |command: &str| tree.execute(command, source.clone());
         for command in [
-            "data modify storage p a set compute default integer 5",
-            "data modify storage p a set compute default float 5.5",
+            "data modify storage p a set compute default integer {type:\"minecraft:constant\",value:5}",
+            "data modify storage p a set compute default float {type:\"minecraft:constant\",value:5.5}",
             "data modify storage p a set compute default integer {type:\"minecraft:div\",left:8,right:2}",
         ] {
             run(command).unwrap_or_else(|error| panic!("{command}: {error}"));
@@ -1531,9 +1531,14 @@ mod tests {
         // Missing provider, unknown kind and an unknown registry id are refused.
         assert!(run("data modify storage p a set compute default integer").is_err());
         assert!(run("data modify storage p a set compute default long 5").is_err());
-        // An int provider takes whole numbers only; a float provider takes both.
+        // A bare number is read as an id.
         assert!(run("data modify storage p a set compute default integer 5.5").is_err());
         assert!(run("data modify storage p a set compute default integer minecraft:nope").is_err());
+        // An id nothing has is refused before the command runs, so nothing is stored.
+        assert!(
+            run("execute store result storage p stored int 1 run compute default integer 5")
+                .is_err()
+        );
         // A provider with no value in this context is vanilla's `commands.compute.failed`.
         let error =
             run("data modify storage p a set compute default integer {type:\"minecraft:nope\"}")

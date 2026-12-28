@@ -300,12 +300,10 @@ impl Trade {
     /// Vanilla `MerchantOffer.getModifiedCostCount`: the base price plus the demand and the
     /// special price, never below one item.
     pub fn price(&self) -> i32 {
-        let demand = if self.demand > 0 {
-            self.demand as f32 * self.price_multiplier
-        } else {
-            0.0
-        };
-        ((self.wants.count as f32 + demand + self.special_price as f32).round() as i32).max(1)
+        let base = self.wants.count;
+        let demand = (base.wrapping_mul(self.demand) as f32 * self.price_multiplier).floor() as i32;
+        let max = self.wants.max_stack_size().max(1);
+        (base + demand.max(0) + self.special_price).clamp(1, max)
     }
 
     /// The first input the trade asks for, at its current price.
@@ -317,17 +315,16 @@ impl Trade {
         self.uses >= self.max_uses
     }
 
-    /// Vanilla `MerchantOffer.updateDemand`: one sale raises the demand, which raises the price
-    /// until the next restock.
+    /// Vanilla `MerchantOffer.increaseUses`.
     pub fn on_sale(&mut self) {
         self.uses = (self.uses + 1).min(self.max_uses);
-        self.demand = self.demand.saturating_add(1);
     }
 
-    /// Vanilla `MerchantOffer.resetUses` when the villager restocks.
+    /// Vanilla `MerchantOffer.updateDemand` and `resetUses` when the villager restocks: what
+    /// sold well gets dearer, what did not gets cheaper again.
     pub fn restock(&mut self) {
+        self.demand = self.demand.saturating_add(2 * self.uses - self.max_uses);
         self.uses = 0;
-        self.demand = 0;
         self.special_price = 0;
     }
 
@@ -336,7 +333,10 @@ impl Trade {
         fn matches(stack: &ItemStack, cost: &ItemStack) -> bool {
             !stack.is_empty()
                 && stack.is_same_item(cost)
-                && stack.components == cost.components
+                && cost
+                    .components
+                    .added()
+                    .all(|(id, wanted)| stack.effective_component(id).as_ref() == Some(wanted))
                 && stack.count >= cost.count
         }
         if !matches(a, &self.cost_a()) {

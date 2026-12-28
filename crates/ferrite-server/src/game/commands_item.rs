@@ -6,6 +6,7 @@
 //! pack (`item_modifier/*.json`) or inline JSON, and an unknown id reports
 //! `argument.id.unknown` (see `item_modifier.rs` for the supported functions).
 
+use ferrite_command::arguments::item::ItemArgument;
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError, NodeBuilder,
     argument,
@@ -17,9 +18,8 @@ use ferrite_item::ItemStack;
 use super::item_modifier::ItemModifier;
 use super::structure_template::{Mirror, Rotation, Template};
 
-use super::commands::{
-    Feedback, SlotMode, SlotTarget, Source, item_display, parse_item, parse_item_components,
-};
+use super::commands::{Feedback, SlotMode, SlotTarget, Source, item_display, parse_item};
+use super::commands_exec_more::normalized;
 use super::slot_ops;
 
 /// The block position of a `<pos>` argument (relative coordinates resolved).
@@ -39,10 +39,6 @@ pub(super) fn block_pos(
         }
         _ => Err(CommandError::failed(format!("Missing position '{name}'"))),
     }
-}
-
-fn unknown_modifier(name: &str) -> CommandError {
-    CommandError::failed(Feedback::new("argument.id.unknown", vec![name.to_owned()]).text)
 }
 
 fn target(
@@ -80,20 +76,38 @@ fn run_with(
 /// The stack `with <item>[components] <count>` describes: the count is checked against the item's
 /// stack size and each component is parsed exactly as `/give` parses it.
 pub(super) fn stack_for(raw: &str, count: i32) -> Result<ItemStack, CommandError> {
-    let item = parse_item(raw)?;
-    let components = parse_item_components(raw)?;
-    let max = ferrite_item::item_defaults(item).map_or(64, |defaults| defaults.max_stack_size);
+    let stack = described(raw)?;
+    let max = ferrite_item::item_defaults(stack.item).map_or(64, |it| it.max_stack_size);
     if !(1..=max).contains(&count) {
         return Err(CommandError::failed(format!(
             "{} can only stack up to {max}",
-            item_display(item)
+            item_display(stack.item)
         )));
     }
-    let mut stack = ItemStack::with_count(item, count);
-    for (id, tag) in &components {
-        stack
-            .components
-            .insert(*id, ferrite_item::Component::from_nbt(*id, tag));
+    Ok(stack.copy_with_count(count))
+}
+
+/// One of the item an `item_stack` argument describes, with the changes to its components.
+pub(super) fn described(raw: &str) -> Result<ItemStack, CommandError> {
+    let read = ItemArgument::parse(&mut ferrite_command::StringReader::new(raw))?;
+    let mut stack = ItemStack::with_count(parse_item(&read.item)?, 1);
+    let id = |name: &str| {
+        ferrite_item::component_id(name)
+            .ok_or_else(|| CommandError::failed(format!("Unknown item component '{name}'")))
+    };
+    for (name, value) in &read.set {
+        let id = id(name)?;
+        let component = ferrite_item::Component::from_nbt(id, value);
+        // What the item already is does not count as a change.
+        if stack.effective_component(id).as_ref() != Some(&component) {
+            stack.components.insert(id, component);
+        }
+    }
+    for name in &read.removed {
+        let id = id(name)?;
+        if stack.effective_component(id).is_some() {
+            stack.components.remove(id);
+        }
     }
     Ok(stack)
 }
@@ -103,24 +117,31 @@ fn resolve_modifier(
     ctx: &CommandContext<Source>,
     raw: &str,
 ) -> Result<std::sync::Arc<ItemModifier>, CommandError> {
-    let raw = raw.trim();
-    if raw.starts_with('{') || raw.starts_with('[') {
+    const NAME: &str = "modifier";
+    let bad = |reason: &str| super::commands::unreadable_element(ctx, NAME, reason);
+    if raw.starts_with(['{', '[']) {
         return ItemModifier::parse_inline(raw)
             .map(std::sync::Arc::new)
-            .map_err(|reason| CommandError::failed(format!("Invalid item modifier: {reason}")));
+            .map_err(|reason| bad(&reason));
     }
-    let id = if raw.contains(':') {
-        raw.to_owned()
-    } else {
-        format!("minecraft:{raw}")
-    };
     let state = ctx.source().state.lock().unwrap();
-    match state.functions.item_modifier(&id) {
+    match state.functions.item_modifier(&normalized(raw)) {
         Some(Ok(modifier)) => Ok(modifier.clone()),
-        Some(Err(reason)) => Err(CommandError::failed(format!(
-            "Item modifier {id} cannot be used: {reason}"
-        ))),
-        None => Err(unknown_modifier(raw)),
+        Some(Err(reason)) => Err(bad(reason)),
+        None => Err(super::commands::missing_element(
+            ctx,
+            NAME,
+            "minecraft:item_modifier",
+        )),
+    }
+}
+
+/// Whether the data-driven `registry` has `id`, or the tag `#id`.
+pub(super) fn has_entry(registry: &str, id: &str) -> bool {
+    match id.strip_prefix('#') {
+        Some(tag) => super::block_tags::has_tag(registry, tag),
+        None => ferrite_data::registries::data_entries(&format!("minecraft:{registry}"))
+            .is_none_or(|entries| entries.contains(&id)),
     }
 }
 
@@ -130,12 +151,12 @@ fn run_from(
     block: bool,
     from_block: bool,
 ) -> Result<i32, CommandError> {
-    let target = target(ctx, "target", block)?;
-    let from = self::target(ctx, "source", from_block)?;
     let modifier = ctx
         .string("modifier")
         .map(|raw| resolve_modifier(ctx, raw))
         .transpose()?;
+    let target = target(ctx, "target", block)?;
+    let from = self::target(ctx, "source", from_block)?;
     let source = ctx.source();
     let slots = ctx.string("sourceSlots").unwrap_or_default();
     let stacks = slot_ops::copied(source, &from, slots, modifier.as_deref())?;
@@ -182,8 +203,8 @@ fn modify_node(block: bool) -> NodeBuilder<Source> {
     argument::<Source>("slots", ArgumentType::opaque("minecraft:slot_source")).then(
         argument::<Source>("modifier", ArgumentType::opaque("minecraft:loot_modifier")).executes(
             move |ctx| {
-                let target = target(ctx, "target", block)?;
                 let modifier = resolve_modifier(ctx, ctx.string("modifier").unwrap_or_default())?;
+                let target = target(ctx, "target", block)?;
                 let slots = ctx.string("slots").unwrap_or_default();
                 slot_ops::modify(ctx.source(), &target, slots, &modifier)
             },
@@ -304,6 +325,22 @@ fn place_tree() -> NodeBuilder<Source> {
 /// world and Ferrite applies the blocks that changed.
 fn host_place(ctx: &CommandContext<Source>, kind: &'static str) -> Result<i32, CommandError> {
     let source = ctx.source();
+    let id = |name: &str| normalized(ctx.string(name).unwrap_or_default());
+    match kind {
+        "feature" if !has_entry("worldgen/feature", &id("feature")) => {
+            let registry = "minecraft:worldgen/feature";
+            return Err(super::commands::missing_element(ctx, "feature", registry));
+        }
+        "jigsaw" if !has_entry("worldgen/template_pool", &id("pool")) => {
+            let error = Feedback::new("commands.place.jigsaw.invalid", vec![id("pool")]);
+            return Err(CommandError::failed(error.text));
+        }
+        "structure" if !has_entry("worldgen/structure", &id("structure")) => {
+            let error = Feedback::new("commands.place.structure.invalid", vec![id("structure")]);
+            return Err(CommandError::failed(error.text));
+        }
+        _ => {}
+    }
     let position_name = if kind == "jigsaw" { "position" } else { "pos" };
     // Vanilla defaults to the source position when no position is given.
     let coords = match ctx.argument(position_name) {
@@ -481,11 +518,6 @@ mod tests {
             stack_for("minecraft:diamond_pickaxe", 2).is_err(),
             "unstackable"
         );
-    }
-
-    #[test]
-    fn unknown_modifier_text() {
-        assert!(unknown_modifier("x").to_string().contains("x"));
     }
 
     #[test]

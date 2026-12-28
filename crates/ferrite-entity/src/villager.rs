@@ -527,6 +527,10 @@ pub struct VillagerState {
     pub bed: Option<[i32; 3]>,
     /// The villager's offers, with their uses and demand.
     pub offers: Vec<Trade>,
+    /// Levels whose offers are still drafts: drawn from the compiled trade tables, which know
+    /// neither the villager's variant nor what a trade does to its item (enchantments, potions,
+    /// explorer maps). The server draws them again in full; not persisted.
+    pub drafted: Vec<u8>,
     /// What this villager remembers about each player (vanilla `Gossips`).
     pub gossips: Gossips,
     /// Game time of the last restock (vanilla `LastRestock`).
@@ -571,6 +575,7 @@ impl VillagerState {
             workstation: None,
             bed: None,
             offers: Vec::new(),
+            drafted: Vec::new(),
             gossips: Gossips::default(),
             last_restock: -RESTOCK_COOLDOWN_TICKS,
             restocks_today: 0,
@@ -592,6 +597,31 @@ impl VillagerState {
     /// The offers a villager of `profession` and `level` draws, levels 1..=level.
     pub fn generate_offers(&self, uuid: Uuid) -> Vec<Trade> {
         offers_for(self.profession, self.level, uuid)
+    }
+
+    /// Gives the villager drafts of every level's offers in place of the ones it has.
+    pub fn draft_offers(&mut self, uuid: Uuid) {
+        self.offers = self.generate_offers(uuid);
+        self.drafted = (1..=self.level).collect();
+    }
+
+    /// Gives a wandering trader drafts of its offers.
+    pub fn draft_trader_offers(&mut self, uuid: Uuid) {
+        self.offers = trader_offers(uuid);
+        self.drafted = TRADER_SETS.to_vec();
+    }
+
+    /// The offers the villager keeps when its drafts are drawn again.
+    pub fn without_drafts(&self, uuid: Uuid) -> &[Trade] {
+        let drafts: usize = if self.profession == Profession::None {
+            trader_offers(uuid).len()
+        } else {
+            self.drafted
+                .iter()
+                .map(|&level| level_offers(self.profession, level, uuid).len())
+                .sum()
+        };
+        &self.offers[..self.offers.len().saturating_sub(drafts)]
     }
 
     /// The player's reputation with this villager (vanilla `Villager.getPlayerReputation`).
@@ -617,8 +647,7 @@ impl VillagerState {
     /// Merges the sales made through one player's menu snapshot into the authoritative offers.
     ///
     /// Only uses above the current value are applied, so a stale second screen cannot rewind a
-    /// sale or push an offer past `max_uses`; demand rises with each applied sale. Returns the
-    /// number of sales applied.
+    /// sale or push an offer past `max_uses`. Returns the number of sales applied.
     pub fn merge_trades(&mut self, trades: &[Trade]) -> i32 {
         if self.offers.len() != trades.len() {
             return 0;
@@ -631,7 +660,6 @@ impl VillagerState {
                 continue;
             }
             offer.uses += used;
-            offer.demand = offer.demand.saturating_add(used);
             sold += used;
         }
         sold
@@ -1067,7 +1095,7 @@ pub fn tick(
         {
             if state.profession == Profession::None {
                 state.profession = profession;
-                state.offers = offers_for(profession, state.level, uuid);
+                state.draft_offers(uuid);
             }
             state.workstation = Some(workstation);
         }
@@ -1122,15 +1150,16 @@ pub fn tick(
     };
 
     // Vanilla `Villager.shouldRestock` plus the two-per-day `RestocksToday` cap. A restock
-    // happens while working at a valid job site and only refreshes offers that sold out.
+    // happens while working at a valid job site and only when something was sold.
     if !baby
         && activity == Activity::Work
         && state.restocks_today < RESTOCKS_PER_DAY
-        && (state.last_restock < 0
+        && (state.restocks_today == 0
+            || state.last_restock < 0
             || game_time.saturating_sub(state.last_restock) >= RESTOCK_COOLDOWN_TICKS)
         && let Some(workstation) = state.workstation
         && workstation_reached(pos, workstation)
-        && state.offers.iter().any(|trade| trade.is_out_of_stock())
+        && state.offers.iter().any(|trade| trade.uses > 0)
     {
         for trade in &mut state.offers {
             trade.restock();
@@ -1838,6 +1867,7 @@ fn gain_trade_xp(state: &mut VillagerState, xp: i32, uuid: Uuid) {
         state
             .offers
             .extend(level_offers(state.profession, state.level, uuid));
+        state.drafted.push(state.level);
     }
 }
 
@@ -1858,10 +1888,15 @@ fn level_offers(profession: Profession, level: u8, uuid: Uuid) -> Vec<Trade> {
     draw(profession.name(), level, seed(uuid, profession.id(), level))
 }
 
+/// The wandering trader's trade sets as levels of the compiled tables, in the order vanilla
+/// fills them: `buying`, `uncommon`, `common`.
+pub const TRADER_SETS: [u8; 3] = [3, 2, 1];
+
 /// The wandering trader's offers: the `common`, `uncommon` and `buying` trade sets of the
 /// data (5, 2 and 2 offers), drawn deterministically from its uuid.
 pub fn trader_offers(uuid: Uuid) -> Vec<Trade> {
-    (1..=3u8)
+    TRADER_SETS
+        .into_iter()
         .flat_map(|level| draw("wandering_trader", level, seed(uuid, 99, level)))
         .collect()
 }
@@ -2421,7 +2456,7 @@ mod tests {
     }
 
     #[test]
-    fn restocking_needs_work_a_reached_job_site_and_a_sold_out_offer() {
+    fn restocking_needs_work_a_reached_job_site_and_a_sale() {
         let (mut store, key, _) = villager();
         let world = Flat::with("composter", [2, 64, 0]);
         tick(&mut store, key, &world, 2000, 2000);
@@ -2438,7 +2473,8 @@ mod tests {
         assert_eq!(villager.restocks_today, 1);
         assert_eq!(villager.last_restock, 2000);
         assert_eq!(villager.offers[0].uses, 0);
-        assert_eq!(villager.offers[0].demand, 0);
+        // It sold out, so it gets dearer: 4 + 2 * uses - max uses.
+        assert_eq!(villager.offers[0].demand, 4 + villager.offers[0].max_uses);
         assert_eq!(villager.offers[0].special_price, 0);
 
         // A second restock is refused inside the 2400-tick cooldown.

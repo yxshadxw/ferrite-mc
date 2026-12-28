@@ -124,7 +124,7 @@ const FIRE_ONLY: &str = r#"{
   "type": "minecraft:entity",
   "pools": [{"rolls": 1, "entries": [{
     "type": "minecraft:item", "name": "minecraft:cooked_beef",
-    "conditions": [{"type": "minecraft:entity_properties", "entity": "this",
+    "condition": [{"type": "minecraft:entity_properties", "entity": "this",
       "predicate": {"minecraft:flags": {"is_on_fire": true}}}]
   }]}]
 }"#;

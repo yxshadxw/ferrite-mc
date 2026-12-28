@@ -78,7 +78,7 @@ use std::sync::Arc;
 pub use condition::{BlockPredicate, Condition, EnchantmentPredicate, ToolPredicate};
 pub use entity::{DamageFacts, EntityFacts};
 pub use entry::{Entry, EntryKind, LootPool};
-pub use function::{BonusFormula, ComponentSource, Function, FunctionKind};
+pub use function::{BonusFormula, ComponentSource, Function, FunctionKind, json_to_tag};
 pub use number::{IntRange, NumberProvider};
 pub use table::{LootTable, LootTables};
 
@@ -212,6 +212,9 @@ pub struct LootContext {
     pub scores: BTreeMap<String, i32>,
     /// Enchantment activation state (`minecraft:enchantment_active_check`).
     pub enchantment_active: Option<bool>,
+    /// The loot is a villager's offer, so enchanting may note what it adds to the price
+    /// (vanilla `ADDITIONAL_COST_COMPONENT_ALLOWED`).
+    pub trade: bool,
 }
 
 /// What loot functions ask the embedding server about items and the world.
@@ -275,19 +278,31 @@ pub trait LootHost: std::fmt::Debug + Send + Sync {
         None
     }
     /// Builds the map components (`minecraft:map_id`, decorations, ...) of an exploration map
-    /// pointing at the closest of `destinations` (structure ids) from the context origin, or
+    /// pointing at the closest of its destinations from the context origin, or
     /// `None` when there is none. The default finds nothing, which leaves the stack as it is
     /// like vanilla's "no structure found".
     fn exploration_map(
         &self,
         _origin: [f64; 3],
-        _destinations: &[String],
-        _decoration: &str,
-        _zoom: i32,
-        _skip_existing_chunks: bool,
+        _map: &ExplorationMap,
     ) -> Option<Vec<(String, Tag)>> {
         None
     }
+}
+
+/// What a `minecraft:exploration_map` function asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExplorationMap {
+    /// Structure ids of the destination tag.
+    pub destinations: Vec<String>,
+    /// Marker shown on the map (`minecraft:red_x`, `minecraft:mansion`, ...).
+    pub decoration: String,
+    /// Zoom level of the map.
+    pub zoom: i32,
+    /// How many steps of a structure's spacing to look around.
+    pub search_radius: i32,
+    /// Leave out structures an earlier map already led to (`skip_existing_chunks`).
+    pub skip_known: bool,
 }
 
 impl LootContext {

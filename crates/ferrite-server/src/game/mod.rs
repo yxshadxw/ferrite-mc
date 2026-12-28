@@ -45,6 +45,7 @@ mod java_set;
 mod lighting;
 mod localize;
 mod painting;
+mod particle_options;
 #[cfg(test)]
 mod persistence_tests;
 pub use generator::{ChunkGenerator, Generated, Placed, TreeContext};
@@ -125,6 +126,7 @@ mod end_frame;
 mod equine_chest;
 mod jukebox;
 pub mod map;
+mod map_live;
 mod map_menu;
 pub mod movement;
 pub mod sculk;
@@ -157,8 +159,10 @@ mod commands_time;
 mod commands_tree_parity;
 mod commands_world;
 mod container;
+mod context_numbers;
 mod crafting;
 mod damage_source;
+mod predicates;
 mod world_edit;
 pub use crafting::campfire_recipe;
 mod dispenser;
@@ -169,6 +173,7 @@ mod entity_layout;
 mod entity_save;
 mod entity_slots;
 mod item_keep;
+mod item_match;
 mod runtime_persist;
 mod shulker;
 pub use explosion::{CHARGED_CREEPER_POWER, CREEPER_POWER, TNT_POWER};
@@ -1395,6 +1400,7 @@ mod redstone;
 mod region;
 mod selectors;
 mod survival;
+mod trades;
 mod trial_spawner;
 mod wandering_trader;
 
@@ -2131,7 +2137,7 @@ impl World {
         let text = capture.take().concat();
         match result {
             Ok(stop) => Ok((stop, text)),
-            Err(error) => Err(strip_formatting(&error).replace('\n', "")),
+            Err(error) => Err(text + &strip_formatting(&error).replace('\n', "")),
         }
     }
     pub async fn create_runtime_world(
@@ -3090,8 +3096,8 @@ async fn run(
     for dimension in Dimension::ALL {
         let Some(root) = dimensions
             .source(dimension)
-            .path()
-            .map(|path| dimension.storage_root(path))
+            .data_root()
+            .map(|path| dimension.storage_root(&path))
         else {
             continue;
         };
@@ -3481,12 +3487,7 @@ async fn run(
 
                     {
                         let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                        let entry = game.more.advancements.entry(id).or_default();
-                        let before = entry.len();
-                        entry.extend(recipe_unlock::criteria_for_dimension(dimension.key()));
-                        if entry.len() != before {
-                            game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1);
-                        }
+                        recipe_unlock::earn(&mut game.more, id, recipe_unlock::criteria_for_dimension(dimension.key()));
                     }
                     // `ServerPlayer.triggerDimensionChangeTriggers`: the overworld position where a
                     // player went into the Nether is kept; coming back out measures the distance.
@@ -3924,7 +3925,7 @@ async fn run(
                    online_membership_rev = online_membership_rev.wrapping_add(1);
                    positions.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, start_pos);
                    tracking.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, (start_world, Arc::new(Default::default()), outbound.clone()));
-                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_sent:HashMap::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,stats:saved.as_ref().map(|s|s.stats.clone()).unwrap_or_default(),attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
+                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_carried:Vec::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,stats:saved.as_ref().map(|s|s.stats.clone()).unwrap_or_default(),attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
                    player.survival.moved_too_quickly_multiplier = settings.moved_too_quickly_multiplier;
                    player.survival.moved_wrongly_threshold = settings.moved_wrongly_threshold;
                    player.survival.spawn_protection = settings.spawn_protection;
@@ -4039,8 +4040,12 @@ async fn run(
                       let home_source = world_source(&dimensions, &runtime_world_catalog, home_world).unwrap_or_else(|| Arc::clone(dimensions.source(home_dimension)));
                       let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: Some(Arc::new(world_edit::RegionEditor { regions: worlds.handles(), dimensions: Arc::clone(&dimensions), home: (home_dimension, home_world, home_source), tracking: Arc::clone(&tracking), signals: signal_tx.clone(), state: command_state.clone() })) };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
+                      // What a command did before it failed still happens, and is told first.
+                      let mut failed_late = None;
                       if let Err(error) = command_tree.execute(command.trim_start_matches('/'), command_source) {
-                          if let Some(plugins) = settings.plugins.clone() {
+                          if !received.is_empty() {
+                              failed_late = Some(error);
+                          } else if let Some(plugins) = settings.plugins.clone() {
                               let line = format!("/{command}");
                               let reply = outbound.clone();
                               tokio::task::spawn_blocking(move || match plugins.run_plugin_command(
@@ -4227,6 +4232,9 @@ async fn run(
                           },
                           other => { runtime.apply(other).await; }
                       }}
+                      if let Some(error) = failed_late {
+                          for content in localize::failure(&error) { emit(outbound, &SystemChat { content, overlay:false }); }
+                      }
                   }},
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientTickEnd | ServerboundPlay::Pong(_)}=>{let _ = (session, uuid);}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::SetGameRule(pkt)}=>{
@@ -4376,7 +4384,8 @@ async fn run(
                       let result = match ran {
                           Ok(v) => Ok(v),
                           Err(error) => {
-                              if let Some(plugins) = settings.plugins.clone() {
+                              // A command that already did something is no plugin's.
+                              if received.is_empty() && let Some(plugins) = settings.plugins.clone() {
                                   let line = command.trim().to_owned();
                                   tokio::task::spawn_blocking(move || match plugins.run_plugin_command(
                                       crate::game::plugin_types::CommandSender::Console,
@@ -4583,7 +4592,7 @@ async fn run(
                       if let Some(complete) = complete { let _ = complete.send(result.map(|_| stop)); }
                   },
                   GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); }
-                         if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(playerdata::finish_saves).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_all().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
+                         if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(|| { playerdata::finish_saves(); map::flush_stores(); }).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_all().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
                     if let Some(lists) = &admin { flush_admin(lists); }
                     let _=complete.send(result);break;}
                  }},
@@ -4623,8 +4632,12 @@ async fn run(
                          (tick_control, due, idle, weather_events, time_pkt)
                      };
                      if let Some((tps, mspt)) = tick_control.take_sprint_report() {
-                         let text = commands::Feedback::new("commands.tick.sprint.report", vec![format!("{tps:.0}"), format!("{mspt:.2}")]).text;
-                         for player in online.values() { chat(&player.outbound, &text); }
+                         let text = commands::Feedback::new("commands.tick.sprint.report", vec![(tps as i32).to_string(), format!("{mspt:.2}")]).text;
+                         tracing::info!("{text}");
+                         let show = game_rules.lock().unwrap_or_else(|e| e.into_inner()).get_bool("send_command_feedback").unwrap_or(true);
+                         let speaker = op_feed::Speaker { name: "Server".to_owned(), uuid: None, show, log: false };
+                         let admins = command_state.lock().unwrap_or_else(|e| e.into_inner()).admins.clone();
+                         admins.inform_line(&speaker, &text);
                      }
         laps.lap("head");
                      if lighting_pool_enabled {
@@ -4721,16 +4734,6 @@ async fn run(
                              .get_bool("show_advancement_messages")
                              .unwrap_or(true);
                          while let Ok((who, id)) = completed_rx.try_recv() {
-                             let reward_recipes = recipe_unlock::reward_recipes(&id);
-                             if !reward_recipes.is_empty() {
-                                 let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                                 let entry = game.more.recipes.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(reward_recipes);
-                                 if entry.len() != before {
-                                     game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
-                                 }
-                             }
                              let points = recipe_unlock::reward_experience(&id);
                              if points > 0 && let Some((_, mailbox, _)) = mailboxes.get(&who) { mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Experience { operation: commands::XpOperation::Add, amount: points, unit: commands::XpUnit::Points }); commands_player::change_bar(&command_state, who, |bar| bar.give_points(points)); }
                              let Some(name) = online.get(&who).map(|p| p.name.clone()) else { continue };
@@ -4744,138 +4747,98 @@ async fn run(
                          let kills = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::KILLS.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !kills.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, kind) in kills {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_kill(kind));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_kill(kind));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let bred = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::BRED.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !bred.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, child) in bred {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_bred(child));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_bred(child));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let tamed = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::TAMED.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !tamed.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, kind, variant) in tamed {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_tamed(kind, variant));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_tamed(kind, variant));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let used = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::USED_ON_BLOCK.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !used.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for record in used {
-                                 let entry = game.more.advancements.entry(record.player).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_used(&record));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, record.player, recipe_unlock::criteria_for_used(&record));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let eaten = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::CONSUMED.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !eaten.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, item) in eaten {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_consumed(item));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_consumed(item));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let events = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::EVENTS.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !events.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, event) in events {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_event(&event));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_event(&event));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                          let placed = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::PLACED.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !placed.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for record in placed {
-                                 let entry = game.more.advancements.entry(record.player).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_placed(&record));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, record.player, recipe_unlock::criteria_for_placed(&record));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let biomes = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::BIOMES.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !biomes.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, biome) in biomes {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_biome(&biome));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_biome(&biome));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let blocks = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::BLOCKS.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !blocks.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for record in blocks {
-                                 let entry = game.more.advancements.entry(record.player).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_block(&record));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, record.player, recipe_unlock::criteria_for_block(&record));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
                      {
                          let crafted = if recipe_unlock::ready() { std::mem::take(&mut *recipe_unlock::CRAFTED.lock().unwrap_or_else(|e| e.into_inner())) } else { Vec::new() };
                          if !crafted.is_empty() {
                              let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                             let mut changed = false;
+
                              for (who, recipe) in crafted {
-                                 let entry = game.more.advancements.entry(who).or_default();
-                                 let before = entry.len();
-                                 entry.extend(recipe_unlock::criteria_for_crafted(&recipe));
-                                 changed |= entry.len() != before;
+                                 recipe_unlock::earn(&mut game.more, who, recipe_unlock::criteria_for_crafted(&recipe));
                              }
-                             if changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
                          }
                      }
         laps.lap("drains");
@@ -4916,50 +4879,22 @@ async fn run(
                              }
                          }
                          let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
-                         let mut adv_changed = false;
-                         let mut rec_changed = false;
                          for (uuid, items, active) in pending {
                              if let Some(items) = items {
-                                 if items.is_empty() {
-                                     if let Some(recipes_entry) = game.more.recipes.get_mut(&uuid) {
-                                         let rec_before = recipes_entry.len();
-                                         recipe_unlock::apply(&items, recipes_entry);
-                                         rec_changed |= recipes_entry.len() != rec_before;
-                                     }
-                                 } else {
-                                     let recipes_entry = game.more.recipes.entry(uuid).or_default();
-                                     let rec_before = recipes_entry.len();
-                                     recipe_unlock::apply(&items, recipes_entry);
-                                     rec_changed |= recipes_entry.len() != rec_before;
-                                     let adv_entry = game.more.advancements.entry(uuid).or_default();
-                                     let adv_before = adv_entry.len();
-                                     adv_entry.extend(recipe_unlock::criteria_for(&items));
-                                     adv_changed |= adv_entry.len() != adv_before;
-                                 }
+                                 recipe_unlock::earn(&mut game.more, uuid, recipe_unlock::criteria_for(&items));
                              }
                              if !active.is_empty() {
-                                 let adv_entry = game.more.advancements.entry(uuid).or_default();
-                                 let adv_before = adv_entry.len();
-                                 adv_entry.extend(recipe_unlock::criteria_for_effects(&active));
-                                 adv_changed |= adv_entry.len() != adv_before;
+                                 recipe_unlock::earn(&mut game.more, uuid, recipe_unlock::criteria_for_effects(&active));
                              }
                          }
-                         if !tick_criteria.is_empty() {
-                             for uuid in online.keys() {
-                                 let complete = game.more.advancements.get(uuid).is_some_and(|set| {
-                                     tick_criteria.iter().all(|criterion| set.contains(criterion))
-                                 });
-                                 if complete {
-                                     continue;
-                                 }
-                                 let adv_entry = game.more.advancements.entry(*uuid).or_default();
-                                 let adv_before = adv_entry.len();
-                                 adv_entry.extend(tick_criteria.iter().cloned());
-                                 adv_changed |= adv_entry.len() != adv_before;
+                         for uuid in online.keys() {
+                             let complete = game.more.advancements.get(uuid).is_some_and(|set| {
+                                 tick_criteria.iter().all(|criterion| set.contains(criterion))
+                             });
+                             if !complete {
+                                 recipe_unlock::earn(&mut game.more, *uuid, tick_criteria.iter().cloned());
                              }
                          }
-                         if adv_changed { game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1); }
-                         if rec_changed { game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1); }
                      }
         laps.lap("advancement");
                      {
@@ -4972,8 +4907,7 @@ async fn run(
                              if !discovery.is_empty() {
                                  let mut changed = false;
                                  for (who, id, discover) in discovery {
-                                     let recipes = game.more.recipes.entry(who).or_default();
-                                     changed |= if discover { recipes.insert(id) } else { recipes.remove(&id) };
+                                     if discover { recipe_unlock::learn(&mut game.more, who, [&id]); } else { changed |= game.more.recipes.entry(who).or_default().remove(&id); }
                                  }
                                  if changed {
                                      game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
@@ -5122,6 +5056,7 @@ async fn run(
                      {
                          tracing::error!(%error, "autosave failed");
                      }
+                     tokio::task::spawn_blocking(map::flush_stores);
                      if let Some(lists) = &admin {
                          let lists = Arc::clone(lists);
                          tokio::spawn(async move {
@@ -6952,11 +6887,7 @@ impl CommandRuntime<'_> {
                 false
             }
             Action::Reload => {
-                let world = self
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.path())
-                    .map(std::path::Path::to_path_buf);
+                let world = self.source.as_ref().and_then(|source| source.data_root());
                 functions::reload(world.as_deref(), self.state, self.command_tree);
                 false
             }
@@ -7380,6 +7311,7 @@ impl CommandRuntime<'_> {
             }
             Action::SaveAll { flush: _ } => {
                 self.reply.key("commands.save.saving", &[]);
+                let _ = tokio::task::spawn_blocking(map::flush_stores).await;
                 let result = if let Some(source) = self.source {
                     source.flush_all().await
                 } else {
@@ -8106,7 +8038,7 @@ async fn rcon_round_trip_returns_feedback_and_runs_side_effects() {
     assert_eq!(id, 10);
     assert_eq!(
         failure,
-        "Unknown element 'minecraft:daytime' of type 'minecraft:timeline'"
+        "Can't find element 'minecraft:daytime' of type 'minecraft:timeline'...ry daytime<--[HERE]"
     );
     send(&mut stream, 11, 2, "setblock 8 80 8 minecraft:water").await;
     assert_eq!(

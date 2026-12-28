@@ -260,12 +260,7 @@ fn advancement_run(
         // recipes are known at once, for the commands that ask next.
         for (uuid, adv) in rewards {
             let recipes = super::recipe_unlock::reward_recipes(adv);
-            let known = game.more.recipes.entry(uuid).or_default();
-            let before = known.len();
-            known.extend(recipes);
-            if known.len() != before {
-                game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
-            }
+            super::recipe_unlock::learn(&mut game.more, uuid, recipes);
         }
         if tracker.total() != 0 {
             game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1);
@@ -380,15 +375,17 @@ fn recipe_run(ctx: &CommandContext<Source>, give: bool, all: bool) -> Result<i32
     {
         let mut game = ctx.source().state.lock().unwrap();
         for (uuid, player) in targets.iter().zip(&names) {
-            let known = game.more.recipes.entry(*uuid).or_default();
-            let changed: usize = wanted
-                .iter()
-                .filter(|id| match give {
-                    true => known.insert((*id).clone()),
-                    false => known.remove(*id),
-                })
-                .map(|id| super::recipe_packets::entries_of(id))
-                .sum();
+            let changed: Vec<&String> = match give {
+                true => super::recipe_unlock::learn(&mut game.more, *uuid, &wanted),
+                false => {
+                    let known = game.more.recipes.entry(*uuid).or_default();
+                    wanted.iter().filter(|id| known.remove(*id)).collect()
+                }
+            };
+            let changed = changed
+                .into_iter()
+                .map(|id| super::recipe_packets::entries_of(id));
+            let changed: usize = changed.sum();
             tracker.track(player, i32::try_from(changed).unwrap_or(i32::MAX));
         }
         if tracker.total() != 0 {

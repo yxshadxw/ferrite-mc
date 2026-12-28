@@ -110,6 +110,13 @@ pub fn members_of(kind: &'static str, tag: &str) -> Option<Members> {
     found
 }
 
+/// Whether `registry` has the tag `id`, data packs included.
+pub(super) fn has_tag(registry: &str, id: &str) -> bool {
+    let kind = registry.strip_prefix("minecraft:").unwrap_or(registry);
+    let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    tag_file(kind, name).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -178,12 +178,24 @@ impl LootTables {
     /// Parses one loot function (as written in a loot table or an item modifier) against this
     /// pack's registry data. `Err` names a function type this crate does not evaluate.
     pub fn parse_function(&self, value: &Value) -> std::result::Result<Function, String> {
-        let function = function::parse(value, &self.definitions)
+        let function = function::parse(&with_full_types(value), &self.definitions)
             .ok_or_else(|| "a loot function is a JSON object".to_owned())?;
         match &function.kind {
             FunctionKind::Opaque { kind, .. } => Err(format!("unsupported function '{kind}'")),
             _ => Ok(function),
         }
+    }
+
+    /// Reads a table written out in a command. Tables it refers to are looked up in this pack.
+    pub fn parse_table(&self, value: &Value) -> Result<LootTable> {
+        let raw = BTreeMap::new();
+        let mut loader = Loader {
+            raw: &raw,
+            definitions: &self.definitions,
+            cache: self.tables.clone(),
+            stack: Vec::new(),
+        };
+        loader.parse_table("inline", &with_full_types(value))
     }
 
     /// Looks up a table by id. An omitted namespace defaults to the loaded
@@ -225,6 +237,27 @@ impl LootTables {
     /// Number of loaded predicate files.
     pub fn predicate_count(&self) -> usize {
         self.predicate_count
+    }
+}
+
+/// The same value with the namespace every `type` may leave out.
+fn with_full_types(value: &Value) -> Value {
+    match value {
+        Value::Array(list) => Value::Array(list.iter().map(with_full_types).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, inner)| {
+                    let inner = match inner {
+                        Value::String(kind) if key == "type" => {
+                            Value::String(qualify(kind, "minecraft"))
+                        }
+                        other => with_full_types(other),
+                    };
+                    (key.clone(), inner)
+                })
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 
@@ -472,23 +505,15 @@ impl Loader<'_> {
     }
 
     fn parse_conditions(&self, object: &Map<String, Value>) -> Vec<Condition> {
-        let mut conditions = Vec::new();
-        for key in ["condition", "conditions"] {
-            if let Some(value) = object.get(key) {
-                conditions.extend(condition::parse_list(value, self.definitions));
-            }
-        }
-        conditions
+        (object.get("condition")).map_or_else(Vec::new, |value| {
+            condition::parse_list(value, self.definitions)
+        })
     }
 
     fn parse_functions(&self, object: &Map<String, Value>) -> Vec<Function> {
-        let mut functions = Vec::new();
-        for key in ["modifier", "functions"] {
-            if let Some(value) = object.get(key) {
-                functions.extend(function::parse_functions(value, self.definitions));
-            }
-        }
-        functions
+        (object.get("modifier")).map_or_else(Vec::new, |value| {
+            function::parse_functions(value, self.definitions)
+        })
     }
 }
 

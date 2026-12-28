@@ -479,6 +479,9 @@ pub enum MetaValue {
     String(String),
     OptionalText(Option<crate::types::NetworkText>),
     ItemStack(ItemStack),
+    /// A stack whose components are already encoded in their network form. Only sent: reading a
+    /// packet gives [`Self::ItemStack`].
+    EncodedItemStack(std::sync::Arc<[u8]>),
     Boolean(bool),
     Pose(i32),
     /// Vanilla `VillagerData`: type and profession registry ids and the trade level.
@@ -574,7 +577,7 @@ impl MetaValue {
             Self::Float(_) => 3,
             Self::String(_) => 4,
             Self::OptionalText(_) => 6,
-            Self::ItemStack(_) => 7,
+            Self::ItemStack(_) | Self::EncodedItemStack(_) => 7,
             Self::Boolean(_) => 8,
             Self::BlockPos(_) => 10,
             Self::OptionalBlockPos(_) => 11,
@@ -631,6 +634,7 @@ impl Encode for MetaEntry {
             MetaValue::String(v) => v.encode(out),
             MetaValue::OptionalText(v) => v.encode(out),
             MetaValue::ItemStack(v) => v.encode(out),
+            MetaValue::EncodedItemStack(v) => out.extend_from_slice(v),
             MetaValue::Boolean(v) => v.encode(out),
             MetaValue::VillagerData {
                 kind,

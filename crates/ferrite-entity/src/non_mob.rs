@@ -199,6 +199,37 @@ pub fn new_non_mob(name: &str, pos: Vec3, yaw: f32) -> Option<EntityRecord> {
     })
 }
 
+/// The item in an item frame with its components, empty when there is none.
+pub fn framed_stack(data: &crate::store::EntityData) -> ferrite_item::ItemStack {
+    let Some(MetaValue::ItemStack(plain)) = data.metadata.get(ITEM_FRAME_ITEM_INDEX) else {
+        return ferrite_item::ItemStack::empty();
+    };
+    let Ok(item) = u16::try_from(plain.item_id) else {
+        return ferrite_item::ItemStack::empty();
+    };
+    if plain.count <= 0 {
+        return ferrite_item::ItemStack::empty();
+    }
+    let mut stack = ferrite_item::ItemStack::with_count(item, plain.count);
+    if let Some(components) = &data.framed {
+        stack.components = (**components).clone();
+    }
+    stack
+}
+
+/// Puts `stack` in an item frame, or empties the frame.
+pub fn set_framed_stack(data: &mut crate::store::EntityData, stack: &ferrite_item::ItemStack) {
+    data.framed = (!stack.is_empty() && !stack.components.is_empty())
+        .then(|| Box::new(stack.components.clone()));
+    let plain = if stack.is_empty() {
+        WireItem::default()
+    } else {
+        crate::item::plain_stack(stack)
+    };
+    data.metadata
+        .set(ITEM_FRAME_ITEM_INDEX, MetaValue::ItemStack(plain));
+}
+
 /// Vanilla `ItemFrame.interact`: inserts 1 item when empty (returning `Some(true)` to consume
 /// 1 held item), or rotates an existing framed item 0..=7 (returning `Some(false)`).
 pub fn interact_item_frame(
@@ -219,13 +250,7 @@ pub fn interact_item_frame(
         if held.is_empty() {
             return Some(false);
         }
-        data.metadata.set(
-            ITEM_FRAME_ITEM_INDEX,
-            MetaValue::ItemStack(WireItem {
-                count: 1,
-                item_id: i32::from(held.item),
-            }),
-        );
+        set_framed_stack(data, &held.copy_with_count(1));
         data.metadata
             .set(ITEM_FRAME_ROTATION_INDEX, MetaValue::Int(0));
         Some(true)

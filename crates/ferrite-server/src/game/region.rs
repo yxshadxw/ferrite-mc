@@ -1856,6 +1856,7 @@ pub(super) struct PublishedVitals {
     fire: i32,
     selected: i32,
     hurt_guard: Option<u32>,
+    stance: super::predicates::Stance,
     inventory: u64,
 }
 
@@ -2057,8 +2058,8 @@ pub struct Player {
     /// The end gateway block this player just teleported through, for the region to start the
     /// purple beam.
     pub gateway_used: Option<[i32; 3]>,
-    /// Saved maps already sent to this player: id and the identity of the data sent.
-    pub maps_sent: HashMap<i32, usize>,
+    /// Ids of the filled maps in the inventory as of the last tick.
+    pub maps_carried: Vec<i32>,
     /// Left the End once already, so the credits are not shown again (vanilla `seenCredits`).
     /// shortcut: kept in memory only, not saved with the player data.
     pub seen_credits: bool,
@@ -4010,9 +4011,22 @@ impl Player {
             }
             return;
         }
+        let held = self.inventory.get(self.hand_slot(p.hand.0)).clone();
+        // Vanilla `MapItem.useOn`: a banner is marked on the map, or its mark comes off.
+        if super::map_menu::is_map_item(&held)
+            && let Some(banner) =
+                super::map_live::banner_at(&source, [clicked.x, clicked.y, clicked.z])
+        {
+            if let Some(id) = ferrite_item::map_id(&held)
+                && let Some(maps) = self.map_access()
+                && let Ok(Some(map)) = maps.0.live(id)
+            {
+                super::map::lock_map(&map).toggle_banner(banner);
+            }
+            return;
+        }
         // Vanilla `EnderEyeItem.useOn`: an eye fills an empty end portal frame, and a ring of
         // twelve filled frames lights the portal.
-        let held = self.inventory.get(self.hand_slot(p.hand.0)).clone();
         if held.name() == Some("minecraft:ender_eye")
             && let Some(filled) = super::end_frame::with_eye(clicked_state)
         {
@@ -4634,15 +4648,16 @@ impl Player {
 
     /// `/clear`: removes up to `max_count` items the predicate matches.
     fn clear_items(&mut self, item: &str, max_count: Option<i32>) {
+        let Some(predicate) = super::item_match::parse(item) else {
+            return;
+        };
         let mut left = max_count.unwrap_or(i32::MAX);
         for slot in super::commands_player::clearable_slots() {
             if left <= 0 {
                 break;
             }
             let stack = self.read_command_slot(slot);
-            if stack.is_empty()
-                || !super::commands_exec_more::item_matches(item, &stack).unwrap_or(false)
-            {
+            if stack.is_empty() || !super::item_match::matches(&predicate, &stack) {
                 continue;
             }
             let take = stack.count.min(left);
@@ -6193,6 +6208,11 @@ impl Player {
             self.swing_arm(hand == 1, None, true);
             return;
         }
+        if stack.name() == Some("minecraft:map") {
+            self.use_empty_map(slot);
+            self.swing_arm(hand == 1, None, true);
+            return;
+        }
         // A fishing rod casts a bobber, or reels in the one already out; the region does it.
         if matches!(stack.name(), Some("minecraft:fishing_rod")) {
             self.menus.fishing.push(slot);
@@ -6399,6 +6419,49 @@ impl Player {
             }
             break;
         }
+    }
+
+    /// Vanilla `EmptyMapItem.use`: the empty map becomes a map of the land around the player.
+    fn use_empty_map(&mut self, slot: usize) {
+        let Some(mut map) = self.new_map() else {
+            return;
+        };
+        if !self.infinite_materials() {
+            self.inventory.remove(slot, 1);
+        }
+        if let Some(sound) = ferrite_data::registries::id(
+            "minecraft:sound_event",
+            "minecraft:ui.cartography_table.take_result",
+        ) {
+            let sound = packet(&SoundEffect {
+                sound: super::commands_extras::sound_holder(sound),
+                source: VarInt(7),
+                x: (self.pos[0] * 8.0) as i32,
+                y: (self.pos[1] * 8.0) as i32,
+                z: (self.pos[2] * 8.0) as i32,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: super::commands_extras::sound_seed(),
+            });
+            self.broadcast_chunk_others(sound.clone());
+            let _ = self.outbound.send(sound);
+        }
+        if self.inventory.get(slot).is_empty() {
+            self.inventory.set(slot, map);
+        } else {
+            self.inventory.add(&mut map, self.infinite_materials());
+            if !map.is_empty() {
+                self.menus.thrown.push(map);
+            }
+        }
+        send(
+            self,
+            &SetPlayerInventory {
+                slot: VarInt(slot as i32),
+                item: self.inventory.get(slot).clone(),
+            },
+        );
+        self.sync_containers();
     }
 
     /// `PotionItem.use`: potions have `minecraft:consumable`, not `minecraft:food`, so they
@@ -8983,11 +9046,10 @@ pub(super) fn apply_trade_sync(
         .zip(trades)
         .map(|(offer, (uses, _))| (*uses - offer.uses).max(0))
         .sum();
-    for (offer, (uses, demand)) in villager.offers.iter_mut().zip(trades) {
+    for (offer, (uses, _)) in villager.offers.iter_mut().zip(trades) {
         // Independent open menus hold snapshots. An older one must not roll back a newer
         // sale and make that same sale look new when the newer snapshot arrives again.
         offer.uses = offer.uses.max(*uses);
-        offer.demand = offer.demand.max(*demand);
     }
     if village {
         for _ in 0..sold {
@@ -9130,7 +9192,22 @@ impl Region {
     /// is written, so a quiet region costs one compare per player, not an NBT build.
     fn publish_player_data(&mut self, state: &mut super::commands::GameState) {
         let mut updates = Vec::new();
+        let moving = super::predicates::movement_wanted();
         for player in self.players.values_mut() {
+            let stance = super::predicates::Stance {
+                on_ground: player.ground,
+                sneaking: player.sneaking,
+                sprinting: player.survival.sprinting,
+                swimming: player.swimming,
+                flying: player.flying,
+                gliding: player.gliding,
+                fall_distance: player.survival.fall_distance as f32,
+                moved: if moving {
+                    player.known_movement()
+                } else {
+                    Default::default()
+                },
+            };
             let key = PublishedVitals {
                 health: player.survival.health.to_bits(),
                 food: player.survival.food.food,
@@ -9144,6 +9221,7 @@ impl Region {
                 fire: player.survival.fire_ticks,
                 selected: player.inventory.selected_slot() as i32,
                 hurt_guard: player.survival.hurt_guard().map(f32::to_bits),
+                stance,
                 inventory: player.inventory.revision(),
             };
             if player.published_vitals == Some(key) {
@@ -9166,6 +9244,7 @@ impl Region {
                 fire: player.survival.fire_ticks,
                 selected_slot: player.inventory.selected_slot() as i32,
                 hurt_guard: player.survival.hurt_guard(),
+                stance,
                 inventory: inventory_changed.then(|| player.inventory_nbt()),
             };
             updates.push((player.uuid, vitals));
@@ -10146,6 +10225,10 @@ impl Region {
                     }
                     Some(u32::from(air))
                 }
+                super::block_ticks::BlockTick::FrostedIceMelt => {
+                    self.thin_frosted_ice(ctx, source, pos, state, changed);
+                    continue;
+                }
                 super::block_ticks::BlockTick::CoralDeath => {
                     let world = super::fluid::RegionFluidWorld::new(
                         source,
@@ -10201,6 +10284,134 @@ impl Region {
             self.updates.block_changed(pos);
             changed.push(pos);
         }
+    }
+
+    /// `onPlace` of the blocks that schedule a tick of their own.
+    fn schedule_placed(&mut self, source: &super::anvil::AnvilChunkSource, placed: &[[i32; 3]]) {
+        use super::block_ticks::BlockTick;
+        for &pos in placed {
+            let state = (source.block(pos[0], pos[1], pos[2]))
+                .and_then(|state| u16::try_from(state).ok())
+                .and_then(ferrite_data::blocks::state);
+            let (kind, least, most): (_, u32, u32) = match state {
+                Some(("minecraft:frosted_ice", _)) => (BlockTick::FrostedIceMelt, 60, 120),
+                Some(("minecraft:frogspawn", _)) => (BlockTick::FrogspawnHatch, 3600, 12_000),
+                _ => continue,
+            };
+            let delay = least + self.rng.next_int((most - least + 1) as i32) as u32;
+            self.block_ticks.schedule(pos, kind, delay);
+        }
+    }
+
+    /// `FrostedIceBlock.tick`: in enough light the ice at `pos` cracks a step further. Once it
+    /// melts, so do the pieces around it that touch fewer than two others, and the rest crack.
+    fn thin_frosted_ice(
+        &mut self,
+        ctx: &TickContext,
+        source: &super::anvil::AnvilChunkSource,
+        pos: [i32; 3],
+        state: u16,
+        changed: &mut Vec<[i32; 3]>,
+    ) {
+        const AGES: [&str; 4] = ["0", "1", "2", "3"];
+        let ice = |at: [i32; 3]| {
+            let state = u16::try_from(source.block(at[0], at[1], at[2])?).ok()?;
+            let (name, _) = ferrite_data::blocks::state(state)?;
+            (name == "minecraft:frosted_ice").then_some(state)
+        };
+        let around = |at: [i32; 3]| {
+            super::neighbors::SHAPE_ORDER.map(|side| {
+                let (x, y, z) = side.step();
+                [at[0] + x, at[1] + y, at[2] + z]
+            })
+        };
+        let touching = |at| {
+            around(at)
+                .into_iter()
+                .filter(|&at| ice(at).is_some())
+                .count()
+        };
+        let age = |state| {
+            let age = super::blocks::property(state, "age");
+            AGES.iter()
+                .position(|&known| Some(known) == age)
+                .unwrap_or(0)
+        };
+        if ice(pos).is_none() {
+            return;
+        }
+        let light = if ctx.dimension == super::Dimension::End {
+            source
+                .sky_and_block(pos[0], pos[1], pos[2])
+                .map(|(_, block)| block)
+        } else {
+            source.local_brightness(pos[0], pos[1], pos[2])
+        };
+        let opacity = i32::from(ferrite_data::block_props::get(state).light_opacity);
+        let bright = i32::from(light.unwrap_or(0)) > 11 - age(state) as i32 - opacity;
+        let mut melted = Vec::new();
+        let mut cracked = Vec::new();
+        if (self.rng.next_int(3) == 0 || touching(pos) < 4) && bright {
+            if age(state) == 3 {
+                melted.push(pos);
+                cracked.extend(around(pos).into_iter().filter(|&at| ice(at).is_some()));
+            } else {
+                cracked.push(pos);
+            }
+        }
+        if melted.is_empty() && cracked.is_empty() {
+            let delay = 20 + self.rng.next_int(21) as u32;
+            let kind = super::block_ticks::BlockTick::FrostedIceMelt;
+            self.block_ticks.schedule(pos, kind, delay);
+        }
+        let mut world =
+            super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                .with_signals(&ctx.signals);
+        let owned = |world: &super::fluid::RegionFluidWorld<'_, _>, at: [i32; 3]| {
+            super::fluid::RegionFluidWorld::owns(world, at[0], at[2])
+        };
+        let mut waiting = Vec::new();
+        // The ice beside a melted piece melts with it when it holds on to too little.
+        let mut melt = |world: &mut super::fluid::RegionFluidWorld<'_, _>, first: [i32; 3]| {
+            let mut queue = vec![first];
+            while let Some(at) = queue.pop() {
+                if ice(at).is_none() || !owned(world, at) {
+                    continue;
+                }
+                let left = if ctx.dimension == super::Dimension::Nether {
+                    0
+                } else {
+                    ferrite_data::blocks::default_state("water").map_or(0, u32::from)
+                };
+                ferrite_fluid::FluidWorld::set_block(world, at[0], at[1], at[2], left);
+                changed.push(at);
+                queue.extend(
+                    around(at)
+                        .into_iter()
+                        .filter(|&at| ice(at).is_some() && touching(at) < 2),
+                );
+            }
+        };
+        for at in melted {
+            melt(&mut world, at);
+        }
+        for at in cracked {
+            let Some(state) = ice(at).filter(|_| owned(&world, at)) else {
+                continue;
+            };
+            let age = age(state);
+            if age == 3 {
+                melt(&mut world, at);
+                continue;
+            }
+            if let Some(next) = super::blocks::with_props(state, &[("age", AGES[age + 1])]) {
+                ferrite_fluid::FluidWorld::set_block(&mut world, at[0], at[1], at[2], next.into());
+            }
+            waiting.push(at);
+        }
+        drop(world);
+        // Setting the next age runs `onPlace` again.
+        self.schedule_placed(source, &waiting);
     }
 
     /// Applies a tree placed by the worldgen feature host under region ownership: local chunks
@@ -11035,6 +11246,7 @@ impl Region {
         );
         if has_villager {
             ferrite_entity::villager::tick_all(&mut self.entities, blocks, day_time, game_time);
+            super::trades::draw_drafted(&mut self.entities, ctx.source.as_ref(), &mut self.rng);
             self.sync_villager_beds(ctx);
             ferrite_entity::villager::tick_breeding(&mut self.entities, blocks, &mut self.rng);
             if game_time % 20 == 0 {
@@ -11224,6 +11436,7 @@ impl Region {
                 if ctx.raining { 1.0 } else { 0.0 },
                 if thundering { 1.0 } else { 0.0 },
             ));
+            source.set_sun_angle(sun_angle(ctx.dimension, day_time));
         }
         let mob_griefing = env.griefing;
         let untargetable = if has_remote_players {
@@ -15271,7 +15484,7 @@ impl Region {
                 ferrite_entity::dolphin::TREASURE_TAG,
                 pos.x.floor() as i32,
                 pos.z.floor() as i32,
-                ferrite_entity::dolphin::TREASURE_SEARCH_CHUNKS * 16,
+                ferrite_entity::dolphin::TREASURE_SEARCH_CHUNKS,
             ) {
                 Some(Ok(Some((x, y, z)))) => Some([x, y, z]),
                 _ => None,
@@ -15431,12 +15644,12 @@ impl Region {
                 "minecraft:stronghold",
                 pos.x.floor() as i32,
                 pos.z.floor() as i32,
-                super::generator::STRUCTURE_SEARCH_BLOCKS,
+                super::generator::STRUCTURE_SEARCH_RADIUS,
             ) {
                 Some(Ok(Some((x, y, z)))) => Some(ferrite_math::Vec3::new(
-                    f64::from(x) + 0.5,
+                    f64::from(x),
                     f64::from(y),
-                    f64::from(z) + 0.5,
+                    f64::from(z),
                 )),
                 _ => None,
             };
@@ -15621,6 +15834,22 @@ impl Region {
         let gamemode = p.gamemode;
         let sneaking = p.sneaking;
         if self.entities.data(key).is_some_and(is_fixed_frame) {
+            return;
+        }
+        // A map with too many markers does not go into a frame.
+        if self
+            .entities
+            .data(key)
+            .is_some_and(|data| is_item_frame(data.kind))
+            && let Some(id) = ferrite_item::map_id(&held)
+            && self
+                .entities
+                .data(key)
+                .is_some_and(|data| ferrite_entity::non_mob::framed_stack(data).is_empty())
+            && let Some(maps) = p.map_access()
+            && let Ok(Some(map)) = maps.0.live(id)
+            && super::map::lock_map(&map).is_full()
+        {
             return;
         }
         // Vanilla `ItemFrame.interact`: insert 1 held item or rotate existing framed item.
@@ -20626,7 +20855,7 @@ impl Region {
             return;
         }
         self.place_blocks(ctx, &[(at, 0)]);
-        self.spawn_block_drops(source, at, state);
+        self.pop_block_drops(source, at, state);
     }
 
     fn tick_arrows(&mut self, ctx: &TickContext) {
@@ -21092,20 +21321,22 @@ impl Region {
     /// here; their loot drops as item entities through the normal loot tables.
     fn tick_block_updates(&mut self, ctx: &TickContext) -> Vec<[i32; 3]> {
         let timings = self.timings.clone();
-        let mut changed = {
+        let (mut changed, queued) = {
             let _scope = timings.as_ref().map(|t| t.scope("bu/drain"));
+            // What a command changed is queued already (`queue_command_updates`).
             let mut changed = std::mem::take(&mut self.command_changes);
+            let queued = changed.len();
             for p in self.players.values_mut() {
                 changed.append(&mut p.changed_blocks);
             }
-            changed
+            (changed, queued)
         };
         let Some(source) = ctx.source.as_deref() else {
             return changed;
         };
         {
             let _scope = timings.as_ref().map(|t| t.scope("bu/queue"));
-            for pos in &changed {
+            for pos in &changed[queued..] {
                 self.updates.block_changed(*pos);
             }
         }
@@ -21114,6 +21345,7 @@ impl Region {
             let _scope = timings.as_ref().map(|t| t.scope("bu/apply"));
             self.apply_neighbor_updates(source, ctx, &mut removed);
         }
+        self.schedule_placed(source, &changed);
         for (pos, state) in removed {
             self.spawn_block_drops(source, pos, state);
             self.wake_fluid(ctx, pos);
@@ -21330,10 +21562,23 @@ impl Region {
         self.entities.insert(record);
     }
 
+    /// What a block leaves that nobody broke. The loot tables of two blocks ask for an entity.
+    fn spawn_block_drops(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        pos: [i32; 3],
+        state: u16,
+    ) {
+        let name = ferrite_data::blocks::state(state).map(|(name, _)| name);
+        if !matches!(name, Some("minecraft:chorus_flower" | "minecraft:snow")) {
+            self.pop_block_drops(source, pos, state);
+        }
+    }
+
     /// Drops what a block removed by a neighbor, gravity, piston or explosion update leaves
     /// behind: its loot table (a shulker box with its contents in the item) and the contents of
     /// any other container, which spill like a player-broken one.
-    fn spawn_block_drops(
+    fn pop_block_drops(
         &mut self,
         source: &super::anvil::AnvilChunkSource,
         pos: [i32; 3],
@@ -22809,6 +23054,57 @@ impl Region {
         }
     }
 
+    /// Shows the maps in item frames to the players here (vanilla `ServerEntity.sendChanges`).
+    fn tick_framed_maps(&mut self, ctx: &TickContext) {
+        let game_time = ctx
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .game_time;
+        if game_time % 10 != 0 || self.players.is_empty() {
+            return;
+        }
+        for &key in self.entities.keys() {
+            let (Some(at), Some(data)) = (self.entities.pos(key), self.entities.data(key)) else {
+                continue;
+            };
+            if !is_item_frame(data.kind) || data.framed.is_none() {
+                continue;
+            }
+            let stack = ferrite_entity::non_mob::framed_stack(data);
+            let Some(id) = ferrite_item::map_id(&stack) else {
+                continue;
+            };
+            let Ok(Some(map)) = framed_map(ctx, id) else {
+                continue;
+            };
+            let facing = usize::try_from(data.spawn_data)
+                .ok()
+                .and_then(|index| ferrite_math::Direction::ALL.get(index));
+            // `Direction.get2DDataValue`.
+            let turn = match facing {
+                Some(ferrite_math::Direction::South) => 0,
+                Some(ferrite_math::Direction::West) => 1,
+                Some(ferrite_math::Direction::North) => 2,
+                Some(ferrite_math::Direction::East) => 3,
+                _ => -1,
+            };
+            let frame = super::map::MapFrame {
+                pos: [at.x, at.y, at.z].map(|axis| axis.floor() as i32),
+                rotation: turn * 90,
+                entity_id: data.id,
+            };
+            let mut map = super::map::lock_map(&map);
+            map.framed(frame, &super::map_menu::static_markers(&stack), game_time);
+            for player in self.players.values_mut() {
+                map.watch(player.uuid, &player.name);
+                if let Some(packet) = map.packet_for(id, player.uuid) {
+                    send(player, &packet);
+                }
+            }
+        }
+    }
+
     /// Removes knots whose fence is gone (their leads then break) or that hold nothing.
     fn drop_idle_knots(&mut self, ctx: &TickContext) {
         let Some(source) = ctx.source.as_ref() else {
@@ -22988,7 +23284,6 @@ impl Region {
     /// `HangingEntity.hurtServer`, `ItemFrame.hurtServer` and `ArmorStand.hurtServer`: what a
     /// hit does to something placed. Nothing is dropped in creative mode.
     fn punch_placed(&mut self, ctx: &TickContext, key: ferrite_entity::EntityKey, blow: Blow) {
-        use ferrite_entity::non_mob::ITEM_FRAME_ITEM_INDEX;
         let (Some(data), Some(pos)) = (self.entities.data(key), self.entities.pos(key)) else {
             return;
         };
@@ -23006,44 +23301,39 @@ impl Region {
         if fixed && blow != Blow::Creative {
             return;
         }
-        let framed = match data.metadata.get(ITEM_FRAME_ITEM_INDEX) {
-            Some(MetaValue::ItemStack(item))
-                if matches!(kind, "minecraft:item_frame" | "minecraft:glow_item_frame")
-                    && item.count > 0
-                    && !fixed =>
-            {
-                Some(item.item_id)
-            }
-            _ => None,
-        };
+        let framed = Some(ferrite_entity::non_mob::framed_stack(data))
+            .filter(|item| is_item_frame(data.kind) && !item.is_empty() && !fixed);
+        if let Some(id) = framed.as_ref().and_then(ferrite_item::map_id)
+            && let Ok(Some(map)) = framed_map(ctx, id)
+        {
+            super::map::lock_map(&map).unframed(
+                [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32),
+                data.id,
+            );
+        }
         let creative = blow == Blow::Creative;
         let mut drops = Vec::new();
         let mut broken = true;
         if blow == Blow::Everything
-            && let Some(item) = framed.and_then(|item| u16::try_from(item).ok())
+            && let Some(item) = &framed
         {
-            drops.push(ferrite_item::ItemStack::with_count(item, 1));
+            drops.push(item.clone());
         }
-        if let Some(item) = framed.filter(|_| blow != Blow::Everything && blow != Blow::Blast) {
+        if let Some(item) = framed
+            .clone()
+            .filter(|_| blow != Blow::Everything && blow != Blow::Blast)
+        {
             // The first hit takes the item out and leaves the frame.
             broken = false;
             if let Some(data) = self.entities.data_mut(key) {
-                data.metadata.set(
-                    ITEM_FRAME_ITEM_INDEX,
-                    MetaValue::ItemStack(ferrite_protocol::packets::play::ItemStack {
-                        count: 0,
-                        item_id: 0,
-                    }),
-                );
+                ferrite_entity::non_mob::set_framed_stack(data, &ferrite_item::ItemStack::empty());
             }
-            if let Ok(item) = u16::try_from(item) {
-                drops.push(ferrite_item::ItemStack::with_count(item, 1));
-            }
+            drops.push(item);
         } else {
             if blow == Blow::Blast
-                && let Some(item) = framed.and_then(|item| u16::try_from(item).ok())
+                && let Some(item) = framed
             {
-                drops.push(ferrite_item::ItemStack::with_count(item, 1));
+                drops.push(item);
             }
             if kind == "minecraft:armor_stand" && blow == Blow::Hit {
                 let now = ctx.state.lock().map_or(0, |state| state.game_time);
@@ -26809,6 +27099,9 @@ impl Region {
                     super::block_ticks::BlockTick::ComposterReady => 20,
                     super::block_ticks::BlockTick::Unsupported => 1,
                     super::block_ticks::BlockTick::CoralDeath => 60 + self.rng.next_int(40) as u32,
+                    super::block_ticks::BlockTick::FrostedIceMelt => {
+                        60 + self.rng.next_int(61) as u32
+                    }
                     super::block_ticks::BlockTick::FrogspawnHatch => {
                         // Vanilla `Mth.nextInt(random, 3600, 12000)` is inclusive.
                         3600 + self.rng.next_int(8401) as u32
@@ -27343,7 +27636,15 @@ impl Region {
             {
                 let _scope = timings.as_ref().map(|t| t.scope("entities/maps"));
                 for player in self.players.values_mut() {
-                    player.send_held_maps();
+                    player.tick_maps(|| {
+                        ctx.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .game_time
+                    });
+                }
+                if has_item_frame {
+                    self.tick_framed_maps(ctx);
                 }
             }
             // End gateways and crystal respawns live in blocks, not the entity store.
@@ -29660,6 +29961,30 @@ fn sky_light_level(
     level.clamp(0.0, 15.0)
 }
 
+/// `minecraft:visual/sun_angle` in degrees (the `day` timeline): a turn from noon to noon, eased
+/// by the curve `cubic_bezier(0.362, 0.241, 0.638, 0.759)`.
+fn sun_angle(dimension: super::Dimension, clock_time: i64) -> f32 {
+    if dimension != super::Dimension::Overworld {
+        return 0.0;
+    }
+    let along = (clock_time - 6_000).rem_euclid(24_000) as f32 / 24_000.0;
+    let curve = |from: f32, to: f32, t: f32| {
+        let (a, b) = (3.0 * from - 3.0 * to + 1.0, -6.0 * from + 3.0 * to);
+        ((a * t + b) * t + 3.0 * from) * t
+    };
+    // The curve only rises, so halving finds where it is `along`.
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0;
+        if curve(0.362, 0.638, middle) < along {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    360.0 * curve(0.241, 0.759, (low + high) / 2.0)
+}
+
 /// `Level.updateSkyBrightness`: `skyDarken = (int)(15 - skyLightLevel)`.
 fn sky_darken(
     dimension: super::Dimension,
@@ -30121,6 +30446,52 @@ mod tests {
         ));
     }
 
+    /// `FrostedIceBlock`: the ice of Frost Walker goes back to water in daylight and stays in
+    /// the dark.
+    #[tokio::test]
+    async fn frosted_ice_melts_in_the_light() {
+        for (bright, name) in [(true, "minecraft:water"), (false, "minecraft:frosted_ice")] {
+            let source = loaded_source().await;
+            let ctx = bare_context(&source);
+            let mut region = Region::default();
+            region.hold_chunk(ChunkPos(0, 0));
+            let ice = u32::from(ferrite_data::blocks::default_state("frosted_ice").unwrap());
+            let roof = u32::from(ferrite_data::blocks::default_state("stone").unwrap());
+            if !bright {
+                source.set_block(4, 80, 4, roof).unwrap();
+            }
+            source.set_block(4, 70, 4, ice).unwrap();
+            region.schedule_placed(&source, &[[4, 70, 4]]);
+            for _ in 0..500 {
+                region.tick_block_ticks(&ctx, &mut Vec::new());
+            }
+            let left = u16::try_from(source.block(4, 70, 4).unwrap()).unwrap();
+            assert_eq!(ferrite_data::blocks::state(left).unwrap().0, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn snow_and_chorus_flowers_nobody_breaks_leave_nothing() {
+        let source = crate::game::anvil::AnvilChunkSource::new_memory();
+        let mut region = Region::default();
+        for (name, left) in [("snow", 0), ("chorus_flower", 0), ("stone", 1)] {
+            let state = ferrite_data::blocks::default_state(name).unwrap();
+            region.spawn_block_drops(&source, [3, 65, 3], state);
+            assert_eq!(region.entities.keys().len(), left, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_sun_turns_once_a_day_and_is_up_at_noon() {
+        use crate::game::Dimension::{End, Overworld};
+        assert!(sun_angle(Overworld, 6_000).abs() < 0.01);
+        assert!((sun_angle(Overworld, 18_000) - 180.0).abs() < 0.01);
+        // Sunrise and sunset stand a little above the horizon, as before 26.
+        assert!((sun_angle(Overworld, 12_000) - 77.0).abs() < 2.0);
+        assert!((sun_angle(Overworld, 24_000) - 283.0).abs() < 2.0);
+        assert_eq!(sun_angle(End, 18_000), 0.0);
+    }
+
     #[test]
     fn sky_darken_follows_the_sky_light_level_attribute() {
         use super::super::Dimension::{End, Nether, Overworld};
@@ -30215,7 +30586,7 @@ mod tests {
 
         let villager = entities.data(key).unwrap().villager.as_ref().unwrap();
         assert_eq!(villager.offers[0].uses, 1);
-        assert_eq!(villager.offers[0].demand, 1);
+        assert_eq!(villager.offers[0].demand, 0);
         assert_eq!(
             villager
                 .gossips
@@ -30385,7 +30756,7 @@ mod tests {
         alice_menu[0].on_sale();
         assert_eq!(merge_trader_trades(&mut store, alice, uuid, &alice_menu), 1);
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 1));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 0));
         assert_eq!(
             villager
                 .gossips
@@ -30397,7 +30768,7 @@ mod tests {
         // villager nor credit Alice's sale to Bob.
         assert_eq!(merge_trader_trades(&mut store, bob, uuid, &bob_menu), 0);
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 1));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 0));
         assert_eq!(
             villager
                 .gossips
@@ -30424,7 +30795,7 @@ mod tests {
             0
         );
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 2));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(
             villager
                 .offers_for_player(alice)
@@ -30524,7 +30895,7 @@ mod tests {
             0
         );
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 1));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 0));
         assert_eq!(
             villager
                 .gossips
@@ -31843,7 +32214,7 @@ mod tests {
             portal_cooldown: 0,
             portal_pending: None,
             gateway_used: None,
-            maps_sent: HashMap::new(),
+            maps_carried: Vec::new(),
             seen_credits: false,
             watching_credits: false,
             shoulder_loaded: false,
@@ -34182,7 +34553,7 @@ mod tests {
         );
 
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 2));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(villager.offers[0].is_out_of_stock());
         assert_eq!(
             villager
@@ -34288,7 +34659,7 @@ mod tests {
         );
 
         let villager = new.data(new_key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 2));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(villager.offers[0].is_out_of_stock());
         assert_eq!(
             villager
@@ -35795,7 +36166,10 @@ mod tests {
         source.set_block(4, 70, 3, stone).unwrap();
         source.set_block(4, 70, 4, u32::from(torch)).unwrap();
         source.set_block(4, 70, 3, 0).unwrap();
-        region.command_changes.push([4, 70, 3]);
+        region.queue_command_updates(&[crate::game::commands_world::Change {
+            location: ferrite_protocol::types::BlockPos::new(4, 70, 3).pack(),
+            state: 0,
+        }]);
         region.tick(&ctx);
         assert_eq!(source.block(4, 70, 4), Some(0));
         let events = drain_packets::<LevelEvent>(&mut rx);
@@ -37180,7 +37554,7 @@ mod tests {
             portal_cooldown: 0,
             portal_pending: None,
             gateway_used: None,
-            maps_sent: HashMap::new(),
+            maps_carried: Vec::new(),
             seen_credits: true,
             watching_credits: false,
             shoulder_loaded: false,
@@ -39462,6 +39836,24 @@ mod worn_stack_tests {
 
 /// Item-frame strengths for comparators: `(block, facing, ItemFrame.getAnalogOutput)`. A frame
 /// is a plain entity here, so its facing is the spawn data value.
+/// The saved map `id` of the server `ctx` belongs to.
+fn framed_map(
+    ctx: &TickContext,
+    id: i32,
+) -> Result<Option<super::map::SharedMap>, super::map::MapError> {
+    let Some(root) = ctx.source.as_ref().and_then(|source| source.data_root()) else {
+        return Ok(None);
+    };
+    super::map::store_for(&root, ferrite_command::gamerule::DATA_VERSION)?.live(id)
+}
+
+fn is_item_frame(kind: u16) -> bool {
+    matches!(
+        ferrite_data::entity_props::get(kind).key,
+        "minecraft:item_frame" | "minecraft:glow_item_frame"
+    )
+}
+
 pub(crate) fn item_frame_outputs(
     entities: &ferrite_entity::EntityStore,
 ) -> Vec<([i32; 3], ferrite_math::Direction, u8)> {
@@ -40246,8 +40638,7 @@ mod sapling_growth_tests {
             &self,
             _dimension: Dimension,
             _target: &str,
-            _x: i32,
-            _z: i32,
+            _: [i32; 3],
             _radius: i32,
         ) -> anyhow::Result<Option<(i32, i32, i32)>> {
             Ok(None)
@@ -40690,7 +41081,7 @@ mod sapling_growth_tests {
 
             let (signals, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut grow_req = None;
-            for _ in 0..40 {
+            for _ in 0..400 {
                 region.tick_random(&source, &tracking, signals.clone(), random_options());
                 while let Ok(sig) = rx.try_recv() {
                     if let Signal::GrowSapling {

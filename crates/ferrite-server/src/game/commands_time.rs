@@ -63,6 +63,19 @@ fn error(key: &'static str, args: Vec<String>, text: String) -> CommandError {
     CommandError::Syntax(CommandSyntaxError::new(key, args, text))
 }
 
+/// `argument.resource.not_found` for the argument `name`, which says `id`.
+fn missing_resource(
+    ctx: &CommandContext<Source>,
+    name: &str,
+    id: String,
+    registry: &str,
+) -> CommandError {
+    let text = format!("Can't find element '{id}' of type '{registry}'");
+    let args = vec![id, registry.to_owned()];
+    let reader = super::commands::behind(ctx, name);
+    ferrite_command::error::error_from("argument.resource.not_found", args, text, &reader).into()
+}
+
 fn data_dir(kind: &str) -> Option<PathBuf> {
     let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
         .join("data/minecraft")
@@ -136,9 +149,7 @@ fn clock_of(ctx: &CommandContext<Source>) -> Result<String, CommandError> {
         if registry("world_clock").iter().any(|(name, _)| *name == id) {
             return Ok(id);
         }
-        return Err(CommandError::failed(format!(
-            "Unknown element '{id}' of type 'minecraft:world_clock'"
-        )));
+        return Err(missing_resource(ctx, "clock", id, "minecraft:world_clock"));
     }
     let dimension = ctx.source().dimension;
     default_clock(dimension).map(str::to_owned).ok_or_else(|| {
@@ -366,9 +377,7 @@ fn time_query_timeline(
     let id = namespaced(ctx.string("timeline").unwrap_or_default());
     let timelines = registry("timeline");
     let Some((_, timeline)) = timelines.iter().find(|(name, _)| *name == id) else {
-        return Err(CommandError::failed(format!(
-            "Unknown element '{id}' of type 'minecraft:timeline'"
-        )));
+        return Err(missing_resource(ctx, "timeline", id, "minecraft:timeline"));
     };
     if timeline["clock"].as_str() != Some(clock.as_str()) {
         return Err(error(

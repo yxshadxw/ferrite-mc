@@ -26,6 +26,10 @@ use crate::mob::{MobKind, MobState};
 use crate::tracker::TrackerState;
 use crate::villager::VillagerState;
 use ferrite_math::{AABB, Vec3};
+use ferrite_protocol::{
+    Encode,
+    packets::play::{MetaEntry, MetaValue},
+};
 use std::collections::{BTreeSet, HashMap};
 use uuid::Uuid;
 
@@ -115,6 +119,8 @@ pub struct EntityData {
     /// Potion stack carried by a thrown splash or lingering potion so it crosses region
     /// transfers by value alongside the entity record.
     pub thrown_potion: Option<ferrite_item::ItemStack>,
+    /// Components of the item in an item frame; its id and count are in the metadata.
+    pub framed: Option<Box<ferrite_item::ComponentPatch>>,
     /// Optional custom name text (not yet encoded in 26.3 component metadata until text components land).
     pub custom_name: Option<String>,
     /// Generic six-slot equipment (main hand, off hand, feet, legs, chest, head).
@@ -142,6 +148,38 @@ pub struct EntityData {
     /// Region section (chunk coordinates shifted by the store's shift) the entity was in when
     /// it entered this store.
     home: (i32, i32),
+}
+
+/// Metadata values as clients get them: a carried item brings its components along, so an
+/// enchanted item glints and a framed map shows its picture.
+pub(crate) fn with_item_components(
+    mut values: Vec<MetaEntry>,
+    item: Option<&ItemState>,
+    framed: Option<&ferrite_item::ComponentPatch>,
+    potion: Option<&ferrite_item::ItemStack>,
+) -> Vec<MetaEntry> {
+    let (index, components) = if let Some(item) = item {
+        (crate::metadata::item::ITEM, &item.components)
+    } else if let Some(framed) = framed {
+        (crate::non_mob::ITEM_FRAME_ITEM_INDEX, framed)
+    } else if let Some(potion) = potion {
+        (crate::metadata::thrown::ITEM, &potion.components)
+    } else {
+        return values;
+    };
+    if !components.is_empty()
+        && let Some(entry) = values.iter_mut().find(|entry| entry.index == index)
+        && let MetaValue::ItemStack(plain) = entry.value
+        && let Ok(id) = u16::try_from(plain.item_id)
+        && plain.count > 0
+    {
+        let mut stack = ferrite_item::ItemStack::with_count(id, plain.count);
+        stack.components = components.clone();
+        let mut bytes = Vec::new();
+        stack.encode(&mut bytes);
+        entry.value = MetaValue::EncodedItemStack(bytes.into());
+    }
+    values
 }
 
 impl EntityData {
@@ -172,6 +210,7 @@ impl EntityData {
             firework: None,
             eye: None,
             thrown_potion: None,
+            framed: None,
             custom_name: None,
             equipment: crate::equipment::Equipment::new(),
             piglin_inventory: None,
@@ -216,6 +255,7 @@ impl EntityData {
             firework: self.firework.clone(),
             eye: self.eye.clone(),
             thrown_potion: self.thrown_potion.clone(),
+            framed: self.framed.clone(),
             custom_name: self.custom_name.clone(),
             equipment: self.equipment.clone(),
             piglin_inventory: self.piglin_inventory.clone(),

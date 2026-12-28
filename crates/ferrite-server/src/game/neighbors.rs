@@ -13,6 +13,8 @@
 //! Support rules follow the vanilla block classes named on each branch. They are checked both
 //! by shape updates and by `BlockItem.place` (`BlockPlaceContext.canPlace` -> `canSurvive`).
 
+use std::collections::HashMap;
+
 use ferrite_data::block_props;
 use ferrite_math::Direction;
 use std::collections::VecDeque;
@@ -1905,7 +1907,11 @@ impl Updates {
     pub fn apply(&mut self, world: &mut impl NeighborWorld, removed: &mut Vec<([i32; 3], u16)>) {
         let air = ferrite_data::blocks::default_state("air").expect("vanilla has an air state");
         let mut budget = UPDATE_LIMIT;
+        // How often each block is still to be set: a command that ran after a change is not
+        // undone by it.
+        let mut to_come: HashMap<[i32; 3], u32> = HashMap::new();
         for pos in std::mem::take(&mut self.placed) {
+            *to_come.entry(pos).or_default() += 1;
             let Some(before) = world
                 .owns(pos[0], pos[2])
                 .then(|| world.block(pos[0], pos[1], pos[2]))
@@ -1930,6 +1936,9 @@ impl Updates {
                 break;
             }
             budget -= 1;
+            if let Some(times) = to_come.get_mut(&pos).filter(|_| !remote) {
+                *times = times.saturating_sub(1);
+            }
             // The changed block itself may be a fence, pane or wall whose placement state was
             // computed without a world. Vanilla does this in `getStateForPlacement`; applying
             // the same connection pass here also covers `/setblock`, pistons and dispensers.
@@ -1984,6 +1993,9 @@ impl Updates {
                 if shaped != air {
                     world.set_block(target[0], target[1], target[2], shaped);
                     self.queue.push_back((target, false));
+                    continue;
+                }
+                if to_come.get(&target).is_some_and(|times| *times > 0) {
                     continue;
                 }
                 if breaks_by_tick(state) {
@@ -2436,6 +2448,23 @@ mod tests {
             updates.block_placed(at);
             updates.apply(&mut grid, &mut Vec::new());
             assert_eq!(block_name(grid.get(at)), Some(becomes));
+        }
+    }
+
+    /// Two commands of one tick: the later one is not undone by what the earlier one changed.
+    #[test]
+    fn a_block_set_after_the_one_below_it_stays() {
+        let (stone, flower) = ([0, 63, 0], [0, 64, 0]);
+        for (first, second, stays) in [(stone, flower, true), (flower, stone, false)] {
+            let mut grid = Grid::new();
+            grid.set(stone, "stone");
+            grid.set(flower, "poppy");
+            grid.set([0, 65, 0], "air");
+            let mut updates = Updates::default();
+            updates.block_placed(first);
+            updates.block_placed(second);
+            updates.apply(&mut grid, &mut Vec::new());
+            assert_eq!(block_name(grid.get(flower)) == Some("poppy"), stays);
         }
     }
 

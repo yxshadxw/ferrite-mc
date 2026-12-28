@@ -29,6 +29,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+const BLOCK_UPDATE: i32 = 8;
 const CHUNK_DATA: i32 = 46;
 const POSITION_SYNC: i32 = 73;
 const CHUNK_BATCH_RECEIVED: i32 = 11;
@@ -51,23 +52,6 @@ fn state(name: &str) -> u32 {
 
 fn air() -> u32 {
     state("air")
-}
-
-fn updated_block(id: i32, mut body: &[u8], at: (i32, i32, i32)) -> Option<u32> {
-    match id {
-        BlockUpdate::ID => {
-            let update = BlockUpdate::decode(&mut body).unwrap();
-            let pos = BlockPos::unpack(update.location);
-            ((pos.x, pos.y, pos.z) == at).then(|| u32::try_from(update.block_state.0).unwrap())
-        }
-        SectionBlocksUpdate::ID => {
-            let update = SectionBlocksUpdate::decode(&mut body).unwrap();
-            update
-                .changes()
-                .find_map(|([x, y, z], state)| ((x, y, z) == at).then_some(state))
-        }
-        _ => None,
-    }
 }
 
 /// A minimal play-session client: login, configuration, position confirmation, chunk-batch
@@ -220,7 +204,8 @@ impl Bot {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (id, body) = self.next_play().await;
-                if let Some(state) = updated_block(id, &body, at) {
+                let mut updates = block_updates(id, &body).into_iter();
+                if let Some((_, state)) = updates.find(|(pos, _)| *pos == at) {
                     return state;
                 }
             }
@@ -241,10 +226,28 @@ impl Bot {
                 return;
             };
             assert!(
-                updated_block(id, &body, at).is_none(),
-                "received a block update at {at:?} outside the player's tracking range"
+                block_updates(id, &body).iter().all(|(pos, _)| *pos != at),
+                "a player outside the chunk's region received its block update"
             );
         }
+    }
+}
+
+/// The blocks a packet changes: one, or several of a chunk section.
+fn block_updates(id: i32, mut body: &[u8]) -> Vec<((i32, i32, i32), u32)> {
+    if id == BLOCK_UPDATE {
+        let update = BlockUpdate::decode(&mut body).unwrap();
+        let pos = BlockPos::unpack(update.location);
+        let state = u32::try_from(update.block_state.0).unwrap_or(0);
+        vec![((pos.x, pos.y, pos.z), state)]
+    } else if id == SectionBlocksUpdate::ID {
+        let update = SectionBlocksUpdate::decode(&mut body).unwrap();
+        let changes = update.changes();
+        changes
+            .map(|([x, y, z], state)| ((x, y, z), state))
+            .collect()
+    } else {
+        Vec::new()
     }
 }
 

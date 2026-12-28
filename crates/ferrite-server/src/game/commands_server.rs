@@ -4,7 +4,7 @@
 //! `/locate biome`, `/locate structure`, and `/locate poi` query the configured chunk
 //! generator and report vanilla's `not_found` translation key when absent or unconfigured.
 
-use super::commands::{Action, Feedback, Source, player_only, send};
+use super::commands::{Action, Feedback, Source, failure, player_only, send};
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, NodeBuilder, argument,
     arguments::{ArgumentValue, RegistryParser},
@@ -37,13 +37,8 @@ fn feedback(
     send(ctx.source(), Action::Feedback(Feedback::new(key, args)))
 }
 
-fn not_found(
-    ctx: &CommandContext<Source>,
-    key: &'static str,
-    args: Vec<String>,
-) -> Result<i32, CommandError> {
-    feedback(ctx, key, args)?;
-    Ok(0)
+fn not_found(key: &'static str, name: String) -> Result<i32, CommandError> {
+    Err(super::commands::failure(key, vec![name]))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -234,21 +229,33 @@ fn fillbiome(ctx: &CommandContext<Source>, filtered: bool) -> Result<i32, Comman
     )
 }
 
+/// Tells where something is and answers how far away (`LocateCommand.showLocateResult`). `found`
+/// is what a tag led to; only biomes are told and measured with their height.
 fn located(
     ctx: &CommandContext<Source>,
     key: &'static str,
     name: String,
-    (x, y, z): (i32, i32, i32),
+    found: Option<String>,
+    at: (i32, i32, i32),
+    with_height: bool,
 ) -> Result<i32, CommandError> {
-    let origin = ctx.source().origin;
-    let distance = ((x as f64 - origin[0]).powi(2) + (z as f64 - origin[2]).powi(2))
-        .sqrt()
-        .round();
-    feedback(
-        ctx,
-        key,
-        vec![name, format!("[{x}, {y}, {z}]"), format!("{distance}")],
-    )
+    let origin = ctx.source().origin.map(|axis| axis.floor() as i32);
+    let (x, y, z) = at;
+    let away = |a: i32, b: i32| f64::from(a - b).powi(2);
+    let mut distance = away(x, origin[0]) + away(z, origin[2]);
+    let mut height = "~".to_owned();
+    if with_height {
+        distance += away(y, origin[1]);
+        height = y.to_string();
+    }
+    let distance = f64::from(distance as f32).sqrt().floor() as i32;
+    let name = match found {
+        Some(found) if name.starts_with('#') => format!("{name} ({found})"),
+        _ => name,
+    };
+    let at = format!("[{x}, {height}, {z}]");
+    feedback(ctx, key, vec![name, at, distance.to_string()])?;
+    Ok(distance)
 }
 
 /// The `id` or `#tag` text the host matches against, and the name shown in feedback.
@@ -273,58 +280,118 @@ fn resource_target(
 }
 
 fn locate_biome(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
+    const FOUND: &str = "commands.locate.biome.success";
     let (target, name) = resource_target(ctx, "biome")?;
-    let Some(world) = ctx.source().world.clone() else {
-        return not_found(ctx, "commands.locate.biome.not_found", vec![name]);
+    let missing = |name| not_found("commands.locate.biome.not_found", name);
+    let Some(world) = ctx.source().block_world() else {
+        return missing(name);
     };
-    let origin = ctx.source().origin;
-    match world.locate_biome(&target, origin[0].floor() as i32, origin[2].floor() as i32) {
-        Some(Ok(Some(position))) => located(ctx, "commands.locate.biome.success", name, position),
-        Some(Ok(None)) | None | Some(Err(_)) => {
-            not_found(ctx, "commands.locate.biome.not_found", vec![name])
+    let origin = ctx.source().origin.map(|axis| axis.floor() as i32);
+    if world.is_flat() {
+        // One biome everywhere: it is where the search starts, or nowhere.
+        let [x, y, z] = origin;
+        let here = world.biome_name(x, y, z).unwrap_or_default();
+        return if target == here || biome_tag_members(&target, 0).contains(&here) {
+            located(ctx, FOUND, name, Some(here), (x, y, z), true)
+        } else {
+            missing(name)
+        };
+    }
+    match world.locate_biome(&target, origin) {
+        Some(Ok(Some(at))) => {
+            let found = world.biome_at(at.0, at.1, at.2).and_then(Result::ok);
+            located(ctx, FOUND, name, found, at, true)
         }
+        _ => missing(name),
     }
 }
 
+/// The point of interest type a block state is (`PoiTypes`).
+fn poi_type(name: &str, properties: &[(&str, &str)]) -> Option<&'static str> {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    Some(match short {
+        "blast_furnace" => "armorer",
+        "smoker" => "butcher",
+        "cartography_table" => "cartographer",
+        "brewing_stand" => "cleric",
+        "composter" => "farmer",
+        "barrel" => "fisherman",
+        "fletching_table" => "fletcher",
+        "cauldron" | "water_cauldron" | "lava_cauldron" | "powder_snow_cauldron" => "leatherworker",
+        "lectern" => "librarian",
+        "stonecutter" => "mason",
+        "loom" => "shepherd",
+        "smithing_table" => "toolsmith",
+        "grindstone" => "weaponsmith",
+        "bell" => "meeting",
+        "beehive" => "beehive",
+        "bee_nest" => "bee_nest",
+        "nether_portal" => "nether_portal",
+        "lodestone" => "lodestone",
+        "test_instance_block" => "test_instance",
+        _ if short.ends_with("_bed") && properties.contains(&("part", "head")) => "home",
+        _ if short.ends_with("lightning_rod") => "lightning_rod",
+        _ => return None,
+    })
+}
+
+/// Looks through the loaded chunks; Ferrite keeps no record of the places in others.
 fn locate_poi(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let (target, name) = resource_target(ctx, "poi")?;
-    let Some(world) = ctx.source().world.clone() else {
-        return not_found(ctx, "commands.locate.poi.not_found", vec![name]);
-    };
-    let origin = ctx.source().origin;
-    // Vanilla searches 256 blocks around the command source.
-    match world.locate_poi(
-        &target,
-        origin[0].floor() as i32,
-        origin[1].floor() as i32,
-        origin[2].floor() as i32,
-        256,
-    ) {
-        Some(Ok(Some(position))) => located(ctx, "commands.locate.poi.success", name, position),
-        Some(Ok(None)) | None | Some(Err(_)) => {
-            not_found(ctx, "commands.locate.poi.not_found", vec![name])
+    let wanted = |kind: &str| {
+        let kind = format!("minecraft:{kind}");
+        match target.strip_prefix('#') {
+            Some(tag) => super::block_tags::members_of("point_of_interest_type", tag)
+                .is_some_and(|members| members.contains(&kind)),
+            None => target == kind,
         }
+    };
+    let states: Vec<bool> = (0..=u16::MAX)
+        .map_while(ferrite_data::blocks::state)
+        .map(|(name, properties)| poi_type(name, properties).is_some_and(wanted))
+        .collect();
+    let origin = ctx.source().origin.map(|axis| axis.floor() as i32);
+    // Vanilla searches 256 blocks around the command source.
+    let found =
+        (ctx.source().block_world()).and_then(|world| world.nearest_block(origin, 256, &states));
+    match found {
+        Some(([x, y, z], state)) => {
+            let kind = ferrite_data::blocks::state(state)
+                .and_then(|(name, properties)| poi_type(name, properties))
+                .map(|kind| format!("minecraft:{kind}"));
+            let key = "commands.locate.poi.success";
+            located(ctx, key, name, kind, (x, y, z), false)
+        }
+        None => not_found("commands.locate.poi.not_found", name),
     }
 }
 
 fn locate_structure(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let (target, name) = resource_target(ctx, "structure")?;
-    let Some(world) = ctx.source().world.clone() else {
-        return not_found(ctx, "commands.locate.structure.not_found", vec![name]);
+    if !super::commands_item::has_entry("worldgen/structure", &name) {
+        return Err(failure("commands.locate.structure.invalid", vec![name]));
+    }
+    let Some(world) = ctx.source().block_world() else {
+        return not_found("commands.locate.structure.not_found", name);
     };
     let origin = ctx.source().origin;
-    // Far enough for the first stronghold ring and the widest structure spacing.
     match world.locate_structure(
         &target,
         origin[0].floor() as i32,
         origin[2].floor() as i32,
-        super::generator::STRUCTURE_SEARCH_BLOCKS,
+        super::generator::STRUCTURE_SEARCH_RADIUS,
     ) {
-        Some(Ok(Some(position))) => {
-            located(ctx, "commands.locate.structure.success", name, position)
+        Some(Ok(Some(at))) => {
+            let members = super::block_tags::members_of("worldgen/structure", &target);
+            let starts = world.structure_starts(at.0 >> 4, at.2 >> 4);
+            let found = (starts.and_then(Result::ok).into_iter().flatten())
+                .map(|(id, _)| id)
+                .find(|id| members.as_ref().is_some_and(|members| members.contains(id)));
+            let key = "commands.locate.structure.success";
+            located(ctx, key, name, found, at, false)
         }
         Some(Ok(None)) | None | Some(Err(_)) => {
-            not_found(ctx, "commands.locate.structure.not_found", vec![name])
+            not_found("commands.locate.structure.not_found", name)
         }
     }
 }
@@ -419,11 +486,10 @@ fn datapack_tree() -> NodeBuilder<Source> {
 /// The folder of the world, which holds its `datapacks`.
 fn world_folder(ctx: &CommandContext<Source>) -> Option<std::path::PathBuf> {
     let source = ctx.source();
-    let world = match &source.dimensions {
-        Some(all) => all.source(super::Dimension::Overworld).path(),
-        None => source.world.as_ref().and_then(|world| world.path()),
-    };
-    world.map(std::path::Path::to_path_buf)
+    match &source.dimensions {
+        Some(all) => all.source(super::Dimension::Overworld).data_root(),
+        None => source.world.as_ref().and_then(|world| world.data_root()),
+    }
 }
 
 /// How many packs a line of `/datapack list` counts.
@@ -536,7 +602,7 @@ fn schedule_tree() -> NodeBuilder<Source> {
                     })
                     .then(
                         argument("time", ArgumentType::Time { min: 0 })
-                            .executes(|ctx| schedule_function(ctx, false))
+                            .executes(|ctx| schedule_function(ctx, true))
                             .then(literal("append").executes(|ctx| schedule_function(ctx, false)))
                             .then(literal("replace").executes(|ctx| schedule_function(ctx, true))),
                     ),
@@ -568,55 +634,55 @@ fn schedule_function(ctx: &CommandContext<Source>, replace: bool) -> Result<i32,
         .integer("time")
         .ok_or_else(|| CommandError::failed("missing time argument 'time'"))?;
     let source = ctx.source();
-    let mut state = source.state.lock().unwrap();
-    let known = if tag {
-        state.functions.tag(&name).is_some()
-    } else {
-        state.functions.get(&name).is_some()
+    let due = {
+        let mut state = source.state.lock().unwrap();
+        // A tag may well be empty, or come with the next reload.
+        let function = (!tag).then(|| state.functions.get(&name).map(|function| function.macros));
+        if function == Some(None) {
+            return Err(failure("arguments.function.unknown", vec![name]));
+        }
+        if ticks == 0 {
+            return Err(failure("commands.schedule.same_tick", vec![]));
+        }
+        if function == Some(Some(true)) {
+            return Err(failure("commands.schedule.macro", vec![]));
+        }
+        let due = state.game_time.saturating_add(i64::from(ticks));
+        let id = if tag {
+            format!("#{name}")
+        } else {
+            name.clone()
+        };
+        let times = state.schedules.entry(id).or_default();
+        if replace {
+            times.clear();
+        }
+        if !times.contains(&due) {
+            times.push(due);
+        }
+        due
     };
-    if !known {
-        return Err(CommandError::failed(format!("Unknown function {raw}")));
-    }
-    if ticks <= 0 {
-        drop(state);
-        return feedback(ctx, "commands.schedule.same_tick", vec![name]);
-    }
-    let due = state.game_time.saturating_add(i64::from(ticks));
-    if replace {
-        state.schedules.insert(name.clone(), vec![due]);
-    } else {
-        state.schedules.entry(name.clone()).or_default().push(due);
-    }
-    drop(state);
-    feedback(
-        ctx,
-        "commands.schedule.created.function",
-        vec![name, ticks.to_string(), due.to_string()],
-    )
+    let key = match tag {
+        true => "commands.schedule.created.tag",
+        false => "commands.schedule.created.function",
+    };
+    feedback(ctx, key, vec![name, ticks.to_string(), due.to_string()])?;
+    Ok(due.rem_euclid(i64::from(i32::MAX)) as i32)
 }
 
 fn clear_schedule(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
-    let raw = ctx
-        .string("function")
-        .ok_or_else(|| CommandError::failed("missing function argument 'function'"))?;
-    let name = namespaced(raw.trim_start_matches('#'));
-    let removed = ctx
-        .source()
-        .state
-        .lock()
-        .unwrap()
-        .schedules
-        .remove(&name)
-        .map_or(0, |times| times.len());
+    let name = namespaced(ctx.string("function").unwrap_or_default());
+    let source = ctx.source();
+    let removed = (source.state.lock().unwrap().schedules.remove(&name)).map_or(0, |it| it.len());
     if removed == 0 {
-        feedback(ctx, "commands.schedule.cleared.failure", vec![name])?;
-        return Ok(0);
+        return Err(failure("commands.schedule.cleared.failure", vec![name]));
     }
     feedback(
         ctx,
         "commands.schedule.cleared.success",
         vec![removed.to_string(), name],
-    )
+    )?;
+    Ok(removed as i32)
 }
 
 // ---------------------------------------------------------------------------------------------

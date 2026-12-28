@@ -341,6 +341,9 @@ impl Ground<'_> {
 
     /// `Position.getSpawnY`: the highest floor below the limit with two blocks of air above.
     fn floor(&self, x: f64, z: f64) -> i32 {
+        if x.abs().max(z.abs()) >= 30_000_000.0 {
+            return self.max_height + 1;
+        }
         let (x, z) = (x.floor() as i32, z.floor() as i32);
         if let Some(world) = self.world
             && world.block(x, self.min_y, z).is_none()
@@ -886,8 +889,8 @@ pub(super) fn attribute(ctx: &CommandContext<Source>, attribute: &str, op: Attri
             operation,
         } => {
             let args = vec![id.clone(), shown.clone(), who.clone()];
-            if let std::collections::btree_map::Entry::Vacant(entry) = stored.modifiers.entry(id) {
-                entry.insert((amount, operation));
+            if let std::collections::btree_map::Entry::Vacant(e) = stored.modifiers.entry(id) {
+                e.insert((amount, operation));
                 Ok(("commands.attribute.modifier.add.success", args, 1))
             } else {
                 Err(failure(
