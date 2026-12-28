@@ -5037,7 +5037,13 @@ async fn run(
                              ride::Step::Move { rider, rider_is_player, rider_pos, rider_rot, dimension, to } => {
                                  if rider_is_player {
                                      if let Some((_, mailbox, _)) = mailboxes.get(&rider) {
-                                         mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Teleport { pos: to, yaw: None, pitch: None });
+                                         let stat=ride::vehicle_of(rider).and_then(|id|command_entities.lock().ok()?.get(id).and_then(|e|stat_events::vehicle_stat(e.type_name())));
+                                         let mut commands=mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                                         if let Some(key)=stat{
+                                             let cm=((0..3).map(|i|(rider_pos[i]-to[i]).powi(2)).sum::<f64>().sqrt()*100.0).round() as i32;
+                                             commands.push_back(Command::AwardStat(key,cm));
+                                         }
+                                         commands.push_back(Command::Teleport { pos: to, yaw: None, pitch: None });
                                      }
                                  } else {
                                      let chunk = ChunkPos((rider_pos[0].floor() as i32) >> 4, (rider_pos[2].floor() as i32) >> 4);

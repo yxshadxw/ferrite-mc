@@ -241,6 +241,7 @@ fn moving_piston_replay(
 }
 
 pub enum Command {
+    AwardStat(&'static str, i32),
     /// `Player#breakBlock`: break the block under the player's own rules and answer the
     /// waiting plugin call.
     PluginBreakBlock {
@@ -7948,6 +7949,10 @@ impl Player {
                 Command::SetMaxHealth(value) => {
                     self.survival.base_max_health = value;
                     self.refresh_attributes();
+                    continue;
+                }
+                Command::AwardStat(key, count) => {
+                    self.stats.custom(key, count);
                     continue;
                 }
                 Command::Teleport { pos, yaw, pitch } => {
@@ -19156,6 +19161,17 @@ impl Region {
                     && next.z.is_finite()
                     && cur.distance_to_sqr(next) <= 100.0
                 {
+                    if let Some(data) = self.entities.data(key)
+                        && let Some(stat) = super::stat_events::vehicle_stat(
+                            ferrite_data::entity_props::get(data.kind).key,
+                        )
+                        && let Some(p) = self.players.get_mut(&rider)
+                    {
+                        p.stats.custom(
+                            stat,
+                            (cur.distance_to_sqr(next).sqrt() * 100.0).round() as i32,
+                        );
+                    }
                     self.entities.set_pos(key, next);
                     if let Some(data) = self.entities.data_mut(key) {
                         data.yaw = last[3] as f32;
@@ -20886,7 +20902,12 @@ impl Region {
         }
         let health = p.survival.health;
         let absorbed = p.survival.absorption;
+        let resisted = p.stats.custom_value("minecraft:damage_resisted");
         p.hurt_with_message(DamageKind::Mob, amount, message);
+        let resisted = p
+            .stats
+            .custom_value("minecraft:damage_resisted")
+            .saturating_sub(resisted);
         let dealt = health - p.survival.health;
         let absorbed = absorbed - p.survival.absorption;
         let killed = p.survival.dead;
@@ -20900,6 +20921,9 @@ impl Region {
             }
         }
         if let Some(owner) = self.players.get_mut(&attacker) {
+            owner
+                .stats
+                .custom("minecraft:damage_dealt_resisted", resisted);
             owner.stats.damage("minecraft:damage_dealt", dealt);
             owner
                 .stats
@@ -21278,8 +21302,9 @@ impl Region {
         // `TargetBlock.hit`: the signal falls off with the distance from the block's center.
         if name == "minecraft:target"
             && let Some(owner) = owner
-            && let Some(p) = self.players.get(&owner)
+            && let Some(p) = self.players.get_mut(&owner)
         {
+            p.stats.custom("minecraft:target_hit", 1);
             let center = [
                 f64::from(at[0]) + 0.5,
                 f64::from(at[1]) + 0.5,

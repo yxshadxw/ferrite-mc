@@ -191,9 +191,14 @@ struct Editor<'a> {
     state: u16,
 }
 impl Editor<'_> {
-    fn update_state(&self,next:u16)->bool {
-        let [x,y,z]=self.pos;
-        self.state==next || self.p.change_block(BlockPos::new(x,y,z).pack(),Some(self.state.into()),next.into())
+    fn update_state(&self, next: u16) -> bool {
+        let [x, y, z] = self.pos;
+        self.state == next
+            || self.p.change_block(
+                BlockPos::new(x, y, z).pack(),
+                Some(self.state.into()),
+                next.into(),
+            )
     }
     fn owns(&self, [x, _, z]: Pos) -> bool {
         self.region.has_chunk_hold(ChunkPos(x >> 4, z >> 4))
@@ -534,7 +539,7 @@ impl Editor<'_> {
                 if !p.keep
                     && let Some(state) = string(&data, "final_state").and_then(parse_state)
                 {
-                    anyhow::ensure!(self.update_state(state),"stale jigsaw");
+                    anyhow::ensure!(self.update_state(state), "stale jigsaw");
                     let [x, y, z] = self.pos;
                     let _ = self
                         .source

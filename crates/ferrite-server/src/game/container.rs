@@ -2609,6 +2609,7 @@ impl Player {
                 let Some(face) = self.look.bell_hit(cur_state) else {
                     return false;
                 };
+                self.stats.custom("minecraft:bell_ring", 1);
                 self.survival.rung_bells.push(([pos.x, pos.y, pos.z], face));
                 return true;
             }

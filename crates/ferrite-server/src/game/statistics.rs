@@ -103,6 +103,13 @@ impl Counters {
         self.award("minecraft:dropped", item, count);
         self.award("minecraft:custom", "minecraft:drop", 1);
     }
+    pub(super) fn custom_value(&self, key: &str) -> i32 {
+        self.other
+            .get("minecraft:custom")
+            .and_then(|values| values.get(key))
+            .copied()
+            .unwrap_or(0)
+    }
     pub(super) fn award(&mut self, category: &str, name: &str, count: i32) {
         if count <= 0 {
             return;

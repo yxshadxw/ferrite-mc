@@ -146,3 +146,91 @@ fn committed_events_reach_vanilla_packets_and_storage() {
         );
     }
 }
+
+pub(super) fn vehicle_stat(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "minecraft:horse"
+        | "minecraft:donkey"
+        | "minecraft:mule"
+        | "minecraft:skeleton_horse"
+        | "minecraft:zombie_horse" => "minecraft:horse_one_cm",
+        "minecraft:happy_ghast" => "minecraft:happy_ghast_one_cm",
+        "minecraft:pig" => "minecraft:pig_one_cm",
+        "minecraft:strider" => "minecraft:strider_one_cm",
+        "minecraft:nautilus" | "minecraft:zombie_nautilus" => "minecraft:nautilus_one_cm",
+        k if ferrite_entity::vehicle::is_minecart_name(k) => "minecraft:minecart_one_cm",
+        k if ferrite_entity::vehicle::is_boat_name(k) => "minecraft:boat_one_cm",
+        _ => return None,
+    })
+}
+
+fn washed(mut stack: ferrite_item::ItemStack) -> Option<(&'static str, ferrite_item::ItemStack)> {
+    use ferrite_item::{Component, component_ids as ids};
+    use ferrite_nbt::{List, Tag};
+    let name = stack.name()?;
+    let key = if name.ends_with("_shulker_box") {
+        stack.item = ferrite_item::item_id("minecraft:shulker_box")?;
+        "minecraft:clean_shulker_box"
+    } else if name.ends_with("_banner") {
+        let Some(Component::Opaque(Tag::List(List::Compound(mut patterns)))) =
+            stack.effective_component(ids::BANNER_PATTERNS)
+        else {
+            return None;
+        };
+        patterns.pop()?;
+        stack
+            .components
+            .insert_opaque(ids::BANNER_PATTERNS, Tag::List(List::Compound(patterns)));
+        "minecraft:clean_banner"
+    } else if ferrite_data::tags::contains("item", "minecraft:dyeable", name)
+        && stack.effective_component(ids::DYED_COLOR).is_some()
+    {
+        stack.components.remove(ids::DYED_COLOR);
+        "minecraft:clean_armor"
+    } else {
+        return None;
+    };
+    stack.count = 1;
+    Some((key, stack))
+}
+
+pub(super) fn wash(p: &mut Player, pos: [i32; 3], slot: usize, state: u16) -> bool {
+    let Some((key, mut cleaned)) = washed(p.inventory.get(slot).clone()) else {
+        return false;
+    };
+    let next = match super::blocks::property(state, "level") {
+        Some("3") => super::blocks::with_props(state, &[("level", "2")]),
+        Some("2") => super::blocks::with_props(state, &[("level", "1")]),
+        _ => ferrite_data::blocks::default_state("minecraft:cauldron"),
+    };
+    if !next.is_some_and(|s| super::blocks::change(p, pos, s)) {
+        return false;
+    }
+    if p.inventory.get(slot).count == 1 {
+        p.inventory.set(slot, cleaned);
+    } else {
+        if p.gamemode != 1 {
+            p.inventory.remove(slot, 1);
+        }
+        p.inventory.add(&mut cleaned, false);
+        if !cleaned.is_empty() {
+            p.menus.spilled.push((pos, cleaned));
+        }
+    }
+    p.stats.custom(key, 1);
+    true
+}
+
+#[test]
+fn washing_only_changes_colored_items_and_preserves_contents() {
+    let plain = ferrite_item::ItemStack::from_name("minecraft:shulker_box").unwrap();
+    assert!(washed(plain.clone()).is_none());
+    let mut red = plain.clone();
+    red.item = ferrite_item::item_id("minecraft:red_shulker_box").unwrap();
+    assert_eq!(washed(red), Some(("minecraft:clean_shulker_box", plain)));
+    assert_eq!(
+        vehicle_stat("minecraft:minecart"),
+        Some("minecraft:minecart_one_cm")
+    );
+    assert_eq!(vehicle_stat("minecraft:player"), None);
+}

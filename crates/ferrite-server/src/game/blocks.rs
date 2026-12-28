@@ -1301,6 +1301,12 @@ pub fn use_block(player: &mut Player, location: i64, hand: i32) -> bool {
             return true;
         }
     }
+    if touches
+        && name == "minecraft:water_cauldron"
+        && super::stat_events::wash(player, pos, slot, state)
+    {
+        return true;
+    }
     if touches && use_bucket(player, pos, state, slot) {
         return true;
     }
