@@ -24,6 +24,16 @@ import org.bukkit.plugin.Plugin;
 @SuppressWarnings({"deprecation", "removal"})
 public final class FerriteBlockState implements BlockState {
 
+    /** The state of a block as it is now. */
+    static BlockState of(FerriteBlock block, boolean snapshot) {
+        return new FerriteBlockState(block);
+    }
+
+    /** A state that stands nowhere. */
+    static BlockState unplaced(BlockData data) {
+        return new FerriteBlockState(data.getMaterial(), data);
+    }
+
     private final FerriteWorld world;
     private final int x;
     private final int y;
@@ -225,7 +235,9 @@ public final class FerriteBlockState implements BlockState {
 
     @Override
     public boolean isCollidable() {
-        return FerriteBlock.isSolidMaterial(getType());
+        return !FerriteBlockData.boxes(
+                        BlockStates.physics(FerriteBlockData.state(blockData)), getType())
+                .isEmpty();
     }
 
     @Override
@@ -235,7 +247,7 @@ public final class FerriteBlockState implements BlockState {
 
     @Override
     public boolean isSuffocating() {
-        return FerriteBlock.isOccludingMaterial(getType());
+        return blockData.isOccluding();
     }
 
     @Override

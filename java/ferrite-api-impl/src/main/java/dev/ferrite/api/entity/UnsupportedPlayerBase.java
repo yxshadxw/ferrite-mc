@@ -10,7 +10,8 @@ package dev.ferrite.api.entity;
  * naming the API method and the plugin that called it.
  */
 @SuppressWarnings({"unchecked", "rawtypes"})
-public abstract class UnsupportedPlayerBase implements org.bukkit.entity.Player {
+public abstract class UnsupportedPlayerBase extends org.bukkit.craftbukkit.entity.CraftHumanEntity
+        implements org.bukkit.entity.Player {
     /** Build the facade's explicit unsupported-API error. */
     protected static RuntimeException unsupported(String method) {
         return dev.ferrite.api.internal.Unsupported.exception("Player#" + method);

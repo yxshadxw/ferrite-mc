@@ -637,6 +637,11 @@ pub struct MapDecoration {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
+    /// Blocks a plugin wrote, in order.
+    Blocks {
+        dimension: super::Dimension,
+        writes: Vec<super::plugin_world::BlockWrite>,
+    },
     Message {
         player: uuid::Uuid,
         content: MessageContent,
@@ -767,8 +772,9 @@ pub enum PlayerCommand {
         uuid: uuid::Uuid,
         op: EntityOperation,
     },
-    /// `World#dropItem` / `dropItemNaturally` on the default world.
+    /// `World#dropItem` / `dropItemNaturally`.
     DropItem {
+        world: uuid::Uuid,
         center: [f64; 3],
         /// The `minecraft:` item key.
         item: String,
@@ -1053,7 +1059,20 @@ pub type PlayerHandler = std::sync::Arc<dyn Fn(PlayerCommand) + Send + Sync>;
 /// The Rust game addresses chunks by coordinate, so the Java side needs one id that both
 /// `register_world` and every player location agree on.
 pub fn default_world_id() -> uuid::Uuid {
-    uuid::Uuid::from_u128(1)
+    vanilla_world_id(super::Dimension::Overworld)
+}
+
+/// The id of a dimension of the game or of a data pack.
+pub fn vanilla_world_id(dimension: super::Dimension) -> uuid::Uuid {
+    uuid::Uuid::from_u128(dimension.index() as u128 + 1)
+}
+
+/// The world a plugin means by an id: a dimension or a world made at run time.
+pub fn world_of(id: uuid::Uuid) -> super::WorldId {
+    let at = usize::try_from(id.as_u128()).unwrap_or(0);
+    at.checked_sub(1)
+        .and_then(|at| super::Dimension::installed().nth(at))
+        .map_or(super::WorldId::Runtime(id), super::WorldId::Vanilla)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerCommand {

@@ -23,6 +23,11 @@ public final class Bootstrap {
         return guarded(() -> HostRuntime.instance().loadPlugin(pluginJson));
     }
 
+    /** Enables a plugin that was loaded with {@code "enable": false}. */
+    public static String enablePlugin(String pluginName) {
+        return guarded(() -> HostRuntime.instance().enablePlugin(pluginName));
+    }
+
     /** Runtime hot-unload of a single loaded JVM plugin by name. */
     public static String unloadPlugin(String pluginName) {
         return guarded(() -> HostRuntime.instance().unloadPlugin(pluginName));
@@ -326,19 +331,30 @@ public final class Bootstrap {
         return guarded(() -> HostBridge.call("server.console_command", requestJson));
     }
 
+    /** The block states of a whole chunk, or {@code null} when it is not loaded. */
+    public static int[] worldChunkStates(String world, int x, int z, boolean load) {
+        return HostBridge.chunkStatesFast(world, x, z, load);
+    }
+
+    /** Calls any operation of the server; the answer says whether it worked. */
+    public static String hostCall(String op, String requestJson) {
+        return guarded(() -> HostBridge.call(op, requestJson));
+    }
+
     /** Zero-JSON JNI hot-path block state read (`-1` when unavailable/unloaded). */
-    public static int worldBlockGetFast(String world, int x, int y, int z) {
+    public static int worldBlockGetFast(String world, int x, int y, int z, boolean load) {
         try {
-            return HostBridge.blockGetFast(world, x, y, z);
+            return HostBridge.blockGetFast(world, x, y, z, load);
         } catch (Throwable ignored) {
             return -1;
         }
     }
 
     /** Zero-JSON JNI hot-path async block state write (`-1` when unavailable/rejected). */
-    public static long worldBlockSetFast(String world, int x, int y, int z, int stateId) {
+    public static long worldBlockSetFast(
+            String world, int x, int y, int z, int stateId, boolean updates) {
         try {
-            return HostBridge.blockSetFast(world, x, y, z, stateId);
+            return HostBridge.blockSetFast(world, x, y, z, stateId, updates);
         } catch (Throwable ignored) {
             return -1L;
         }

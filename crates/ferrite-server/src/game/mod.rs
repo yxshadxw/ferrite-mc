@@ -17,6 +17,7 @@ pub mod level_dat;
 mod offload;
 mod op_feed;
 pub mod plugin_types;
+pub mod plugin_world;
 mod recipe_packets;
 mod recipe_unlock;
 mod recipe_wire;
@@ -124,7 +125,7 @@ mod chat;
 mod chunk;
 mod command_block;
 mod command_save;
-mod commands;
+pub(crate) mod commands;
 pub mod conduit;
 mod dimension;
 mod end_fight;
@@ -983,7 +984,7 @@ mod tests {
         let vanilla = HashMap::from([(player, WorldId::Vanilla(Dimension::Nether))]);
         assert_eq!(
             plugin_location(&vanilla, player, Dimension::Overworld, pos, 0.0, 0.0).world,
-            crate::game::plugin_types::default_world_id()
+            plugin_types::vanilla_world_id(Dimension::Nether)
         );
         assert_eq!(
             plugin_location(&HashMap::new(), player, Dimension::Overworld, pos, 0.0, 0.0).world,
@@ -1677,11 +1678,11 @@ pub struct Operator {
     pub level: u8,
 }
 
-/// The world id plugins see for one world: runtime worlds keep their UUID, vanilla maps to the default world.
+/// The world id plugins see for one world: runtime worlds keep their UUID.
 pub(crate) fn plugin_world_id(world: WorldId) -> Uuid {
     match world {
         WorldId::Runtime(id) => id,
-        WorldId::Vanilla(_) => crate::game::plugin_types::default_world_id(),
+        WorldId::Vanilla(dimension) => plugin_types::vanilla_world_id(dimension),
     }
 }
 
@@ -3206,6 +3207,7 @@ async fn run(
             let _ = dc_tx.send((uuid, slot, chance));
         }));
         provider.set_entity_index(Arc::clone(&command_entities));
+        provider.set_game_state(Arc::clone(&command_state));
     }
     // The locator bar is O(players²); it runs on its own thread from a snapshot each tick.
     let locator = {
@@ -5183,10 +5185,15 @@ async fn run(
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::SpawnEntity { world, owner, center, kind, block, velocity, uuid }) => {
-                            let target = if world == crate::game::plugin_types::default_world_id() { WorldId::Vanilla(Dimension::Overworld) } else { WorldId::Runtime(world) };
+                            let target = plugin_types::world_of(world);
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
                             if worlds.owner_world(target, chunk).is_some() {
                                 worlds.schedule_at_world_chunk(target, chunk, move |r| { r.plugin_spawn(center, &kind, block.as_deref(), velocity, uuid, owner); });
+                            }
+                        }
+                         Some(crate::game::plugin_types::PlayerCommand::Blocks { dimension, writes }) => {
+                            if let Some(provider) = &settings.state_provider {
+                                plugin_world::apply(&worlds, &plugin_world::Target { dimensions: &dimensions, tracking: &tracking, signals: &signal_tx, pending: provider.pending_blocks() }, dimension, writes);
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::SetBlock { world, position, material }) => {
@@ -5204,21 +5211,22 @@ async fn run(
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::SpawnSnapshot { world, snbt, uuid, pos, yaw }) => {
-                            let target = if world == crate::game::plugin_types::default_world_id() { WorldId::Vanilla(Dimension::Overworld) } else { WorldId::Runtime(world) };
+                            let target = plugin_types::world_of(world);
                             let chunk = ChunkPos((pos[0].floor() as i32) >> 4, (pos[2].floor() as i32) >> 4);
                             if worlds.owner_world(target, chunk).is_some() {
                                 worlds.schedule_at_world_chunk(target, chunk, move |r| { r.plugin_spawn_snapshot(&snbt, uuid, pos, yaw); });
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::EntityOp { .. }) => {}
-                         Some(crate::game::plugin_types::PlayerCommand::DropItem { center, item, amount, natural, uuid }) => {
+                         Some(crate::game::plugin_types::PlayerCommand::DropItem { world, center, item, amount, natural, uuid }) => {
+                            let target = plugin_types::world_of(world);
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
-                            if worlds.owner(Dimension::Overworld, chunk).is_some() {
-                                worlds.schedule_at_chunk(Dimension::Overworld, chunk, move |r| r.drop_item(center, &item, amount, natural, uuid));
+                            if worlds.owner_world(target, chunk).is_some() {
+                                worlds.schedule_at_world_chunk(target, chunk, move |r| r.drop_item(center, &item, amount, natural, uuid));
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::Explosion { world, center, power, fire, breaks }) => {
-                            let target = if world == crate::game::plugin_types::default_world_id() { WorldId::Vanilla(Dimension::Overworld) } else { WorldId::Runtime(world) };
+                            let target = plugin_types::world_of(world);
                             let chunk = ChunkPos((center[0].floor() as i32) >> 4, (center[2].floor() as i32) >> 4);
                             if worlds.owner_world(target, chunk).is_some() {
                                 worlds.schedule_at_world_chunk(target, chunk, move |r| r.queued_explosions.push((center, power, fire, breaks, None)));
@@ -5301,12 +5309,8 @@ fn travel_target(
     dimensions: &DimensionRegistry,
     catalog: &RuntimeWorldCatalog,
 ) -> Option<TravelTarget> {
-    if world == crate::game::plugin_types::default_world_id() {
-        return Some((
-            WorldId::Vanilla(Dimension::Overworld),
-            Dimension::Overworld,
-            dimensions.source(Dimension::Overworld).clone(),
-        ));
+    if let target @ WorldId::Vanilla(dimension) = plugin_types::world_of(world) {
+        return Some((target, dimension, dimensions.source(dimension).clone()));
     }
     let descriptor = catalog.get(world)?;
     Some((
@@ -5957,6 +5961,7 @@ fn route_plugin_command(
         | PlayerCommand::DropItem { .. }
         | PlayerCommand::SpawnEntity { .. }
         | PlayerCommand::SetBlock { .. }
+        | PlayerCommand::Blocks { .. }
         | PlayerCommand::SpawnSnapshot { .. } => {}
         PlayerCommand::DisplayName { .. } => {
             tracing::debug!("plugin display name reached the player router")

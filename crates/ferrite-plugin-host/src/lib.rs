@@ -36,6 +36,7 @@
 //! * Every Java call is made on the dedicated `ferrite-plugin-host` thread with a timeout; a
 //!   hung plugin call becomes [`HostError::Timeout`] instead of blocking the server forever.
 
+mod block_registry;
 mod config;
 mod error;
 mod host;

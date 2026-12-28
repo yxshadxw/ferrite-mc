@@ -1,7 +1,7 @@
 package dev.ferrite.api.server;
 
 import dev.ferrite.api.FerriteRuntime;
-import dev.ferrite.api.block.FerriteBlockState;
+import dev.ferrite.api.block.FerriteBlockData;
 import dev.ferrite.api.boss.FerriteBossBar;
 import dev.ferrite.api.boss.FerriteKeyedBossBar;
 import dev.ferrite.api.inventory.FerriteCustomInventory;
@@ -242,37 +242,17 @@ public class FerriteServer extends UnsupportedServerBase {
         if (!material.isBlock()) {
             throw new IllegalArgumentException("Material " + material + " is not a block");
         }
-        String key = material.getKey().asString();
-        return (BlockData) Proxy.newProxyInstance(
-                BlockData.class.getClassLoader(),
-                new Class<?>[] {BlockData.class},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "getMaterial" -> material;
-                    case "getAsString" -> key;
-                    case "matches" -> args != null
-                            && args.length == 1
-                            && args[0] instanceof BlockData other
-                            && other.getMaterial() == material;
-                    case "clone" -> proxy;
-                    case "createBlockState" -> new FerriteBlockState(material, (BlockData) proxy);
-                    case "equals" -> args != null
-                            && args.length == 1
-                            && args[0] instanceof BlockData other
-                            && other.getMaterial() == material
-                            && key.equals(other.getAsString());
-                    case "hashCode" -> material.hashCode();
-                    case "toString" -> "FerriteBlockData{" + key + "}";
-                    // Only material/asString/equality are modelled; block state properties are not.
-                    default -> throw new UnsupportedOperationException(
-                            "Ferrite BlockData does not support " + method.getName());
-                });
+        return FerriteBlockData.of(material);
     }
 
     @Override
     public World getWorld(Key key) {
-        String value = key.value();
-        int colon = value.indexOf(':');
-        return runtime.world(colon >= 0 ? value.substring(colon + 1) : value);
+        for (World world : runtime.worlds()) {
+            if (world.getKey().asString().equals(key.asString())) {
+                return world;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -987,20 +967,13 @@ public class FerriteServer extends UnsupportedServerBase {
         if (data == null || data.isBlank()) {
             throw new IllegalArgumentException("BlockData string cannot be null or blank");
         }
-        String trimmed = data.trim();
-        int bracket = trimmed.indexOf('[');
-        String matPart = bracket >= 0 ? trimmed.substring(0, bracket).trim() : trimmed;
-        Material material = Material.matchMaterial(matPart);
-        if (material == null || !material.isBlock()) {
-            throw new IllegalArgumentException("Unknown block material in '" + data + "'");
-        }
-        return createBlockData(material);
+        return FerriteBlockData.parse(null, data);
     }
 
     @Override
     public BlockData createBlockData(Material material, String data) throws IllegalArgumentException {
         Objects.requireNonNull(material, "material");
-        return createBlockData(material);
+        return data == null ? createBlockData(material) : FerriteBlockData.parse(material, data);
     }
 
     @Override

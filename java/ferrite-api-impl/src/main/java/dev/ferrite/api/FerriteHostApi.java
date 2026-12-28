@@ -3,7 +3,9 @@ package dev.ferrite.api;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.ferrite.api.block.BlockStates;
 import dev.ferrite.api.entity.FerritePlayer;
+import dev.ferrite.api.event.FerriteEvents;
 import dev.ferrite.api.inventory.FerriteHostInventoryBridge;
 import dev.ferrite.api.internal.FerriteMainThread;
 import dev.ferrite.api.plugin.FerriteMessenger;
@@ -66,8 +68,6 @@ import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Player;
 import org.bukkit.event.Event;
 import org.bukkit.event.block.Action;
-import org.bukkit.event.block.BlockBreakEvent;
-import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerCommandPreprocessEvent;
@@ -89,6 +89,10 @@ public final class FerriteHostApi implements HostApi {
     private NmsHost nmsHost;
     private NmsHandleProvider nmsProvider;
     private boolean tickPumpScheduled;
+    private boolean packWorldsKnown;
+    /** Plugins see the classes of the others through this. */
+    private final java.util.Collection<FerritePluginClassLoader> classLoaders =
+            new java.util.concurrent.CopyOnWriteArraySet<>();
 
     @Override
     public void onHostStarted(HostContext context) {
@@ -97,16 +101,26 @@ public final class FerriteHostApi implements HostApi {
             return;
         }
         this.context = context;
-        FerriteRuntime created = FerriteRuntime.builder()
+        // Without a server behind it, as in tests, there is one world in memory.
+        boolean hosted = BlockStates.known();
+        List<WorldSpec> worlds = hosted
+                ? List.of(
+                        hosted("minecraft:overworld", 1, World.Environment.NORMAL, -64, 384),
+                        hosted("minecraft:the_nether", 2, World.Environment.NETHER, 0, 256),
+                        hosted("minecraft:the_end", 3, World.Environment.THE_END, 0, 256))
+                : List.of(WorldSpec.of("world", World.Environment.NORMAL));
+        FerriteRuntime.Builder builder = FerriteRuntime.builder()
                 .serverName(context.server().name())
                 .version(context.server().version())
                 .minecraftVersion(context.apiVersion())
                 .maxPlayers(context.server().maxPlayers())
-                .mainThread(new HostMainThread())
-                .world(WorldSpec.of("world", World.Environment.NORMAL))
-                .build();
+                .mainThread(new HostMainThread());
+        worlds.forEach(builder::world);
+        FerriteRuntime created = builder.build();
         FerriteApi.install(created);
-        created.world("world").blockStore().setType(0, 65, 0, Material.STONE);
+        if (!hosted) {
+            created.world("world").blockStore().setType(0, 65, 0, Material.STONE);
+        }
         created.messenger().setBridge(new HostMessengerBridge());
         this.runtime = created;
         try {
@@ -120,11 +134,47 @@ public final class FerriteHostApi implements HostApi {
         }
     }
 
+    private static WorldSpec hosted(
+            String key, long id, World.Environment environment, int minY, int height) {
+        String name = switch (key) {
+            case "minecraft:overworld" -> "world";
+            case "minecraft:the_nether" -> "world_nether";
+            case "minecraft:the_end" -> "world_the_end";
+            default -> "world_" + key.replace(':', '_').replace('/', '_');
+        };
+        return WorldSpec.hosted(name, new UUID(0, id), key, environment, minY, height);
+    }
+
+    /** Adds the worlds of data packs, which the server only knows once it has read the packs. */
+    private void addPackWorlds(FerriteRuntime activeRuntime) {
+        if (packWorldsKnown || !BlockStates.known()) {
+            return;
+        }
+        JsonObject answer = JsonParser.parseString(Bootstrap.hostCall("world.list", "{}")).getAsJsonObject();
+        if (!answer.has("result") || !answer.get("result").isJsonArray()) {
+            return;
+        }
+        packWorldsKnown = true;
+        for (var element : answer.getAsJsonArray("result")) {
+            JsonObject world = element.getAsJsonObject();
+            UUID id = UUID.fromString(world.get("id").getAsString());
+            if (activeRuntime.world(id) == null) {
+                activeRuntime.addWorld(hosted(
+                        world.get("key").getAsString(),
+                        id.getLeastSignificantBits(),
+                        World.Environment.valueOf(world.get("kind").getAsString()),
+                        world.get("min_y").getAsInt(),
+                        world.get("height").getAsInt()));
+            }
+        }
+    }
+
     @Override
     public LoadedHostPlugin loadPlugin(HostContext context, PluginSpec spec) throws Exception {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(spec, "spec");
         FerriteRuntime activeRuntime = requireRuntime();
+        addPackWorlds(activeRuntime);
         FerritePluginPreparation preparation = FerritePluginPreparation.read(
                 spec.jar(),
                 spec.dataFolder(),
@@ -133,7 +183,8 @@ public final class FerriteHostApi implements HostApi {
         FerritePluginClassLoader classLoader = new FerritePluginClassLoader(
                 new URL[] {spec.jar().toUri().toURL()},
                 preparation.libraries(FerriteHostApi.class.getClassLoader()),
-                description);
+                description,
+                classLoaders);
         classLoader.initializeWith(created -> activeRuntime.initializePlugin(
                 created,
                 description,
@@ -178,6 +229,10 @@ public final class FerriteHostApi implements HostApi {
     @Override
     public EventResult fireEvent(String name, Map<String, Object> payload) {
         FerriteRuntime activeRuntime = requireRuntime();
+        EventResult answer = FerriteEvents.fire(activeRuntime, name, payload);
+        if (answer != null) {
+            return answer;
+        }
         return switch (name) {
             case "player_join" -> {
                 UUID uuid = UUID.fromString(String.valueOf(payload.get("player_uuid")));
@@ -204,20 +259,6 @@ public final class FerriteHostApi implements HostApi {
                 UUID uuid = UUID.fromString(String.valueOf(payload.get("player_uuid")));
                 activeRuntime.playerQuit(uuid);
                 yield EventResult.pass();
-            }
-            case "block_break" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                syncBlockMaterial(world, x, y, z, payload.get("material"));
-                BlockBreakEvent event = new BlockBreakEvent(world.getBlockAt(x, y, z), player);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
             }
             case "player_interact" -> {
                 FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
@@ -275,31 +316,6 @@ public final class FerriteHostApi implements HostApi {
                 }
                 String message = String.valueOf(payload.get("message"));
                 PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, message);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "block_place" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                syncBlockMaterial(world, x, y, z, payload.get("placed"));
-                org.bukkit.block.Block placedBlock = world.getBlockAt(x, y, z);
-                BlockFace face = blockFace(intValue(payload.get("face")));
-                org.bukkit.block.Block against = placedBlock.getRelative(face.getOppositeFace());
-                org.bukkit.block.BlockState replacedState = safeBlockState(placedBlock);
-                BlockPlaceEvent event = new BlockPlaceEvent(
-                        placedBlock,
-                        replacedState,
-                        against,
-                        player.getInventory().getItemInMainHand(),
-                        player,
-                        true,
-                        EquipmentSlot.HAND);
                 event.callEvent();
                 yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
             }
@@ -890,7 +906,7 @@ public final class FerriteHostApi implements HostApi {
             return;
         }
         Material material = Material.matchMaterial(String.valueOf(rawMaterial));
-        if (material != null) {
+        if (material != null && !world.hosted()) {
             world.blockStore().setType(x, y, z, material);
         }
     }

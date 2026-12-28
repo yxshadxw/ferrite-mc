@@ -952,10 +952,26 @@ impl NativeState {
                     .map_err(RpcError::from)?;
                 Ok(json!({"sent": true}))
             }
-            _ => Err(RpcError::new(
-                "unknown_op",
-                format!("unknown host op '{op}'"),
-            )),
+            "registry.blocks" => Ok(crate::block_registry::blocks_json()),
+            "registry.block_state" => {
+                let state = request.get("state").and_then(Value::as_u64);
+                state
+                    .and_then(|state| u32::try_from(state).ok())
+                    .and_then(crate::block_registry::state_json)
+                    .ok_or_else(|| RpcError::invalid("no such block state"))
+            }
+            _ => {
+                let provider = self.provider().ok();
+                let answer = provider.map(|provider| provider.call(op, request));
+                match answer {
+                    Some(Ok(value)) => Ok(value),
+                    Some(Err(error)) if error.code != "unsupported" => Err(error.into()),
+                    _ => Err(RpcError::new(
+                        "unknown_op",
+                        format!("unknown host op '{op}'"),
+                    )),
+                }
+            }
         }
     }
 }
@@ -1492,7 +1508,7 @@ pub(crate) fn call(op: &str, request: &Value) -> Result<Value, RpcError> {
 }
 
 /// Native method table for `dev.ferrite.host.HostBridge`.
-pub(crate) fn native_methods() -> [NativeMethod; 4] {
+pub(crate) fn native_methods() -> [NativeMethod; 5] {
     [
         NativeMethod::new(
             "call",
@@ -1506,13 +1522,18 @@ pub(crate) fn native_methods() -> [NativeMethod; 4] {
         ),
         NativeMethod::new(
             "blockGetFast",
-            "(Ljava/lang/String;III)I",
+            "(Ljava/lang/String;IIIZ)I",
             hostbridge_block_get_fast as *const () as *mut c_void,
         ),
         NativeMethod::new(
             "blockSetFast",
-            "(Ljava/lang/String;IIII)J",
+            "(Ljava/lang/String;IIIIZ)J",
             hostbridge_block_set_fast as *const () as *mut c_void,
+        ),
+        NativeMethod::new(
+            "chunkStatesFast",
+            "(Ljava/lang/String;IIZ)[I",
+            hostbridge_chunk_states_fast as *const () as *mut c_void,
         ),
     ]
 }
@@ -1525,6 +1546,7 @@ extern "system" fn hostbridge_block_get_fast(
     x: jni::sys::jint,
     y: jni::sys::jint,
     z: jni::sys::jint,
+    load: jni::sys::jboolean,
 ) -> jni::sys::jint {
     std::panic::catch_unwind(|| {
         // SAFETY: the JVM passes a valid environment for the duration of the native call.
@@ -1543,9 +1565,8 @@ extern "system" fn hostbridge_block_get_fast(
         let Ok(provider) = state.provider() else {
             return -1;
         };
-        let req = BlockGetRequest { world, x, y, z };
-        match provider.block_get(&req) {
-            Ok(snap) => snap.state_id as jni::sys::jint,
+        match provider.block_state(&world, [x, y, z], load != 0) {
+            Ok(state) => state as jni::sys::jint,
             Err(_) => -1,
         }
     })
@@ -1561,6 +1582,7 @@ extern "system" fn hostbridge_block_set_fast(
     y: jni::sys::jint,
     z: jni::sys::jint,
     state_id: jni::sys::jint,
+    updates: jni::sys::jboolean,
 ) -> jni::sys::jlong {
     std::panic::catch_unwind(|| {
         if state_id < 0 {
@@ -1589,6 +1611,7 @@ extern "system" fn hostbridge_block_set_fast(
             z,
             state_id: state_id as u32,
             expected_state_id: None,
+            no_updates: updates == 0,
         };
         match provider.block_set_async(&req) {
             Ok(accepted) => accepted.request_id as jni::sys::jlong,
@@ -1596,6 +1619,34 @@ extern "system" fn hostbridge_block_set_fast(
         }
     })
     .unwrap_or(-1)
+}
+
+/// The states of a whole chunk, from the bottom up, then by z and x; `null` when it is not loaded.
+extern "system" fn hostbridge_chunk_states_fast(
+    env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+    world: jni::sys::jstring,
+    x: jni::sys::jint,
+    z: jni::sys::jint,
+    load: jni::sys::jboolean,
+) -> jni::sys::jintArray {
+    std::panic::catch_unwind(|| {
+        // SAFETY: the JVM passes a valid environment for the duration of the native call.
+        let mut env = unsafe { JNIEnv::from_raw(env) }.ok()?;
+        let world = read_jstring(&mut env, world).ok()?;
+        let state = current().filter(|state| !state.stopped.load(Ordering::SeqCst))?;
+        let states = state
+            .provider()
+            .ok()?
+            .chunk_states(&world, [x, z], load != 0);
+        let states: Vec<i32> = states.ok()?.into_iter().map(|state| state as i32).collect();
+        let array = env.new_int_array(i32::try_from(states.len()).ok()?).ok()?;
+        env.set_int_array_region(&array, 0, &states).ok()?;
+        Some(array.into_raw())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, value: jni::sys::jstring) -> jni::errors::Result<String> {

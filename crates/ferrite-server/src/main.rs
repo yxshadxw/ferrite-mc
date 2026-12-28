@@ -1484,6 +1484,7 @@ async fn run_server(
             let provider =
                 std::sync::Arc::new(plugin_host::WorldStateProvider::new(host_dimensions));
             provider.set_command_sender(plugin_cmd_tx);
+            provider.expect_world(settings.seed, spawn);
             settings.state_provider = Some(std::sync::Arc::clone(&provider));
             if let Err(error) = host.install_state_provider(provider) {
                 tracing::warn!(%error, "installing the plugin state provider failed");
@@ -1558,6 +1559,12 @@ async fn run_server(
         }
     }
     let world = game::World::start_configured(Some(source), spawn, settings);
+    if let Some(host) = running_host.host()
+        && host.has_event_listener("server_loaded")
+        && let Err(error) = host.fire_event("server_loaded", &serde_json::json!({}))
+    {
+        tracing::warn!(%error, "telling plugins that the server is ready failed");
+    }
     let mut server = tokio::spawn(ferrite_net::serve(
         listener,
         ferrite_net::ServerConfig {

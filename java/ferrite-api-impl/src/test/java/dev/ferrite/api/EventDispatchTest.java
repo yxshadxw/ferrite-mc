@@ -96,11 +96,38 @@ class EventDispatchTest {
             };
             server.onMain(() -> plugin.getServer().getPluginManager().registerEvents(listener, plugin));
 
-            IllegalStateException exception = assertThrows(IllegalStateException.class,
-                    () -> server.onMain(() -> new PlayerJoinEvent(player, "joined").callEvent()));
-            assertTrue(exception.getMessage().contains("PlayerJoinEvent"), exception.getMessage());
-            assertTrue(exception.getMessage().contains("ExplodingPlugin"));
-            assertEquals("listener exploded", exception.getCause().getMessage());
+            List<String> later = new ArrayList<>();
+            server.onMain(() -> plugin.getServer().getPluginManager().registerEvent(
+                    PlayerJoinEvent.class,
+                    new Listener() {},
+                    EventPriority.MONITOR,
+                    (ignored, event) -> later.add(event.getEventName()),
+                    plugin));
+
+            List<String> logged = new ArrayList<>();
+            java.util.logging.Handler handler = new java.util.logging.Handler() {
+                @Override
+                public void publish(java.util.logging.LogRecord entry) {
+                    logged.add(entry.getMessage() + ": " + entry.getThrown().getMessage());
+                }
+
+                @Override
+                public void flush() {}
+
+                @Override
+                public void close() {}
+            };
+            server.runtime().logger().addHandler(handler);
+            try {
+                server.onMain(() -> new PlayerJoinEvent(player, "joined").callEvent());
+            } finally {
+                server.runtime().logger().removeHandler(handler);
+            }
+            assertEquals(1, logged.size(), logged.toString());
+            assertTrue(logged.get(0).contains("PlayerJoinEvent"), logged.get(0));
+            assertTrue(logged.get(0).contains("ExplodingPlugin"), logged.get(0));
+            assertTrue(logged.get(0).contains("listener exploded"), logged.get(0));
+            assertEquals(List.of("PlayerJoinEvent"), later, "the other listeners still run");
         }
     }
 

@@ -174,8 +174,7 @@ def test(binary, jars, slug, needs, commands, logs):
         for name in ("JAVA_HOME",):
             if name in os.environ:
                 command += ["--setenv", name, os.environ[name]]
-        command += ["--setenv", "FERRITE_VANILLA_DATA", str(vanilla)]
-        command += ["--setenv", "JAVA_TOOL_OPTIONS", f"-Dferrite.vanilla.generated={vanilla}"]
+        command += ["--setenv", "FERRITE_VANILLA_ROOT", str(vanilla)]
         command += [sys.executable, "-I", str(HERE / "run.py"), "--inside", "/tmp/ferrite-server"]
         command += [json.dumps(commands)]
         done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

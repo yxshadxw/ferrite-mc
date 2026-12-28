@@ -1,0 +1,76 @@
+package dev.ferrite.fixtures.world;
+
+import java.util.Map;
+import java.util.Objects;
+import java.util.TreeMap;
+import org.bukkit.Bukkit;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.plugin.java.JavaPlugin;
+
+/**
+ * Checks from inside a running server. {@code check NAME} runs one and says
+ * {@code check NAME: ok}, or what went wrong.
+ */
+public final class WorldPlugin extends JavaPlugin {
+
+    /** A check; it may leave work to later ticks and hand over what to do then. */
+    interface Check {
+        void run() throws Exception;
+    }
+
+    private final Map<String, Check> checks = new TreeMap<>();
+    private String running;
+    private boolean waiting;
+
+    @Override
+    public void onEnable() {
+        new BlockChecks(this).register();
+    }
+
+    void check(String name, Check check) {
+        this.checks.put(name, check);
+    }
+
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] arguments) {
+        this.running = arguments[0];
+        this.waiting = false;
+        step(this.checks.get(this.running));
+        return true;
+    }
+
+    /** Goes on with the running check after some ticks. */
+    void later(int ticks, Check next) {
+        this.waiting = true;
+        Bukkit.getScheduler().runTaskLater(this, () -> {
+            this.waiting = false;
+            step(next);
+        }, ticks);
+    }
+
+    private void step(Check check) {
+        try {
+            Objects.requireNonNull(check, "no such check").run();
+            if (!this.waiting) {
+                getLogger().info("check " + this.running + ": ok");
+            }
+        } catch (Throwable error) {
+            this.waiting = false;
+            getLogger().log(java.util.logging.Level.SEVERE, "check " + this.running, error);
+            getLogger().info("check " + this.running + ": " + error);
+        }
+    }
+
+    static void same(Object expected, Object actual) {
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError("expected " + expected + " but got " + actual);
+        }
+    }
+
+    static void yes(boolean condition, String what) {
+        if (!condition) {
+            throw new AssertionError(what);
+        }
+    }
+}

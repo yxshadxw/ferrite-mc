@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use crate::config::PluginHostConfig;
 use crate::error::{HostError, Result};
 
-/// Event names supported by the host contract.
-pub const EVENTS: [&str; 39] = [
+/// Event names supported by the host contract. `HostEvents.java` is the same list.
+pub const EVENTS: [&str; 40] = [
     "player_join",
     "player_quit",
     "block_break",
@@ -57,6 +57,7 @@ pub const EVENTS: [&str; 39] = [
     "block_redstone",
     "player_bed_enter",
     "player_bed_leave",
+    "server_loaded",
 ];
 
 /// Whether `name` is one of the v1 events.
@@ -74,6 +75,14 @@ pub fn event_bit(name: &str) -> Option<(usize, u64)> {
 
 fn listener_bit(index: usize) -> (usize, u64) {
     (index / 64, 1u64 << (index % 64))
+}
+
+#[test]
+fn java_has_the_same_events() {
+    let java =
+        include_str!("../../../java/ferrite-host/src/main/java/dev/ferrite/host/HostEvents.java");
+    let names: Vec<&str> = java.split('"').skip(1).step_by(2).collect();
+    assert_eq!(names, EVENTS);
 }
 
 #[test]
@@ -247,7 +256,11 @@ pub(crate) fn config_json(config: &PluginHostConfig) -> Value {
 }
 
 /// The `Bootstrap.loadPlugin` metadata JSON for one plugin.
-pub(crate) fn plugin_json(plugin: &LoadedPlugin, data_folder: &Path) -> Result<String> {
+pub(crate) fn plugin_json(
+    plugin: &LoadedPlugin,
+    data_folder: &Path,
+    enable: bool,
+) -> Result<String> {
     let meta = &plugin.meta;
     let mut commands = Map::new();
     for (name, command) in &meta.commands {
@@ -273,6 +286,7 @@ pub(crate) fn plugin_json(plugin: &LoadedPlugin, data_folder: &Path) -> Result<S
         );
     }
     let value = json!({
+        "enable": enable,
         "name": meta.name.as_str(),
         "version": meta.version.as_str(),
         "main": meta.main.as_str(),

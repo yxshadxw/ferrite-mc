@@ -103,7 +103,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     public FerriteWorld(FerriteRuntime runtime, WorldSpec spec) {
         this.runtime = runtime;
         this.spec = spec;
-        this.blocks = new InMemoryBlockStore(spec.defaultBlock());
+        this.blocks = spec.hosted()
+                ? new HostBlockStore(hostWorldKey(), getMinHeight(), getMaxHeight())
+                : new InMemoryBlockStore(spec.defaultBlock());
         this.worldBorder = new FerriteWorldBorder(this);
         this.spawnX = spec.spawnX();
         this.spawnY = spec.spawnY();
@@ -121,12 +123,46 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.MISC, 0);
     }
 
-    /** The block backend; the host replaces it with an adapter over its region ops. */
+    /** What the server says about the world now; {@code null} for a world without a server. */
+    private JsonObject hostState() {
+        if (!spec.hosted()) {
+            return null;
+        }
+        JsonObject answer = JsonParser.parseString(
+                        Bootstrap.hostCall("world.state", "{\"world\":\"" + hostWorldKey() + "\"}"))
+                .getAsJsonObject();
+        return answer.has("ok") && answer.get("ok").getAsBoolean() ? answer.getAsJsonObject("result") : null;
+    }
+
+    /** Light at a block: {@code sky} or {@code block}; -1 without a server. */
+    public int light(String kind, int x, int y, int z) {
+        if (!spec.hosted()) {
+            return -1;
+        }
+        JsonObject answer = JsonParser.parseString(Bootstrap.hostCall(
+                        "block.light",
+                        "{\"world\":\"" + hostWorldKey() + "\",\"x\":" + x + ",\"y\":" + y + ",\"z\":" + z + "}"))
+                .getAsJsonObject();
+        return answer.has("result") && answer.get("result").isJsonObject()
+                ? answer.getAsJsonObject("result").get(kind).getAsInt()
+                : 0;
+    }
+
+    /** Whether the server has this world, rather than a test. */
+    public boolean hosted() {
+        return spec.hosted();
+    }
+
+    /** The blocks of the world: the server's, or in memory for a world without one. */
     public BlockStore blockStore() {
         return blocks;
     }
 
     long worldSeed() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("seed").getAsLong();
+        }
         return spec.uniqueId().getMostSignificantBits() ^ spec.uniqueId().getLeastSignificantBits();
     }
 
@@ -194,6 +230,17 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public Location getSpawnLocation() {
+        JsonObject state = hostState();
+        if (state != null) {
+            var at = state.getAsJsonArray("spawn");
+            return new Location(
+                    this,
+                    at.get(0).getAsInt(),
+                    at.get(1).getAsInt(),
+                    at.get(2).getAsInt(),
+                    state.get("spawn_yaw").getAsFloat(),
+                    state.get("spawn_pitch").getAsFloat());
+        }
         return new Location(this, spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
     }
 
@@ -227,11 +274,17 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public int getMinHeight() {
+        if (spec.hosted()) {
+            return spec.host().minY();
+        }
         return spec.environment() == World.Environment.NORMAL ? -64 : 0;
     }
 
     @Override
     public int getMaxHeight() {
+        if (spec.hosted()) {
+            return spec.host().minY() + spec.host().height();
+        }
         return spec.environment() == World.Environment.NORMAL ? 320 : 256;
     }
 
@@ -440,8 +493,12 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             return true;
         }
         if (Boolean.FALSE.equals(hostLoaded)) {
-            // Loading a host-resident chunk is an owner-region op the facade cannot issue.
-            throw Unsupported.exception("World#loadChunk");
+            ChunkStatus status = generate ? null : queryHostChunkStatus(x, z);
+            if (status != null && !status.generated()) {
+                return false;
+            }
+            // Reading a block loads its chunk, and generates it when there is none.
+            return Bootstrap.worldBlockGetFast(hostWorldKey(), x << 4, getMinHeight(), z << 4, true) >= 0;
         }
         long key = Chunk.getChunkKey(x, z);
         if (!generate && !generatedChunks.contains(key) && !loadedChunks.contains(key)) {
@@ -486,7 +543,8 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     public boolean unloadChunk(int x, int z, boolean save) {
         runtime.requirePrimaryThread("World#unloadChunk");
         if (queryHostChunkLoaded(x, z) != null) {
-            throw Unsupported.exception("World#unloadChunk (host-owned chunk lifetime)");
+            // The server unloads chunks by itself as soon as nobody needs them.
+            return false;
         }
         return loadedChunks.remove(Chunk.getChunkKey(x, z));
     }
@@ -687,6 +745,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     }
 
     private String hostWorldKey() {
+        if (spec.hosted()) {
+            return spec.host().key();
+        }
         return switch (spec.environment()) {
             case NETHER -> "minecraft:the_nether";
             case THE_END -> "minecraft:the_end";
@@ -982,17 +1043,22 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public long getTime() {
-        return time;
+        return Math.floorMod(getFullTime(), 24000L);
     }
 
     @Override
     public void setTime(long time) {
-        this.time = time;
-        forwardTimeToHost(time);
+        // Goes on to the next time the clock shows this, as on the vanilla server.
+        long now = getFullTime();
+        setFullTime(now + Math.floorMod(time - now, 24000L));
     }
 
     @Override
     public long getFullTime() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("time").getAsLong();
+        }
         return time;
     }
 
@@ -1004,12 +1070,16 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public boolean hasStorm() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("storm").getAsBoolean();
+        }
         return storm;
     }
 
     @Override
     public void setStorm(boolean storm) {
-        if (this.storm != storm && runtime.isPrimaryThread()) {
+        if (hasStorm() != storm && runtime.isPrimaryThread()) {
             org.bukkit.event.weather.WeatherChangeEvent event =
                     new org.bukkit.event.weather.WeatherChangeEvent(this, storm);
             runtime.plugins().callEvent(event);
@@ -1018,18 +1088,22 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             }
         }
         this.storm = storm;
-        forwardWeatherToHost(this.storm, this.thundering, this.weatherDuration);
+        forwardWeatherToHost(storm, storm && isThundering(), this.weatherDuration);
     }
 
     @Override
     public boolean isThundering() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("thunder").getAsBoolean();
+        }
         return thundering;
     }
 
     @Override
     public void setThundering(boolean thundering) {
         this.thundering = thundering;
-        forwardWeatherToHost(this.storm, this.thundering, this.weatherDuration);
+        forwardWeatherToHost(hasStorm(), thundering, this.weatherDuration);
     }
 
     @Override
@@ -1429,7 +1503,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private void forwardSpawnEntityToHost(String kind, double x, double y, double z, UUID uuid) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("kind", kind);
             req.put("x", x);
             req.put("y", y);
@@ -1445,7 +1519,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             String item, int amount, double x, double y, double z, boolean natural, UUID uuid) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("item", item);
             req.put("amount", amount);
             req.put("x", x);
@@ -1462,7 +1536,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private void forwardLightningToHost(double x, double y, double z) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("x", x);
             req.put("y", y);
             req.put("z", z);
@@ -1476,7 +1550,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             double x, double y, double z, float power, boolean fire, boolean breaks) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("x", x);
             req.put("y", y);
             req.put("z", z);
@@ -1492,7 +1566,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private void forwardTimeToHost(long ticks) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("time", ticks);
             Bootstrap.worldTimeSet(new com.google.gson.Gson().toJson(req));
         } catch (Throwable ignored) {
@@ -1503,7 +1577,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private void forwardWeatherToHost(boolean hasStorm, boolean isThunder, int duration) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("storm", hasStorm);
             req.put("thunder", isThunder);
             req.put("duration", Math.max(1, duration));
@@ -1603,6 +1677,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public NamespacedKey getKey() {
+        if (spec.hosted()) {
+            return NamespacedKey.fromString(hostWorldKey());
+        }
         String path = spec.name().toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9/._-]", "_");
         return NamespacedKey.minecraft(path);
     }
@@ -1709,7 +1786,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public boolean isClearWeather() {
-        return !storm && !thundering;
+        return !hasStorm() && !isThundering();
     }
 
     @Override

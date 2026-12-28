@@ -104,7 +104,7 @@ public final class FerritePluginLoader implements PluginLoader {
     }
 
     /** Resolve the event class's Bukkit handler list. */
-    static HandlerList handlerList(Class<? extends Event> eventClass) {
+    public static HandlerList handlerList(Class<? extends Event> eventClass) {
         try {
             Method getHandlerList = eventClass.getMethod("getHandlerList");
             if (!Modifier.isStatic(getHandlerList.getModifiers())) {

@@ -3,11 +3,17 @@ package dev.ferrite.api;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mojang.brigadier.StringReader;
+import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import dev.ferrite.api.entity.FerritePlayer;
 import dev.ferrite.api.test.TestPlugin;
 import dev.ferrite.api.test.TestServer;
+import io.papermc.paper.command.brigadier.CommandSourceStack;
+import io.papermc.paper.command.brigadier.argument.ArgumentTypes;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.UUID;
 import org.bukkit.GameMode;
@@ -32,6 +38,36 @@ class CommandTest {
                 description: test permission
                 default: op
             """;
+
+    /** A plugin's command must not let anybody look all players up with {@code @a}. */
+    @Test
+    void onlyThoseAllowedToMayUseSelectors() throws Exception {
+        try (TestServer server = new TestServer()) {
+            FerritePlayer player = server.onMain(() -> server.runtime().createPlayer(
+                    "Asker", UUID.randomUUID(), false, GameMode.SURVIVAL,
+                    server.runtime().world("world"), 0.5, 65, 0.5));
+            server.onMain(() -> server.runtime().playerJoined(player));
+            CommandSourceStack source = (CommandSourceStack) Proxy.newProxyInstance(
+                    CommandSourceStack.class.getClassLoader(),
+                    new Class<?>[] {CommandSourceStack.class},
+                    (proxy, method, arguments) -> switch (method.getName()) {
+                        case "getSender" -> player;
+                        case "getLocation" -> player.getLocation();
+                        default -> null;
+                    });
+            server.onMain(() -> {
+                assertEquals(List.of(player),
+                        ArgumentTypes.players().parse(new StringReader("Asker")).resolve(source));
+                var all = ArgumentTypes.players().parse(new StringReader("@a"));
+                CommandSyntaxException refused =
+                        assertThrows(CommandSyntaxException.class, () -> all.resolve(source));
+                assertEquals("Selector not allowed", refused.getRawMessage().getString());
+                player.setOp(true);
+                assertEquals(List.of(player), all.resolve(source));
+                return null;
+            });
+        }
+    }
 
     @Test
     void consoleAndPlayerDispatchFollowBukkitPermissions() throws Exception {

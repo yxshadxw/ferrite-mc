@@ -67,6 +67,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         this.state = state;
         this.inventory = new FerritePlayerInventory(this);
         state.setInventory(inventory);
+        this.perm = new FerritePermissible(runtime, this);
     }
 
     public PlayerState state() {
@@ -311,107 +312,66 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         return "en_us";
     }
 
-    private final java.util.List<org.bukkit.permissions.PermissionAttachment> permissionAttachments =
-            new java.util.concurrent.CopyOnWriteArrayList<>();
-    private final java.util.Map<String, org.bukkit.permissions.PermissionAttachmentInfo>
-            effectivePermissions = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Stops following the permissions of a player who left. */
+    public void forgetPermissions() {
+        perm.clearPermissions();
+    }
 
     @Override
     public boolean isPermissionSet(String permission) {
-        if (permission == null) {
-            return false;
-        }
-        return effectivePermissions.containsKey(permission.toLowerCase(java.util.Locale.ROOT));
+        return permission != null && perm.isPermissionSet(permission);
     }
 
     @Override
     public boolean isPermissionSet(Permission permission) {
-        return permission != null && isPermissionSet(permission.getName());
+        return permission != null && perm.isPermissionSet(permission);
     }
 
     @Override
     public boolean hasPermission(String permission) {
-        if (permission == null) {
-            return false;
-        }
-        var info = effectivePermissions.get(permission.toLowerCase(java.util.Locale.ROOT));
-        if (info != null) {
-            return info.getValue();
-        }
-        return runtime.permissionResolver()
-                .hasPermission(state.name(), state.uniqueId(), state.op(), permission);
+        return permission != null && perm.hasPermission(permission);
     }
 
     @Override
     public boolean hasPermission(Permission permission) {
-        return permission != null && hasPermission(permission.getName());
+        return permission != null && perm.hasPermission(permission);
     }
 
     @Override
     public org.bukkit.permissions.PermissionAttachment addAttachment(Plugin plugin) {
-        Objects.requireNonNull(plugin, "plugin");
-        org.bukkit.permissions.PermissionAttachment attachment =
-                new org.bukkit.permissions.PermissionAttachment(plugin, this);
-        permissionAttachments.add(attachment);
-        recalculatePermissions();
-        return attachment;
+        return perm.addAttachment(plugin);
     }
 
     @Override
     public org.bukkit.permissions.PermissionAttachment addAttachment(
             Plugin plugin, String name, boolean value) {
-        Objects.requireNonNull(name, "name");
-        org.bukkit.permissions.PermissionAttachment attachment = addAttachment(plugin);
-        attachment.setPermission(name, value);
-        return attachment;
+        return perm.addAttachment(plugin, name, value);
     }
 
     @Override
     public org.bukkit.permissions.PermissionAttachment addAttachment(Plugin plugin, int ticks) {
-        org.bukkit.permissions.PermissionAttachment attachment = addAttachment(plugin);
-        if (ticks > 0) {
-            runtime.scheduler().runTaskLater(plugin, () -> removeAttachment(attachment), ticks);
-        }
-        return attachment;
+        return perm.addAttachment(plugin, ticks);
     }
 
     @Override
     public org.bukkit.permissions.PermissionAttachment addAttachment(
             Plugin plugin, String name, boolean value, int ticks) {
-        org.bukkit.permissions.PermissionAttachment attachment = addAttachment(plugin, ticks);
-        attachment.setPermission(name, value);
-        return attachment;
+        return perm.addAttachment(plugin, name, value, ticks);
     }
 
     @Override
     public void removeAttachment(org.bukkit.permissions.PermissionAttachment attachment) {
-        Objects.requireNonNull(attachment, "attachment");
-        if (permissionAttachments.remove(attachment)) {
-            var cb = attachment.getRemovalCallback();
-            if (cb != null) {
-                cb.attachmentRemoved(attachment);
-            }
-            recalculatePermissions();
-        }
+        perm.removeAttachment(attachment);
     }
 
     @Override
     public void recalculatePermissions() {
-        effectivePermissions.clear();
-        for (org.bukkit.permissions.PermissionAttachment attachment : permissionAttachments) {
-            for (var entry : attachment.getPermissions().entrySet()) {
-                String key = entry.getKey().toLowerCase(java.util.Locale.ROOT);
-                effectivePermissions.put(
-                        key,
-                        new org.bukkit.permissions.PermissionAttachmentInfo(
-                                this, entry.getKey(), attachment, entry.getValue()));
-            }
-        }
+        perm.recalculatePermissions();
     }
 
     @Override
     public java.util.Set<org.bukkit.permissions.PermissionAttachmentInfo> getEffectivePermissions() {
-        return new java.util.HashSet<>(effectivePermissions.values());
+        return perm.getEffectivePermissions();
     }
 
     @Override
@@ -421,7 +381,11 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public void setOp(boolean op) {
+        if (op == state.op()) {
+            return;
+        }
         state.setOp(op);
+        perm.recalculatePermissions();
     }
 
     @Override

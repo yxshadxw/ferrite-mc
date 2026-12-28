@@ -2,6 +2,7 @@ package dev.ferrite.api.plugin;
 
 import dev.ferrite.api.FerriteRuntime;
 import dev.ferrite.api.internal.FerriteContext;
+import dev.ferrite.api.event.FerriteEvents;
 import dev.ferrite.api.internal.Unsupported;
 import java.io.File;
 import java.util.ArrayList;
@@ -172,134 +173,13 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
         syncEventMaskToHost();
     }
 
-    /**
-     * Publishes a bitmask of contract events with at least one active Bukkit listener so Rust
-     * short-circuits unheard events before JSON serialization or JNI crossing.
-     */
-    @SuppressWarnings("deprecation")
+    /** Tells the server which events have a listener, so that it sends no others. */
     public void syncEventMaskToHost() {
-        // Bits 0 (player_join), 1 (player_quit), 10 (plugin_message) stay enabled for roster/channels.
-        java.util.BitSet mask = new java.util.BitSet();
-        mask.set(0);
-        mask.set(1);
-        mask.set(10);
-        if (hasListeners(org.bukkit.event.block.BlockBreakEvent.getHandlerList())) {
-            mask.set(2);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockPlaceEvent.getHandlerList())) {
-            mask.set(3);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerInteractEvent.getHandlerList())) {
-            mask.set(4);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerMoveEvent.getHandlerList())) {
-            mask.set(5);
-        }
-        if (hasListeners(org.bukkit.event.player.AsyncPlayerChatEvent.getHandlerList())) {
-            mask.set(6);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerCommandPreprocessEvent.getHandlerList())) {
-            mask.set(7);
-        }
-        if (hasListeners(org.bukkit.event.entity.EntityDamageEvent.getHandlerList())) {
-            mask.set(8);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerRespawnEvent.getHandlerList())) {
-            mask.set(9);
-        }
-        if (hasListeners(org.bukkit.event.inventory.InventoryClickEvent.getHandlerList())) {
-            mask.set(11);
-        }
-        if (hasListeners(org.bukkit.event.inventory.InventoryCloseEvent.getHandlerList())) {
-            mask.set(12);
-        }
-        if (hasListeners(org.bukkit.event.entity.PlayerDeathEvent.getHandlerList())) {
-            mask.set(13);
-        }
-        if (hasListeners(org.bukkit.event.world.ChunkLoadEvent.getHandlerList())) {
-            mask.set(14);
-        }
-        if (hasListeners(org.bukkit.event.world.ChunkUnloadEvent.getHandlerList())) {
-            mask.set(15);
-        }
-        if (hasListeners(org.bukkit.event.world.WorldLoadEvent.getHandlerList())) {
-            mask.set(16);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockExplodeEvent.getHandlerList())) {
-            mask.set(17);
-        }
-        if (hasListeners(org.bukkit.event.weather.WeatherChangeEvent.getHandlerList())) {
-            mask.set(18);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerLevelChangeEvent.getHandlerList())) {
-            mask.set(19);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerExpChangeEvent.getHandlerList())) {
-            mask.set(20);
-        }
-        if (hasListeners(org.bukkit.event.entity.EntityDeathEvent.getHandlerList())) {
-            mask.set(21);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerResourcePackStatusEvent.getHandlerList())) {
-            mask.set(22);
-        }
-        if (hasListeners(org.bukkit.event.inventory.InventoryDragEvent.getHandlerList())) {
-            mask.set(23);
-        }
-        if (hasListeners(org.bukkit.event.entity.CreatureSpawnEvent.getHandlerList())) {
-            mask.set(24);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockSpreadEvent.getHandlerList())) {
-            mask.set(25);
-        }
-        if (hasListeners(org.bukkit.event.entity.EntityChangeBlockEvent.getHandlerList())) {
-            mask.set(26);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerTeleportEvent.getHandlerList())) {
-            mask.set(27);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerDropItemEvent.getHandlerList())) {
-            mask.set(28);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerSwapHandItemsEvent.getHandlerList())) {
-            mask.set(29);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerItemHeldEvent.getHandlerList())) {
-            mask.set(30);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerToggleSneakEvent.getHandlerList())) {
-            mask.set(31);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerToggleSprintEvent.getHandlerList())) {
-            mask.set(32);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerGameModeChangeEvent.getHandlerList())) {
-            mask.set(33);
-        }
-        if (hasListeners(org.bukkit.event.entity.FoodLevelChangeEvent.getHandlerList())) {
-            mask.set(34);
-        }
-        if (hasListeners(org.bukkit.event.block.SignChangeEvent.getHandlerList())) {
-            mask.set(35);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockRedstoneEvent.getHandlerList())) {
-            mask.set(36);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerBedEnterEvent.getHandlerList())) {
-            mask.set(37);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerBedLeaveEvent.getHandlerList())) {
-            mask.set(38);
-        }
         try {
-            dev.ferrite.host.Bootstrap.eventMaskSync(mask.toLongArray());
+            dev.ferrite.host.Bootstrap.eventMaskSync(FerriteEvents.wanted().toLongArray());
         } catch (Throwable ignored) {
-            // Pure-Java unit tests have no native Rust HostBridge attached.
+            // Tests run without a server.
         }
-    }
-
-    private static boolean hasListeners(HandlerList list) {
-        return list != null && list.getRegisteredListeners().length > 0;
     }
 
     @Override
@@ -323,9 +203,10 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
                 Throwable cause = throwable instanceof EventException && throwable.getCause() != null
                         ? throwable.getCause()
                         : throwable;
-                throw new IllegalStateException(
-                        "Could not pass event " + event.getEventName() + " to plugin "
-                                + listener.getPlugin().getName(),
+                runtime.logger().log(
+                        java.util.logging.Level.SEVERE,
+                        "Could not pass event " + event.getEventName() + " to "
+                                + listener.getPlugin().getPluginMeta().getDisplayName(),
                         cause);
             }
         }
@@ -400,6 +281,9 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
             return;
         }
         FerriteContext.withPlugin(javaPlugin.getName(), () -> javaPlugin.setEnabled(true));
+        if (javaPlugin.isEnabled()) {
+            new org.bukkit.event.server.PluginEnableEvent(javaPlugin).callEvent();
+        }
     }
 
     @Override
@@ -409,6 +293,7 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
             return;
         }
         try {
+            new org.bukkit.event.server.PluginDisableEvent(javaPlugin).callEvent();
             FerriteContext.withPlugin(javaPlugin.getName(), () -> javaPlugin.setEnabled(false));
         } finally {
             HandlerList.unregisterAll(javaPlugin);

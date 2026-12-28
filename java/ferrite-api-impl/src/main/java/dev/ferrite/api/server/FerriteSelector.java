@@ -93,6 +93,11 @@ public final class FerriteSelector {
         return selector;
     }
 
+    /** Whether this looks entities up by what they are, rather than naming one. */
+    public boolean searches() {
+        return this.name == null;
+    }
+
     private static List<String> split(String options) {
         List<String> parts = new ArrayList<>();
         boolean quoted = false;

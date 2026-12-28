@@ -16,6 +16,7 @@ public final class WorldSpec {
     private final double spawnZ;
     private final long time;
     private final Material defaultBlock;
+    private final Host host;
 
     private WorldSpec(
             String name,
@@ -25,7 +26,8 @@ public final class WorldSpec {
             double spawnY,
             double spawnZ,
             long time,
-            Material defaultBlock) {
+            Material defaultBlock,
+            Host host) {
         this.name = Objects.requireNonNull(name, "name");
         this.uniqueId = Objects.requireNonNull(uniqueId, "uniqueId");
         this.environment = Objects.requireNonNull(environment, "environment");
@@ -34,6 +36,7 @@ public final class WorldSpec {
         this.spawnZ = spawnZ;
         this.time = time;
         this.defaultBlock = Objects.requireNonNull(defaultBlock, "defaultBlock");
+        this.host = host;
     }
 
     public static WorldSpec of(String name, World.Environment environment) {
@@ -45,19 +48,30 @@ public final class WorldSpec {
                 65.0,
                 0.5,
                 6000L,
-                Material.AIR);
+                Material.AIR,
+                null);
     }
 
+    /** A world of the server: its blocks, clock and weather are the server's. */
+    public static WorldSpec hosted(
+            String name, UUID id, String key, World.Environment environment, int minY, int height) {
+        return new WorldSpec(
+                name, id, environment, 0.5, 65.0, 0.5, 6000L, Material.AIR, new Host(key, minY, height));
+    }
+
+    /** What the server says about a world of its own. */
+    record Host(String key, int minY, int height) {}
+
     public WorldSpec spawn(double x, double y, double z) {
-        return new WorldSpec(name, uniqueId, environment, x, y, z, time, defaultBlock);
+        return new WorldSpec(name, uniqueId, environment, x, y, z, time, defaultBlock, host);
     }
 
     public WorldSpec time(long ticks) {
-        return new WorldSpec(name, uniqueId, environment, spawnX, spawnY, spawnZ, ticks, defaultBlock);
+        return new WorldSpec(name, uniqueId, environment, spawnX, spawnY, spawnZ, ticks, defaultBlock, host);
     }
 
     public WorldSpec defaultBlock(Material material) {
-        return new WorldSpec(name, uniqueId, environment, spawnX, spawnY, spawnZ, time, material);
+        return new WorldSpec(name, uniqueId, environment, spawnX, spawnY, spawnZ, time, material, host);
     }
 
     public String name() {
@@ -90,5 +104,14 @@ public final class WorldSpec {
 
     public Material defaultBlock() {
         return defaultBlock;
+    }
+
+    /** Whether the server has the world, rather than a test. */
+    public boolean hosted() {
+        return host != null;
+    }
+
+    Host host() {
+        return host;
     }
 }

@@ -83,7 +83,8 @@ public final class FerriteRuntime {
     private final FerriteScoreboardManager scoreboardManager;
     private final org.bukkit.plugin.ServicesManager servicesManager;
 
-    private final Map<String, FerriteWorld> worlds = new LinkedHashMap<>();
+    /** In the order plugins see them; replaced as a whole when a world comes. */
+    private volatile Map<String, FerriteWorld> worlds = Map.of();
     private final Map<UUID, FerritePlayer> players = new LinkedHashMap<>();
 
     private boolean closed;
@@ -123,9 +124,15 @@ public final class FerriteRuntime {
             specs.add(WorldSpec.of("world", World.Environment.NORMAL));
         }
         for (WorldSpec spec : specs) {
-            FerriteWorld world = new FerriteWorld(this, spec);
-            this.worlds.put(world.getName().toLowerCase(Locale.ROOT), world);
+            addWorld(spec);
         }
+    }
+
+    /** Makes a world known to plugins. */
+    public void addWorld(WorldSpec spec) {
+        Map<String, FerriteWorld> added = new LinkedHashMap<>(this.worlds);
+        added.put(spec.name().toLowerCase(Locale.ROOT), new FerriteWorld(this, spec));
+        this.worlds = added;
     }
 
     public static Builder builder() {
@@ -285,7 +292,15 @@ public final class FerriteRuntime {
         if (name == null) {
             return null;
         }
-        return worlds.get(name.toLowerCase(Locale.ROOT));
+        FerriteWorld named = worlds.get(name.toLowerCase(Locale.ROOT));
+        if (named == null && (name.indexOf(':') >= 0 || name.length() == 36)) {
+            for (FerriteWorld world : worlds.values()) {
+                if (world.getKey().asString().equals(name) || world.getUID().toString().equals(name)) {
+                    return world;
+                }
+            }
+        }
+        return named;
     }
 
     public FerriteWorld world(UUID uniqueId) {
@@ -376,6 +391,7 @@ public final class FerriteRuntime {
                 player, Component.text(player.getName() + " left the game")));
         player.closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.DISCONNECT);
         players.remove(uniqueId);
+        player.forgetPermissions();
         player.state().setOnline(false);
         player.state().touchLastPlayed();
         return player;

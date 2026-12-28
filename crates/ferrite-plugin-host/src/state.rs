@@ -189,6 +189,9 @@ pub struct BlockSetRequest {
     /// Optional compare-and-set guard against the current state.
     #[serde(default)]
     pub expected_state_id: Option<u32>,
+    /// Leave the neighbours alone, like Bukkit's `applyPhysics = false`.
+    #[serde(default)]
+    pub no_updates: bool,
 }
 
 /// Acceptance result of `world.block_set_async`.
@@ -393,6 +396,27 @@ pub struct EntityDropChanceSetRequest {
 pub trait HostStateProvider: Send + Sync {
     /// Point-in-time block read. Return `chunk_not_loaded`, never invented air.
     fn block_get(&self, request: &BlockGetRequest) -> Result<BlockSnapshot, StateError>;
+
+    /// The state id of a block, without the rest of [`Self::block_get`]. With `load` a chunk that is
+    /// not in memory is read or generated first, which only the plugin host's own thread may wait for.
+    fn block_state(&self, world: &str, [x, y, z]: [i32; 3], load: bool) -> Result<u32, StateError> {
+        let _ = load;
+        let world = world.to_owned();
+        self.block_get(&BlockGetRequest { world, x, y, z })
+            .map(|block| block.state_id)
+    }
+
+    /// The states of a whole chunk, from the bottom up, then by z and x.
+    fn chunk_states(&self, world: &str, at: [i32; 2], load: bool) -> Result<Vec<u32>, StateError> {
+        let _ = (world, at, load);
+        Err(StateError::unsupported("world.chunk_states"))
+    }
+
+    /// Any operation that has no method of its own here.
+    fn call(&self, op: &str, request: &Value) -> Result<Value, StateError> {
+        let _ = request;
+        Err(StateError::unsupported(op))
+    }
 
     /// Validate and enqueue a write. Acceptance is not application.
     fn block_set_async(&self, request: &BlockSetRequest) -> Result<BlockSetAccepted, StateError>;
