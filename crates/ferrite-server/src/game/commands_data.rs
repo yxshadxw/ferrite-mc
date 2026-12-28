@@ -1534,6 +1534,11 @@ mod tests {
         // A bare number is read as an id.
         assert!(run("data modify storage p a set compute default integer 5.5").is_err());
         assert!(run("data modify storage p a set compute default integer minecraft:nope").is_err());
+        // An id nothing has is refused before the command runs, so nothing is stored.
+        assert!(
+            run("execute store result storage p stored int 1 run compute default integer 5")
+                .is_err()
+        );
         // A provider with no value in this context is vanilla's `commands.compute.failed`.
         let error =
             run("data modify storage p a set compute default integer {type:\"minecraft:nope\"}")

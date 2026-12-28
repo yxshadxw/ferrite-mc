@@ -2134,7 +2134,7 @@ impl World {
         let text = capture.take().concat();
         match result {
             Ok(stop) => Ok((stop, text)),
-            Err(error) => Err(strip_formatting(&error).replace('\n', "")),
+            Err(error) => Err(text + &strip_formatting(&error).replace('\n', "")),
         }
     }
     pub async fn create_runtime_world(
@@ -4037,8 +4037,12 @@ async fn run(
                       let home_source = world_source(&dimensions, &runtime_world_catalog, home_world).unwrap_or_else(|| Arc::clone(dimensions.source(home_dimension)));
                       let command_source = commands::Source { permission: *permissions.get(&uuid).unwrap_or(&0), origin, yaw, pitch, uuid: Some(uuid), name, anchor: ferrite_command::EntityAnchor::Feet, dimension: online.get(&uuid).map_or(Dimension::Overworld, |player| player.dimension), world: source.clone(), dimensions: Some(Arc::clone(&dimensions)), admin: admin.clone(), state: command_state.clone(), actions, tree: Some(Arc::clone(&command_tree)), function_depth: 0, silent: false, editor: Some(Arc::new(world_edit::RegionEditor { regions: worlds.handles(), dimensions: Arc::clone(&dimensions), home: (home_dimension, home_world, home_source), tracking: Arc::clone(&tracking), signals: signal_tx.clone(), state: command_state.clone() })) };
                       if entity_index::reads_entity_slots(&command) { let entities = command_state.lock().unwrap_or_else(|e| e.into_inner()).entities.clone(); entity_index::publish_player_slots(&entities, mailboxes.iter().map(|(player, entry)| (*player, &entry.1)), entity_index::PLAYER_SLOT_WAIT); }
+                      // What a command did before it failed still happens, and is told first.
+                      let mut failed_late = None;
                       if let Err(error) = command_tree.execute(command.trim_start_matches('/'), command_source) {
-                          if let Some(plugins) = settings.plugins.clone() {
+                          if !received.is_empty() {
+                              failed_late = Some(error);
+                          } else if let Some(plugins) = settings.plugins.clone() {
                               let line = format!("/{command}");
                               let reply = outbound.clone();
                               tokio::task::spawn_blocking(move || match plugins.run_plugin_command(
@@ -4225,6 +4229,9 @@ async fn run(
                           },
                           other => { runtime.apply(other).await; }
                       }}
+                      if let Some(error) = failed_late {
+                          for content in localize::failure(&error) { emit(outbound, &SystemChat { content, overlay:false }); }
+                      }
                   }},
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientTickEnd | ServerboundPlay::Pong(_)}=>{let _ = (session, uuid);}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::SetGameRule(pkt)}=>{
@@ -4374,7 +4381,8 @@ async fn run(
                       let result = match ran {
                           Ok(v) => Ok(v),
                           Err(error) => {
-                              if let Some(plugins) = settings.plugins.clone() {
+                              // A command that already did something is no plugin's.
+                              if received.is_empty() && let Some(plugins) = settings.plugins.clone() {
                                   let line = command.trim().to_owned();
                                   tokio::task::spawn_blocking(move || match plugins.run_plugin_command(
                                       crate::game::plugin_types::CommandSender::Console,

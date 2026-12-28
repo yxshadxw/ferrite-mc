@@ -759,6 +759,12 @@ impl<S: Clone> CommandDispatcher<S> {
             REPORTED.with(|slot| slot.set(None));
             CAPTURED.with(|slot| slot.set(capture.is_some()));
             let outcome = command(&level.copy_for(source));
+            // An argument only the command itself could check: it never got to run.
+            if let Err(CommandError::Syntax(error)) = &outcome
+                && error.error_context().is_some()
+            {
+                return outcome;
+            }
             let own = Some((outcome.is_ok(), *outcome.as_ref().unwrap_or(&0)));
             let told = REPORTED.with(std::cell::Cell::take).unwrap_or(own);
             if let Some((success, result)) = told {
