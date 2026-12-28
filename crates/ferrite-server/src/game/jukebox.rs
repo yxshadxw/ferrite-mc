@@ -26,8 +26,9 @@ fn song(record: &ItemStack) -> Option<serde_json::Value> {
 
 /// Jukeboxes a command put a disc into or took one from, for the region holding them: the
 /// world, the position and how long the song runs (`None` when it stops).
-static CHANGED: std::sync::Mutex<Vec<(usize, [i32; 3], Option<Started>)>> =
-    std::sync::Mutex::new(Vec::new());
+static CHANGED: std::sync::Mutex<Vec<Change>> = std::sync::Mutex::new(Vec::new());
+
+type Change = (usize, [i32; 3], Option<Started>);
 
 /// The song a command started: its id for the level event, and its length in ticks.
 pub type Started = (i32, u32);

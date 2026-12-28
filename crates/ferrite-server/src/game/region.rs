@@ -28116,7 +28116,7 @@ impl Region {
                     self.tick_bobbers(&blocks, ctx.raining);
                 }
                 if has_lightning || self.entities.len() != pre_redstone_entities {
-                    self.strike_cushions(&ctx);
+                    self.strike_cushions(ctx);
                     ferrite_entity::lightning::tick_lightning(&mut self.entities);
                 }
                 if has_vehicle {
