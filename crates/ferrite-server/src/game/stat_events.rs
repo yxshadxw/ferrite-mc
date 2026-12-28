@@ -8,6 +8,24 @@ impl Counters {
     pub(super) fn used(&mut self, item: &str) {
         self.award("minecraft:used", item, 1);
     }
+    pub(super) fn used_component(&mut self, stack: &ferrite_item::ItemStack, component: u16) {
+        if let Some(name) = stack.name()
+            && stack.effective_component(component).is_some()
+        {
+            self.used(name);
+        }
+    }
+    pub(super) fn team_event(&mut self, prefix: &'static str, name: String) {
+        if let Some(events) = &mut self.changes {
+            events.push(super::automatic_scores::Change::Team(prefix, name));
+        }
+    }
+    pub(super) fn kill_credit(&mut self, kind: &str, name: Option<String>) {
+        self.killed(kind);
+        if let Some(name) = name {
+            self.team_event("teamkill.", name);
+        }
+    }
     pub(super) fn killed(&mut self, kind: &str) {
         self.award("minecraft:killed", kind, 1);
         self.custom(

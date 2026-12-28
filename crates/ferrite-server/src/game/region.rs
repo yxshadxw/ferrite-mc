@@ -242,6 +242,7 @@ fn moving_piston_replay(
 
 pub enum Command {
     AwardStat(&'static str, i32),
+    KillCredit(&'static str, Option<String>),
     /// `Player#breakBlock`: break the block under the player's own rules and answer the
     /// waiting plugin call.
     PluginBreakBlock {
@@ -486,6 +487,7 @@ pub enum Command {
     /// `/damage` with a damage source: like `Damage`, but a fatal hit announces `death_component`
     /// (built from the damage type and the attacker) instead of the cause's own text.
     DamageFrom {
+        attacker: Option<(&'static str, Uuid, String)>,
         kind: DamageKind,
         amount: f32,
         exhaustion: f32,
@@ -1164,6 +1166,11 @@ fn turtle_egg_break_particles(
     broadcast_tracked_chunk(&tracking.lock().unwrap(), world, chunk, &update);
 }
 pub enum Signal {
+    KillCredit {
+        player: Uuid,
+        victim: &'static str,
+        name: Option<String>,
+    },
     ExitAwards {
         origin: [f64; 3],
         world: super::WorldId,
@@ -3852,6 +3859,10 @@ impl Player {
             } else {
                 1
             };
+            self.stats.used_component(
+                self.inventory.selected_item(),
+                ferrite_item::component_ids::TOOL,
+            );
             self.wear_slot_by(selected, cost, false);
         }
         if let Some(source) = &self.source {
@@ -7980,6 +7991,10 @@ impl Player {
                     self.refresh_attributes();
                     continue;
                 }
+                Command::KillCredit(victim, name) => {
+                    self.stats.kill_credit(victim, name);
+                    continue;
+                }
                 Command::AwardStat(key, count) => {
                     self.stats.custom(key, count);
                     continue;
@@ -8402,6 +8417,7 @@ impl Player {
                     continue;
                 }
                 Command::DamageFrom {
+                    attacker,
                     kind,
                     amount,
                     exhaustion,
@@ -8415,7 +8431,22 @@ impl Player {
                     });
                     self.survival.death_message = Some(death_component.0.clone());
                     self.survival.death_component = Some(death_component);
+                    let alive = !self.survival.dead;
                     self.hurt_with_exhaustion(kind, amount, exhaustion);
+                    if alive
+                        && self.survival.dead
+                        && let Some((kind, id, name)) = attacker
+                    {
+                        self.stats.award("minecraft:killed_by", kind, 1);
+                        if kind == "minecraft:player" && id != self.uuid {
+                            self.stats.team_event("killedByTeam.", name);
+                            let _ = self.signals.send(Signal::KillCredit {
+                                player: id,
+                                victim: "minecraft:player",
+                                name: Some(self.name.clone()),
+                            });
+                        }
+                    }
                     if !self.survival.dead {
                         self.survival.death_message = None;
                         self.survival.death_component = None;
@@ -13200,6 +13231,12 @@ impl Region {
             if let Some(killer) = killer {
                 if let Some(p) = self.players.get_mut(&killer) {
                     p.stats.killed(kind.name());
+                } else {
+                    let _ = ctx.signals.send(Signal::KillCredit {
+                        player: killer,
+                        victim: kind.name(),
+                        name: None,
+                    });
                 }
                 super::recipe_unlock::KILLS
                     .lock()
@@ -20293,6 +20330,8 @@ impl Region {
                 attacker_p.survival.fall_distance = 0.0;
             }
             if hit_any && let Some(p) = self.players.get_mut(&uuid) {
+                p.stats
+                    .used_component(&stack, ferrite_item::component_ids::WEAPON);
                 let selected = p.inventory.selected;
                 let cost = if stack
                     .name()
@@ -20966,10 +21005,7 @@ impl Region {
                 .stats
                 .damage("minecraft:damage_dealt_absorbed", absorbed);
             if killed {
-                owner.stats.killed("minecraft:player");
-                if let Some(events) = &mut owner.stats.changes {
-                    events.push(super::automatic_scores::Change::Team("teamkill.", name));
-                }
+                owner.stats.kill_credit("minecraft:player", Some(name));
             }
         }
     }
@@ -36891,6 +36927,42 @@ mod tests {
         source.set_block(1, 70, 1, 0).unwrap();
         region.drop_unsupported_hangings(&ctx);
         assert!(gone(&region));
+    }
+
+    #[test]
+    fn the_last_sword_hit_counts_both_use_and_breakage() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let victim = region.entities.insert(mob::new_mob(
+            mob::MobKind::Chicken,
+            ferrite_math::Vec3::new(1.5, 64., 2.5),
+            &mut region.rng,
+        ));
+        let uuid = Uuid::from_u128(0xabbcd);
+        let mut player = test_player(uuid, 3010, [1.5, 64., 0.5], 0, &ctx);
+        let sword = ferrite_item::ItemStack::from_name("minecraft:iron_sword").unwrap();
+        let max = ferrite_item::item_defaults(sword.item)
+            .unwrap()
+            .max_damage
+            .unwrap();
+        player.inventory.set(
+            player.inventory.selected,
+            worn_stack(sword, max - 1).unwrap(),
+        );
+        player
+            .attacks
+            .push(region.entities.data(victim).unwrap().id);
+        region.players.insert(uuid, player);
+        region.resolve_attacks(&ctx);
+        let entries = region.players[&uuid].stats.packet().0;
+        for category in [2, 3] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.category == category && entry.value == 1),
+                "{entries:?}"
+            );
+        }
     }
 
     #[test]

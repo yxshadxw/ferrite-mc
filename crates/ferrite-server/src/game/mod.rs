@@ -3393,6 +3393,11 @@ async fn run(
                           });
                       }
                   },
+                  Signal::KillCredit{player,victim,name}=>{
+                      if let Some((_,mailbox,_))=mailboxes.get(&player) {
+                          mailbox.lock().unwrap_or_else(|e|e.into_inner()).push_back(Command::KillCredit(victim,name));
+                      }
+                  },
                   Signal::ExitAwards{origin,world,awards}=>{
                       let actions=awards.apply(&mut command_state.lock().unwrap_or_else(|e|e.into_inner()));
                       if !actions.is_empty(){
@@ -7112,6 +7117,14 @@ impl CommandRuntime<'_> {
                         });
                         let command = match component {
                             Some(death_component) => Command::DamageFrom {
+                                attacker: causing.as_ref().and_then(|entity| {
+                                    let kind = if entity.player {
+                                        "minecraft:player"
+                                    } else {
+                                        ferrite_data::entity_props::get(entity.kind?).key
+                                    };
+                                    Some((kind, entity.uuid, entity.name.clone()))
+                                }),
                                 kind,
                                 amount: applied,
                                 exhaustion,
