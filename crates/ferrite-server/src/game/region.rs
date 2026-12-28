@@ -2846,6 +2846,23 @@ fn trader_key(entities: &EntityStore, trader: Uuid) -> Option<ferrite_entity::En
 /// Merges one player's trade snapshot into the merchant. Only new uses are applied, so a stale
 /// second screen cannot rewind another player's sale or go past `max_uses`; each applied sale
 /// credits trading gossip to the player whose menu made it.
+/// `Scoreboard.entityRemoved`: a mob that died takes its scores and team place with it.
+fn forget_dead(ctx: &TickContext, removed: &[ferrite_entity::EntityRecord]) {
+    let dead: HashSet<String> = removed
+        .iter()
+        .filter(|record| (record.data.mob.as_ref()).is_some_and(|mob| mob.health <= 0.0))
+        .map(|record| record.data.uuid.to_string())
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    let mut state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
+    state.scores.retain(|(holder, _), _| !dead.contains(holder));
+    for team in state.teams.values_mut() {
+        team.members.retain(|member| !dead.contains(member));
+    }
+}
+
 fn merge_trader_trades(
     entities: &mut EntityStore,
     player: Uuid,
@@ -28389,6 +28406,7 @@ impl Region {
             let _scope = timings.as_ref().map(|t| t.scope("track/sweep"));
             let removed = self.entities.sweep_removed();
             self.spill_vehicles(&removed);
+            forget_dead(ctx, &removed);
             let held = &self.held_chunks;
             self.entities
                 .take_crossing_outside(|cx, cz| held.contains_key(&ChunkPos(cx, cz)))
@@ -36484,6 +36502,24 @@ mod tests {
                 (region.entities.data(key)).is_some_and(|data| data.item.is_none())
             })
         );
+    }
+
+    #[test]
+    fn a_dead_mob_loses_its_scores() {
+        let ctx = tick_context();
+        let mut record = mob::new_mob(
+            MobKind::Pig,
+            ferrite_math::Vec3::new(0.5, 64.0, 0.5),
+            &mut Rng::new(1),
+        );
+        let holder = record.data.uuid.to_string();
+        let score = (holder.clone(), "kills".to_owned());
+        ctx.state.lock().unwrap().scores.insert(score.clone(), 3);
+        forget_dead(&ctx, std::slice::from_ref(&record));
+        assert!(ctx.state.lock().unwrap().scores.contains_key(&score));
+        record.data.mob.as_mut().unwrap().health = 0.0;
+        forget_dead(&ctx, &[record]);
+        assert!(!ctx.state.lock().unwrap().scores.contains_key(&score));
     }
 
     #[test]
