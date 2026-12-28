@@ -380,6 +380,8 @@ pub struct EffectTicks {
     pub events: Vec<EffectEvent>,
     /// Effects that expired this tick (their removal packet must be sent).
     pub expired: Vec<MobEffectInstance>,
+    /// The hidden instances that came back in place of expired ones.
+    pub restored: Vec<MobEffectInstance>,
 }
 
 /// The attribute modifiers vanilla derives from active effects.
@@ -403,6 +405,9 @@ pub struct AttributeModifiers {
 #[derive(Debug, Clone, Default)]
 pub struct ActiveEffects {
     instances: Vec<MobEffectInstance>,
+    /// `MobEffectInstance.hiddenEffect`: weaker instances that outlast the one in force and
+    /// come back when it ends.
+    hidden: Vec<MobEffectInstance>,
     revision: u64,
     /// `Entity.hasGlowingTag`: glows without the effect.
     pub glowing_tag: bool,
@@ -522,8 +527,19 @@ impl ActiveEffects {
             let same_level_longer = old.amplifier == instance.amplifier
                 && !instance.is_infinite()
                 && (old.is_infinite() || old.duration > instance.duration);
+            // `MobEffectInstance.update`: the one that stops being in force is kept while
+            // it lasts longer than the one that is.
+            let outlasts = |one: &MobEffectInstance, other: &MobEffectInstance| {
+                !other.is_infinite() && (one.is_infinite() || one.duration > other.duration)
+            };
             if stronger || same_level_longer {
+                if stronger && outlasts(&instance, &old) {
+                    self.hidden.push(instance);
+                }
                 return events;
+            }
+            if instance.amplifier > old.amplifier && outlasts(&old, &instance) {
+                self.hidden.push(old);
             }
             if kind == Effect::Absorption {
                 events.push(EffectEvent::RemoveAbsorb(
@@ -545,6 +561,7 @@ impl ActiveEffects {
     /// `LivingEntity.removeEffect`; returns the removal events (absorption cleanup).
     pub fn remove(&mut self, effect: Effect) -> Vec<EffectEvent> {
         let mut events = Vec::new();
+        self.hidden.retain(|i| i.effect != effect.id());
         if let Some(at) = self.instances.iter().position(|i| i.effect == effect.id()) {
             let instance = self.instances.remove(at);
             self.revision = self.revision.wrapping_add(1);
@@ -560,6 +577,7 @@ impl ActiveEffects {
     /// `LivingEntity.removeAllEffects` (milk, death): returns removed instances.
     pub fn clear(&mut self) -> (Vec<MobEffectInstance>, Vec<EffectEvent>) {
         let instances = std::mem::take(&mut self.instances);
+        self.hidden.clear();
         if !instances.is_empty() {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -580,6 +598,7 @@ impl ActiveEffects {
             return EffectTicks {
                 events: Vec::new(),
                 expired: Vec::new(),
+                restored: Vec::new(),
             };
         }
         // `shouldApplyEffectTickThisTick`: every amplifier level halves the interval.
@@ -620,7 +639,7 @@ impl ActiveEffects {
                 _ => {}
             }
         }
-        for instance in &mut self.instances {
+        for instance in self.instances.iter_mut().chain(&mut self.hidden) {
             if instance.duration > 0 {
                 instance.duration -= 1;
             }
@@ -634,6 +653,24 @@ impl ActiveEffects {
                 true
             }
         });
+        self.hidden.retain(|instance| instance.duration != 0);
+        let mut restored = Vec::new();
+        for gone in &expired {
+            let strongest = (self.hidden.iter().enumerate())
+                .filter(|(_, hidden)| hidden.effect == gone.effect)
+                .max_by_key(|(_, hidden)| hidden.amplifier)
+                .map(|(at, _)| at);
+            if let Some(at) = strongest {
+                let back = self.hidden.remove(at);
+                if back.effect == Effect::Absorption.id() {
+                    events.push(EffectEvent::Absorb(
+                        4.0 * f32::from(back.amplifier as i16 + 1),
+                    ));
+                }
+                self.instances.push(back);
+                restored.push(back);
+            }
+        }
         if !expired.is_empty() {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -644,7 +681,11 @@ impl ActiveEffects {
                 ));
             }
         }
-        EffectTicks { events, expired }
+        EffectTicks {
+            events,
+            expired,
+            restored,
+        }
     }
 
     /// Vanilla attribute modifiers, summed per effect level.
@@ -903,5 +944,20 @@ mod tests {
         instance.ambient = true;
         instance.show_icon = false;
         assert_eq!(instance.flags(), 0b011);
+    }
+
+    #[test]
+    fn a_weaker_longer_effect_comes_back_when_the_stronger_one_ends() {
+        let mut effects = ActiveEffects::new();
+        let speed = Effect::Speed.id();
+        effects.add(MobEffectInstance::new(speed, 100, 0));
+        effects.add(MobEffectInstance::new(speed, 10, 2));
+        assert_eq!(effects.level(Effect::Speed), 3);
+        let restored: Vec<_> = (0..10).flat_map(|_| effects.tick().restored).collect();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(effects.level(Effect::Speed), 1);
+        assert_eq!(effects.get(Effect::Speed).map(|i| i.duration), Some(90));
+        effects.remove(Effect::Speed);
+        assert!(effects.is_empty());
     }
 }

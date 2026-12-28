@@ -365,7 +365,7 @@ fn state_matches(wanted: Option<&Value>, properties: &[(String, String)]) -> boo
                 return text(wanted) == *there;
             };
             // Numbers compare as such; the values of any other property only by name.
-            let end = |key: &str| ends.get(key).map(&text);
+            let end = |key: &str| ends.get(key).map(text);
             let holds = |end: Option<String>, test: fn(i64, i64) -> bool| {
                 end.is_none_or(|end| match (there.parse(), end.parse()) {
                     (Ok(there), Ok(end)) => test(there, end),

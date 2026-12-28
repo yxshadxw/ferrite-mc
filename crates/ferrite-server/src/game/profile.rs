@@ -6,7 +6,7 @@
 //! so `/tps` and `/mspt` never wait for a tick to finish.
 
 use ferrite_profiler::paper;
-use ferrite_profiler::{TickMonitor, Timings, Tps};
+use ferrite_profiler::{Mspt, TickMonitor, Timings, Tps};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -293,15 +293,31 @@ impl Profiler {
         self.monitor.tps_of(slot)
     }
 
+    /// The first two lines are the slowest tick loop of each window: entities and blocks tick
+    /// in the regions, so the global tick alone would read near zero on a loaded server. One
+    /// line per ticking region follows.
     fn mspt_lines_with(&self, colored: bool) -> Vec<String> {
-        let mspt = self.monitor.mspt();
-        let mut lines = Vec::with_capacity(2);
-        for (window, stats) in [("10s", &mspt.last_10s), ("1m", &mspt.last_1m)] {
-            lines.push(if colored {
-                paper::mspt_line_colored(stats, window)
-            } else {
-                paper::mspt_line(stats, window)
-            });
+        let line = if colored {
+            paper::mspt_line_colored
+        } else {
+            paper::mspt_line
+        };
+        let regions: Vec<(u32, Mspt)> = (0..self.monitor.regions() as u32)
+            .filter(|&slot| self.region_is_current(slot))
+            .filter_map(|slot| Some((slot, self.monitor.mspt_of(slot)?)))
+            .collect();
+        let mut worst = self.monitor.mspt();
+        for (_, mspt) in &regions {
+            if mspt.last_10s.avg > worst.last_10s.avg {
+                worst.last_10s = mspt.last_10s;
+            }
+            if mspt.last_1m.avg > worst.last_1m.avg {
+                worst.last_1m = mspt.last_1m;
+            }
+        }
+        let mut lines = vec![line(&worst.last_10s, "10s"), line(&worst.last_1m, "1m")];
+        for (slot, mspt) in regions {
+            lines.push(format!("Region {slot} {}", line(&mspt.last_10s, "10s")));
         }
         lines
     }
@@ -446,6 +462,30 @@ mod tests {
             colored[0].starts_with("§6MSPT from last 10s: "),
             "{colored:?}"
         );
+    }
+
+    #[test]
+    fn mspt_reports_the_slowest_loop_and_each_region() {
+        let profiler = Profiler::new();
+        profiler.record_global(Duration::from_millis(1));
+        profiler.record_region(0, Duration::from_millis(4));
+        profiler.record_region(3, Duration::from_millis(30));
+
+        let lines = profiler.mspt_lines_plain();
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(
+            lines[0].starts_with("MSPT from last 10s: avg 30.00"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].starts_with("MSPT from last 1m: avg 30.00"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[2].starts_with("Region 0 MSPT from last 10s: avg 4.00"),
+            "{lines:?}"
+        );
+        assert!(lines[3].starts_with("Region 3 "), "{lines:?}");
     }
 
     #[test]

@@ -182,6 +182,7 @@ mod entity_slots;
 mod item_keep;
 mod item_match;
 mod runtime_persist;
+mod saved_ticks;
 mod shulker;
 pub use explosion::{CHARGED_CREEPER_POWER, CREEPER_POWER, TNT_POWER};
 mod explosion;
@@ -3131,6 +3132,8 @@ async fn run(
         else {
             continue;
         };
+        saved_ticks::load(&root, dimensions.source(dimension));
+        portal::load_known(&root, dimensions.source(dimension));
         for raid in raid::load_raids(&root) {
             if raid.dimension != dimension {
                 continue;
@@ -4657,7 +4660,7 @@ async fn run(
                       if let Some(complete) = complete { let _ = complete.send(result.map(|_| stop)); }
                   },
                   GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); }
-                         if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(|| { playerdata::finish_saves(); map::flush_stores(); }).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_all().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
+                         if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(|| { playerdata::finish_saves(); map::flush_stores(); }).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_and_compact().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
                     if let Some(lists) = &admin { flush_admin(lists); }
                     let _=complete.send(result);break;}
                  }},
@@ -7377,11 +7380,17 @@ impl CommandRuntime<'_> {
             Action::SaveAll { flush: _ } => {
                 self.reply.key("commands.save.saving", &[]);
                 let _ = tokio::task::spawn_blocking(map::flush_stores).await;
-                let result = if let Some(source) = self.source {
-                    source.flush_all().await
-                } else {
-                    Ok(())
-                };
+                // Every dimension, also after one failed; a source can serve several.
+                let mut flushed = std::collections::BTreeSet::new();
+                let sources = (Dimension::ALL.into_iter())
+                    .map(|dimension| self.dimensions.source(dimension))
+                    .chain(self.source);
+                let mut result = Ok(());
+                for source in sources {
+                    if flushed.insert(Arc::as_ptr(source) as usize) {
+                        result = result.and(source.flush_all().await);
+                    }
+                }
                 match result {
                     Ok(()) => self.reply.key("commands.save.success", &[]),
                     Err(error) => {

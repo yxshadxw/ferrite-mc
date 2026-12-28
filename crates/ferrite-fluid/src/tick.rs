@@ -137,6 +137,16 @@ impl FluidTicks {
             self.queue.push(Reverse((due, seq, pos)));
         }
     }
+    /// Every queued position with the ticks it has left, in the order they would run.
+    pub fn delays(&self) -> Vec<(Position, u64)> {
+        let mut entries: Vec<_> = (self.pending.iter())
+            .map(|(&pos, &(due, seq))| (due, seq, pos))
+            .collect();
+        entries.sort_unstable();
+        (entries.into_iter())
+            .map(|(due, _, pos)| (pos, due.saturating_sub(self.now)))
+            .collect()
+    }
     /// Transfer selected positions while preserving remaining delay and order.
     /// Existing destination entries retain their original due time.
     pub fn transfer_to(&mut self, destination: &mut Self, select: impl Fn(Position) -> bool) {

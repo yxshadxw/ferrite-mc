@@ -128,7 +128,7 @@ pub(super) fn read(parser: &str, reader: &mut StringReader) -> Checked {
             let mut seen = Vec::new();
             while let Some(axis) = reader.peek().filter(|c| *c != ARGUMENT_SEPARATOR) {
                 reader.skip();
-                if !matches!(axis, 'x' | 'y' | 'z') || seen.contains(&axis) {
+                if !matches!(axis, 'x'..='z') || seen.contains(&axis) {
                     return Err(error_from(
                         "arguments.swizzle.invalid",
                         Vec::new(),

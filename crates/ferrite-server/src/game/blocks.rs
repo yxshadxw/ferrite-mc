@@ -1555,6 +1555,11 @@ pub struct ButtonTicks {
 }
 
 impl ButtonTicks {
+    /// Every pending position with the ticks it has left.
+    pub fn delays(&self) -> impl Iterator<Item = ([i32; 3], u32)> + '_ {
+        (self.due.iter()).map(|&(pos, due)| (pos, due.saturating_sub(self.clock)))
+    }
+
     pub fn schedule(&mut self, pos: [i32; 3], delay: u32) {
         if self.scheduled.insert(pos) {
             self.due.push((pos, self.clock.wrapping_add(delay.max(1))));

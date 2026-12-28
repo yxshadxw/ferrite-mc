@@ -37,7 +37,19 @@ pub fn create_fworld_snapshot(
         .map_or(0, |d| d.as_secs());
     let dest = backup_dir.join(format!("{stem}-{ts}.fworld"));
     let tmp = backup_dir.join(format!(".{stem}-{ts}.fworld.tmp"));
-    std::fs::copy(fworld_path, &tmp)?;
+    // Saves since the last rewrite are in the journal, so a plain copy would miss them.
+    if ferrite_world::fworld_journal_path(fworld_path).exists() {
+        let store = ferrite_world::FworldColdStore::file_compression(fworld_path)
+            .and_then(|compression| {
+                ferrite_world::FworldColdStore::read_file(fworld_path, compression)
+            })
+            .map_err(std::io::Error::other)?;
+        store
+            .write_file_atomic(&tmp)
+            .map_err(std::io::Error::other)?;
+    } else {
+        std::fs::copy(fworld_path, &tmp)?;
+    }
     std::fs::rename(&tmp, &dest)?;
 
     if keep > 0 {
@@ -134,5 +146,26 @@ mod tests {
         let created = create_fworld_snapshot(&src, &backups, 2).unwrap();
         assert!(created.exists());
         assert!(!backups.join("world-1.fworld").exists());
+    }
+
+    /// A running server keeps its saves in the journal until the blob is rewritten.
+    #[test]
+    fn a_snapshot_holds_the_saves_in_the_journal() {
+        use ferrite_world::{BlobCompression::Lz4, FworldColdStore, SaveKind};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("world.fworld");
+        let mut store = FworldColdStore::new([0, 64, 0], Lz4);
+        store.insert_raw(0, 0, &[1; 64]).unwrap();
+        store.save(&src).unwrap();
+        store.insert_raw(0, 0, &[2; 64]).unwrap();
+        store.insert_raw(1, 0, &[3; 64]).unwrap();
+        assert!(matches!(store.save(&src).unwrap(), SaveKind::Appended(_)));
+
+        let created = create_fworld_snapshot(&src, &dir.path().join("backups"), 2).unwrap();
+        // The snapshot is complete by itself.
+        assert!(!ferrite_world::fworld_journal_path(&created).exists());
+        let restored = FworldColdStore::read_file(&created, Lz4).unwrap();
+        assert_eq!(restored.get_raw(0, 0).unwrap().unwrap(), [2; 64]);
+        assert_eq!(restored.get_raw(1, 0).unwrap().unwrap(), [3; 64]);
     }
 }

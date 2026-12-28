@@ -1620,6 +1620,40 @@ impl Redstone {
         }
     }
 
+    /// Every pending tick in the order it would run: position, kind number, ticks left and
+    /// priority.
+    pub fn delays(&self) -> Vec<([i32; 3], u8, u64, i8)> {
+        let mut entries: Vec<_> = (self.scheduled.iter())
+            .map(|(&(pos, kind), &due)| {
+                let priority = self.priorities.get(&(pos, kind)).copied().unwrap_or(NORMAL);
+                let order = self.sequence.get(&(pos, kind)).copied().unwrap_or(0);
+                (due, priority, order, pos, kind)
+            })
+            .collect();
+        entries.sort_unstable();
+        (entries.into_iter())
+            .map(|(due, priority, _, pos, kind)| {
+                (pos, kind as u8, due.saturating_sub(self.clock), priority)
+            })
+            .collect()
+    }
+
+    /// Schedules a tick that [`Self::delays`] listed.
+    pub fn restore(&mut self, pos: [i32; 3], kind: u8, delay: u64, priority: i8) {
+        const KINDS: [Kind; 7] = [
+            Kind::Diode,
+            Kind::Torch,
+            Kind::Button,
+            Kind::ObserverPulse,
+            Kind::ObserverOff,
+            Kind::Daylight,
+            Kind::LampOff,
+        ];
+        if let Some(&kind) = KINDS.get(usize::from(kind)) {
+            self.schedule_with(pos, kind, delay, priority);
+        }
+    }
+
     /// Rebuilds `queue` from `scheduled` after a split or merge changed the maps directly.
     fn rebuild_queue(&mut self) {
         self.queue = self
