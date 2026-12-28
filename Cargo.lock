@@ -1444,6 +1444,7 @@ dependencies = [
  "aes",
  "anyhow",
  "criterion 0.5.1",
+ "ferrite-data",
  "ferrite-item",
  "ferrite-math",
  "ferrite-nbt",

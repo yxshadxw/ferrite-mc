@@ -701,25 +701,12 @@ static ENCHANTMENTS: OnceLock<HashMap<String, EnchantEntry>> = OnceLock::new();
 /// Loads every enchantment's maximum level, anvil weight, supported items and exclusive set.
 fn enchantments() -> &'static HashMap<String, EnchantEntry> {
     ENCHANTMENTS.get_or_init(|| {
-        let Some(dir) = data_dir() else {
-            return HashMap::new();
-        };
         let mut map = HashMap::new();
-        let curses = enchantment_tag(&dir, "#minecraft:curse");
-        let Ok(files) = std::fs::read_dir(dir.join("enchantment")) else {
-            return map;
+        let members = |reference: &str| -> HashSet<String> {
+            (super::pack_startup::members("enchantment", reference).into_iter()).collect()
         };
-        for file in files.flatten() {
-            let path = file.path();
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
+        let curses = members("#minecraft:curse");
+        for (id, json) in super::pack_startup::files("enchantment") {
             let int = |key: &str| json.get(key).and_then(serde_json::Value::as_i64);
             let (Some(max_level), Some(anvil_cost), Some(supported)) = (
                 int("max_level"),
@@ -732,7 +719,7 @@ fn enchantments() -> &'static HashMap<String, EnchantEntry> {
             let exclusive = json
                 .get("exclusive_set")
                 .and_then(serde_json::Value::as_str)
-                .map(|reference| enchantment_tag(&dir, reference))
+                .map(members)
                 .unwrap_or_default();
             let min_cost = {
                 let field = |name: &str| {
@@ -744,11 +731,12 @@ fn enchantments() -> &'static HashMap<String, EnchantEntry> {
                 };
                 (field("base"), field("per_level_above_first"))
             };
+            let curse = curses.contains(&id);
             map.insert(
-                format!("minecraft:{stem}"),
+                id,
                 EnchantEntry {
                     min_cost,
-                    curse: curses.contains(&format!("minecraft:{stem}")),
+                    curse,
                     max_level: i32::try_from(max_level).unwrap_or(1),
                     anvil_cost: i32::try_from(anvil_cost).unwrap_or(1),
                     supported: supported.to_owned(),
@@ -758,30 +746,6 @@ fn enchantments() -> &'static HashMap<String, EnchantEntry> {
         }
         map
     })
-}
-
-/// The enchantments in an enchantment tag reference such as `#minecraft:exclusive_set/damage`.
-fn enchantment_tag(dir: &Path, reference: &str) -> HashSet<String> {
-    let Some(tag) = reference.strip_prefix('#') else {
-        return HashSet::from([reference.to_owned()]);
-    };
-    let path = dir.join("tags/enchantment").join(format!(
-        "{}.json",
-        tag.strip_prefix("minecraft:").unwrap_or(tag)
-    ));
-    let Some(json) = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    else {
-        return HashSet::new();
-    };
-    json.get("values")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .flat_map(|value| enchantment_tag(dir, value))
-        .collect()
 }
 
 impl Crafter for RecipeCrafter {

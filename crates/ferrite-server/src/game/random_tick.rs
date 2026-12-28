@@ -274,28 +274,9 @@ impl BiomeClimate {
 fn biome_climates() -> &'static super::fx::FxMap<String, BiomeClimate> {
     static CLIMATES: OnceLock<super::fx::FxMap<String, BiomeClimate>> = OnceLock::new();
     CLIMATES.get_or_init(|| {
-        let dir = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-            "CARGO_MANIFEST_DIR"
-        ))))
-        .join("data/minecraft/worldgen/biome");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return super::fx::FxMap::default();
-        };
         let mut out = super::fx::FxMap::default();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
+        for (id, json) in super::pack_startup::files("worldgen/biome") {
+            let name = id.strip_prefix("minecraft:").unwrap_or(&id);
             out.insert(
                 name.to_owned(),
                 BiomeClimate {

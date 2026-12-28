@@ -32,6 +32,8 @@ pub struct Generation {
     shown: OnceLock<Arc<Shown>>,
     /// The merged tags, when a pack changes one.
     tags: Option<Arc<ferrite_data::tags::Live>>,
+    /// The same tags as clients are sent them.
+    sent_tags: Option<BTreeMap<String, ferrite_datapack::Tags>>,
 }
 
 static CURRENT: LazyLock<ArcSwap<Generation>> =
@@ -45,12 +47,13 @@ pub fn current() -> Arc<Generation> {
 /// Makes `next` the generation in use.
 pub fn install(next: Generation) {
     ferrite_data::tags::set_live(next.tags.clone());
+    ferrite_net::registry::set_tags(next.sent_tags.as_ref());
     CURRENT.store(Arc::new(next));
 }
 
 pub fn vanilla_data() -> Folder {
     Folder(
-        ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        ferrite_protocol::original_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
             .join("data"),
     )
 }
@@ -68,6 +71,7 @@ impl Generation {
             known: OnceLock::new(),
             shown: OnceLock::new(),
             tags: None,
+            sent_tags: None,
         }
     }
 
@@ -161,7 +165,7 @@ pub fn prepare_usable(packs: &[Arc<Pack>]) -> Generation {
 
 fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
     let next = Generation::vanilla();
-    if packs.is_empty() {
+    if packs.is_empty() && !ferrite_data::registries::is_changed() {
         return (next, Vec::new());
     }
     let mut kinds = LootTables::kinds();
@@ -174,7 +178,7 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
     let mut failures: Vec<String> = (resources.failures().iter())
         .map(ToString::to_string)
         .collect();
-    if !resources.changes(&kinds) {
+    if !resources.changes(&kinds) && !ferrite_data::registries::is_changed() {
         return (next, failures);
     }
 
@@ -183,7 +187,8 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
     let tag_kinds: Vec<&str> = (kinds.iter().copied())
         .filter(|kind| kind.starts_with("tags/"))
         .collect();
-    let tags_changed = resources.changes(&tag_kinds);
+    let registries_changed = ferrite_data::registries::is_changed();
+    let tags_changed = registries_changed || resources.changes(&tag_kinds);
     // Readers further on take tags that are worked out, so a tag that did not load is empty
     // everywhere alike.
     let source = Resolved {
@@ -241,6 +246,11 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
         known: Arc::new(Known::read(&source)).into(),
         shown: shown.map_or_else(OnceLock::new, OnceLock::from),
         tags: tags_changed.then(|| Arc::new(live)),
+        sent_tags: tags_changed.then(|| {
+            (tags.iter())
+                .map(|(registry, tags)| ((*registry).to_owned(), tags.clone()))
+                .collect()
+        }),
     };
     (next, failures)
 }
@@ -254,8 +264,8 @@ fn read_tags(resources: &Resources) -> (RegistryTags, Vec<String>) {
     for registry in tag_registries() {
         let exists = |id: &str| match ferrite_data::registries::entries(registry) {
             Some(_) => ferrite_data::registries::id(registry, id).is_some(),
-            // A registry made of data: packs may add to it.
-            None => true,
+            None => ferrite_data::registries::data_entries(registry)
+                .is_none_or(|entries| entries.contains(&id)),
         };
         let files = resources.entries(&format!("tags/{registry}"));
         let (tags, bad) = ferrite_datapack::resolve_tags(&files, &exists);

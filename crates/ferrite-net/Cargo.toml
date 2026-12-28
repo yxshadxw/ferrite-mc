@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ferrite-math = { path = "../ferrite-math" }
+ferrite-data.workspace = true
 ferrite-protocol.workspace = true
 ferrite-nbt.workspace = true
 ferrite-item = { path = "../ferrite-item", features = ["protocol"] }

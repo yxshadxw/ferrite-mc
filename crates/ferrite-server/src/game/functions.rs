@@ -197,6 +197,48 @@ struct TagEntry {
     required: bool,
 }
 
+/// The packs of `<world>/datapacks` that are not `disabled`, lowest priority first, and whether
+/// one of them cannot be opened.
+pub fn open_packs(world: Option<&Path>, disabled: &BTreeSet<String>) -> (Vec<Arc<Pack>>, bool) {
+    let (mut opened, mut failed) = (Vec::new(), false);
+    let entries = world.map(|world| std::fs::read_dir(world.join("datapacks")));
+    let Some(Ok(entries)) = entries else {
+        return (opened, failed);
+    };
+    let mut packs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| ferrite_datapack::is_pack(path))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !disabled.contains(name))
+        })
+        .collect();
+    packs.sort();
+    // `/datapack enable ... first|last|before|after` persists a load order; packs it does not
+    // mention keep their alphabetical place after the ordered ones. Later packs override earlier
+    // ones.
+    let order = world.map(read_order).unwrap_or_default();
+    let rank = |path: &PathBuf| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| order.iter().position(|ordered| ordered == name))
+            .unwrap_or(usize::MAX)
+    };
+    packs.sort_by_key(rank);
+    for path in packs {
+        match Pack::open(&path) {
+            Ok(pack) => opened.push(Arc::new(pack)),
+            Err(error) => {
+                failed = true;
+                tracing::warn!(%error, path=%path.display(), "cannot load data pack");
+            }
+        }
+    }
+    (opened, failed)
+}
+
 /// Every function and function tag loaded from one world's `datapacks` folder.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionStore {
@@ -228,45 +270,11 @@ impl FunctionStore {
     /// `<world>/datapacks/.ferrite-disabled` and reloads through this function.
     pub fn load_with_disabled(world: Option<&Path>, disabled: &BTreeSet<String>) -> Self {
         let mut store = Self::default();
-        let Some(packs) = world.map(|world| world.join("datapacks")) else {
-            return store;
-        };
-        let Ok(entries) = std::fs::read_dir(&packs) else {
-            return store;
-        };
-        let mut packs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| ferrite_datapack::is_pack(path))
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| !disabled.contains(name))
-            })
-            .collect();
-        packs.sort();
-        // `/datapack enable ... first|last|before|after` persists a load order; packs it does
-        // not mention keep their alphabetical place after the ordered ones. Later packs
-        // override earlier ones.
-        let order = world.map(read_order).unwrap_or_default();
-        let rank = |path: &PathBuf| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| order.iter().position(|ordered| ordered == name))
-                .unwrap_or(usize::MAX)
-        };
-        packs.sort_by_key(rank);
-        for path in packs {
-            match Pack::open(&path) {
-                Ok(pack) => {
-                    store.load_pack(&pack);
-                    store.packs.push(Arc::new(pack));
-                }
-                Err(error) => {
-                    store.pack_failed = true;
-                    tracing::warn!(%error, path=%path.display(), "cannot load data pack");
-                }
-            }
+        let (packs, failed) = open_packs(world, disabled);
+        store.pack_failed = failed;
+        for pack in packs {
+            store.load_pack(&pack);
+            store.packs.push(pack);
         }
         store.resolve_tags();
         store

@@ -7,8 +7,10 @@
 //! plain directory and a set of packs.
 
 mod pack;
+mod stage;
 
 pub use pack::{DATA_VERSION, Filter, Pack, is_pack};
+pub use stage::{Staged, stage};
 
 use serde_json::Value;
 use std::collections::BTreeMap;

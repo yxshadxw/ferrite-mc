@@ -7,8 +7,6 @@
 //! clock is `clock_time`/`clock_paused`/`clock_rate`, the End clock is `end_clock`.
 //! What cannot be checked against vanilla data is listed in `docs/COMMANDS-STATUS.md`.
 
-use std::path::{Path, PathBuf};
-
 use ferrite_command::arguments::RegistryParser;
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, CommandSyntaxError, argument,
@@ -76,13 +74,6 @@ fn missing_resource(
     ferrite_command::error::error_from("argument.resource.not_found", args, text, &reader).into()
 }
 
-fn data_dir(kind: &str) -> Option<PathBuf> {
-    let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft")
-        .join(kind);
-    dir.is_dir().then_some(dir)
-}
-
 fn namespaced(raw: &str) -> String {
     if raw.contains(':') {
         raw.to_owned()
@@ -93,25 +84,7 @@ fn namespaced(raw: &str) -> String {
 
 /// `(id, json)` for every file of a data-pack registry directory.
 fn registry(kind: &str) -> Vec<(String, Value)> {
-    let Some(dir) = data_dir(kind) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(String, Value)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_stem()?.to_str()?.to_owned();
-            if path.extension()? != "json" {
-                return None;
-            }
-            let json = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-            Some((format!("minecraft:{name}"), json))
-        })
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    super::pack_startup::files(kind)
 }
 
 /// Network registry IDs of `(minecraft:overworld, minecraft:the_end)` in `minecraft:world_clock`,

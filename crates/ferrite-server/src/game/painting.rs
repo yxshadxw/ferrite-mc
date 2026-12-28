@@ -1,7 +1,8 @@
 //! Painting variants and where one fits (vanilla `Painting.create` / `survives`).
 
-use std::path::Path;
 use std::sync::OnceLock;
+
+use super::pack_startup;
 
 /// Entity metadata slot of the painting variant (after the hanging entity's direction).
 pub const VARIANT_INDEX: u8 = 9;
@@ -13,48 +14,26 @@ pub struct Variant {
     pub placeable: bool,
 }
 
-/// Every variant, in the registry order the client is sent (sorted by name), so an index is
+/// Every variant, in the registry order the client is sent , so an index is
 /// the network id. Empty when the vanilla data is missing.
 pub fn variants() -> &'static [Variant] {
     static VARIANTS: OnceLock<Vec<Variant>> = OnceLock::new();
     VARIANTS.get_or_init(|| {
-        let root =
-            ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
-        load(&root.join("data/minecraft")).unwrap_or_default()
-    })
-}
-
-fn load(data: &Path) -> Option<Vec<Variant>> {
-    let read = |path: &Path| -> Option<serde_json::Value> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-    };
-    let tag = read(&data.join("tags/painting_variant/placeable.json"))?;
-    let placeable: Vec<&str> = tag["values"]
-        .as_array()?
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    let mut names: Vec<String> = std::fs::read_dir(data.join("painting_variant"))
-        .ok()?
-        .filter_map(|entry| {
-            let file = entry.ok()?.file_name();
-            Some(file.to_str()?.strip_suffix(".json")?.to_owned())
-        })
-        .collect();
-    names.sort();
-    names
-        .into_iter()
-        .map(|name| {
-            let json = read(&data.join(format!("painting_variant/{name}.json")))?;
-            let name = format!("minecraft:{name}");
-            Some(Variant {
-                placeable: placeable.contains(&name.as_str()),
-                width: i32::try_from(json["width"].as_i64()?).ok()?,
-                height: i32::try_from(json["height"].as_i64()?).ok()?,
-                name,
+        let placeable = pack_startup::members("painting_variant", "#minecraft:placeable");
+        (pack_startup::files("painting_variant").into_iter())
+            .map(|(name, json)| {
+                // One that cannot be read keeps its number and is never picked.
+                let size = |field: &str| json[field].as_i64().and_then(|n| i32::try_from(n).ok());
+                let size = size("width").zip(size("height"));
+                Variant {
+                    placeable: size.is_some() && placeable.contains(&name),
+                    width: size.map_or(1, |size| size.0),
+                    height: size.map_or(1, |size| size.1),
+                    name,
+                }
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 pub fn id_of(name: &str) -> Option<i32> {

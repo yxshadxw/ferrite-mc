@@ -19,6 +19,24 @@ fields!(RegistryTags {registry: String, tags: Vec<Tag>});
 packet!(ClientboundKnownPacks, 15, Clientbound, {packs: Vec<KnownPack>});
 packet!(ServerboundKnownPacks, 7, Serverbound, {packs: Vec<KnownPack>});
 packet!(UpdateTags, 14, Clientbound, {registries: Vec<RegistryTags>});
+/// [`UpdateTags`] for a client that is playing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayUpdateTags(pub std::sync::Arc<UpdateTags>);
+impl Encode for PlayUpdateTags {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+}
+impl Decode for PlayUpdateTags {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self(std::sync::Arc::new(UpdateTags::decode(buf)?)))
+    }
+}
+impl Packet for PlayUpdateTags {
+    const ID: i32 = 137;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Clientbound;
+}
 packet!(ClientboundCustomPayload, 1, Clientbound, {channel: String, data: RestBytes});
 packet!(ServerboundCustomPayload, 2, Serverbound, {channel: String, data: RestBytes});
 packet!(ClientboundKeepAlive, 4, Clientbound, {id: i64});

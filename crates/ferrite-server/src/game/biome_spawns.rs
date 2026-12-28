@@ -6,7 +6,6 @@ use ferrite_entity::mob::MobKind;
 use ferrite_entity::natural::{Category, SpawnCost};
 use ferrite_entity::spawn::SpawnEntry;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::OnceLock;
 
 #[derive(Default)]
@@ -74,39 +73,9 @@ pub fn structures_for(category: Category) -> &'static [StructureSpawnList] {
     })[index(category)]
 }
 
-fn data_dir(sub: &str) -> std::path::PathBuf {
-    ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft/worldgen")
-        .join(sub)
-}
-
-fn read_all(dir: &Path) -> Vec<(String, serde_json::Value)> {
-    if !dir.is_dir() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let Some(name) = path
-            .file_stem()
-            .filter(|_| path.extension().is_some_and(|e| e == "json"))
-        else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-            continue;
-        };
-        out.push((format!("minecraft:{}", name.to_string_lossy()), json));
-    }
-    out
-}
-
 fn biomes() -> &'static HashMap<String, Lists> {
     BIOMES.get_or_init(|| {
-        read_all(&data_dir("biome"))
+        super::pack_startup::files("worldgen/biome")
             .into_iter()
             .map(|(name, json)| (name, parse(&json)))
             .collect()
@@ -115,7 +84,7 @@ fn biomes() -> &'static HashMap<String, Lists> {
 
 fn structures() -> &'static HashMap<String, Override> {
     STRUCTURES.get_or_init(|| {
-        read_all(&data_dir("structure"))
+        super::pack_startup::files("worldgen/structure")
             .into_iter()
             .filter_map(|(name, json)| {
                 let overrides = json.get("spawn_overrides")?.as_object()?;

@@ -556,7 +556,42 @@ pub mod registries {
     ///
     /// `registry` is the directory below `data/minecraft`, e.g. `"worldgen/biome"`,
     /// `"dimension_type"` or `"damage_type"`; `minecraft/` is accepted as a prefix.
+    ///
+    /// With data packs, what they leave of the game's entries comes first and theirs follow, so
+    /// the game's own keep their numbers.
     pub fn data_entries(registry: &str) -> Option<&'static [&'static str]> {
+        let registry = super::key(registry);
+        if let Some(entries) = INSTALLED.get().and_then(|all| all.get(registry)) {
+            return Some(entries);
+        }
+        built_in(registry)
+    }
+
+    static INSTALLED: std::sync::OnceLock<
+        std::collections::BTreeMap<String, &'static [&'static str]>,
+    > = std::sync::OnceLock::new();
+
+    /// The entries of the registries data packs change, which [`data_entries`] answers from here
+    /// on. Only the first call counts, and it must come before anything is read.
+    pub fn install(changed: std::collections::BTreeMap<String, Vec<String>>) -> bool {
+        // They live as long as the server.
+        let leak = |entries: Vec<String>| -> &'static [&'static str] {
+            let entries: Vec<&'static str> = (entries.into_iter()).map(|id| &*id.leak()).collect();
+            entries.leak()
+        };
+        let changed = (changed.into_iter())
+            .map(|(registry, entries)| (registry, leak(entries)))
+            .collect();
+        INSTALLED.set(changed).is_ok()
+    }
+
+    /// Whether data packs changed a registry when the server started.
+    pub fn is_changed() -> bool {
+        INSTALLED.get().is_some()
+    }
+
+    /// The game's own entries of `registry`.
+    pub fn built_in(registry: &str) -> Option<&'static [&'static str]> {
         let registry = super::key(registry);
         let index = DATA
             .binary_search_by(|(name, _)| name.cmp(&registry))

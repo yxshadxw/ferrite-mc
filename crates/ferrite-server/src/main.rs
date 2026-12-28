@@ -1222,6 +1222,14 @@ async fn run_server(
             std::path::PathBuf::from(format!("{}.fworld", base.display()))
         }
     });
+    // Everything from here on reads the data with the world's data packs in it.
+    let sidecar = fworld_path.as_ref().and_then(|path| {
+        let name = format!("{}-data", path.file_stem()?.to_str()?);
+        Some(path.with_file_name(name))
+    });
+    let pack_world = startup_dirs.world.as_deref().or(sidecar.as_deref());
+    let vanilla_data = game::pack_startup::apply(pack_world, &vanilla_data)
+        .context("reading the data packs of the world")?;
     let has_saved_spawn = startup_dirs
         .world
         .as_ref()

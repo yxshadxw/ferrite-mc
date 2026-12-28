@@ -457,6 +457,32 @@ pub fn mark_seen(uuid: Uuid, display: i32, persist: Option<&Path>) -> bool {
     changed
 }
 
+/// The tags for each player whose client has others than the ones in use.
+pub fn tag_updates(online: &HashMap<Uuid, OnlinePlayer>) -> Vec<(Uuid, Vec<u8>)> {
+    if ferrite_net::registry::tags_version() == 0 {
+        return Vec::new();
+    }
+    let Ok((now, tags)) = ferrite_net::registry::current_tags() else {
+        return Vec::new();
+    };
+    let behind: Vec<Uuid> = (online.iter())
+        .filter(|(_, player)| player.outbound.set_tags_version(now) != now)
+        .map(|(uuid, _)| *uuid)
+        .collect();
+    if behind.is_empty() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    ferrite_protocol::encode_packet(
+        &ferrite_protocol::packets::configuration::PlayUpdateTags(tags),
+        &mut bytes,
+    );
+    behind
+        .into_iter()
+        .map(|uuid| (uuid, bytes.clone()))
+        .collect()
+}
+
 #[derive(Default)]
 pub struct RecipeSync {
     /// The generation of data packs `sent` is from.
@@ -472,7 +498,17 @@ impl RecipeSync {
         settings: &BTreeMap<Uuid, [u8; 8]>,
         persist: Option<&Path>,
     ) -> Vec<(Uuid, Vec<u8>)> {
-        let packs = super::packs::current();
+        self.sync_from(&super::packs::current(), online, owned, settings, persist)
+    }
+
+    fn sync_from(
+        &mut self,
+        packs: &super::packs::Generation,
+        online: &HashMap<Uuid, OnlinePlayer>,
+        owned: &BTreeMap<Uuid, BTreeSet<String>>,
+        settings: &BTreeMap<Uuid, [u8; 8]>,
+        persist: Option<&Path>,
+    ) -> Vec<(Uuid, Vec<u8>)> {
         if self.generation != packs.number {
             // Everyone is sent the whole book again.
             self.generation = packs.number;
@@ -937,10 +973,23 @@ mod tests {
         let owned = BTreeMap::from([(uuid, BTreeSet::from(["minecraft:stick".to_owned()]))]);
         let mut sync = RecipeSync::default();
         let settings = BTreeMap::new();
-        assert_eq!(sync.sync(&online, &owned, &settings, None).len(), 3);
-        assert!(sync.sync(&online, &owned, &settings, None).is_empty());
+        // Tests that reload packs run at the same time and must not count here.
+        let packs = super::super::packs::current();
+        assert_eq!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .len(),
+            3
+        );
+        assert!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .is_empty()
+        );
         sync.generation = u64::MAX;
-        assert_eq!(sync.sync(&online, &owned, &settings, None).len(), 3);
+        assert_eq!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .len(),
+            3
+        );
         highlights().remove(&uuid);
     }
 

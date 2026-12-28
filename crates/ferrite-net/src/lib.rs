@@ -845,35 +845,53 @@ fn config_init_wire(encoder: &FrameEncoder) -> Arc<[u8]> {
     arc
 }
 
-static CONFIG_WIRE_CACHE: std::sync::OnceLock<
-    parking_lot::RwLock<std::collections::HashMap<ConfigWireKey, Arc<[u8]>>>,
-> = std::sync::OnceLock::new();
+/// The wires for one number of the tags.
+type ConfigWires = (u64, std::collections::HashMap<ConfigWireKey, Arc<[u8]>>);
+static CONFIG_WIRE_CACHE: std::sync::OnceLock<parking_lot::RwLock<ConfigWires>> =
+    std::sync::OnceLock::new();
 
-fn config_registry_wire(encoder: &FrameEncoder, vanilla: &registry::VanillaData) -> Arc<[u8]> {
+/// The registries and tags, and the number of those tags.
+fn config_registry_wire(
+    encoder: &FrameEncoder,
+    vanilla: &registry::VanillaData,
+) -> Result<(u64, Arc<[u8]>)> {
+    let (version, tags) = registry::current_tags()?;
     let key = encoder.compression_config();
     let cache = CONFIG_WIRE_CACHE
-        .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
-    if let Some(wire) = cache.read().get(&key).cloned() {
-        return wire;
+        .get_or_init(|| parking_lot::RwLock::new((version, std::collections::HashMap::new())));
+    let cached = {
+        let cache = cache.read();
+        (cache.0 == version)
+            .then(|| cache.1.get(&key).cloned())
+            .flatten()
+    };
+    if let Some(wire) = cached {
+        return Ok((version, wire));
     }
     let mut wire = Vec::with_capacity(256 * 1024);
     for (name, entries) in &vanilla.registries {
         let frame = RawPacket::of(&ferrite_protocol::packets::configuration::RegistryData {
             registry: name.clone(),
             entries: entries.clone(),
-            entry_data: Vec::new(),
+            entry_data: vanilla.entry_data.get(name).cloned().unwrap_or_default(),
         })
         .to_frame();
         encoder.encode(&frame, &mut wire);
     }
-    encoder.encode(&RawPacket::of(&vanilla.tags).to_frame(), &mut wire);
+    encoder.encode(&RawPacket::of(tags.as_ref()).to_frame(), &mut wire);
     encoder.encode(
         &RawPacket::of(&ferrite_protocol::packets::configuration::FinishConfiguration).to_frame(),
         &mut wire,
     );
     let arc: Arc<[u8]> = Arc::from(wire);
-    cache.write().entry(key).or_insert_with(|| Arc::clone(&arc));
-    arc
+    let mut cache = cache.write();
+    if cache.0 < version {
+        *cache = (version, std::collections::HashMap::new());
+    }
+    if cache.0 == version {
+        cache.1.insert(key, Arc::clone(&arc));
+    }
+    Ok((version, arc))
 }
 
 async fn configure(
@@ -982,7 +1000,7 @@ async fn configure(
             bail!("client did not load the required resource pack");
         }
     }
-    let config_wire = config_registry_wire(&encoder, &vanilla);
+    let (tags_version, config_wire) = config_registry_wire(&encoder, &vanilla)?;
     stream.write_all(&config_wire).await?;
     loop {
         let packet = read_config_packet(
@@ -1005,7 +1023,16 @@ async fn configure(
             "enforce-secure-profile is ignored in offline mode: unsigned chat is accepted"
         );
     }
-    play(stream, decoder, encoder, config, profile, vanilla).await
+    play(
+        stream,
+        decoder,
+        encoder,
+        config,
+        profile,
+        vanilla,
+        tags_version,
+    )
+    .await
 }
 fn resource_pack_complete(action: i32) -> Option<bool> {
     match action {
@@ -1119,6 +1146,7 @@ async fn play(
     config: ServerConfig,
     profile: Profile,
     vanilla: Arc<registry::VanillaData>,
+    tags_version: u64,
 ) -> Result<()> {
     use game::GameMessage;
     tracing::info!(name = %profile.name, address = ?profile.address, "entering play");
@@ -1141,6 +1169,7 @@ async fn play(
     let status = config.status.clone();
     let status_name = profile.name.clone();
     let (outbound, queue) = game::OutboundSender::channel(config.send_queue_bytes);
+    outbound.set_tags_version(tags_version);
     game.send(GameMessage::Joined {
         session,
         uuid,
@@ -2689,7 +2718,7 @@ mod registry_tests {
         );
     }
 }
-mod registry;
+pub mod registry;
 #[cfg(test)]
 #[path = "tests/resource_pack.rs"]
 mod resource_pack_test;

@@ -323,6 +323,8 @@ struct Chan {
     has_items: AtomicBool,
     notify: Notify,
     senders: AtomicUsize,
+    /// Number of the tags the client has, see [`crate::registry::set_tags`].
+    tags: std::sync::atomic::AtomicU64,
 }
 impl Chan {
     #[inline]
@@ -405,6 +407,7 @@ impl OutboundSender {
                 wait: CONSUMER_RUNNING,
             }),
             senders: AtomicUsize::new(1),
+            tags: std::sync::atomic::AtomicU64::new(0),
             notify: Notify::new(),
             overflow: AtomicBool::new(false),
             has_items: AtomicBool::new(false),
@@ -419,6 +422,10 @@ impl OutboundSender {
                 local_head: 0,
             },
         )
+    }
+    /// Notes which tags the client was sent; the number before is returned.
+    pub fn set_tags_version(&self, version: u64) -> u64 {
+        self.chan.tags.swap(version, Ordering::Relaxed)
     }
     /// Queue a packet without blocking. A full queue latches the connection into the
     /// "Timed out" path and drops this packet.

@@ -45,6 +45,7 @@ mod java_order;
 mod java_set;
 mod lighting;
 mod localize;
+pub mod pack_startup;
 mod packs;
 mod painting;
 mod particle_options;
@@ -2934,7 +2935,7 @@ async fn run(
     let parser_registry = ferrite_command::ParserRegistry::load(&registry_dir).ok();
     commands::load_lang(&registry_dir);
     commands_more::load_version(&registry_dir);
-    commands_more::load_dialogs(&registry_dir.join("../data"));
+    commands_more::load_dialogs();
     // A `.fworld` blob holds chunks only; entities, world time/weather and difficulty live in a
     // sidecar folder next to it (`world.fworld` -> `world/`), or restarts would lose them.
     let fworld_sidecar = source.as_ref().and_then(|source| source.fworld_sidecar());
@@ -3245,7 +3246,10 @@ async fn run(
         offload::Latest::spawn(
             "ferrite-recipes",
             move |(online, owned, flags): RecipeSnapshot| {
-                for (target, bytes) in sync.sync(&online, &owned, &flags, dir.as_deref()) {
+                // Recipes are matched by tags, so new tags go first.
+                let mut packets = recipe_packets::tag_updates(&online);
+                packets.extend(sync.sync(&online, &owned, &flags, dir.as_deref()));
+                for (target, bytes) in packets {
                     if let Some(player) = online.get(&target) {
                         let _ = player.outbound.send(Outbound::Packet(bytes.into()));
                     }
