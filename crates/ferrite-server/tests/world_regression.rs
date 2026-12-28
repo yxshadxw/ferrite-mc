@@ -17,7 +17,7 @@ use ferrite_protocol::{
         login::{LoginAcknowledged, LoginStart},
         play::{
             BlockUpdate, ChunkBatchReceived, ChunkData, ClientKeepAlive, ConfirmTeleport,
-            PlayKeepAlive, PositionSync, ServerboundChatCommand,
+            PlayKeepAlive, PositionSync, SectionBlocksUpdate, ServerboundChatCommand,
         },
     },
     types::BlockPos,
@@ -204,13 +204,9 @@ impl Bot {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let (id, body) = self.next_play().await;
-                if id != BLOCK_UPDATE {
-                    continue;
-                }
-                let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
-                let pos = BlockPos::unpack(update.location);
-                if (pos.x, pos.y, pos.z) == at {
-                    return u32::try_from(update.block_state.0).unwrap_or(0);
+                let mut updates = block_updates(id, &body).into_iter();
+                if let Some((_, state)) = updates.find(|(pos, _)| *pos == at) {
+                    return state;
                 }
             }
         })
@@ -229,17 +225,29 @@ impl Bot {
             let Ok((id, body)) = tokio::time::timeout(remaining, self.next_play()).await else {
                 return;
             };
-            if id != BLOCK_UPDATE {
-                continue;
-            }
-            let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
-            let pos = BlockPos::unpack(update.location);
-            assert_ne!(
-                (pos.x, pos.y, pos.z),
-                at,
+            assert!(
+                block_updates(id, &body).iter().all(|(pos, _)| *pos != at),
                 "a player outside the chunk's region received its block update"
             );
         }
+    }
+}
+
+/// The blocks a packet changes: one, or several of a chunk section.
+fn block_updates(id: i32, mut body: &[u8]) -> Vec<((i32, i32, i32), u32)> {
+    if id == BLOCK_UPDATE {
+        let update = BlockUpdate::decode(&mut body).unwrap();
+        let pos = BlockPos::unpack(update.location);
+        let state = u32::try_from(update.block_state.0).unwrap_or(0);
+        vec![((pos.x, pos.y, pos.z), state)]
+    } else if id == SectionBlocksUpdate::ID {
+        let update = SectionBlocksUpdate::decode(&mut body).unwrap();
+        let changes = update.changes();
+        changes
+            .map(|([x, y, z], state)| ((x, y, z), state))
+            .collect()
+    } else {
+        Vec::new()
     }
 }
 

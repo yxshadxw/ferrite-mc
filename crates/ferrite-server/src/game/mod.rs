@@ -8033,7 +8033,7 @@ async fn rcon_round_trip_returns_feedback_and_runs_side_effects() {
     assert_eq!(id, 10);
     assert_eq!(
         failure,
-        "Unknown element 'minecraft:daytime' of type 'minecraft:timeline'"
+        "Can't find element 'minecraft:daytime' of type 'minecraft:timeline'...ry daytime<--[HERE]"
     );
     send(&mut stream, 11, 2, "setblock 8 80 8 minecraft:water").await;
     assert_eq!(
