@@ -6322,6 +6322,9 @@ impl Player {
             // An egg keeps its item too: brown and blue ones look and hatch differently.
             let contents =
                 (kind.is_potion() || kind == arrow::Kind::Egg).then(|| stack.copy_with_count(1));
+            if let Some(name) = stack.name() {
+                self.stats.used(name);
+            }
             self.menus.launched.push((kind, contents));
             self.swing_arm(hand == 1, None, false);
             return;
@@ -6338,12 +6341,14 @@ impl Player {
                     },
                 );
             }
+            self.stats.used("minecraft:ender_eye");
             self.eye_throws
                 .push([self.pos[0], self.pos[1] + 1.62 - 0.1, self.pos[2]]);
             self.swing_arm(hand == 1, None, true);
             return;
         }
         if stack.name() == Some("minecraft:map") {
+            self.stats.used("minecraft:map");
             self.use_empty_map(slot);
             self.swing_arm(hand == 1, None, true);
             return;
@@ -6368,11 +6373,13 @@ impl Player {
                         },
                     );
                 }
+                self.stats.used("minecraft:firework_rocket");
                 self.firework_launches.push((1, 0, Some(self.uuid)));
                 self.swing_arm(hand == 1, None, false);
                 return;
             }
             Some("minecraft:goat_horn") => {
+                self.stats.used("minecraft:goat_horn");
                 // `InstrumentItem.play`: the player's own client plays the horn itself.
                 let instrument = match stack
                     .effective_component(ferrite_item::component_ids::INSTRUMENT)
@@ -32576,6 +32583,19 @@ mod tests {
                 .all(|(uuid, _)| *uuid != cloud)
         );
         assert_eq!(region.pending_mob_effects.len(), 1);
+    }
+
+    #[test]
+    fn only_a_committed_throw_awards_use() {
+        let ctx = tick_context();
+        let mut player = test_player(Uuid::from_u128(0xABE), 1, [0., 64., 0.], 0, &ctx);
+        let slot = player.hand_slot(0);
+        player.inventory.set(slot, ferrite_item::ItemStack::from_name("minecraft:snowball").unwrap());
+        player.start_use(2);
+        player.start_use(0);
+        player.start_use(0);
+        assert_eq!(player.menus.launched.len(), 1);
+        assert_eq!(player.stats.packet().0.iter().filter(|e| e.category == 2 && e.value == 1).count(), 1);
     }
 
     #[test]
