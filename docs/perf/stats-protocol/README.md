@@ -24,6 +24,7 @@ export CARGO_BUILD_JOBS=6
 cargo build --release -p ferrite-server --bin ferrite-server
 python3 -B tools/compare_stats.py "$ACCEPTED_EULA" --extended > stats.json
 python3 -B tools/check_editor_packets.py "$ACCEPTED_EULA"
+python3 -B tools/check_automatic_scores.py "$ACCEPTED_EULA"
 ```
 
 확장 시나리오에서는 횃불을 설치한 자리에 채굴 패킷을 보내고 드롭을 습득한다. 참나무 원목으로 판자 네 개를 제작하고 내구도가 1 남은 철검으로 닭을 처치한다. 소를 피해 출처로 지정한 명령으로 사망한다. 전리품 위치에 따라 닭고기 습득이 달라지는 것을 확인하고 두 서버 모두 몹 전리품을 껐다. 난이도도 양쪽 모두 보통으로 명시했다. 몹 AI는 이 시나리오의 검증 대상에서 제외했다.
@@ -39,6 +40,10 @@ python3 -B tools/check_editor_packets.py "$ACCEPTED_EULA"
 봇이 패킷 전송과 콘솔 입력 사이를 실제 경과 시간으로 기다린다. 서버별 틱 경계와 처리 지연에 따라 접속, 사망, 퇴장이 서로 다른 틱에 반영될 수 있다. 같은 틱 수를 강제한 시험은 아니므로 시간 차이 중 집계 로직이 차지하는 부분은 분리할 수 없다. 이 비교는 모든 custom 통계의 동작 일치를 입증하지 않는다.
 
 초기 대조에서는 마지막 일격의 철검 사용과 사망 원인인 소가 Ferrite에 기록되지 않았다. 내구도 차감 전에 무기 사용을 기록하고, 피해 출처 정보를 플레이어 소유 리전에 전달한 뒤 두 값이 모두 1로 일치했다. 최초 비교용 봇은 화이트리스트, 순간이동 확인 본문 누락, 클라이언트 틱 종료 누락으로 접속이나 이동에 실패했다. 로컬 전용 화이트리스트 설정과 프로토콜 777 형식으로 수정했다.
+
+## 두 플레이어의 점수판
+
+`tools/check_automatic_scores.py`는 새 Ferrite 월드에서 두 봇의 팀을 파랑과 빨강으로 설정한다. 첫 번째 봇의 연결에서 양쪽의 점수 패킷을 읽는다. 체력 20, 음식 20, 공기 300, 방어력 0과 경험치·레벨 0을 확인했다. 철 흉갑 착용 후 방어력 6, 경험치 7 부여 후 레벨 1이 반영됐다. 공격자를 지정한 피해 명령 후 피해자의 체력 0과 `deathCount`, `killedByTeam.blue`, 플레이어에게 죽은 통계가 확인됐다. 공격자의 `playerKillCount`, `totalKillCount`, `teamkill.red`, 플레이어 처치 통계는 각각 1이었다.
 
 ## 워크스페이스와 월드
 
