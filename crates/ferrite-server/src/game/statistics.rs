@@ -39,14 +39,18 @@ pub(super) struct Counters {
     pub(super) changes: Option<Vec<Change>>,
 }
 
-fn path(player: &Path) -> PathBuf {
+fn stats_root(player: &Path) -> &Path {
     let dir = player.parent().unwrap();
-    let base = if dir.ends_with("playerdata") {
+    if dir.ends_with("playerdata") {
         dir.parent().unwrap_or(dir)
     } else {
         dir
-    };
-    base.join("stats").join(player.file_name().unwrap())
+    }
+}
+fn path(player: &Path) -> PathBuf {
+    stats_root(player)
+        .join("players/stats")
+        .join(player.file_name().unwrap())
 }
 impl Counters {
     fn add(&mut self, index: usize) {
@@ -177,7 +181,16 @@ impl Counters {
         struct Document {
             stats: BTreeMap<String, BTreeMap<String, i32>>,
         }
-        let doc: Document = serde_json::from_slice(&fs::read(path(player))?)?;
+        // Existing Ferrite worlds kept this directly under the world root.
+        let bytes = match fs::read(path(player)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::read(
+                stats_root(player)
+                    .join("stats")
+                    .join(player.file_name().unwrap()),
+            )?,
+            result => result?,
+        };
+        let doc: Document = serde_json::from_slice(&bytes)?;
         let mut result = Self {
             other: doc.stats,
             ..Self::default()
@@ -336,4 +349,22 @@ fn gameplay_counters_use_registry_ids_and_survive_restart() {
             value,
         }));
     }
+}
+
+#[test]
+fn use_legacy_statistics_only_until_the_first_vanilla_save() {
+    let root = tempfile::tempdir().unwrap();
+    let player = root.path().join("playerdata/test.json");
+    let old = root.path().join("stats/test.json");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(
+        &old,
+        r#"{"stats":{"minecraft:custom":{"minecraft:leave_game":7}}}"#,
+    )
+    .unwrap();
+    let mut stats = Counters::load(&player);
+    stats.leave();
+    stats.write(&player).unwrap();
+    assert!(root.path().join("players/stats/test.json").is_file());
+    assert_eq!(Counters::load(&player).values[0], Some(8));
 }
