@@ -221,7 +221,7 @@ public final class BlockStates {
         return read;
     }
 
-    private static JsonElement ask(String op, String request) {
+    static JsonElement ask(String op, String request) {
         JsonElement answer = JsonParser.parseString(Bootstrap.hostCall(op, request));
         if (answer instanceof JsonObject object
                 && object.has("ok")

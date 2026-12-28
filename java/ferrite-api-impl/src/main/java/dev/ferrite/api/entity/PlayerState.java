@@ -172,7 +172,7 @@ public final class PlayerState {
     private Long playerTimeOffset;
     private boolean playerTimeRelative = true;
     private org.bukkit.WeatherType playerWeather;
-    private org.bukkit.inventory.ItemStack cursorItem;
+    private dev.ferrite.api.inventory.Windows windows;
     private org.bukkit.inventory.EquipmentSlot activeItemHand;
     private int activeItemRemainingTime;
     private int activeItemUseTicks;
@@ -245,6 +245,7 @@ public final class PlayerState {
         reading = true;
         try {
             inventory.flush();
+            windows.flush();
             JsonObject request = new JsonObject();
             request.addProperty("uuid", uniqueId.toString());
             request.addProperty("inventory", inventory.revision());
@@ -258,6 +259,7 @@ public final class PlayerState {
     }
 
     private void take(JsonObject view, int now) {
+        windows.take(view);
         held.values().removeIf(until -> now >= until);
         held.keySet().forEach(view::remove);
         if (view.has("at")) {
@@ -342,7 +344,7 @@ public final class PlayerState {
             inventory.receiveHeld(view.get("slot").getAsInt());
         }
         if (view.has("inventory") && view.get("inventory").isJsonObject()) {
-            inventory.receive(view.getAsJsonObject("inventory"), now);
+            inventory.receive(view.getAsJsonObject("inventory"), windows.applied());
         }
     }
 
@@ -376,6 +378,15 @@ public final class PlayerState {
             change.addProperty("uuid", uniqueId.toString());
             FerriteEntity.ask("player.change", change);
         }
+    }
+
+    /** The same before anything else happens to the player. Returns the number of the change. */
+    long tellItems(JsonObject change) {
+        if (!world.hosted()) {
+            return 0;
+        }
+        change.addProperty("uuid", uniqueId.toString());
+        return dev.ferrite.api.inventory.Windows.number(FerriteEntity.ask("player.items", change));
     }
 
     void tell(String name, Object value) {
@@ -1498,14 +1509,18 @@ public final class PlayerState {
         this.playerWeather = playerWeather;
     }
 
-    public org.bukkit.inventory.ItemStack cursorItem() {
-        return cursorItem == null ? null : cursorItem.clone();
+    /** Whether there is a server that knows the player. */
+    boolean hosted() {
+        return online && world.hosted();
     }
 
-    public void setCursorItem(org.bukkit.inventory.ItemStack cursorItem) {
-        this.cursorItem = (cursorItem == null || cursorItem.getType().isAir() || cursorItem.getAmount() <= 0)
-                ? null
-                : cursorItem.clone();
+    /** What the player looks into. */
+    public dev.ferrite.api.inventory.Windows windows() {
+        return windows;
+    }
+
+    void setWindows(dev.ferrite.api.inventory.Windows windows) {
+        this.windows = windows;
     }
 
     public org.bukkit.inventory.EquipmentSlot activeItemHand() {

@@ -14,6 +14,7 @@ import static dev.ferrite.api.item.FerriteItemTree.with;
 
 import com.destroystokyo.paper.profile.PlayerProfile;
 import com.destroystokyo.paper.profile.ProfileProperty;
+import dev.ferrite.api.block.ItemTiles;
 import dev.ferrite.api.entity.FerritePlayerProfile;
 import io.papermc.paper.potion.SuspiciousEffectEntry;
 import io.papermc.paper.registry.RegistryAccess;
@@ -98,7 +99,7 @@ public final class FerriteTypedMetas {
     /** {@code meta} itself, or its content in the type that belongs to {@code material}. */
     public static FerriteItemMeta fit(FerriteItemMeta meta, Material material) {
         FerriteItemMeta fitting = create(material);
-        if (fitting.getClass() == meta.getClass()) {
+        if (fitting.getClass() == meta.getClass() && !(fitting instanceof PlacedMeta)) {
             return meta.clone();
         }
         meta.copyTo(fitting);
@@ -183,7 +184,7 @@ public final class FerriteTypedMetas {
                 || name.endsWith("_BOOTS")) {
             return Armor::new;
         }
-        return FerriteItemMeta::new;
+        return ItemTiles.has(material) ? () -> new PlacedMeta(material) : FerriteItemMeta::new;
     }
 
     private static NamespacedKey key(Object id) {

@@ -4,6 +4,8 @@ import dev.ferrite.api.command.FerriteCommandDispatcher;
 import dev.ferrite.api.command.FerriteConsoleSender;
 import dev.ferrite.api.command.FerriteHelpMap;
 import dev.ferrite.api.entity.FerritePlayer;
+import dev.ferrite.api.inventory.Flushed;
+import dev.ferrite.api.inventory.Mirror;
 import dev.ferrite.api.entity.PlayerState;
 import dev.ferrite.api.internal.FerriteContext;
 import dev.ferrite.api.internal.FerriteMainThread;
@@ -65,8 +67,10 @@ public final class FerriteRuntime {
     private volatile int maxPlayers;
     private volatile int currentTick;
     private volatile int moment;
-    private final java.util.Set<dev.ferrite.api.entity.FerritePlayerInventory> touched =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** By identity: two objects for the same slots may both have changes. */
+    private final Map<Flushed, Boolean> touched =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+    private final List<Mirror> mirrors = new ArrayList<>();
     private final int port;
 
     private final FerriteMainThread mainThread;
@@ -284,6 +288,7 @@ public final class FerriteRuntime {
         nextMoment();
         mainThread.runWaiting();
         scheduler.tick();
+        mirrors.removeIf(mirror -> !mirror.tick());
         flush();
     }
 
@@ -297,16 +302,26 @@ public final class FerriteRuntime {
     }
 
     /** A plugin has stacks of this inventory in its hands and may change them. */
-    public void touched(dev.ferrite.api.entity.FerritePlayerInventory inventory) {
-        touched.add(inventory);
+    public void touched(Flushed inventory) {
+        touched.put(inventory, true);
+    }
+
+    /** The windows over slots that are kept elsewhere. */
+    public List<Mirror> mirrors() {
+        return mirrors;
     }
 
     /** Sends the server what plugins changed on the stacks they were given. */
     public void flush() {
-        for (var inventory : touched) {
-            touched.remove(inventory);
-            inventory.flush();
+        if (touched.isEmpty()) {
+            return;
         }
+        List<Flushed> changed;
+        synchronized (touched) {
+            changed = List.copyOf(touched.keySet());
+            touched.clear();
+        }
+        changed.forEach(Flushed::flush);
     }
 
     public int currentTick() {
@@ -461,6 +476,7 @@ public final class FerriteRuntime {
         if (player == null) {
             return message;
         }
+        player.closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.DISCONNECT);
         PlayerQuitEvent event = new PlayerQuitEvent(
                 player,
                 player.state().leaveMessage(message),
@@ -468,7 +484,6 @@ public final class FerriteRuntime {
                         ? PlayerQuitEvent.QuitReason.KICKED
                         : PlayerQuitEvent.QuitReason.DISCONNECTED);
         pluginManager.callEvent(event);
-        player.closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.DISCONNECT);
         players.remove(uniqueId);
         player.forgetPermissions();
         player.state().setOnline(false);

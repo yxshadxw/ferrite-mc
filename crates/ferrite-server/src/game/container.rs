@@ -69,6 +69,12 @@ pub struct Containers {
     /// State from the start of a drag, kept only long enough to give a listener the chance to
     /// cancel the finished drag.
     drag: Option<DragStart>,
+    /// Which window is open, for plugins; see [`super::plugin_menus`].
+    pub(super) token: i64,
+    /// Its title: the key of a translation, or a component.
+    pub(super) title: String,
+    /// What the window last made something out of when plugins were asked about the result.
+    pub(super) prepared: (Vec<ItemStack>, String),
     /// Per-player 27-slot Ender Chest inventory (`Player.enderChestInventory`).
     pub ender_chest: [ItemStack; 27],
     /// Mobs poured out of their buckets this tick, spawned by the region: kind, position and
@@ -120,10 +126,13 @@ pub enum OpenAt {
     Animal(uuid::Uuid),
     /// A villager or wandering trader, by entity uuid; its offers' uses are copied back.
     Trader(uuid::Uuid),
-    /// An ender chest block; its 27 slots live on the player (`Containers::ender_chest`).
-    EnderChest([i32; 3]),
+    /// The player's own ender chest (`Containers::ender_chest`), and the block they opened it
+    /// with unless a plugin did.
+    EnderChest(Option<[i32; 3]>),
     /// A container minecart or chest boat; its slots live in [`super::entity_chest`] by uuid.
     EntityChest(uuid::Uuid),
+    /// An inventory a plugin made.
+    Made(super::plugin_menus::Made),
 }
 
 /// Bukkit's `ClickType` and `InventoryAction` names for a vanilla click. The action is the
@@ -145,18 +154,8 @@ fn click_names(input: ClickInput, button: i8) -> (&'static str, &'static str) {
     }
 }
 
-/// The plugin-facing form of a stack, for `InventoryDragEvent`'s cursors and slot map.
-fn item_snapshot(stack: &ItemStack) -> crate::game::plugin_types::ItemSnapshot {
-    crate::game::plugin_types::ItemSnapshot {
-        material: ferrite_item::item_name(stack.item)
-            .unwrap_or("minecraft:air")
-            .to_owned(),
-        amount: u8::try_from(stack.count).unwrap_or(u8::MAX),
-    }
-}
-
 /// The block name at a position (vanilla `Level.getBlockState`).
-fn block_name(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<&'static str> {
+pub(super) fn block_name(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> Option<&'static str> {
     source
         .block(x, y, z)
         .and_then(|state| u16::try_from(state).ok())
@@ -193,6 +192,9 @@ impl Default for Containers {
             tree_growth: Vec::new(),
             broken_entities: Default::default(),
             drag: None,
+            token: 0,
+            title: String::new(),
+            prepared: Default::default(),
             ender_chest: std::array::from_fn(|_| ItemStack::empty()),
         }
     }
@@ -452,7 +454,7 @@ impl Player {
         let out = self.menus.current().broadcast_changes(&self.inventory);
         emit(self, out);
         if !self.container_still_valid() {
-            self.close_open_container();
+            self.close_open_container("CANT_USE");
         }
     }
 
@@ -483,7 +485,7 @@ impl Player {
             return true;
         };
         match &self.menus.open_at {
-            None => true,
+            None | Some(OpenAt::Made(_) | OpenAt::EnderChest(None)) => true,
             Some(OpenAt::Table([x, y, z])) => {
                 let table = ferrite_data::blocks::default_state("crafting_table").map(u32::from);
                 let present = source.block(*x, *y, *z);
@@ -492,7 +494,8 @@ impl Player {
             // A double chest stays usable while both halves are there and in reach.
             Some(OpenAt::Inventory(opened)) => {
                 block_container::still_there(source, opened)
-                    && opened.parts.iter().all(|&pos| self.within_reach(pos))
+                    && (self.menus.token < 0
+                        || opened.parts.iter().all(|&pos| self.within_reach(pos)))
             }
             Some(OpenAt::Furnace([x, y, z])) => {
                 block_name(source, [*x, *y, *z])
@@ -521,7 +524,7 @@ impl Player {
                 block_name(source, [*x, *y, *z]) == Some("minecraft:crafter")
                     && self.within_reach([*x, *y, *z])
             }
-            Some(OpenAt::EnderChest([x, y, z])) => {
+            Some(OpenAt::EnderChest(Some([x, y, z]))) => {
                 block_name(source, [*x, *y, *z]) == Some("minecraft:ender_chest")
                     && self.within_reach([*x, *y, *z])
             }
@@ -556,7 +559,7 @@ impl Player {
     }
 
     /// Vanilla `closeContainer`: tells the client, then closes on the server.
-    fn close_open_container(&mut self) {
+    pub(super) fn close_open_container(&mut self, reason: &'static str) {
         if let Some(window) = self.menus.open.as_ref().map(Menu::container_id) {
             send(
                 self,
@@ -564,14 +567,14 @@ impl Player {
                     window: VarInt(window),
                 },
             );
-            self.close_container();
+            self.close_container(reason);
         }
     }
 
     /// Closes the open menu and tells the client. Used when a trade menu's merchant is no
     /// longer owned by this region, so its snapshot cannot be used across a hand-off.
     pub fn close_open_menu(&mut self) {
-        self.close_open_container();
+        self.close_open_container("CANT_USE");
     }
 
     /// Vanilla `handleContainerClick`.
@@ -620,11 +623,6 @@ impl Player {
         let Some(input) = ClickInput::from_id(p.input.0) else {
             return;
         };
-        let clicked_before = usize::try_from(p.slot)
-            .ok()
-            .filter(|&slot| slot < menu.len())
-            .map(|slot| menu.slot(&self.inventory, slot).clone());
-        let carried_before = menu.carried().clone();
         // Bukkit's `InventoryClickEvent`: a listener that cancels it leaves the menu as it was
         // and the client is shown the real contents again.
         if input != ClickInput::QuickCraft
@@ -633,25 +631,39 @@ impl Player {
             let (click, action) = click_names(input, p.button);
             let allowed = plugins
                 .inventory_clicked(self.uuid, &self.name, i32::from(p.slot), click, action)
-                .unwrap_or(true);
+                .unwrap_or(true)
+                && self.may_click(input, p.button, p.slot);
+            let menu = self.menus.current();
+            // A plugin closed the window or opened another one.
+            if menu.container_id() != p.window.0 {
+                return;
+            }
             if !allowed {
-                let menu = self
-                    .menus
-                    .open
-                    .as_mut()
-                    .unwrap_or(&mut self.menus.inventory);
                 let full = menu.broadcast_full_state(&self.inventory);
                 emit(self, vec![full]);
                 return;
             }
         }
+        // Another viewer or a plugin may have changed a shared container since this player last
+        // saw it.
+        self.load_shared_contents();
+        let menu = self
+            .menus
+            .open
+            .as_mut()
+            .unwrap_or(&mut self.menus.inventory);
+        let clicked_before = usize::try_from(p.slot)
+            .ok()
+            .filter(|&slot| slot < menu.len())
+            .map(|slot| menu.slot(&self.inventory, slot).clone());
+        let carried_before = menu.carried().clone();
         // Bukkit's `InventoryDragEvent`: a QuickCraft drag starts with status 0, adds slots
         // with status 1 and applies with status 2. Remember the menu before the drag applies
         // so a listener that cancels gets the pre-drag state back; the drag math itself stays
         // in `ferrite-inventory`.
         let drag_status = (input == ClickInput::QuickCraft).then(|| i32::from(p.button) & 3);
         if drag_status == Some(0) {
-            let snapshot = self.plugins.as_ref().map(|_| {
+            let snapshot = self.drags_matter().then(|| {
                 let menu = self.menus.open.as_ref().unwrap_or(&self.menus.inventory);
                 DragStart {
                     container_id: menu.container_id(),
@@ -748,18 +760,6 @@ impl Player {
             emit(self, out);
             return;
         }
-        // Another viewer may have changed a shared container since this player last saw it.
-        if let (Some(OpenAt::Inventory(opened)), Some(source)) = (&self.menus.open_at, &self.source)
-        {
-            let items = block_container::load(source, opened);
-            menu.container_mut().clone_from_slice(&items);
-        }
-        if let Some(OpenAt::Animal(animal)) = &self.menus.open_at {
-            // Slots 0 and 1 are the saddle and armour; the chest follows.
-            let chest = menu.container_mut();
-            let len = chest.len();
-            chest[2..].clone_from_slice(&super::equine_chest::load(*animal, len - 2));
-        }
         // `EnchantmentMenu.slotsChanged` counts the shelves again every time the slots change.
         if let (Some(OpenAt::Block(at, "minecraft:enchanting_table")), Some(source)) =
             (&self.menus.open_at, &self.source)
@@ -774,6 +774,7 @@ impl Player {
         } else {
             Vec::new()
         };
+        let shared_before = menu.container().to_vec();
         let mut clicker = Clicker::new(&mut self.inventory, infinite, menu_crafter);
         if let Some(maps) = &maps {
             clicker = clicker.with_maps(maps);
@@ -813,75 +814,26 @@ impl Player {
         if removed_from_slot || (is_bundle(&carried_before) && !is_bundle(menu.carried())) {
             self.survival.bundle_selected = -1;
         }
-        if let (Some(OpenAt::Inventory(opened)), Some(source)) = (&self.menus.open_at, &self.source)
-        {
-            block_container::store(source, opened, menu.container());
-        }
-        if let (Some(OpenAt::Crafter(pos)), Some(source)) = (&self.menus.open_at, &self.source) {
-            store_crafter(source, *pos, menu);
-        }
-        if let Some(OpenAt::Animal(animal)) = &self.menus.open_at {
-            super::equine_chest::store(*animal, &menu.container()[2..]);
-        }
-        if matches!(&self.menus.open_at, Some(OpenAt::EnderChest(_)))
-            && menu.container().len() == self.menus.ender_chest.len()
-        {
-            self.menus.ender_chest.clone_from_slice(menu.container());
-        }
-        if let Some(OpenAt::EntityChest(entity_id)) = &self.menus.open_at {
-            super::entity_chest::store_open(*entity_id, menu.container());
-        }
         // One `InventoryDragEvent` for the slots whose contents the drag changed. Cancelling
         // restores the menu from the start of the drag and resends its whole state.
         if let Some(start) = finished_drag
             && start.container_id == menu.container_id()
-            && let Some(plugins) = self.plugins.clone()
         {
             let before = start.menu.items(&start.inventory);
-            let after = menu.items(&self.inventory);
-            let changed: Vec<(i32, crate::game::plugin_types::ItemSnapshot)> = after
-                .iter()
-                .enumerate()
-                .filter(|(slot, item)| before.get(*slot) != Some(*item))
-                .map(|(slot, item)| (slot as i32, item_snapshot(item)))
-                .collect();
-            if !changed.is_empty() {
-                let old_cursor = item_snapshot(start.menu.carried());
-                let new_cursor = item_snapshot(menu.carried());
-                let allowed = plugins
-                    .inventory_dragged(self.uuid, &self.name, &old_cursor, &new_cursor, &changed)
-                    .unwrap_or(true);
-                if !allowed {
-                    // The click was already persisted for chests and animal inventories;
-                    // restore the start-of-drag container as well as the menu.
-                    if let (Some(OpenAt::Inventory(opened)), Some(source)) =
-                        (&self.menus.open_at, &self.source)
-                    {
-                        block_container::store(source, opened, start.menu.container());
-                    }
-                    if let (Some(OpenAt::Crafter(pos)), Some(source)) =
-                        (&self.menus.open_at, &self.source)
-                    {
-                        store_crafter(source, *pos, &start.menu);
-                    }
-                    if let Some(OpenAt::Animal(animal)) = &self.menus.open_at {
-                        super::equine_chest::store(*animal, &start.menu.container()[2..]);
-                    }
-                    if matches!(&self.menus.open_at, Some(OpenAt::EnderChest(_)))
-                        && start.menu.container().len() == self.menus.ender_chest.len()
-                    {
-                        self.menus
-                            .ender_chest
-                            .clone_from_slice(start.menu.container());
-                    }
-                    *menu = start.menu;
-                    self.inventory = start.inventory;
-                    let full = menu.broadcast_full_state(&self.inventory);
-                    emit(self, vec![full]);
-                    return;
-                }
+            if !self.may_drag(p.button, (&before, start.menu.carried())) {
+                let menu = self
+                    .menus
+                    .open
+                    .as_mut()
+                    .unwrap_or(&mut self.menus.inventory);
+                *menu = start.menu;
+                self.inventory = start.inventory;
+                let full = menu.broadcast_full_state(&self.inventory);
+                emit(self, vec![full]);
+                return;
             }
         }
+        self.store_shared(&shared_before);
         self.menus.thrown.extend(drops);
         // `GrindstoneMenu$4.onTake` awards through `ContainerLevelAccess`: only a grindstone
         // block spawns the orbs; one opened without a block pays nothing.
@@ -919,6 +871,29 @@ impl Player {
         if levels > 0 {
             self.spend_levels(levels);
         }
+        self.prepare();
+    }
+
+    /// Writes what the player changed in the open menu since it held `before` back to whoever
+    /// shares the items.
+    pub(super) fn store_shared(&self, before: &[ItemStack]) {
+        let (Some(at), Some(menu)) = (&self.menus.open_at, &self.menus.open) else {
+            return;
+        };
+        match (at, &self.source) {
+            (OpenAt::Inventory(opened), Some(source)) => {
+                block_container::store(source, opened, menu.container());
+            }
+            (OpenAt::Crafter(pos), Some(source)) => store_crafter(source, *pos, menu),
+            (OpenAt::Animal(animal), _) => {
+                super::equine_chest::store(*animal, &menu.container()[2..]);
+            }
+            (OpenAt::EntityChest(entity), _) => {
+                super::entity_chest::store_open(*entity, menu.container());
+            }
+            (OpenAt::Made(made), _) => made.store(before, menu.container()),
+            _ => {}
+        }
     }
 
     /// Vanilla `ServerPlayer.handleRenameItem`: only an anvil menu accepts a rename, and the name
@@ -928,6 +903,7 @@ impl Player {
             return;
         };
         menu.rename(name.chars().take(50).collect(), crafter());
+        self.prepare();
         let out = self.menus.current().broadcast_changes(&self.inventory);
         emit(self, out);
     }
@@ -1296,7 +1272,7 @@ impl Player {
     }
 
     /// Writes an open station menu's items and timers back to its block entity.
-    fn save_station(&mut self) {
+    pub(super) fn save_station(&mut self) {
         let Some(at) = self.menus.open_at.clone() else {
             return;
         };
@@ -1382,6 +1358,13 @@ impl Player {
                     menu.container_mut().clone_from_slice(&items);
                 }
             }
+            (Some(OpenAt::Made(made)), _, Some(menu)) => made.load(menu.container_mut()),
+            (Some(OpenAt::Animal(animal)), _, Some(menu)) => {
+                // Slots 0 and 1 are the saddle and armour; the chest follows.
+                let chest = menu.container_mut();
+                let len = chest.len();
+                chest[2..].clone_from_slice(&super::equine_chest::load(*animal, len - 2));
+            }
             (Some(OpenAt::Lectern(pos)), Some(source), Some(menu)) => {
                 if let Some((book, page)) = super::block_entities_extra::lectern_book(source, *pos)
                 {
@@ -1421,7 +1404,7 @@ impl Player {
         saddle: ItemStack,
         armor: ItemStack,
     ) {
-        self.close_open_container();
+        self.close_open_container("OPEN_NEW");
         let id = self.menus.next_id();
         let mut menu = Menu::horse(id, columns, llama);
         let chest = menu.container_mut();
@@ -1429,6 +1412,15 @@ impl Player {
         chest[0] = saddle;
         chest[1] = armor;
         chest[2..].clone_from_slice(&super::equine_chest::load(animal, len - 2));
+        self.menus.open = Some(menu);
+        self.menus.open_at = Some(OpenAt::Animal(animal));
+        self.menus.token = super::plugin_menus::next_token();
+        self.menus.title = "container.horse".to_owned();
+        if self.may_open().is_none() {
+            self.menus.open = None;
+            self.menus.open_at = None;
+            return;
+        }
         send(
             self,
             &ferrite_protocol::packets::play::MountScreenOpen {
@@ -1437,10 +1429,9 @@ impl Player {
                 entity: entity_id,
             },
         );
+        let menu = self.menus.current();
         let full = menu.broadcast_full_state(&self.inventory);
         let data = menu.broadcast_changes(&self.inventory);
-        self.menus.open = Some(menu);
-        self.menus.open_at = Some(OpenAt::Animal(animal));
         emit(self, std::iter::once(full).chain(data).collect());
     }
 
@@ -1461,7 +1452,7 @@ impl Player {
     /// (a pending transfer is completed at its destination position).
     pub fn save_on_exit(&mut self) {
         self.stats.leave();
-        self.close_container();
+        self.close_container("DISCONNECT");
         self.save_player_data();
     }
 
@@ -1495,11 +1486,11 @@ impl Player {
         }
     }
 
-    pub fn close_container(&mut self) {
+    /// `reason` is Bukkit's.
+    pub fn close_container(&mut self, reason: &'static str) {
         self.menus.drag = None;
-        if let Some(plugins) = self.plugins.clone() {
-            let _ = plugins.inventory_closed(self.uuid, &self.name);
-        }
+        self.menus.prepared = Default::default();
+        self.tell_closing(reason);
         self.save_station();
         if let Some(prev) = self.menus.open_at.take() {
             self.notify_container_lid(&prev, false);
@@ -1525,9 +1516,21 @@ impl Player {
     /// then the client gets `open_screen` and the menu's full contents. `at` is the block the
     /// menu belongs to.
     pub fn open_menu(&mut self, make: impl FnOnce(i32) -> Menu, title: &str, at: Option<OpenAt>) {
-        self.close_open_container();
+        self.open_window(make, title, at, None);
+    }
+
+    /// The same for a window a plugin opens, which has a `token` already and whose
+    /// `InventoryOpenEvent` is over.
+    pub(super) fn open_window(
+        &mut self,
+        make: impl FnOnce(i32) -> Menu,
+        title: &str,
+        at: Option<OpenAt>,
+        token: Option<i64>,
+    ) {
+        self.close_open_container("OPEN_NEW");
         let id = self.menus.next_id();
-        let mut menu = make(id);
+        let menu = make(id);
         let Some(kind) = menu.kind().menu_type() else {
             return;
         };
@@ -1535,22 +1538,41 @@ impl Player {
             tracing::warn!(kind, "unknown menu type");
             return;
         };
+        self.menus.open = Some(menu);
+        self.menus.open_at = at;
+        self.menus.token = token.unwrap_or_else(super::plugin_menus::next_token);
+        self.menus.title = title.to_owned();
+        self.load_shared_contents();
+        if token.is_none() {
+            match self.may_open() {
+                None => {
+                    self.menus.open = None;
+                    self.menus.open_at = None;
+                    return;
+                }
+                Some(Some(title)) => self.menus.title = title,
+                Some(None) => {}
+            }
+        }
+        if let Some(open_at) = &self.menus.open_at {
+            self.notify_container_lid(open_at, true);
+        }
+        if ferrite_protocol::types::PlainText(self.menus.title.clone()).is_component() {
+            self.show_screen();
+            return;
+        }
         send(
             self,
             &OpenScreen {
                 window: VarInt(id),
                 menu: VarInt(menu_type),
-                title: ferrite_protocol::types::Translatable(title.into()),
+                title: ferrite_protocol::types::Translatable(self.menus.title.clone()),
             },
         );
+        let menu = self.menus.current();
         let full = menu.broadcast_full_state(&self.inventory);
         // Container data (furnace lit/progress, anvil cost, ...) follows the contents.
         let data = menu.broadcast_changes(&self.inventory);
-        self.menus.open = Some(menu);
-        if let Some(ref open_at) = at {
-            self.notify_container_lid(open_at, true);
-        }
-        self.menus.open_at = at;
         emit(self, std::iter::once(full).chain(data).collect());
     }
 
@@ -1590,7 +1612,7 @@ impl Player {
                     ),
                     _ => return,
                 },
-                OpenAt::EnderChest(pos) => (
+                OpenAt::EnderChest(Some(pos)) => (
                     vec![*pos],
                     Some("minecraft:ender_chest"),
                     Some(if open {
@@ -1665,44 +1687,6 @@ impl Player {
         }
     }
 
-    /// A plugin's `Player#openInventory`: a chest screen over `items` that belongs to no block,
-    /// so it stays open until the player or the plugin closes it. Unknown materials show as
-    /// empty slots rather than failing the whole menu.
-    pub fn open_plugin_inventory(
-        &mut self,
-        title: &str,
-        rows: u8,
-        shulker: bool,
-        items: &[Option<crate::game::plugin_types::ItemSnapshot>],
-    ) {
-        let stacks: Vec<ItemStack> = items
-            .iter()
-            .map(|item| {
-                item.as_ref()
-                    .and_then(|item| {
-                        let id = ferrite_item::item_id(&item.material)?;
-                        Some(ItemStack::with_count(id, i32::from(item.amount)))
-                    })
-                    .unwrap_or_else(ItemStack::empty)
-            })
-            .collect();
-        self.open_menu(
-            |id| {
-                let mut menu = if shulker {
-                    Menu::shulker_box(id)
-                } else {
-                    Menu::generic(id, rows)
-                };
-                let slots = menu.container_mut();
-                let count = slots.len().min(stacks.len());
-                slots[..count].clone_from_slice(&stacks[..count]);
-                menu
-            },
-            title,
-            None,
-        );
-    }
-
     /// A plugin's `Player#openWorkbench`, `openAnvil`, ...: the vanilla station menu with no
     /// block behind it, so it stays open until closed. Unknown names are ignored.
     pub fn open_plugin_station(&mut self, station: &str) {
@@ -1744,7 +1728,7 @@ impl Player {
     }
 
     /// A creative viewer's anvil has no 40-level cap.
-    fn grant_infinite_materials(&mut self) {
+    pub(super) fn grant_infinite_materials(&mut self) {
         let creative = self.gamemode == 1;
         if let Some(menu) = self.menus.open.as_mut() {
             menu.set_infinite_materials(creative);
@@ -2198,11 +2182,6 @@ impl Player {
         }
     }
 
-    /// A plugin's `Player#closeInventory`; the client gets `container_close` first.
-    pub fn close_plugin_inventory(&mut self) {
-        self.close_open_container();
-    }
-
     /// Vanilla `useWithoutItem` of blocks with a menu: a crafting table opens `CraftingMenu`
     /// (`CraftingTableBlock`), a chest or barrel a `ChestMenu` over its items (`ChestBlock`,
     /// `BarrelBlock`). Using them opens the menu instead of placing the held item; returns
@@ -2400,7 +2379,7 @@ impl Player {
                     menu
                 },
                 "container.enderchest",
-                Some(OpenAt::EnderChest([pos.x, pos.y, pos.z])),
+                Some(OpenAt::EnderChest(Some([pos.x, pos.y, pos.z]))),
             );
             return true;
         }
@@ -2666,12 +2645,20 @@ impl Player {
         if !valid {
             return;
         }
+        let sent = stack.clone();
+        let Some(stack) = self.may_create(p.slot, stack) else {
+            // The client thinks the stack is there already.
+            let menu = &mut self.menus.inventory;
+            let full = menu.broadcast_full_state(&self.inventory);
+            emit(self, vec![full]);
+            return;
+        };
         if (1..=45).contains(&p.slot) {
             let slot = p.slot as usize;
             self.menus
                 .inventory
                 .set_slot(&mut self.inventory, crafter(), slot, stack.clone());
-            self.menus.inventory.set_remote_slot(slot, &stack);
+            self.menus.inventory.set_remote_slot(slot, &sent);
             let out = self.menus.inventory.broadcast_changes(&self.inventory);
             emit(self, out);
         } else if p.slot < 0 && !stack.is_empty() {

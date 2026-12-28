@@ -9,15 +9,15 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.logging.Level;
-import org.bukkit.command.CommandMap;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.command.SimpleCommandMap;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventException;
 import org.bukkit.event.EventPriority;
@@ -30,7 +30,9 @@ import org.bukkit.plugin.InvalidDescriptionException;
 import org.bukkit.plugin.InvalidPluginException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
+import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.RegisteredListener;
+import org.bukkit.plugin.SimplePluginManager;
 import org.bukkit.plugin.UnknownDependencyException;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -44,21 +46,23 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class FerritePluginManager extends UnsupportedPluginManagerBase {
 
     private final FerriteRuntime runtime;
-    // Exposed as `commandMap` so legacy Spigot reflection (e.g. WorldEdit CommandRegistration)
-    // finds the same live CommandMap as Server#getCommandMap().
-    @SuppressWarnings("unused")
-    private final CommandMap commandMap;
+    /**
+     * What plugins see as the plugin manager. It passes every call on to this object, and its
+     * public maps hold the permissions: permission plugins replace those maps with their own.
+     */
+    private final SimplePluginManager shared;
     private final Map<String, JavaPlugin> plugins = new LinkedHashMap<>();
-    private final Map<String, Permission> permissions = new LinkedHashMap<>();
-    private final Map<String, Set<Permissible>> permissionSubscriptions = new LinkedHashMap<>();
-    private final Set<Permissible> defaultTrueSubscriptions =
-            Collections.newSetFromMap(new java.util.WeakHashMap<>());
-    private final Set<Permissible> defaultFalseSubscriptions =
-            Collections.newSetFromMap(new java.util.WeakHashMap<>());
 
     public FerritePluginManager(FerriteRuntime runtime) {
         this.runtime = runtime;
-        this.commandMap = runtime.commandDispatcher().commandMap();
+        this.shared = new SimplePluginManager(runtime.server(),
+                (SimpleCommandMap) runtime.commandDispatcher().commandMap());
+        this.shared.paperPluginManager = this;
+    }
+
+    /** The object plugins get from the server. */
+    public PluginManager shared() {
+        return shared;
     }
 
     /** Register a plugin already initialized by the host. */
@@ -72,7 +76,13 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
                     "Plugin " + plugin.getName() + " is already registered");
         }
         for (Permission permission : description.getPermissions()) {
-            addPermission(permission);
+            try {
+                addPermission(permission);
+            } catch (IllegalArgumentException defined) {
+                runtime.logger().log(Level.WARNING, "Plugin " + plugin.getName()
+                        + " tried to register permission '" + permission.getName()
+                        + "' but it's already registered");
+            }
         }
         for (Map.Entry<String, Map<String, Object>> entry : description.getCommands().entrySet()) {
             registerCommand(plugin, entry.getKey(), entry.getValue());
@@ -169,7 +179,7 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     public void clearPlugins() {
         disablePlugins();
         plugins.clear();
-        permissions.clear();
+        clearPermissions();
         syncEventMaskToHost();
     }
 
@@ -309,70 +319,131 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
 
     @Override
     public Permission getPermission(String name) {
-        return name == null ? null : permissions.get(name.toLowerCase(Locale.ROOT));
+        return name == null ? null : shared.permissions.get(name.toLowerCase(Locale.ROOT));
     }
 
     @Override
     public void addPermission(Permission permission) {
         Objects.requireNonNull(permission, "permission");
-        permissions.putIfAbsent(permission.getName().toLowerCase(Locale.ROOT), permission);
+        if (shared.permissions.putIfAbsent(permission.getName().toLowerCase(Locale.ROOT), permission) != null) {
+            throw new IllegalArgumentException(
+                    "The permission " + permission.getName() + " is already defined!");
+        }
+        addDefault(permission);
     }
 
     @Override
     public void addPermissions(List<Permission> permissions) {
-        for (Permission permission : permissions) {
-            addPermission(permission);
-        }
+        permissions.forEach(this::addPermission);
     }
 
     @Override
     public void removePermission(Permission permission) {
-        if (permission != null) {
-            removePermission(permission.getName());
-        }
+        removePermission(permission.getName());
     }
 
     @Override
     public void removePermission(String name) {
-        if (name != null) {
-            permissions.remove(name.toLowerCase(Locale.ROOT));
-        }
+        shared.permissions.remove(name.toLowerCase(Locale.ROOT));
     }
 
     @Override
     public void clearPermissions() {
-        permissions.clear();
+        shared.permissions.clear();
+        shared.defaultPerms.get(true).clear();
+        shared.defaultPerms.get(false).clear();
     }
 
     @Override
     public Set<Permission> getDefaultPermissions(boolean op) {
-        Set<Permission> result = new LinkedHashSet<>();
-        for (Permission permission : permissions.values()) {
-            if (permission.getDefault().getValue(op)) {
-                result.add(permission);
-            }
+        synchronized (shared.defaultPerms) {
+            return Set.copyOf(shared.defaultPerms.get(op));
         }
-        return result;
     }
 
     @Override
     public void recalculatePermissionDefaults(Permission permission) {
-        // The facade has no permission attachments yet; defaults are evaluated on demand.
+        if (permission != null
+                && shared.permissions.containsKey(permission.getName().toLowerCase(Locale.ROOT))) {
+            synchronized (shared.defaultPerms) {
+                shared.defaultPerms.get(true).remove(permission);
+                shared.defaultPerms.get(false).remove(permission);
+            }
+            addDefault(permission);
+        }
+    }
+
+    /** Notes who has a permission by default, and lets those players look again. */
+    private void addDefault(Permission permission) {
+        for (boolean op : new boolean[] {true, false}) {
+            if (permission.getDefault().getValue(op)) {
+                synchronized (shared.defaultPerms) {
+                    shared.defaultPerms.get(op).add(permission);
+                }
+                getDefaultPermSubscriptions(op).forEach(Permissible::recalculatePermissions);
+            }
+        }
     }
 
     @Override
     public void subscribeToPermission(String permission, Permissible permissible) {
-        permissionSubscriptions
-                .computeIfAbsent(permission.toLowerCase(Locale.ROOT), ignored -> new LinkedHashSet<>())
-                .add(permissible);
+        synchronized (shared.permSubs) {
+            shared.permSubs
+                    .computeIfAbsent(permission.toLowerCase(Locale.ROOT), ignored -> new WeakHashMap<>())
+                    .put(permissible, true);
+        }
     }
 
     @Override
     public void unsubscribeFromPermission(String permission, Permissible permissible) {
-        Set<Permissible> subscribers = permissionSubscriptions.get(permission.toLowerCase(Locale.ROOT));
-        if (subscribers != null) {
-            subscribers.remove(permissible);
+        String name = permission.toLowerCase(Locale.ROOT);
+        synchronized (shared.permSubs) {
+            Map<Permissible, Boolean> subscribers = shared.permSubs.get(name);
+            if (subscribers != null) {
+                subscribers.remove(permissible);
+                if (subscribers.isEmpty()) {
+                    shared.permSubs.remove(name);
+                }
+            }
         }
+    }
+
+    @Override
+    public Set<Permissible> getPermissionSubscriptions(String permission) {
+        synchronized (shared.permSubs) {
+            Map<Permissible, Boolean> subscribers = shared.permSubs.get(permission.toLowerCase(Locale.ROOT));
+            return subscribers == null ? Set.of() : Set.copyOf(subscribers.keySet());
+        }
+    }
+
+    @Override
+    public void subscribeToDefaultPerms(boolean op, Permissible permissible) {
+        synchronized (shared.defSubs) {
+            shared.defSubs.computeIfAbsent(op, ignored -> new WeakHashMap<>()).put(permissible, true);
+        }
+    }
+
+    @Override
+    public void unsubscribeFromDefaultPerms(boolean op, Permissible permissible) {
+        synchronized (shared.defSubs) {
+            Map<Permissible, Boolean> subscribers = shared.defSubs.get(op);
+            if (subscribers != null) {
+                subscribers.remove(permissible);
+            }
+        }
+    }
+
+    @Override
+    public Set<Permissible> getDefaultPermSubscriptions(boolean op) {
+        synchronized (shared.defSubs) {
+            Map<Permissible, Boolean> subscribers = shared.defSubs.get(op);
+            return subscribers == null ? Set.of() : Set.copyOf(subscribers.keySet());
+        }
+    }
+
+    @Override
+    public Set<Permission> getPermissions() {
+        return Set.copyOf(shared.permissions.values());
     }
 
     @Override
@@ -397,32 +468,6 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
             Plugin plugin, io.papermc.paper.plugin.PermissionManager permissionManager) {
         Objects.requireNonNull(plugin, "plugin");
         Objects.requireNonNull(permissionManager, "permissionManager");
-    }
-
-    @Override
-    public Set<Permissible> getPermissionSubscriptions(String permission) {
-        Set<Permissible> subscribers = permissionSubscriptions.get(permission.toLowerCase(Locale.ROOT));
-        return subscribers == null ? Set.of() : Set.copyOf(subscribers);
-    }
-
-    @Override
-    public void subscribeToDefaultPerms(boolean op, Permissible permissible) {
-        (op ? defaultTrueSubscriptions : defaultFalseSubscriptions).add(permissible);
-    }
-
-    @Override
-    public void unsubscribeFromDefaultPerms(boolean op, Permissible permissible) {
-        (op ? defaultTrueSubscriptions : defaultFalseSubscriptions).remove(permissible);
-    }
-
-    @Override
-    public Set<Permissible> getDefaultPermSubscriptions(boolean op) {
-        return Set.copyOf(op ? defaultTrueSubscriptions : defaultFalseSubscriptions);
-    }
-
-    @Override
-    public Set<Permission> getPermissions() {
-        return Set.copyOf(permissions.values());
     }
 
     @Override

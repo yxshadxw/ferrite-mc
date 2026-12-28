@@ -340,29 +340,6 @@ impl ServerHooks for CompositeHooks {
         Ok(true)
     }
 
-    fn inventory_dragged(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        old_cursor: &ItemSnapshot,
-        new_cursor: &ItemSnapshot,
-        items: &[(i32, ItemSnapshot)],
-    ) -> Result<bool, Error> {
-        for layer in &self.layers {
-            if !layer.inventory_dragged(id, name, old_cursor, new_cursor, items)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    fn inventory_closed(&self, id: uuid::Uuid, name: &str) -> Result<(), Error> {
-        for layer in &self.layers {
-            layer.inventory_closed(id, name)?;
-        }
-        Ok(())
-    }
-
     fn resource_pack_status(
         &self,
         player: uuid::Uuid,

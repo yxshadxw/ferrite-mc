@@ -13,9 +13,15 @@ use super::state::{WorldStateProvider, decode_slot_patch, encode_slot_patch};
 use crate::game::entity_index::{CommandEntity, EntityIndex};
 use crate::game::plugin_events::{self, EntityChange};
 use crate::game::plugin_types::{EntityOperation, MessageContent, PlayerCommand};
-use crate::game::{WorldId, player_view, ride};
+use crate::game::{WorldId, player_view, plugin_menus, ride};
 
 type Answer = Result<Value, StateError>;
+
+/// The number of an inventory a plugin made.
+fn id(request: &Value) -> Result<i64, StateError> {
+    (request.get("id").and_then(Value::as_i64))
+        .ok_or_else(|| StateError::invalid("'id' is missing".to_owned()))
+}
 
 pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> Answer {
     match op {
@@ -23,11 +29,40 @@ pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> 
             let seen = request.get("inventory").and_then(Value::as_i64);
             Ok(player_view::read(uuid(request)?, seen))
         }
+        "player.ender" => Ok(player_view::ender(uuid(request)?)),
         "player.change" => {
             provider.send(PlayerCommand::Change {
                 player: uuid(request)?,
                 change: request.clone(),
             })?;
+            Ok(Value::Null)
+        }
+        "player.items" => {
+            // Right away, so that what happens to the player next goes by the new items.
+            let player = uuid(request)?;
+            match player_view::change_soon(player, request.clone()) {
+                Ok(number) => Ok(json!(number)),
+                Err(change) => {
+                    provider.send(PlayerCommand::Change { player, change })?;
+                    Ok(Value::Null)
+                }
+            }
+        }
+        "menu.make" => {
+            let size = usize::try_from(whole(request, "size")?).unwrap_or(0);
+            plugin_menus::make(id(request)?, size, request.get("slots"));
+            Ok(Value::Null)
+        }
+        "menu.items" => {
+            let seen = request.get("revision").and_then(Value::as_i64);
+            Ok(plugin_menus::made(id(request)?, seen))
+        }
+        "menu.change" => {
+            plugin_menus::change_made(id(request)?, request.get("slots"));
+            Ok(Value::Null)
+        }
+        "menu.forget" => {
+            plugin_menus::forget(id(request)?);
             Ok(Value::Null)
         }
         "player.message" => {

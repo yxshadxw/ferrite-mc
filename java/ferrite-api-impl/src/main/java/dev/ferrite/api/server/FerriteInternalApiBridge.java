@@ -290,7 +290,7 @@ public final class FerriteInternalApiBridge implements InternalAPIBridge {
     @Override
     public ItemStack deserializeItem(byte[] data) {
         java.util.Objects.requireNonNull(data, "data");
-        return dev.ferrite.api.item.FerriteItemNbt.decodeItemBytes(data, Material.AIR, 1);
+        return dev.ferrite.api.item.FerriteItemNbt.decodeItemBytes(data, null, -1);
     }
 
     @Override

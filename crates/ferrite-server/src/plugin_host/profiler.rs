@@ -340,22 +340,6 @@ impl ServerHooks for ProfiledHooks {
         self.inner.inventory_clicked(id, name, slot, click, action)
     }
 
-    fn inventory_dragged(
-        &self,
-        id: Uuid,
-        name: &str,
-        old_cursor: &ItemSnapshot,
-        new_cursor: &ItemSnapshot,
-        items: &[(i32, ItemSnapshot)],
-    ) -> Result<bool, Error> {
-        self.inner
-            .inventory_dragged(id, name, old_cursor, new_cursor, items)
-    }
-
-    fn inventory_closed(&self, id: Uuid, name: &str) -> Result<(), Error> {
-        self.inner.inventory_closed(id, name)
-    }
-
     fn resource_pack_status(
         &self,
         player: Uuid,

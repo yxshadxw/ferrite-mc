@@ -15,7 +15,7 @@ use crate::game::commands::{GameState, Weather};
 use crate::game::entity_index::EntityIndex;
 use crate::game::fx::{FxMap, FxSet};
 use crate::game::plugin_types::PlayerCommand;
-use crate::game::plugin_world::{BlockWrite, PendingBlocks};
+use crate::game::plugin_world::{BlockWrite, DataWrite, PendingBlocks};
 use crate::game::{AnvilChunkSource, Dimension, DimensionRegistry, ride};
 use base64::Engine as _;
 use ferrite_plugin_host::{
@@ -193,6 +193,10 @@ impl WorldClock {
         }
     }
 }
+
+/// How long a stopping server waits for the last changes of its plugins.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+const TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl WorldStateProvider {
     /// Wraps the world's real dimension registry.
@@ -457,23 +461,49 @@ impl WorldStateProvider {
             .ok_or_else(StateError::unavailable)
     }
 
-    pub(super) fn queue_block_entity(
+    /// Waits until the worlds have what plugins changed last. They are saved right after.
+    fn settle(&self) {
+        let Some(sender) = self.command_tx.read().clone() else {
+            return;
+        };
+        let (done, reached) = std::sync::mpsc::channel();
+        let deadline = std::time::Instant::now() + SETTLE;
+        if sender
+            .send(PlayerCommand::Settled(crate::game::plugin_types::Settled(
+                done,
+            )))
+            .is_err()
+            || reached.recv_timeout(SETTLE).is_err()
+        {
+            return;
+        }
+        while !self.pending_blocks.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(TICK);
+        }
+        // Players and entities take their changes from their mailboxes on the next tick.
+        std::thread::sleep(TICK * 2);
+    }
+
+    pub(super) fn queue_block_data(
         &self,
         world: &str,
         position: [i32; 3],
-        data: ferrite_nbt::Compound,
+        write: DataWrite,
     ) -> Result<(), StateError> {
         let dimension = Self::dimension(world)?;
-        let state = self.block_state(world, position, false)?;
+        self.block_state(world, position, false)?;
+        let ticket = self
+            .pending_blocks
+            .add_data(dimension, position, write.clone());
         self.pending.lock().push_back(QueuedWrite {
             dimension,
             block: BlockWrite {
                 position,
-                state,
+                state: None,
                 expected: None,
                 updates: false,
-                ticket: self.pending_blocks.add(dimension, position, state),
-                data: Some(data),
+                ticket,
+                data: Some(write),
             },
         });
         Ok(())
@@ -489,11 +519,14 @@ impl WorldStateProvider {
             if sender.is_none() {
                 let [x, y, z] = block.position;
                 let source = self.dimensions.source(dimension);
-                match source.compare_set_block(x, y, z, block.expected, block.state) {
-                    Ok(()) => tracing::debug!(?block, "applied a plugin block write"),
-                    Err(error) => {
+                let written = block
+                    .state
+                    .map(|state| source.compare_set_block(x, y, z, block.expected, state));
+                match written {
+                    Some(Err(error)) => {
                         tracing::warn!(?block, %error, "a queued plugin block write failed");
                     }
+                    _ => tracing::debug!(?block, "applied a plugin block write"),
                 }
                 self.pending_blocks.done(dimension, &[block]);
                 continue;
@@ -747,7 +780,7 @@ impl HostStateProvider for WorldStateProvider {
             dimension,
             block: BlockWrite {
                 position,
-                state: request.state_id,
+                state: Some(request.state_id),
                 expected: request.expected_state_id,
                 updates: !request.no_updates,
                 ticket,
@@ -1931,52 +1964,6 @@ impl HostStateProvider for WorldStateProvider {
         .map_err(|_| StateError::unavailable())
     }
 
-    fn open_player_inventory(
-        &self,
-        player_uuid: &str,
-        title: &str,
-        rows: u8,
-        shulker: bool,
-        items: Vec<Option<ferrite_plugin_host::OpenInventoryItem>>,
-    ) -> Result<(), StateError> {
-        let tx = self
-            .command_tx
-            .read()
-            .clone()
-            .ok_or_else(StateError::unavailable)?;
-        let player = Uuid::parse_str(player_uuid)
-            .map_err(|_| StateError::invalid(format!("invalid player uuid: {player_uuid}")))?;
-        let snapshots = items
-            .into_iter()
-            .map(|opt| {
-                opt.map(|item| crate::game::plugin_types::ItemSnapshot {
-                    material: item.material,
-                    amount: item.amount.max(1),
-                })
-            })
-            .collect();
-        tx.send(crate::game::plugin_types::PlayerCommand::OpenInventory {
-            player,
-            title: title.to_owned(),
-            rows: rows.clamp(1, 6),
-            shulker,
-            items: snapshots,
-        })
-        .map_err(|_| StateError::unavailable())
-    }
-
-    fn close_player_inventory(&self, player_uuid: &str) -> Result<(), StateError> {
-        let tx = self
-            .command_tx
-            .read()
-            .clone()
-            .ok_or_else(StateError::unavailable)?;
-        let player = Uuid::parse_str(player_uuid)
-            .map_err(|_| StateError::invalid(format!("invalid player uuid: {player_uuid}")))?;
-        tx.send(crate::game::plugin_types::PlayerCommand::CloseInventory { player })
-            .map_err(|_| StateError::unavailable())
-    }
-
     fn damage_player(&self, player_uuid: &str, amount: f32) -> Result<(), StateError> {
         let tx = self
             .command_tx
@@ -2272,8 +2259,6 @@ impl HostStateProvider for WorldStateProvider {
             "player.potion_effect_update",
             "world.lightning_strike",
             "world.explosion_create",
-            "player.open_inventory",
-            "player.close_inventory",
             "player.damage",
             "player.respawn",
             "player.display_name_set",
@@ -2290,6 +2275,7 @@ impl HostStateProvider for WorldStateProvider {
     }
 
     fn shutdown(&self) {
+        self.settle();
         self.pending.lock().clear();
         self.pending_inventory.lock().clear();
         self.pending_equipment.lock().clear();
@@ -2812,8 +2798,6 @@ mod tests {
                 "player.potion_effect_update",
                 "world.lightning_strike",
                 "world.explosion_create",
-                "player.open_inventory",
-                "player.close_inventory",
                 "player.damage",
                 "player.respawn",
                 "player.display_name_set",

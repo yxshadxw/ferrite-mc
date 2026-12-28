@@ -2,8 +2,8 @@ package dev.ferrite.api.entity;
 
 import dev.ferrite.api.FerriteRuntime;
 import dev.ferrite.api.internal.Unsupported;
-import dev.ferrite.api.inventory.FerriteCustomInventory;
 import dev.ferrite.api.inventory.FerriteInventoryView;
+import dev.ferrite.api.inventory.Windows;
 import dev.ferrite.api.item.FerritePersistentDataContainer;
 import dev.ferrite.api.scoreboard.FerriteScoreboard;
 import dev.ferrite.api.world.FerriteWorld;
@@ -21,6 +21,7 @@ import net.md_5.bungee.api.chat.BaseComponent;
 import org.bukkit.ChatColor;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.Material;
 import org.bukkit.Particle;
 import org.bukkit.Server;
 import org.bukkit.Sound;
@@ -35,6 +36,7 @@ import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryView;
+import org.bukkit.event.inventory.InventoryType;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.permissions.Permission;
 import org.bukkit.persistence.PersistentDataContainer;
@@ -57,8 +59,8 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
             new java.util.LinkedHashMap<>();
     private final java.util.Map<org.bukkit.attribute.Attribute, FerriteAttributeInstance> attributes =
             new java.util.LinkedHashMap<>();
+    private volatile boolean permissionsForOp;
     private Location respawnLocation;
-    private FerriteInventoryView openView;
     private Component displayName;
     private Component playerListName;
 
@@ -67,7 +69,23 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         this.state = state;
         this.inventory = new FerritePlayerInventory(this);
         state.setInventory(inventory);
-        this.perm = new FerritePermissible(runtime, this);
+        state.setWindows(new Windows(runtime, this, state::live, state::hosted));
+        this.permissionsForOp = state.op();
+        // Permission plugins expect the plain Bukkit class here before they put in their own.
+        this.perm = runtime.permissionResolver()
+                        instanceof dev.ferrite.api.permission.DefaultPermissionResolver
+                ? new org.bukkit.permissions.PermissibleBase(this)
+                : new FerritePermissible(runtime, this);
+    }
+
+    /** The permissions, worked out again if the player became or stopped being an operator. */
+    private org.bukkit.permissions.PermissibleBase rights() {
+        boolean op = state.op();
+        if (op != permissionsForOp) {
+            permissionsForOp = op;
+            perm.recalculatePermissions();
+        }
+        return perm;
     }
 
     public PlayerState state() {
@@ -336,22 +354,22 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public boolean isPermissionSet(String permission) {
-        return permission != null && perm.isPermissionSet(permission);
+        return permission != null && rights().isPermissionSet(permission);
     }
 
     @Override
     public boolean isPermissionSet(Permission permission) {
-        return permission != null && perm.isPermissionSet(permission);
+        return permission != null && rights().isPermissionSet(permission);
     }
 
     @Override
     public boolean hasPermission(String permission) {
-        return permission != null && perm.hasPermission(permission);
+        return permission != null && rights().hasPermission(permission);
     }
 
     @Override
     public boolean hasPermission(Permission permission) {
-        return permission != null && perm.hasPermission(permission);
+        return permission != null && rights().hasPermission(permission);
     }
 
     @Override
@@ -388,7 +406,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public java.util.Set<org.bukkit.permissions.PermissionAttachmentInfo> getEffectivePermissions() {
-        return perm.getEffectivePermissions();
+        return rights().getEffectivePermissions();
     }
 
     @Override
@@ -402,6 +420,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
             return;
         }
         state.setOp(op);
+        permissionsForOp = op;
         perm.recalculatePermissions();
     }
 
@@ -464,53 +483,36 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         return new FerritePlayerEquipment(this);
     }
 
+    /** What the player looks into. */
+    public Windows windows() {
+        return state.windows();
+    }
+
     @Override
     public InventoryView getOpenInventory() {
-        if (openView != null && !openView.isClosed()) {
-            return openView;
-        }
-        return new FerriteInventoryView(
-                runtime, this, inventory, inventory, Component.text("Crafting"));
+        return windows().view();
     }
 
     @Override
     public InventoryView openInventory(Inventory topInventory) {
-        Objects.requireNonNull(topInventory, "inventory");
-        Component title = topInventory instanceof FerriteCustomInventory custom
-                ? custom.title()
-                : Component.text(topInventory.getType().getDefaultTitle());
-        FerriteInventoryView view =
-                new FerriteInventoryView(runtime, this, topInventory, inventory, title);
-        openInventory(view);
-        return openView == view ? view : getOpenInventory();
+        return shown(windows().of(Objects.requireNonNull(topInventory, "inventory")));
     }
 
     @Override
     public void openInventory(InventoryView view) {
         Objects.requireNonNull(view, "view");
+        if (view.getPlayer() != this) {
+            throw new IllegalArgumentException("InventoryView must belong to the player");
+        }
+        shown(view instanceof FerriteInventoryView own ? own : windows().of(view.getTopInventory()));
+    }
+
+    /** The view once it is open, or {@code null} when a plugin forbids that. */
+    private InventoryView shown(FerriteInventoryView view) {
         if (!runtime.isPrimaryThread()) {
             throw new IllegalStateException("Player#openInventory must run on the main thread");
         }
-        if (!(view instanceof FerriteInventoryView ferriteView)) {
-            Inventory top = view.getTopInventory();
-            if (top != null) {
-                openInventory(top);
-            }
-            return;
-        }
-        if (openView != null && !openView.isClosed()) {
-            openView.close(InventoryCloseEvent.Reason.OPEN_NEW);
-        }
-        InventoryOpenEvent openEvent = new InventoryOpenEvent(ferriteView);
-        runtime.plugins().callEvent(openEvent);
-        if (openEvent.isCancelled()) {
-            return;
-        }
-        this.openView = ferriteView;
-        if (ferriteView.getTopInventory() instanceof FerriteCustomInventory custom) {
-            custom.addViewer(this);
-            forwardOpenInventoryToHost(custom);
-        }
+        return windows().open(view) ? view : null;
     }
 
     @Override
@@ -524,22 +526,7 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         if (!runtime.isPrimaryThread()) {
             throw new IllegalStateException("Player#closeInventory must run on the main thread");
         }
-        boolean hadOpen = openView != null && !openView.isClosed();
-        if (hadOpen) {
-            openView.close(reason);
-        }
-        this.openView = null;
-        if (hadOpen && reason != InventoryCloseEvent.Reason.PLAYER
-                && reason != InventoryCloseEvent.Reason.DISCONNECT) {
-            forwardCloseInventoryToHost();
-        }
-    }
-
-    /** Clears {@code openView} when {@link FerriteInventoryView#close} completes. */
-    public void clearOpenViewIf(FerriteInventoryView view) {
-        if (this.openView == view) {
-            this.openView = null;
-        }
+        windows().close(reason);
     }
 
     @Override
@@ -1301,44 +1288,6 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
         }
     }
 
-    private void forwardOpenInventoryToHost(FerriteCustomInventory custom) {
-        try {
-            int size = custom.getSize();
-            int rows = Math.max(1, Math.min(6, (size + 8) / 9));
-            boolean shulker = custom.getType() == org.bukkit.event.inventory.InventoryType.SHULKER_BOX;
-            java.util.List<Object> items = new java.util.ArrayList<>(rows * 9);
-            for (int i = 0; i < rows * 9; i++) {
-                org.bukkit.inventory.ItemStack stack = i < size ? custom.getItem(i) : null;
-                if (stack == null || stack.getType().isAir() || stack.getAmount() <= 0) {
-                    items.add(null);
-                } else {
-                    java.util.Map<String, Object> slot = new java.util.LinkedHashMap<>();
-                    slot.put("material", stack.getType().getKey().asString());
-                    slot.put("amount", Math.max(1, Math.min(99, stack.getAmount())));
-                    items.add(slot);
-                }
-            }
-            java.util.Map<String, Object> req = new java.util.LinkedHashMap<>();
-            req.put("player_uuid", state.uniqueId().toString());
-            req.put("title", serializeComponent(custom.title()));
-            req.put("rows", rows);
-            req.put("shulker", shulker);
-            req.put("items", items);
-            dev.ferrite.host.Bootstrap.playerOpenInventory(HOST_GSON.toJson(req));
-        } catch (Throwable ignored) {
-            // Pure-Java unit tests have no native Rust HostBridge attached.
-        }
-    }
-
-    private void forwardCloseInventoryToHost() {
-        try {
-            java.util.Map<String, Object> req = new java.util.LinkedHashMap<>();
-            req.put("player_uuid", state.uniqueId().toString());
-            dev.ferrite.host.Bootstrap.playerCloseInventory(HOST_GSON.toJson(req));
-        } catch (Throwable ignored) {
-        }
-    }
-
     private void forwardDamageToHost(double amount) {
         try {
             java.util.Map<String, Object> req = new java.util.LinkedHashMap<>();
@@ -2058,69 +2007,56 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public org.bukkit.inventory.Inventory getEnderChest() {
-        if (enderChest == null) {
-            enderChest = runtime.server().createInventory(
-                    this, org.bukkit.event.inventory.InventoryType.ENDER_CHEST);
-        }
-        return enderChest;
+        return windows().ender();
     }
 
-    private org.bukkit.inventory.Inventory enderChest;
+    /** Opens a station, at {@code location} or anywhere when there is none to be there. */
+    private InventoryView station(InventoryType type, Material block, Location location, boolean force) {
+        Location at = location == null ? getLocation() : location;
+        if (!force && at.getBlock().getType() != block) {
+            return null;
+        }
+        return shown(windows().station(type, null));
+    }
 
     @Override
     public org.bukkit.inventory.InventoryView openWorkbench(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.WORKBENCH);
-        return openInventory(inv);
+        return station(InventoryType.WORKBENCH, Material.CRAFTING_TABLE, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openEnchanting(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.ENCHANTING);
-        return openInventory(inv);
+        return station(InventoryType.ENCHANTING, Material.ENCHANTING_TABLE, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openAnvil(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.ANVIL);
-        return openInventory(inv);
+        return station(InventoryType.ANVIL, Material.ANVIL, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openCartographyTable(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.CARTOGRAPHY);
-        return openInventory(inv);
+        return station(InventoryType.CARTOGRAPHY, Material.CARTOGRAPHY_TABLE, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openGrindstone(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.GRINDSTONE);
-        return openInventory(inv);
+        return station(InventoryType.GRINDSTONE, Material.GRINDSTONE, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openLoom(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.LOOM);
-        return openInventory(inv);
+        return station(InventoryType.LOOM, Material.LOOM, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openSmithingTable(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.SMITHING);
-        return openInventory(inv);
+        return station(InventoryType.SMITHING, Material.SMITHING_TABLE, location, force);
     }
 
     @Override
     public org.bukkit.inventory.InventoryView openStonecutter(Location location, boolean force) {
-        org.bukkit.inventory.Inventory inv =
-                runtime.server().createInventory(this, org.bukkit.event.inventory.InventoryType.STONECUTTER);
-        return openInventory(inv);
+        return station(InventoryType.STONECUTTER, Material.STONECUTTER, location, force);
     }
 
     @Override
@@ -3676,24 +3612,17 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
 
     @Override
     public org.bukkit.inventory.ItemStack getItemOnCursor() {
-        if (openView != null && !openView.isClosed()) {
-            return openView.getCursor();
-        }
-        return state.cursorItem();
+        return windows().view().getCursor();
     }
 
     @Override
     public void setItemOnCursor(org.bukkit.inventory.ItemStack item) {
-        if (openView != null && !openView.isClosed()) {
-            openView.setCursor(item);
-        } else {
-            state.setCursorItem(item);
-        }
+        windows().cursor(item);
     }
 
     @Override
     public void updateInventory() {
-        // State-backed inventory is always synchronized in-memory.
+        windows().refresh();
     }
 
     @Override

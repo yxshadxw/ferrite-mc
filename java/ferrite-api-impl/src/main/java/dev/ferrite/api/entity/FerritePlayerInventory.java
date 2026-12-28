@@ -2,6 +2,7 @@ package dev.ferrite.api.entity;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import dev.ferrite.api.inventory.Flushed;
 import dev.ferrite.api.inventory.PlayerInventorySnapshot;
 import dev.ferrite.api.inventory.UnsupportedPlayerInventoryBase;
 import dev.ferrite.api.item.FerriteItemNbt;
@@ -27,7 +28,7 @@ import org.bukkit.inventory.ItemStack;
  * <p>Holder-based menus, viewers and inventory events are outside the slice and inherit
  * explicit refusals from {@link UnsupportedPlayerInventoryBase}.
  */
-public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase {
+public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase implements Flushed {
 
     private static final int MAIN_SLOTS = 36;
     private static final int ARMOR_START = 36;
@@ -38,8 +39,8 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
     /** What the server has, as far as this knows. */
     private final ItemStack[] synced = new ItemStack[PlayerInventorySnapshot.SIZE];
     private final JsonElement[] known = new JsonElement[PlayerInventorySnapshot.SIZE];
-    /** The tick from which on the server's word on a slot counts again. */
-    private final int[] heldUntil = new int[PlayerInventorySnapshot.SIZE];
+    /** The change of a slot the server has to know of before its word on it counts again. */
+    private final long[] sent = new long[PlayerInventorySnapshot.SIZE];
     private long revision = -1;
     private int heldSlot;
     private int syncedHeld;
@@ -88,12 +89,12 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
     }
 
     /** Takes the slots the server has, but for those a plugin has just changed. */
-    void receive(JsonObject from, int now) {
+    void receive(JsonObject from, long applied) {
         revision = from.get("revision").getAsLong();
         JsonObject slots = from.getAsJsonObject("slots");
         for (int slot = 0; slot < contents.length; slot++) {
             JsonElement one = slots.get(Integer.toString(slot));
-            if (now < heldUntil[slot]) {
+            if (applied < sent[slot]) {
                 // The server does not know the change yet; look again once it does.
                 revision = -1;
                 continue;
@@ -122,9 +123,9 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
     }
 
     /** Tells the server which slots plugins changed since the last call. */
+    @Override
     public void flush() {
         JsonObject slots = new JsonObject();
-        int now = player == null ? 0 : player.state().world().runtime().currentTick();
         for (int slot = 0; slot < contents.length; slot++) {
             if (same(contents[slot], synced[slot])) {
                 continue;
@@ -136,7 +137,6 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
             slots.add(Integer.toString(slot), change);
             synced[slot] = item;
             known[slot] = null;
-            heldUntil[slot] = now + PlayerState.HOLD;
         }
         if (slots.isEmpty() && heldSlot == syncedHeld) {
             return;
@@ -153,7 +153,8 @@ public final class FerritePlayerInventory extends UnsupportedPlayerInventoryBase
             if (patch.has("slot")) {
                 player.state().hold("slot");
             }
-            player.state().tell(patch);
+            long number = player.state().tellItems(patch);
+            slots.keySet().forEach(slot -> sent[Integer.parseInt(slot)] = number);
         }
     }
 

@@ -21,7 +21,7 @@ import org.bukkit.inventory.ItemStack;
 /** What the server said about an event. */
 final class EventData {
 
-    private static final Gson JSON = new Gson();
+    static final Gson JSON = new Gson();
     private static final BlockFace[] FACES = {
         BlockFace.DOWN, BlockFace.UP, BlockFace.NORTH, BlockFace.SOUTH, BlockFace.WEST, BlockFace.EAST
     };

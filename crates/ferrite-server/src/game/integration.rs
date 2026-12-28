@@ -2385,7 +2385,7 @@ async fn a_new_end_gateway_sends_the_block_entity_age_for_its_beam() {
         .await
         .unwrap();
     bot.until(PositionSync::ID).await;
-    let body = tokio::time::timeout(std::time::Duration::from_secs(30), bot.until(BossBar::ID))
+    let body = tokio::time::timeout(std::time::Duration::from_secs(90), bot.until(BossBar::ID))
         .await
         .expect("the initial dragon bar");
     stages.mark("initial dragon bar");

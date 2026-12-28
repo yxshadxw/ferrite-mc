@@ -8,10 +8,10 @@ use common::{Bot, Console};
 use ferrite_protocol::{
     VarInt,
     packets::play::{
-        LastSeenUpdate, MovePosition, MoveRotation, PlayerAction, PlayerInput, PlayerLoaded,
-        ServerboundAttack, ServerboundChat, ServerboundChatCommand, ServerboundClientCommand,
-        ServerboundCommandSuggestion, ServerboundCustomPayload, ServerboundUseItem, SetHeldItem,
-        UseItemOn,
+        ContainerClick, LastSeenUpdate, MovePosition, MoveRotation, PlayerAction, PlayerInput,
+        PlayerLoaded, RenameItem, ServerboundAttack, ServerboundChat, ServerboundChatCommand,
+        ServerboundClientCommand, ServerboundCommandSuggestion, ServerboundContainerClose,
+        ServerboundCustomPayload, ServerboundUseItem, SetHeldItem, UseItemOn,
     },
     types::BlockPos,
 };
@@ -45,7 +45,16 @@ async fn plugins_read_and_write_the_real_world() {
         )
         .await;
     console
-        .check_all(&["worlds", "clock", "block-data", "read", "write", "chunk"])
+        .check_all(&[
+            "worlds",
+            "clock",
+            "block-data",
+            "read",
+            "write",
+            "chunk",
+            "items",
+            "blocks",
+        ])
         .await;
     // The server agrees with what the plugin wrote.
     for (dimension, block) in [
@@ -63,6 +72,63 @@ async fn plugins_read_and_write_the_real_world() {
             )
             .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_use_what_is_in_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut console = Console::start(dir.path(), "world-plugin").await;
+    console.run("forceload add 0 0", "to be force loaded").await;
+    while !console
+        .run("setblock 0 90 0 minecraft:stone", "at")
+        .await
+        .contains("Changed the block")
+    {}
+    console
+        .check_all(&[
+            "tile-chest",
+            "tile-double",
+            "tile-furnace",
+            "tile-sign",
+            "tile-others",
+            "tile-item",
+        ])
+        .await;
+    // The server has the same.
+    for (x, path, answer) in [
+        (1, "Items[0].id", "minecraft:apple"),
+        (1, "Items[0].count", "3"),
+        (3, "Items[0].id", "minecraft:dirt"),
+        (7, "front_text.messages[0]", "Shop"),
+        (9, "SpawnData.entity.id", "minecraft:cave_spider"),
+        (13, "Items[0].id", "minecraft:emerald"),
+    ] {
+        let answered = console
+            .run(
+                &format!("data get block {x} 90 1 {path}"),
+                "has the following block data",
+            )
+            .await;
+        assert!(answered.contains(answer), "{path}: {answered}");
+    }
+}
+
+/// Plugins still have the worlds and the players while they stop, and what they change is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_use_the_world_while_the_server_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut console, mut bot) = with_bot(dir.path()).await;
+    bot.during(console.run("setblock 5 90 5 minecraft:sea_lantern", "Changed the block"))
+        .await;
+    console.run("stop", "goodbye SEA_LANTERN Bot 101.").await;
+    console.ended().await;
+    let mut console = Console::start(dir.path(), "world-plugin").await;
+    // The chunk is there a moment after the server.
+    while !console
+        .run("execute if block 5 90 5 minecraft:glowstone", "Test")
+        .await
+        .contains("passed")
+    {}
 }
 
 /// A server with a bot on a stone platform at y 100.
@@ -551,6 +617,9 @@ async fn plugins_decide_about_hits_deaths_and_explosions() {
             kind.to_uppercase()
         );
         heard(&console, &mut bot, hit, &event).await;
+        // The hit lands once the plugin has answered.
+        bot.during(tokio::time::sleep(Duration::from_millis(500)))
+            .await;
         says!(
             &format!("data get entity @e[type={kind},limit=1] Health"),
             &format!("data: {health}")
@@ -597,7 +666,10 @@ async fn plugins_decide_about_hits_deaths_and_explosions() {
     says!("kill @e[type=!player]", "Killed");
     says!("execute if entity @a[nbt={Health:20.0f}]", "Test failed");
 
-    // The glass stays, and nothing drops.
+    // The glass stays, and nothing drops. What the mobs before left behind has to go first.
+    bot.during(tokio::time::sleep(Duration::from_millis(500)))
+        .await;
+    says!("kill @e[type=item]", "");
     says!("fill 2 101 2 5 101 5 minecraft:glass", "filled");
     says!("setblock 3 102 3 minecraft:dirt", "Changed the block");
     says!(
@@ -1001,4 +1073,312 @@ async fn plugins_decide_who_comes_and_what_they_read() {
     bot.during(tokio::time::sleep(Duration::from_millis(500)))
         .await;
     assert!(bot.seen.iter().any(|text| text.contains("Gone is Guest")));
+}
+
+/// What a client sends when the player clicks into the open window.
+fn click(bot: &Bot, slot: i16, button: i8, input: i32) -> ContainerClick<ferrite_item::HashedSlot> {
+    ContainerClick {
+        window: VarInt(bot.window.0),
+        state: VarInt(0),
+        slot,
+        button,
+        input: VarInt(input),
+        changed: Vec::new(),
+        carried: None,
+    }
+}
+
+/// The name an item was given, as text.
+fn is(item: &ferrite_item::ItemStack, kind: &str, count: i32, name: Option<&str>) -> bool {
+    let given = item
+        .components
+        .get(ferrite_item::component_ids::CUSTOM_NAME);
+    item.name() == Some(&format!("minecraft:{kind}"))
+        && item.count == count
+        && match name {
+            Some(name) => format!("{given:?}").contains(name),
+            None => given.is_none(),
+        }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_show_windows_and_decide_about_clicks() {
+    const PICKUP: i32 = 0;
+    const SHIFT: i32 = 1;
+    const DRAG: i32 = 5;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut console, mut bot) = with_bot(dir.path()).await;
+    macro_rules! says {
+        ($command:expr, $answer:expr) => {
+            bot.during(console.run($command, $answer)).await
+        };
+    }
+    // Clicks, and the plugin hears `$event`.
+    macro_rules! clicks {
+        ($slot:expr, $button:expr, $input:expr, $event:expr) => {{
+            let packet = click(&bot, $slot, $button, $input);
+            heard(&console, &mut bot, packet, $event).await;
+        }};
+    }
+    macro_rules! drags {
+        ($slots:expr, $event:expr) => {{
+            let start = click(&bot, -999, 0, DRAG);
+            bot.send(&start).await;
+            for slot in $slots {
+                let over = click(&bot, slot, 1, DRAG);
+                bot.send(&over).await;
+            }
+            let end = click(&bot, -999, 2, DRAG);
+            heard(&console, &mut bot, end, $event).await;
+        }};
+    }
+    macro_rules! closes {
+        ($event:expr) => {{
+            let close = ServerboundContainerClose {
+                window: VarInt(bot.window.0),
+            };
+            heard(&console, &mut bot, close, $event).await;
+            bot.window = (0, 0);
+            bot.shown.clear();
+        }};
+    }
+    says!("gamerule spawn_mobs false", "spawn_mobs");
+    says!("check windows", "check windows: ok");
+    bot.during(tokio::time::sleep(Duration::from_secs(4))).await;
+
+    // A window with named items, which the player can only change where the plugin lets them.
+    says!("check shop", "check shop: ok");
+    bot.until_shows("the shop", |bot| {
+        bot.shown.len() == 63
+            && is(&bot.shown[0], "diamond", 5, None)
+            && is(&bot.shown[11], "barrier", 1, Some("Not for sale"))
+    })
+    .await;
+    assert!(bot.seen.iter().any(|packet| packet.contains("The Shop")));
+    clicks!(
+        11,
+        0,
+        PICKUP,
+        "InventoryClickEvent CHEST 11 11 CONTAINER LEFT PICKUP_ALL 1xNot_for_sale -"
+    );
+    clicks!(
+        0,
+        1,
+        PICKUP,
+        "InventoryClickEvent CHEST 0 0 CONTAINER RIGHT PICKUP_HALF 5xDIAMOND -"
+    );
+    bot.until_shows("half of the diamonds", |bot| {
+        is(&bot.cursor, "diamond", 3, None)
+            && is(&bot.shown[0], "diamond", 2, None)
+            && is(&bot.shown[11], "barrier", 1, Some("Not for sale"))
+    })
+    .await;
+    drags!([1, 2, 3], "InventoryDragEvent EVEN 3 3xDIAMOND -");
+    bot.until_shows("one diamond each", |bot| {
+        bot.cursor.is_empty() && (1..4).all(|slot| is(&bot.shown[slot], "diamond", 1, None))
+    })
+    .await;
+    clicks!(
+        0,
+        0,
+        PICKUP,
+        "InventoryClickEvent CHEST 0 0 CONTAINER LEFT PICKUP_ALL 2xDIAMOND -"
+    );
+    drags!([7, 8], "InventoryDragEvent EVEN 2 2xDIAMOND -");
+    clicks!(
+        0,
+        0,
+        PICKUP,
+        "InventoryClickEvent CHEST 0 0 CONTAINER LEFT PLACE_ALL - 2xDIAMOND"
+    );
+    clicks!(
+        1,
+        0,
+        SHIFT,
+        "InventoryClickEvent CHEST 1 1 CONTAINER SHIFT_LEFT MOVE_TO_OTHER_INVENTORY 1xDIAMOND -"
+    );
+    bot.until_shows("the moved diamond", |bot| {
+        bot.shown[1].is_empty()
+            && is(&bot.shown[0], "diamond", 2, None)
+            && bot.shown[7].is_empty()
+            && bot.shown[8].is_empty()
+            && bot.shown[27..]
+                .iter()
+                .any(|item| is(item, "diamond", 1, None))
+    })
+    .await;
+
+    // The plugin changes the window and the cursor itself, in the click and later.
+    clicks!(
+        12,
+        0,
+        PICKUP,
+        "InventoryClickEvent CHEST 12 12 CONTAINER LEFT NOTHING - -"
+    );
+    bot.until_shows("the bought emerald", |bot| {
+        is(&bot.shown[13], "emerald", 1, None) && is(&bot.cursor, "apple", 1, None)
+    })
+    .await;
+    says!("check shop-later", "check shop-later: ok");
+    bot.until_shows("the restocked clocks", |bot| {
+        is(&bot.shown[20], "clock", 3, Some("Restocked")) && is(&bot.cursor, "apple", 1, None)
+    })
+    .await;
+    bot.until_shows("the new title", |bot| {
+        bot.seen
+            .iter()
+            .any(|packet| packet.contains("Closing soon"))
+    })
+    .await;
+    clicks!(26, 0, PICKUP, "InventoryCloseEvent CHEST PLUGIN 2xDIAMOND");
+    bot.until_shows("no window", |bot| bot.window.0 == 0).await;
+    says!("check shop-closed", "check shop-closed: ok");
+    says!(
+        "execute if items entity Bot container.* minecraft:apple",
+        "Test passed"
+    );
+
+    // Why a window closes.
+    says!("check shop", "check shop: ok");
+    bot.until_shows("the shop again", |bot| bot.shown.len() == 63)
+        .await;
+    closes!("InventoryCloseEvent CHEST PLAYER 5xDIAMOND");
+    says!("check shop", "check shop: ok");
+    bot.until_shows("the shop once more", |bot| bot.shown.len() == 63)
+        .await;
+
+    // A crafting table that crafts, with a result the plugin changes and once refuses.
+    says!(
+        "item replace entity Bot hotbar.0 with minecraft:oak_planks 2",
+        "Replaced"
+    );
+    let from = console.mark();
+    says!("check workbench", "check workbench: ok");
+    console
+        .wait_from(from, "heard InventoryCloseEvent CHEST OPEN_NEW 5xDIAMOND.")
+        .await;
+    bot.until_shows("the crafting table", |bot| bot.shown.len() == 46)
+        .await;
+    clicks!(
+        37,
+        0,
+        PICKUP,
+        "InventoryClickEvent WORKBENCH 37 0 QUICKBAR LEFT PICKUP_ALL 2xOAK_PLANKS -"
+    );
+    clicks!(
+        1,
+        1,
+        PICKUP,
+        "InventoryClickEvent WORKBENCH 1 1 CRAFTING RIGHT PLACE_ONE - 2xOAK_PLANKS"
+    );
+    clicks!(4, 0, PICKUP, "PrepareItemCraftEvent minecraft:stick");
+    bot.until_shows("the changed result", |bot| {
+        is(&bot.shown[0], "stick", 1, Some("Magic wand"))
+    })
+    .await;
+    clicks!(
+        0,
+        1,
+        PICKUP,
+        "CraftItemEvent recipe minecraft:stick 1xMagic_wand"
+    );
+    clicks!(
+        0,
+        0,
+        PICKUP,
+        "CraftItemEvent recipe minecraft:stick 1xMagic_wand"
+    );
+    bot.until_shows("the crafted wand", |bot| {
+        is(&bot.cursor, "stick", 1, Some("Magic wand"))
+            && bot.shown[1].is_empty()
+            && bot.shown[4].is_empty()
+    })
+    .await;
+    closes!("InventoryCloseEvent WORKBENCH PLAYER -");
+
+    // An anvil whose result the plugin names.
+    says!("experience add Bot 5 levels", "Gave 5");
+    says!("check anvil", "check anvil: ok");
+    bot.until_shows("the sword in the anvil", |bot| {
+        bot.shown.len() == 39 && is(&bot.shown[0], "iron_sword", 1, None)
+    })
+    .await;
+    heard(
+        &console,
+        &mut bot,
+        RenameItem {
+            name: "Edge".to_owned(),
+        },
+        "PrepareAnvilEvent Edge 1xEdge",
+    )
+    .await;
+    bot.until_shows("the forged sword", |bot| {
+        is(&bot.shown[2], "iron_sword", 1, Some("Forged Edge"))
+    })
+    .await;
+    clicks!(
+        2,
+        0,
+        PICKUP,
+        "InventoryClickEvent ANVIL 2 2 RESULT LEFT PICKUP_ALL 1xForged_Edge -"
+    );
+    bot.until_shows("the taken sword", |bot| {
+        is(&bot.cursor, "iron_sword", 1, Some("Forged Edge")) && bot.shown[0].is_empty()
+    })
+    .await;
+    closes!("InventoryCloseEvent ANVIL PLAYER -");
+
+    // The player's ender chest.
+    says!("check ender", "check ender: ok");
+    bot.until_shows("the ender chest", |bot| {
+        bot.shown.len() == 63 && is(&bot.shown[0], "blaze_rod", 7, None)
+    })
+    .await;
+    clicks!(
+        0,
+        0,
+        SHIFT,
+        "InventoryClickEvent ENDER_CHEST 0 0 CONTAINER SHIFT_LEFT MOVE_TO_OTHER_INVENTORY 7xBLAZE_ROD -"
+    );
+    closes!("InventoryCloseEvent ENDER_CHEST PLAYER -");
+    says!("check ender-left", "check ender-left: ok");
+
+    // Blocks of the world: one is refused, one gets another title.
+    says!("setblock 7 101 9 minecraft:hopper", "Changed the block");
+    says!("setblock 9 101 9 minecraft:chest", "Changed the block");
+    says!(
+        "item replace block 9 101 9 container.4 with minecraft:bread 2",
+        "Replaced"
+    );
+    heard(
+        &console,
+        &mut bot,
+        use_on([7, 101, 9]),
+        "InventoryOpenEvent HOPPER Item Hopper",
+    )
+    .await;
+    heard(
+        &console,
+        &mut bot,
+        use_on([9, 101, 9]),
+        "InventoryOpenEvent CHEST Chest",
+    )
+    .await;
+    bot.until_shows("the chest", |bot| {
+        bot.shown.len() == 63 && is(&bot.shown[4], "bread", 2, None)
+    })
+    .await;
+    assert!(bot.seen.iter().any(|packet| packet.contains("Bread chest")));
+    says!("check chest", "check chest: ok");
+    bot.until_shows("the cookies", |bot| is(&bot.shown[5], "cookie", 8, None))
+        .await;
+    says!(
+        "execute if items block 9 101 9 container.5 minecraft:cookie",
+        "Test passed"
+    );
+    let from = console.mark();
+    says!("check close", "check close: ok");
+    bot.during(console.wait_from(from, "heard InventoryCloseEvent CHEST PLUGIN -."))
+        .await;
+    bot.until_shows("no window", |bot| bot.window.0 == 0).await;
 }

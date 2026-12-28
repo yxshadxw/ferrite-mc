@@ -272,13 +272,6 @@ pub enum Command {
         event: u8,
         value: f32,
     },
-    /// A plugin's `Player#openInventory` for a chest-style inventory.
-    PluginOpenInventory {
-        title: String,
-        rows: u8,
-        shulker: bool,
-        items: Vec<Option<crate::game::plugin_types::ItemSnapshot>>,
-    },
     /// A plugin's change to one of this player's shoulders.
     PluginShoulder {
         left: bool,
@@ -327,8 +320,6 @@ pub enum Command {
     PluginOpenStation {
         station: String,
     },
-    /// A plugin's `Player#closeInventory`.
-    PluginCloseInventory,
     /// Generic damage from a plugin.
     PluginDamage {
         amount: f32,
@@ -2990,7 +2981,7 @@ impl Player {
         else {
             return false;
         };
-        self.close_container();
+        self.close_container("UNKNOWN");
         self.inventory = saved.inventory();
         self.menus
             .inventory
@@ -7494,7 +7485,7 @@ impl Player {
             self.menus.open_at,
             Some(super::container::OpenAt::Trader(_))
         ) {
-            self.close_container();
+            self.close_container("TELEPORT");
         }
         let old = self.world_id;
         let old_dimension = self.dimension;
@@ -7722,6 +7713,7 @@ impl Player {
                 std::mem::swap(&mut *mailbox, &mut commands);
             }
         }
+        self.take_changes();
         let start = self.pos;
         let mut changed = false;
         let mut moved_to_mailbox = false;
@@ -7815,15 +7807,6 @@ impl Player {
                 }
                 Command::PluginGameEvent { event, value } => {
                     send(self, &GameEvent { event, value });
-                    continue;
-                }
-                Command::PluginOpenInventory {
-                    title,
-                    rows,
-                    shulker,
-                    items,
-                } => {
-                    self.open_plugin_inventory(&title, rows, shulker, &items);
                     continue;
                 }
                 Command::PluginShoulder { left, op } => {
@@ -7947,10 +7930,6 @@ impl Player {
                 }
                 Command::PluginOpenStation { station } => {
                     self.open_plugin_station(&station);
-                    continue;
-                }
-                Command::PluginCloseInventory => {
-                    self.close_plugin_inventory();
                     continue;
                 }
                 Command::PluginDamage { amount } => {
@@ -8579,7 +8558,7 @@ impl Player {
                 ServerboundPlay::RenameItem(p) => self.rename_item(p.name),
                 ServerboundPlay::ContainerClose(_) => {
                     trader.commit(self);
-                    self.close_container();
+                    self.close_container("PLAYER");
                 }
                 ServerboundPlay::PlayerAction(p) => {
                     let pos = ferrite_protocol::types::BlockPos::unpack(p.location);
@@ -19189,7 +19168,7 @@ impl Region {
                             },
                         );
                     }
-                    p.close_container();
+                    p.close_container("UNLOADED");
                 }
                 continue;
             };
@@ -27626,7 +27605,7 @@ impl Region {
         p.survival.death_processed = true;
         p.survival.eating = None;
         p.breaking = None;
-        p.close_container();
+        p.close_container("PLAYER");
         if rules.forgive_dead_players {
             for key in self.entities.keys().to_vec() {
                 if let Some(m) = mob::state_mut(&mut self.entities, key)

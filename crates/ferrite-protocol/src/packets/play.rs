@@ -1341,6 +1341,7 @@ packet!(ClientboundContainerClose,17,Clientbound,{window:VarInt});
 // height, a chest lid). Two event bytes precede `block` (the block registry id).
 packet!(BlockEvent,7,Clientbound,{pos:crate::types::BlockPos,param_a:u8,param_b:u8,block:VarInt});
 packet!(SetHeldSlot,107,Clientbound,{slot:VarInt});
+packet!(OpenTitledScreen,60,Clientbound,{window:VarInt,menu:VarInt,title:crate::types::PlainText});
 packet!(OpenScreen,60,Clientbound,{window:VarInt,menu:VarInt,title:crate::types::Translatable});
 // `mount_screen_open`: the horse inventory screen for entity `entity` with `columns` chest columns.
 packet!(MountScreenOpen,42,Clientbound,{window:VarInt,columns:VarInt,entity:i32});

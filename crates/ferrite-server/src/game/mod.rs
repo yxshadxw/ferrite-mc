@@ -21,6 +21,7 @@ mod plugin_blocks;
 mod plugin_combat;
 mod plugin_entities;
 pub mod plugin_events;
+pub(crate) mod plugin_menus;
 mod plugin_sessions;
 pub mod plugin_types;
 pub mod plugin_world;
@@ -2210,17 +2211,13 @@ impl World {
         }
     }
     pub async fn shutdown(self) -> anyhow::Result<()> {
-        let result: anyhow::Result<()> = if *self.stop.borrow() {
-            // `/stop` already queued the shutdown event; just wait for the loop to finish.
-            Ok(())
-        } else {
-            let (complete, done) = oneshot::channel();
-            self.sender
-                .send(GameMessage::Shutdown { complete })
-                .map_err(|_| anyhow::anyhow!("game loop stopped"))?;
-            done.await
+        let (complete, done) = oneshot::channel();
+        let result = match self.sender.send(GameMessage::Shutdown { complete }) {
+            Ok(()) => done
+                .await
                 .map_err(|_| anyhow::anyhow!("shutdown response lost"))?
-                .map_err(anyhow::Error::msg)
+                .map_err(anyhow::Error::msg),
+            Err(_) => Err(anyhow::anyhow!("game loop stopped")),
         };
         self.task.await?;
         result
@@ -4205,7 +4202,6 @@ async fn run(
                           positions: &positions,
                           profiler: &profiler,
                           source: &source,
-                          events: &event_tx,
                           stop: &stop_tx,
                           signals: &signal_tx,
                           worlds: &worlds,
@@ -4568,7 +4564,6 @@ async fn run(
                           positions: &positions,
                           profiler: &profiler,
                           source: &source,
-                          events: &event_tx,
                           stop: &stop_tx,
                           signals: &signal_tx,
                           worlds: &worlds,
@@ -5262,6 +5257,9 @@ async fn run(
                                 worlds.schedule_at_world_chunk(target, chunk, move |r| { r.plugin_spawn(center, &kind, block.as_deref(), velocity, uuid, owner); });
                             }
                         }
+                         Some(crate::game::plugin_types::PlayerCommand::Settled(done)) => {
+                             let _ = done.0.send(());
+                         }
                          Some(crate::game::plugin_types::PlayerCommand::Blocks { dimension, writes }) => {
                             if let Some(provider) = &settings.state_provider {
                                 plugin_world::apply(&worlds, &plugin_world::Target { dimensions: &dimensions, tracking: &tracking, signals: &signal_tx, pending: provider.pending_blocks() }, dimension, writes);
@@ -5667,25 +5665,6 @@ fn route_plugin_command(
                     .push_back(Command::PluginGameEvent { event, value });
             }
         }
-        PlayerCommand::OpenInventory {
-            player,
-            title,
-            rows,
-            shulker,
-            items,
-        } => {
-            if let Some((_, mailbox, _)) = mailboxes.get(&player) {
-                mailbox
-                    .lock()
-                    .unwrap()
-                    .push_back(Command::PluginOpenInventory {
-                        title,
-                        rows,
-                        shulker,
-                        items,
-                    });
-            }
-        }
         PlayerCommand::Shoulder { player, left, op } => {
             if let Some((_, mailbox, _)) = mailboxes.get(&player) {
                 mailbox
@@ -5802,14 +5781,6 @@ fn route_plugin_command(
                     .lock()
                     .unwrap()
                     .push_back(Command::PluginOpenStation { station });
-            }
-        }
-        PlayerCommand::CloseInventory { player } => {
-            if let Some((_, mailbox, _)) = mailboxes.get(&player) {
-                mailbox
-                    .lock()
-                    .unwrap()
-                    .push_back(Command::PluginCloseInventory);
             }
         }
         PlayerCommand::Damage { player, amount } => {
@@ -6052,6 +6023,7 @@ fn route_plugin_command(
         | PlayerCommand::SpawnEntity { .. }
         | PlayerCommand::SetBlock { .. }
         | PlayerCommand::Blocks { .. }
+        | PlayerCommand::Settled(_)
         | PlayerCommand::SpawnSnapshot { .. } => {}
         PlayerCommand::DisplayName { .. } => {
             tracing::debug!("plugin display name reached the player router")
@@ -6443,7 +6415,6 @@ struct CommandRuntime<'a> {
     positions: &'a Arc<Mutex<HashMap<Uuid, [f64; 3]>>>,
     profiler: &'a Arc<profile::Profiler>,
     source: &'a Option<Arc<anvil::AnvilChunkSource>>,
-    events: &'a mpsc::UnboundedSender<GameMessage>,
     stop: &'a tokio::sync::watch::Sender<bool>,
     signals: &'a mpsc::UnboundedSender<Signal>,
     worlds: &'a Worlds,
@@ -7488,9 +7459,9 @@ impl CommandRuntime<'_> {
             }
             Action::Stop => {
                 self.reply.key("commands.stop.stopping", &[]);
+                // The worlds stop once whoever runs them has disabled the plugins, which may still
+                // read and change them until then: see `World::shutdown`.
                 let _ = self.stop.send(true);
-                let (complete, _) = oneshot::channel();
-                let _ = self.events.send(GameMessage::Shutdown { complete });
                 true
             }
             Action::SaveAll { flush: _ } => {

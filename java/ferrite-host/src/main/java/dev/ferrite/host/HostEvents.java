@@ -81,7 +81,10 @@ public final class HostEvents {
             "player_commands",
             "tab_complete",
             "player_channels",
-            "player_kick");
+            "player_kick",
+            "inventory_open",
+            "inventory_creative",
+            "inventory_prepare");
 
     private HostEvents() {
     }

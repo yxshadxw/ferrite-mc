@@ -4,7 +4,7 @@ import dev.ferrite.api.FerriteRuntime;
 import dev.ferrite.api.block.FerriteBlockData;
 import dev.ferrite.api.boss.FerriteBossBar;
 import dev.ferrite.api.boss.FerriteKeyedBossBar;
-import dev.ferrite.api.inventory.FerriteCustomInventory;
+import dev.ferrite.api.inventory.FerriteInventory;
 import dev.ferrite.api.scoreboard.FerriteCriteria;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -101,9 +101,13 @@ public class FerriteServer extends UnsupportedServerBase {
         return runtime.logger();
     }
 
+    public FerriteRuntime runtime() {
+        return runtime;
+    }
+
     @Override
     public PluginManager getPluginManager() {
-        return runtime.plugins();
+        return runtime.plugins().shared();
     }
 
     @Override
@@ -386,12 +390,12 @@ public class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public Inventory createInventory(InventoryHolder owner, InventoryType type) {
-        return FerriteCustomInventory.createTyped(runtime, owner, type, null);
+        return FerriteInventory.createTyped(runtime, owner, type, null);
     }
 
     @Override
     public Inventory createInventory(InventoryHolder owner, InventoryType type, Component title) {
-        return FerriteCustomInventory.createTyped(runtime, owner, type, title);
+        return FerriteInventory.createTyped(runtime, owner, type, title);
     }
 
     @Override
@@ -399,17 +403,17 @@ public class FerriteServer extends UnsupportedServerBase {
         Component comp = title == null
                 ? null
                 : LegacyComponentSerializer.legacySection().deserialize(title);
-        return FerriteCustomInventory.createTyped(runtime, owner, type, comp);
+        return FerriteInventory.createTyped(runtime, owner, type, comp);
     }
 
     @Override
     public Inventory createInventory(InventoryHolder owner, int size) {
-        return FerriteCustomInventory.createChest(runtime, owner, size, null);
+        return FerriteInventory.createChest(runtime, owner, size, null);
     }
 
     @Override
     public Inventory createInventory(InventoryHolder owner, int size, Component title) {
-        return FerriteCustomInventory.createChest(runtime, owner, size, title);
+        return FerriteInventory.createChest(runtime, owner, size, title);
     }
 
     @Override
@@ -417,7 +421,7 @@ public class FerriteServer extends UnsupportedServerBase {
         Component comp = title == null
                 ? null
                 : LegacyComponentSerializer.legacySection().deserialize(title);
-        return FerriteCustomInventory.createChest(runtime, owner, size, comp);
+        return FerriteInventory.createChest(runtime, owner, size, comp);
     }
 
     @Override
@@ -1525,7 +1529,7 @@ public class FerriteServer extends UnsupportedServerBase {
         return noopProxy(org.bukkit.structure.StructureManager.class);
     }
 
-    private final org.bukkit.UnsafeValues unsafe = new FerriteUnsafe(5023, 777);
+    private final org.bukkit.UnsafeValues unsafe = new FerriteUnsafe(dev.ferrite.api.item.FerriteItemNbt.DATA_VERSION, 777);
 
     @Override
     @SuppressWarnings("deprecation")

@@ -251,7 +251,7 @@ async fn shipped_ferrite_server_runs_typical_and_nms_fixtures_end_to_end() {
     );
     await_log_line(
         &typical_log,
-        "gui:rollback=true:committed=true:reopen-closed=true",
+        "gui:shown=true:taken=true:reopen-closed=true",
         Duration::from_secs(15),
         &logs,
     );

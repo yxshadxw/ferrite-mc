@@ -361,21 +361,6 @@ pub struct EntityEquipmentSetAccepted {
     pub request_id: u64,
 }
 
-/// One simplified item slot sent by `player.open_inventory`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct OpenInventoryItem {
-    /// Namespaced Minecraft item id (e.g. `"minecraft:diamond"`).
-    pub material: String,
-    /// Stack count (`1..=99`).
-    #[serde(default = "default_item_amount")]
-    pub amount: u8,
-}
-
-fn default_item_amount() -> u8 {
-    1
-}
-
 /// Request of `entity.drop_chance_set_async`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -770,24 +755,6 @@ pub trait HostStateProvider: Send + Sync {
         _fire: bool,
         _breaks: bool,
     ) -> Result<(), StateError> {
-        Err(StateError::unavailable())
-    }
-
-    /// Opens a chest-style or shulker GUI menu for a player.
-    #[allow(clippy::too_many_arguments)]
-    fn open_player_inventory(
-        &self,
-        _player_uuid: &str,
-        _title: &str,
-        _rows: u8,
-        _shulker: bool,
-        _items: Vec<Option<OpenInventoryItem>>,
-    ) -> Result<(), StateError> {
-        Err(StateError::unavailable())
-    }
-
-    /// Closes the player's currently open inventory menu.
-    fn close_player_inventory(&self, _player_uuid: &str) -> Result<(), StateError> {
         Err(StateError::unavailable())
     }
 

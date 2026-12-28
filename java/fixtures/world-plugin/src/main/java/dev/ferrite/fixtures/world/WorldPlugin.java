@@ -34,7 +34,22 @@ public final class WorldPlugin extends JavaPlugin {
         new NatureChecks(this).register();
         new MotionChecks(this).register();
         new SessionChecks(this).register();
+        new GuiChecks(this).register();
+        KindChecks.register(this);
+        TileChecks.register(this);
         check("shortcut", () -> {});
+    }
+
+    /** The worlds and players are still there while plugins stop. */
+    @Override
+    public void onDisable() {
+        org.bukkit.block.Block block = Bukkit.getWorlds().getFirst().getBlockAt(5, 90, 5);
+        StringBuilder line = new StringBuilder("goodbye ").append(block.getType());
+        for (org.bukkit.entity.Player player : Bukkit.getOnlinePlayers()) {
+            line.append(' ').append(player.getName()).append(' ').append(player.getLocation().getBlockY());
+        }
+        block.setType(org.bukkit.Material.GLOWSTONE);
+        getLogger().info(line.append('.').toString());
     }
 
     /** Says that a listener heard of an event. */

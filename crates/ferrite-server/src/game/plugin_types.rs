@@ -661,6 +661,16 @@ pub struct MapDecoration {
     pub caption: Option<MapCaption>,
 }
 
+/// Who waits for [`PlayerCommand::Settled`].
+#[derive(Clone, Debug)]
+pub struct Settled(pub std::sync::mpsc::Sender<()>);
+
+impl PartialEq for Settled {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerCommand {
     /// Changes the state of a player, by the names `player_view` uses.
@@ -668,6 +678,8 @@ pub enum PlayerCommand {
         player: uuid::Uuid,
         change: serde_json::Value,
     },
+    /// Answers once everything sent before it was passed on.
+    Settled(Settled),
     /// Blocks a plugin wrote, in order.
     Blocks {
         dimension: super::Dimension,
@@ -931,16 +943,6 @@ pub enum PlayerCommand {
         left: bool,
         op: ShoulderOp,
     },
-    /// Opens a plugin-created chest-style inventory (`Player#openInventory`).
-    OpenInventory {
-        player: uuid::Uuid,
-        title: String,
-        rows: u8,
-        /// A shulker box inventory (`InventoryType.SHULKER_BOX`, always three rows), which uses
-        /// the `shulker_box` menu and refuses shulker boxes.
-        shulker: bool,
-        items: Vec<Option<ItemSnapshot>>,
-    },
     /// Sends one packet to the player (`sendBlockChange`, `sendPluginMessage`, `transfer`, ...).
     Packet {
         player: uuid::Uuid,
@@ -996,10 +998,6 @@ pub enum PlayerCommand {
     OpenStation {
         player: uuid::Uuid,
         station: String,
-    },
-    /// Closes whatever menu the player has open (`Player#closeInventory`).
-    CloseInventory {
-        player: uuid::Uuid,
     },
     /// Generic damage (`Player#damage`); armor and invulnerability apply.
     Damage {
@@ -1457,23 +1455,6 @@ pub trait ServerHooks: Send + Sync {
     ) -> Result<bool, Error> {
         Ok(true)
     }
-    /// Fires Bukkit's `InventoryDragEvent` once a drag finishes; `false` cancels it and the
-    /// menu is restored to its state when the drag began. The default keeps hosts that do not
-    /// care about drags working unchanged.
-    fn inventory_dragged(
-        &self,
-        _id: uuid::Uuid,
-        _name: &str,
-        _old_cursor: &ItemSnapshot,
-        _new_cursor: &ItemSnapshot,
-        _items: &[(i32, ItemSnapshot)],
-    ) -> Result<bool, Error> {
-        Ok(true)
-    }
-    /// Fires Bukkit's `InventoryCloseEvent` when a menu closes.
-    fn inventory_closed(&self, _id: uuid::Uuid, _name: &str) -> Result<(), Error> {
-        Ok(())
-    }
     /// Fires `PlayerResourcePackStatusEvent` when the client answers a pushed resource pack;
     /// `action` is `ServerboundResourcePackPacket.Action`'s ordinal.
     fn resource_pack_status(
@@ -1579,4 +1560,32 @@ pub struct EntityTask {
     pub id: i64,
     pub entity: String,
     pub region_aware: bool,
+}
+
+/// What plugins can ask about blocks that is not part of their states: by the block's name its
+/// friction, whether it falls, how fast it burns away and catches fire, and its instrument.
+pub fn block_traits() -> serde_json::Value {
+    use ferrite_data::{block_props, blocks};
+    let mut all = serde_json::Map::new();
+    for state in 0..blocks::STATE_COUNT as u16 {
+        let Some((name, _)) = blocks::state(state) else {
+            continue;
+        };
+        if blocks::default_state(name) != Some(state) {
+            continue;
+        }
+        let props = block_props::get(state);
+        let (burns, catches) = super::fire::flammable(state).unwrap_or_default();
+        all.insert(
+            name.to_owned(),
+            serde_json::json!([
+                props.friction,
+                super::gravity::is_gravity(state),
+                burns,
+                catches,
+                props.instrument as usize,
+            ]),
+        );
+    }
+    all.into()
 }

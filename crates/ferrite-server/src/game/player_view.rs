@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::fx::FxMap;
+use super::plugin_menus::Window;
 use super::region::{Player, plugin_world_name};
 use crate::plugin_host::{item_json, item_of};
 
@@ -54,16 +55,38 @@ struct View {
     effects: Vec<MobEffectInstance>,
     /// The inventory, and which state of it this is.
     inventory: Option<(u64, PlayerInventory)>,
+    window: Option<Window>,
+    cursor: ItemStack,
+    ender: Vec<ItemStack>,
+    /// The number of the last change of a plugin that is in here.
+    applied: u64,
 }
 
-type Cell = Mutex<View>;
+#[derive(Default)]
+struct Cell {
+    view: Mutex<View>,
+    /// What plugins did to the items and the window of the player, for the region to apply as
+    /// soon as it goes on with them.
+    changes: Mutex<Changes>,
+}
+
+#[derive(Default)]
+struct Changes {
+    waiting: Vec<Value>,
+    /// How many there were since the login.
+    count: u64,
+}
 
 /// The cells of the players online. Only a login and a plugin's read look in here.
 static CELLS: LazyLock<RwLock<FxMap<Uuid, Weak<Cell>>>> = LazyLock::new(Default::default);
 
 /// A player's own cell, once there is something in it.
 #[derive(Default)]
-pub struct Shown(Option<Arc<Cell>>);
+pub struct Shown {
+    cell: Option<Arc<Cell>>,
+    /// How many of the changes in it the player has.
+    applied: u64,
+}
 
 impl Player {
     fn change_slot(&mut self, slot: usize, old: &ItemStack, new: ItemStack) {
@@ -78,7 +101,7 @@ impl Player {
     /// Leaves the present state of the player for plugins to read.
     pub(super) fn show(&mut self) {
         if self.plugins.is_some() {
-            self.look.shown.0.get_or_insert_with(|| {
+            self.look.shown.cell.get_or_insert_with(|| {
                 let cell = Arc::default();
                 let mut cells = CELLS.write().unwrap_or_else(PoisonError::into_inner);
                 cells.retain(|_, cell| cell.strong_count() > 0);
@@ -91,13 +114,18 @@ impl Player {
 
     /// The same in the middle of a tick, for the plugins about to hear of an event.
     pub(super) fn show_again(&self) {
-        let Some(cell) = &self.look.shown.0 else {
+        let Some(cell) = &self.look.shown.cell else {
             return;
         };
-        let mut view = cell.lock().unwrap_or_else(PoisonError::into_inner);
+        let (window, cursor) = self.window();
+        let mut view = cell.view.lock().unwrap_or_else(PoisonError::into_inner);
         let mut effects = std::mem::take(&mut view.effects);
         effects.clear();
         effects.extend(self.effects.iter().cloned());
+        let mut ender = std::mem::take(&mut view.ender);
+        if ender != self.ender_items() {
+            ender = self.ender_items().to_vec();
+        }
         let granted = self.look.granted.as_ref();
         let revision = self.inventory.revision();
         let inventory = view
@@ -139,7 +167,26 @@ impl Player {
             spawn: self.spawn,
             effects,
             inventory: Some(inventory),
+            window,
+            cursor,
+            ender,
+            applied: self.look.shown.applied,
         };
+    }
+
+    /// Applies what plugins did to the items and the window since the last time.
+    pub(super) fn take_changes(&mut self) {
+        let Some(cell) = &self.look.shown.cell else {
+            return;
+        };
+        let (changes, count) = {
+            let mut changes = cell.changes.lock().unwrap_or_else(PoisonError::into_inner);
+            (std::mem::take(&mut changes.waiting), changes.count)
+        };
+        for change in changes {
+            self.change(&change);
+        }
+        self.look.shown.applied = count;
     }
 
     /// Applies what a plugin changed, by the names [`read`] uses.
@@ -212,6 +259,15 @@ impl Player {
             }
             self.sync_containers();
         }
+        if let Some(window) = change.get("window") {
+            self.change_window(window);
+        }
+        if let Some(ender) = change.get("ender") {
+            self.change_ender(ender.get("slots"));
+        }
+        if let Some(open) = change.get("open") {
+            self.open_for_plugin(open);
+        }
         if let Some(slot) = whole("slot").filter(|slot| (0..9).contains(slot)) {
             self.inventory.selected = slot as usize;
             let _ = self
@@ -224,7 +280,11 @@ impl Player {
 /// What a slot that holds `there` holds after a plugin made `new` out of `old` in it, and what has
 /// to go elsewhere. The server may have used or added to the stack since the plugin saw it, so a
 /// changed count counts as the difference it makes.
-fn changed(there: &ItemStack, old: &ItemStack, new: ItemStack) -> (ItemStack, ItemStack) {
+pub(super) fn changed(
+    there: &ItemStack,
+    old: &ItemStack,
+    new: ItemStack,
+) -> (ItemStack, ItemStack) {
     let same = |one: &ItemStack, other: &ItemStack| {
         one.is_empty() || other.is_empty() || one.is_same_item_same_components(other)
     };
@@ -249,16 +309,47 @@ fn changed(there: &ItemStack, old: &ItemStack, new: ItemStack) -> (ItemStack, It
     (there.clone(), with(more))
 }
 
-/// The state of a player for a plugin; `null` when they are not online.
-pub(crate) fn read(player: Uuid, seen: Option<i64>) -> Value {
-    let cell = {
-        let cells = CELLS.read().unwrap_or_else(PoisonError::into_inner);
-        cells.get(&player).and_then(Weak::upgrade)
+fn cell(player: Uuid) -> Option<Arc<Cell>> {
+    let cells = CELLS.read().unwrap_or_else(PoisonError::into_inner);
+    cells.get(&player).and_then(Weak::upgrade)
+}
+
+/// Leaves a change for [`Player::take_changes`] and returns its number; hands it back when the
+/// player is not in a region yet.
+pub(crate) fn change_soon(player: Uuid, change: Value) -> Result<u64, Value> {
+    let Some(cell) = cell(player) else {
+        return Err(change);
     };
-    let Some(cell) = cell else {
+    let mut changes = cell.changes.lock().unwrap_or_else(PoisonError::into_inner);
+    changes.waiting.push(change);
+    changes.count += 1;
+    Ok(changes.count)
+}
+
+/// What is in the ender chest of a player; `null` when they are not online.
+pub(crate) fn ender(player: Uuid) -> Value {
+    let Some(cell) = cell(player) else {
         return Value::Null;
     };
-    let view = cell.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let view = cell.view.lock().unwrap_or_else(PoisonError::into_inner);
+    let items = view.ender.iter().enumerate();
+    items
+        .filter(|(_, item)| !item.is_empty())
+        .map(|(slot, item)| (slot.to_string(), item_json(item)))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The state of a player for a plugin; `null` when they are not online.
+pub(crate) fn read(player: Uuid, seen: Option<i64>) -> Value {
+    let Some(cell) = cell(player) else {
+        return Value::Null;
+    };
+    let view = cell
+        .view
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
     let effects: Vec<_> = view
         .effects
         .iter()
@@ -316,6 +407,9 @@ pub(crate) fn read(player: Uuid, seen: Option<i64>) -> Value {
         "sleeping": view.sleeping,
         "spawn": view.spawn.map(|(dimension, at)| json!({"world": dimension.key(), "at": at})),
         "effects": effects,
+        "window": view.window.as_ref().map(Window::json),
+        "cursor": item_json(&view.cursor),
+        "applied": view.applied,
     })
 }
 

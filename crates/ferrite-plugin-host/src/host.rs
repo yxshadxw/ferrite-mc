@@ -652,10 +652,6 @@ impl PluginHost {
         if self.inner.stopped.swap(true, Ordering::SeqCst) {
             return ShutdownReport::default();
         }
-        if let Some(native) = &self.inner.native {
-            native.mark_stopped();
-            native.shutdown_provider();
-        }
         let mut report = ShutdownReport::default();
         if let (Some(jvm), Some(thread)) = (self.inner.jvm, self.inner.host_thread.as_ref()) {
             let response = thread.call(
@@ -680,6 +676,13 @@ impl PluginHost {
                 },
                 Err(error) => report.errors.push(error.to_string()),
             }
+        }
+        // Plugins still read and change the worlds while they are being disabled, so calls are
+        // refused only now, after what they changed was handed on.
+        if let Some(native) = &self.inner.native {
+            native.mark_stopped();
+            native.tick_provider();
+            native.shutdown_provider();
         }
         self.inner.scheduler.stop();
         if let Some(thread) = &self.inner.host_thread {

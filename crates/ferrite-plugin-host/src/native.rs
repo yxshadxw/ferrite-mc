@@ -18,8 +18,8 @@ use crate::protocol::{self, CancelRequest, RpcError, ScheduleRequest};
 use crate::scheduler::{CancelOutcome, Scheduler, TaskId};
 use crate::state::{
     BlockGetRequest, BlockSetRequest, EntityDropChanceSetRequest, EntityEquipmentSetRequest,
-    HostStateProvider, MAX_PLUGIN_CHANNEL_LEN, MAX_PLUGIN_MESSAGE_BYTES, OpenInventoryItem,
-    PlayerInventorySetRequest, UuidRequest,
+    HostStateProvider, MAX_PLUGIN_CHANNEL_LEN, MAX_PLUGIN_MESSAGE_BYTES, PlayerInventorySetRequest,
+    UuidRequest,
 };
 
 /// The native state installed for the current host.
@@ -800,26 +800,6 @@ impl NativeState {
                     .map_err(RpcError::from)?;
                 Ok(json!({"sent": true}))
             }
-            "player.open_inventory" => {
-                let request: PlayerOpenInventoryRequest = parse_v2(request)?;
-                self.provider()?
-                    .open_player_inventory(
-                        &request.player_uuid,
-                        &request.title,
-                        request.rows,
-                        request.shulker,
-                        request.items,
-                    )
-                    .map_err(RpcError::from)?;
-                Ok(json!({"sent": true}))
-            }
-            "player.close_inventory" => {
-                let request: PlayerUuidOnlyRequest = parse_v2(request)?;
-                self.provider()?
-                    .close_player_inventory(&request.player_uuid)
-                    .map_err(RpcError::from)?;
-                Ok(json!({"sent": true}))
-            }
             "player.damage" => {
                 let request: PlayerDamageRequest = parse_v2(request)?;
                 self.provider()?
@@ -1316,19 +1296,6 @@ fn default_world_key() -> String {
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PlayerOpenInventoryRequest {
-    player_uuid: String,
-    #[serde(default)]
-    title: String,
-    rows: u8,
-    #[serde(default)]
-    shulker: bool,
-    #[serde(default)]
-    items: Vec<Option<OpenInventoryItem>>,
 }
 
 #[derive(Debug, serde::Deserialize)]

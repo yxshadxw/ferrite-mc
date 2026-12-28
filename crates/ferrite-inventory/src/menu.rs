@@ -230,6 +230,9 @@ pub enum MenuKind {
     /// armour, then three rows of `columns` chest slots. Opened with `mount_screen_open`, so it has
     /// no menu type.
     Horse { columns: u8, llama: bool },
+    /// The screen of a station with this menu type over `size` slots that hold anything and make
+    /// nothing, as plugins use them.
+    Shown { menu: &'static str, size: u8 },
 }
 
 impl MenuKind {
@@ -256,6 +259,7 @@ impl MenuKind {
             Self::Lectern => Some("minecraft:lectern".into()),
             Self::Merchant => Some("minecraft:merchant".into()),
             Self::Horse { .. } => None,
+            Self::Shown { menu, .. } => Some(format!("minecraft:{menu}")),
         }
     }
 }
@@ -884,7 +888,8 @@ impl Menu {
             | MenuKind::Beacon
             | MenuKind::Lectern
             | MenuKind::Merchant
-            | MenuKind::Horse { .. } => 0,
+            | MenuKind::Horse { .. }
+            | MenuKind::Shown { .. } => 0,
         };
         let container = match kind {
             MenuKind::Generic { rows } => vec![ItemStack::empty(); usize::from(rows) * 9],
@@ -904,6 +909,7 @@ impl Menu {
                 vec![ItemStack::empty(); 2 + usize::from(columns) * 3]
             }
             MenuKind::Merchant => vec![ItemStack::empty(); 3],
+            MenuKind::Shown { size, .. } => vec![ItemStack::empty(); usize::from(size)],
             _ => Vec::new(),
         };
         let data_len = match kind {
@@ -1061,6 +1067,12 @@ impl Menu {
     /// inventory.
     pub fn dispenser(container_id: i32) -> Self {
         Self::plain(container_id, MenuKind::Dispenser, DISPENSER_SLOTS)
+    }
+
+    /// The screen of a station without what the station does ([`MenuKind::Shown`]).
+    pub fn shown(container_id: i32, menu: &'static str, size: u8) -> Self {
+        let kind = MenuKind::Shown { menu, size };
+        Self::plain(container_id, kind, usize::from(size))
     }
 
     fn plain(container_id: i32, kind: MenuKind, size: usize) -> Self {
@@ -1387,6 +1399,11 @@ impl Menu {
         self.container_id
     }
 
+    /// Gives a menu that was made ahead its number.
+    pub fn set_container_id(&mut self, container_id: i32) {
+        self.container_id = container_id;
+    }
+
     pub fn kind(&self) -> MenuKind {
         self.kind
     }
@@ -1707,6 +1724,13 @@ impl Menu {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Asks for this many levels for what the anvil makes now.
+    pub fn set_anvil_cost(&mut self, cost: i32) {
+        if self.kind == MenuKind::Anvil {
+            self.anvil_cost = cost.max(0);
         }
     }
 
@@ -3107,7 +3131,10 @@ impl Menu {
                     self.move_item_stack_to(p, &mut stack, 0, SHULKER_BOX_SLOTS, false)
                 }
             }
-            MenuKind::Generic { .. } | MenuKind::Hopper | MenuKind::Dispenser => {
+            MenuKind::Generic { .. }
+            | MenuKind::Hopper
+            | MenuKind::Dispenser
+            | MenuKind::Shown { .. } => {
                 let size = self.container.len();
                 let len = self.slots.len();
                 if i < size {

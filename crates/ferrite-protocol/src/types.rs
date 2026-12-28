@@ -469,6 +469,11 @@ impl PlainText {
         next_spec_field(&mut rest)
     }
 
+    /// Whether this is more than plain words.
+    pub fn is_component(&self) -> bool {
+        self.0.starts_with(RICH_PREFIX) || is_component_spec(&self.0)
+    }
+
     /// The SNBT source of a [`PlainText::rich`] component.
     pub fn source(&self) -> Option<&str> {
         self.0.strip_prefix(RICH_PREFIX)

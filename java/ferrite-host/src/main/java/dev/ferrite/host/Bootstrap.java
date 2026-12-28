@@ -256,16 +256,6 @@ public final class Bootstrap {
         return guarded(() -> HostBridge.call("world.explosion_create", requestJson));
     }
 
-    /** v3 transport helper: opens a GUI inventory menu for a player. */
-    public static String playerOpenInventory(String requestJson) {
-        return guarded(() -> HostBridge.call("player.open_inventory", requestJson));
-    }
-
-    /** v3 transport helper: closes a player's currently open inventory menu. */
-    public static String playerCloseInventory(String requestJson) {
-        return guarded(() -> HostBridge.call("player.close_inventory", requestJson));
-    }
-
     /** v3 transport helper: deals generic damage to a player. */
     public static String playerDamage(String requestJson) {
         return guarded(() -> HostBridge.call("player.damage", requestJson));

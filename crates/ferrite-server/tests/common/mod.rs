@@ -13,8 +13,8 @@ use ferrite_protocol::{
         handshake::{Intent, Intention},
         login::{LoginAcknowledged, LoginStart},
         play::{
-            ChunkBatchReceived, ClientKeepAlive, ConfirmTeleport, ContainerContent, ContainerSlot,
-            PlayKeepAlive, PositionSync,
+            ChunkBatchReceived, ClientKeepAlive, ClientboundContainerClose, ConfirmTeleport,
+            ContainerContent, ContainerSlot, PlayKeepAlive, PositionSync, SetCursorItem,
         },
     },
 };
@@ -40,6 +40,9 @@ pub struct Bot {
     pub inventory: Vec<ferrite_item::ItemStack>,
     /// The open window, and which of its slots is where the crafting grid's first would be.
     pub window: (i32, i32),
+    /// All slots of the open window, and what the cursor holds.
+    pub shown: Vec<ferrite_item::ItemStack>,
+    pub cursor: ferrite_item::ItemStack,
     /// The packets [`Bot::during`] read, as far as they are text.
     pub seen: Vec<String>,
 }
@@ -76,6 +79,8 @@ impl Bot {
             decoder: FrameDecoder::default(),
             inventory: vec![ferrite_item::ItemStack::empty(); 46],
             window: (0, 0),
+            shown: Vec::new(),
+            cursor: ferrite_item::ItemStack::empty(),
             seen: Vec::new(),
         };
         bot.send(&Intention {
@@ -202,6 +207,8 @@ impl Bot {
                 content.slots.len() as i32 - 45
             };
             self.window = (content.window.0, first);
+            self.shown.clone_from(&content.slots);
+            self.cursor = content.carried;
             for (idx, stack) in content.slots.into_iter().enumerate() {
                 self.show(idx as i32 - first, own, stack);
             }
@@ -209,10 +216,44 @@ impl Bot {
             let slot = ContainerSlot::<ferrite_item::ItemStack>::decode(&mut body)
                 .expect("decode ContainerSlot");
             let own = slot.window.0 == 0;
+            if slot.window.0 == self.window.0
+                && let Some(shown) = self.shown.get_mut(slot.slot as usize)
+            {
+                shown.clone_from(&slot.item);
+            }
             if own || slot.window.0 == self.window.0 {
                 let first = if own { 0 } else { self.window.1 };
                 self.show(i32::from(slot.slot) - first, own, slot.item);
             }
+        } else if id == SetCursorItem::<ferrite_item::ItemStack>::ID {
+            self.cursor = SetCursorItem::<ferrite_item::ItemStack>::decode(&mut body)
+                .expect("decode SetCursorItem")
+                .item;
+        } else if id == ClientboundContainerClose::ID {
+            self.window = (0, 0);
+            self.shown.clear();
+            self.cursor = ferrite_item::ItemStack::empty();
+        }
+    }
+
+    /// Reads until `wanted` is what the client shows.
+    pub async fn until_shows(&mut self, what: &str, wanted: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !wanted(self) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(frame) = tokio::time::timeout(left, self.read()).await else {
+                panic!(
+                    "never shown: {what}; window {:?}, cursor {:?}, slots {:?}",
+                    self.window,
+                    self.cursor,
+                    self.shown
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| !item.is_empty())
+                        .collect::<Vec<_>>()
+                );
+            };
+            self.answer(&frame).await;
         }
     }
 
@@ -568,6 +609,15 @@ impl Console {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         console
+    }
+
+    /// Waits until the server has ended by itself.
+    pub async fn ended(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.server.0.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "still running\n{}", self.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub fn log(&self) -> String {

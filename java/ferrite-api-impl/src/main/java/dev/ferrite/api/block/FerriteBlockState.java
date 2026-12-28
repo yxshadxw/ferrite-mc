@@ -22,16 +22,16 @@ import org.bukkit.plugin.Plugin;
 
 /** Snapshot {@link BlockState} implementation backed by {@link FerriteBlock}. */
 @SuppressWarnings({"deprecation", "removal"})
-public final class FerriteBlockState implements BlockState {
+public class FerriteBlockState implements BlockState {
 
     /** The state of a block as it is now. */
     static BlockState of(FerriteBlock block, boolean snapshot) {
-        return new FerriteBlockState(block);
+        return Tile.of(new FerriteBlockState(block), snapshot, null);
     }
 
     /** A state that stands nowhere. */
     static BlockState unplaced(BlockData data) {
-        return new FerriteBlockState(data.getMaterial(), data);
+        return Tile.of(new FerriteBlockState(data.getMaterial(), data), true, Map.of());
     }
 
     private final FerriteWorld world;
@@ -58,6 +58,12 @@ public final class FerriteBlockState implements BlockState {
         this.y = 0;
         this.z = 0;
         this.blockData = blockData != null ? blockData.clone() : Bukkit.createBlockData(material);
+    }
+
+    /** Another view of the same state. */
+    protected FerriteBlockState(FerriteBlockState state) {
+        this(state.world, state.x, state.y, state.z, state.blockData, state.rawData);
+        this.metadata = state.metadata;
     }
 
     private FerriteBlockState(
@@ -297,6 +303,11 @@ public final class FerriteBlockState implements BlockState {
         }
     }
 
+    /** The world it stands in, or {@code null}. */
+    final FerriteWorld world() {
+        return world;
+    }
+
     private void requirePlaced() {
         if (!isPlaced()) {
             throw new IllegalStateException("The blockState must be placed to call this method");
@@ -305,7 +316,8 @@ public final class FerriteBlockState implements BlockState {
 
     @Override
     public boolean equals(Object object) {
-        return object instanceof FerriteBlockState other
+        FerriteBlockState other = Tile.behind(object);
+        return other != null
                 && Objects.equals(world, other.world)
                 && x == other.x
                 && y == other.y

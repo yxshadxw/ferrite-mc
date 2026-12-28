@@ -50,9 +50,10 @@ class CommandMapAndMessengerTest {
             assertSame(pluginCmd, map.getKnownCommands().get("mapplugin:map-probe"));
 
             // Legacy Spigot plugins reflect on PluginManager#commandMap.
-            Field field = server.runtime().plugins().getClass().getDeclaredField("commandMap");
+            Object plugins = server.runtime().server().getPluginManager();
+            Field field = plugins.getClass().getDeclaredField("commandMap");
             field.setAccessible(true);
-            assertSame(map, field.get(server.runtime().plugins()));
+            assertSame(map, field.get(plugins));
 
             List<String> dynamicCalls = new ArrayList<>();
             Command dynamic = new Command("dyn-cmd", "Dynamic", "/dyn-cmd", List.of("dc")) {

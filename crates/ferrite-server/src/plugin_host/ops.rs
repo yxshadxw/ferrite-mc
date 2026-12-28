@@ -7,7 +7,9 @@ use uuid::Uuid;
 use super::entities::{self, read_nbt, write_nbt};
 use super::state::WorldStateProvider;
 use crate::game::Dimension;
+use crate::game::plugin_menus;
 use crate::game::plugin_types::{PlayerCommand, PluginPacket};
+use crate::game::plugin_world::DataWrite;
 
 type Answer = Result<Value, StateError>;
 
@@ -18,6 +20,25 @@ pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> 
         "block.light" => light(provider, request),
         "block.entity_get" => block_entity(provider, request),
         "block.entity_set" => set_block_entity(provider, request),
+        "block.traits" => Ok(crate::game::plugin_types::block_traits()),
+        "block.items" => {
+            let source = provider.source(text(request, "world")?)?;
+            let block = provider.pending_blocks().block(&source, position(request)?);
+            let items =
+                block.and_then(|(name, data)| plugin_menus::block_items(name, data.as_ref()));
+            Ok(items.unwrap_or(Value::Null))
+        }
+        "block.items_change" => {
+            let slots = request.get("slots").cloned().unwrap_or_default();
+            write_data(provider, request, DataWrite::Items(slots))
+        }
+        "block.entity_change" => {
+            let set = read_nbt(text(request, "set")?)?;
+            let remove = request.get("remove").and_then(Value::as_array);
+            let remove = remove.into_iter().flatten().filter_map(Value::as_str);
+            let remove = remove.map(str::to_owned).collect();
+            write_data(provider, request, DataWrite::Merge { set, remove })
+        }
         "login.decided" => {
             let login = Uuid::parse_str(text(request, "login")?)
                 .map_err(|_| StateError::invalid("'login' is not a UUID".to_owned()))?;
@@ -136,15 +157,20 @@ fn light(provider: &WorldStateProvider, request: &Value) -> Answer {
 /// The data of a block entity as vanilla saves it, or `null` where there is none.
 fn block_entity(provider: &WorldStateProvider, request: &Value) -> Answer {
     let source = provider.source(text(request, "world")?)?;
-    let [x, y, z] = position(request)?;
-    source
-        .block_entity(x, y, z)
-        .map_or(Ok(Value::Null), |entity| Ok(json!(write_nbt(entity.data)?)))
+    let block = provider.pending_blocks().block(&source, position(request)?);
+    match block.and_then(|(_, data)| data) {
+        Some(data) => Ok(json!(write_nbt(data)?)),
+        None => Ok(Value::Null),
+    }
 }
 
 /// Replaces the data of a block entity on the region that owns the block.
 fn set_block_entity(provider: &WorldStateProvider, request: &Value) -> Answer {
     let data = read_nbt(text(request, "nbt")?)?;
-    provider.queue_block_entity(text(request, "world")?, position(request)?, data)?;
+    write_data(provider, request, DataWrite::Replace(data))
+}
+
+fn write_data(provider: &WorldStateProvider, request: &Value, write: DataWrite) -> Answer {
+    provider.queue_block_data(text(request, "world")?, position(request)?, write)?;
     Ok(json!({"queued": true}))
 }

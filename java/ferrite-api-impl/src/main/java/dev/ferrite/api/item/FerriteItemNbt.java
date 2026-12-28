@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -16,6 +17,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import java.util.Set;
 import java.util.Objects;
 import net.kyori.adventure.text.Component;
@@ -46,6 +49,9 @@ public final class FerriteItemNbt {
     private static final byte TAG_BYTE_ARRAY = 7;
     private static final byte TAG_STRING = 8;
     private static final byte TAG_LIST = 9;
+    /** The version vanilla 26.3 saves its data with. */
+    public static final int DATA_VERSION = 5023;
+
     private static final byte TAG_COMPOUND = 10;
     private static final byte TAG_INT_ARRAY = 11;
     private static final byte TAG_LONG_ARRAY = 12;
@@ -218,7 +224,7 @@ public final class FerriteItemNbt {
             case NbtIntArray value -> value.value();
             case NbtLongArray value -> value.value();
             case NbtString value -> value.value();
-            case NbtList list -> list.elements().stream().map(FerriteItemNbt::toTree).toList();
+            case NbtList list -> list.elements().stream().map(FerriteItemNbt::unwrapped).toList();
             case NbtCompound compound -> {
                 Map<String, Object> map = new LinkedHashMap<>();
                 compound.entries().forEach((key, value) -> map.put(key, toTree(value)));
@@ -226,6 +232,13 @@ public final class FerriteItemNbt {
             }
             default -> throw new IllegalArgumentException("unexpected tag " + tag);
         };
+    }
+
+    /** An element of a list; the game wraps those of lists with several types, see {@link #fromTree}. */
+    private static Object unwrapped(NbtTag element) {
+        return element instanceof NbtCompound wrap && wrap.entries().size() == 1 && wrap.entries().containsKey("")
+                ? toTree(wrap.entries().get(""))
+                : toTree(element);
     }
 
     private static NbtTag fromTree(Object value) {
@@ -301,22 +314,23 @@ public final class FerriteItemNbt {
 
     /**
      * Encodes the full item save NBT ({@code id}, {@code count}, {@code components}) as the
-     * uncompressed binary form used by {@link ItemStack#serializeAsBytes()}. Empty stacks
-     * produce an empty array.
+     * compressed form of {@link ItemStack#serializeAsBytes()}, with the version of the data as
+     * other servers write it. Empty stacks produce an empty array.
      */
     public static byte[] encodeItemBytes(ItemStack stack) {
         Objects.requireNonNull(stack, "stack");
         if (stack.getType() == Material.AIR || stack.getAmount() <= 0) {
             return new byte[0];
         }
-        Map<String, NbtTag> root = encodeItemCompound(stack);
+        Map<String, NbtTag> root = new LinkedHashMap<>(encodeItemCompound(stack));
+        root.put("DataVersion", new NbtInt(DATA_VERSION));
         try {
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
-            DataOutputStream out = new DataOutputStream(baos);
-            out.writeByte(TAG_COMPOUND);
-            writeUtf(out, "");
-            writeCompoundBody(out, root);
-            out.flush();
+            try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(baos))) {
+                out.writeByte(TAG_COMPOUND);
+                writeUtf(out, "");
+                writeCompoundBody(out, root);
+            }
             return baos.toByteArray();
         } catch (IOException error) {
             throw new UncheckedIOException(error);
@@ -332,7 +346,9 @@ public final class FerriteItemNbt {
         }
         Map<String, NbtTag> root;
         try {
-            DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+            InputStream plain = new ByteArrayInputStream(bytes);
+            boolean compressed = bytes.length > 1 && bytes[0] == 0x1f && bytes[1] == (byte) 0x8b;
+            DataInputStream in = new DataInputStream(compressed ? new GZIPInputStream(plain) : plain);
             byte rootType = in.readByte();
             if (rootType != TAG_COMPOUND) {
                 throw new IllegalArgumentException("item bytes root tag must be a compound");
