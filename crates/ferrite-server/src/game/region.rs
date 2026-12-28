@@ -4067,7 +4067,7 @@ impl Player {
         // Vanilla `MapItem.useOn`: a banner is marked on the map, or its mark comes off.
         if super::map_menu::is_map_item(&held)
             && let Some(banner) =
-                super::map_live::banner_at(&source, [clicked.x, clicked.y, clicked.z])
+                super::map_live::banner_at(source, [clicked.x, clicked.y, clicked.z])
         {
             if let Some(id) = ferrite_item::map_id(&held)
                 && let Some(maps) = self.map_access()
@@ -35008,7 +35008,12 @@ mod tests {
         let record = old.remove(key).expect("villager record");
         let mut new = EntityStore::default();
         let new_key = new.insert(record);
-        assert!(old.keys().is_empty());
+        // Only the orb of Alice's sale stays behind.
+        assert_eq!(old.keys().len(), 1);
+        assert!(
+            old.data(old.keys()[0])
+                .is_some_and(|data| data.orb.is_some())
+        );
         assert!(trader_key(&old, uuid).is_none());
         assert!(trader_key(&new, uuid).is_some());
         assert_eq!(
@@ -36357,7 +36362,7 @@ mod tests {
     fn standing_in_the_portal_arrived_in_never_travels_back() {
         let ctx = tick_context();
         let mut player = test_player(Uuid::from_u128(0x9047), 1, [4.5, 65.0, 4.5], 1, &ctx);
-        let rules = SurvivalRules::from(&*ctx.rules.lock().unwrap());
+        let rules = SurvivalRules::from(&ctx.rules.lock().unwrap());
         let portal = crate::game::portal::portal_state(crate::game::portal::Axis::X);
         player.portal_cooldown = crate::game::portal::COOLDOWN_TICKS;
         for _ in 0..500 {

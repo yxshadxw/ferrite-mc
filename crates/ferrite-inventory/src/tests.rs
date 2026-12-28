@@ -1403,11 +1403,12 @@ fn merchant_menu_trades_matching_inputs_and_tracks_uses() {
     f.set(0, item("emerald", 2));
     assert_eq!(f.slot(2), gives);
 
-    // Taking the output consumes the input, grants both kinds of experience and bumps the uses.
+    // Taking the output consumes the input, grants the villager experience and bumps the uses.
+    // The player's experience is an orb the villager drops, so the menu gives none.
     {
         let mut p = Clicker::new(&mut f.inv, false, &TestCrafter);
         f.menu.clicked(&mut p, 2, 0, Pickup);
-        assert_eq!(p.xp, 3.0);
+        assert_eq!(p.xp, 0.0);
     }
     assert_eq!(f.carried(), gives);
     assert_eq!(f.menu.take_villager_xp(), 3);
