@@ -48,6 +48,7 @@ def read_varint(data, at):
 
 class Client:
     def __init__(self, port):
+        self.port = port
         self.socket = socket.create_connection(("127.0.0.1", port), 10)
         self.buffer = b""
         self.threshold = None
@@ -89,40 +90,45 @@ class Client:
         packet, at = read_varint(data, 0)
         return packet, data[at:]
 
+    def join(self, name):
+        """Goes through login and configuration. Returns the registries and tags that came."""
+        self.send(0, varint(PROTOCOL) + string("localhost") + struct.pack(">H", self.port) + varint(2))
+        self.send(0, string(name) + uuid.uuid3(uuid.NAMESPACE_DNS, name).bytes)
+        kept = []
+        while True:
+            packet, body = self.read()
+            if packet == 3:
+                self.threshold = read_varint(body, 0)[0]
+            elif packet == 2:
+                self.send(3)
+                break
+            else:
+                raise SystemExit(f"login packet {packet}: {body[:200]}")
+        self.send(0, string("en_us") + bytes([4]) + varint(0) + b"\1\x7f" + varint(1) + b"\0\1" + varint(0))
+        while True:
+            packet, body = self.read()
+            if packet == 15:
+                self.send(7, body)
+            elif packet == 7:
+                kept.append(["registry_data", body.hex()])
+            elif packet == 14:
+                kept.append(["update_tags", body.hex()])
+            elif packet == 4:
+                self.send(4, body)
+            elif packet == 2:
+                raise SystemExit(f"disconnected: {body[:300]}")
+            elif packet == 3:
+                self.send(3)
+                break
+        return kept
+
 
 def main():
     port, out = int(sys.argv[1]), sys.argv[2]
     name = sys.argv[3] if len(sys.argv) > 3 and not sys.argv[3].startswith("--") else "Compare"
     stay = float(sys.argv[sys.argv.index("--stay") + 1]) if "--stay" in sys.argv else 0
     client = Client(port)
-    client.send(0, varint(PROTOCOL) + string("localhost") + struct.pack(">H", port) + varint(2))
-    client.send(0, string(name) + uuid.uuid3(uuid.NAMESPACE_DNS, name).bytes)
-    kept = []
-    while True:
-        packet, body = client.read()
-        if packet == 3:
-            client.threshold = read_varint(body, 0)[0]
-        elif packet == 2:
-            client.send(3)
-            break
-        else:
-            raise SystemExit(f"login packet {packet}: {body[:200]}")
-    client.send(0, string("en_us") + bytes([4]) + varint(0) + b"\1\x7f" + varint(1) + b"\0\1" + varint(0))
-    while True:
-        packet, body = client.read()
-        if packet == 15:
-            client.send(7, body)
-        elif packet == 7:
-            kept.append(["registry_data", body.hex()])
-        elif packet == 14:
-            kept.append(["update_tags", body.hex()])
-        elif packet == 4:
-            client.send(4, body)
-        elif packet == 2:
-            raise SystemExit(f"disconnected: {body[:300]}")
-        elif packet == 3:
-            client.send(3)
-            break
+    kept = client.join(name)
     print("configured", flush=True)
     end = time.time() + stay
     while time.time() < end:
@@ -139,4 +145,5 @@ def main():
         json.dump(kept, file)
 
 
-main()
+if __name__ == "__main__":
+    main()

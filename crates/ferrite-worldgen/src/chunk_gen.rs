@@ -183,6 +183,9 @@ pub struct NoiseGeneratorSettings {
     pub final_density: DensityFunction,
     /// Vanilla's aquifer (overworld only); `None` fills below sea level with the default fluid.
     pub aquifer: Option<Arc<AquiferConfig>>,
+    /// What fills open space below y -54 in a world without aquifers, above which the palette's
+    /// lava (the fluid of the Nether) reaches up to the sea level.
+    pub deep_lava: u16,
     /// The carvers of the dimension's biomes, applied after the terrain fill.
     pub carvers: Vec<crate::carver::Carver>,
     /// The compiled `material_rule` (bedrock, surface layers); `None` keeps the approximate pass.
@@ -1214,6 +1217,7 @@ impl NoiseChunkGenerator {
                 final_density,
                 aquifer: None,
                 carvers: Vec::new(),
+                deep_lava: palette.lava,
                 material: None,
                 preliminary_surface: None,
                 ore_veins: Vec::new(),
@@ -1313,6 +1317,7 @@ impl NoiseChunkGenerator {
                 final_density,
                 aquifer: None,
                 carvers: Vec::new(),
+                deep_lava: palette.lava,
                 material: None,
                 preliminary_surface: None,
                 ore_veins: Vec::new(),
@@ -1368,6 +1373,7 @@ impl NoiseChunkGenerator {
                 final_density,
                 aquifer: None,
                 carvers: Vec::new(),
+                deep_lava: palette.lava,
                 material: None,
                 preliminary_surface: None,
                 ore_veins: Vec::new(),
@@ -2611,6 +2617,8 @@ impl NoiseChunkGenerator {
                                             pal.bedrock
                                         } else if density > 0.0 {
                                             pal.netherrack
+                                        } else if wy < sea_level.min(-54) {
+                                            self.settings.deep_lava
                                         } else if wy < sea_level {
                                             pal.lava
                                         } else {
@@ -3291,6 +3299,9 @@ impl NoiseChunkGenerator {
                                         Fluid::Lava => pal.lava,
                                         Fluid::Air => carved_air,
                                     })
+                                }
+                                None if dim == DimensionKind::Nether && wy < sea_level.min(-54) => {
+                                    Some(self.settings.deep_lava)
                                 }
                                 None if dim == DimensionKind::Nether && wy < sea_level => {
                                     Some(pal.lava)

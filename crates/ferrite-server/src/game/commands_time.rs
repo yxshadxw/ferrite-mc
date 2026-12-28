@@ -100,18 +100,10 @@ pub(super) fn world_clock_ids() -> (Option<i32>, Option<i32>) {
 
 /// The default clock of a dimension (`default_clock` in the dimension type); the Nether has none.
 fn default_clock(dimension: Dimension) -> Option<&'static str> {
-    match dimension {
+    match dimension.shape() {
         Dimension::Overworld => Some(OVERWORLD),
         Dimension::End => Some(THE_END),
-        Dimension::Nether => None,
-    }
-}
-
-fn dimension_name(dimension: Dimension) -> &'static str {
-    match dimension {
-        Dimension::Overworld => "minecraft:overworld",
-        Dimension::Nether => "minecraft:the_nether",
-        Dimension::End => "minecraft:the_end",
+        _ => None,
     }
 }
 
@@ -126,7 +118,7 @@ fn clock_of(ctx: &CommandContext<Source>) -> Result<String, CommandError> {
     }
     let dimension = ctx.source().dimension;
     default_clock(dimension).map(str::to_owned).ok_or_else(|| {
-        let name = dimension_name(dimension).to_owned();
+        let name = dimension.key().to_owned();
         error(
             "commands.time.no_default_clock",
             vec![name.clone()],

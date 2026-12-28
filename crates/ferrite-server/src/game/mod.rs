@@ -128,6 +128,7 @@ mod dimension;
 mod end_fight;
 mod end_frame;
 mod equine_chest;
+mod flat_world;
 mod jukebox;
 pub mod map;
 mod map_live;
@@ -2535,7 +2536,7 @@ fn create_world_scheduler(
                     lava_conversion,
                 );
             }
-            let (turtle_hatch_chance, snow_raining) = if ctx.dimension == Dimension::Overworld {
+            let (turtle_hatch_chance, snow_raining) = if ctx.dimension.has_weather() {
                 let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
                 (
                     ferrite_entity::turtle::hatch_chance(state.clock_time),
@@ -2776,8 +2777,29 @@ fn pregen_dimension(name: Option<&str>) -> (Dimension, &'static str) {
     match name.map(str::to_ascii_lowercase).as_deref() {
         Some("nether" | "the_nether" | "minecraft:the_nether") => (Dimension::Nether, "nether"),
         Some("end" | "the_end" | "minecraft:the_end") => (Dimension::End, "end"),
+        Some(key) if key.contains(':') => match Dimension::from_key(key) {
+            Some(dimension) => (dimension, dimension.key()),
+            None => (Dimension::Overworld, "overworld"),
+        },
         _ => (Dimension::Overworld, "overworld"),
     }
+}
+
+/// Waits until chunks of a dimension of a data pack are ready.
+async fn custom_chunks_done(dimensions: &DimensionRegistry) -> Dimension {
+    let mut waits: Vec<_> = dimension::custom::all()
+        .map(|dimension| {
+            let done = dimensions.source(dimension).pending_done_notify();
+            (dimension, Box::pin(done.notified()))
+        })
+        .collect();
+    std::future::poll_fn(|context| {
+        let ready = waits.iter_mut().find_map(|(dimension, wait)| {
+            wait.as_mut().poll(context).is_ready().then_some(*dimension)
+        });
+        ready.map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+    })
+    .await
 }
 
 /// Spawns a non-blocking chunk pregeneration job over `(-radius..=radius)^2`.
@@ -2969,7 +2991,7 @@ async fn run(
         initial_state.world_spawn = dimensions.spawn(Dimension::Overworld);
     }
     // `/forceload`ed chunks come back with the world: each dimension keeps its own tickets.
-    for dimension in Dimension::ALL {
+    for dimension in Dimension::installed() {
         for (key, x, z) in dimensions.source(dimension).load_forced_chunks() {
             let _ = signal_tx.send(Signal::Hold {
                 world: WorldId::Vanilla(dimension),
@@ -3045,7 +3067,7 @@ async fn run(
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
         .max(1);
     let mut schedulers = HashMap::new();
-    for dimension in Dimension::ALL {
+    for dimension in Dimension::installed() {
         dimensions
             .source(dimension)
             .enable_lighting_pool(lighting_pool_enabled);
@@ -3075,7 +3097,7 @@ async fn run(
             dimension,
             dimensions: Some(Arc::clone(&dimensions)),
             world_id: WorldId::Vanilla(dimension),
-            raining: settings.raining && dimension == Dimension::Overworld,
+            raining: settings.raining && dimension.has_weather(),
             command_entities: command_entities.clone(),
             state: command_state.clone(),
             trader_spawner: Default::default(),
@@ -3099,7 +3121,7 @@ async fn run(
     // Raids are per-village state, so they are loaded into the region that owns the village
     // chunk before any player can join. Unloaded villages keep their raid on disk until a
     // region holds them again.
-    for dimension in Dimension::ALL {
+    for dimension in Dimension::installed() {
         let Some(root) = dimensions
             .source(dimension)
             .data_root()
@@ -3535,7 +3557,7 @@ async fn run(
                         online_membership_rev = online_membership_rev.wrapping_add(1);
                         if saving_enabled && online.is_empty() {
                             let mut flushed = std::collections::BTreeSet::new();
-                            for dim in Dimension::ALL {
+                            for dim in Dimension::installed() {
                                 let dim_source = dimensions.source(dim);
                                 if flushed.insert(Arc::as_ptr(dim_source) as usize) {
                                     drop(dim_source.spawn_background_flush());
@@ -3630,6 +3652,7 @@ async fn run(
                          _ = dimensions.source(Dimension::Overworld).pending_done_notify().notified() => Dimension::Overworld,
                          _ = dimensions.source(Dimension::Nether).pending_done_notify().notified() => Dimension::Nether,
                          _ = dimensions.source(Dimension::End).pending_done_notify().notified() => Dimension::End,
+                         dimension = custom_chunks_done(&dimensions) => dimension,
                      }
                  } => {
                      let target_world = WorldId::Vanilla(notified_dim);
@@ -3855,7 +3878,7 @@ async fn run(
                            batch.push(raw);
                        }
                    };
-                   push_pkt(&mut join_batch_pre, game::packet(&PlayLogin{entity_id:entity,hardcore:false,dimensions:Dimension::ALL.iter().map(|d| d.key().to_owned()).collect(),max_players:VarInt(max_players as i32),view_distance:VarInt(view_distance as i32),simulation_distance:VarInt(settings.simulation_distance),reduced_debug,respawn_screen:true,limited_crafting,dimension_type:VarInt(start_dimension.dimension_type_id()),dimension:start_dimension.key().into(),seed,game_mode:VarInt(start_mode),previous_game_mode:VarInt(0),debug:false,flat,death_location:region::death_location(&saved.as_ref().and_then(|s|s.last_death.clone())),portal_cooldown:VarInt(0),sea_level:VarInt(start_dimension.sea_level()),online_mode,secure_chat}));
+                   push_pkt(&mut join_batch_pre, game::packet(&PlayLogin{entity_id:entity,hardcore:false,dimensions:Dimension::installed().map(|d| d.key().to_owned()).collect(),max_players:VarInt(max_players as i32),view_distance:VarInt(view_distance as i32),simulation_distance:VarInt(settings.simulation_distance),reduced_debug,respawn_screen:true,limited_crafting,dimension_type:VarInt(start_dimension.dimension_type_id()),dimension:start_dimension.key().into(),seed,game_mode:VarInt(start_mode),previous_game_mode:VarInt(0),debug:false,flat,death_location:region::death_location(&saved.as_ref().and_then(|s|s.last_death.clone())),portal_cooldown:VarInt(0),sea_level:VarInt(start_dimension.sea_level()),online_mode,secure_chat}));
                    push_pkt(&mut join_batch_pre, game::packet(&ChangeDifficulty { difficulty: VarInt(difficulty), locked: false }));
                    if let Some(pkt) = game_rule_values_packet(&game_rules) {
                        push_pkt(&mut join_batch_pre, game::packet(&pkt));
@@ -3911,7 +3934,7 @@ async fn run(
                    push_pkt(&mut join_batch_post, game::packet(&PositionSync{teleport_id:VarInt(1),x:start_pos[0],y:start_pos[1],z:start_pos[2],velocity_x:0.0,velocity_y:0.0,velocity_z:0.0,yaw:start_yaw,pitch:start_pitch,flags:0}));
                    push_pkt(&mut join_batch_post, game::packet(&world_spawn_packet(&dimensions, &command_state)));
                    push_pkt(&mut join_batch_post, game::packet(&join_time_pkt));
-                   if start_dimension == Dimension::Overworld {
+                   if start_dimension.has_weather() {
                        for (event, value) in join_weather {
                            push_pkt(&mut join_batch_post, game::packet(&GameEvent { event, value }));
                        }
@@ -4679,15 +4702,15 @@ async fn run(
                      }
         laps.lap("head");
                      if lighting_pool_enabled {
-                         for dimension in Dimension::ALL {
+                         for dimension in Dimension::installed() {
                              dimensions.source(dimension).kick_pending_relight(lighting_workers);
                          }
                      }
                      drop(_head);
                      for (event, value) in weather_events {
                          let bytes = game::packet(&GameEvent { event, value });
-                         // `ServerLevel.canHaveWeather`: the overworld only.
-                         for player in online.values().filter(|p| p.dimension == Dimension::Overworld) { let _ = player.outbound.send(bytes.clone()); }
+                         // `ServerLevel.canHaveWeather`.
+                         for player in online.values().filter(|p| p.dimension.has_weather()) { let _ = player.outbound.send(bytes.clone()); }
                      }
                      if let Some(pkt) = time_pkt {
                          let bytes = game::packet(&pkt);
@@ -5080,7 +5103,7 @@ async fn run(
                          }
                      }
                      let mut flushed = std::collections::BTreeSet::new();
-                     for dim in Dimension::ALL {
+                     for dim in Dimension::installed() {
                          let dim_source = dimensions.source(dim);
                          if flushed.insert(Arc::as_ptr(dim_source) as usize)
                              && let Err(error) = dim_source.flush_all().await

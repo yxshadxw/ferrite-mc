@@ -10,7 +10,7 @@ mod pack;
 mod stage;
 
 pub use pack::{DATA_VERSION, Filter, Pack, is_pack};
-pub use stage::{Staged, stage};
+pub use stage::{MARKER, Staged, stage};
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -331,6 +331,7 @@ pub fn files_in(dir: &Path, extension: &str) -> Vec<(String, PathBuf)> {
                 visit(&path, &format!("{prefix}{name}/"), extension, out);
             } else if path.extension().and_then(|value| value.to_str()) == Some(extension)
                 && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
+                && !format!("{prefix}{stem}").contains(stage::NAMESPACE_MARK)
             {
                 out.push((format!("{prefix}{stem}"), path));
             }

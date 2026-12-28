@@ -294,7 +294,7 @@ impl RaidManager {
         dimension: Dimension,
         difficulty: i32,
     ) {
-        if dimension != Dimension::Overworld {
+        if dimension.shape() == Dimension::Nether {
             return;
         }
         let mut starts = Vec::new();

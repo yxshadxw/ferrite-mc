@@ -153,6 +153,14 @@ pub fn load_multi_noise_biomes<F: Fn(&str) -> u32>(
         path: report_path.to_path_buf(),
         source,
     })?;
+    Ok(multi_noise_biomes(&val, resolve_biome))
+}
+
+/// The biome source of a parameter list: `biomes`, each with its `biome` and `parameters`.
+pub fn multi_noise_biomes<F: Fn(&str) -> u32>(
+    val: &Value,
+    resolve_biome: F,
+) -> MultiNoiseBiomeSource {
     let mut entries = Vec::new();
     if let Some(arr) = val["biomes"].as_array() {
         for item in arr {
@@ -173,7 +181,7 @@ pub fn load_multi_noise_biomes<F: Fn(&str) -> u32>(
             entries.push((pt, id));
         }
     }
-    Ok(MultiNoiseBiomeSource::new(entries))
+    MultiNoiseBiomeSource::new(entries)
 }
 
 /// Loads the vanilla 6D Overworld biome parameter list from `reports/biome_parameters/minecraft/overworld.json`.
@@ -217,7 +225,10 @@ pub fn load_dimension_generator(
         BiomeConfig::MultiNoise(source) => (source, None),
         BiomeConfig::End(source) => (MultiNoiseBiomeSource::new(Vec::new()), Some(source)),
     };
-    let ns_path = worldgen_dir.join(format!("noise_settings/{noise_settings_file}.json"));
+    let ns_path = worldgen_dir.join(format!(
+        "noise_settings/{}.json",
+        crate::data_name::file_name(noise_settings_file)
+    ));
     let ns_raw = std::fs::read_to_string(&ns_path).map_err(|source| LoaderError::Io {
         path: ns_path.clone(),
         source,
@@ -336,6 +347,7 @@ pub fn load_dimension_generator(
             cell_h,
             final_density,
             aquifer,
+            deep_lava: palette.lava,
             carvers: crate::carver::load_carvers(
                 worldgen_dir,
                 if dimension == DimensionKind::Overworld {
@@ -855,9 +867,8 @@ fn collect_json_files(
         } else if path.extension().and_then(|e| e.to_str()) == Some("json")
             && let Ok(rel) = path.strip_prefix(root)
         {
-            let mut key = rel.with_extension("").to_string_lossy().replace('\\', "/");
-            key.insert_str(0, "minecraft:");
-            out.push((key, path));
+            let file = rel.with_extension("").to_string_lossy().replace('\\', "/");
+            out.push((crate::data_name::id_of(&file), path));
         }
     }
     Ok(())

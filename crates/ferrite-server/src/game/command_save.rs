@@ -282,7 +282,7 @@ pub(super) fn to_nbt(state: &GameState) -> Compound {
         );
     }
 
-    for dimension in Dimension::ALL {
+    for dimension in Dimension::installed() {
         let border = state.borders.of(dimension);
         let mut c = Compound::new();
         c.insert("x".into(), Tag::Double(border.center_x));
@@ -489,8 +489,8 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
             state.more.spawn_dimension = Dimension::from_key(name);
         }
     }
-    for dimension in Dimension::ALL {
-        let Some(Tag::Compound(c)) = root.get(border_key(dimension)) else {
+    for dimension in Dimension::installed() {
+        let Some(Tag::Compound(c)) = root.get(&*border_key(dimension)) else {
             continue;
         };
         let border = state.borders.of_mut(dimension);
@@ -513,11 +513,12 @@ pub(super) fn apply(state: &mut GameState, root: &Compound) {
 }
 
 /// The overworld keeps the key it had when there was only one border.
-fn border_key(dimension: Dimension) -> &'static str {
+fn border_key(dimension: Dimension) -> std::borrow::Cow<'static, str> {
     match dimension {
-        Dimension::Overworld => "border",
-        Dimension::Nether => "border_nether",
-        Dimension::End => "border_end",
+        Dimension::Overworld => "border".into(),
+        Dimension::Nether => "border_nether".into(),
+        Dimension::End => "border_end".into(),
+        Dimension::Custom(_) => format!("border {}", dimension.key()).into(),
     }
 }
 

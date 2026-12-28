@@ -675,7 +675,7 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
         }
     }
     fn ultrawarm(&self) -> bool {
-        self.source.dimension() == super::dimension::Dimension::Nether
+        self.source.dimension().shape() == super::dimension::Dimension::Nether
     }
     fn lava_conversion(&self) -> bool {
         self.lava_conversion

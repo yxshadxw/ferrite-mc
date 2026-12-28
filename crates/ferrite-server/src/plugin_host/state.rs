@@ -342,12 +342,9 @@ impl WorldStateProvider {
     }
 
     fn source(&self, world: &str) -> Result<Arc<AnvilChunkSource>, StateError> {
-        let dimension = match world {
-            "minecraft:overworld" => Dimension::Overworld,
-            "minecraft:the_nether" => Dimension::Nether,
-            "minecraft:the_end" => Dimension::End,
-            _ => return Err(StateError::unknown_world(world)),
-        };
+        let dimension = Dimension::from_key(world)
+            .filter(|dimension| dimension.key() == world)
+            .ok_or_else(|| StateError::unknown_world(world))?;
         Ok(Arc::clone(self.dimensions.source(dimension)))
     }
 

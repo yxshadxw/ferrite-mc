@@ -12,7 +12,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Marks a folder [`stage`] made, which it may delete.
-const MARKER: &str = ".ferrite-staged-data";
+pub const MARKER: &str = ".ferrite-staged-data";
+
+/// Stands for the `:` in the names of the files the world generator reads: it only knows the folder
+/// `data/minecraft`, so what other namespaces hold is there as well, as `<namespace>%<path>`.
+pub(crate) const NAMESPACE_MARK: char = '%';
+
+/// Whether the world generator reads files of `kind`.
+fn by_generator(kind: &str) -> bool {
+    kind == "structure"
+        || kind == "tags/block"
+        || kind.starts_with("worldgen/")
+        || kind.starts_with("tags/worldgen/")
+}
 
 /// What packs change in the files read at startup.
 #[derive(Debug, Default)]
@@ -185,7 +197,14 @@ impl Tree {
     fn write(&mut self, kind: &str, id: &str, extension: &str, bytes: &[u8]) -> io::Result<()> {
         // Writing through a link would change the game's own file.
         self.remove(kind, id, extension)?;
-        std::fs::write(self.place(kind, id, extension)?, bytes)
+        std::fs::write(self.place(kind, id, extension)?, bytes)?;
+        match id.split_once(':') {
+            Some((namespace, path)) if namespace != "minecraft" && by_generator(kind) => {
+                let id = format!("minecraft:{namespace}{NAMESPACE_MARK}{path}");
+                std::fs::write(self.place(kind, &id, extension)?, bytes)
+            }
+            _ => Ok(()),
+        }
     }
 }
 

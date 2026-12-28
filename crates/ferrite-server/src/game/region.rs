@@ -5065,7 +5065,7 @@ impl Player {
             .of(self.dimension)
             .initialize();
         send(self, &border);
-        if self.dimension != super::dimension::Dimension::Overworld {
+        if !self.dimension.has_weather() {
             return;
         }
         let events = self
@@ -6893,6 +6893,7 @@ impl Player {
                 match self.dimension {
                     super::Dimension::Overworld => Some(super::Dimension::End),
                     super::Dimension::End => Some(super::Dimension::Overworld),
+                    super::Dimension::Custom(_) => Some(super::Dimension::End),
                     super::Dimension::Nether => None,
                 }
             } else if super::portal::is_end_gateway(state)
@@ -6953,7 +6954,6 @@ impl Player {
             }
             self.portal_ticks = 0;
             let scaled = match (self.dimension, target) {
-                (super::Dimension::Overworld, super::Dimension::End) => super::portal::END_ARRIVAL,
                 (super::Dimension::End, super::Dimension::Overworld) => {
                     // Leaving the end lands on the bed (respawn point), else at the world spawn.
                     let spawn = self
@@ -6973,6 +6973,7 @@ impl Player {
                     let [x, z] = super::portal::gateway_exit(self.pos[0], self.pos[2]);
                     [x, 0.0, z]
                 }
+                (_, super::Dimension::End) => super::portal::END_ARRIVAL,
                 _ => super::portal::scale(self.dimension, target, self.pos),
             };
             self.portal_pending = Some((target, scaled));
@@ -6987,13 +6988,6 @@ impl Player {
             self.biome,
         );
         let destination = match (self.dimension, target) {
-            (super::Dimension::Overworld, super::Dimension::End) => {
-                // The platform spans two chunks; both must be loaded before it is built.
-                for (x, z) in super::portal::END_PLATFORM_CHUNKS {
-                    target_source.prefetch(x, z, self.biome);
-                }
-                super::portal::create_end_platform(target_source.as_ref())
-            }
             (super::Dimension::End, super::Dimension::Overworld) => Some(scaled),
             (super::Dimension::End, super::Dimension::End) => {
                 super::end_fight::gateway_destination(
@@ -7001,6 +6995,13 @@ impl Player {
                     [scaled[0], scaled[2]],
                     self.biome,
                 )
+            }
+            (_, super::Dimension::End) => {
+                // The platform spans two chunks; both must be loaded before it is built.
+                for (x, z) in super::portal::END_PLATFORM_CHUNKS {
+                    target_source.prefetch(x, z, self.biome);
+                }
+                super::portal::create_end_platform(target_source.as_ref())
             }
             _ => super::portal::find_portal(
                 target_source.as_ref(),
@@ -10392,7 +10393,7 @@ impl Region {
         if ice(pos).is_none() {
             return;
         }
-        let light = if ctx.dimension == super::Dimension::End {
+        let light = if ctx.dimension.shape() == super::Dimension::End {
             source
                 .sky_and_block(pos[0], pos[1], pos[2])
                 .map(|(_, block)| block)
@@ -10430,7 +10431,7 @@ impl Region {
                 if ice(at).is_none() || !owned(world, at) {
                     continue;
                 }
-                let left = if ctx.dimension == super::Dimension::Nether {
+                let left = if ctx.dimension.shape() == super::Dimension::Nether {
                     0
                 } else {
                     ferrite_data::blocks::default_state("water").map_or(0, u32::from)
@@ -11562,7 +11563,7 @@ impl Region {
         }
         drop(trader_scope);
         let ai_scope = timings.as_ref().map(|t| t.scope("mobs/ai"));
-        let piglin_safe = ctx.dimension == super::Dimension::Nether;
+        let piglin_safe = ctx.dimension.shape() == super::Dimension::Nether;
         for &key in &conversions {
             if let Some(mob_state) = mob::state(&self.entities, key) {
                 if mob_state.kind == MobKind::SnowGolem
@@ -12390,8 +12391,7 @@ impl Region {
         let (thundering, seed) = {
             let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
             (
-                ctx.dimension == super::Dimension::Overworld
-                    && state.weather == super::commands::Weather::Thunder,
+                ctx.dimension.has_weather() && state.weather == super::commands::Weather::Thunder,
                 state.seed,
             )
         };
@@ -13562,8 +13562,8 @@ impl Region {
             .map(|s| (s.clock_time.rem_euclid(24_000), s.difficulty))
             .unwrap_or((0, 0));
         // `minecraft:gameplay/creaking_active` of the day timeline.
-        let active =
-            ctx.dimension == super::Dimension::Overworld && (12_600..23_401).contains(&time);
+        let active = ctx.dimension.shape() == super::Dimension::Overworld
+            && (12_600..23_401).contains(&time);
         let hearts = self.filter_block_ticking(&self.block_entity_cache.creaking_hearts);
         for pos in hearts {
             let Some(cur_state) = source
@@ -13649,7 +13649,7 @@ impl Region {
     /// `ServerLevel.tick` and `SleepStatus`: tells everyone how many sleep, and skips the night
     /// once enough players have slept for 100 ticks.
     fn tick_sleep(&mut self, ctx: &TickContext, rules: &SurvivalRules) {
-        if ctx.dimension != super::Dimension::Overworld || self.players.is_empty() {
+        if ctx.dimension.shape() != super::Dimension::Overworld || self.players.is_empty() {
             return;
         }
         let (advance_time, advance_weather) = ctx
@@ -16236,11 +16236,7 @@ impl Region {
         p.survival.riding_lava += moved;
         if p.survival.riding_lava >= 50.0 {
             p.survival.riding_lava = 0.0;
-            let dimension = match p.dimension {
-                super::Dimension::Overworld => "minecraft:overworld",
-                super::Dimension::Nether => "minecraft:the_nether",
-                super::Dimension::End => "minecraft:the_end",
-            };
+            let dimension = p.dimension.key();
             super::recipe_unlock::push_plain(
                 p.uuid,
                 super::recipe_unlock::PlainEvent {
@@ -20651,7 +20647,7 @@ impl Region {
     fn strike_channeled(&mut self, ctx: &TickContext) {
         let hits: Vec<_> =
             std::mem::take(&mut *arrow::CHANNELED.lock().unwrap_or_else(|e| e.into_inner()));
-        let thunder = ctx.dimension == super::Dimension::Overworld
+        let thunder = ctx.dimension.has_weather()
             && ctx
                 .state
                 .lock()
@@ -20704,7 +20700,7 @@ impl Region {
     /// periodically strikes a surface block near a player, redirecting to any
     /// `minecraft:lightning_rod` within 16 blocks.
     fn tick_weather_lightning(&mut self, ctx: &TickContext) {
-        if ctx.dimension != super::Dimension::Overworld || self.players.is_empty() {
+        if !ctx.dimension.has_weather() || self.players.is_empty() {
             return;
         }
         let thunder = ctx
@@ -27516,8 +27512,7 @@ impl Region {
         let (is_raining, entities_run, day_time, peaceful, game_time, difficulty) = {
             let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
             (
-                ctx.dimension == super::Dimension::Overworld
-                    && state.weather != super::commands::Weather::Clear,
+                ctx.dimension.has_weather() && state.weather != super::commands::Weather::Clear,
                 state.more.tick.simulating(),
                 state.clock_time,
                 state.difficulty == 0,
@@ -29860,7 +29855,7 @@ impl SpawnEnv for RegionSpawnEnv<'_> {
 
     /// `DimensionType.monsterSpawnLightTest` and `monsterSpawnBlockLightLimit`.
     fn monster_light_test(&self) -> (i32, i32, i32) {
-        match self.dimension {
+        match self.dimension.shape() {
             super::Dimension::Overworld => (0, 7, 0),
             super::Dimension::Nether => (7, 7, 15),
             _ => (15, 15, 0),
@@ -29980,7 +29975,7 @@ fn sky_light_level(
     rain_level: f32,
     thunder_level: f32,
 ) -> f32 {
-    let mut level = match dimension {
+    let mut level = match dimension.shape() {
         super::Dimension::Nether => 4.0_f32,
         super::Dimension::Overworld => {
             let period = 24_000;
@@ -30005,11 +30000,11 @@ fn sky_light_level(
         _ => 15.0,
     };
     let rain_only = rain_level - thunder_level;
-    if dimension == super::Dimension::Overworld && rain_only > 0.0 {
+    if dimension.shape() == super::Dimension::Overworld && rain_only > 0.0 {
         let blended = lerp_f32(0.3125, level, 4.0);
         level = lerp_f32(rain_only, level, blended);
     }
-    if dimension == super::Dimension::Overworld && thunder_level > 0.0 {
+    if dimension.shape() == super::Dimension::Overworld && thunder_level > 0.0 {
         let blended = lerp_f32(0.527_343_75, level, 4.0);
         level = lerp_f32(thunder_level, level, blended);
     }
@@ -30019,7 +30014,7 @@ fn sky_light_level(
 /// `minecraft:visual/sun_angle` in degrees (the `day` timeline): a turn from noon to noon, eased
 /// by the curve `cubic_bezier(0.362, 0.241, 0.638, 0.759)`.
 fn sun_angle(dimension: super::Dimension, clock_time: i64) -> f32 {
-    if dimension != super::Dimension::Overworld {
+    if dimension.shape() != super::Dimension::Overworld {
         return 0.0;
     }
     let along = (clock_time - 6_000).rem_euclid(24_000) as f32 / 24_000.0;
@@ -30061,7 +30056,7 @@ fn surface_slime_chance(clock_time: i64) -> f32 {
 /// Vanilla `Level.isBrightOutside`: true during overworld daytime (`[0..12542)` or `[23460..24000)`).
 fn is_bright_outside(dimension: super::Dimension, day_time: i64) -> bool {
     let time_of_day = day_time.rem_euclid(24_000);
-    dimension == super::Dimension::Overworld && !(12_542..23_460).contains(&time_of_day)
+    dimension.shape() == super::Dimension::Overworld && !(12_542..23_460).contains(&time_of_day)
 }
 
 /// The English display name of an entity type (`entity.minecraft.zombie` -> `Zombie`).

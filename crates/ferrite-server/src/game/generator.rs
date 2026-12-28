@@ -64,6 +64,14 @@ pub trait ChunkGenerator: Send + Sync {
     /// Generates the full column at chunk coordinates `(x, z)` for `dimension`.
     fn generate(&self, dimension: super::Dimension, x: i32, z: i32) -> anyhow::Result<Generated>;
 
+    /// The generator of a dimension a data pack adds, for the generators that can make one.
+    fn for_custom(
+        &self,
+        _dimension: super::Dimension,
+    ) -> Option<std::sync::Arc<dyn ChunkGenerator>> {
+        None
+    }
+
     /// The entities (saved NBT with `Pos`) that structure templates place in chunk `(x, z)`, once,
     /// after the chunk was generated. Generators without structures answer none.
     fn take_structure_entities(

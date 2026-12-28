@@ -250,22 +250,16 @@ pub fn frame_blocks(world: &impl PortalWorld, air: [i32; 3]) -> Option<Vec<([i32
     None
 }
 
-/// Nether coordinate scaling: an overworld point divides by 8, a nether point multiplies.
+/// `DimensionType.getTeleportationScale`: from the overworld to the nether divides by 8.
 pub fn scale(from: Dimension, to: Dimension, pos: [f64; 3]) -> [f64; 3] {
-    let factor = if from == Dimension::Overworld && to == Dimension::Nether {
-        0.125
-    } else if from == Dimension::Nether && to == Dimension::Overworld {
-        8.0
-    } else {
-        1.0
-    };
+    let factor = from.coordinate_scale() / to.coordinate_scale();
     [pos[0] * factor, pos[1], pos[2] * factor]
 }
 
 /// The other side of a nether trip, if the dimension has one.
 pub fn counterpart(dimension: Dimension) -> Option<Dimension> {
     match dimension {
-        Dimension::Overworld => Some(Dimension::Nether),
+        Dimension::Overworld | Dimension::Custom(_) => Some(Dimension::Nether),
         Dimension::Nether => Some(Dimension::Overworld),
         Dimension::End => Some(Dimension::Overworld),
     }

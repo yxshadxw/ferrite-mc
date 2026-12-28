@@ -29,6 +29,7 @@ use super::fx::{FxHasher, FxMap, FxSet};
 use super::generator::{
     ChunkGenerator, FoundStructure, Generated, Placed, StructureStart, TreeContext,
 };
+use custom_dimension::CustomDimension;
 
 const WORLDGEN_CACHE_SHARDS: usize = 16;
 
@@ -151,6 +152,8 @@ impl<K: Eq + Hash, V: Default> ShardedMap<K, V> {
 
 #[path = "rust_jigsaw_exact.rs"]
 mod assembly;
+#[path = "rust_custom_dimension.rs"]
+mod custom_dimension;
 #[path = "rust_decorate.rs"]
 mod decorate;
 #[path = "rust_endcity.rs"]
@@ -172,6 +175,8 @@ mod ocean_monument;
 #[path = "rust_ore_features.rs"]
 mod ore_features;
 pub(super) use ore_features::{cos_table, sin_table};
+#[path = "rust_other_worlds.rs"]
+mod other_worlds;
 #[path = "rust_pieces.rs"]
 mod pieces;
 #[path = "rust_placement.rs"]
@@ -186,6 +191,9 @@ mod stronghold;
 mod stronghold_blocks;
 #[path = "rust_structure_blocks.rs"]
 mod structure_blocks;
+pub(super) use other_worlds::check_generator;
+#[path = "rust_structure_tables.rs"]
+mod structure_tables;
 #[path = "rust_template_place.rs"]
 mod template_place;
 
@@ -348,7 +356,8 @@ impl Default for BiomeIdCacheEntry {
 }
 
 struct BiomeIdCache {
-    seed: i64,
+    /// [`RustGenerator::cache_key`] of the world the entries are of.
+    world: u64,
     entries: Vec<BiomeIdCacheEntry>,
 }
 
@@ -360,7 +369,7 @@ thread_local! {
     static BIOME_ID_CACHE: std::cell::RefCell<BiomeIdCache> =
         const {
             std::cell::RefCell::new(BiomeIdCache {
-                seed: 0,
+                world: 0,
                 entries: Vec::new(),
             })
         };
@@ -528,7 +537,7 @@ impl ore_features::Host for OreHost<'_> {
         let slot = ((key ^ (key >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) >> 48) as usize;
         let cached = BIOME_ID_CACHE.with(|cache| {
             let cache = cache.borrow();
-            if cache.seed != zoom_seed {
+            if cache.world != self.generator.cache_key {
                 return None;
             }
             let e = cache.entries.get(slot)?;
@@ -561,8 +570,8 @@ impl ore_features::Host for OreHost<'_> {
         if let Some(id) = result {
             BIOME_ID_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                if cache.seed != zoom_seed {
-                    cache.seed = zoom_seed;
+                if cache.world != self.generator.cache_key {
+                    cache.world = self.generator.cache_key;
                     if cache.entries.len() == BIOME_ID_CACHE_LEN {
                         cache.entries.fill(BiomeIdCacheEntry::default());
                     } else {
@@ -742,6 +751,7 @@ fn terrain_adaptation(id: &str) -> ferrite_worldgen::beardifier::TerrainAdjustme
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct StructureSpec {
     id: &'static str,
     dimension: Dimension,
@@ -764,7 +774,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 24,
         y_min: 60,
         y_max: 96,
-        tags: &["minecraft:village", "minecraft:eye_of_ender_located"],
+        tags: &["minecraft:on_plains_village_maps", "minecraft:village"],
     },
     StructureSpec {
         id: "minecraft:pillager_outpost",
@@ -786,7 +796,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 11,
         y_min: 62,
         y_max: 84,
-        tags: &[],
+        tags: &["minecraft:on_desert_pyramid_maps"],
     },
     StructureSpec {
         id: "minecraft:jungle_pyramid",
@@ -797,7 +807,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 84,
-        tags: &[],
+        tags: &["minecraft:on_jungle_pyramid_maps"],
     },
     StructureSpec {
         id: "minecraft:swamp_hut",
@@ -808,7 +818,11 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 5,
         y_min: 62,
         y_max: 74,
-        tags: &[],
+        tags: &[
+            "minecraft:cats_spawn_as_black",
+            "minecraft:cats_spawn_in",
+            "minecraft:on_swamp_hut_maps",
+        ],
     },
     StructureSpec {
         id: "minecraft:igloo",
@@ -830,7 +844,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 29,
         y_min: 38,
         y_max: 62,
-        tags: &["minecraft:on_ocean_explorer_maps"],
+        tags: &["minecraft:on_ocean_monument_maps"],
     },
     StructureSpec {
         id: "minecraft:mansion",
@@ -841,7 +855,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 32,
         y_min: 64,
         y_max: 96,
-        tags: &["minecraft:on_woodland_explorer_maps"],
+        tags: &["minecraft:on_woodland_mansion_maps"],
     },
     StructureSpec {
         id: "minecraft:stronghold",
@@ -863,7 +877,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 36,
         y_min: -51,
         y_max: -16,
-        tags: &[],
+        tags: &["minecraft:on_ancient_city_maps"],
     },
     StructureSpec {
         id: "minecraft:trial_chambers",
@@ -874,7 +888,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 24,
         y_min: -36,
         y_max: -4,
-        tags: &["minecraft:on_trial_chambers_maps"],
+        tags: &["minecraft:on_buried_trial_chambers_maps"],
     },
     StructureSpec {
         id: "minecraft:ruined_portal",
@@ -941,7 +955,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 24,
         y_min: 62,
         y_max: 96,
-        tags: &["minecraft:village"],
+        tags: &["minecraft:on_desert_village_maps", "minecraft:village"],
     },
     StructureSpec {
         id: "minecraft:village_savanna",
@@ -952,7 +966,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 24,
         y_min: 62,
         y_max: 96,
-        tags: &["minecraft:village"],
+        tags: &["minecraft:on_savanna_village_maps", "minecraft:village"],
     },
     StructureSpec {
         id: "minecraft:village_snowy",
@@ -963,7 +977,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 24,
         y_min: 62,
         y_max: 96,
-        tags: &["minecraft:village"],
+        tags: &["minecraft:on_snowy_village_maps", "minecraft:village"],
     },
     StructureSpec {
         id: "minecraft:village_taiga",
@@ -974,7 +988,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 24,
         y_min: 62,
         y_max: 96,
-        tags: &["minecraft:village"],
+        tags: &["minecraft:on_taiga_village_maps", "minecraft:village"],
     },
     // Underground, ocean, treasure, and ruins (9)
     StructureSpec {
@@ -986,7 +1000,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 16,
         y_min: -32,
         y_max: 32,
-        tags: &["minecraft:mineshaft"],
+        tags: &["minecraft:mineshaft", "minecraft:on_mineshaft_maps"],
     },
     StructureSpec {
         id: "minecraft:mineshaft_mesa",
@@ -1019,7 +1033,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 36,
         y_max: 60,
-        tags: &["minecraft:ocean_ruin"],
+        tags: &["minecraft:dolphin_located", "minecraft:ocean_ruin"],
     },
     StructureSpec {
         id: "minecraft:ocean_ruin_warm",
@@ -1030,7 +1044,11 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 36,
         y_max: 60,
-        tags: &["minecraft:ocean_ruin"],
+        tags: &[
+            "minecraft:dolphin_located",
+            "minecraft:ocean_ruin",
+            "minecraft:on_ocean_ruin_warm_maps",
+        ],
     },
     StructureSpec {
         id: "minecraft:shipwreck",
@@ -1041,7 +1059,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 10,
         y_min: 40,
         y_max: 62,
-        tags: &["minecraft:shipwreck"],
+        tags: &["minecraft:dolphin_located", "minecraft:shipwreck"],
     },
     StructureSpec {
         id: "minecraft:shipwreck_beached",
@@ -1052,7 +1070,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 10,
         y_min: 60,
         y_max: 72,
-        tags: &["minecraft:shipwreck"],
+        tags: &["minecraft:dolphin_located", "minecraft:shipwreck"],
     },
     StructureSpec {
         id: "minecraft:trail_ruins",
@@ -1142,7 +1160,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_bamboo_jungle",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_birch_forest",
@@ -1153,7 +1174,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_birch_forest",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_cherry_grove",
@@ -1164,7 +1188,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 72,
         y_max: 120,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_cherry_grove",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_dappled_forest",
@@ -1175,7 +1202,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_dappled_forest",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_flower_forest",
@@ -1186,7 +1216,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_flower_forest",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_forest",
@@ -1197,7 +1230,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_meadow",
@@ -1208,7 +1241,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 72,
         y_max: 120,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_old_growth_birch_forest",
@@ -1219,7 +1252,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_old_growth_pine_taiga",
@@ -1230,7 +1263,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_old_growth_spruce_taiga",
@@ -1241,7 +1274,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_pale_garden",
@@ -1252,7 +1285,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_pale_garden",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_savanna",
@@ -1263,7 +1299,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_snowy_taiga",
@@ -1274,7 +1310,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_sparse_jungle",
@@ -1285,7 +1321,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_swamp",
@@ -1296,7 +1332,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 60,
         y_max: 76,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_swamp",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_taiga",
@@ -1307,7 +1346,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 64,
         y_max: 96,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_windswept_forest",
@@ -1318,7 +1357,10 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 72,
         y_max: 120,
-        tags: &[],
+        tags: &[
+            "minecraft:abandoned_camp",
+            "minecraft:on_abandoned_camp_windswept_forest",
+        ],
     },
     StructureSpec {
         id: "minecraft:abandoned_camp_wooded_badlands",
@@ -1329,7 +1371,7 @@ const STRUCTURE_SPECS: &[StructureSpec] = &[
         half_xz: 8,
         y_min: 68,
         y_max: 112,
-        tags: &[],
+        tags: &["minecraft:abandoned_camp"],
     },
 ];
 
@@ -1363,8 +1405,9 @@ impl RustGenerator {
         radius: i32,
         taken: &dyn Fn(&str, (i32, i32)) -> bool,
     ) -> Option<FoundStructure> {
-        let specs =
-            || (STRUCTURE_SPECS.iter()).filter(|spec| spec.dimension == dimension && wanted(spec));
+        let specs = || {
+            (self.tables.specs.iter()).filter(|spec| spec.dimension == dimension && wanted(spec))
+        };
         let away = |[a, b]: [i32; 2]| i64::from(a - x).pow(2) + i64::from(b - z).pow(2);
         let start_of = |spec: &StructureSpec, rx: i32, rz: i32| {
             self.spec_start_chunk(spec, rx, rz)
@@ -1447,19 +1490,6 @@ fn structure_matches(spec: &StructureSpec, target: &str) -> bool {
     }
 }
 
-/// The fortress spec, when `dimension` and `target` select it.
-fn fortress_spec(dimension: Dimension, target: &str) -> Option<&'static StructureSpec> {
-    static FORTRESS: std::sync::OnceLock<Option<&'static StructureSpec>> =
-        std::sync::OnceLock::new();
-    FORTRESS
-        .get_or_init(|| {
-            STRUCTURE_SPECS
-                .iter()
-                .find(|spec| spec.id == "minecraft:fortress")
-        })
-        .filter(|spec| spec.dimension == dimension && structure_matches(spec, target))
-}
-
 /// Whether an inclusive `[min_x, min_y, min_z, max_x, max_y, max_z]` box holds the position.
 fn box_contains(b: &[i32; 6], x: i32, y: i32, z: i32) -> bool {
     (b[0]..=b[3]).contains(&x) && (b[1]..=b[4]).contains(&y) && (b[2]..=b[5]).contains(&z)
@@ -1526,9 +1556,45 @@ struct OverworldFeatures {
     top_layer: Option<ore_features::Features>,
 }
 
+/// The blocks of the game's own dimensions.
+fn terrain_palette() -> TerrainPalette {
+    let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap_or(0);
+    TerrainPalette {
+        air: state("minecraft:air"),
+        cave_air: state("minecraft:cave_air"),
+        stone: state("minecraft:stone"),
+        deepslate: state("minecraft:deepslate"),
+        bedrock: state("minecraft:bedrock"),
+        water: state("minecraft:water"),
+        grass_block: state("minecraft:grass_block"),
+        dirt: state("minecraft:dirt"),
+        sand: state("minecraft:sand"),
+        netherrack: state("minecraft:netherrack"),
+        lava: state("minecraft:lava"),
+        end_stone: state("minecraft:end_stone"),
+        red_sand: state("minecraft:red_sand"),
+        terracotta: state("minecraft:terracotta"),
+        snow_block: state("minecraft:snow_block"),
+        gravel: state("minecraft:gravel"),
+        podzol: state("minecraft:podzol"),
+        mycelium: state("minecraft:mycelium"),
+        soul_sand: state("minecraft:soul_sand"),
+        crimson_nylium: state("minecraft:crimson_nylium"),
+        warped_nylium: state("minecraft:warped_nylium"),
+        blackstone: state("minecraft:blackstone"),
+        basalt: state("minecraft:basalt"),
+    }
+}
+
 /// Pure-Rust world generator safe for concurrent multi-region chunk generation.
 pub struct RustGenerator {
     seed: u64,
+    /// Tells this generator from others in the caches they share. It is the seed unless the
+    /// generator makes something else than the game's own worlds.
+    cache_key: u64,
+    /// What data packs put in the place of the game's own dimensions.
+    custom: [Option<CustomDimension>; 3],
+    tables: structure_tables::Tables,
     vanilla_data: std::path::PathBuf,
     palette: TerrainPalette,
     overworld: NoiseChunkGenerator,
@@ -1870,6 +1936,12 @@ fn structure_step(short: &str) -> usize {
 }
 
 impl RustGenerator {
+    /// The fortress spec, when `dimension` and `target` select it.
+    fn fortress_spec(&self, dimension: Dimension, target: &str) -> Option<&'static StructureSpec> {
+        (self.tables.fortress)
+            .filter(|spec| spec.dimension == dimension && structure_matches(spec, target))
+    }
+
     /// The structures of a decoration step in the order `applyBiomeDecoration` places them.
     fn structures_of_step(
         &self,
@@ -1878,7 +1950,7 @@ impl RustGenerator {
     ) -> impl Iterator<Item = &'static StructureSpec> + '_ {
         self.structure_order
             .get_or_init(|| {
-                let mut order: Vec<(usize, i64, &'static StructureSpec)> = STRUCTURE_SPECS
+                let mut order: Vec<(usize, i64, &'static StructureSpec)> = (self.tables.specs)
                     .iter()
                     .map(|spec| {
                         let short = spec.id.strip_prefix("minecraft:").unwrap_or(spec.id);
@@ -1896,8 +1968,33 @@ impl RustGenerator {
             .map(|&(_, _, spec)| spec)
     }
 
+    /// The terrain generator data packs describe for `dimension`, if they do.
+    fn custom_generator(&self, dimension: Dimension) -> Option<NoiseChunkGenerator> {
+        let custom = self.custom[dimension.index()].as_ref()?;
+        let resolve = |name: &str| self.registry.biome_id(name).unwrap_or(0);
+        let made = custom.generator(
+            dimension,
+            self.seed,
+            self.palette,
+            &self.vanilla_data,
+            &resolve,
+        );
+        made.inspect_err(|error| {
+            tracing::error!(?dimension, %error, "the dimension keeps the game's own terrain");
+        })
+        .ok()
+    }
+
+    /// The names of the biomes of `dimension` for the feature lists, when data packs decide.
+    fn custom_biomes(&self, dimension: Dimension) -> Option<Vec<String>> {
+        Some(self.custom[dimension.index()].as_ref()?.biome_names())
+    }
+
     fn nether_gen(&self) -> &NoiseChunkGenerator {
         self.nether.get_or_init(|| {
+            if let Some(made) = self.custom_generator(Dimension::Nether) {
+                return made;
+            }
             let resolve_biome = |name: &str| -> u32 {
                 let full = if name.contains(':') {
                     name.to_owned()
@@ -1963,6 +2060,9 @@ impl RustGenerator {
 
     fn end_gen(&self) -> &NoiseChunkGenerator {
         self.end.get_or_init(|| {
+            if let Some(made) = self.custom_generator(Dimension::End) {
+                return made;
+            }
             let resolve_biome = |name: &str| -> u32 {
                 let full = if name.contains(':') {
                     name.to_owned()
@@ -1972,13 +2072,7 @@ impl RustGenerator {
                 self.registry.biome_id(&full).unwrap_or(0)
             };
             let worldgen_dir = self.vanilla_data.join("data/minecraft/worldgen");
-            let end_biomes = EndBiomeSource {
-                the_end: resolve_biome("minecraft:the_end"),
-                highlands: resolve_biome("minecraft:end_highlands"),
-                midlands: resolve_biome("minecraft:end_midlands"),
-                islands: resolve_biome("minecraft:small_end_islands"),
-                barrens: resolve_biome("minecraft:end_barrens"),
-            };
+            let end_biomes = custom_dimension::end_biomes(&resolve_biome);
             load_end_generator(&worldgen_dir, self.seed, self.palette, end_biomes).unwrap_or_else(
                 |err| {
                     tracing::warn!(%err, "failed to load vanilla end JSON; falling back to built-in end");
@@ -1994,7 +2088,9 @@ impl RustGenerator {
             let params = self
                 .vanilla_data
                 .join("reports/biome_parameters/minecraft/overworld.json");
-            let Some(biomes) = ore_features::Features::extract_biomes(&params) else {
+            let biomes = (self.custom_biomes(Dimension::Overworld))
+                .or_else(|| ore_features::Features::extract_biomes(&params));
+            let Some(biomes) = biomes else {
                 return OverworldFeatures {
                     lake: None,
                     geode: None,
@@ -2057,15 +2153,20 @@ impl RustGenerator {
             let params = self
                 .vanilla_data
                 .join("reports/biome_parameters/minecraft/nether.json");
-            let Some(biomes) = ore_features::Features::extract_biomes(&params) else {
-                return Vec::new();
-            };
-            let steps = [
+            let custom = self.custom_biomes(Dimension::Nether);
+            let mut steps = vec![
                 ore_features::LOCAL_MODIFICATIONS_STEP,
                 ore_features::SURFACE_STRUCTURES_STEP,
                 ore_features::UNDERGROUND_DECORATION_STEP,
                 ore_features::VEGETAL_DECORATION_STEP,
             ];
+            if custom.is_some() {
+                steps = (0..11).collect();
+            }
+            let biomes = custom.or_else(|| ore_features::Features::extract_biomes(&params));
+            let Some(biomes) = biomes else {
+                return Vec::new();
+            };
             let resolve = |name: &str| self.registry.biome_id(name);
             std::thread::scope(|s| {
                 let handles: Vec<_> = steps
@@ -2090,22 +2191,18 @@ impl RustGenerator {
     fn end_features(&self) -> &[ore_features::Features] {
         self.end_features.get_or_init(|| {
             let data_mc = self.vanilla_data.join("data/minecraft");
-            let end_biomes: Vec<String> = [
-                "minecraft:the_end",
-                "minecraft:end_highlands",
-                "minecraft:end_midlands",
-                "minecraft:small_end_islands",
-                "minecraft:end_barrens",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-            let steps = [
+            let custom = self.custom_biomes(Dimension::End);
+            let mut steps = vec![
                 ore_features::RAW_GENERATION_STEP,
                 ore_features::SURFACE_STRUCTURES_STEP,
                 ore_features::VEGETAL_DECORATION_STEP,
                 ore_features::TOP_LAYER_MODIFICATION_STEP,
             ];
+            if custom.is_some() {
+                steps = (0..11).collect();
+            }
+            let end_biomes: Vec<String> =
+                custom.unwrap_or_else(|| custom_dimension::END_BIOMES.map(str::to_owned).to_vec());
             let resolve = |name: &str| self.registry.biome_id(name);
             std::thread::scope(|s| {
                 let handles: Vec<_> = steps
@@ -2140,8 +2237,8 @@ impl RustGenerator {
         type Cache = ShardedOnceCache<(u64, u8, usize, i32, i32), Option<(i32, i32)>>;
         static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
         let key = (
-            self.seed,
-            spec.dimension as u8,
+            self.cache_key,
+            spec.dimension.index() as u8,
             spec.id.as_ptr() as usize,
             rx,
             rz,
@@ -2171,7 +2268,7 @@ impl RustGenerator {
                 )
                 .then_some((cx, cz));
         }
-        let Some(set) = placement::set_of(short) else {
+        let Some(set) = self.tables.set_of(short) else {
             let chunk = structure_chunk_in_region(
                 self.seed,
                 spec.salt,
@@ -2192,7 +2289,7 @@ impl RustGenerator {
         };
         let (cx, cz) =
             placement::potential_chunk(set, self.seed, rx * set.spacing, rz * set.spacing);
-        if !placement::is_structure_chunk(set, self.seed, cx, cz) {
+        if !placement::is_structure_chunk(self.tables.sets, set, self.seed, cx, cz) {
             return None;
         }
         let picked = self.set_pick(set, spec.dimension, cx, cz)?;
@@ -2205,8 +2302,8 @@ impl RustGenerator {
         type Cache = ShardedOnceCache<(u64, u8, usize, i32, i32), Option<(i32, i32)>>;
         static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
         let key = (
-            self.seed,
-            spec.dimension as u8,
+            self.cache_key,
+            spec.dimension.index() as u8,
             spec.id.as_ptr() as usize,
             rx,
             rz,
@@ -2225,10 +2322,11 @@ impl RustGenerator {
         if short == "stronghold" {
             return None;
         }
-        if let Some(set) = placement::set_of(short) {
+        if let Some(set) = self.tables.set_of(short) {
             let (cx, cz) =
                 placement::potential_chunk(set, self.seed, rx * set.spacing, rz * set.spacing);
-            return placement::is_structure_chunk(set, self.seed, cx, cz).then_some((cx, cz));
+            return placement::is_structure_chunk(self.tables.sets, set, self.seed, cx, cz)
+                .then_some((cx, cz));
         }
         Some(structure_chunk_in_region(
             self.seed,
@@ -2295,7 +2393,13 @@ impl RustGenerator {
     ) -> Option<&'static str> {
         type Picks = ShardedOnceCache<(u64, u8, usize, i32, i32), Option<&'static str>>;
         static CACHE: std::sync::OnceLock<Picks> = std::sync::OnceLock::new();
-        let key = (self.seed, dimension as u8, set.id.as_ptr() as usize, cx, cz);
+        let key = (
+            self.cache_key,
+            dimension.index() as u8,
+            set.id.as_ptr() as usize,
+            cx,
+            cz,
+        );
         let slot = CACHE.get_or_init(|| ShardedOnceCache::new(4096)).slot(key);
         *slot.get_or_init(|| {
             placement::pick(set, self.seed, cx, cz, &mut |member| {
@@ -2312,7 +2416,7 @@ impl RustGenerator {
         type Tops = ShardedOnceCache<(u64, u8, i32, i32), TopsVal>;
         static CACHE: std::sync::OnceLock<Tops> = std::sync::OnceLock::new();
         let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
-        let key = (self.seed, dimension as u8, cx, cz);
+        let key = (self.cache_key, dimension.index() as u8, cx, cz);
         let slot = CACHE.get_or_init(|| ShardedOnceCache::new(1024)).slot(key);
         let tops = slot
             .get_or_init(|| Arc::new(self.generator_for(dimension).generate_base_heights(cx, cz)));
@@ -2348,13 +2452,11 @@ impl RustGenerator {
         cx: i32,
         cz: i32,
     ) -> bool {
-        let Some(spec) = STRUCTURE_SPECS
-            .iter()
-            .find(|s| s.id.strip_prefix("minecraft:") == Some(member.id))
-        else {
-            return false;
-        };
-        if spec.dimension != dimension {
+        let there = (self.tables.specs.iter()).any(|spec| {
+            spec.dimension == dimension
+                && spec.id.strip_prefix("minecraft:").unwrap_or(spec.id) == member.id
+        });
+        if !there {
             return false;
         }
         let Some((x, y, z)) = self.generation_point(dimension, member.id, cx, cz) else {
@@ -2411,7 +2513,7 @@ impl RustGenerator {
             self.spec_start_chunk_within(spec, rx, rz, (cx, cz), REACH)
         };
         let mut found = Vec::new();
-        if let Some(spec) = fortress_spec(dimension, id) {
+        if let Some(spec) = self.fortress_spec(dimension, id) {
             // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
             let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
             for dz in -1..=1 {
@@ -2423,7 +2525,7 @@ impl RustGenerator {
             }
             return found.into();
         }
-        for spec in STRUCTURE_SPECS
+        for spec in (self.tables.specs)
             .iter()
             .filter(|s| s.dimension == dimension && structure_matches(s, id))
         {
@@ -2491,10 +2593,18 @@ impl RustGenerator {
         if !self.assembly.knows(id) {
             return None;
         }
-        let key = (self.seed, dimension as u8, id.to_owned(), cx, cz);
+        let key = (
+            self.cache_key,
+            dimension.index() as u8,
+            id.to_owned(),
+            cx,
+            cz,
+        );
         let slot = CACHE.get_or_init(|| ShardedOnceCache::new(2048)).slot(key);
         slot.get_or_init(|| {
-            let tag = placement::set_of(id)
+            let tag = self
+                .tables
+                .set_of(id)
                 .and_then(|set| set.members.iter().find(|m| m.id == id))
                 .map_or("minecraft:has_structure/village_plains", |m| m.biomes);
             let terrain = StructureTerrain {
@@ -2685,7 +2795,9 @@ impl RustGenerator {
                 let spawned = structure_blocks::piece_entities(piece, x, z);
                 if !spawned.is_empty() {
                     self.decorated_entities
-                        .update((dimension as u8, x, z), |pending| pending.extend(spawned));
+                        .update((dimension.index() as u8, x, z), |pending| {
+                            pending.extend(spawned)
+                        });
                 }
                 let placed = {
                     let view = structure_blocks::ChunkView {
@@ -2802,8 +2914,8 @@ impl RustGenerator {
                     continue;
                 }
                 let key = (
-                    self.seed,
-                    dimension as u8,
+                    self.cache_key,
+                    dimension.index() as u8,
                     spec.id.as_ptr() as usize,
                     start.0,
                     start.1,
@@ -2979,12 +3091,14 @@ impl RustGenerator {
             (false, mineshaft_blocks::INDEX_NORMAL)
         };
         let mut random = mineshaft_blocks::feature_random(self.seed, x, z, index);
-        let set = placement::set_of(id);
+        let set = self.tables.set_of(id);
         let mut reaching = Vec::new();
         for cx in x - 8..=x + 8 {
             for cz in z - 8..=z + 8 {
                 // Fast O(1) frequency filter skips ~99.6% of chunks before touching the cache.
-                if set.is_some_and(|set| !placement::is_structure_chunk(set, self.seed, cx, cz)) {
+                if set.is_some_and(|set| {
+                    !placement::is_structure_chunk(self.tables.sets, set, self.seed, cx, cz)
+                }) {
                     continue;
                 }
                 if !self
@@ -2993,7 +3107,7 @@ impl RustGenerator {
                 {
                     continue;
                 }
-                let key = (self.seed, mesa, cx, cz);
+                let key = (self.cache_key, mesa, cx, cz);
                 let layout = cache.get_cloned(&key).unwrap_or_else(|| {
                     let starts_here = self
                         .structure_starts(Dimension::Overworld, cx, cz)
@@ -3084,8 +3198,13 @@ impl RustGenerator {
         let (min_x, min_z) = (x * 16, z * 16);
         let mut starts: Vec<(TerrainAdjustment, Vec<BeardPiece>)> = Vec::new();
         let mut seen: Vec<(&str, i32, i32)> = Vec::new();
-        for spec in STRUCTURE_SPECS.iter().filter(|s| s.dimension == dimension) {
-            let adjustment = terrain_adaptation(spec.id);
+        for spec in self
+            .tables
+            .specs
+            .iter()
+            .filter(|s| s.dimension == dimension)
+        {
+            let adjustment = self.tables.adaptation(spec.id);
             if adjustment == TerrainAdjustment::None {
                 continue;
             }
@@ -3196,10 +3315,7 @@ impl RustGenerator {
     fn fortress_pieces_near(&self, x: i32, z: i32) -> Vec<fortress::PlacedPiece> {
         type Placed = ShardedMap<(u64, i32, i32), Arc<Vec<fortress::PlacedPiece>>>;
         static CACHE: std::sync::OnceLock<Placed> = std::sync::OnceLock::new();
-        let Some(spec) = STRUCTURE_SPECS
-            .iter()
-            .find(|s| s.dimension == Dimension::Nether && s.id == "minecraft:fortress")
-        else {
+        let Some(spec) = self.tables.fortress else {
             return Vec::new();
         };
         let (rx, rz) = (x.div_euclid(spec.spacing), z.div_euclid(spec.spacing));
@@ -3230,7 +3346,7 @@ impl RustGenerator {
         chunk_x: i32,
         chunk_z: i32,
     ) -> Option<Vec<[i32; 6]>> {
-        let spec = fortress_spec(dimension, id)?;
+        let spec = self.fortress_spec(dimension, id)?;
         let (rx, rz) = (
             chunk_x.div_euclid(spec.spacing),
             chunk_z.div_euclid(spec.spacing),
@@ -3247,37 +3363,62 @@ impl RustGenerator {
     }
 
     /// Builds a `RustGenerator` loading vanilla Overworld/Nether/End `worldgen/` JSON from `vanilla_data`.
+    /// Where data packs are in that folder, the dimensions and structures are the ones they leave.
     pub fn with_vanilla_data(
         seed: u64,
         registry: Arc<RuntimeRegistry>,
         vanilla_data: &Path,
     ) -> Self {
+        if !vanilla_data.join(ferrite_datapack::MARKER).is_file() {
+            return Self::build(seed, registry, vanilla_data, [None, None, None], None);
+        }
+        let data = vanilla_data.join("data/minecraft");
+        let custom = Dimension::ALL.map(|dimension| {
+            let file = custom_dimension::data_file(&data, "dimension", dimension.key());
+            let own = || CustomDimension::own(dimension, vanilla_data);
+            let made = match &file {
+                Some(file) => CustomDimension::parse(&file["generator"], vanilla_data)
+                    .inspect_err(|error| {
+                        tracing::error!(dimension = dimension.key(), %error, "the dimension stays as it is");
+                    })
+                    .or_else(|_| own()),
+                None => own(),
+            };
+            made.inspect_err(|error| tracing::error!(dimension = dimension.key(), %error))
+                .ok()
+        });
+        Self::build(seed, registry, vanilla_data, custom, Some("minecraft"))
+    }
+
+    /// The generator of a dimension that data packs add as `key`, with the `generator` of its
+    /// file. It makes chunks for `shape`, the dimension it has the height and rules of.
+    pub fn for_dimension(
+        seed: u64,
+        registry: Arc<RuntimeRegistry>,
+        vanilla_data: &Path,
+        shape: Dimension,
+        generator: &serde_json::Value,
+        key: &str,
+    ) -> Result<Self, String> {
+        let made = CustomDimension::parse(generator, vanilla_data)?;
+        let biome = |name: &str| registry.biome_id(name).unwrap_or(0);
+        // Says now what is wrong with the settings, not when the first chunk is due.
+        made.generator(shape, seed, terrain_palette(), vanilla_data, &biome)?;
+        let mut custom = [None, None, None];
+        custom[shape.index()] = Some(made);
+        Ok(Self::build(seed, registry, vanilla_data, custom, Some(key)))
+    }
+
+    /// `apart` is a name for what tells the worlds from the game's own, if they differ.
+    fn build(
+        seed: u64,
+        registry: Arc<RuntimeRegistry>,
+        vanilla_data: &Path,
+        custom: [Option<CustomDimension>; 3],
+        apart: Option<&str>,
+    ) -> Self {
         let state = |name: &str| ferrite_data::blocks::default_state(name).unwrap_or(0);
-        let palette = TerrainPalette {
-            air: state("minecraft:air"),
-            cave_air: state("minecraft:cave_air"),
-            stone: state("minecraft:stone"),
-            deepslate: state("minecraft:deepslate"),
-            bedrock: state("minecraft:bedrock"),
-            water: state("minecraft:water"),
-            grass_block: state("minecraft:grass_block"),
-            dirt: state("minecraft:dirt"),
-            sand: state("minecraft:sand"),
-            netherrack: state("minecraft:netherrack"),
-            lava: state("minecraft:lava"),
-            end_stone: state("minecraft:end_stone"),
-            red_sand: state("minecraft:red_sand"),
-            terracotta: state("minecraft:terracotta"),
-            snow_block: state("minecraft:snow_block"),
-            gravel: state("minecraft:gravel"),
-            podzol: state("minecraft:podzol"),
-            mycelium: state("minecraft:mycelium"),
-            soul_sand: state("minecraft:soul_sand"),
-            crimson_nylium: state("minecraft:crimson_nylium"),
-            warped_nylium: state("minecraft:warped_nylium"),
-            blackstone: state("minecraft:blackstone"),
-            basalt: state("minecraft:basalt"),
-        };
+        let palette = terrain_palette();
 
         let resolve_biome = |name: &str| -> u32 {
             let full = if name.contains(':') {
@@ -3347,6 +3488,22 @@ impl RustGenerator {
             NoiseChunkGenerator::overworld(seed, palette, overworld_biomes)
         });
         overworld.settings.surface_biomes = surface_biomes.clone();
+        let custom_overworld = custom[Dimension::Overworld.index()]
+            .as_ref()
+            .and_then(|custom| {
+                custom
+                    .generator(
+                        Dimension::Overworld,
+                        seed,
+                        palette,
+                        vanilla_data,
+                        &resolve_biome,
+                    )
+                    .inspect_err(|error| {
+                        tracing::error!(%error, "the Overworld keeps the game's own terrain");
+                    })
+                    .ok()
+            });
         let block_state = |name: &str| ferrite_data::blocks::default_state(name).unwrap_or(0);
         let material_states = |default_block: &str| ferrite_worldgen::material::SurfaceStates {
             air: state("minecraft:air"),
@@ -3371,11 +3528,33 @@ impl RustGenerator {
             material_states("minecraft:stone"),
         )
         .map(Arc::new);
+        if let Some(custom) = custom_overworld {
+            overworld = custom;
+        }
 
-        let biome_tags = load_biome_tags(
+        let tables = match apart {
+            None => structure_tables::Tables::game(),
+            Some(_) => structure_tables::Tables::read(
+                &vanilla_data.join("data/minecraft"),
+                &std::array::from_fn(|at| {
+                    (custom[at].as_ref()).map_or_else(Vec::new, CustomDimension::biome_names)
+                }),
+            ),
+        };
+        let cache_key = apart.map_or(seed, |key| {
+            use std::hash::{Hash, Hasher};
+            let mut hash = FxHasher::default();
+            (seed, key, vanilla_data).hash(&mut hash);
+            hash.finish()
+        });
+        let mut biome_tags = load_biome_tags(
             &vanilla_data.join("data/minecraft/tags/worldgen/biome"),
             resolve_biome,
         );
+        for (tag, names) in &tables.biomes {
+            let ids = names.iter().map(|name| resolve_biome(name)).collect();
+            biome_tags.insert(tag.clone(), ids);
+        }
 
         let deco = decorate::DecorationPalette::from_registry(&registry);
         let jigsaw = jigsaw::JigsawLibrary::new(vanilla_data, Arc::clone(&registry));
@@ -3383,6 +3562,9 @@ impl RustGenerator {
 
         Self {
             seed,
+            cache_key,
+            custom,
+            tables,
             vanilla_data: vanilla_data.to_path_buf(),
             palette,
             overworld,
@@ -3524,8 +3706,8 @@ impl RustGenerator {
         *slot.get_or_init(|| {
             let generator = self.generator_for(Dimension::Nether);
             let min_y = generator.settings.min_y;
-            // Features are placed in the 128 generated blocks, not the 256 of the chunk.
-            let quarts_y = (min_y >> 2) - 1..=(min_y + 128) >> 2;
+            // Features are placed in the generated blocks (128 of the 256 in the Nether).
+            let quarts_y = (min_y >> 2) - 1..=(min_y + generator.settings.gen_height) >> 2;
             let mut mask = (0u64, 0u64);
             for quart_z in z * 4 - 1..=z * 4 + 4 {
                 for quart_x in x * 4 - 1..=x * 4 + 4 {
@@ -3922,7 +4104,7 @@ impl RustGenerator {
         // The terrain of the Nether ends at 128. Mushrooms grow on its roof, and nothing reaches
         // higher than a section above it.
         let depth = if dimension == Dimension::Nether {
-            144
+            (self.nether_gen().settings.gen_height + 16).min(height_blocks as i32)
         } else {
             height_blocks as i32
         };
@@ -3959,7 +4141,8 @@ impl RustGenerator {
 
         let pool_features = ow_feats
             .filter(|_| exact_ores)
-            .and_then(|ow| ow.vegetation.as_ref().or(ow.surface_structure.as_ref()));
+            .and_then(|ow| ow.vegetation.as_ref().or(ow.surface_structure.as_ref()))
+            .or_else(|| nether_feats.into_iter().chain(end_feats).flatten().next());
         let mut assembled = |spec, raw_blocks: &mut Vec<u16>, entities: &mut Vec<_>| {
             let _timer = stage::enter(Stage::StructBlocks);
             let placed = self.place_structure_blocks(
@@ -4134,7 +4317,7 @@ impl RustGenerator {
                         })
                 }
                 Dimension::Nether => nether_feats.is_some_and(|f| !f.is_empty()),
-                Dimension::End => end_feats.is_some_and(|f| !f.is_empty()),
+                _ => end_feats.is_some_and(|f| !f.is_empty()),
             };
             if step == ore_features::ORE_STEP && !exact {
                 let starts: Vec<_> = starts
@@ -4222,7 +4405,7 @@ impl RustGenerator {
         });
         spawned.extend(
             self.decorated_entities
-                .remove(&(dimension as u8, x, z))
+                .remove(&(dimension.index() as u8, x, z))
                 .unwrap_or_default(),
         );
         let entities = entities
@@ -4361,6 +4544,7 @@ impl RustGenerator {
             Dimension::Overworld => &self.overworld,
             Dimension::Nether => self.nether_gen(),
             Dimension::End => self.end_gen(),
+            Dimension::Custom(_) => unreachable!("such dimensions have generators of their own"),
         }
     }
 
@@ -4407,10 +4591,8 @@ fn load_biome_tags<F: Fn(&str) -> u32>(
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
                 && let Some(values) = val["values"].as_array()
             {
-                let key = format!(
-                    "minecraft:{}",
-                    rel.with_extension("").to_string_lossy().replace('\\', "/")
-                );
+                let file = rel.with_extension("").to_string_lossy().replace('\\', "/");
+                let key = ferrite_worldgen::data_name::id_of(&file);
                 let items = values
                     .iter()
                     .filter_map(|v| v.as_str().or_else(|| v["id"].as_str()).map(str::to_owned))
@@ -4965,6 +5147,10 @@ impl ore_features::Host for super::anvil::AnvilChunkSource {
 }
 
 impl ChunkGenerator for RustGenerator {
+    fn for_custom(&self, dimension: Dimension) -> Option<Arc<dyn ChunkGenerator>> {
+        self.custom_world(dimension)
+    }
+
     fn generate(&self, dimension: Dimension, x: i32, z: i32) -> anyhow::Result<Generated> {
         self.build_unclaimed_terrain(dimension, x, z);
         self.decorate_around(dimension, x, z);
@@ -5035,7 +5221,7 @@ impl ChunkGenerator for RustGenerator {
         }
         if !spawned.is_empty() {
             self.pending_entities
-                .insert((dimension as u8, x, z), spawned);
+                .insert((dimension.index() as u8, x, z), spawned);
         }
         let mut settling = settle::Settling::new(self, dimension, (x, z), min_y, &mut raw_blocks);
         marked.splice(0..0, settling.aquifer_marks());
@@ -5107,7 +5293,7 @@ impl ChunkGenerator for RustGenerator {
 
     fn take_structure_entities(&self, dimension: Dimension, x: i32, z: i32) -> Vec<Compound> {
         self.pending_entities
-            .remove(&(dimension as u8, x, z))
+            .remove(&(dimension.index() as u8, x, z))
             .unwrap_or_default()
     }
 
@@ -5190,7 +5376,12 @@ impl ChunkGenerator for RustGenerator {
         chunk_z: i32,
     ) -> anyhow::Result<Vec<StructureStart>> {
         let mut out = Vec::new();
-        for spec in STRUCTURE_SPECS.iter().filter(|s| s.dimension == dimension) {
+        for spec in self
+            .tables
+            .specs
+            .iter()
+            .filter(|s| s.dimension == dimension)
+        {
             let rx = chunk_x.div_euclid(spec.spacing);
             let rz = chunk_z.div_euclid(spec.spacing);
             let Some((scx, scz)) =
@@ -5249,7 +5440,7 @@ impl ChunkGenerator for RustGenerator {
         if let Some(boxes) = self.fortress_pieces(dimension, id, chunk_x, chunk_z) {
             return Ok(boxes);
         }
-        if let Some(spec) = STRUCTURE_SPECS
+        if let Some(spec) = (self.tables.specs)
             .iter()
             .find(|s| s.dimension == dimension && structure_matches(s, id))
         {
@@ -5282,7 +5473,7 @@ impl ChunkGenerator for RustGenerator {
     ) -> anyhow::Result<bool> {
         // Natural spawning asks this for every candidate position and structure override, and
         // almost every chunk has no such structure: answer from the chunk's memoised boxes.
-        let key = (dimension as u8, x.div_euclid(16), z.div_euclid(16));
+        let key = (dimension.index() as u8, x.div_euclid(16), z.div_euclid(16));
         let inside = |boxes: &[[i32; 6]]| boxes.iter().any(|b| box_contains(b, x, y, z));
         let shard = &self.structure_boxes.shards[self.structure_boxes.shard_index(&key)].0;
         if let Some(lists) = shard.read().get(&key)
@@ -7391,7 +7582,7 @@ mod tests {
     ) -> bool {
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
-        if let Some(spec) = fortress_spec(dimension, id) {
+        if let Some(spec) = generator.fortress_spec(dimension, id) {
             // A fortress reaches up to 112 blocks, so its start may sit in a neighbouring cell.
             let (rx, rz) = (cx.div_euclid(spec.spacing), cz.div_euclid(spec.spacing));
             for dz in -1..=1 {

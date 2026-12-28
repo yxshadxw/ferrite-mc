@@ -231,6 +231,18 @@ fn check(kind: &str, file: &Value) -> Result<(), String> {
                 Ok(())
             }
         }
+        "worldgen/biome" => {
+            let named = |list: &Value| match list {
+                Value::Array(all) => all.iter().all(Value::is_string),
+                other => other.is_string(),
+            };
+            let steps = file["features"].as_array();
+            if !steps.is_some_and(|steps| steps.iter().all(named)) || !named(&file["carvers"]) {
+                Err("features and carvers must be named, not written out in the biome".into())
+            } else {
+                Ok(())
+            }
+        }
         _ => Ok(()),
     }
 }
@@ -346,6 +358,30 @@ pub fn apply(world: Option<&Path>, generated: &Path) -> std::io::Result<PathBuf>
     let entries: usize = staged.changed.values().map(BTreeMap::len).sum();
     tracing::info!(entries, "data packs change registries or world generation");
     ferrite_net::registry::install_pack_registries(synchronized(&staged));
+    let list = |kind: &str| match staged.ids.get(kind) {
+        Some(ids) => ids.clone(),
+        None => (ferrite_data::registries::built_in(kind)
+            .into_iter()
+            .flatten())
+        .map(|id| (*id).to_owned())
+        .collect(),
+    };
+    let (dimensions, failures) = super::dimension::custom::read(
+        &staged.generated.join("data"),
+        &list("dimension"),
+        &list("dimension_type"),
+    );
+    for failure in failures {
+        tracing::error!(%failure, "a data pack file cannot be used");
+    }
+    if !dimensions.is_empty() {
+        let keys: Vec<&str> = dimensions
+            .iter()
+            .map(|custom| custom.key.as_str())
+            .collect();
+        tracing::info!(?keys, "data packs add dimensions");
+    }
+    super::dimension::custom::install(dimensions);
     let registries = (staged.ids.into_iter())
         .filter(|(kind, _)| !kind.starts_with("tags/"))
         .collect();
@@ -365,8 +401,10 @@ fn prepare(
         .iter()
         .map(|(kind, _)| format!("tags/{kind}"))
         .collect();
+    // The generator looks blocks up in tags of its own.
     let kinds: Vec<&str> = (KINDS.iter().map(|(kind, _)| *kind))
         .chain(tags.iter().map(String::as_str))
+        .chain(["tags/block"])
         .collect();
     ferrite_datapack::stage(generated, packs, &kinds, &check, target)
 }

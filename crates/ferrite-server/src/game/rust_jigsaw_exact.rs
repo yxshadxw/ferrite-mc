@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ferrite_nbt::{List, Tag, binary};
+use ferrite_worldgen::data_name::file_name;
 use serde_json::Value;
 
 use super::fortress::Legacy;
@@ -573,7 +574,7 @@ impl Library {
         }
         let loaded = std::fs::read_to_string(
             self.root
-                .join(format!("worldgen/structure/{structure}.json")),
+                .join(format!("worldgen/structure/{}.json", file_name(structure))),
         )
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -599,7 +600,7 @@ impl Library {
         let short = short.to_owned();
         let loaded = std::fs::read_to_string(
             self.root
-                .join(format!("worldgen/template_pool/{short}.json")),
+                .join(format!("worldgen/template_pool/{}.json", file_name(&short))),
         )
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -698,11 +699,14 @@ impl Library {
             return hit.clone();
         }
         let short = short.to_owned();
-        let loaded = std::fs::read(self.root.join(format!("structure/{short}.nbt")))
-            .ok()
-            .and_then(|bytes| binary::read_compressed(&bytes, binary::Compression::Gzip).ok())
-            .and_then(|(_, root)| parse_template(&root))
-            .map(Arc::new);
+        let loaded = std::fs::read(
+            self.root
+                .join(format!("structure/{}.nbt", file_name(&short))),
+        )
+        .ok()
+        .and_then(|bytes| binary::read_compressed(&bytes, binary::Compression::Gzip).ok())
+        .and_then(|(_, root)| parse_template(&root))
+        .map(Arc::new);
         self.templates
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -719,7 +723,7 @@ impl Library {
     pub(super) fn structure_json(&self, structure: &str) -> Option<Value> {
         let text = std::fs::read_to_string(
             self.root
-                .join(format!("worldgen/structure/{structure}.json")),
+                .join(format!("worldgen/structure/{}.json", file_name(structure))),
         )
         .ok()?;
         serde_json::from_str(&text).ok()
@@ -907,6 +911,8 @@ fn decoration_indices(root: &Path) -> FxMap<String, (i64, i64)> {
         else {
             continue;
         };
+        let id = ferrite_worldgen::data_name::id_of(name);
+        let name = id.strip_prefix("minecraft:").unwrap_or(&id);
         let step = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -917,7 +923,8 @@ fn decoration_indices(root: &Path) -> FxMap<String, (i64, i64)> {
     }
     let mut map = FxMap::default();
     for (step, names) in by_step.iter_mut().enumerate() {
-        names.sort();
+        // What packs add comes after the game's own, as in the registry.
+        names.sort_by(|a, b| (a.contains(':'), a).cmp(&(b.contains(':'), b)));
         for (index, name) in names.iter().enumerate() {
             map.insert(name.clone(), (index as i64, step as i64));
         }
@@ -940,6 +947,11 @@ fn alias_lookup(aliases: &[Alias], pos: [i32; 3], seed: u64) -> FxMap<String, St
         alias.resolve(&mut random, &mut map);
     }
     map
+}
+
+/// Whether the file of a jigsaw structure has a form this module can place.
+pub(super) fn is_understood(json: &Value) -> bool {
+    parse_def(json).is_some()
 }
 
 fn parse_def(json: &Value) -> Option<Def> {
