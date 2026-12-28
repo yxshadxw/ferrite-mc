@@ -599,10 +599,11 @@ impl VillagerState {
         offers_for(self.profession, self.level, uuid)
     }
 
-    /// Gives the villager drafts of every level's offers in place of the ones it has.
+    /// Gives the villager drafts of its level's offers in place of the ones it has. Like
+    /// vanilla's `updateTrades`, a merchant that has no offers yet gets its current level's only.
     pub fn draft_offers(&mut self, uuid: Uuid) {
-        self.offers = self.generate_offers(uuid);
-        self.drafted = (1..=self.level).collect();
+        self.offers = level_offers(self.profession, self.level, uuid);
+        self.drafted = vec![self.level];
     }
 
     /// Gives a wandering trader drafts of its offers.
@@ -613,7 +614,9 @@ impl VillagerState {
 
     /// The offers the villager keeps when its drafts are drawn again.
     pub fn without_drafts(&self, uuid: Uuid) -> &[Trade] {
-        let drafts: usize = if self.profession == Profession::None {
+        let drafts: usize = if self.drafted.is_empty() {
+            0
+        } else if self.profession == Profession::None {
             trader_offers(uuid).len()
         } else {
             self.drafted

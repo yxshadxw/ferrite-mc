@@ -532,7 +532,7 @@ fn offers_from_nbt(c: &Compound) -> Option<Vec<ferrite_inventory::Trade>> {
 
 /// Writes the villager-specific fields of an entity compound: profession, offers and the
 /// gossip/reputation this villager holds about players.
-fn villager_to_nbt(state: &ferrite_entity::villager::VillagerState, c: &mut Compound) {
+fn villager_to_nbt(state: &ferrite_entity::villager::VillagerState, uuid: Uuid, c: &mut Compound) {
     let mut data = Compound::new();
     data.insert(
         "type".into(),
@@ -569,8 +569,10 @@ fn villager_to_nbt(state: &ferrite_entity::villager::VillagerState, c: &mut Comp
         Tag::Int(i32::from(state.search_timer)),
     );
     c.insert("Home".into(), Tag::List(List::Double(state.home.to_vec())));
-    if !state.offers.is_empty() {
-        let offers = state.offers.iter().filter_map(offer_to_nbt).collect();
+    // Drafts are not offers yet: a record read back has them drawn anew.
+    let offers = state.without_drafts(uuid);
+    if !offers.is_empty() {
+        let offers = offers.iter().filter_map(offer_to_nbt).collect();
         let recipes = Tag::List(List::Compound(offers));
         c.insert(
             "Offers".into(),
@@ -1196,7 +1198,7 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
     }
 
     if let Some(villager) = &data.villager {
-        villager_to_nbt(villager, &mut c);
+        villager_to_nbt(villager, data.uuid, &mut c);
     }
 
     if let Some(orb) = &data.orb {
@@ -2781,6 +2783,26 @@ mod tests {
             (2, 12, 0)
         );
         assert!(offers[0].reward_exp);
+    }
+
+    #[test]
+    fn a_merchant_without_offers_is_drawn_for_its_level_after_any_round_trip() {
+        let data = Compound::from_iter([
+            ("profession".into(), Tag::String("minecraft:farmer".into())),
+            ("level".into(), Tag::Int(2)),
+        ]);
+        let c = Compound::from_iter([
+            ("id".into(), Tag::String("minecraft:villager".into())),
+            ("Pos".into(), Tag::List(List::Double(vec![0.5, 64.0, 0.5]))),
+            ("VillagerData".into(), Tag::Compound(data)),
+        ]);
+        let record = entity_from_nbt(&c).unwrap();
+        let state = record.data.villager.as_ref().unwrap();
+        assert_eq!(state.drafted, [2], "level 1 is not made up for it");
+        let saved = entity_to_nbt(&record).unwrap();
+        assert_eq!(saved.get("Offers"), None, "drafts are not offers");
+        let again = entity_from_nbt(&saved).unwrap();
+        assert_eq!(again.data.villager.unwrap().drafted, [2]);
     }
 
     #[test]
