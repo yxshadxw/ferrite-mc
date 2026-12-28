@@ -13,6 +13,16 @@ pub(super) struct Actions<'a> {
     pub index: &'a Mutex<entity_index::EntityIndex>,
 }
 
+fn query_allowed(permission: u8) -> bool {
+    permission >= 2
+}
+fn spectating(mode: Option<i32>) -> bool {
+    mode == Some(3)
+}
+fn camera_reach(from: [f64; 3], to: [f64; 3]) -> bool {
+    (0..3).map(|i| (from[i] - to[i]).powi(2)).sum::<f64>() <= 36.0
+}
+
 fn editable(permission: u8, mode: i32) -> bool {
     permission >= 2 && mode == 1
 }
@@ -77,7 +87,7 @@ impl Actions<'_> {
             ))
         };
         match action {
-            ServerboundPlay::EntityTagQuery(query) if permission >= 2 => {
+            ServerboundPlay::EntityTagQuery(query) if query_allowed(permission) => {
                 let nbt = if let Some(target) = player(query.entity.0) {
                     self.state.lock().ok().and_then(|state| {
                         let p = state.players.iter().find(|p| p.uuid == target)?;
@@ -123,13 +133,26 @@ impl Actions<'_> {
                     });
                 }
             }
-            ServerboundPlay::SpectatorAction(request) if mode() == Some(3) => {
+            ServerboundPlay::SpectatorAction(request) if spectating(mode()) => {
                 let Some(id) = request.target.0.checked_sub(1).filter(|id| *id >= 0) else {
                     return;
                 };
-                let Some(other) = player(id).or_else(|| entity(id).map(|e| e.0)) else {
+                let Some((other, pos)) = player(id)
+                    .and_then(|who| Some((who, self.online.get(&who)?.pos)))
+                    .or_else(|| entity(id).map(|e| (e.0, e.1)))
+                else {
                     return;
                 };
+                if !camera_reach(viewer.pos, pos)
+                    || !self.state.lock().is_ok_and(|state| {
+                        state
+                            .borders
+                            .of(viewer.dimension)
+                            .holds_block(pos[0].floor() as i32, pos[2].floor() as i32)
+                    })
+                {
+                    return;
+                }
                 if other == uuid {
                     ride::unfollow(uuid);
                 } else {
@@ -139,7 +162,7 @@ impl Actions<'_> {
                     .outbound
                     .send(game::packet(&SetCamera { entity: VarInt(id) }));
             }
-            ServerboundPlay::TeleportToEntity(request) if mode() == Some(3) => {
+            ServerboundPlay::TeleportToEntity(request) if spectating(mode()) => {
                 let target = request.target;
                 let (world, dimension, pos, yaw, pitch) = if let Some(p) = self.online.get(&target)
                 {
@@ -215,4 +238,17 @@ fn cart_requires_creative_operator_and_exact_identity() {
         read(&store).unwrap().get("Command"),
         Some(&Tag::String(edit.command))
     );
+}
+
+#[test]
+fn spectator_and_query_authorization() {
+    assert!(spectating(Some(3)));
+    for mode in [None, Some(0), Some(1), Some(2)] {
+        assert!(!spectating(mode));
+    }
+    assert!(!query_allowed(1));
+    assert!(query_allowed(2));
+    assert!(camera_reach([0.; 3], [3., 0., 4.]));
+    assert!(!camera_reach([0.; 3], [5., 0., 5.]));
+    assert!(!camera_reach([0.; 3], [f64::NAN; 3]));
 }
