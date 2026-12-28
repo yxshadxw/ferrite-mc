@@ -5,11 +5,14 @@ use std::sync::Arc;
 
 use ferrite_inventory::{MapAccess, MapFinishError, MapInfo};
 use ferrite_item::{
-    ItemStack, MapPostProcessing, map_id, map_post_processing, set_map_id, set_map_post_processing,
+    ItemStack, MapPostProcessing, component_ids, map_id, map_post_processing, set_map_id,
+    set_map_post_processing,
 };
+use ferrite_nbt::Tag;
 
 use super::{
-    map::{MapStore, store_for},
+    map::{MapStore, SavedMap, lock_map, store_for},
+    map_live::{Carrier, StaticMarker},
     region::Player,
 };
 
@@ -71,8 +74,8 @@ impl Player {
     /// The saved-map store of the world this player is in; `None` for a world with no
     /// directory (the in-memory test world), where cartography tables offer no results.
     pub(super) fn map_access(&self) -> Option<StoreMaps> {
-        let root = self.source.as_ref()?.path()?;
-        match store_for(root, ferrite_command::gamerule::DATA_VERSION) {
+        let root = self.source.as_ref()?.data_root()?;
+        match store_for(&root, ferrite_command::gamerule::DATA_VERSION) {
             Ok(store) => Some(StoreMaps(store)),
             Err(error) => {
                 tracing::warn!("saved maps are unavailable: {error}");
@@ -82,49 +85,152 @@ impl Player {
     }
 }
 
-impl Player {
-    /// Sends the saved data of the filled maps in the player's hands (vanilla `MapItem.update`
-    /// sending `ClientboundMapItemData`). A map is sent when first held and again whenever its
-    /// saved data was replaced. Banner and player markers are not sent yet.
-    pub(super) fn send_held_maps(&mut self) {
-        // Read the ids by reference: this runs every tick for every player, and cloning the
-        // stacks (components included) just to look at one component allocated for nothing.
-        let held = [
-            map_id(self.inventory.get(self.inventory.selected_slot())),
-            map_id(self.inventory.get(ferrite_inventory::OFFHAND)),
-        ];
-        for id in held.into_iter().flatten() {
-            let Some(access) = self.map_access() else {
-                return;
-            };
-            let Ok(Some(map)) = access.0.get(id) else {
-                continue;
-            };
-            let version = Arc::as_ptr(&map) as usize;
-            if self.maps_sent.get(&id) == Some(&version) {
-                continue;
-            }
-            self.maps_sent.insert(id, version);
-            super::region::send(self, &map_packet(id, &map));
-        }
+/// Key of a world in map data: the dimension's, or a name of its own for a runtime world.
+pub(super) fn world_key(world: super::WorldId) -> std::borrow::Cow<'static, str> {
+    match world {
+        super::WorldId::Vanilla(dimension) => dimension.key().into(),
+        super::WorldId::Runtime(id) => format!("ferrite:{id}").into(),
     }
 }
 
-/// The full-map packet for `map`.
-pub(super) fn map_packet(
-    id: i32,
-    map: &super::map::SavedMap,
-) -> ferrite_protocol::packets::play::MapItemData {
-    ferrite_protocol::packets::play::MapItemData {
-        map_id: ferrite_protocol::VarInt(id),
-        scale: map.scale,
-        locked: map.locked,
-        decorations: Some(Vec::new()),
-        width: 128,
-        height: 128,
-        x: 0,
-        z: 0,
-        colors: map.colors.clone(),
+/// The entries of a stack's `minecraft:map_decorations`.
+pub(super) fn static_markers(stack: &ItemStack) -> Vec<StaticMarker> {
+    let Some(Ok(Tag::Compound(entries))) = stack
+        .components
+        .get(component_ids::MAP_DECORATIONS)
+        .map(ferrite_item::Component::to_nbt)
+    else {
+        return Vec::new();
+    };
+    let number = |tag: Option<&Tag>| match tag {
+        Some(Tag::Double(value)) => *value,
+        Some(Tag::Float(value)) => f64::from(*value),
+        Some(Tag::Int(value)) => f64::from(*value),
+        Some(Tag::Byte(value)) => f64::from(*value),
+        Some(Tag::Short(value)) => f64::from(*value),
+        Some(Tag::Long(value)) => *value as f64,
+        _ => 0.0,
+    };
+    entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let Tag::Compound(entry) = entry else {
+                return None;
+            };
+            let Some(Tag::String(kind)) = entry.get("type") else {
+                return None;
+            };
+            Some(StaticMarker {
+                key: key.clone(),
+                kind: kind.clone(),
+                x: number(entry.get("x")),
+                z: number(entry.get("z")),
+                rotation: number(entry.get("rotation")) as f32,
+            })
+        })
+        .collect()
+}
+
+fn is_filled_map(stack: &ItemStack) -> bool {
+    static FILLED: std::sync::LazyLock<Option<u16>> =
+        std::sync::LazyLock::new(|| ferrite_item::item_id("minecraft:filled_map"));
+    !stack.is_empty() && Some(stack.item) == *FILLED
+}
+
+impl Player {
+    /// The filled maps the player carries: vanilla `MapItem.inventoryTick`, then
+    /// `ServerPlayer.synchronizeSpecialItemUpdates`. A map in a hand also draws the land around.
+    pub(super) fn tick_maps(&mut self, game_time: impl FnOnce() -> i64) {
+        // Most players carry no map, and this runs every tick for every player.
+        let hands = [self.inventory.selected_slot(), ferrite_inventory::OFFHAND];
+        let mut carried: Vec<(i32, usize, bool)> = Vec::new();
+        for slot in 0..ferrite_inventory::SIZE {
+            let stack = self.inventory.get(slot);
+            if is_filled_map(stack)
+                && let Some(id) = map_id(stack)
+            {
+                let held = hands.contains(&slot);
+                match carried.iter_mut().find(|(other, ..)| *other == id) {
+                    Some((_, _, drawing)) => *drawing |= held,
+                    None => carried.push((id, slot, held)),
+                }
+            }
+        }
+        if carried.is_empty() && self.maps_carried.is_empty() {
+            return;
+        }
+        let Some(StoreMaps(store)) = self.map_access() else {
+            return;
+        };
+        for id in std::mem::take(&mut self.maps_carried) {
+            if !carried.iter().any(|(other, ..)| *other == id)
+                && let Ok(Some(map)) = store.live(id)
+            {
+                lock_map(&map).leave(self.uuid);
+            }
+        }
+        if carried.is_empty() {
+            return;
+        }
+        let hidden = (ferrite_inventory::FEET..=ferrite_inventory::HEAD).any(|slot| {
+            self.inventory.get(slot).name().is_some_and(|name| {
+                ferrite_data::tags::contains("item", "map_invisibility_equipment", name)
+            })
+        });
+        let world = world_key(self.world_id);
+        let source = self.source.clone();
+        let name = self.name.clone();
+        let carrier = Carrier {
+            uuid: self.uuid,
+            name: &name,
+            pos: self.pos,
+            yaw: self.yaw,
+            world: &world,
+            hidden,
+            game_time: game_time(),
+        };
+        for (id, slot, held) in carried {
+            let map = match store.live(id) {
+                Ok(Some(map)) => map,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!("cannot read map {id}: {error}");
+                    continue;
+                }
+            };
+            self.maps_carried.push(id);
+            let fixed = static_markers(self.inventory.get(slot));
+            let mut map = lock_map(&map);
+            map.carry(&carrier, &fixed);
+            if held && let Some(source) = &source {
+                map.draw(&carrier, source);
+            }
+            let packet = map.packet_for(id, self.uuid);
+            drop(map);
+            if let Some(packet) = packet {
+                super::region::send(self, &packet);
+            }
+        }
+    }
+
+    /// Vanilla `EmptyMapItem.use` and `MapItem.create`: a new map of the land around the player.
+    pub(super) fn new_map(&self) -> Option<ItemStack> {
+        let StoreMaps(store) = self.map_access()?;
+        let map = SavedMap::fresh(
+            self.pos[0].floor(),
+            self.pos[2].floor(),
+            0,
+            true,
+            false,
+            &world_key(self.world_id),
+        );
+        let id = store
+            .allocate(map)
+            .inspect_err(|error| tracing::warn!("cannot create a map: {error}"))
+            .ok()?;
+        let mut stack = ItemStack::from_name("minecraft:filled_map")?;
+        set_map_id(&mut stack, id);
+        Some(stack)
     }
 }
 
@@ -172,21 +278,6 @@ mod tests {
         let mut map = SavedMap::fresh(300.0, 300.0, 1, true, false, "ferrite:arena");
         map.colors[10] = 33;
         map
-    }
-
-    #[test]
-    fn the_map_packet_carries_the_saved_scale_lock_and_pixels() {
-        let mut map = explored();
-        map.locked = true;
-        let packet = map_packet(9, &map);
-        assert_eq!(packet.map_id.0, 9);
-        assert_eq!((packet.scale, packet.locked), (1, true));
-        assert_eq!(
-            (packet.width, packet.height, packet.x, packet.z),
-            (128, 128, 0, 0)
-        );
-        assert_eq!(packet.colors.len(), 128 * 128);
-        assert_eq!(packet.colors[10], 33);
     }
 
     #[test]

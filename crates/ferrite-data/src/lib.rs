@@ -338,6 +338,8 @@ pub mod block_props {
         pub light_emission: u8,
         /// Light level the state dampens by (vanilla's `getLightDampening`, 0..=15).
         pub light_opacity: u8,
+        /// The id of vanilla's `MapColor`: what the block looks like on a map (0 is nothing).
+        pub map_color: u8,
         pub can_occlude: bool,
         pub use_shape_for_light_occlusion: bool,
         pub propagates_skylight_down: bool,

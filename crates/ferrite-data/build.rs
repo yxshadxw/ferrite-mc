@@ -1312,8 +1312,21 @@ fn gen_block_props(path: &Path) -> String {
                 });
             literal(name)
         };
+        let map_color = state
+            .get("mapColor")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_else(|| {
+                if index == 0 {
+                    println!(
+                        "cargo:warning={}: block states have no `mapColor` field, so maps stay \
+                         blank; rerun `python tools/fetch_vanilla.py`",
+                        path.display()
+                    );
+                }
+                0
+            });
         let entry = format!(
-            "BlockProps {{ step_sound: {}, place_sound: {}, sound_volume: {}, sound_pitch: {}, light_emission: {}, light_opacity: {}, can_occlude: {}, \
+            "BlockProps {{ step_sound: {}, place_sound: {}, sound_volume: {}, sound_pitch: {}, light_emission: {}, light_opacity: {}, map_color: {map_color}, can_occlude: {}, \
              use_shape_for_light_occlusion: {}, propagates_skylight_down: {}, is_air: {}, \
              blocks_motion: {}, is_solid_render: {}, is_redstone_conductor: {}, \
              instrument: {}, fluid: {fluid}, \

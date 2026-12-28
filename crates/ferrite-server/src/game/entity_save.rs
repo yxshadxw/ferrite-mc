@@ -792,16 +792,11 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
         c.insert("variant".into(), Tag::String(variant.name.clone()));
     }
     if matches!(bare_kind, "item_frame" | "glow_item_frame") {
-        use ferrite_entity::non_mob::{ITEM_FRAME_ITEM_INDEX, ITEM_FRAME_ROTATION_INDEX};
+        use ferrite_entity::non_mob::ITEM_FRAME_ROTATION_INDEX;
         use ferrite_protocol::packets::play::MetaValue;
-        if let Some(MetaValue::ItemStack(item)) = data.metadata.get(ITEM_FRAME_ITEM_INDEX)
-            && item.count > 0
-            && let Some(item_name) = ferrite_item::item_name(item.item_id as u16)
-        {
-            let mut item_nbt = Compound::new();
-            item_nbt.insert("id".into(), Tag::String(item_name.to_owned()));
-            item_nbt.insert("count".into(), Tag::Int(item.count));
-            c.insert("Item".into(), Tag::Compound(item_nbt));
+        let framed = ferrite_entity::non_mob::framed_stack(data);
+        if let Some(item) = super::item_keep::to_nbt_keeping_item(&framed) {
+            c.insert("Item".into(), Tag::Compound(item));
         }
         if let Some(MetaValue::Int(rot)) = data.metadata.get(ITEM_FRAME_ROTATION_INDEX)
             && *rot != 0
@@ -1305,19 +1300,13 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         }
         match bare_kind {
             "item_frame" | "glow_item_frame" => {
-                use ferrite_entity::non_mob::{ITEM_FRAME_ITEM_INDEX, ITEM_FRAME_ROTATION_INDEX};
-                use ferrite_protocol::packets::play::{ItemStack as WireItem, MetaValue};
+                use ferrite_entity::non_mob::ITEM_FRAME_ROTATION_INDEX;
+                use ferrite_protocol::packets::play::MetaValue;
                 if let Some(Tag::Compound(item)) = c.get("Item")
                     && let Ok(stack) = ferrite_item::ItemStack::from_nbt(item)
                     && !stack.is_empty()
                 {
-                    data.metadata.set(
-                        ITEM_FRAME_ITEM_INDEX,
-                        MetaValue::ItemStack(WireItem {
-                            count: stack.count,
-                            item_id: i32::from(stack.item),
-                        }),
-                    );
+                    ferrite_entity::non_mob::set_framed_stack(&mut data, &stack);
                 }
                 if let Some(rot) = int(c, "ItemRotation").or_else(|| match c.get("ItemRotation") {
                     Some(Tag::Byte(b)) => Some(i32::from(*b)),

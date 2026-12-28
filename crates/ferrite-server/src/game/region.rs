@@ -2057,8 +2057,8 @@ pub struct Player {
     /// The end gateway block this player just teleported through, for the region to start the
     /// purple beam.
     pub gateway_used: Option<[i32; 3]>,
-    /// Saved maps already sent to this player: id and the identity of the data sent.
-    pub maps_sent: HashMap<i32, usize>,
+    /// Ids of the filled maps in the inventory as of the last tick.
+    pub maps_carried: Vec<i32>,
     /// Left the End once already, so the credits are not shown again (vanilla `seenCredits`).
     /// shortcut: kept in memory only, not saved with the player data.
     pub seen_credits: bool,
@@ -4010,9 +4010,22 @@ impl Player {
             }
             return;
         }
+        let held = self.inventory.get(self.hand_slot(p.hand.0)).clone();
+        // Vanilla `MapItem.useOn`: a banner is marked on the map, or its mark comes off.
+        if held.name() == Some("minecraft:filled_map")
+            && let Some(banner) =
+                super::map_live::banner_at(&source, [clicked.x, clicked.y, clicked.z])
+        {
+            if let Some(id) = ferrite_item::map_id(&held)
+                && let Some(maps) = self.map_access()
+                && let Ok(Some(map)) = maps.0.live(id)
+            {
+                super::map::lock_map(&map).toggle_banner(banner);
+            }
+            return;
+        }
         // Vanilla `EnderEyeItem.useOn`: an eye fills an empty end portal frame, and a ring of
         // twelve filled frames lights the portal.
-        let held = self.inventory.get(self.hand_slot(p.hand.0)).clone();
         if held.name() == Some("minecraft:ender_eye")
             && let Some(filled) = super::end_frame::with_eye(clicked_state)
         {
@@ -6194,6 +6207,11 @@ impl Player {
             self.swing_arm(hand == 1, None, true);
             return;
         }
+        if stack.name() == Some("minecraft:map") {
+            self.use_empty_map(slot);
+            self.swing_arm(hand == 1, None, true);
+            return;
+        }
         // A fishing rod casts a bobber, or reels in the one already out; the region does it.
         if matches!(stack.name(), Some("minecraft:fishing_rod")) {
             self.menus.fishing.push(slot);
@@ -6400,6 +6418,49 @@ impl Player {
             }
             break;
         }
+    }
+
+    /// Vanilla `EmptyMapItem.use`: the empty map becomes a map of the land around the player.
+    fn use_empty_map(&mut self, slot: usize) {
+        let Some(mut map) = self.new_map() else {
+            return;
+        };
+        if !self.infinite_materials() {
+            self.inventory.remove(slot, 1);
+        }
+        if let Some(sound) = ferrite_data::registries::id(
+            "minecraft:sound_event",
+            "minecraft:ui.cartography_table.take_result",
+        ) {
+            let sound = packet(&SoundEffect {
+                sound: super::commands_extras::sound_holder(sound),
+                source: VarInt(7),
+                x: (self.pos[0] * 8.0) as i32,
+                y: (self.pos[1] * 8.0) as i32,
+                z: (self.pos[2] * 8.0) as i32,
+                volume: 1.0,
+                pitch: 1.0,
+                seed: super::commands_extras::sound_seed(),
+            });
+            self.broadcast_chunk_others(sound.clone());
+            let _ = self.outbound.send(sound);
+        }
+        if self.inventory.get(slot).is_empty() {
+            self.inventory.set(slot, map);
+        } else {
+            self.inventory.add(&mut map, self.infinite_materials());
+            if !map.is_empty() {
+                self.menus.thrown.push(map);
+            }
+        }
+        send(
+            self,
+            &SetPlayerInventory {
+                slot: VarInt(slot as i32),
+                item: self.inventory.get(slot).clone(),
+            },
+        );
+        self.sync_containers();
     }
 
     /// `PotionItem.use`: potions have `minecraft:consumable`, not `minecraft:food`, so they
@@ -15770,6 +15831,22 @@ impl Region {
         if self.entities.data(key).is_some_and(is_fixed_frame) {
             return;
         }
+        // A map with too many markers does not go into a frame.
+        if self
+            .entities
+            .data(key)
+            .is_some_and(|data| is_item_frame(data.kind))
+            && let Some(id) = ferrite_item::map_id(&held)
+            && self
+                .entities
+                .data(key)
+                .is_some_and(|data| ferrite_entity::non_mob::framed_stack(data).is_empty())
+            && let Some(maps) = p.map_access()
+            && let Ok(Some(map)) = maps.0.live(id)
+            && super::map::lock_map(&map).is_full()
+        {
+            return;
+        }
         // Vanilla `ItemFrame.interact`: insert 1 held item or rotate existing framed item.
         if let Some(consumed) =
             ferrite_entity::non_mob::interact_item_frame(&mut self.entities, key, &held)
@@ -22972,6 +23049,57 @@ impl Region {
         }
     }
 
+    /// Shows the maps in item frames to the players here (vanilla `ServerEntity.sendChanges`).
+    fn tick_framed_maps(&mut self, ctx: &TickContext) {
+        let game_time = ctx
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .game_time;
+        if game_time % 10 != 0 || self.players.is_empty() {
+            return;
+        }
+        for &key in self.entities.keys() {
+            let (Some(at), Some(data)) = (self.entities.pos(key), self.entities.data(key)) else {
+                continue;
+            };
+            if !is_item_frame(data.kind) || data.framed.is_none() {
+                continue;
+            }
+            let stack = ferrite_entity::non_mob::framed_stack(data);
+            let Some(id) = ferrite_item::map_id(&stack) else {
+                continue;
+            };
+            let Ok(Some(map)) = framed_map(ctx, id) else {
+                continue;
+            };
+            let facing = usize::try_from(data.spawn_data)
+                .ok()
+                .and_then(|index| ferrite_math::Direction::ALL.get(index));
+            // `Direction.get2DDataValue`.
+            let turn = match facing {
+                Some(ferrite_math::Direction::South) => 0,
+                Some(ferrite_math::Direction::West) => 1,
+                Some(ferrite_math::Direction::North) => 2,
+                Some(ferrite_math::Direction::East) => 3,
+                _ => -1,
+            };
+            let frame = super::map::MapFrame {
+                pos: [at.x, at.y, at.z].map(|axis| axis.floor() as i32),
+                rotation: turn * 90,
+                entity_id: data.id,
+            };
+            let mut map = super::map::lock_map(&map);
+            map.framed(frame, &super::map_menu::static_markers(&stack), game_time);
+            for player in self.players.values_mut() {
+                map.watch(player.uuid, &player.name);
+                if let Some(packet) = map.packet_for(id, player.uuid) {
+                    send(player, &packet);
+                }
+            }
+        }
+    }
+
     /// Removes knots whose fence is gone (their leads then break) or that hold nothing.
     fn drop_idle_knots(&mut self, ctx: &TickContext) {
         let Some(source) = ctx.source.as_ref() else {
@@ -23151,7 +23279,6 @@ impl Region {
     /// `HangingEntity.hurtServer`, `ItemFrame.hurtServer` and `ArmorStand.hurtServer`: what a
     /// hit does to something placed. Nothing is dropped in creative mode.
     fn punch_placed(&mut self, ctx: &TickContext, key: ferrite_entity::EntityKey, blow: Blow) {
-        use ferrite_entity::non_mob::ITEM_FRAME_ITEM_INDEX;
         let (Some(data), Some(pos)) = (self.entities.data(key), self.entities.pos(key)) else {
             return;
         };
@@ -23169,44 +23296,39 @@ impl Region {
         if fixed && blow != Blow::Creative {
             return;
         }
-        let framed = match data.metadata.get(ITEM_FRAME_ITEM_INDEX) {
-            Some(MetaValue::ItemStack(item))
-                if matches!(kind, "minecraft:item_frame" | "minecraft:glow_item_frame")
-                    && item.count > 0
-                    && !fixed =>
-            {
-                Some(item.item_id)
-            }
-            _ => None,
-        };
+        let framed = Some(ferrite_entity::non_mob::framed_stack(data))
+            .filter(|item| is_item_frame(data.kind) && !item.is_empty() && !fixed);
+        if let Some(id) = framed.as_ref().and_then(ferrite_item::map_id)
+            && let Ok(Some(map)) = framed_map(ctx, id)
+        {
+            super::map::lock_map(&map).unframed(
+                [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32),
+                data.id,
+            );
+        }
         let creative = blow == Blow::Creative;
         let mut drops = Vec::new();
         let mut broken = true;
         if blow == Blow::Everything
-            && let Some(item) = framed.and_then(|item| u16::try_from(item).ok())
+            && let Some(item) = &framed
         {
-            drops.push(ferrite_item::ItemStack::with_count(item, 1));
+            drops.push(item.clone());
         }
-        if let Some(item) = framed.filter(|_| blow != Blow::Everything && blow != Blow::Blast) {
+        if let Some(item) = framed
+            .clone()
+            .filter(|_| blow != Blow::Everything && blow != Blow::Blast)
+        {
             // The first hit takes the item out and leaves the frame.
             broken = false;
             if let Some(data) = self.entities.data_mut(key) {
-                data.metadata.set(
-                    ITEM_FRAME_ITEM_INDEX,
-                    MetaValue::ItemStack(ferrite_protocol::packets::play::ItemStack {
-                        count: 0,
-                        item_id: 0,
-                    }),
-                );
+                ferrite_entity::non_mob::set_framed_stack(data, &ferrite_item::ItemStack::empty());
             }
-            if let Ok(item) = u16::try_from(item) {
-                drops.push(ferrite_item::ItemStack::with_count(item, 1));
-            }
+            drops.push(item);
         } else {
             if blow == Blow::Blast
-                && let Some(item) = framed.and_then(|item| u16::try_from(item).ok())
+                && let Some(item) = framed
             {
-                drops.push(ferrite_item::ItemStack::with_count(item, 1));
+                drops.push(item);
             }
             if kind == "minecraft:armor_stand" && blow == Blow::Hit {
                 let now = ctx.state.lock().map_or(0, |state| state.game_time);
@@ -27508,7 +27630,15 @@ impl Region {
             {
                 let _scope = timings.as_ref().map(|t| t.scope("entities/maps"));
                 for player in self.players.values_mut() {
-                    player.send_held_maps();
+                    player.tick_maps(|| {
+                        ctx.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .game_time
+                    });
+                }
+                if has_item_frame {
+                    self.tick_framed_maps(ctx);
                 }
             }
             // End gateways and crystal respawns live in blocks, not the entity store.
@@ -32077,7 +32207,7 @@ mod tests {
             portal_cooldown: 0,
             portal_pending: None,
             gateway_used: None,
-            maps_sent: HashMap::new(),
+            maps_carried: Vec::new(),
             seen_credits: false,
             watching_credits: false,
             shoulder_loaded: false,
@@ -37417,7 +37547,7 @@ mod tests {
             portal_cooldown: 0,
             portal_pending: None,
             gateway_used: None,
-            maps_sent: HashMap::new(),
+            maps_carried: Vec::new(),
             seen_credits: true,
             watching_credits: false,
             shoulder_loaded: false,
@@ -39698,6 +39828,24 @@ mod worn_stack_tests {
 
 /// Item-frame strengths for comparators: `(block, facing, ItemFrame.getAnalogOutput)`. A frame
 /// is a plain entity here, so its facing is the spawn data value.
+/// The saved map `id` of the server `ctx` belongs to.
+fn framed_map(
+    ctx: &TickContext,
+    id: i32,
+) -> Result<Option<super::map::SharedMap>, super::map::MapError> {
+    let Some(root) = ctx.source.as_ref().and_then(|source| source.data_root()) else {
+        return Ok(None);
+    };
+    super::map::store_for(&root, ferrite_command::gamerule::DATA_VERSION)?.live(id)
+}
+
+fn is_item_frame(kind: u16) -> bool {
+    matches!(
+        ferrite_data::entity_props::get(kind).key,
+        "minecraft:item_frame" | "minecraft:glow_item_frame"
+    )
+}
+
 pub(crate) fn item_frame_outputs(
     entities: &ferrite_entity::EntityStore,
 ) -> Vec<([i32; 3], ferrite_math::Direction, u8)> {
