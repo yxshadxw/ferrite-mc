@@ -134,6 +134,7 @@ mod end_frame;
 mod equine_chest;
 mod flat_world;
 mod jukebox;
+pub mod level_preset;
 pub mod map;
 mod map_live;
 mod map_menu;

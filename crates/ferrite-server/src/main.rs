@@ -1242,6 +1242,14 @@ async fn run_server(
         tracing::info!("server startup cancelled");
         return Ok(());
     }
+    let properties = ferrite_config::FerriteConfig::load(&startup_dirs.config);
+    let server_properties = properties.as_ref().ok().map(|cfg| cfg.server_properties());
+    let level_type = server_properties
+        .filter(|_| launch.generator.is_none())
+        .map_or("normal", |p| p.level_type.as_str());
+    let generator_settings = server_properties.map_or("{}", |p| p.generator_settings.as_str());
+    let flat_preset = matches!(level_type, "flat" | "minecraft:flat")
+        && effective_generator == WorldGenerator::Rust;
     let need_registry = effective_generator == WorldGenerator::Rust
         || effective_storage == StorageMode::Fworld
         || startup_dirs.world.is_some();
@@ -1266,18 +1274,20 @@ async fn run_server(
                 simd = ferrite_worldgen::noise::simd_capability_summary(),
                 "using pure-Rust parallel world generator"
             );
-            Some(std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
+            Some(game::level_preset::overworld(
                 seed,
                 registry,
                 &vanilla_data,
-            )))
+                level_type,
+                generator_settings,
+            )?)
         }
         WorldGenerator::Superflat => None,
     };
     // The nether and the end of a superflat world are generated like any other.
     let other_terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = shared_registry
         .as_ref()
-        .filter(|_| terrain.is_none())
+        .filter(|_| terrain.is_none() || flat_preset)
         .map(|registry| {
             std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
                 game::parse_seed(&config.worldgen.seed) as u64,
@@ -1334,7 +1344,9 @@ async fn run_server(
     let saved_spawn = level_root
         .as_deref()
         .and_then(|root| game::load_spawn(root).ok());
-    let spawn = if source.is_flat() || has_saved_spawn {
+    let spawn = if flat_preset && !has_saved_spawn && saved_spawn.is_none() {
+        [0, source.spawn_height(0, 0).unwrap_or(spawn[1]), 0]
+    } else if source.is_flat() || has_saved_spawn {
         spawn
     } else {
         saved_spawn.unwrap_or_else(|| source.initial_spawn().unwrap_or(spawn))
@@ -1371,7 +1383,7 @@ async fn run_server(
         spawn_protection,
         simulation_distance,
         resource_pack,
-    ) = match ferrite_config::FerriteConfig::load(&startup_dirs.config) {
+    ) = match properties {
         Ok(config) => {
             let unsupported = &config.paper_global().unsupported_settings;
             game::piston::ALLOW_HEADLESS_PISTONS.store(
