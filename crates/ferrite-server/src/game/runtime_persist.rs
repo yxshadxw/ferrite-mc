@@ -167,6 +167,16 @@ pub(super) async fn persist_shutdown(
             },
         };
         if let Some(root) = root {
+            if let Some(source) = &source {
+                let ticks = (shutdown.regions.iter())
+                    .flat_map(|region| region.saved_ticks())
+                    .collect();
+                if let Err(error) = super::saved_ticks::save(&root, source, ticks) {
+                    errors.push(format!(
+                        "failed to save scheduled ticks of {world:?} during shutdown: {error:#}"
+                    ));
+                }
+            }
             if let Err(error) = entity_save::save_regions(&root, &mut shutdown.regions) {
                 errors.push(format!(
                     "failed to save entities of {world:?} during shutdown: {error:#}"

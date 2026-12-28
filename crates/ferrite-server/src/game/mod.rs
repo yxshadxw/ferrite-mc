@@ -175,6 +175,7 @@ mod entity_slots;
 mod item_keep;
 mod item_match;
 mod runtime_persist;
+mod saved_ticks;
 mod shulker;
 pub use explosion::{CHARGED_CREEPER_POWER, CREEPER_POWER, TNT_POWER};
 mod explosion;
@@ -3103,6 +3104,7 @@ async fn run(
         else {
             continue;
         };
+        saved_ticks::load(&root, dimensions.source(dimension));
         for raid in raid::load_raids(&root) {
             if raid.dimension != dimension {
                 continue;

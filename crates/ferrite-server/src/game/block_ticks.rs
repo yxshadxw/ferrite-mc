@@ -25,6 +25,17 @@ pub(super) enum BlockTick {
     FrostedIceMelt,
 }
 
+impl BlockTick {
+    /// Every behavior, in the order saves number them.
+    pub(super) const ALL: [Self; 5] = [
+        Self::ComposterReady,
+        Self::FrogspawnHatch,
+        Self::Unsupported,
+        Self::CoralDeath,
+        Self::FrostedIceMelt,
+    ];
+}
+
 #[derive(Debug, Default)]
 pub(super) struct BlockTicks {
     clock: u32,
@@ -33,6 +44,11 @@ pub(super) struct BlockTicks {
 }
 
 impl BlockTicks {
+    /// Every pending tick with the ticks it has left.
+    pub(super) fn delays(&self) -> impl Iterator<Item = (Pos, BlockTick, u32)> + '_ {
+        (self.due.iter()).map(|&(pos, due, kind)| (pos, kind, due.saturating_sub(self.clock)))
+    }
+
     /// `Level.scheduleTick`: a second schedule for the same block and behavior keeps the
     /// original due time, as vanilla's tick queue does.
     pub(super) fn schedule(&mut self, pos: Pos, kind: BlockTick, delay: u32) {
