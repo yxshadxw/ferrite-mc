@@ -8850,17 +8850,24 @@ impl Player {
                     );
                 }
                 ServerboundPlay::ChangeDifficulty(_) | ServerboundPlay::LockDifficulty(_) => {}
-                ServerboundPlay::TeleportToEntity(p) => {
-                    if self.gamemode == 3
-                        && let Some(target_pos) = self
-                            .positions
-                            .lock()
-                            .ok()
-                            .and_then(|map| map.get(&p.target).copied())
+                ServerboundPlay::SeenAdvancements(p) => {
+                    if let Some(tab) = p.tab.0
+                        && let Some(entry) = super::advancement_packets::vanilla().get(&tab)
+                        && entry.parent.is_none()
+                        && entry.displayed
+                        && self.menus.selected_tab.as_ref() != Some(&tab)
                     {
-                        self.pos = target_pos;
-                        self.teleport();
+                        self.menus.selected_tab = Some(tab);
+                        send(
+                            self,
+                            &SelectAdvancementsTab {
+                                tab: self.menus.selected_tab.clone(),
+                            },
+                        );
                     }
+                }
+                ServerboundPlay::CustomClickAction(p) => {
+                    tracing::debug!(player=%self.uuid,action=%p.id,"received custom dialog action")
                 }
                 ServerboundPlay::ContainerSlotStateChanged(p) => {
                     self.handle_container_slot_state(p);

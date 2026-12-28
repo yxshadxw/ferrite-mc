@@ -5,7 +5,7 @@ use super::{
     flat_world::{FlatGenerator, FlatSettings},
 };
 use anyhow::{Context, Result};
-use ferrite_world::{BlockStateRegistry,RuntimeRegistry};
+use ferrite_world::{BlockStateRegistry, RuntimeRegistry};
 use std::{path::Path, sync::Arc};
 
 pub fn overworld(

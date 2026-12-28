@@ -22,6 +22,7 @@ use super::region::{Player, send};
 /// The player's menus: the inventory menu (container 0) and the open container, if any.
 #[derive(Debug)]
 pub struct Containers {
+    pub selected_tab: Option<String>,
     /// Vanilla `inventoryMenu`.
     pub inventory: Menu,
     /// Vanilla `containerMenu` when it is not the inventory menu.
@@ -168,6 +169,7 @@ impl Default for Containers {
     fn default() -> Self {
         Self {
             inventory: Menu::inventory(),
+            selected_tab: None,
             open: None,
             counter: 0,
             thrown: Vec::new(),

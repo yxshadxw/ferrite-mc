@@ -57,6 +57,7 @@ mod rust_gen;
 pub use rust_gen::RustGenerator;
 mod automatic_scores;
 mod names;
+mod play_actions;
 mod player_xp;
 pub mod playerdata;
 mod stat_events;
@@ -4304,6 +4305,12 @@ async fn run(
                           broadcast_game_rule_updates(&online, updated);
                       }
                   }
+                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::EntityTagQuery(_) | ServerboundPlay::SetCommandMinecart(_) | ServerboundPlay::SpectatorAction(_) | ServerboundPlay::TeleportToEntity(_)) } => {
+                    if let Some((_,mailbox,_))=mailboxes.get(&uuid).filter(|m|m.0==session) {
+                        play_actions::Actions{worlds:&worlds,dimensions:&dimensions,catalog:&runtime_world_catalog,online:&online,locations:&player_worlds,state:&command_state,index:&command_entities}
+                            .handle(uuid,permissions.get(&uuid).copied().unwrap_or(0),mailbox,action);
+                    }
+                  },
                   GameMessage::Input { session, uuid, packet: ServerboundPlay::BlockEntityTagQuery(query) } => {
                     if permissions.get(&uuid).copied().unwrap_or(0) >= 2
                       && let Some(&world) = player_worlds.get(&uuid)
