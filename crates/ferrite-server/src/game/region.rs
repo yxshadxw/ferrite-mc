@@ -23770,7 +23770,14 @@ impl Region {
                 flags.set(Flags::REMOVED, true);
             }
         }
-        if creative {
+        // Hanging things and cushions answer to the `entity_drops` rule; a stand's items don't.
+        let entity_drops = ctx
+            .rules
+            .lock()
+            .ok()
+            .and_then(|rules| rules.get_bool("entity_drops"))
+            .unwrap_or(true);
+        if creative || (!entity_drops && kind != "minecraft:armor_stand") {
             return;
         }
         let block = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
@@ -23778,6 +23785,41 @@ impl Region {
             for record in item::drop_from_container_stack(block, &stack, &mut self.rng) {
                 self.entities.insert(record);
             }
+        }
+    }
+
+    /// `Cushion.thunderHit`: a new bolt destroys the cushions around it. Frames, paintings and
+    /// armor stands stand through it.
+    fn strike_cushions(&mut self, ctx: &TickContext) {
+        let is = |key: ferrite_entity::EntityKey, name: &str| {
+            (self.entities.data(key))
+                .is_some_and(|data| ferrite_data::entity_props::get(data.kind).key == name)
+        };
+        let bolts: Vec<_> = (self.entities.keys().iter().copied())
+            .filter(|&key| {
+                is(key, "minecraft:lightning_bolt")
+                    && self.entities.data(key).is_some_and(|d| d.tick_count == 0)
+            })
+            .filter_map(|key| self.entities.pos(key))
+            .collect();
+        if bolts.is_empty() {
+            return;
+        }
+        let reach = ferrite_entity::lightning::STRIKE_RADIUS;
+        let struck: Vec<_> = (self.entities.keys().iter().copied())
+            .filter(|&key| {
+                is(key, "minecraft:cushion")
+                    && self.entities.pos(key).is_some_and(|at| {
+                        bolts.iter().any(|bolt| {
+                            (at.x - bolt.x).abs() <= reach
+                                && (at.y - bolt.y).abs() <= reach
+                                && (at.z - bolt.z).abs() <= reach
+                        })
+                    })
+            })
+            .collect();
+        for key in struck {
+            self.punch_placed(ctx, key, Blow::Everything);
         }
     }
 
@@ -28050,6 +28092,7 @@ impl Region {
                     self.tick_bobbers(&blocks, ctx.raining);
                 }
                 if has_lightning || self.entities.len() != pre_redstone_entities {
+                    self.strike_cushions(&ctx);
                     ferrite_entity::lightning::tick_lightning(&mut self.entities);
                 }
                 if has_vehicle {
@@ -36417,6 +36460,30 @@ mod tests {
             player.tick_portal_inner(false, &rules, [4, 65, 4], Some(0));
         }
         assert_eq!(player.portal_cooldown, 0);
+    }
+
+    #[test]
+    fn lightning_takes_the_cushion_and_the_drop_rule_is_kept() {
+        let (mut region, ctx) = (Region::default(), tick_context());
+        ctx.rules
+            .lock()
+            .unwrap()
+            .set("entity_drops", "false")
+            .unwrap();
+        let at = ferrite_math::Vec3::new(1.5, 65.0, 2.5);
+        let cushion = region
+            .entities
+            .insert(ferrite_entity::non_mob::new_non_mob("minecraft:cushion", at, 0.0).unwrap());
+        region
+            .entities
+            .insert(ferrite_entity::lightning::new_lightning(at));
+        region.strike_cushions(&ctx);
+        assert!((region.entities.flags(cushion)).is_some_and(|flags| flags.has(Flags::REMOVED)));
+        assert!(
+            region.entities.keys().iter().all(|&key| {
+                (region.entities.data(key)).is_some_and(|data| data.item.is_none())
+            })
+        );
     }
 
     #[test]
