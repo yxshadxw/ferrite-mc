@@ -129,8 +129,8 @@ public final class FerriteInternalApiBridge implements InternalAPIBridge {
             Function<LEGACY, MODERN> toModern,
             Function<MODERN, LEGACY> toLegacy,
             Class<LEGACY> legacyType) {
-        // GameRule constants cannot exist while the facade's game-rule registry is empty.
-        throw unsupported("legacyGameRuleBridge");
+        return new dev.ferrite.api.registry.FerriteGameRule.Legacy<>(
+                rule, toModern, toLegacy, legacyType);
     }
 
     @Override

@@ -60,6 +60,7 @@ pub enum ServerboundPlay {
     UseItem(Box<ferrite_protocol::packets::play::ServerboundUseItem>),
     /// Vanilla `ServerboundAttackPacket`: left-click on an entity.
     Attack(ferrite_protocol::packets::play::ServerboundAttack),
+    BlockEntityTagQuery(BlockEntityTagQuery),
     /// Vanilla `ServerboundInteractPacket`: use or attack an entity at a point in its box.
     Interact(ferrite_protocol::packets::play::ServerboundInteract),
     /// Vanilla `ServerboundSetCommandBlockPacket`: a command block editor's changes.
@@ -322,6 +323,8 @@ struct Chan {
     has_items: AtomicBool,
     notify: Notify,
     senders: AtomicUsize,
+    /// Number of the tags the client has, see [`crate::registry::set_tags`].
+    tags: std::sync::atomic::AtomicU64,
 }
 impl Chan {
     #[inline]
@@ -404,6 +407,7 @@ impl OutboundSender {
                 wait: CONSUMER_RUNNING,
             }),
             senders: AtomicUsize::new(1),
+            tags: std::sync::atomic::AtomicU64::new(0),
             notify: Notify::new(),
             overflow: AtomicBool::new(false),
             has_items: AtomicBool::new(false),
@@ -418,6 +422,10 @@ impl OutboundSender {
                 local_head: 0,
             },
         )
+    }
+    /// Notes which tags the client was sent; the number before is returned.
+    pub fn set_tags_version(&self, version: u64) -> u64 {
+        self.chan.tags.swap(version, Ordering::Relaxed)
     }
     /// Queue a packet without blocking. A full queue latches the connection into the
     /// "Timed out" path and drops this packet.
@@ -630,6 +638,9 @@ pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundP
         )),
         1 => Some(ServerboundPlay::Attack(
             ferrite_protocol::packets::play::ServerboundAttack::decode(&mut b)?,
+        )),
+        2 => Some(ServerboundPlay::BlockEntityTagQuery(
+            BlockEntityTagQuery::decode(&mut b)?,
         )),
         26 => Some(ServerboundPlay::Interact(
             ferrite_protocol::packets::play::ServerboundInteract::decode(&mut b)?,

@@ -1,5 +1,6 @@
 package dev.ferrite.api.item;
 
+import com.google.gson.JsonObject;
 import io.papermc.paper.registry.RegistryAccess;
 import io.papermc.paper.registry.RegistryKey;
 import java.io.ByteArrayInputStream;
@@ -15,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.Objects;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
@@ -25,7 +27,6 @@ import org.bukkit.inventory.ItemRarity;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.Damageable;
 import org.bukkit.inventory.meta.ItemMeta;
-import org.bukkit.inventory.meta.Repairable;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
 
@@ -49,7 +50,148 @@ public final class FerriteItemNbt {
     private static final byte TAG_INT_ARRAY = 11;
     private static final byte TAG_LONG_ARRAY = 12;
 
+    /** The components {@link FerriteItemMeta} keeps in fields of its own. */
+    private static final Set<String> WITH_FIELDS = Set.of(
+            "minecraft:custom_name",
+            "minecraft:item_name",
+            "minecraft:lore",
+            "minecraft:damage",
+            "minecraft:max_damage",
+            "minecraft:unbreakable",
+            "minecraft:glider",
+            "minecraft:rarity",
+            "minecraft:damage_resistant",
+            "minecraft:use_remainder",
+            "minecraft:repairable",
+            "minecraft:can_break",
+            "minecraft:can_place_on",
+            "minecraft:max_stack_size",
+            "minecraft:enchantment_glint_override",
+            "minecraft:enchantments",
+            "minecraft:custom_model_data",
+            "minecraft:hide_tooltip",
+            "minecraft:item_model",
+            "minecraft:tooltip_style",
+            "minecraft:custom_data");
+
+    /** Components the metas keep in a field when a plugin sets them, and as they came otherwise. */
+    private static final List<String> ONLY_FIELDS = List.of(
+            "minecraft:enchantable",
+            "minecraft:food",
+            "minecraft:attribute_modifiers",
+            "minecraft:use_cooldown",
+            "minecraft:jukebox_playable",
+            "minecraft:tool",
+            "minecraft:equippable");
+
     private FerriteItemNbt() {}
+
+    /** The saved form of an item as plain values: strings, numbers, arrays, lists and maps. */
+    public static Map<String, Object> itemTree(ItemStack stack) {
+        Map<String, NbtTag> compound = stack == null ? null : encodeItemCompound(stack);
+        return compound == null ? Map.of() : asMap(toTree(new NbtCompound(compound)));
+    }
+
+    /** The item {@link #itemTree} describes; {@code null} for none. */
+    public static ItemStack treeItem(Object tree) {
+        if (fromTree(tree) instanceof NbtCompound compound && !compound.entries().isEmpty()) {
+            return decodeItemCompound(compound.entries(), null, -1);
+        }
+        return null;
+    }
+
+    /** The saved form of an item as JSON. */
+    public static JsonObject encodeItemJson(ItemStack stack) {
+        return FerriteItemTree.toJson(itemTree(stack)).getAsJsonObject();
+    }
+
+    /** The item {@link #encodeItemJson} wrote; an empty stack for none. */
+    public static ItemStack decodeItemJson(JsonObject json) {
+        ItemStack stack = treeItem(FerriteItemTree.fromJson(json));
+        return stack == null ? ItemStack.empty() : stack;
+    }
+
+    static String encodeTree(Map<String, Object> tree) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            fromTree(tree).write(out);
+        } catch (IOException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+        return Base64.getEncoder().encodeToString(bytes.toByteArray());
+    }
+
+    static Map<String, Object> decodeTree(String base64) {
+        byte[] bytes = Base64.getDecoder().decode(base64);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            return asMap(toTree(new NbtCompound(readCompoundBody(in))));
+        } catch (IOException corrupt) {
+            throw new IllegalArgumentException("corrupt item components", corrupt);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> asMap(Object tree) {
+        return (Map<String, Object>) tree;
+    }
+
+    private static Object toTree(NbtTag tag) {
+        return switch (tag) {
+            case NbtByte value -> value.value();
+            case NbtShort value -> value.value();
+            case NbtInt value -> value.value();
+            case NbtLong value -> value.value();
+            case NbtFloat value -> value.value();
+            case NbtDouble value -> value.value();
+            case NbtByteArray value -> value.value();
+            case NbtIntArray value -> value.value();
+            case NbtLongArray value -> value.value();
+            case NbtString value -> value.value();
+            case NbtList list -> list.elements().stream().map(FerriteItemNbt::toTree).toList();
+            case NbtCompound compound -> {
+                Map<String, Object> map = new LinkedHashMap<>();
+                compound.entries().forEach((key, value) -> map.put(key, toTree(value)));
+                yield map;
+            }
+            default -> throw new IllegalArgumentException("unexpected tag " + tag);
+        };
+    }
+
+    private static NbtTag fromTree(Object value) {
+        return switch (value) {
+            case Boolean flag -> new NbtByte((byte) (flag ? 1 : 0));
+            case Byte number -> new NbtByte(number);
+            case Short number -> new NbtShort(number);
+            case Integer number -> new NbtInt(number);
+            case Long number -> new NbtLong(number);
+            case Float number -> new NbtFloat(number);
+            case Double number -> new NbtDouble(number);
+            case byte[] array -> new NbtByteArray(array);
+            case int[] array -> new NbtIntArray(array);
+            case long[] array -> new NbtLongArray(array);
+            case String text -> new NbtString(text);
+            case List<?> list -> {
+                List<NbtTag> elements = new ArrayList<>(list.size());
+                for (Object element : list) {
+                    elements.add(fromTree(element));
+                }
+                byte type = elements.isEmpty() ? 0 : elements.get(0).typeId();
+                if (elements.stream().anyMatch(element -> element.typeId() != type)) {
+                    // Lists hold one type; others are wrapped the way the game wraps them.
+                    elements.replaceAll(element -> element instanceof NbtCompound
+                            ? element
+                            : new NbtCompound(Map.of("", element)));
+                }
+                yield new NbtList(elements.isEmpty() ? 0 : elements.get(0).typeId(), elements);
+            }
+            case Map<?, ?> map -> {
+                Map<String, NbtTag> entries = new LinkedHashMap<>();
+                map.forEach((key, element) -> entries.put(String.valueOf(key), fromTree(element)));
+                yield new NbtCompound(entries);
+            }
+            case null, default -> throw new IllegalArgumentException("no tag for " + value);
+        };
+    }
 
     /**
      * Encodes {@code stack}'s 26.3 item save NBT (`id`, `count`, `components`) as Base64, or
@@ -63,7 +205,9 @@ public final class FerriteItemNbt {
         if (meta == null) {
             return null;
         }
-        Map<String, NbtTag> components = encodeComponents(meta);
+        ItemStack carrier = new ItemStack(Material.STONE);
+        carrier.setItemMeta(meta);
+        Map<String, NbtTag> components = encodeComponents(carrier, meta);
         if (components.isEmpty()) {
             return null;
         }
@@ -140,7 +284,7 @@ public final class FerriteItemNbt {
         if (stack.hasItemMeta()) {
             ItemMeta meta = stack.getItemMeta();
             if (meta != null) {
-                Map<String, NbtTag> components = encodeComponents(meta);
+                Map<String, NbtTag> components = encodeComponents(stack, meta);
                 if (!components.isEmpty()) {
                     root.put("components", new NbtCompound(components));
                 }
@@ -205,7 +349,7 @@ public final class FerriteItemNbt {
         return stack;
     }
 
-    private static Map<String, NbtTag> encodeComponents(ItemMeta meta) {
+    private static Map<String, NbtTag> encodeComponents(ItemStack stack, ItemMeta meta) {
         Map<String, NbtTag> components = new LinkedHashMap<>();
         if (meta.hasDisplayName()) {
             Component display = meta.displayName();
@@ -238,9 +382,6 @@ public final class FerriteItemNbt {
         }
         if (meta instanceof Damageable damageable && damageable.hasMaxDamage()) {
             components.put("minecraft:max_damage", new NbtInt(damageable.getMaxDamage()));
-        }
-        if (meta instanceof Repairable repairable && repairable.hasRepairCost()) {
-            components.put("minecraft:repair_cost", new NbtInt(repairable.getRepairCost()));
         }
         if (meta.isUnbreakable()) {
             components.put("minecraft:unbreakable", new NbtCompound(Map.of()));
@@ -302,11 +443,33 @@ public final class FerriteItemNbt {
                         encodeBlockPredicates(ferriteMeta.canPlaceOnPredicates()));
             }
         }
+        if (meta.hasItemModel()) {
+            components.put("minecraft:item_model", new NbtString(meta.getItemModel().toString()));
+        }
+        if (meta.hasTooltipStyle()) {
+            components.put("minecraft:tooltip_style", new NbtString(meta.getTooltipStyle().toString()));
+        }
+        if (meta instanceof FerriteItemMeta ferriteMeta) {
+            for (Map.Entry<String, Object> entry : ferriteMeta.components().entrySet()) {
+                components.putIfAbsent(entry.getKey(), fromTree(entry.getValue()));
+            }
+        }
+        for (String field : ONLY_FIELDS) {
+            Object given = stack.fieldData(field);
+            if (given != null) {
+                components.put(field, fromTree(FerriteComponentCodec.write(field, given)));
+            }
+        }
         if (meta.hasMaxStackSize()) {
             components.put("minecraft:max_stack_size", new NbtInt(meta.getMaxStackSize()));
         }
         if (meta.isHideTooltip()) {
-            components.put("minecraft:hide_tooltip", new NbtCompound(Map.of()));
+            Map<String, NbtTag> display = new LinkedHashMap<>();
+            if (components.get("minecraft:tooltip_display") instanceof NbtCompound given) {
+                display.putAll(given.entries());
+            }
+            display.put("hide_tooltip", new NbtByte((byte) 1));
+            components.put("minecraft:tooltip_display", new NbtCompound(display));
         }
         PersistentDataContainer pdc = meta.getPersistentDataContainer();
         if (!pdc.isEmpty()) {
@@ -402,9 +565,6 @@ public final class FerriteItemNbt {
         if (components.get("minecraft:max_damage") instanceof NbtInt maxDmg && meta instanceof Damageable damageable) {
             damageable.setMaxDamage(maxDmg.value());
         }
-        if (components.get("minecraft:repair_cost") instanceof NbtInt repair && meta instanceof Repairable repairable) {
-            repairable.setRepairCost(repair.value());
-        }
         if (components.containsKey("minecraft:unbreakable")) {
             meta.setUnbreakable(true);
         }
@@ -465,8 +625,24 @@ public final class FerriteItemNbt {
                 && floats.elements().get(0) instanceof NbtFloat first) {
             meta.setCustomModelData(Math.round(first.value()));
         }
-        if (components.containsKey("minecraft:hide_tooltip")) {
+        if (components.containsKey("minecraft:hide_tooltip")
+                || components.get("minecraft:tooltip_display") instanceof NbtCompound display
+                        && display.entries().get("hide_tooltip") instanceof NbtByte hidden
+                        && hidden.value() != 0) {
             meta.setHideTooltip(true);
+        }
+        if (components.get("minecraft:item_model") instanceof NbtString model) {
+            meta.setItemModel(NamespacedKey.fromString(model.value()));
+        }
+        if (components.get("minecraft:tooltip_style") instanceof NbtString style) {
+            meta.setTooltipStyle(NamespacedKey.fromString(style.value()));
+        }
+        if (meta instanceof FerriteItemMeta ferriteMeta) {
+            for (Map.Entry<String, NbtTag> entry : components.entrySet()) {
+                if (!WITH_FIELDS.contains(entry.getKey())) {
+                    ferriteMeta.component(entry.getKey(), toTree(entry.getValue()));
+                }
+            }
         }
         if (components.get("minecraft:custom_data") instanceof NbtCompound customData) {
             decodePdc(customData.entries(), meta.getPersistentDataContainer());

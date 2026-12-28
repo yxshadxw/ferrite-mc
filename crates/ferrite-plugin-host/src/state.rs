@@ -872,6 +872,11 @@ pub trait HostStateProvider: Send + Sync {
         Err(StateError::unavailable())
     }
 
+    /// Runs a command as the server's console (`Bukkit#dispatchCommand` with the console sender).
+    fn run_console_command(&self, _command: &str) -> Result<(), StateError> {
+        Err(StateError::unavailable())
+    }
+
     /// Executes a slash command on the live server as `player_uuid` (`Player#performCommand`).
     fn perform_player_command(&self, _player_uuid: &str, _command: &str) -> Result<(), StateError> {
         Err(StateError::unavailable())

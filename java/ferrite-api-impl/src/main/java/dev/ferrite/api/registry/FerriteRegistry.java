@@ -32,7 +32,7 @@ public final class FerriteRegistry<T extends Keyed> implements Registry<T> {
 
     public FerriteRegistry(String name, Map<NamespacedKey, Supplier<T>> suppliers) {
         this.name = name;
-        this.suppliers = Map.copyOf(suppliers);
+        this.suppliers = new LinkedHashMap<>(suppliers);
     }
 
     @Override
@@ -50,10 +50,13 @@ public final class FerriteRegistry<T extends Keyed> implements Registry<T> {
                 return null;
             }
             T created = supplier.get();
-            if (created != null) {
-                this.values.put(key, created);
+            if (created == null) {
+                return null;
             }
-            return created;
+            // Creating the first entry initializes its type, whose constants are looked up right
+            // here. Those are then the entries, not the one just created.
+            T earlier = this.values.putIfAbsent(key, created);
+            return earlier != null ? earlier : created;
         }
     }
 

@@ -38,11 +38,19 @@ pub const WOLF: &[&str] = &[
     "minecraft:woods",
 ];
 
+/// The entries of `registry` as data packs left them, or the game's own.
+fn registered(registry: &str, own: &'static [&'static str]) -> &'static [&'static str] {
+    if !ferrite_data::registries::is_changed() {
+        return own;
+    }
+    ferrite_data::registries::data_entries(registry).unwrap_or(own)
+}
+
 /// The variant names of a kind that has variants.
 pub fn names(kind: MobKind) -> Option<&'static [&'static str]> {
     match kind {
-        MobKind::Cat => Some(CAT),
-        MobKind::Wolf => Some(WOLF),
+        MobKind::Cat => Some(registered("cat_variant", CAT)),
+        MobKind::Wolf => Some(registered("wolf_variant", WOLF)),
         _ => None,
     }
 }
@@ -57,7 +65,7 @@ pub fn index(kind: MobKind, name: &str) -> Option<u8> {
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     names(kind)?
         .iter()
-        .position(|candidate| candidate.strip_prefix("minecraft:") == Some(short))
+        .position(|candidate| candidate.strip_prefix("minecraft:").unwrap_or(candidate) == short)
         .and_then(|i| u8::try_from(i).ok())
 }
 
@@ -93,11 +101,11 @@ pub const CAT_SOUND: &[&str] = &["minecraft:classic", "minecraft:royal"];
 /// The sound variants of a kind, in registry order.
 pub fn sound_names(kind: MobKind) -> Option<&'static [&'static str]> {
     match kind {
-        MobKind::Cow => Some(COW_SOUND),
-        MobKind::Chicken => Some(CHICKEN_SOUND),
-        MobKind::Pig => Some(PIG_SOUND),
-        MobKind::Wolf => Some(WOLF_SOUND),
-        MobKind::Cat => Some(CAT_SOUND),
+        MobKind::Cow => Some(registered("cow_sound_variant", COW_SOUND)),
+        MobKind::Chicken => Some(registered("chicken_sound_variant", CHICKEN_SOUND)),
+        MobKind::Pig => Some(registered("pig_sound_variant", PIG_SOUND)),
+        MobKind::Wolf => Some(registered("wolf_sound_variant", WOLF_SOUND)),
+        MobKind::Cat => Some(registered("cat_sound_variant", CAT_SOUND)),
         _ => None,
     }
 }
@@ -112,7 +120,7 @@ pub fn sound_index(kind: MobKind, name: &str) -> Option<u8> {
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     sound_names(kind)?
         .iter()
-        .position(|candidate| candidate.strip_prefix("minecraft:") == Some(short))
+        .position(|candidate| candidate.strip_prefix("minecraft:").unwrap_or(candidate) == short)
         .and_then(|i| u8::try_from(i).ok())
 }
 

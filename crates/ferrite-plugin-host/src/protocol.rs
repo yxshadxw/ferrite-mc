@@ -64,12 +64,23 @@ pub fn is_known_event(name: &str) -> bool {
     EVENTS.contains(&name)
 }
 
-/// Bitmask bit for an event name (`1 << index` in [`EVENTS`]).
-pub fn event_bit(name: &str) -> Option<u64> {
+/// Listener word and bit in contract order.
+pub fn event_bit(name: &str) -> Option<(usize, u64)> {
     EVENTS
         .iter()
         .position(|&entry| entry == name)
-        .map(|idx| 1u64 << idx)
+        .map(listener_bit)
+}
+
+fn listener_bit(index: usize) -> (usize, u64) {
+    (index / 64, 1u64 << (index % 64))
+}
+
+#[test]
+fn listener_words_do_not_alias() {
+    assert_eq!(listener_bit(63), (0, 1 << 63));
+    assert_eq!(listener_bit(64), (1, 1));
+    assert_eq!(listener_bit(129), (2, 2));
 }
 
 /// A failed Java→Rust RPC, ready to be serialized as the contract error envelope.

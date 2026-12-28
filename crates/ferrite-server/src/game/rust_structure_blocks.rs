@@ -15,6 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ferrite_nbt::Compound;
+use ferrite_worldgen::data_name::file_name;
 use ferrite_worldgen::random::get_seed;
 use serde_json::Value;
 
@@ -232,7 +233,7 @@ fn processors(root: &Path, spec: &Value) -> Arc<Vec<Processor>> {
     }
     let list: Option<Value> = match spec {
         Value::String(name) => std::fs::read_to_string(
-            root.join(format!("worldgen/processor_list/{}.json", norm(name))),
+            root.join(format!("worldgen/processor_list/{}.json", file_name(name))),
         )
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok()),

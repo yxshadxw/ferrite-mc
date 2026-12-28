@@ -217,9 +217,7 @@ pub(super) fn may_place(name: &str, slot: usize, stack: &ItemStack, current: &It
                     )
                 )
         }
-        ("brewing_stand", 3) => stack
-            .name()
-            .is_some_and(ferrite_recipe::brewing::is_ingredient),
+        ("brewing_stand", 3) => super::container::crafter().is_brewing_ingredient(stack),
         ("brewing_stand", 4) => stack.name() == Some("minecraft:blaze_powder"),
         _ => true,
     }

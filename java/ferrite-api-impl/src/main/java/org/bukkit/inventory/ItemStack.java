@@ -163,7 +163,7 @@ public class ItemStack
             throw new IllegalArgumentException("durability must be >= 0, was " + durability);
         }
         if (durability > 0 && type != Material.AIR) {
-            FerriteItemMeta initialMeta = new FerriteItemMeta();
+            FerriteItemMeta initialMeta = dev.ferrite.api.item.FerriteTypedMetas.create(type);
             initialMeta.setDamage(durability);
             this.meta = initialMeta;
         }
@@ -183,7 +183,7 @@ public class ItemStack
         this.amount = stack.amount;
         this.meta = stack.meta == null || stack.meta.isEmpty()
                 ? null
-                : (FerriteItemMeta) stack.meta.clone();
+                : stack.meta.clone();
         this.knownComponentTypes.putAll(stack.knownComponentTypes);
     }
 
@@ -208,6 +208,8 @@ public class ItemStack
         if (this.type == Material.AIR) {
             this.meta = null;
             this.knownComponentTypes.clear();
+        } else if (this.meta != null) {
+            this.meta = dev.ferrite.api.item.FerriteTypedMetas.fit(this.meta, type);
         }
     }
 
@@ -236,9 +238,12 @@ public class ItemStack
         if (this.meta != null && this.meta.hasMaxStackSize()) {
             return this.meta.getMaxStackSize();
         }
-        // Material#getMaxStackSize asks the Paper item registry, which needs a
-        // RegistryAccess only CraftBukkit installs. The facade keeps a name-based table
-        // for the first slice; a host registry adapter can replace this later.
+        com.google.gson.JsonElement known = dev.ferrite.api.registry.VanillaData.get()
+                .itemComponent(this.type.getKey().getKey(), "max_stack_size");
+        if (known != null) {
+            return known.getAsInt();
+        }
+        // Without the generated data, the common cases by name.
         String name = this.type.name();
         if (name.equals("AIR")) {
             return 64;
@@ -268,7 +273,7 @@ public class ItemStack
             return null;
         }
         if (this.meta == null) {
-            return new FerriteItemMeta();
+            return dev.ferrite.api.item.FerriteTypedMetas.create(this.type);
         }
         return this.meta.clone();
     }
@@ -286,7 +291,9 @@ public class ItemStack
             throw new IllegalArgumentException(
                     "Unsupported ItemMeta implementation: " + meta.getClass().getName());
         }
-        this.meta = ferrite.isEmpty() ? null : (FerriteItemMeta) ferrite.clone();
+        this.meta = ferrite.isEmpty()
+                ? null
+                : dev.ferrite.api.item.FerriteTypedMetas.fit(ferrite, this.type);
         if (this.meta == null) {
             this.knownComponentTypes.clear();
         }
@@ -464,77 +471,101 @@ public class ItemStack
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getData(DataComponentType.Valued<T> type) {
-        String key = requireSupportedComponent(type, "getData");
+        Object given = given(requireSupportedComponent(type, "getData"));
+        return given != null ? (T) given : (T) prototype(type.key().asString());
+    }
+
+    /** The value the item was given for a component, apart from what all such items have. */
+    private Object given(String key) {
         if (this.meta == null) {
             return null;
         }
+        Object field = fieldData(key);
+        return field != null || !dev.ferrite.api.item.FerriteComponentCodec.knows(key)
+                ? field
+                : dev.ferrite.api.item.FerriteComponentCodec.read(key, this.meta.component(key));
+    }
+
+    /** What every item of this type has for a component unless it was given something else. */
+    private Object prototype(String key) {
+        return isRemoved(key) || !dev.ferrite.api.item.FerriteComponentCodec.knows(key)
+                ? null
+                : dev.ferrite.api.item.FerriteComponentCodec.prototype(this.type, key);
+    }
+
+    private boolean isRemoved(String key) {
+        return this.meta != null && this.meta.component("!" + key) != null;
+    }
+
+    /** The value of a component that the meta keeps in a field; {@code null} without one. */
+    public Object fieldData(String key) {
         return switch (key) {
-            case KEY_CUSTOM_NAME -> (T) this.meta.customName();
-            case KEY_ITEM_NAME -> (T) this.meta.itemName();
+            case KEY_CUSTOM_NAME -> this.meta.customName();
+            case KEY_ITEM_NAME -> this.meta.itemName();
             case KEY_LORE -> this.meta.hasLore()
-                    ? (T) FerriteDataComponents.lore(this.meta.lore())
+                    ? FerriteDataComponents.lore(this.meta.lore())
                     : null;
             case KEY_DAMAGE -> this.meta.hasDamageValue()
-                    ? (T) Integer.valueOf(this.meta.getDamage())
+                    ? Integer.valueOf(this.meta.getDamage())
                     : null;
             case KEY_MAX_DAMAGE -> this.meta.hasMaxDamage()
-                    ? (T) Integer.valueOf(this.meta.getMaxDamage())
+                    ? Integer.valueOf(this.meta.getMaxDamage())
                     : null;
             case KEY_ENCHANTMENT_GLINT_OVERRIDE -> this.meta.hasEnchantmentGlintOverride()
-                    ? (T) this.meta.getEnchantmentGlintOverride()
+                    ? this.meta.getEnchantmentGlintOverride()
                     : null;
             case KEY_RARITY -> this.meta.hasRarity()
-                    ? (T) this.meta.getRarity()
+                    ? this.meta.getRarity()
                     : null;
             case KEY_DAMAGE_RESISTANT -> this.meta.hasDamageResistant()
-                    ? (T) FerriteDataComponents.damageResistant(
+                    ? FerriteDataComponents.damageResistant(
                             this.meta.getDamageResistantTypes())
                     : null;
             case KEY_USE_REMAINDER -> this.meta.hasUseRemainder()
-                    ? (T) FerriteDataComponents.useRemainder(this.meta.getUseRemainder())
+                    ? FerriteDataComponents.useRemainder(this.meta.getUseRemainder())
                     : null;
             case KEY_REPAIRABLE -> this.meta.repairableItems() != null
-                    ? (T) FerriteDataComponents.repairable(new FerriteKeySet<>(
+                    ? FerriteDataComponents.repairable(new FerriteKeySet<>(
                             RegistryKey.ITEM,
                             this.meta.repairableItems().ids() != null
                                     ? this.meta.repairableItems().ids()
                                     : List.of()))
                     : null;
             case KEY_CAN_BREAK -> this.meta.canBreakPredicates() != null
-                    ? (T) FerriteDataComponents.adventurePredicate(this.meta.canBreakPredicates())
+                    ? FerriteDataComponents.adventurePredicate(this.meta.canBreakPredicates())
                     : null;
             case KEY_CAN_PLACE_ON -> this.meta.canPlaceOnPredicates() != null
-                    ? (T) FerriteDataComponents.adventurePredicate(this.meta.canPlaceOnPredicates())
+                    ? FerriteDataComponents.adventurePredicate(this.meta.canPlaceOnPredicates())
                     : null;
             case KEY_CUSTOM_MODEL_DATA -> this.meta.hasCustomModelDataComponent()
-                    ? (T) FerriteDataComponents.customModelData(
+                    ? FerriteDataComponents.customModelData(
                             (FerriteCustomModelDataComponent)
                                     this.meta.getCustomModelDataComponent())
                     : null;
             case KEY_ENCHANTMENTS -> this.meta.hasEnchants()
-                    ? (T) FerriteDataComponents.enchantments(this.meta.getEnchants())
+                    ? FerriteDataComponents.enchantments(this.meta.getEnchants())
                     : null;
             case KEY_MAX_STACK_SIZE -> this.meta.hasMaxStackSize()
-                    ? (T) Integer.valueOf(this.meta.getMaxStackSize())
+                    ? Integer.valueOf(this.meta.getMaxStackSize())
                     : null;
-            case KEY_ITEM_MODEL -> (T) this.meta.getItemModel();
-            case KEY_TOOLTIP_STYLE -> (T) this.meta.getTooltipStyle();
+            case KEY_ITEM_MODEL -> this.meta.getItemModel();
+            case KEY_TOOLTIP_STYLE -> this.meta.getTooltipStyle();
             case KEY_ENCHANTABLE -> this.meta.hasEnchantable()
-                    ? (T) FerriteDataComponents.enchantable(this.meta.getEnchantable())
+                    ? FerriteDataComponents.enchantable(this.meta.getEnchantable())
                     : null;
             case KEY_FOOD -> this.meta.hasFood()
-                    ? (T) FerriteDataComponents.foodProperties(
+                    ? FerriteDataComponents.foodProperties(
                             (FerriteFoodComponent) this.meta.getFood())
                     : null;
             case KEY_ATTRIBUTE_MODIFIERS -> this.meta.hasAttributeModifiers()
-                    ? (T) FerriteDataComponents.attributeModifiers(
+                    ? FerriteDataComponents.attributeModifiers(
                             this.meta.attributeModifiersMap())
                     : null;
             case KEY_TOOLTIP_DISPLAY -> this.meta.isHideTooltip()
-                    ? (T) FerriteDataComponents.tooltipDisplay(true)
+                    ? FerriteDataComponents.tooltipDisplay(true)
                     : null;
             case KEY_USE_COOLDOWN -> this.meta.hasUseCooldown()
-                    ? (T) FerriteDataComponents.useCooldown(
+                    ? FerriteDataComponents.useCooldown(
                             (FerriteUseCooldownComponent) this.meta.getUseCooldown())
                     : null;
             case KEY_JUKEBOX_PLAYABLE -> {
@@ -542,16 +573,16 @@ public class ItemStack
                     yield null;
                 }
                 JukeboxSong song = this.meta.getJukeboxPlayable().getSong();
-                yield song == null ? null : (T) FerriteDataComponents.jukeboxPlayable(song);
+                yield song == null ? null : FerriteDataComponents.jukeboxPlayable(song);
             }
             case KEY_TOOL -> this.meta.hasTool()
-                    ? (T) FerriteDataComponents.tool((FerriteToolComponent) this.meta.getTool())
+                    ? FerriteDataComponents.tool((FerriteToolComponent) this.meta.getTool())
                     : null;
             case KEY_EQUIPPABLE -> this.meta.hasEquippable()
-                    ? (T) FerriteDataComponents.equippable(
+                    ? FerriteDataComponents.equippable(
                             (FerriteEquippableComponent) this.meta.getEquippable())
                     : null;
-            default -> throw unsupportedComponent(type, "getData");
+            default -> null;
         };
     }
 
@@ -565,10 +596,16 @@ public class ItemStack
     @Override
     public boolean hasData(DataComponentType type) {
         String key = requireSupportedComponent(type, "hasData");
+        return isGiven(key)
+                || !isRemoved(key)
+                        && dev.ferrite.api.item.FerriteComponentCodec.hasPrototype(this.type, key);
+    }
+
+    private boolean isGiven(String key) {
         if (this.meta == null) {
             return false;
         }
-        return switch (key) {
+        boolean field = switch (key) {
             case KEY_CUSTOM_NAME -> this.meta.hasCustomName();
             case KEY_ITEM_NAME -> this.meta.hasItemName();
             case KEY_LORE -> this.meta.hasLore();
@@ -596,8 +633,9 @@ public class ItemStack
             case KEY_JUKEBOX_PLAYABLE -> this.meta.hasJukeboxPlayable();
             case KEY_TOOL -> this.meta.hasTool();
             case KEY_EQUIPPABLE -> this.meta.hasEquippable();
-            default -> throw unsupportedComponent(type, "hasData");
+            default -> false;
         };
+        return field || this.meta.component(key) != null;
     }
 
     public Set<DataComponentType> getDataTypes() {
@@ -686,6 +724,11 @@ public class ItemStack
         if (this.meta.hasEquippable()) {
             types.add(resolveComponentType(KEY_EQUIPPABLE));
         }
+        for (String key : this.meta.components().keySet()) {
+            if (!key.startsWith("!")) {
+                types.add(resolveComponentType(key));
+            }
+        }
         return Collections.unmodifiableSet(types);
     }
 
@@ -704,6 +747,12 @@ public class ItemStack
         }
         if (this.type == Material.AIR) {
             return;
+        }
+        if (this.meta != null) {
+            editMeta(m -> {
+                ((FerriteItemMeta) m).component(key, null);
+                ((FerriteItemMeta) m).component("!" + key, null);
+            });
         }
         this.knownComponentTypes.put(key, type);
         switch (key) {
@@ -780,10 +829,13 @@ public class ItemStack
             }
             case KEY_TOOLTIP_DISPLAY -> {
                 TooltipDisplay display = (TooltipDisplay) value;
-                if (!display.hiddenComponents().isEmpty()) {
-                    throw unsupportedComponent(type, "setData(hiddenComponents)");
-                }
-                editMeta(m -> m.setHideTooltip(display.hideTooltip()));
+                editMeta(m -> {
+                    m.setHideTooltip(display.hideTooltip());
+                    if (!display.hiddenComponents().isEmpty()) {
+                        ((FerriteItemMeta) m).component(
+                                key, dev.ferrite.api.item.FerriteComponentCodec.write(key, display));
+                    }
+                });
             }
             case KEY_USE_COOLDOWN -> {
                 UseCooldown cooldown = (UseCooldown) value;
@@ -850,39 +902,49 @@ public class ItemStack
                 }
                 editMeta(m -> m.setEquippable(comp));
             }
-            default -> throw unsupportedComponent(type, "setData");
+            default -> {
+                Object saved = dev.ferrite.api.item.FerriteComponentCodec.write(key, value);
+                editMeta(m -> ((FerriteItemMeta) m).component(key, saved));
+            }
         }
     }
 
     @Override
     public void setData(DataComponentType.NonValued type) {
-        Objects.requireNonNull(type, "type");
-        String key = type.key().asString();
-        if (KEY_UNBREAKABLE.equals(key)) {
-            if (this.type == Material.AIR) {
-                return;
-            }
-            this.knownComponentTypes.put(KEY_UNBREAKABLE, type);
-            editMeta(m -> m.setUnbreakable(true));
+        String key = requireSupportedComponent(type, "setData");
+        if (this.type == Material.AIR) {
             return;
         }
-        if (KEY_GLIDER.equals(key)) {
-            if (this.type == Material.AIR) {
-                return;
+        this.knownComponentTypes.put(key, type);
+        editMeta(m -> {
+            ((FerriteItemMeta) m).component("!" + key, null);
+            switch (key) {
+                case KEY_UNBREAKABLE -> m.setUnbreakable(true);
+                case KEY_GLIDER -> m.setGlider(true);
+                default -> ((FerriteItemMeta) m).component(key, Map.of());
             }
-            this.knownComponentTypes.put(KEY_GLIDER, type);
-            editMeta(m -> m.setGlider(true));
-            return;
-        }
-        throw unsupportedComponent(type, "setData");
+        });
     }
 
     public void unsetData(DataComponentType type) {
-        String key = requireSupportedComponent(type, "unsetData");
+        resetData(type);
+        String key = type.key().asString();
+        if (this.type != Material.AIR
+                && dev.ferrite.api.item.FerriteComponentCodec.hasPrototype(this.type, key)) {
+            editMeta(m -> ((FerriteItemMeta) m).component("!" + key, Map.of()));
+        }
+    }
+
+    public void resetData(DataComponentType type) {
+        String key = requireSupportedComponent(type, "resetData");
         this.knownComponentTypes.remove(key);
         if (this.meta == null) {
             return;
         }
+        editMeta(m -> {
+            ((FerriteItemMeta) m).component(key, null);
+            ((FerriteItemMeta) m).component("!" + key, null);
+        });
         switch (key) {
             case KEY_CUSTOM_NAME -> editMeta(m -> m.customName(null));
             case KEY_ITEM_NAME -> editMeta(m -> m.itemName(null));
@@ -911,12 +973,8 @@ public class ItemStack
             case KEY_JUKEBOX_PLAYABLE -> editMeta(m -> m.setJukeboxPlayable(null));
             case KEY_TOOL -> editMeta(m -> m.setTool(null));
             case KEY_EQUIPPABLE -> editMeta(m -> m.setEquippable(null));
-            default -> throw unsupportedComponent(type, "unsetData");
+            default -> {}
         }
-    }
-
-    public void resetData(DataComponentType type) {
-        unsetData(type);
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
@@ -930,18 +988,15 @@ public class ItemStack
             if (componentType instanceof DataComponentType.Valued valued) {
                 Object value = source.getData(valued);
                 setData(valued, value);
-            } else if (componentType instanceof DataComponentType.NonValued nonValued
-                    && (KEY_UNBREAKABLE.equals(componentType.key().asString())
-                            || KEY_GLIDER.equals(componentType.key().asString()))) {
+            } else if (componentType instanceof DataComponentType.NonValued nonValued) {
                 setData(nonValued);
-            } else {
-                throw unsupportedComponent(componentType, "copyDataFrom");
             }
         }
     }
 
     public boolean isDataOverridden(DataComponentType type) {
-        return hasData(type);
+        String key = requireSupportedComponent(type, "isDataOverridden");
+        return isGiven(key) || isRemoved(key);
     }
 
     public boolean matchesWithoutData(ItemStack item, Set<DataComponentType> exclude) {
@@ -960,8 +1015,8 @@ public class ItemStack
         ItemStack copySelf = clone();
         ItemStack copyOther = item.clone();
         for (DataComponentType componentType : exclude) {
-            copySelf.unsetData(componentType);
-            copyOther.unsetData(componentType);
+            copySelf.resetData(componentType);
+            copyOther.resetData(componentType);
         }
         return ignoreCount ? copySelf.isSimilar(copyOther) : copySelf.equals(copyOther);
     }
@@ -1011,7 +1066,14 @@ public class ItemStack
                     KEY_CAN_PLACE_ON -> {
                 return key;
             }
-            default -> throw unsupportedComponent(type, method);
+            default -> {
+                if (key.equals("minecraft:intangible_projectile")
+                        || key.equals("minecraft:waxed")
+                        || dev.ferrite.api.item.FerriteComponentCodec.knows(key)) {
+                    return key;
+                }
+                throw unsupportedComponent(type, method);
+            }
         }
     }
 

@@ -7,8 +7,6 @@
 //! clock is `clock_time`/`clock_paused`/`clock_rate`, the End clock is `end_clock`.
 //! What cannot be checked against vanilla data is listed in `docs/COMMANDS-STATUS.md`.
 
-use std::path::{Path, PathBuf};
-
 use ferrite_command::arguments::RegistryParser;
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, CommandSyntaxError, argument,
@@ -76,13 +74,6 @@ fn missing_resource(
     ferrite_command::error::error_from("argument.resource.not_found", args, text, &reader).into()
 }
 
-fn data_dir(kind: &str) -> Option<PathBuf> {
-    let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft")
-        .join(kind);
-    dir.is_dir().then_some(dir)
-}
-
 fn namespaced(raw: &str) -> String {
     if raw.contains(':') {
         raw.to_owned()
@@ -93,25 +84,7 @@ fn namespaced(raw: &str) -> String {
 
 /// `(id, json)` for every file of a data-pack registry directory.
 fn registry(kind: &str) -> Vec<(String, Value)> {
-    let Some(dir) = data_dir(kind) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(String, Value)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_stem()?.to_str()?.to_owned();
-            if path.extension()? != "json" {
-                return None;
-            }
-            let json = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
-            Some((format!("minecraft:{name}"), json))
-        })
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    super::pack_startup::files(kind)
 }
 
 /// Network registry IDs of `(minecraft:overworld, minecraft:the_end)` in `minecraft:world_clock`,
@@ -127,18 +100,10 @@ pub(super) fn world_clock_ids() -> (Option<i32>, Option<i32>) {
 
 /// The default clock of a dimension (`default_clock` in the dimension type); the Nether has none.
 fn default_clock(dimension: Dimension) -> Option<&'static str> {
-    match dimension {
+    match dimension.shape() {
         Dimension::Overworld => Some(OVERWORLD),
         Dimension::End => Some(THE_END),
-        Dimension::Nether => None,
-    }
-}
-
-fn dimension_name(dimension: Dimension) -> &'static str {
-    match dimension {
-        Dimension::Overworld => "minecraft:overworld",
-        Dimension::Nether => "minecraft:the_nether",
-        Dimension::End => "minecraft:the_end",
+        _ => None,
     }
 }
 
@@ -153,7 +118,7 @@ fn clock_of(ctx: &CommandContext<Source>) -> Result<String, CommandError> {
     }
     let dimension = ctx.source().dimension;
     default_clock(dimension).map(str::to_owned).ok_or_else(|| {
-        let name = dimension_name(dimension).to_owned();
+        let name = dimension.key().to_owned();
         error(
             "commands.time.no_default_clock",
             vec![name.clone()],

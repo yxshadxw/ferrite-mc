@@ -18,6 +18,7 @@ pub(super) enum Method {
 }
 
 /// One structure of a set with its selection weight and the biome tag it may start in.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Member {
     pub id: &'static str,
     pub weight: i32,
@@ -25,6 +26,7 @@ pub(super) struct Member {
 }
 
 /// One `random_spread` structure set.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Set {
     pub id: &'static str,
     pub spacing: i32,
@@ -510,15 +512,8 @@ pub(super) const SETS: &[Set] = &[
     },
 ];
 
-/// The set that contains the structure `id` (without namespace).
-pub(super) fn set_of(id: &str) -> Option<&'static Set> {
-    let id = id.strip_prefix("minecraft:").unwrap_or(id);
-    SETS.iter()
-        .find(|set| set.members.iter().any(|m| m.id == id))
-}
-
-fn set_named(id: &str) -> Option<&'static Set> {
-    SETS.iter().find(|set| set.id == id)
+fn set_named(sets: &'static [Set], id: &str) -> Option<&'static Set> {
+    sets.iter().find(|set| set.id == id)
 }
 
 /// `RandomSpreadStructurePlacement.getPotentialStructureChunk`.
@@ -575,8 +570,15 @@ fn passes_frequency(set: &Set, seed: u64, chunk_x: i32, chunk_z: i32) -> bool {
 }
 
 /// `StructurePlacement.isStructureChunk`: the set's placement chunk, its frequency roll and its
-/// exclusion zone. Biomes and the structure's own start conditions are checked afterwards.
-pub(super) fn is_structure_chunk(set: &Set, seed: u64, chunk_x: i32, chunk_z: i32) -> bool {
+/// exclusion zone, which is around a set among `sets`. Biomes and the structure's own start
+/// conditions are checked afterwards.
+pub(super) fn is_structure_chunk(
+    sets: &'static [Set],
+    set: &Set,
+    seed: u64,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> bool {
     if potential_chunk(set, seed, chunk_x, chunk_z) != (chunk_x, chunk_z) {
         return false;
     }
@@ -586,12 +588,12 @@ pub(super) fn is_structure_chunk(set: &Set, seed: u64, chunk_x: i32, chunk_z: i3
     let Some((other, range)) = set.exclusion else {
         return true;
     };
-    let Some(other) = set_named(other) else {
+    let Some(other) = set_named(sets, other) else {
         return true;
     };
     for test_x in chunk_x - range..=chunk_x + range {
         for test_z in chunk_z - range..=chunk_z + range {
-            if is_structure_chunk(other, seed, test_x, test_z) {
+            if is_structure_chunk(sets, other, seed, test_x, test_z) {
                 return false;
             }
         }
@@ -859,7 +861,7 @@ mod tests {
             ("woodland_mansions", 5075228658407784478),
         ];
         for (name, want) in expected {
-            let set = set_named(name).unwrap();
+            let set = set_named(SETS, name).unwrap();
             let mut folded: u64 = 0;
             for seed in [4242_i64, -99, 123_456_789_012] {
                 for gx in -3..=3 {
@@ -919,23 +921,34 @@ mod tests {
     fn every_member_belongs_to_exactly_one_set() {
         for set in SETS {
             for member in set.members {
-                assert_eq!(set_of(member.id).map(|s| s.id), Some(set.id));
+                assert_eq!(
+                    super::super::structure_tables::Tables::game()
+                        .set_of(member.id)
+                        .map(|s| s.id),
+                    Some(set.id)
+                );
             }
         }
         assert_eq!(
-            set_of("minecraft:village_snowy").map(|s| s.id),
+            super::super::structure_tables::Tables::game()
+                .set_of("minecraft:village_snowy")
+                .map(|s| s.id),
             Some("villages")
         );
-        assert!(set_of("minecraft:stronghold").is_none());
+        assert!(
+            super::super::structure_tables::Tables::game()
+                .set_of("minecraft:stronghold")
+                .is_none()
+        );
     }
 
     #[test]
     fn spacing_one_sets_start_in_every_chunk_that_passes_the_frequency_roll() {
-        let treasure = set_named("buried_treasures").unwrap();
+        let treasure = set_named(SETS, "buried_treasures").unwrap();
         let mut hits = 0;
         for x in 0..100 {
             for z in 0..100 {
-                if is_structure_chunk(treasure, 9, x, z) {
+                if is_structure_chunk(SETS, treasure, 9, x, z) {
                     hits += 1;
                 }
             }
@@ -948,18 +961,18 @@ mod tests {
 
     #[test]
     fn a_pillager_outpost_never_starts_within_ten_chunks_of_a_village() {
-        let outposts = set_named("pillager_outposts").unwrap();
-        let villages = set_named("villages").unwrap();
+        let outposts = set_named(SETS, "pillager_outposts").unwrap();
+        let villages = set_named(SETS, "villages").unwrap();
         let mut found = 0;
         for x in -150..150 {
             for z in -150..150 {
-                if !is_structure_chunk(outposts, 77, x, z) {
+                if !is_structure_chunk(SETS, outposts, 77, x, z) {
                     continue;
                 }
                 found += 1;
                 for dx in -10..=10 {
                     for dz in -10..=10 {
-                        assert!(!is_structure_chunk(villages, 77, x + dx, z + dz));
+                        assert!(!is_structure_chunk(SETS, villages, 77, x + dx, z + dz));
                     }
                 }
             }
@@ -969,7 +982,7 @@ mod tests {
 
     #[test]
     fn a_rejected_structure_is_removed_and_the_choice_repeats() {
-        let villages = set_named("villages").unwrap();
+        let villages = set_named(SETS, "villages").unwrap();
         let mut tried = Vec::new();
         let picked = pick(villages, 5, 3, 4, &mut |m| {
             tried.push(m.id);

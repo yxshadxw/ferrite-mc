@@ -311,6 +311,19 @@ impl ItemStack {
         Ok((stack, reader.pos))
     }
 
+    /// The stack as an item template (`ItemStackTemplate`: item id, count, component patch),
+    /// without the components that cannot be sent. `None` for an item without a network id.
+    pub fn encode_template(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.encode_template_into(&mut out).is_err() {
+            out.clear();
+            self.without_unsendable()
+                .encode_template_into(&mut out)
+                .ok()?;
+        }
+        Some(out)
+    }
+
     /// Appends the stack as an item template (item id, count, component patch), the form
     /// containers use for their stacks.
     fn encode_template_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -1233,6 +1246,20 @@ fn encode_component_for(id: u16, component: &Component) -> Result<Vec<u8>, WireE
                 ItemStack::from_nbt(stack)
                     .map_err(|_| WireError::NotRepresentable("charged_projectiles"))?
                     .encode_template_into(&mut out)?;
+            }
+        }
+        Component::Opaque(Tag::Compound(sides)) if id == ids::POT_DECORATIONS => {
+            for side in ["back", "left", "right", "front"] {
+                match sides.get(side) {
+                    None => out.push(0),
+                    Some(Tag::Compound(stack)) => {
+                        out.push(1);
+                        ItemStack::from_nbt(stack)
+                            .map_err(|_| WireError::NotRepresentable("pot_decorations"))?
+                            .encode_template_into(&mut out)?;
+                    }
+                    Some(_) => return Err(WireError::NotRepresentable("pot_decorations")),
+                }
             }
         }
         Component::Opaque(tag) if matches!(id, ids::ENTITY_DATA | ids::BLOCK_ENTITY_DATA) => {

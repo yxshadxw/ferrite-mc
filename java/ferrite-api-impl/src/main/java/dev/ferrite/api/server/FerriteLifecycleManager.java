@@ -115,6 +115,22 @@ public final class FerriteLifecycleManager implements LifecycleEventManager<Plug
                 config.eventHandler()));
     }
 
+    /** Takes over a handler of the plugin's bootstrapper; whether its event can ever fire. */
+    @SuppressWarnings("unchecked")
+    public boolean adopt(LifecycleEventHandlerConfiguration<?> configuration) {
+        if (!((Object) configuration instanceof Configuration config)
+                || !COMMANDS.equals(config.eventType().name())) {
+            return false;
+        }
+        registrations.add(new Registration(
+                COMMANDS,
+                config.eventPriority(),
+                config.isMonitorHandler(),
+                SEQUENCE.incrementAndGet(),
+                config.eventHandler()));
+        return true;
+    }
+
     /** Number of handlers this plugin currently has registered. */
     public int handlerCount() {
         return registrations.size();

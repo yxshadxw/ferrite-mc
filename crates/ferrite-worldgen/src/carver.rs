@@ -322,12 +322,15 @@ pub fn load_carvers(worldgen_dir: &Path, dimension: &str) -> Vec<Carver> {
     };
     names
         .iter()
-        .filter_map(|name| {
-            let text =
-                std::fs::read_to_string(worldgen_dir.join(format!("carver/{name}.json"))).ok()?;
-            Carver::parse(&serde_json::from_str(&text).ok()?)
-        })
+        .filter_map(|name| load_carver(worldgen_dir, name))
         .collect()
+}
+
+/// The carver `id`, when its file is there and of a known type.
+pub fn load_carver(worldgen_dir: &Path, id: &str) -> Option<Carver> {
+    let file = format!("carver/{}.json", crate::data_name::file_name(id));
+    let text = std::fs::read_to_string(worldgen_dir.join(file)).ok()?;
+    Carver::parse(&serde_json::from_str(&text).ok()?)
 }
 
 /// `CarvingMask`: which blocks of a chunk the carvers cut, for `y` in `min_y..=max_y`.

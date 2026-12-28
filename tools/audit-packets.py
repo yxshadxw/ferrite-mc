@@ -7,10 +7,10 @@ ROOT = Path(__file__).resolve().parent.parent
 report = json.loads((ROOT / "vanilla/26.3/generated/reports/packets.json").read_text(encoding="utf-8"))
 game = (ROOT / "crates/ferrite-net/src/game.rs").read_text(encoding="utf-8")
 
-start = game.index("pub fn decode_play(")
+start = game.index("pub fn decode_play_after_id(")
 end = game.index("\n}\n", start)
 body = game[start:end]
-handled = {int(m) for m in re.findall(r"^\s*(\d+)\s*=>", body, re.M)}
+handled = {int(m) for m in re.findall(r"^ {8}(\d+)\s*=>", body, re.M)}
 
 serverbound = report["play"]["serverbound"]
 rows = sorted(

@@ -187,6 +187,27 @@ impl RuntimeRegistryInner {
 /// Shared, cheaply cloneable (`Arc`-backed) runtime block/biome/entity registry.
 #[derive(Debug, Clone)]
 pub struct RuntimeRegistry(Arc<RuntimeRegistryInner>);
+/// The biomes in the order clients number them: as data packs left them, or the game's own by
+/// name.
+fn biome_names(base: &Path) -> Result<Vec<String>, RegistryError> {
+    if ferrite_data::registries::is_changed()
+        && let Some(biomes) = ferrite_data::registries::data_entries("worldgen/biome")
+    {
+        return Ok(biomes.iter().map(|name| (*name).to_owned()).collect());
+    }
+    let mut biomes = std::fs::read_dir(base.join("data/minecraft/worldgen/biome"))?
+        .map(|entry| {
+            let path = entry?.path();
+            let name = path
+                .file_stem()
+                .ok_or(RegistryError::Invalid("biome filename"))?;
+            Ok(format!("minecraft:{}", name.to_string_lossy()))
+        })
+        .collect::<Result<Vec<_>, RegistryError>>()?;
+    biomes.sort();
+    Ok(biomes)
+}
+
 impl RuntimeRegistry {
     pub fn load(base: impl AsRef<Path>) -> Result<Self, RegistryError> {
         #[derive(serde::Deserialize)]
@@ -208,20 +229,7 @@ impl RuntimeRegistry {
         // Validate path existence up front while deferring the ~13 MiB JSON parse and ~30k
         // BlockState allocations until the first chunk/block-state lookup.
         std::fs::metadata(&blocks_path)?;
-        let mut biomes: Vec<String> =
-            std::fs::read_dir(base.join("data/minecraft/worldgen/biome"))?
-                .map(|e| {
-                    let e = e?;
-                    Ok(format!(
-                        "minecraft:{}",
-                        e.path()
-                            .file_stem()
-                            .ok_or(RegistryError::Invalid("biome filename"))?
-                            .to_string_lossy()
-                    ))
-                })
-                .collect::<Result<_, RegistryError>>()?;
-        biomes.sort();
+        let biomes = biome_names(base)?;
         let biome_ids = biomes
             .iter()
             .enumerate()

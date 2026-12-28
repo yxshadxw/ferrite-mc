@@ -209,7 +209,8 @@ public final class FerriteRegistryAccess implements RegistryAccess {
         if (key == RegistryKey.MOB_EFFECT) {
             return buildMobEffects();
         }
-        return empty();
+        Registry<?> simple = dev.ferrite.api.registry.FerriteKeyed.build(this.data, key.key().value());
+        return simple != null ? simple : empty();
     }
 
     private Registry<org.bukkit.potion.PotionEffectType> buildMobEffects() {

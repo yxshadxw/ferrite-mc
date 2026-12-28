@@ -219,6 +219,7 @@ pub struct ServerConfig {
     /// own limit (1-16 characters) applies, plus a floor that rejects control characters, which
     /// would otherwise reach logs, chat and commands unescaped.
     pub perform_username_validation: bool,
+    pub resource_pack: Option<Arc<ferrite_protocol::packets::configuration::ResourcePackPush>>,
     pub game: Option<tokio::sync::mpsc::UnboundedSender<game::GameMessage>>,
 }
 
@@ -255,6 +256,7 @@ impl Default for ServerConfig {
             }),
             limit_loopback_connections: false,
             perform_username_validation: true,
+            resource_pack: None,
             game: None,
         }
     }
@@ -843,35 +845,53 @@ fn config_init_wire(encoder: &FrameEncoder) -> Arc<[u8]> {
     arc
 }
 
-static CONFIG_WIRE_CACHE: std::sync::OnceLock<
-    parking_lot::RwLock<std::collections::HashMap<ConfigWireKey, Arc<[u8]>>>,
-> = std::sync::OnceLock::new();
+/// The wires for one number of the tags.
+type ConfigWires = (u64, std::collections::HashMap<ConfigWireKey, Arc<[u8]>>);
+static CONFIG_WIRE_CACHE: std::sync::OnceLock<parking_lot::RwLock<ConfigWires>> =
+    std::sync::OnceLock::new();
 
-fn config_registry_wire(encoder: &FrameEncoder, vanilla: &registry::VanillaData) -> Arc<[u8]> {
+/// The registries and tags, and the number of those tags.
+fn config_registry_wire(
+    encoder: &FrameEncoder,
+    vanilla: &registry::VanillaData,
+) -> Result<(u64, Arc<[u8]>)> {
+    let (version, tags) = registry::current_tags()?;
     let key = encoder.compression_config();
     let cache = CONFIG_WIRE_CACHE
-        .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()));
-    if let Some(wire) = cache.read().get(&key).cloned() {
-        return wire;
+        .get_or_init(|| parking_lot::RwLock::new((version, std::collections::HashMap::new())));
+    let cached = {
+        let cache = cache.read();
+        (cache.0 == version)
+            .then(|| cache.1.get(&key).cloned())
+            .flatten()
+    };
+    if let Some(wire) = cached {
+        return Ok((version, wire));
     }
     let mut wire = Vec::with_capacity(256 * 1024);
     for (name, entries) in &vanilla.registries {
         let frame = RawPacket::of(&ferrite_protocol::packets::configuration::RegistryData {
             registry: name.clone(),
             entries: entries.clone(),
-            entry_data: Vec::new(),
+            entry_data: vanilla.entry_data.get(name).cloned().unwrap_or_default(),
         })
         .to_frame();
         encoder.encode(&frame, &mut wire);
     }
-    encoder.encode(&RawPacket::of(&vanilla.tags).to_frame(), &mut wire);
+    encoder.encode(&RawPacket::of(tags.as_ref()).to_frame(), &mut wire);
     encoder.encode(
         &RawPacket::of(&ferrite_protocol::packets::configuration::FinishConfiguration).to_frame(),
         &mut wire,
     );
     let arc: Arc<[u8]> = Arc::from(wire);
-    cache.write().entry(key).or_insert_with(|| Arc::clone(&arc));
-    arc
+    let mut cache = cache.write();
+    if cache.0 < version {
+        *cache = (version, std::collections::HashMap::new());
+    }
+    if cache.0 == version {
+        cache.1.insert(key, Arc::clone(&arc));
+    }
+    Ok((version, arc))
 }
 
 async fn configure(
@@ -931,7 +951,56 @@ async fn configure(
         Some(cached) => cached,
         None => tokio::task::spawn_blocking(registry::cached_vanilla).await??,
     };
-    let config_wire = config_registry_wire(&encoder, &vanilla);
+    if let Some(pack) = &config.resource_pack {
+        use ferrite_protocol::packets::configuration::{
+            ConfigurationDisconnect, ResourcePackResponse,
+        };
+        send_raw(&mut stream, &encoder, RawPacket::of(pack.as_ref())).await?;
+        let accepted = tokio::time::timeout(config.read_timeout, async {
+            loop {
+                let packet = read_config_packet(
+                    &mut stream,
+                    &mut decoder,
+                    &encoder,
+                    &mut timer,
+                    &mut read_deadline,
+                    Some(&mut profile),
+                    config.read_timeout,
+                )
+                .await?;
+                let mut body = packet.as_slice();
+                if VarInt::decode(&mut body)?.0 != ResourcePackResponse::ID {
+                    continue;
+                }
+                let response = ResourcePackResponse::decode(&mut body)?;
+                ensure!(
+                    body.is_empty() && (0..=7).contains(&response.action.0),
+                    "invalid resource pack response"
+                );
+                if response.id == pack.id
+                    && let Some(loaded) = resource_pack_complete(response.action.0)
+                {
+                    return Ok::<_, anyhow::Error>(loaded);
+                }
+            }
+        })
+        .await
+        .context("waiting for the server resource pack")??;
+        if pack.required && !accepted {
+            send_raw(
+                &mut stream,
+                &encoder,
+                RawPacket::of(&ConfigurationDisconnect {
+                    reason: ferrite_protocol::types::PlainText(
+                        "This server requires its resource pack.".into(),
+                    ),
+                }),
+            )
+            .await?;
+            bail!("client did not load the required resource pack");
+        }
+    }
+    let (tags_version, config_wire) = config_registry_wire(&encoder, &vanilla)?;
     stream.write_all(&config_wire).await?;
     loop {
         let packet = read_config_packet(
@@ -954,8 +1023,33 @@ async fn configure(
             "enforce-secure-profile is ignored in offline mode: unsigned chat is accepted"
         );
     }
-    play(stream, decoder, encoder, config, profile, vanilla).await
+    play(
+        stream,
+        decoder,
+        encoder,
+        config,
+        profile,
+        vanilla,
+        tags_version,
+    )
+    .await
 }
+fn resource_pack_complete(action: i32) -> Option<bool> {
+    match action {
+        0 => Some(true),
+        1 | 2 | 5..=7 => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn resource_pack_progress_is_not_completion() {
+    assert_eq!(resource_pack_complete(3), None);
+    assert_eq!(resource_pack_complete(4), None);
+    assert_eq!(resource_pack_complete(0), Some(true));
+    assert_eq!(resource_pack_complete(1), Some(false));
+}
+
 async fn read_config_packet(
     stream: &mut Wire,
     decoder: &mut FrameDecoder,
@@ -1052,6 +1146,7 @@ async fn play(
     config: ServerConfig,
     profile: Profile,
     vanilla: Arc<registry::VanillaData>,
+    tags_version: u64,
 ) -> Result<()> {
     use game::GameMessage;
     tracing::info!(name = %profile.name, address = ?profile.address, "entering play");
@@ -1074,6 +1169,7 @@ async fn play(
     let status = config.status.clone();
     let status_name = profile.name.clone();
     let (outbound, queue) = game::OutboundSender::channel(config.send_queue_bytes);
+    outbound.set_tags_version(tags_version);
     game.send(GameMessage::Joined {
         session,
         uuid,
@@ -2622,7 +2718,10 @@ mod registry_tests {
         );
     }
 }
-mod registry;
+pub mod registry;
+#[cfg(test)]
+#[path = "tests/resource_pack.rs"]
+mod resource_pack_test;
 #[cfg(test)]
 mod configuration_test {
     use super::*;

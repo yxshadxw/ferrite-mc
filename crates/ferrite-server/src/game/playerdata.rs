@@ -79,6 +79,8 @@ impl Vitals {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
+    #[serde(skip)]
+    pub(super) stats: super::statistics::Counters,
     /// Health, hunger and experience; absent in older saves, which keep the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vitals: Option<Vitals>,
@@ -199,6 +201,7 @@ impl Saved {
             })
             .collect();
         Self {
+            stats: Default::default(),
             pos,
             yaw,
             pitch,
@@ -375,8 +378,11 @@ pub fn load_from(dir: &Path, uuid: &Uuid) -> Option<Saved> {
         return Some(Saved::clone(saved));
     }
     let bytes = std::fs::read(path_in(dir, uuid)).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(saved) => Some(saved),
+    match serde_json::from_slice::<Saved>(&bytes) {
+        Ok(mut saved) => {
+            saved.stats = super::statistics::Counters::load(&path_in(dir, uuid));
+            Some(saved)
+        }
         Err(error) => {
             tracing::warn!(%uuid, %error, "ignoring unreadable player data");
             None
@@ -479,7 +485,8 @@ fn write_file(target: &Path, saved: &Saved) -> std::io::Result<()> {
         &temp,
         serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?,
     )?;
-    std::fs::rename(temp, target)
+    std::fs::rename(temp, target)?;
+    saved.stats.write(target)
 }
 
 #[cfg(test)]

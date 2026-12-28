@@ -52,7 +52,7 @@ import org.bukkit.scoreboard.ScoreboardManager;
  * <p>Every other Server method inherits {@link UnsupportedServerBase} and fails with an
  * {@code UnsupportedOperationException} naming the method and plugin.
  */
-public final class FerriteServer extends UnsupportedServerBase {
+public class FerriteServer extends UnsupportedServerBase {
 
     private final FerriteRuntime runtime;
     private final Map<NamespacedKey, KeyedBossBar> keyedBossBars = new LinkedHashMap<>();
@@ -1544,18 +1544,7 @@ public final class FerriteServer extends UnsupportedServerBase {
             throws IllegalArgumentException {
         Objects.requireNonNull(sender, "sender");
         Objects.requireNonNull(selector, "selector");
-        String s = selector.trim();
-        if (s.equals("@a") || s.equals("@e")) {
-            return new ArrayList<>(getOnlinePlayers());
-        }
-        if (s.equals("@s") && sender instanceof org.bukkit.entity.Entity e) {
-            return List.of(e);
-        }
-        if ((s.equals("@p") || s.equals("@r")) && !getOnlinePlayers().isEmpty()) {
-            return List.of(getOnlinePlayers().iterator().next());
-        }
-        org.bukkit.entity.Player byName = getPlayerExact(s);
-        return byName != null ? List.of(byName) : List.of();
+        return FerriteSelector.parse(selector).entities(sender);
     }
 
     @Override
@@ -1563,10 +1552,12 @@ public final class FerriteServer extends UnsupportedServerBase {
         return noopProxy(org.bukkit.structure.StructureManager.class);
     }
 
+    private final org.bukkit.UnsafeValues unsafe = new FerriteUnsafe(5023, 777);
+
     @Override
     @SuppressWarnings("deprecation")
     public org.bukkit.UnsafeValues getUnsafe() {
-        return noopProxy(org.bukkit.UnsafeValues.class);
+        return unsafe;
     }
 
     @Override

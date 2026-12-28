@@ -3656,7 +3656,8 @@ pub(super) async fn set_mode(bot: &mut Bot, mode: &str, id: u8) {
 async fn survival_inventory_clicks_drops_and_hotbar_swaps() {
     use ferrite_inventory::ClickInput::*;
     use ferrite_protocol::packets::play::{
-        AddEntity, CreativeSlot, ItemStack, PlayerAction, SetHeldItem,
+        AddEntity, AwardStats, CreativeSlot, ItemStack, PlayerAction, ServerboundClientCommand,
+        SetHeldItem, StatEntry,
     };
     let (world, addr, server) = op_world(None, 1, &["Sorter"]).await;
     let mut bot = join_with_inventory(addr, "Sorter").await;
@@ -3716,6 +3717,15 @@ async fn survival_inventory_clicks_drops_and_hotbar_swaps() {
     }
     let slots = inventory_of(&mut bot).await;
     assert_eq!(slots[36], empty);
+    bot.send(&ServerboundClientCommand { action: VarInt(1) })
+        .await;
+    let reply = bot.until(AwardStats::ID).await;
+    let stats = AwardStats::decode(&mut reply.as_slice()).unwrap();
+    assert!(stats.0.contains(&StatEntry {
+        category: 5,
+        id: ferrite_data::registries::id("minecraft:item", "minecraft:stone").unwrap(),
+        value: 20,
+    }));
     // Q over a slot of the inventory screen drops one item.
     let slots = click(&mut bot, 10, 0, Throw).await;
     assert_eq!(slots[10], plain("stone", 19));

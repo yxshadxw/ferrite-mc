@@ -1,8 +1,8 @@
 //! Block and item tags (`data/minecraft/tags/{block,item}/*.json`) for block and item
 //! predicates (`#minecraft:logs`).
 //!
-//! Tags are read from the extracted vanilla data once and cached. Data-pack block tags are not
-//! consulted (see `docs/COMMANDS-STATUS.md`).
+//! Tags are read from the extracted vanilla data once and cached. When data packs change tags,
+//! the merged set of [`ferrite_data::tags::live`] answers instead.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -91,6 +91,9 @@ pub fn members(tag: &str) -> Option<Members> {
 pub fn members_of(kind: &'static str, tag: &str) -> Option<Members> {
     let name = tag.trim_start_matches('#');
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    if let Some(live) = ferrite_data::tags::live() {
+        return live.members(kind, name).cloned();
+    }
     let cached = cache()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -114,6 +117,9 @@ pub fn members_of(kind: &'static str, tag: &str) -> Option<Members> {
 pub(super) fn has_tag(registry: &str, id: &str) -> bool {
     let kind = registry.strip_prefix("minecraft:").unwrap_or(registry);
     let name = id.strip_prefix("minecraft:").unwrap_or(id);
+    if let Some(live) = ferrite_data::tags::live() {
+        return live.members(kind, name).is_some();
+    }
     tag_file(kind, name).is_some()
 }
 

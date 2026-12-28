@@ -31,6 +31,32 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+// What a Paper server has on its classpath besides the API, and plugins use without bringing it.
+val serverLibraries: Configuration by configurations.creating
+dependencies {
+    serverLibraries("io.papermc.paper:paper-api:26.3.build.227-stable")
+    serverLibraries("com.googlecode.json-simple:json-simple:1.1.1") {
+        isTransitive = false
+    }
+    serverLibraries("commons-lang:commons-lang:2.6")
+    serverLibraries("commons-io:commons-io:2.20.0")
+    serverLibraries("org.spongepowered:configurate-yaml:4.2.0")
+    serverLibraries("org.apache.logging.log4j:log4j-core:2.26.0")
+    serverLibraries("org.xerial:sqlite-jdbc:3.49.1.0")
+    serverLibraries("com.mysql:mysql-connector-j:9.2.0")
+    serverLibraries("net.sf.jopt-simple:jopt-simple:5.0.4")
+    serverLibraries("io.netty:netty-handler:4.2.16.Final")
+    serverLibraries("io.netty:netty-codec-http:4.2.16.Final")
+    serverLibraries("io.netty:netty-codec-haproxy:4.2.16.Final")
+    serverLibraries("io.netty:netty-transport-classes-epoll:4.2.16.Final")
+}
+
+// `runtime-classpath` of `ferrite.toml` takes this directory with `/*` after it.
+val copyServerLibraries by tasks.registering(Sync::class) {
+    from(serverLibraries)
+    into(layout.buildDirectory.dir("server-libraries"))
+}
+
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(25)

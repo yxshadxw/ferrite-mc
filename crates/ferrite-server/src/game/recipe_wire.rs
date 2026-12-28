@@ -124,25 +124,20 @@ fn item_display(item: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `SlotDisplay.ItemStackSlotDisplay`: an `ItemStackTemplate` (item, count, component patch),
-/// which is the stack's network form with the count and item id swapped.
+/// `SlotDisplay.ItemStackSlotDisplay`: an `ItemStackTemplate`.
 fn stack_display(stack: &ItemStack) -> Option<Vec<u8>> {
-    let network = stack.encode_network().ok()?;
-    let mut rest = &network[..];
-    let count = VarInt::decode(&mut rest).ok()?;
-    let item = VarInt::decode(&mut rest).ok()?;
     let mut out = Vec::new();
     varint(&mut out, SLOT_ITEM_STACK);
-    varint(&mut out, item.0);
-    varint(&mut out, count.0);
-    out.extend_from_slice(rest);
+    out.extend(stack.encode_template()?);
     Some(out)
 }
 
 fn category(recipe: &Recipe) -> i32 {
     let kind = recipe.category.as_deref();
     match &recipe.kind {
-        RecipeKind::CraftingShaped(_) | RecipeKind::CraftingShapeless(_) => match kind {
+        RecipeKind::CraftingShaped(_)
+        | RecipeKind::CraftingShapeless(_)
+        | RecipeKind::CraftingTransmute(_) => match kind {
             Some("building") => CATEGORY_CRAFTING_BUILDING,
             Some("redstone") => CATEGORY_CRAFTING_REDSTONE,
             Some("equipment") => CATEGORY_CRAFTING_EQUIPMENT,
@@ -168,7 +163,7 @@ fn category(recipe: &Recipe) -> i32 {
 
 /// Encodes a recipe as a recipe book entry. `result` is the stack the recipe makes (a smithing
 /// trim has no fixed result and its preview comes from the pattern). `None` for kinds the client's
-/// book has no plain display for (transmute, special recipes) or when an item has no registry id.
+/// book has no plain display for (special recipes) or when an item has no registry id.
 pub fn encode_entry(
     recipe: &Recipe,
     tags: &ItemTags,
@@ -183,6 +178,17 @@ pub fn encode_entry(
             varint(&mut display, DISPLAY_SHAPELESS);
             varint(&mut display, shapeless.ingredients.len() as i32);
             for ingredient in &shapeless.ingredients {
+                display.extend(ingredient_display(ingredient, tags)?);
+                requirements.push(ingredient);
+            }
+            display.extend(stack_display(result)?);
+            display.extend(item_display("crafting_table")?);
+        }
+        // One that takes several materials at once has a display for each number of them.
+        RecipeKind::CraftingTransmute(transmute) if transmute.material_count.is_none() => {
+            varint(&mut display, DISPLAY_SHAPELESS);
+            varint(&mut display, 2);
+            for ingredient in [&transmute.input, &transmute.material] {
                 display.extend(ingredient_display(ingredient, tags)?);
                 requirements.push(ingredient);
             }
@@ -307,7 +313,6 @@ pub fn encode_entry(
 /// packet; its brewing sets and the order of its property sets are kept.
 ///
 /// `visible` says which recipes of `book` are included; `added` are extra recipes.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn update_body(
     base: &[u8],
     book: &RecipeBook,
@@ -434,17 +439,6 @@ mod tests {
             .copy_with_count(i32::try_from(result.count).unwrap())
     }
 
-    /// The group id the extractor wrote after the display, so the comparison can feed it back.
-    fn group_of(entry: &recipe_packets::Display) -> Option<i32> {
-        let mut rest = &entry.wire[..];
-        VarInt::decode(&mut rest).ok()?;
-        let mut rest = &rest[entry.display.len()..];
-        match VarInt::decode(&mut rest).ok()?.0 {
-            0 => None,
-            group => Some(group - 1),
-        }
-    }
-
     #[test]
     fn every_vanilla_recipe_of_a_supported_kind_encodes_to_the_bytes_the_server_wrote() {
         let Some((book, json)) = data() else {
@@ -475,13 +469,16 @@ mod tests {
                 RecipeKind::Cooking(_) => "cooking",
                 RecipeKind::Stonecutting(_) => "stonecutting",
                 RecipeKind::SmithingTransform(_) => "smithing",
+                RecipeKind::CraftingTransmute(transmute) if transmute.material_count.is_none() => {
+                    "transmute"
+                }
                 _ => continue,
             };
             let encoded = encode_entry(
                 recipe,
                 book.tags(),
                 entry.index,
-                group_of(entry),
+                entry.group(),
                 &stack_of(recipe),
             )
             .unwrap_or_else(|| panic!("{} did not encode", recipe.id));
@@ -511,7 +508,14 @@ mod tests {
             "{skipped} recipes skipped"
         );
         // Every supported kind was really compared.
-        for kind in ["shaped", "shapeless", "cooking", "stonecutting", "smithing"] {
+        for kind in [
+            "shaped",
+            "shapeless",
+            "transmute",
+            "cooking",
+            "stonecutting",
+            "smithing",
+        ] {
             assert!(
                 checked.get(kind).copied().unwrap_or(0) > 0,
                 "no {kind} recipe was compared"

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod log_i18n;
+mod resource_pack;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -480,6 +481,7 @@ heap-mb = 512
 api-version = "26.3"
 host-jar = "java/ferrite-host/build/libs/ferrite-host.jar"
 # The host jar is always first; these Paper/Bukkit/Folia/NMS runtime jars follow in this order.
+# "some/directory/*" stands for every jar in it.
 runtime-classpath = []
 # A dev.ferrite.host.HostApi implementation on host-jar/runtime-classpath; empty = NoopHostApi.
 api-impl-class = ""
@@ -1280,6 +1282,14 @@ async fn run_server(
             std::path::PathBuf::from(format!("{}.fworld", base.display()))
         }
     });
+    // Everything from here on reads the data with the world's data packs in it.
+    let sidecar = fworld_path.as_ref().and_then(|path| {
+        let name = format!("{}-data", path.file_stem()?.to_str()?);
+        Some(path.with_file_name(name))
+    });
+    let pack_world = startup_dirs.world.as_deref().or(sidecar.as_deref());
+    let vanilla_data = game::pack_startup::apply(pack_world, &vanilla_data)
+        .context("reading the data packs of the world")?;
     let has_saved_spawn = startup_dirs
         .world
         .as_ref()
@@ -1420,6 +1430,7 @@ async fn run_server(
         moved_wrongly_threshold,
         spawn_protection,
         simulation_distance,
+        resource_pack,
     ) = match ferrite_config::FerriteConfig::load(&startup_dirs.config) {
         Ok(config) => {
             let unsupported = &config.paper_global().unsupported_settings;
@@ -1434,6 +1445,7 @@ async fn run_server(
                 config.spigot().settings.moved_wrongly_threshold,
                 config.server_properties().spawn_protection,
                 config.server_properties().simulation_distance,
+                resource_pack::from_properties(config.server_properties())?,
             )
         }
         Err(error) => {
@@ -1445,6 +1457,7 @@ async fn run_server(
                 game::movement::DEFAULT_MOVED_WRONGLY_THRESHOLD,
                 16,
                 10,
+                None,
             )
         }
     };
@@ -1628,6 +1641,7 @@ async fn run_server(
             read_timeout: ferrite_net::DEFAULT_READ_TIMEOUT,
             rate_limits,
             perform_username_validation,
+            resource_pack: resource_pack.map(std::sync::Arc::new),
             game: Some(world.sender.clone()),
             ..Default::default()
         },

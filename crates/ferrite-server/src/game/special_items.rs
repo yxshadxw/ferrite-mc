@@ -19,7 +19,7 @@ pub fn handle_sponge(
     block_name: &str,
     dimension: Dimension,
 ) -> Vec<([i32; 3], u16)> {
-    if block_name == "minecraft:wet_sponge" && dimension == Dimension::Nether {
+    if block_name == "minecraft:wet_sponge" && dimension.shape() == Dimension::Nether {
         if let Some(dry) = ferrite_data::blocks::default_state("sponge")
             && source
                 .set_block(pos[0], pos[1], pos[2], u32::from(dry))
@@ -885,7 +885,7 @@ pub fn interact_respawn_anchor(
     if charges == 0 {
         return None;
     }
-    if dimension == Dimension::Nether {
+    if dimension.shape() == Dimension::Nether {
         Some(RespawnAnchorOutcome::SetRespawn)
     } else {
         let air = ferrite_data::blocks::default_state("air")?;

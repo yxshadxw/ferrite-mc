@@ -755,7 +755,7 @@ fn empty_bucket(shot: &Shot<'_>, fluid: &str, state: u16) -> Option<Action> {
     if !props.is_air && !super::blocks::washes_away(state) && !fills {
         return None;
     }
-    if fluid == "water" && shot.source.dimension() == super::Dimension::Nether {
+    if fluid == "water" && shot.source.dimension().shape() == super::Dimension::Nether {
         return Some(Action::Evaporate { at });
     }
     if fills {

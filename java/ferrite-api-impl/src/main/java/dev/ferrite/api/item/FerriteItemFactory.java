@@ -32,7 +32,7 @@ public final class FerriteItemFactory implements ItemFactory {
         if (material == null) {
             throw new IllegalArgumentException("Material cannot be null");
         }
-        return material == Material.AIR ? null : new FerriteItemMeta();
+        return material == Material.AIR ? null : FerriteTypedMetas.create(material);
     }
 
     @Override
@@ -77,9 +77,11 @@ public final class FerriteItemFactory implements ItemFactory {
             return null;
         }
         if (meta == null) {
-            return new FerriteItemMeta();
+            return FerriteTypedMetas.create(material);
         }
-        return meta.clone();
+        return meta instanceof FerriteItemMeta ferrite
+                ? FerriteTypedMetas.fit(ferrite, material)
+                : meta.clone();
     }
 
     @Override

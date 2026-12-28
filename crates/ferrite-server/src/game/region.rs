@@ -1154,6 +1154,12 @@ fn turtle_egg_break_particles(
     broadcast_tracked_chunk(&tracking.lock().unwrap(), world, chunk, &update);
 }
 pub enum Signal {
+    BlockTagQueryComplete {
+        world: super::WorldId,
+        player: Uuid,
+        session: u64,
+        reply: Outbound,
+    },
     /// A `/clone` between dimensions whose source half has run (see `CrossClone`).
     CrossClone(Box<super::commands_world::CrossClone>),
     /// The `move` half of a cross-dimension clone, after the destination was written.
@@ -1990,6 +1996,7 @@ pub struct Player {
     pub flying: bool,
     /// Ticks since the last swing, vanilla `attackStrengthTicker`.
     pub attack_ticks: i32,
+    pub(super) stats: super::statistics::Counters,
     /// Whether a shield is raised (vanilla `LivingEntity.isBlocking`).
     pub blocking: bool,
     /// Ticks the shield stays disabled after an axe hit.
@@ -3824,6 +3831,13 @@ impl Player {
         if !self.change_block(location, Some(state), 0) {
             return false;
         }
+        if self.gamemode != 1
+            && let Ok(state) = u16::try_from(state)
+            && super::drops::harvests(state, self.inventory.selected_item())
+            && let Some((name, _)) = ferrite_data::blocks::state(state)
+        {
+            self.stats.mined(name);
+        }
         let pos = ferrite_protocol::types::BlockPos::unpack(location);
         // Broadcast vanilla `LevelEvent.PARTICLES_DESTROY_BLOCK` (2001) to other viewers tracking
         // the chunk so nearby players see block-break particles and hear the break sound.
@@ -5140,7 +5154,7 @@ impl Player {
             .of(self.dimension)
             .initialize();
         send(self, &border);
-        if self.dimension != super::dimension::Dimension::Overworld {
+        if !self.dimension.has_weather() {
             return;
         }
         let events = self
@@ -5221,6 +5235,9 @@ impl Player {
         );
         self.sync_containers();
         if broke {
+            if let Some(name) = item_name.as_deref() {
+                self.stats.broken(name);
+            }
             // `LivingEntity.onEquippedItemBroken`: the client plays the sound and the shards.
             let status = match slot {
                 ferrite_inventory::OFFHAND => 48,
@@ -7042,6 +7059,7 @@ impl Player {
                 match self.dimension {
                     super::Dimension::Overworld => Some(super::Dimension::End),
                     super::Dimension::End => Some(super::Dimension::Overworld),
+                    super::Dimension::Custom(_) => Some(super::Dimension::End),
                     super::Dimension::Nether => None,
                 }
             } else if super::portal::is_end_gateway(state)
@@ -7115,8 +7133,11 @@ impl Player {
             });
             let target = respawn.map_or(target, |(dimension, _)| dimension);
             let scaled = match (self.dimension, target) {
-                (super::Dimension::Overworld, super::Dimension::End) => super::portal::END_ARRIVAL,
-                (super::Dimension::End, super::Dimension::Overworld | super::Dimension::Nether) => {
+                (super::Dimension::End, super::Dimension::End) => {
+                    let [x, z] = super::portal::gateway_exit(self.pos[0], self.pos[2]);
+                    [x, 0.0, z]
+                }
+                (super::Dimension::End, _) => {
                     // Leaving the end lands on the bed or anchor, else at the world spawn.
                     let spawn = respawn.map_or_else(
                         || self.dimensions.spawn(super::Dimension::Overworld),
@@ -7128,10 +7149,7 @@ impl Player {
                         f64::from(spawn[2]) + 0.5,
                     ]
                 }
-                (super::Dimension::End, super::Dimension::End) => {
-                    let [x, z] = super::portal::gateway_exit(self.pos[0], self.pos[2]);
-                    [x, 0.0, z]
-                }
+                (_, super::Dimension::End) => super::portal::END_ARRIVAL,
                 _ => super::portal::scale(self.dimension, target, self.pos),
             };
             self.portal_pending = Some((target, scaled));
@@ -7170,22 +7188,20 @@ impl Player {
             .and_then(|source| super::portal::rectangle(source.as_ref(), feet));
         let mut yaw = self.yaw;
         let destination = match (self.dimension, target) {
-            (super::Dimension::Overworld, super::Dimension::End) => {
-                // The platform spans two chunks; both must be loaded before it is built.
-                for (x, z) in super::portal::END_PLATFORM_CHUNKS {
-                    target_source.prefetch(x, z, self.biome);
-                }
-                super::portal::create_end_platform(target_source.as_ref())
-            }
-            (super::Dimension::End, super::Dimension::Overworld | super::Dimension::Nether) => {
-                Some(scaled)
-            }
             (super::Dimension::End, super::Dimension::End) => {
                 super::end_fight::gateway_destination(
                     &target_source,
                     [scaled[0], scaled[2]],
                     self.biome,
                 )
+            }
+            (super::Dimension::End, _) => Some(scaled),
+            (_, super::Dimension::End) => {
+                // The platform spans two chunks; both must be loaded before it is built.
+                for (x, z) in super::portal::END_PLATFORM_CHUNKS {
+                    target_source.prefetch(x, z, self.biome);
+                }
+                super::portal::create_end_platform(target_source.as_ref())
             }
             _ => {
                 // 16 blocks around the exit in the nether, 128 in the overworld.
@@ -7679,6 +7695,8 @@ impl Player {
         }
         self.sync_breaking();
         self.settle_attack_strength();
+        self.stats
+            .tick(!self.survival.dead, self.sneaking, self.sleeping.is_some());
         self.attack_ticks = self.attack_ticks.saturating_add(1).min(40);
         self.shield_disabled = self.shield_disabled.saturating_sub(1);
         if self.using_bow && !self.survival.dead {
@@ -9049,6 +9067,9 @@ impl Player {
                     self.set_ground(p.flags & 1 != 0);
                 }
                 ServerboundPlay::UseItem(p) => self.use_item(&p),
+                ServerboundPlay::ClientCommand(p) if p.action.0 == 1 => {
+                    send(self, &self.stats.packet());
+                }
                 // `ServerboundClientCommandPacket.Action.PERFORM_RESPAWN`.
                 ServerboundPlay::ClientCommand(p) if p.action.0 == 0 && self.survival.dead => {
                     self.respawn_requested = true;
@@ -10693,7 +10714,7 @@ impl Region {
         if ice(pos).is_none() {
             return;
         }
-        let light = if ctx.dimension == super::Dimension::End {
+        let light = if ctx.dimension.shape() == super::Dimension::End {
             source
                 .sky_and_block(pos[0], pos[1], pos[2])
                 .map(|(_, block)| block)
@@ -10731,7 +10752,7 @@ impl Region {
                 if ice(at).is_none() || !owned(world, at) {
                     continue;
                 }
-                let left = if ctx.dimension == super::Dimension::Nether {
+                let left = if ctx.dimension.shape() == super::Dimension::Nether {
                     0
                 } else {
                     ferrite_data::blocks::default_state("water").map_or(0, u32::from)
@@ -11920,7 +11941,7 @@ impl Region {
         }
         drop(trader_scope);
         let ai_scope = timings.as_ref().map(|t| t.scope("mobs/ai"));
-        let piglin_safe = ctx.dimension == super::Dimension::Nether;
+        let piglin_safe = ctx.dimension.shape() == super::Dimension::Nether;
         for &key in &conversions {
             if let Some(mob_state) = mob::state(&self.entities, key) {
                 if mob_state.kind == MobKind::SnowGolem
@@ -12748,8 +12769,7 @@ impl Region {
         let (thundering, seed) = {
             let state = ctx.state.lock().unwrap_or_else(|error| error.into_inner());
             (
-                ctx.dimension == super::Dimension::Overworld
-                    && state.weather == super::commands::Weather::Thunder,
+                ctx.dimension.has_weather() && state.weather == super::commands::Weather::Thunder,
                 state.seed,
             )
         };
@@ -13933,8 +13953,8 @@ impl Region {
             .map(|s| (s.clock_time.rem_euclid(24_000), s.difficulty))
             .unwrap_or((0, 0));
         // `minecraft:gameplay/creaking_active` of the day timeline.
-        let active =
-            ctx.dimension == super::Dimension::Overworld && (12_600..23_401).contains(&time);
+        let active = ctx.dimension.shape() == super::Dimension::Overworld
+            && (12_600..23_401).contains(&time);
         let hearts = self.filter_block_ticking(&self.block_entity_cache.creaking_hearts);
         for pos in hearts {
             let Some(cur_state) = source
@@ -14020,7 +14040,7 @@ impl Region {
     /// `ServerLevel.tick` and `SleepStatus`: tells everyone how many sleep, and skips the night
     /// once enough players have slept for 100 ticks.
     fn tick_sleep(&mut self, ctx: &TickContext, rules: &SurvivalRules) {
-        if ctx.dimension != super::Dimension::Overworld || self.players.is_empty() {
+        if ctx.dimension.shape() != super::Dimension::Overworld || self.players.is_empty() {
             return;
         }
         let (advance_time, advance_weather) = ctx
@@ -16650,11 +16670,7 @@ impl Region {
         p.survival.riding_lava += moved;
         if p.survival.riding_lava >= 50.0 {
             p.survival.riding_lava = 0.0;
-            let dimension = match p.dimension {
-                super::Dimension::Overworld => "minecraft:overworld",
-                super::Dimension::Nether => "minecraft:the_nether",
-                super::Dimension::End => "minecraft:the_end",
-            };
+            let dimension = p.dimension.key();
             super::recipe_unlock::push_plain(
                 p.uuid,
                 super::recipe_unlock::PlainEvent {
@@ -21133,7 +21149,7 @@ impl Region {
     fn strike_channeled(&mut self, ctx: &TickContext) {
         let hits: Vec<_> =
             std::mem::take(&mut *arrow::CHANNELED.lock().unwrap_or_else(|e| e.into_inner()));
-        let thunder = ctx.dimension == super::Dimension::Overworld
+        let thunder = ctx.dimension.has_weather()
             && ctx
                 .state
                 .lock()
@@ -21186,7 +21202,7 @@ impl Region {
     /// periodically strikes a surface block near a player, redirecting to any
     /// `minecraft:lightning_rod` within 16 blocks.
     fn tick_weather_lightning(&mut self, ctx: &TickContext) {
-        if ctx.dimension != super::Dimension::Overworld || self.players.is_empty() {
+        if !ctx.dimension.has_weather() || self.players.is_empty() {
             return;
         }
         let thunder = ctx
@@ -22453,6 +22469,9 @@ impl Region {
             }
             // An item an allay threw at the player completes the allay delivery advancement.
             for pickup in picked {
+                if let Some(name) = ferrite_item::item_name(pickup.item) {
+                    p.stats.picked_up(name, pickup.count);
+                }
                 if pickup.thrower_kind.is_some_and(|kind| {
                     ferrite_data::entity_props::get(kind).key == "minecraft:allay"
                 }) {
@@ -27416,6 +27435,7 @@ impl Region {
         self.release_shoulders(p);
         p.stop_spin();
         p.survival.death_processed = true;
+        p.stats.death();
         p.last_death = Some((
             p.dimension.key().to_owned(),
             [
@@ -28168,8 +28188,7 @@ impl Region {
         let (is_raining, entities_run, day_time, peaceful, game_time, difficulty) = {
             let state = lock_game_state(&ctx.state, ctx.profiler.as_deref());
             (
-                ctx.dimension == super::Dimension::Overworld
-                    && state.weather != super::commands::Weather::Clear,
+                ctx.dimension.has_weather() && state.weather != super::commands::Weather::Clear,
                 state.more.tick.simulating(),
                 state.clock_time,
                 state.difficulty == 0,
@@ -30529,7 +30548,7 @@ impl SpawnEnv for RegionSpawnEnv<'_> {
 
     /// `DimensionType.monsterSpawnLightTest` and `monsterSpawnBlockLightLimit`.
     fn monster_light_test(&self) -> (i32, i32, i32) {
-        match self.dimension {
+        match self.dimension.shape() {
             super::Dimension::Overworld => (0, 7, 0),
             super::Dimension::Nether => (7, 7, 15),
             _ => (15, 15, 0),
@@ -30649,7 +30668,7 @@ fn sky_light_level(
     rain_level: f32,
     thunder_level: f32,
 ) -> f32 {
-    let mut level = match dimension {
+    let mut level = match dimension.shape() {
         super::Dimension::Nether => 4.0_f32,
         super::Dimension::Overworld => {
             let period = 24_000;
@@ -30674,11 +30693,11 @@ fn sky_light_level(
         _ => 15.0,
     };
     let rain_only = rain_level - thunder_level;
-    if dimension == super::Dimension::Overworld && rain_only > 0.0 {
+    if dimension.shape() == super::Dimension::Overworld && rain_only > 0.0 {
         let blended = lerp_f32(0.3125, level, 4.0);
         level = lerp_f32(rain_only, level, blended);
     }
-    if dimension == super::Dimension::Overworld && thunder_level > 0.0 {
+    if dimension.shape() == super::Dimension::Overworld && thunder_level > 0.0 {
         let blended = lerp_f32(0.527_343_75, level, 4.0);
         level = lerp_f32(thunder_level, level, blended);
     }
@@ -30688,7 +30707,7 @@ fn sky_light_level(
 /// `minecraft:visual/sun_angle` in degrees (the `day` timeline): a turn from noon to noon, eased
 /// by the curve `cubic_bezier(0.362, 0.241, 0.638, 0.759)`.
 fn sun_angle(dimension: super::Dimension, clock_time: i64) -> f32 {
-    if dimension != super::Dimension::Overworld {
+    if dimension.shape() != super::Dimension::Overworld {
         return 0.0;
     }
     let along = (clock_time - 6_000).rem_euclid(24_000) as f32 / 24_000.0;
@@ -30730,7 +30749,7 @@ fn surface_slime_chance(clock_time: i64) -> f32 {
 /// Vanilla `Level.isBrightOutside`: true during overworld daytime (`[0..12542)` or `[23460..24000)`).
 fn is_bright_outside(dimension: super::Dimension, day_time: i64) -> bool {
     let time_of_day = day_time.rem_euclid(24_000);
-    dimension == super::Dimension::Overworld && !(12_542..23_460).contains(&time_of_day)
+    dimension.shape() == super::Dimension::Overworld && !(12_542..23_460).contains(&time_of_day)
 }
 
 /// The English display name of an entity type (`entity.minecraft.zombie` -> `Zombie`).
@@ -32940,6 +32959,7 @@ mod tests {
             boat_paddle: None,
             flying: false,
             attack_ticks: 0,
+            stats: Default::default(),
             blocking: false,
             shield_disabled: 0,
             bow_charge: 0,
@@ -35426,6 +35446,16 @@ mod tests {
             "the same accepted snapshot must not be counted twice after a hand-off"
         );
 
+        assert_eq!(
+            old.keys().len(),
+            1,
+            "a stale replay adds no orb to the old owner"
+        );
+        assert_eq!(
+            new.keys().len(),
+            2,
+            "the new owner has the trader and one orb"
+        );
         let villager = new.data(new_key).unwrap().villager.as_ref().unwrap();
         assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(villager.offers[0].is_out_of_stock());
@@ -38454,6 +38484,7 @@ mod tests {
             boat_paddle: None,
             flying: false,
             attack_ticks: 0,
+            stats: Default::default(),
             blocking: false,
             shield_disabled: 0,
             bow_charge: 0,

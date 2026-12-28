@@ -128,6 +128,9 @@ pub enum Error {
     /// Loot tables reference each other in a cycle.
     #[error("cyclic loot table reference: {0}")]
     Cycle(String),
+    /// A loot table file that is not an object.
+    #[error("loot table {0} is not a JSON object")]
+    Malformed(String),
 }
 
 impl Error {

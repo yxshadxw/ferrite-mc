@@ -1,6 +1,9 @@
 //! Bot-session tests for the block interactions: they drive a real connection through
 //! login/configuration and assert the `block_update` packets a tracking client receives.
 
+#[path = "tag_query_tests.rs"]
+mod tag_query_tests;
+
 use super::World;
 use super::anvil::AnvilChunkSource;
 use super::integration::Bot;
@@ -588,10 +591,20 @@ async fn powder_snow_bucket_creative_keeps_bucket_and_respects_blocked_target() 
     assert_eq!(wait_block(&mut bot, (2, 64, 0)).await, powder_snow);
     assert_eq!(source.block(1, 64, 0), Some(block("stone", &[])));
 
-    bot.raw(7, "clear @s powder_snow_bucket 0").await;
-    bot.chat_containing("Found 1 matching item").await;
-    bot.raw(7, "clear @s bucket 0").await;
-    bot.chat_containing("No items were found").await;
+    let slots = super::integration::inventory_of(&mut bot).await;
+    assert_eq!(
+        slots[36],
+        ItemStack {
+            count: 1,
+            item_id: powder_bucket,
+        }
+    );
+    let empty_bucket = item_id("minecraft:bucket");
+    assert!(
+        !slots
+            .iter()
+            .any(|stack| stack.count > 0 && stack.item_id == empty_bucket)
+    );
 
     drop(bot);
     world.shutdown().await.unwrap();

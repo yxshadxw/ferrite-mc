@@ -82,24 +82,10 @@ impl TypeProps {
 fn types() -> &'static BTreeMap<String, TypeProps> {
     static TYPES: OnceLock<BTreeMap<String, TypeProps>> = OnceLock::new();
     TYPES.get_or_init(|| {
-        let dir = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-            "CARGO_MANIFEST_DIR"
-        ))))
-        .join("data/minecraft/damage_type");
         let mut out = BTreeMap::new();
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|text| TypeProps::parse(&text))
-            {
+        for (id, file) in super::pack_startup::files("damage_type") {
+            let name = id.strip_prefix("minecraft:").unwrap_or(&id);
+            match TypeProps::parse(&file.to_string()) {
                 Ok(props) => {
                     out.insert(name.to_owned(), props);
                 }

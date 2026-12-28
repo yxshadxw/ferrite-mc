@@ -141,9 +141,6 @@ pub fn ensure(source: &AnvilChunkSource, pos: [i32; 3]) {
 /// Vanilla `BeaconBlockEntity.updateBase`: counts the complete square layers of
 /// `minecraft:beacon_base_blocks` below the beacon (0 to 4), stopping at the first incomplete one.
 pub fn scan_levels(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> i32 {
-    let Some(base) = ferrite_data::tags::get("block", "beacon_base_blocks") else {
-        return 0;
-    };
     let mut levels = 0;
     for layer in 1..=MAX_LEVELS {
         let layer_y = y - layer;
@@ -157,7 +154,9 @@ pub fn scan_levels(source: &AnvilChunkSource, [x, y, z]: [i32; 3]) -> i32 {
                     .block(x + dx, layer_y, z + dz)
                     .and_then(|state| u16::try_from(state).ok())
                     .and_then(ferrite_data::blocks::state)
-                    .is_some_and(|(name, _)| base.contains(name));
+                    .is_some_and(|(name, _)| {
+                        ferrite_data::tags::contains("block", "beacon_base_blocks", name)
+                    });
                 if !is_base {
                     full = false;
                     break 'square;

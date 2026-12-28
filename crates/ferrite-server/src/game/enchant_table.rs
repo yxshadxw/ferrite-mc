@@ -59,45 +59,14 @@ pub fn cost(rng: &mut impl ferrite_loot::Rng, slot: i32, bookshelves: i32) -> i3
 }
 
 /// The id the client knows an enchantment by: its position in the synchronized `enchantment`
-/// registry, which the network layer sends in sorted file order (see `ferrite_net::registry`).
+/// registry, which the network layer sends in the same order (see `ferrite_net::registry`).
 fn enchantment_id(name: &str) -> Option<i32> {
-    static IDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let ids = IDS.get_or_init(|| {
-        let dir = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-            "CARGO_MANIFEST_DIR"
-        ))))
-        .join("data/minecraft/enchantment");
-        let mut names = Vec::new();
-        let mut stack = vec![dir.clone()];
-        while let Some(current) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&current) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|e| e == "json")
-                    && let Ok(relative) = path.strip_prefix(&dir)
-                {
-                    names.push(format!(
-                        "minecraft:{}",
-                        relative
-                            .with_extension("")
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                    ));
-                }
-            }
-        }
-        names.sort();
-        names
-    });
     let wanted = if name.contains(':') {
         name.to_owned()
     } else {
         format!("minecraft:{name}")
     };
+    let ids = ferrite_data::registries::data_entries("enchantment")?;
     ids.iter().position(|id| *id == wanted).map(|i| i as i32)
 }
 

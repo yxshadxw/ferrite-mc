@@ -1,9 +1,11 @@
 //! The record in a jukebox, kept in the block entity (`RecordItem`) like vanilla.
 
 use super::anvil::AnvilChunkSource;
-use ferrite_item::ItemStack;
+use ferrite_item::{Component, ItemStack, component_ids};
 use ferrite_nbt::{Compound, Tag};
 use ferrite_world::BlockEntity;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 const KEY: &str = "RecordItem";
 
@@ -14,14 +16,33 @@ pub fn ticks(record: &ItemStack) -> u32 {
     seconds.unwrap_or(180.0).ceil() as u32 * 20
 }
 
+/// The song an item plays, by id (the `minecraft:jukebox_playable` component).
+fn song_name(record: &ItemStack) -> Option<String> {
+    let playable = record.effective_component(component_ids::JUKEBOX_PLAYABLE)?;
+    let Component::Opaque(Tag::String(song)) = playable else {
+        return None;
+    };
+    Some(ferrite_datapack::full_id(song.as_str()))
+}
+
+/// The number clients know the song of an item by; `None` for what no jukebox plays.
+pub fn song_id(record: &ItemStack) -> Option<i32> {
+    let song = song_name(record)?;
+    let songs = ferrite_data::registries::data_entries("jukebox_song")?;
+    let at = songs.iter().position(|name| *name == song)?;
+    i32::try_from(at).ok()
+}
+
 /// The registry entry of a disc's song.
-fn song(record: &ItemStack) -> Option<serde_json::Value> {
-    let song = record.name()?.strip_prefix("minecraft:music_disc_")?;
-    let file = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-        "CARGO_MANIFEST_DIR"
-    ))))
-    .join(format!("data/minecraft/jukebox_song/{song}.json"));
-    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+fn song(record: &ItemStack) -> Option<&'static serde_json::Value> {
+    static SONGS: OnceLock<HashMap<String, serde_json::Value>> = OnceLock::new();
+    SONGS
+        .get_or_init(|| {
+            super::pack_startup::files("jukebox_song")
+                .into_iter()
+                .collect()
+        })
+        .get(&song_name(record)?)
 }
 
 /// Jukeboxes a command put a disc into or took one from, for the region holding them: the
@@ -35,11 +56,7 @@ pub type Started = (i32, u32);
 
 /// `JukeboxBlockEntity.setTheItem`: the new disc plays, or the music stops.
 pub fn changed(source: &AnvilChunkSource, pos: [i32; 3], record: &ItemStack) {
-    let song = record
-        .name()
-        .and_then(|name| name.strip_prefix("minecraft:music_disc_"))
-        .and_then(ferrite_item::wire::registry_ids::jukebox_song_id)
-        .map(|song| (song, ticks(record)));
+    let song = song_id(record).map(|song| (song, ticks(record)));
     CHANGED.lock().unwrap_or_else(|e| e.into_inner()).push((
         std::ptr::from_ref(source) as usize,
         pos,
@@ -138,6 +155,26 @@ mod tests {
         let out = take(&source, [3, 70, 3]).expect("the record");
         assert_eq!(out.name(), Some("minecraft:music_disc_13"));
         assert!(take(&source, [3, 70, 3]).is_none());
+    }
+    #[test]
+    fn the_song_is_the_one_the_item_names() {
+        let disc = ItemStack::from_name("minecraft:music_disc_13").unwrap();
+        assert_eq!(
+            song_id(&disc),
+            ferrite_item::wire::registry_ids::jukebox_song_id("13")
+        );
+        assert_eq!(ticks(&disc), 178 * 20);
+        let mut stick = ItemStack::from_name("minecraft:stick").unwrap();
+        assert_eq!(song_id(&stick), None);
+        let cat = Component::Opaque(Tag::String("minecraft:cat".into()));
+        stick
+            .components
+            .insert(component_ids::JUKEBOX_PLAYABLE, cat);
+        assert_eq!(
+            song_id(&stick),
+            ferrite_item::wire::registry_ids::jukebox_song_id("cat")
+        );
+        assert_eq!(ticks(&stick), 185 * 20);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

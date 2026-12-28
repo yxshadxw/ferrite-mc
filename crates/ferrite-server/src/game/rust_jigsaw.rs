@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use ferrite_nbt::{List, Tag, binary};
 use ferrite_world::{BlockStateRegistry, RuntimeRegistry};
+use ferrite_worldgen::data_name::file_name;
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +375,7 @@ impl JigsawLibrary {
         }
         let path = self
             .data_root
-            .join(format!("worldgen/structure/{short}.json"));
+            .join(format!("worldgen/structure/{}.json", file_name(short)));
         let parsed = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<RawStructureJson>(&s).ok())
@@ -394,7 +395,7 @@ impl JigsawLibrary {
         }
         let path = self
             .data_root
-            .join(format!("worldgen/template_pool/{short}.json"));
+            .join(format!("worldgen/template_pool/{}.json", file_name(short)));
         let parsed = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str::<RawPoolJson>(&s).ok())
@@ -428,7 +429,9 @@ impl JigsawLibrary {
         if let Some(cached) = cache.get(short) {
             return cached.clone();
         }
-        let path = self.data_root.join(format!("structure/{short}.nbt"));
+        let path = self
+            .data_root
+            .join(format!("structure/{}.nbt", file_name(short)));
         let parsed = std::fs::read(path)
             .ok()
             .and_then(|bytes| binary::read_compressed(&bytes, binary::Compression::Gzip).ok())

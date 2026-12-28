@@ -167,17 +167,27 @@ impl WorldBorderState {
     }
 }
 
-/// The borders of the three dimensions.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Borders([WorldBorderState; 3]);
+/// The borders of the dimensions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Borders(Vec<WorldBorderState>);
+
+impl Default for Borders {
+    fn default() -> Self {
+        Self(
+            Dimension::installed()
+                .map(|_| WorldBorderState::default())
+                .collect(),
+        )
+    }
+}
 
 impl Borders {
     pub fn of(&self, dimension: Dimension) -> &WorldBorderState {
-        &self.0[dimension as usize]
+        &self.0[dimension.index()]
     }
 
     pub fn of_mut(&mut self, dimension: Dimension) -> &mut WorldBorderState {
-        &mut self.0[dimension as usize]
+        &mut self.0[dimension.index()]
     }
 
     pub fn tick(&mut self) {

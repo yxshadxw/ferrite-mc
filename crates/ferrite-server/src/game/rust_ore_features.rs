@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::fortress::Legacy;
+use super::structure_tables::listed;
+use ferrite_worldgen::data_name::file_name;
 use ferrite_worldgen::random::{XoroshiroRandom, get_seed};
 use serde_json::Value;
 
@@ -1618,7 +1620,7 @@ fn expand_block_tag(root: &Path, tag: &str, out: &mut Vec<u16>, depth: usize) ->
         return None;
     }
     let short = tag.strip_prefix("minecraft:").unwrap_or(tag);
-    let json = read_json(&root.join(format!("tags/block/{short}.json")))?;
+    let json = read_json(&root.join(format!("tags/block/{}.json", file_name(short))))?;
     for entry in json["values"].as_array()? {
         let id = tag_entry_id(entry)?;
         if let Some(nested) = id.strip_prefix('#') {
@@ -1657,7 +1659,10 @@ fn state_provider(data_root: Option<&Path>, value: &Value) -> Option<StateProvid
         // A registered provider can have the name of a block, like `mangrove_propagule`.
         let short = id.strip_prefix("minecraft:").unwrap_or(id);
         let registered = data_root.and_then(|root| {
-            read_json(&root.join(format!("worldgen/block_state_provider/{short}.json")))
+            read_json(&root.join(format!(
+                "worldgen/block_state_provider/{}.json",
+                file_name(short)
+            )))
         });
         return match registered {
             Some(json) => state_provider(data_root, &json),
@@ -2316,17 +2321,15 @@ fn spring(value: &Value) -> Option<Spring> {
 
 fn parse_sub_placed(data_root: &Path, value: &Value) -> Option<SubPlaced> {
     let placed = match value {
-        Value::String(id) => read_json(&data_root.join(format!(
-            "worldgen/placed_feature/{}.json",
-            id.strip_prefix("minecraft:").unwrap_or(id)
-        )))?,
+        Value::String(id) => {
+            read_json(&data_root.join(format!("worldgen/placed_feature/{}.json", file_name(id))))?
+        }
         other => other.clone(),
     };
     let configured = match &placed["feature"] {
-        Value::String(id) => read_json(&data_root.join(format!(
-            "worldgen/feature/{}.json",
-            id.strip_prefix("minecraft:").unwrap_or(id)
-        )))?,
+        Value::String(id) => {
+            read_json(&data_root.join(format!("worldgen/feature/{}.json", file_name(id))))?
+        }
         inline => inline.clone(),
     };
     let kind = parse_kind(data_root, &configured)?;
@@ -2608,12 +2611,12 @@ fn parse_placed(data_root: &Path, short: &str) -> Option<(Arc<[Modifier]>, Arc<K
 }
 
 fn parse_placed_uncached(data_root: &Path, short: &str) -> Option<(Vec<Modifier>, Kind)> {
-    let placed = read_json(&data_root.join(format!("worldgen/placed_feature/{short}.json")))?;
+    let placed =
+        read_json(&data_root.join(format!("worldgen/placed_feature/{}.json", file_name(short))))?;
     let configured = match &placed["feature"] {
-        Value::String(id) => read_json(&data_root.join(format!(
-            "worldgen/feature/{}.json",
-            id.strip_prefix("minecraft:").unwrap_or(id)
-        ))),
+        Value::String(id) => {
+            read_json(&data_root.join(format!("worldgen/feature/{}.json", file_name(id))))
+        }
         inline => Some(inline.clone()),
     };
     let kind = parse_kind(data_root, configured.as_ref()?)?;
@@ -2683,15 +2686,16 @@ fn load_bone_meal_features(data_root: &Path, short: &str) -> Option<Vec<String>>
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let biome = read_json(&data_root.join(format!("worldgen/biome/{short}.json")))?;
+    let biome = read_json(&data_root.join(format!("worldgen/biome/{}.json", file_name(short))))?;
     let mut features = Vec::new();
     for step in biome["features"].as_array()? {
         for placed in step.as_array()? {
             let id = placed.as_str()?;
             let placed = id.strip_prefix("minecraft:").unwrap_or(id);
-            let Some(json) =
-                read_json(&data_root.join(format!("worldgen/placed_feature/{placed}.json")))
-            else {
+            let Some(json) = read_json(&data_root.join(format!(
+                "worldgen/placed_feature/{}.json",
+                file_name(placed)
+            ))) else {
                 continue;
             };
             if let Some(feature) = json["feature"].as_str()
@@ -2718,7 +2722,9 @@ pub(super) fn place_bone_meal_feature(
     seed: u64,
 ) -> Vec<([i32; 3], u16)> {
     let short = feature.strip_prefix("minecraft:").unwrap_or(feature);
-    let Some(json) = read_json(&data_root.join(format!("worldgen/feature/{short}.json"))) else {
+    let Some(json) =
+        read_json(&data_root.join(format!("worldgen/feature/{}.json", file_name(short))))
+    else {
         return Vec::new();
     };
     let Some(Kind::SimpleBlock(provider)) = parse_kind(data_root, &json) else {
@@ -3248,11 +3254,10 @@ pub(super) fn sorted_step(
     let mut membership: HashMap<String, HashSet<String>> = HashMap::new();
     for biome in biomes {
         let short = biome.strip_prefix("minecraft:").unwrap_or(biome);
-        let json = read_json(&data_root.join(format!("worldgen/biome/{short}.json")))?;
+        let json = read_json(&data_root.join(format!("worldgen/biome/{}.json", file_name(short))))?;
         let mut list: Vec<Node> = Vec::new();
         for (s, features) in json["features"].as_array()?.iter().enumerate() {
-            for feature in features.as_array()? {
-                let name = feature.as_str()?.to_owned();
+            for name in listed(data_root, "worldgen/placed_feature", features)? {
                 let next = names.len();
                 let id = *index.entry(name.clone()).or_insert_with(|| {
                     names.push(name.clone());
@@ -3279,6 +3284,10 @@ pub(super) fn sorted_step(
             continue;
         }
         if visit(&edges, &mut discovered, &mut visiting, &mut sorted, node) {
+            tracing::error!(
+                ?biomes,
+                "the features of the biomes contradict in their order"
+            );
             return None;
         }
     }
@@ -3786,7 +3795,9 @@ impl Features {
         let mut climates = FxMap::default();
         for biome in biomes {
             let short = biome.strip_prefix("minecraft:").unwrap_or(biome);
-            if let Some(json) = read_json(&data_root.join(format!("worldgen/biome/{short}.json"))) {
+            if let Some(json) =
+                read_json(&data_root.join(format!("worldgen/biome/{}.json", file_name(short))))
+            {
                 climates.insert(
                     biome.clone(),
                     BiomeClimate {

@@ -10,12 +10,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use ferrite_protocol::{Encode, VarInt};
+use ferrite_protocol::{Decode, Encode, VarInt};
 use uuid::Uuid;
 
 use super::commands::OnlinePlayer;
+use super::crafting::RecipeCrafter;
 
 pub const UPDATE_RECIPES: i32 = 136;
 pub const RECIPE_BOOK_SETTINGS: i32 = 77;
@@ -32,6 +33,16 @@ pub struct Display {
     pub wire: Vec<u8>,
     /// The bare `RecipeDisplay`, for `place_ghost_recipe`; empty when the data predates it.
     pub display: Vec<u8>,
+}
+
+impl Display {
+    /// The number the book groups this entry by, which follows the display.
+    pub fn group(&self) -> Option<i32> {
+        let mut rest = &self.wire[..];
+        VarInt::decode(&mut rest).ok()?;
+        let mut rest = rest.get(self.display.len()..)?;
+        VarInt::decode(&mut rest).ok()?.0.checked_sub(1)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -96,78 +107,140 @@ struct RuntimeTrims {
     by_display: HashMap<i32, (String, Vec<u8>)>,
 }
 
-fn build_runtime_trims(book: &Book) -> RuntimeTrims {
-    let mut next = book
-        .recipes
-        .values()
-        .flat_map(|recipe| recipe.displays.iter().map(|display| display.index))
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let mut assigned = HashMap::new();
-    let encoded = super::crafting::smithing_trim_book_entries(&mut |id| {
-        let index = next;
-        next += 1;
-        assigned.insert(id.to_owned(), index);
-        index
-    });
-    let mut trims = RuntimeTrims::default();
-    for (id, entry) in encoded {
-        let Some(&index) = assigned.get(&id) else {
-            continue;
-        };
-        trims
-            .by_display
-            .insert(index, (id.clone(), entry.display.clone()));
-        trims.by_id.insert(
-            id,
-            Recipe {
-                notify: false,
+/// The recipe book one generation of data packs shows.
+pub struct Shown {
+    book: Arc<Book>,
+    trims: RuntimeTrims,
+}
+
+impl Shown {
+    /// The game's own recipes, encoded by the extractor but for the smithing trims.
+    pub fn vanilla(recipes: Option<&RecipeCrafter>) -> Self {
+        let book = Arc::clone(book());
+        let mut next = next_display(&book);
+        let mut trims = RuntimeTrims::default();
+        for recipe in recipes.into_iter().flat_map(|all| all.recipes()) {
+            if matches!(recipe.kind, ferrite_recipe::RecipeKind::SmithingTrim(_))
+                && let Some(entry) = recipes.and_then(|all| all.encode(recipe, next, None))
+            {
+                trims
+                    .by_display
+                    .insert(next, (recipe.id.clone(), entry.display.clone()));
+                let entry = Recipe {
+                    notify: false,
+                    displays: vec![Display {
+                        index: next,
+                        wire: entry.wire,
+                        display: entry.display,
+                    }],
+                };
+                trims.by_id.insert(recipe.id.clone(), entry);
+                next += 1;
+            }
+        }
+        Self { book, trims }
+    }
+
+    /// The recipes data packs leave: `changed` has the files that are not the game's own.
+    pub fn with_packs(
+        recipes: &RecipeCrafter,
+        changed: &BTreeMap<&str, Arc<serde_json::Value>>,
+    ) -> Self {
+        let vanilla = book();
+        let mut next = next_display(vanilla);
+        // Recipes of one group share a button, whoever adds them.
+        let mut groups: HashMap<&str, i32> = HashMap::new();
+        for recipe in recipes.recipes() {
+            if let Some(name) = recipe.group.as_deref()
+                && let Some(entry) = vanilla.recipes.get(&recipe.id)
+                && !changed.contains_key(&*recipe.id)
+                && let Some(group) = entry.displays.first().and_then(Display::group)
+            {
+                groups.insert(name, group);
+            }
+        }
+        let mut next_group = 1
+            + (vanilla.recipes.values())
+                .flat_map(|recipe| recipe.displays.iter().filter_map(Display::group))
+                .max()
+                .unwrap_or(0);
+        let mut book = Book::default();
+        for recipe in recipes.recipes() {
+            let file = changed.get(&*recipe.id);
+            if file.is_none()
+                && let Some(entry) = vanilla.recipes.get(&recipe.id)
+            {
+                book.recipes.insert(recipe.id.clone(), entry.clone());
+                continue;
+            }
+            let group = (recipe.group.as_deref())
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    *groups.entry(name).or_insert_with(|| {
+                        next_group += 1;
+                        next_group - 1
+                    })
+                });
+            let Some(entry) = recipes.encode(recipe, next, group) else {
+                continue;
+            };
+            let entry = Recipe {
+                notify: file.is_some_and(|file| file["show_notification"] != false),
                 displays: vec![Display {
-                    index,
+                    index: next,
                     wire: entry.wire,
                     display: entry.display,
                 }],
-            },
-        );
+            };
+            book.recipes.insert(recipe.id.clone(), entry);
+            next += 1;
+        }
+        book.update =
+            (recipes.update_body(&vanilla.update)).unwrap_or_else(|| vanilla.update.clone());
+        Self {
+            book: Arc::new(book),
+            trims: RuntimeTrims::default(),
+        }
     }
-    trims
+
+    /// The body of `update_recipes`.
+    #[cfg(test)]
+    pub fn update(&self) -> &[u8] {
+        &self.book.update
+    }
+
+    pub fn recipe(&self, id: &str) -> Option<&Recipe> {
+        (self.book.recipes.get(id)).or_else(|| self.trims.by_id.get(id))
+    }
 }
 
-fn runtime_trims() -> &'static RuntimeTrims {
-    static TRIMS: OnceLock<RuntimeTrims> = OnceLock::new();
-    TRIMS.get_or_init(|| build_runtime_trims(book()))
+/// The first display id the game's own recipes leave free.
+fn next_display(book: &Book) -> i32 {
+    let used = book.recipes.values().flat_map(|recipe| &recipe.displays);
+    used.map(|display| display.index).max().unwrap_or(0) + 1
+}
+
+fn shown() -> Arc<Shown> {
+    super::packs::current().shown()
 }
 
 /// The recipe id a recipe-book click (`place_recipe`) names by display id.
 pub fn recipe_of_display(index: i32) -> Option<String> {
-    book()
-        .recipes
-        .iter()
+    let shown = shown();
+    (shown.book.recipes.iter())
         .find(|(_, recipe)| recipe.displays.iter().any(|d| d.index == index))
         .map(|(id, _)| id.clone())
-        .or_else(|| {
-            runtime_trims()
-                .by_display
-                .get(&index)
-                .map(|(id, _)| id.clone())
-        })
+        .or_else(|| (shown.trims.by_display.get(&index)).map(|(id, _)| id.clone()))
 }
 
 /// `place_ghost_recipe`: shows the recipe in the crafting grid when the ingredients are missing.
 pub fn ghost_packet(window: i32, index: i32) -> Option<Vec<u8>> {
-    let display = book()
-        .recipes
-        .values()
+    let shown = shown();
+    let display = (shown.book.recipes.values())
         .flat_map(|recipe| &recipe.displays)
         .find(|display| display.index == index)
         .map(|display| display.display.as_slice())
-        .or_else(|| {
-            runtime_trims()
-                .by_display
-                .get(&index)
-                .map(|(_, d)| d.as_slice())
-        })?;
+        .or_else(|| (shown.trims.by_display.get(&index)).map(|(_, d)| d.as_slice()))?;
     if display.is_empty() {
         return None;
     }
@@ -179,13 +252,11 @@ pub fn ghost_packet(window: i32, index: i32) -> Option<Vec<u8>> {
 
 /// How many entries of the book a recipe has: what `/recipe` counts. One without its data.
 pub fn entries_of(id: &str) -> usize {
-    let book = book();
-    if book.recipes.is_empty() {
+    let shown = shown();
+    if shown.book.recipes.is_empty() {
         return 1;
     }
-    (book.recipes.get(id))
-        .or_else(|| runtime_trims().by_id.get(id))
-        .map_or(0, |recipe| recipe.displays.len())
+    (shown.recipe(id)).map_or(0, |recipe| recipe.displays.len())
 }
 
 /// Whether the recipe a `place_recipe` click names is one the player has unlocked.
@@ -205,16 +276,15 @@ pub fn take_discovery() -> Vec<(Uuid, String, bool)> {
     )
 }
 
-fn book() -> &'static Book {
-    static ALL: OnceLock<Book> = OnceLock::new();
+/// The game's own recipes as the extractor encoded them.
+fn book() -> &'static Arc<Book> {
+    static ALL: OnceLock<Arc<Book>> = OnceLock::new();
     ALL.get_or_init(|| {
         let path =
             ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
                 .join("ferrite/recipes.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| parse(&text))
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Arc::new(parse(&text))
     })
 }
 
@@ -387,8 +457,36 @@ pub fn mark_seen(uuid: Uuid, display: i32, persist: Option<&Path>) -> bool {
     changed
 }
 
+/// The tags for each player whose client has others than the ones in use.
+pub fn tag_updates(online: &HashMap<Uuid, OnlinePlayer>) -> Vec<(Uuid, Vec<u8>)> {
+    if ferrite_net::registry::tags_version() == 0 {
+        return Vec::new();
+    }
+    let Ok((now, tags)) = ferrite_net::registry::current_tags() else {
+        return Vec::new();
+    };
+    let behind: Vec<Uuid> = (online.iter())
+        .filter(|(_, player)| player.outbound.set_tags_version(now) != now)
+        .map(|(uuid, _)| *uuid)
+        .collect();
+    if behind.is_empty() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    ferrite_protocol::encode_packet(
+        &ferrite_protocol::packets::configuration::PlayUpdateTags(tags),
+        &mut bytes,
+    );
+    behind
+        .into_iter()
+        .map(|uuid| (uuid, bytes.clone()))
+        .collect()
+}
+
 #[derive(Default)]
 pub struct RecipeSync {
+    /// The generation of data packs `sent` is from.
+    generation: u64,
     sent: HashMap<Uuid, BTreeSet<String>>,
 }
 
@@ -400,7 +498,24 @@ impl RecipeSync {
         settings: &BTreeMap<Uuid, [u8; 8]>,
         persist: Option<&Path>,
     ) -> Vec<(Uuid, Vec<u8>)> {
-        self.sync_in(book(), runtime_trims(), online, owned, settings, persist)
+        self.sync_from(&super::packs::current(), online, owned, settings, persist)
+    }
+
+    fn sync_from(
+        &mut self,
+        packs: &super::packs::Generation,
+        online: &HashMap<Uuid, OnlinePlayer>,
+        owned: &BTreeMap<Uuid, BTreeSet<String>>,
+        settings: &BTreeMap<Uuid, [u8; 8]>,
+        persist: Option<&Path>,
+    ) -> Vec<(Uuid, Vec<u8>)> {
+        if self.generation != packs.number {
+            // Everyone is sent the whole book again.
+            self.generation = packs.number;
+            self.sent.retain(|uuid, _| !online.contains_key(uuid));
+        }
+        let shown = packs.shown();
+        self.sync_in(&shown.book, &shown.trims, online, owned, settings, persist)
     }
 
     fn sync_in(
@@ -742,7 +857,8 @@ mod tests {
 
     #[test]
     fn vanilla_smithing_trim_sync_encodes_and_delivers_unlocked_trims() {
-        let trims = runtime_trims();
+        let shown = shown();
+        let trims = &shown.trims;
         if trims.by_id.is_empty() {
             return;
         }
@@ -764,7 +880,7 @@ mod tests {
         assert!(!display_is_unlocked(&BTreeSet::new(), runtime_index));
 
         // Even when the pre-extracted book lacks smithing trim entries, RecipeSync falls back to
-        // runtime_trims() and sends RECIPE_BOOK_ADD / RECIPE_BOOK_REMOVE with the runtime display id.
+        // the runtime trims and sends RECIPE_BOOK_ADD / RECIPE_BOOK_REMOVE with the runtime display id.
         let (uuid, online) = one_player();
         let synthetic_book = sample();
         let mut sync = RecipeSync::default();
@@ -845,6 +961,35 @@ mod tests {
             "initial join sends replace=true"
         );
         assert!(sync.sync(&online, &owned, &settings, None).is_empty());
+        highlights().remove(&uuid);
+    }
+
+    #[test]
+    fn another_generation_of_packs_sends_the_whole_book_again() {
+        if book().recipes.is_empty() {
+            return;
+        }
+        let (uuid, online) = one_player();
+        let owned = BTreeMap::from([(uuid, BTreeSet::from(["minecraft:stick".to_owned()]))]);
+        let mut sync = RecipeSync::default();
+        let settings = BTreeMap::new();
+        // Tests that reload packs run at the same time and must not count here.
+        let packs = super::super::packs::current();
+        assert_eq!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .len(),
+            3
+        );
+        assert!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .is_empty()
+        );
+        sync.generation = u64::MAX;
+        assert_eq!(
+            sync.sync_from(&packs, &online, &owned, &settings, None)
+                .len(),
+            3
+        );
         highlights().remove(&uuid);
     }
 

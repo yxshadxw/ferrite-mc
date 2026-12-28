@@ -802,7 +802,7 @@ impl Player {
         if !self.block_place_allowed(at, face, fluid, old) {
             return false;
         }
-        if water && self.dimension == super::Dimension::Nether {
+        if water && self.dimension.shape() == super::Dimension::Nether {
             // `WATER_EVAPORATES`: nothing but steam, though a mob still comes out.
             let pitch = 2.6 + (self.rng.next_f32() - self.rng.next_f32()) * 0.8;
             super::blocks::broadcast_block_sound_to_others(

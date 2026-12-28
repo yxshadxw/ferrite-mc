@@ -8,6 +8,7 @@ import dev.ferrite.api.inventory.FerriteHostInventoryBridge;
 import dev.ferrite.api.internal.FerriteMainThread;
 import dev.ferrite.api.plugin.FerriteMessenger;
 import dev.ferrite.api.plugin.FerritePluginClassLoader;
+import dev.ferrite.api.plugin.FerritePluginPreparation;
 import dev.ferrite.api.world.FerriteWorld;
 import dev.ferrite.api.world.WorldSpec;
 import dev.ferrite.host.Bootstrap;
@@ -124,23 +125,23 @@ public final class FerriteHostApi implements HostApi {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(spec, "spec");
         FerriteRuntime activeRuntime = requireRuntime();
-        PluginDescriptionFile description = readDescription(spec);
+        FerritePluginPreparation preparation = FerritePluginPreparation.read(
+                spec.jar(),
+                spec.dataFolder(),
+                new PluginDescriptionFile(spec.name(), spec.version(), spec.main()));
+        PluginDescriptionFile description = preparation.description();
         FerritePluginClassLoader classLoader = new FerritePluginClassLoader(
                 new URL[] {spec.jar().toUri().toURL()},
-                FerriteHostApi.class.getClassLoader(),
+                preparation.libraries(FerriteHostApi.class.getClassLoader()),
                 description);
+        classLoader.initializeWith(created -> activeRuntime.initializePlugin(
+                created,
+                description,
+                spec.jar().toFile(),
+                spec.dataFolder().toFile(),
+                classLoader));
         try {
-            Class<?> mainClass = Class.forName(spec.main(), true, classLoader);
-            if (!JavaPlugin.class.isAssignableFrom(mainClass)) {
-                throw new HostException(
-                        spec.main()
-                                + " does not extend "
-                                + JavaPlugin.class.getName()
-                                + " (or "
-                                + dev.ferrite.host.JavaPlugin.class.getName()
-                                + ")");
-            }
-            JavaPlugin bukkitPlugin = (JavaPlugin) mainClass.getDeclaredConstructor().newInstance();
+            JavaPlugin bukkitPlugin = preparation.create(classLoader, spec.main());
             activeRuntime.attachPlugin(
                     bukkitPlugin,
                     description,
@@ -833,7 +834,7 @@ public final class FerriteHostApi implements HostApi {
         FerriteRuntime activeRuntime = requireRuntime();
         if ("console".equals(origin.type())) {
             boolean handled = activeRuntime.commandDispatcher()
-                    .dispatch(activeRuntime.consoleSender(), line);
+                    .dispatchFromServer(activeRuntime.consoleSender(), line);
             return handled ? CommandResult.handled(List.of()) : CommandResult.notHandled();
         }
         UUID uuid = UUID.fromString(origin.playerUuid());
@@ -854,7 +855,7 @@ public final class FerriteHostApi implements HostApi {
         } catch (RuntimeException ignored) {
         }
         int before = player.state().messages().size();
-        boolean handled = activeRuntime.commandDispatcher().dispatch(player, line);
+        boolean handled = activeRuntime.commandDispatcher().dispatchFromServer(player, line);
         if (!handled) {
             return CommandResult.notHandled();
         }
@@ -1019,18 +1020,6 @@ public final class FerriteHostApi implements HostApi {
             throw new IllegalStateException("FerriteHostApi has not started yet");
         }
         return runtime;
-    }
-
-    private static PluginDescriptionFile readDescription(PluginSpec spec) throws Exception {
-        try (JarFile jar = new JarFile(spec.jar().toFile())) {
-            JarEntry entry = jar.getJarEntry("plugin.yml");
-            if (entry != null) {
-                try (InputStream input = jar.getInputStream(entry)) {
-                    return new PluginDescriptionFile(input);
-                }
-            }
-        }
-        return new PluginDescriptionFile(spec.name(), spec.version(), spec.main());
     }
 
     private static final class HostMessengerBridge implements FerriteMessenger.ChannelBridge {

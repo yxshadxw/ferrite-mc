@@ -62,6 +62,27 @@ public final class FerriteCommandDispatcher {
      * @return whether the command was recognized and executed
      */
     public boolean dispatch(CommandSender sender, String line) {
+        return dispatch(sender, line, true);
+    }
+
+    /** Dispatches a line the server itself did not know, so that it must not get it back. */
+    public boolean dispatchFromServer(CommandSender sender, String line) {
+        return dispatch(sender, line, false);
+    }
+
+    /**
+     * Has the server run one of its own commands, a player's with what the player may do. Only the
+     * console itself runs them as console: any other sender, such as one a plugin made up or a
+     * command block, may have less permission, and the server could not tell.
+     */
+    private boolean askServer(CommandSender sender, String command) {
+        if (sender instanceof FerritePlayer player) {
+            return dev.ferrite.api.server.FerriteConsole.runAs(player.getUniqueId(), command);
+        }
+        return sender == runtime.consoleSender() && dev.ferrite.api.server.FerriteConsole.run(command);
+    }
+
+    private boolean dispatch(CommandSender sender, String line, boolean askServer) {
         Objects.requireNonNull(sender, "sender");
         Objects.requireNonNull(line, "line");
         runtime.requirePrimaryThread("Bukkit command dispatch");
@@ -94,6 +115,9 @@ public final class FerriteCommandDispatcher {
 
         Command command = commandMap.getCommand(label);
         if (command == null) {
+            if (askServer && askServer(sender, message)) {
+                return true;
+            }
             sender.sendMessage(UNKNOWN_COMMAND);
             return false;
         }

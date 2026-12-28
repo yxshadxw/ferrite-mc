@@ -1,0 +1,202 @@
+"""Linux view-10 load probe. Run from the repository root after a release build."""
+import argparse
+import csv
+import os
+from pathlib import Path
+import shutil
+import socket
+import statistics
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+import external_redstone_load
+
+ROOT = Path.cwd()
+METRICS_WINDOW_SECONDS = 10
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def usage(process):
+    proc = Path("/proc") / str(process.pid)
+    ticks = (proc / "stat").read_text().split()
+    peak = next(line for line in (proc / "status").read_text().splitlines()
+                if line.startswith("VmHWM:"))
+    return (int(ticks[13]) + int(ticks[14])) / os.sysconf("SC_CLK_TCK"), int(peak.split()[1])
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def run(folder, n, scenario, seconds, settle, server_bin, bots_bin):
+    folder.mkdir(parents=True)
+    port, metrics = free_port(), free_port()
+    while metrics == port:
+        metrics = free_port()
+    env = dict(os.environ, FERRITE_VANILLA_ROOT=str(ROOT / "vanilla/26.3/generated"))
+    for key in list(env):
+        if key.startswith("BOTS_"):
+            del env[key]
+    env.update(BOTS_ADDR=f"127.0.0.1:{port}", BOTS_VIEW="10", BOTS_WALK_SECS=str(seconds), BOTS_SETTLE_SECS=str(settle))
+    if scenario == "explore":
+        env["BOTS_EXPLORE"] = "6"
+    elif scenario == "spread":
+        env["BOTS_SPREAD_RADIUS"] = "128"
+    elif scenario == "combat":
+        env["BOTS_COMBAT"] = "1"
+    with tempfile.TemporaryDirectory() as scratch, (folder / "server.log").open("w") as log:
+        work = Path(scratch)
+        shutil.copyfile(ROOT / "eula.txt", work / "eula.txt")
+        (work / "ferrite.toml").write_text(f"""bind-address = "127.0.0.1:{port}"
+online-mode = false
+enforce-secure-profile = false
+view-distance = 10
+max-players = {max(n, 2000)}
+metrics-bind = "127.0.0.1:{metrics}"
+""")
+        redstone = scenario == "redstone"
+        combat = scenario == "combat"
+        server = subprocess.Popen([server_bin, "--headless"], cwd=work, env=env,
+                                  stdin=subprocess.PIPE if redstone or combat else None, text=True,
+                                  stdout=log, stderr=subprocess.STDOUT)
+        try:
+            for _ in range(480):
+                if server.poll() is not None:
+                    raise RuntimeError("server exited")
+                try:
+                    socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                    break
+                except OSError:
+                    time.sleep(.5)
+            else:
+                raise TimeoutError("server startup")
+            if redstone:
+                external_redstone_load.prepare(server.stdin, folder / "server.log")
+            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output:
+                writer = csv.writer(output)
+                writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
+                                 "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking"])
+                bots = subprocess.Popen([bots_bin, "--cli", str(n)], env=env, stdout=client,
+                                        stderr=subprocess.STDOUT)
+                start = time.monotonic()
+                powered = False
+                combat_started = False
+                try:
+                    while bots.poll() is None:
+                        elapsed = time.monotonic() - start
+                        if elapsed > 320 + seconds:
+                            raise TimeoutError("bot run")
+                        try:
+                            data = (*usage(server), *usage(bots))
+                        except (OSError, StopIteration):
+                            if bots.poll() is not None:
+                                break
+                            raise
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{metrics}/metrics", timeout=1) as response:
+                                values = dict(line.split()[:2] for line in response.read().decode().splitlines()
+                                              if line.startswith("ferrite_mspt_10s{"))
+                        except OSError:
+                            values = {}
+                        walking = "WALKING" in (folder / "bots.log").read_text(errors="replace")
+                        if combat and walking and not combat_started:
+                            server.stdin.write("fill -4 249 -4 4 249 4 minecraft:stone\n")
+                            server.stdin.write("tp @a 0.5 250 0.5 0 0\n")
+                            server.stdin.flush()
+                            combat_started = True
+                        if redstone and walking:
+                            powered = not powered
+                            external_redstone_load.set_power(server.stdin, powered)
+                        writer.writerow([round(elapsed, 2), *data,
+                                         values.get('ferrite_mspt_10s{stat="avg"}'),
+                                         values.get('ferrite_mspt_10s{stat="p99"}'),
+                                         int(walking)])
+                        output.flush()
+                        time.sleep(1)
+                    if bots.returncode or f"DONE: bots={n}," not in (folder / "bots.log").read_text(errors="replace"):
+                        raise RuntimeError("incomplete bot run")
+                finally:
+                    stop(bots)
+        finally:
+            stop(server)
+            if server.stdin:
+                server.stdin.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--loads", nargs="+", type=int, default=[100, 400, 800, 1200, 2000])
+    parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--scenario", choices=["group", "spread", "explore", "combat", "redstone"], default="group")
+    parser.add_argument("--server", type=Path, default=ROOT / "target/release/ferrite-server")
+    parser.add_argument("--bots", type=Path, default=ROOT / "target/release/ferrite-bench")
+    parser.add_argument("--baseline-server", type=Path)
+    parser.add_argument("--reps", type=int)
+    parser.add_argument("--settle", type=int, default=10)
+    args = parser.parse_args()
+    reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
+    if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
+        parser.error("loads, seconds and repetitions must be positive, and settle must be nonnegative")
+    if args.scenario == "combat" and min(args.loads) < 2:
+        parser.error("combat needs at least two bots")
+    if args.baseline_server and (args.seconds <= METRICS_WINDOW_SECONDS + 1):
+        parser.error("comparisons need a full tick metrics window after all bots start")
+    if args.baseline_server and reps < 5:
+        parser.error("comparisons need at least five repetitions per server")
+    failures = []
+    for count in args.loads:
+        measurements = {}
+        for rep in range(1, reps + 1):
+            variants = [("candidate", args.server)]
+            if args.baseline_server:
+                variants.insert(0, ("baseline", args.baseline_server))
+                if rep % 2 == 0:
+                    variants.reverse()
+            for name, binary in variants:
+                directory = args.output / f"{args.scenario}-{count}"
+                if args.baseline_server or reps > 1:
+                    directory /= f"{name}-{rep}"
+                try:
+                    run(directory, count, args.scenario, args.seconds, args.settle,
+                        binary.resolve(), args.bots.resolve())
+                    with (directory / "samples.csv").open() as stream:
+                        rows = list(csv.DictReader(stream))
+                    walking = [row for row in rows if row["walking"] == "1"]
+                    active = []
+                    if walking:
+                        first_full_window = float(walking[0]["s"]) + METRICS_WINDOW_SECONDS
+                        active = [
+                            row for row in walking
+                            if float(row["s"]) >= first_full_window and row["p99_10s_ms"]
+                        ]
+                    if args.baseline_server and not active:
+                        raise RuntimeError("no full tick metrics window with all bots active")
+                    if active:
+                        measurements.setdefault(name, []).append((
+                            statistics.median(float(row["avg_10s_ms"]) for row in active),
+                            max(float(row["p99_10s_ms"]) for row in active),
+                            max(int(row["server_peak_kib"]) for row in rows),
+                        ))
+                except (TimeoutError, RuntimeError, OSError) as error:
+                    failures.append((count, name, rep, str(error)))
+        for name, trials in measurements.items():
+            for metric, values in zip(("median avg_10s_ms", "max p99_10s_ms", "peak KiB"), zip(*trials)):
+                print(f"{args.scenario} {count} {name} {metric}: "
+                      f"n={len(values)} median={statistics.median(values):.2f} "
+                      f"range={min(values):.2f}..{max(values):.2f}", flush=True)
+    if failures:
+        raise SystemExit(str(failures))

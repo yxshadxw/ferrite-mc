@@ -2,7 +2,7 @@
 //! `(seed, origin)` configuration. The same table is pinned by the differential test
 //! `overworld_multi_seed_checksums_are_stable` in `game/rust_gen.rs`.
 //!
-//! `worldgen_hash [overworld|nether|end] [grid side, default 3] [threads, default 1]`: the chunks
+//! `worldgen_hash [overworld|nether|end] [grid side, default 3] [threads, default 1] [reverse]`: the chunks
 //! are hashed in grid order, so every thread count must print the same table.
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,6 +32,7 @@ fn main() {
     };
     let side: i32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(3);
     let threads: usize = args.next().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let reverse = args.next().as_deref() == Some("reverse");
     let vanilla = Path::new("vanilla/26.3/generated");
     let registry = Arc::new(RuntimeRegistry::load(vanilla).unwrap());
     for &(seed, ox, oz) in CONFIGS {
@@ -42,8 +43,16 @@ fn main() {
             for _ in 0..threads {
                 scope.spawn(|| {
                     loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(slot) = chunks.get(i) else { break };
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= chunks.len() {
+                            break;
+                        }
+                        let i = if reverse {
+                            chunks.len() - 1 - index
+                        } else {
+                            index
+                        };
+                        let slot = &chunks[i];
                         let (cx, cz) = (ox + i as i32 % side, oz + i as i32 / side);
                         let generated = generator.generate(dimension, cx, cz).unwrap();
                         let mut bytes = Vec::new();

@@ -106,7 +106,7 @@ public final class FerriteRuntime {
         this.asyncScheduler = new FerriteAsyncScheduler(this.scheduler);
         this.scoreboardManager = new FerriteScoreboardManager();
         this.servicesManager = new org.bukkit.plugin.SimpleServicesManager();
-        this.server = new FerriteServer(this);
+        this.server = new org.bukkit.craftbukkit.CraftServer(this);
         this.commandDispatcher = new FerriteCommandDispatcher(this);
         this.helpMap = new FerriteHelpMap(this);
         this.messenger = new FerriteMessenger();
@@ -402,6 +402,21 @@ public final class FerriteRuntime {
         Objects.requireNonNull(jarFile, "jarFile");
         Objects.requireNonNull(dataFolder, "dataFolder");
         Objects.requireNonNull(classLoader, "classLoader");
+        if (plugin.getDescription() == null) {
+            initializePlugin(plugin, description, jarFile, dataFolder, classLoader);
+        }
+        pluginManager.registerPlugin(plugin);
+        FerriteContext.withPlugin(plugin.getName(), plugin::onLoad);
+        return plugin;
+    }
+
+    /** Gives a plugin its server, description and files. */
+    public void initializePlugin(
+            JavaPlugin plugin,
+            PluginDescriptionFile description,
+            File jarFile,
+            File dataFolder,
+            ClassLoader classLoader) {
         try {
             Files.createDirectories(dataFolder.toPath());
         } catch (IOException exception) {
@@ -410,9 +425,6 @@ public final class FerriteRuntime {
         }
         // Paper's init signature takes the data folder before the jar file.
         plugin.init(pluginLoader, server, description, dataFolder, jarFile, classLoader);
-        pluginManager.registerPlugin(plugin);
-        FerriteContext.withPlugin(plugin.getName(), plugin::onLoad);
-        return plugin;
     }
 
     public void enablePlugin(JavaPlugin plugin) {
