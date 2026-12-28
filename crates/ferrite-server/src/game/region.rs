@@ -2119,6 +2119,8 @@ pub struct Region {
     pub thrown_tridents: HashMap<Uuid, (Uuid, ferrite_item::ItemStack)>,
     /// The game time each armor stand was last hit; a second hit soon after breaks it.
     stand_hits: HashMap<Uuid, i64>,
+    /// Cushions someone sat down on, watched until they get up.
+    sat_on: Vec<Uuid>,
     /// Ravagers that a shield stunned in the running hit.
     stunned: Vec<ferrite_entity::EntityKey>,
     /// The bottle each splash potion in flight was thrown from, keyed by projectile uuid.
@@ -2394,6 +2396,7 @@ impl RegionData for Region {
             moving_pistons,
             thrown_tridents: HashMap::new(),
             stand_hits: HashMap::new(),
+            sat_on: Vec::new(),
             stunned: Vec::new(),
             thrown_potions: HashMap::new(),
             pending_swings: Vec::new(),
@@ -4137,6 +4140,48 @@ impl Player {
                 let origin = [clicked.x + dx, clicked.y + dy, clicked.z + dz];
                 let slot = self.hand_slot(p.hand.0);
                 self.menus.hung.push((origin, i32::from(face), slot));
+            }
+            return;
+        }
+        // `CushionItem.useOn`: on the top of a block only.
+        if held.name().and_then(super::cushion::color_of).is_some() {
+            let mut up = p.face.0 == 1;
+            let [x, z] = [clicked.x, clicked.z];
+            let aim = [
+                f64::from(x) + f64::from(p.cursor_x),
+                f64::from(clicked.y) + f64::from(p.cursor_y),
+                f64::from(z) + f64::from(p.cursor_z),
+            ];
+            let mut top = aim[1];
+            // `CUSHION_USES_COLLISION_SHAPE`: the aim is taken into the hollow.
+            if ferrite_data::blocks::state(clicked_state).is_some_and(|(name, _)| {
+                ferrite_data::tags::contains("block", "cushion_uses_collision_shape", name)
+            }) {
+                let feet = ferrite_math::Vec3::new(self.pos[0], self.pos[1], self.pos[2]);
+                let eye = combat::eye_position(feet);
+                let cell = [x, clicked.y, z];
+                if let Some(hit) =
+                    super::cushion::clip(clicked_state, cell, [eye.x, eye.y, eye.z], aim)
+                {
+                    (up, top) = hit;
+                }
+            }
+            if up {
+                let replaceable = ferrite_data::block_props::get(clicked_state).replaceable;
+                let y = clicked.y + i32::from(!replaceable);
+                // The entity stays in the cell the item was used on.
+                let at = [f64::from(x) + 0.5, top, f64::from(z) + 0.5];
+                let state = |[x, y, z]: [i32; 3]| {
+                    source
+                        .block(x, y, z)
+                        .and_then(|state| u16::try_from(state).ok())
+                        .filter(|state| usize::from(*state) < ferrite_data::blocks::STATE_COUNT)
+                };
+                if top.floor() as i32 <= y && super::cushion::can_be_placed(&state, at) {
+                    let yaw = (f64::from(self.yaw) / 90.0 + 0.5).floor().rem_euclid(4.0) * 90.0;
+                    let slot = self.hand_slot(p.hand.0);
+                    self.menus.seats.push((at, yaw as f32, slot));
+                }
             }
             return;
         }
@@ -6369,6 +6414,7 @@ impl Player {
             ],
             inventory: self.inventory.revision(),
             queued: self.menus.hung.len()
+                + self.menus.seats.len()
                 + self.menus.placed_entities.len()
                 + self.menus.vehicles.len()
                 + self.menus.popped.len()
@@ -11528,6 +11574,9 @@ impl Region {
                 player.leads_mob = false;
             }
         }
+        if !self.sat_on.is_empty() {
+            self.note_get_ups();
+        }
         // `BlockAttachedEntity.tick` looks every 100 ticks.
         if self.tick_clock % 100 == 0 {
             self.drop_unsupported_hangings(ctx);
@@ -15866,6 +15915,23 @@ impl Region {
         if self.entities.data(key).is_some_and(is_fixed_frame) {
             return;
         }
+        // `Cushion.interact`: one sitter, and a sneaking player does not sit.
+        if let Some(cushion) = self
+            .entities
+            .data(key)
+            .filter(|data| ferrite_data::entity_props::get(data.kind).key == "minecraft:cushion")
+            && !sneaking
+            && super::ride::passengers_of(cushion.uuid).is_empty()
+        {
+            let seat = cushion.uuid;
+            if super::ride::mount(uuid, seat, false).is_ok()
+                && let Some(pos) = self.entities.pos(key)
+            {
+                self.play_sound_near(pos, "minecraft:entity.cushion.sit", 1.0, 1.0);
+                self.sat_on.push(seat);
+            }
+            return;
+        }
         // A map with too many markers does not go into a frame.
         if self
             .entities
@@ -19185,6 +19251,15 @@ impl Region {
                             "item_frame" => ferrite_item::item_id("minecraft:item_frame"),
                             "glow_item_frame" => ferrite_item::item_id("minecraft:glow_item_frame"),
                             "armor_stand" => ferrite_item::item_id("minecraft:armor_stand"),
+                            "cushion" => cushion_item(
+                                match data
+                                    .metadata
+                                    .get(ferrite_entity::non_mob::CUSHION_COLOR_INDEX)
+                                {
+                                    Some(MetaValue::DyeColor(color)) => *color,
+                                    _ => 0,
+                                },
+                            ),
                             "end_crystal" => ferrite_item::item_id("minecraft:end_crystal"),
                             _ => None,
                         })?;
@@ -23032,6 +23107,24 @@ impl Region {
                 continue;
             };
             let origin = [pos.x, pos.y, pos.z].map(|axis| axis.floor() as i32);
+            if ferrite_data::entity_props::get(data.kind).key == "minecraft:cushion" {
+                let state = |[x, y, z]: [i32; 3]| {
+                    source
+                        .block(x, y, z)
+                        .and_then(|state| u16::try_from(state).ok())
+                        .filter(|state| usize::from(*state) < ferrite_data::blocks::STATE_COUNT)
+                };
+                let burns = state(origin)
+                    .and_then(ferrite_data::blocks::state)
+                    .is_some_and(|(name, _)| ferrite_data::tags::contains("block", "fire", name));
+                // An unloaded chunk proves nothing.
+                if state(origin).is_some()
+                    && (burns || !super::cushion::survives(&state, [pos.x, pos.y, pos.z]))
+                {
+                    fallen.push(key);
+                }
+                continue;
+            }
             let facing = data.spawn_data;
             let Some(&direction) = usize::try_from(facing)
                 .ok()
@@ -23231,6 +23324,68 @@ impl Region {
         }
     }
 
+    /// Sets down the cushions a player used, one to a spot.
+    fn set_cushions(&mut self, p: &mut Player) {
+        for (at, yaw, slot) in std::mem::take(&mut p.menus.seats) {
+            let held = p.inventory.get(slot).clone();
+            let Some(color) = held.name().and_then(super::cushion::color_of) else {
+                continue;
+            };
+            let pos = ferrite_math::Vec3::new(at[0], at[1], at[2]);
+            let Some(mut record) =
+                ferrite_entity::non_mob::new_non_mob("minecraft:cushion", pos, yaw)
+            else {
+                continue;
+            };
+            let taken = self.entities.keys().iter().any(|&key| {
+                let cushion =
+                    (self.entities.data(key)).is_some_and(|data| data.kind == record.data.kind);
+                cushion
+                    && self.entities.pos(key).is_some_and(|other| {
+                        (other.x - pos.x).abs() < 1.0
+                            && (other.y - pos.y).abs() < 0.25
+                            && (other.z - pos.z).abs() < 1.0
+                    })
+            });
+            if taken {
+                continue;
+            }
+            record.data.metadata.set(
+                ferrite_entity::non_mob::CUSHION_COLOR_INDEX,
+                MetaValue::DyeColor(color),
+            );
+            let record = super::entity_save::apply_item_data(record, &held, p.permission > 0);
+            self.entities.insert(record);
+            self.play_sound_late(pos, "minecraft:entity.cushion.place", 0.75, 0.8, 4);
+            if p.gamemode != 1 {
+                p.inventory.remove(slot, 1);
+                send(
+                    p,
+                    &SetPlayerInventory {
+                        slot: VarInt(slot as i32),
+                        item: p.inventory.get(slot).clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// `Cushion.removePassenger`: a cushion that stays sounds when its sitter gets up.
+    fn note_get_ups(&mut self) {
+        let mut sat_on = std::mem::take(&mut self.sat_on);
+        sat_on.retain(|&seat| {
+            let occupied = !super::ride::passengers_of(seat).is_empty();
+            if !occupied
+                && let Some(pos) =
+                    trader_key(&self.entities, seat).and_then(|key| self.entities.pos(key))
+            {
+                self.play_sound_near(pos, "minecraft:entity.cushion.get_up", 1.0, 1.0);
+            }
+            occupied
+        });
+        self.sat_on = sat_on;
+    }
+
     fn is_placed_entity(&self, key: ferrite_entity::EntityKey) -> bool {
         self.entities.data(key).is_some_and(|data| {
             matches!(
@@ -23240,6 +23395,7 @@ impl Region {
                     | "minecraft:glow_item_frame"
                     | "minecraft:armor_stand"
                     | "minecraft:leash_knot"
+                    | "minecraft:cushion"
             )
         })
     }
@@ -23326,6 +23482,14 @@ impl Region {
         }
         let kind = ferrite_data::entity_props::get(data.kind).key;
         let uuid = data.uuid;
+        let data_color = match data
+            .metadata
+            .get(ferrite_entity::non_mob::CUSHION_COLOR_INDEX)
+        {
+            Some(MetaValue::DyeColor(color)) => *color,
+            _ => 0,
+        };
+        let name = data.custom_name.clone();
         // `ItemFrame.canHurtWhenFixed`: only creative mode removes a fixed frame, item and all.
         let fixed = is_fixed_frame(data);
         if fixed && blow != Blow::Creative {
@@ -23393,11 +23557,24 @@ impl Region {
             // A knot gives nothing itself: the leads go back to the mobs' own drop.
             let own = match kind {
                 "minecraft:leash_knot" => None,
+                "minecraft:cushion" => cushion_item(data_color),
                 // `ArmorStand.brokenByAnything`: a blast leaves only what it wore.
                 "minecraft:armor_stand" if blow == Blow::Blast => None,
                 other => ferrite_item::item_id(other),
             };
-            drops.extend(own.map(|item| ferrite_item::ItemStack::with_count(item, 1)));
+            drops.extend(own.map(|item| {
+                let mut stack = ferrite_item::ItemStack::with_count(item, 1);
+                // `Cushion.getCushionItemStackWithData` keeps the name.
+                if kind == "minecraft:cushion"
+                    && let Some(name) = &name
+                {
+                    stack.components.insert(
+                        ferrite_item::component_ids::CUSTOM_NAME,
+                        ferrite_item::Component::Opaque(ferrite_nbt::Tag::String(name.clone())),
+                    );
+                }
+                stack
+            }));
         }
         let sound = match (kind, broken) {
             ("minecraft:painting", _) => "minecraft:entity.painting.break",
@@ -23406,6 +23583,7 @@ impl Region {
             ("minecraft:glow_item_frame", true) => "minecraft:entity.glow_item_frame.break",
             ("minecraft:glow_item_frame", false) => "minecraft:entity.glow_item_frame.remove_item",
             ("minecraft:armor_stand", _) => "minecraft:entity.armor_stand.break",
+            ("minecraft:cushion", _) => "minecraft:entity.cushion.break",
             _ => "minecraft:item.lead.untied",
         };
         self.play_sound_near(pos, sound, 1.0, 1.0);
@@ -27113,6 +27291,7 @@ impl Region {
                 deferred_golems.push(id);
             }
             self.hang_paintings(&mut *p, ctx);
+            self.set_cushions(&mut *p);
             self.tie_leads(&mut *p, ctx);
             let uuid = p.uuid;
             explosions.extend(
@@ -36032,6 +36211,37 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_cushion_drops_its_colour_and_name() {
+        let (mut region, ctx) = (Region::default(), tick_context());
+        let at = ferrite_math::Vec3::new(1.5, 65.0, 2.5);
+        let mut record =
+            ferrite_entity::non_mob::new_non_mob("minecraft:cushion", at, 0.0).unwrap();
+        record.data.custom_name = Some("Seat".to_owned());
+        record.data.metadata.set(
+            ferrite_entity::non_mob::CUSHION_COLOR_INDEX,
+            MetaValue::DyeColor(14),
+        );
+        let key = region.entities.insert(record);
+        assert!(region.is_placed_entity(key));
+        region.punch_placed(&ctx, key, Blow::Hit);
+        let dropped: Vec<_> = (region.entities.keys().iter())
+            .filter_map(|&key| region.entities.data(key))
+            .filter(|data| data.item.is_some())
+            .map(ferrite_entity::item::full_stack)
+            .collect();
+        let [stack] = &dropped[..] else {
+            panic!("dropped {dropped:?}");
+        };
+        assert_eq!(stack.name(), Some("minecraft:red_cushion"));
+        assert!(
+            stack
+                .components
+                .get(ferrite_item::component_ids::CUSTOM_NAME)
+                .is_some()
+        );
+    }
+
+    #[test]
     fn a_painting_falls_when_its_wall_is_gone() {
         let mut ctx = tick_context();
         let source = super::super::anvil::AnvilChunkSource::new_memory();
@@ -39910,6 +40120,12 @@ fn framed_map(
         return Ok(None);
     };
     super::map::store_for(&root, ferrite_command::gamerule::DATA_VERSION)?.live(id)
+}
+
+/// The item of a cushion with the dye colour `color`.
+fn cushion_item(color: i32) -> Option<u16> {
+    let dye = super::entity_layout::DYES.get(usize::try_from(color).ok()?)?;
+    ferrite_item::item_id(&format!("minecraft:{dye}_cushion"))
 }
 
 fn is_item_frame(kind: u16) -> bool {

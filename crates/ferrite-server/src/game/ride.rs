@@ -169,6 +169,8 @@ pub(super) fn is_controlled(vehicle: Uuid) -> bool {
 }
 
 static DISMOUNTS: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
+/// Rides that ended on purpose, for the next [`plan`] to stand their riders somewhere.
+static GOT_OFF: Mutex<Vec<(Uuid, Uuid)>> = Mutex::new(Vec::new());
 static RIDE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn rides() -> MutexGuard<'static, BTreeMap<Uuid, Seat>> {
@@ -324,7 +326,31 @@ pub fn dismount(rider: Uuid) -> Option<Uuid> {
     {
         set_controlled(vehicle, false);
     }
+    if let Some(vehicle) = removed {
+        GOT_OFF
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((rider, vehicle));
+    }
     removed
+}
+
+/// `Entity.getDismountLocationForPassenger`: whoever leaves a cushion stands on it. Other
+/// vehicles leave their riders where they sat.
+fn stand_up(state: &GameState, rider: Uuid, vehicle: Uuid) -> Option<Step> {
+    if vehicle_of(rider).is_some() || kind_key(state, vehicle) != Some("minecraft:cushion") {
+        return None;
+    }
+    let (seat, ..) = position(state, vehicle)?;
+    let (rider_pos, rider_is_player, rider_rot) = position(state, rider)?;
+    Some(Step::Move {
+        rider,
+        rider_is_player,
+        rider_pos,
+        rider_rot,
+        dimension: dimension_of(state, rider).unwrap_or(super::Dimension::Overworld),
+        to: [seat[0], seat[1] + box_height("minecraft:cushion")?, seat[2]],
+    })
 }
 
 /// Returns `Some(vehicle)` if `rider` is the controlling (first) passenger of `vehicle`.
@@ -589,6 +615,10 @@ pub fn plan(state: &GameState) -> Vec<Step> {
         if let Some(vehicle) = dismount(rider) {
             steps.push(Step::Detach { vehicle });
         }
+    }
+    let got_off = std::mem::take(&mut *GOT_OFF.lock().unwrap_or_else(|e| e.into_inner()));
+    for (rider, vehicle) in got_off {
+        steps.extend(stand_up(state, rider, vehicle));
     }
     let followers: Vec<(Uuid, Uuid)> = follows().iter().map(|(v, t)| (*v, *t)).collect();
     for (viewer, target) in followers {

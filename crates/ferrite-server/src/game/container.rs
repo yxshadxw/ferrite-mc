@@ -80,6 +80,8 @@ pub struct Containers {
     pub bottled_breath: u32,
     /// Paintings used on a wall this tick: the cell in front, the facing and the hand slot.
     pub hung: Vec<([i32; 3], i32, usize)>,
+    /// Cushions to set down: where, which way it faces and the inventory slot.
+    pub seats: Vec<([f64; 3], f32, usize)>,
     /// Fences clicked with a lead or an empty hand: led mobs are tied to them.
     pub tied: Vec<[i32; 3]>,
 }
@@ -175,6 +177,7 @@ impl Default for Containers {
             washed: Vec::new(),
             bottled_breath: 0,
             hung: Vec::new(),
+            seats: Vec::new(),
             tied: Vec::new(),
             shoulders: Vec::new(),
             fishing: Vec::new(),

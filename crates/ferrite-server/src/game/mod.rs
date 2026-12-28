@@ -37,6 +37,7 @@ mod blocks;
 mod composter;
 mod consume;
 mod cookers;
+mod cushion;
 mod entity_ops;
 mod generator;
 mod java_math;
