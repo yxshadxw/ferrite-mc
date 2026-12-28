@@ -25,6 +25,9 @@ use std::path::Path;
 
 use xxhash_rust::xxh32::xxh32;
 
+mod journal;
+pub use journal::{SaveKind, fworld_journal_path};
+
 const MAGIC: &[u8; 4] = b"FWRD";
 const VERSION_V2: u16 = 2;
 const VERSION_V3: u16 = 3;
@@ -149,11 +152,24 @@ impl CompressedChunkRecord {
 
 /// Cold compressed in-memory `.fworld` representation: stores pre-compressed chunks to minimize
 /// resident RAM and skips re-compressing unchanged chunks during atomic disk flushes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct FworldColdStore {
     pub spawn: [i32; 3],
     pub compression: BlobCompression,
     pub chunks: HashMap<(i32, i32), CompressedChunkRecord>,
+    save_state: std::sync::Mutex<journal::SaveState>,
+}
+
+/// A copy of the chunks that has not been saved anywhere: its first save writes all of it.
+impl Clone for FworldColdStore {
+    fn clone(&self) -> Self {
+        Self {
+            spawn: self.spawn,
+            compression: self.compression,
+            chunks: self.chunks.clone(),
+            save_state: Default::default(),
+        }
+    }
 }
 
 impl FworldColdStore {
@@ -162,12 +178,19 @@ impl FworldColdStore {
             spawn,
             compression,
             chunks: HashMap::new(),
+            save_state: Default::default(),
         }
+    }
+
+    fn store_record(&mut self, key: (i32, i32), record: CompressedChunkRecord) {
+        self.chunks.insert(key, record);
+        let state = self.save_state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.unsaved.insert(key);
     }
 
     pub fn insert_raw(&mut self, x: i32, z: i32, raw: &[u8]) -> Result<(), BlobError> {
         let rec = CompressedChunkRecord::compress(raw, self.compression)?;
-        self.chunks.insert((x, z), rec);
+        self.store_record((x, z), rec);
         Ok(())
     }
 
@@ -209,7 +232,7 @@ impl FworldColdStore {
         });
         for res in results {
             for (k, rec) in res? {
-                self.chunks.insert(k, rec);
+                self.store_record(k, rec);
             }
         }
         Ok(())
@@ -222,12 +245,36 @@ impl FworldColdStore {
             .transpose()
     }
 
+    /// Reads the blob at `path` and the saves in its journal.
     pub fn read_file(
         path: impl AsRef<Path>,
         target_compression: BlobCompression,
     ) -> Result<Self, BlobError> {
-        let mut reader =
-            std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(path.as_ref())?);
+        let path = path.as_ref();
+        // The journal first: a save that rewrites the blob removes it only afterwards, so
+        // this order never pairs an old blob with a missing journal.
+        let journal = match std::fs::read(fworld_journal_path(path)) {
+            Ok(data) => Some(data),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut store = Self::read_blob(path, target_compression)?;
+        store.replay(journal)?;
+        Ok(store)
+    }
+
+    /// The compression the blob at `path` was written with.
+    pub fn file_compression(path: impl AsRef<Path>) -> Result<BlobCompression, BlobError> {
+        let mut header = [0u8; 8];
+        std::fs::File::open(path)?.read_exact(&mut header)?;
+        if &header[0..4] != MAGIC {
+            return Err(BlobError::BadMagic);
+        }
+        BlobCompression::from_u8(header[6])
+    }
+
+    fn read_blob(path: &Path, target_compression: BlobCompression) -> Result<Self, BlobError> {
+        let mut reader = std::io::BufReader::with_capacity(256 * 1024, std::fs::File::open(path)?);
         let mut hdr = [0u8; HEADER_LEN_V3];
         let mut n = 0usize;
         while n < HEADER_LEN_V3 {
@@ -408,6 +455,7 @@ impl FworldColdStore {
             spawn,
             compression,
             chunks,
+            save_state: Default::default(),
         })
     }
 

@@ -37,7 +37,19 @@ pub fn create_fworld_snapshot(
         .map_or(0, |d| d.as_secs());
     let dest = backup_dir.join(format!("{stem}-{ts}.fworld"));
     let tmp = backup_dir.join(format!(".{stem}-{ts}.fworld.tmp"));
-    std::fs::copy(fworld_path, &tmp)?;
+    // Saves since the last rewrite are in the journal, so a plain copy would miss them.
+    if ferrite_world::fworld_journal_path(fworld_path).exists() {
+        let store = ferrite_world::FworldColdStore::file_compression(fworld_path)
+            .and_then(|compression| {
+                ferrite_world::FworldColdStore::read_file(fworld_path, compression)
+            })
+            .map_err(std::io::Error::other)?;
+        store
+            .write_file_atomic(&tmp)
+            .map_err(std::io::Error::other)?;
+    } else {
+        std::fs::copy(fworld_path, &tmp)?;
+    }
     std::fs::rename(&tmp, &dest)?;
 
     if keep > 0 {
