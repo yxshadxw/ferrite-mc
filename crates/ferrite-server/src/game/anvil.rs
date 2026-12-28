@@ -808,8 +808,20 @@ impl AnvilChunkSource {
             .find_structure(self.dimension, ids, at, radius, taken)
     }
 
-    /// The block of the loaded chunks nearest to `center`, within `radius` of it, whose state is
-    /// in `wanted` (indexed by state id).
+    /// A stored chunk as it was last saved, without loading it into the cache.
+    fn stored_chunk(&self, x: i32, z: i32) -> Option<Chunk> {
+        let column = if let Some(fworld) = &self.fworld {
+            let raw = fworld.world.read().ok()?.get_raw(x, z).ok()??;
+            column_from_nbt_bytes(&raw, self.dimension, &self.registry)
+        } else {
+            let path = self.path.as_ref()?;
+            read_column(path, &self.registry, self.dimension, x, z).transpose()?
+        };
+        column.ok().map(|(chunk, _)| chunk)
+    }
+
+    /// The block of the loaded and saved chunks nearest to `center`, within `radius` of it,
+    /// whose state is in `wanted` (indexed by state id).
     pub fn nearest_block(
         &self,
         center: [i32; 3],
@@ -820,33 +832,47 @@ impl AnvilChunkSource {
         let away = |a: i32, b: i32| i64::from(a - b) * i64::from(a - b);
         let limit = i64::from(radius) * i64::from(radius);
         let chunks = |at: i32| (at - radius) >> 4..=(at + radius) >> 4;
-        for cx in chunks(center[0]) {
-            for cz in chunks(center[2]) {
-                let Some(chunk) = self.chunk_arc(cx, cz) else {
+        // How far the nearest column of a chunk is, so that the search can stop early.
+        let gap = |chunk: i32, at: i32| (chunk * 16 - at).max(at - chunk * 16 - 15).max(0);
+        let near = |cx: i32, cz: i32| away(gap(cx, center[0]), 0) + away(gap(cz, center[2]), 0);
+        let mut order: Vec<(i32, i32)> = chunks(center[0])
+            .flat_map(|cx| chunks(center[2]).map(move |cz| (cx, cz)))
+            .filter(|&(cx, cz)| near(cx, cz) <= limit)
+            .collect();
+        order.sort_by_key(|&(cx, cz)| near(cx, cz));
+        for (cx, cz) in order {
+            if best.is_some_and(|(least, ..)| near(cx, cz) >= least) {
+                break;
+            }
+            let loaded = self.chunk_arc(cx, cz);
+            let stored = loaded
+                .is_none()
+                .then(|| self.stored_chunk(cx, cz))
+                .flatten();
+            let Some(chunk) = loaded.as_deref().or(stored.as_ref()) else {
+                continue;
+            };
+            let base = chunk.min_y();
+            for (index, section) in chunk.sections().iter().enumerate() {
+                if section.block_count() == 0 {
                     continue;
-                };
-                let base = chunk.min_y();
-                for (index, section) in chunk.sections().iter().enumerate() {
-                    if section.block_count() == 0 {
+                }
+                let blocks = section.blocks();
+                for cell in 0..4096_usize {
+                    let state = blocks.get(cell).and_then(|state| u16::try_from(state).ok());
+                    let Some(state) = state
+                        .filter(|state| wanted.get(usize::from(*state)).copied().unwrap_or(false))
+                    else {
                         continue;
-                    }
-                    let blocks = section.blocks();
-                    for cell in 0..4096_usize {
-                        let state = blocks.get(cell).and_then(|state| u16::try_from(state).ok());
-                        let Some(state) = state.filter(|state| {
-                            wanted.get(usize::from(*state)).copied().unwrap_or(false)
-                        }) else {
-                            continue;
-                        };
-                        let pos = [
-                            cx * 16 + (cell & 15) as i32,
-                            base + index as i32 * 16 + (cell >> 8) as i32,
-                            cz * 16 + ((cell >> 4) & 15) as i32,
-                        ];
-                        let distance = (0..3).map(|i| away(pos[i], center[i])).sum::<i64>();
-                        if distance <= limit && best.is_none_or(|(least, ..)| distance < least) {
-                            best = Some((distance, pos, state));
-                        }
+                    };
+                    let pos = [
+                        cx * 16 + (cell & 15) as i32,
+                        base + index as i32 * 16 + (cell >> 8) as i32,
+                        cz * 16 + ((cell >> 4) & 15) as i32,
+                    ];
+                    let distance = (0..3).map(|i| away(pos[i], center[i])).sum::<i64>();
+                    if distance <= limit && best.is_none_or(|(least, ..)| distance < least) {
+                        best = Some((distance, pos, state));
                     }
                 }
             }
@@ -4135,6 +4161,41 @@ mod tests {
             .save_forced_chunks(&key, &Default::default())
             .unwrap();
         assert!(open(Dimension::Nether).load_forced_chunks().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nearest_block_reads_chunks_that_are_only_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(
+            RuntimeRegistry::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../vanilla/26.3/generated"),
+            )
+            .unwrap(),
+        );
+        let open = || {
+            AnvilChunkSource::with_dimension(
+                dir.path().to_path_buf(),
+                registry.clone(),
+                None,
+                Dimension::Overworld,
+            )
+        };
+        let bell = ferrite_data::blocks::default_state("minecraft:bell").unwrap();
+        let first = open();
+        assert!(first.ensure_chunk_loaded(3, -2, std::time::Duration::from_secs(10)));
+        first.set_block(50, 200, -30, u32::from(bell)).unwrap();
+        first.flush_chunk(3, -2).await.unwrap();
+        drop(first);
+
+        let second = open();
+        let mut wanted = vec![false; usize::from(bell) + 1];
+        wanted[usize::from(bell)] = true;
+        assert_eq!(
+            second.nearest_block([0, 200, 0], 256, &wanted),
+            Some(([50, 200, -30], bell))
+        );
+        assert!(!second.chunk_resident(3, -2), "searching loads nothing");
     }
 
     #[tokio::test]
