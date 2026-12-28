@@ -1870,7 +1870,7 @@ pub fn new_mob_with_difficulty(
             crate::villager::VillagerType::Plains,
             [pos.x, pos.y, pos.z],
         );
-        state.offers = crate::villager::trader_offers(data.uuid);
+        state.draft_trader_offers(data.uuid);
         data.villager = Some(state);
     }
     if kind == MobKind::Piglin {

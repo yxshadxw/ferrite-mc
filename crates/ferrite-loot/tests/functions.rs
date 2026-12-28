@@ -46,20 +46,17 @@ impl LootHost for Host {
     fn exploration_map(
         &self,
         _origin: [f64; 3],
-        destinations: &[String],
-        decoration: &str,
-        zoom: i32,
-        _skip: bool,
+        map: &ferrite_loot::ExplorationMap,
     ) -> Option<Vec<(String, Tag)>> {
         assert!(
-            !destinations.is_empty(),
+            !map.destinations.is_empty(),
             "destination tag resolved to structures"
         );
         Some(vec![
             ("minecraft:map_id".to_owned(), Tag::Int(7)),
             (
                 "minecraft:custom_data".to_owned(),
-                Tag::String(format!("{decoration}/{zoom}")),
+                Tag::String(format!("{}/{}", map.decoration, map.zoom)),
             ),
         ])
     }

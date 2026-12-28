@@ -1419,7 +1419,7 @@ fn merchant_menu_trades_matching_inputs_and_tracks_uses() {
 }
 
 #[test]
-fn merchant_price_rises_with_demand_and_stops_at_max_uses() {
+fn merchant_price_rises_at_the_restock_and_sales_stop_at_max_uses() {
     let mut trade = merchant_trade(item("emerald", 4), item("bread", 1), 2, 2);
     trade.price_multiplier = 1.0;
     let mut f = Fixture::new(Menu::merchant(3, vec![trade]));
@@ -1427,9 +1427,9 @@ fn merchant_price_rises_with_demand_and_stops_at_max_uses() {
     f.set(0, item("emerald", 4));
     assert_eq!(f.slot(2), item("bread", 1));
     f.click(2, 0, Pickup);
-    // One sale raised the demand by one, and the multiplier is one item per demand point.
-    assert_eq!(f.menu.trades()[0].price(), 5);
-    f.set(0, item("emerald", 5));
+    // A sale alone does not change the price.
+    assert_eq!(f.menu.trades()[0].price(), 4);
+    f.set(0, item("emerald", 4));
     assert_eq!(f.slot(2), item("bread", 1));
     f.click(2, 0, Pickup);
     assert!(f.menu.trades()[0].is_out_of_stock());
@@ -1437,16 +1437,23 @@ fn merchant_price_rises_with_demand_and_stops_at_max_uses() {
     f.set(0, item("emerald", 9));
     assert!(f.slot(2).is_empty());
 
-    // Restocking clears the uses and the demand.
-    f.menu.set_trades(vec![merchant_trade(
-        item("emerald", 4),
-        item("bread", 1),
-        2,
-        2,
-    )]);
-    f.set(0, item("emerald", 4));
-    assert_eq!(f.slot(2), item("bread", 1));
-    assert_eq!(f.menu.trades()[0].price(), 4);
+    // `updateDemand`: selling out raises the demand by the uses, a restock without a sale
+    // lowers it again. A multiplier of a half then adds half the price per demand point.
+    let mut trade = f.menu.trades()[0].clone();
+    trade.price_multiplier = 0.5;
+    trade.restock();
+    assert_eq!((trade.uses, trade.demand, trade.price()), (0, 2, 8));
+    trade.restock();
+    trade.restock();
+    assert_eq!((trade.demand, trade.price()), (-2, 4));
+
+    // A renamed item pays as well as a plain one.
+    let mut named = item("emerald", 4);
+    named.components.insert(
+        ferrite_item::component_ids::REPAIR_COST,
+        ferrite_item::Component::RepairCost(1),
+    );
+    assert!(trade.satisfied_by(&named, &ItemStack::empty()));
 }
 
 #[test]

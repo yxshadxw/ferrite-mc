@@ -319,7 +319,10 @@ fn roll(table: &LootTable, context: &LootContext) -> Vec<ferrite_item::ItemStack
 }
 
 /// Rolls `table`, keeping the components loot functions attached and splitting oversized stacks.
-fn roll_stacks(table: &str, context: &LootContext) -> Option<Vec<ferrite_item::ItemStack>> {
+pub(super) fn roll_stacks(
+    table: &str,
+    context: &LootContext,
+) -> Option<Vec<ferrite_item::ItemStack>> {
     Some(split_stacks(super::drops::roll_table_stacks(
         table, context,
     )?))
@@ -368,7 +371,14 @@ pub fn roll_reward_table(table: &str) -> Result<Vec<ferrite_item::ItemStack>, St
 fn rolled(ctx: &CommandContext<Source>, from: From) -> Result<Rolled, CommandError> {
     match from {
         From::Loot => {
-            let stacks = roll(&*table(ctx)?, &LootContext::default());
+            let context = LootContext {
+                origin: Some(ctx.source().origin),
+                host: Some(super::drops::ServerLootHost::with_world(
+                    ctx.source().block_world().cloned(),
+                )),
+                ..LootContext::default()
+            };
+            let stacks = roll(&*table(ctx)?, &context);
             Ok(Rolled {
                 stacks,
                 table: None,

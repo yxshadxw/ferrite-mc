@@ -482,7 +482,7 @@ fn offer_from_nbt(c: &Compound) -> Option<ferrite_inventory::Trade> {
     trade.uses = int(c, "uses").unwrap_or(0).clamp(0, max_uses);
     trade.special_price = int(c, "special_price").unwrap_or(0);
     trade.price_multiplier = float(c, "price_multiplier").unwrap_or(0.05);
-    trade.demand = int(c, "demand").unwrap_or(0).max(0);
+    trade.demand = int(c, "demand").unwrap_or(0);
     Some(trade)
 }
 
@@ -627,7 +627,7 @@ fn villager_from_nbt(
     // A record saved before offers were persisted gets the same deterministic draw back.
     if state.offers.is_empty() && !matches!(state.profession, Profession::None | Profession::Nitwit)
     {
-        state.offers = villager::offers_for(state.profession, state.level, uuid);
+        state.draft_offers(uuid);
     }
     Some(state)
 }
@@ -1865,7 +1865,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 [pos.x, pos.y, pos.z],
             );
             if kind == MobKind::WanderingTrader {
-                state.offers = ferrite_entity::villager::trader_offers(data.uuid);
+                state.draft_trader_offers(data.uuid);
             }
             state
         });

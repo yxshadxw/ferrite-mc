@@ -381,7 +381,7 @@ pub struct ItemModifier {
     functions: Vec<Function>,
 }
 
-fn tag_of(value: &Value) -> Result<Tag, String> {
+pub(super) fn tag_of(value: &Value) -> Result<Tag, String> {
     ferrite_nbt::snbt::parse(&value.to_string()).map_err(|error| format!("invalid value: {error}"))
 }
 

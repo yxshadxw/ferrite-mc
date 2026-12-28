@@ -182,7 +182,7 @@ pub(crate) fn randomly(
     only_compatible: bool,
     data: &GameData,
     rng: &mut impl Rng,
-) {
+) -> Option<i32> {
     let is_book = stack.item == BOOK;
     let check = !is_book && only_compatible;
     let list: Vec<&Enchantment> = candidates(data, options)
@@ -190,7 +190,7 @@ pub(crate) fn randomly(
         .filter(|enchantment| !check || enchantment.supported.contains(&stack.item))
         .collect();
     if list.is_empty() {
-        return;
+        return None;
     }
     let chosen = list[rng.next_int(i32::try_from(list.len()).unwrap_or(i32::MAX)) as usize];
     // Mth.nextInt(random, min, max): min + nextInt(max - min + 1); the minimum level is 1.
@@ -199,4 +199,5 @@ pub(crate) fn randomly(
         *stack = LootStack::new(ENCHANTED_BOOK);
     }
     add_enchantment(stack, &chosen.id, level);
+    Some(level)
 }

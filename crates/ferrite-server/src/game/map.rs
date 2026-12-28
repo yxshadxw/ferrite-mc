@@ -22,7 +22,7 @@
 //!   directory.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
@@ -319,7 +319,14 @@ struct Inner {
     /// The maps in use, by id; `None` for a file that could not be read, so that it is not read
     /// again every tick.
     live: HashMap<i32, Option<SharedMap>>,
+    /// Structures an exploration map already led to, so that the next map leads to another one
+    /// (vanilla counts the references of a structure's start): world, structure, start chunk.
+    mapped: BTreeSet<MappedStructure>,
+    /// `mapped` changed since the last flush.
+    mapped_unsaved: bool,
 }
+
+type MappedStructure = (String, String, i32, i32);
 
 /// A map in use, shared by the regions that show it.
 pub type SharedMap = Arc<Mutex<LiveMap>>;
@@ -337,6 +344,7 @@ fn share(map: SavedMap) -> SharedMap {
 /// `&self` and holds one short mutex, never a world or region lock.
 pub struct MapStore {
     dir: PathBuf,
+    mapped_file: PathBuf,
     data_version: i32,
     inner: Mutex<Inner>,
 }
@@ -379,10 +387,13 @@ impl MapStore {
         }
         Ok(Self {
             dir,
+            mapped_file: world_root.join(MAPPED),
             data_version,
             inner: Mutex::new(Inner {
                 last_id: last,
                 live: HashMap::new(),
+                mapped: read_mapped(&world_root.join(MAPPED)),
+                mapped_unsaved: false,
             }),
         })
     }
@@ -457,9 +468,33 @@ impl MapStore {
         map
     }
 
+    /// Whether an exploration map already led to a structure start.
+    pub fn is_mapped(&self, world: &str, structure: &str, (x, z): (i32, i32)) -> bool {
+        self.lock()
+            .mapped
+            .contains(&(world.to_owned(), structure.to_owned(), x, z))
+    }
+
+    /// Remembers that an exploration map led to a structure start.
+    pub fn set_mapped(&self, world: &str, structure: &str, (x, z): (i32, i32)) {
+        let mut inner = self.lock();
+        let start = (world.to_owned(), structure.to_owned(), x, z);
+        inner.mapped_unsaved |= inner.mapped.insert(start);
+    }
+
     /// Writes every map that was drawn on or marked since the last call, and forgets the maps
     /// nobody is looking at. Regions keep running meanwhile.
     pub fn flush(&self) {
+        let mapped = {
+            let mut inner = self.lock();
+            std::mem::take(&mut inner.mapped_unsaved).then(|| inner.mapped.clone())
+        };
+        if let Some(mapped) = mapped
+            && let Err(error) = write_mapped(&self.mapped_file, &mapped, self.data_version)
+        {
+            tracing::error!("could not save which structures have maps: {error}");
+            self.lock().mapped_unsaved = true;
+        }
         let live: Vec<_> = self
             .lock()
             .live
@@ -563,6 +598,67 @@ fn read_counter(bytes: &[u8]) -> Result<i32, MapError> {
     }
 }
 
+/// Where [`Inner::mapped`] is kept, below the world directory.
+const MAPPED: &str = "data/ferrite/mapped_structures.dat";
+
+fn write_mapped(
+    path: &Path,
+    mapped: &BTreeSet<MappedStructure>,
+    data_version: i32,
+) -> Result<(), MapError> {
+    let structures = mapped
+        .iter()
+        .map(|(world, structure, x, z)| {
+            Compound::from_iter([
+                ("world".into(), Tag::String(world.clone())),
+                ("structure".into(), Tag::String(structure.clone())),
+                ("chunk".into(), Tag::IntArray(vec![*x, *z])),
+            ])
+        })
+        .collect();
+    let root = Compound::from_iter([
+        ("structures".into(), compound_list(structures)),
+        ("DataVersion".into(), Tag::Int(data_version)),
+    ]);
+    let bytes = binary::write_compressed("", &Tag::Compound(root), binary::Compression::Gzip)
+        .map_err(|error| MapError::Malformed(error.to_string()))?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(write_atomic(path, &bytes)?)
+}
+
+fn read_mapped(path: &Path) -> BTreeSet<MappedStructure> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeSet::new();
+    };
+    let Ok((_, Tag::Compound(root))) = binary::read_compressed(&bytes, binary::Compression::Gzip)
+    else {
+        tracing::warn!("ignoring unreadable {}", path.display());
+        return BTreeSet::new();
+    };
+    let Some(Tag::List(List::Compound(structures))) = root.get("structures") else {
+        return BTreeSet::new();
+    };
+    structures
+        .iter()
+        .filter_map(|entry| {
+            match (
+                entry.get("world"),
+                entry.get("structure"),
+                entry.get("chunk"),
+            ) {
+                (Some(Tag::String(world)), Some(Tag::String(id)), Some(Tag::IntArray(chunk)))
+                    if chunk.len() == 2 =>
+                {
+                    Some((world.clone(), id.clone(), chunk[0], chunk[1]))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
@@ -659,6 +755,19 @@ mod tests {
             entity_id: 17,
         });
         map
+    }
+
+    #[test]
+    fn structures_with_a_map_are_remembered_over_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MapStore::open(dir.path(), 4000).unwrap();
+        let world = "minecraft:overworld";
+        store.set_mapped(world, "minecraft:mansion", (3, -4));
+        store.flush();
+        let again = MapStore::open(dir.path(), 4000).unwrap();
+        assert!(again.is_mapped(world, "minecraft:mansion", (3, -4)));
+        assert!(!again.is_mapped(world, "minecraft:mansion", (3, 4)));
+        assert!(!again.is_mapped(world, "minecraft:monument", (3, -4)));
     }
 
     #[test]

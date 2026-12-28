@@ -1399,6 +1399,7 @@ mod redstone;
 mod region;
 mod selectors;
 mod survival;
+mod trades;
 mod trial_spawner;
 mod wandering_trader;
 

@@ -51,6 +51,15 @@ pub type StructureStart = (String, [i32; 6]);
 /// Search radius, in blocks, of `/locate structure` and eyes of ender.
 pub(super) const STRUCTURE_SEARCH_RADIUS: i32 = 100;
 
+/// A structure start [`ChunkGenerator::find_structure`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FoundStructure {
+    pub id: &'static str,
+    pub chunk: (i32, i32),
+    /// Where commands and maps point at (`StructurePlacement.getLocatePos`).
+    pub at: [i32; 2],
+}
+
 pub trait ChunkGenerator: Send + Sync {
     /// Generates the full column at chunk coordinates `(x, z)` for `dimension`.
     fn generate(&self, dimension: super::Dimension, x: i32, z: i32) -> anyhow::Result<Generated>;
@@ -112,6 +121,19 @@ pub trait ChunkGenerator: Send + Sync {
         _radius: i32,
     ) -> anyhow::Result<Option<(i32, i32, i32)>> {
         anyhow::bail!("this generator has no structures")
+    }
+
+    /// The nearest of the structures `ids`, like [`Self::locate_structure`], leaving out the
+    /// starts `taken` names (structure id and start chunk).
+    fn find_structure(
+        &self,
+        _dimension: super::Dimension,
+        _ids: &[String],
+        _at: [i32; 2],
+        _radius: i32,
+        _taken: &dyn Fn(&str, (i32, i32)) -> bool,
+    ) -> Option<FoundStructure> {
+        None
     }
 
     /// Runs the vanilla `/place feature|jigsaw|structure` described by `argument`

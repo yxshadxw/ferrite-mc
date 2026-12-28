@@ -131,10 +131,17 @@ pub(super) fn static_markers(stack: &ItemStack) -> Vec<StaticMarker> {
         .collect()
 }
 
-fn is_filled_map(stack: &ItemStack) -> bool {
-    static FILLED: std::sync::LazyLock<Option<u16>> =
-        std::sync::LazyLock::new(|| ferrite_item::item_id("minecraft:filled_map"));
-    !stack.is_empty() && Some(stack.item) == *FILLED
+/// The item is a vanilla `MapItem`: a filled map or one of the explorer maps.
+pub(super) fn is_map_item(stack: &ItemStack) -> bool {
+    static MAPS: std::sync::LazyLock<Vec<u16>> = std::sync::LazyLock::new(|| {
+        let items = ferrite_data::registries::entries("minecraft:item").unwrap_or_default();
+        items
+            .iter()
+            .filter(|name| name.ends_with("_map"))
+            .filter_map(|name| ferrite_item::item_id(name))
+            .collect()
+    });
+    !stack.is_empty() && MAPS.contains(&stack.item)
 }
 
 impl Player {
@@ -146,7 +153,7 @@ impl Player {
         let mut carried: Vec<(i32, usize, bool)> = Vec::new();
         for slot in 0..ferrite_inventory::SIZE {
             let stack = self.inventory.get(slot);
-            if is_filled_map(stack)
+            if is_map_item(stack)
                 && let Some(id) = map_id(stack)
             {
                 let held = hands.contains(&slot);
@@ -278,6 +285,15 @@ mod tests {
         let mut map = SavedMap::fresh(300.0, 300.0, 1, true, false, "ferrite:arena");
         map.colors[10] = 33;
         map
+    }
+
+    #[test]
+    fn explorer_maps_are_maps_and_the_empty_map_is_not() {
+        for name in ["filled_map", "buried_treasure_map", "ocean_monument_map"] {
+            assert!(is_map_item(&item(name, 1)), "{name}");
+        }
+        assert!(!is_map_item(&item("map", 1)));
+        assert!(!is_map_item(&ItemStack::empty()));
     }
 
     #[test]

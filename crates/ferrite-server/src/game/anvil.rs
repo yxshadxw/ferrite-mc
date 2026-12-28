@@ -789,6 +789,19 @@ impl AnvilChunkSource {
         Some(terrain.locate_structure(self.dimension, target, x, z, radius))
     }
 
+    /// The nearest of the structures `ids` that `taken` does not name.
+    pub fn find_structure(
+        &self,
+        ids: &[String],
+        at: [i32; 2],
+        radius: i32,
+        taken: &dyn Fn(&str, (i32, i32)) -> bool,
+    ) -> Option<super::generator::FoundStructure> {
+        self.terrain
+            .as_ref()?
+            .find_structure(self.dimension, ids, at, radius, taken)
+    }
+
     /// The block of the loaded chunks nearest to `center`, within `radius` of it, whose state is
     /// in `wanted` (indexed by state id).
     pub fn nearest_block(

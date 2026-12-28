@@ -4012,7 +4012,7 @@ impl Player {
         }
         let held = self.inventory.get(self.hand_slot(p.hand.0)).clone();
         // Vanilla `MapItem.useOn`: a banner is marked on the map, or its mark comes off.
-        if held.name() == Some("minecraft:filled_map")
+        if super::map_menu::is_map_item(&held)
             && let Some(banner) =
                 super::map_live::banner_at(&source, [clicked.x, clicked.y, clicked.z])
         {
@@ -9041,11 +9041,10 @@ pub(super) fn apply_trade_sync(
         .zip(trades)
         .map(|(offer, (uses, _))| (*uses - offer.uses).max(0))
         .sum();
-    for (offer, (uses, demand)) in villager.offers.iter_mut().zip(trades) {
+    for (offer, (uses, _)) in villager.offers.iter_mut().zip(trades) {
         // Independent open menus hold snapshots. An older one must not roll back a newer
         // sale and make that same sale look new when the newer snapshot arrives again.
         offer.uses = offer.uses.max(*uses);
-        offer.demand = offer.demand.max(*demand);
     }
     if village {
         for _ in 0..sold {
@@ -11242,6 +11241,7 @@ impl Region {
         );
         if has_villager {
             ferrite_entity::villager::tick_all(&mut self.entities, blocks, day_time, game_time);
+            super::trades::draw_drafted(&mut self.entities, ctx.source.as_ref(), &mut self.rng);
             self.sync_villager_beds(ctx);
             ferrite_entity::villager::tick_breeding(&mut self.entities, blocks, &mut self.rng);
             if game_time % 20 == 0 {
@@ -30580,7 +30580,7 @@ mod tests {
 
         let villager = entities.data(key).unwrap().villager.as_ref().unwrap();
         assert_eq!(villager.offers[0].uses, 1);
-        assert_eq!(villager.offers[0].demand, 1);
+        assert_eq!(villager.offers[0].demand, 0);
         assert_eq!(
             villager
                 .gossips
@@ -30750,7 +30750,7 @@ mod tests {
         alice_menu[0].on_sale();
         assert_eq!(merge_trader_trades(&mut store, alice, uuid, &alice_menu), 1);
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 1));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 0));
         assert_eq!(
             villager
                 .gossips
@@ -30762,7 +30762,7 @@ mod tests {
         // villager nor credit Alice's sale to Bob.
         assert_eq!(merge_trader_trades(&mut store, bob, uuid, &bob_menu), 0);
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 1));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 0));
         assert_eq!(
             villager
                 .gossips
@@ -30789,7 +30789,7 @@ mod tests {
             0
         );
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 2));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(
             villager
                 .offers_for_player(alice)
@@ -30889,7 +30889,7 @@ mod tests {
             0
         );
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 1));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (1, 0));
         assert_eq!(
             villager
                 .gossips
@@ -34546,7 +34546,7 @@ mod tests {
         );
 
         let villager = store.data(key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 2));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(villager.offers[0].is_out_of_stock());
         assert_eq!(
             villager
@@ -34652,7 +34652,7 @@ mod tests {
         );
 
         let villager = new.data(new_key).unwrap().villager.as_ref().unwrap();
-        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 2));
+        assert_eq!((villager.offers[0].uses, villager.offers[0].demand), (2, 0));
         assert!(villager.offers[0].is_out_of_stock());
         assert_eq!(
             villager

@@ -472,7 +472,11 @@ pub(super) fn save_items(items: &[ItemStack]) -> Tag {
 ///
 /// Not reproduced: `LootTableSeed` (the roll is always fresh) and the opener's luck and position
 /// in the loot context. A table this server does not know is left in place.
-pub fn unpack_loot_tables(source: &AnvilChunkSource, opened: &Opened, seed: u64) -> Vec<String> {
+pub fn unpack_loot_tables(
+    source: &std::sync::Arc<AnvilChunkSource>,
+    opened: &Opened,
+    seed: u64,
+) -> Vec<String> {
     let mut unpacked = Vec::new();
     for (index, &[x, y, z]) in opened.parts.iter().enumerate() {
         let Some(Tag::String(table)) = source
@@ -481,7 +485,15 @@ pub fn unpack_loot_tables(source: &AnvilChunkSource, opened: &Opened, seed: u64)
         else {
             continue;
         };
-        let Ok(rolled) = super::commands_loot::roll_reward_table(&table) else {
+        // `withParameter(ORIGIN, Vec3.atCenterOf(pos))`.
+        let context = ferrite_loot::LootContext {
+            origin: Some([x, y, z].map(|axis| f64::from(axis) + 0.5)),
+            host: Some(super::drops::ServerLootHost::with_world(Some(
+                source.clone(),
+            ))),
+            ..Default::default()
+        };
+        let Some(rolled) = super::commands_loot::roll_stacks(&table, &context) else {
             continue;
         };
         let mut rng = ferrite_entity::Rng::new(seed.wrapping_add(index as u64));

@@ -26,7 +26,9 @@ use parking_lot::RwLock;
 
 use super::Dimension;
 use super::fx::{FxHasher, FxMap, FxSet};
-use super::generator::{ChunkGenerator, Generated, Placed, StructureStart, TreeContext};
+use super::generator::{
+    ChunkGenerator, FoundStructure, Generated, Placed, StructureStart, TreeContext,
+};
 
 const WORLDGEN_CACHE_SHARDS: usize = 16;
 
@@ -1349,6 +1351,84 @@ fn structure_chunk_in_region(
     s = (s ^ (s >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     let oz = (s % range) as i32;
     (reg_x * spacing + ox, reg_z * spacing + oz)
+}
+
+impl RustGenerator {
+    /// Vanilla `ChunkGenerator.findNearestMapStructure`.
+    fn nearest_start(
+        &self,
+        dimension: Dimension,
+        wanted: &dyn Fn(&StructureSpec) -> bool,
+        [x, z]: [i32; 2],
+        radius: i32,
+        taken: &dyn Fn(&str, (i32, i32)) -> bool,
+    ) -> Option<FoundStructure> {
+        let specs =
+            || (STRUCTURE_SPECS.iter()).filter(|spec| spec.dimension == dimension && wanted(spec));
+        let away = |[a, b]: [i32; 2]| i64::from(a - x).pow(2) + i64::from(b - z).pow(2);
+        let start_of = |spec: &StructureSpec, rx: i32, rz: i32| {
+            self.spec_start_chunk(spec, rx, rz)
+                .filter(|chunk| !taken(spec.id, *chunk))
+        };
+        let mut best: Option<FoundStructure> = None;
+        // The strongholds are known places: the one whose chunk's middle is the nearest.
+        if let Some(spec) = specs().find(|spec| spec.id == "minecraft:stronghold") {
+            let cells = self.stronghold_cells();
+            let mut cells: Vec<_> = cells.iter().map(|(cell, chunk)| (*chunk, *cell)).collect();
+            cells.sort_by_key(|((cx, cz), _)| away([cx * 16 + 8, cz * 16 + 8]));
+            best = (cells.into_iter())
+                .find_map(|(_, (rx, rz))| start_of(spec, rx, rz))
+                .map(|(cx, cz)| FoundStructure {
+                    id: spec.id,
+                    chunk: (cx, cz),
+                    at: [cx * 16, cz * 16],
+                });
+        }
+        // The structures of one set share their places.
+        let mut sets: Vec<(_, Vec<&StructureSpec>)> = Vec::new();
+        for spec in specs().filter(|spec| spec.id != "minecraft:stronghold") {
+            let key = (spec.spacing, spec.separation, spec.salt);
+            match sets.iter_mut().find(|(set, _)| *set == key) {
+                Some((_, members)) => members.push(spec),
+                None => sets.push((key, vec![spec])),
+            }
+        }
+        for ring in 0..=radius {
+            let mut found = false;
+            for ((spacing, ..), members) in &sets {
+                let rx = x.div_euclid(16).div_euclid(*spacing);
+                let rz = z.div_euclid(16).div_euclid(*spacing);
+                let start = (-ring..=ring)
+                    .flat_map(|dx| (-ring..=ring).map(move |dz| (dx, dz)))
+                    .filter(|(dx, dz)| dx.abs() == ring || dz.abs() == ring)
+                    .find_map(|(dx, dz)| {
+                        (members.iter())
+                            .find_map(|spec| Some((spec.id, start_of(spec, rx + dx, rz + dz)?)))
+                    });
+                if let Some((id, (cx, cz))) = start {
+                    // `StructurePlacement.locateOffset`.
+                    let offset = if id == "minecraft:buried_treasure" {
+                        9
+                    } else {
+                        0
+                    };
+                    let at = [cx * 16 + offset, cz * 16 + offset];
+                    if best.is_none_or(|best| away(at) < away(best.at)) {
+                        best = Some(FoundStructure {
+                            id,
+                            chunk: (cx, cz),
+                            at,
+                        });
+                    }
+                    found = true;
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        best
+    }
 }
 
 /// Whether `target` (a structure id, or `#tag`; the `minecraft:` namespace is optional) selects
@@ -5082,63 +5162,21 @@ impl ChunkGenerator for RustGenerator {
         z: i32,
         radius: i32,
     ) -> anyhow::Result<Option<(i32, i32, i32)>> {
-        let specs = || {
-            (STRUCTURE_SPECS.iter())
-                .filter(|spec| spec.dimension == dimension && structure_matches(spec, target))
-        };
-        let away = |[a, b]: [i32; 2]| i64::from(a - x).pow(2) + i64::from(b - z).pow(2);
-        let mut best: Option<[i32; 2]> = None;
-        // The strongholds are known places: the one whose chunk's middle is the nearest.
-        if let Some(spec) = specs().find(|spec| spec.id == "minecraft:stronghold") {
-            let cells = self.stronghold_cells();
-            let mut cells: Vec<_> = cells.iter().map(|(cell, chunk)| (*chunk, *cell)).collect();
-            cells.sort_by_key(|((cx, cz), _)| away([cx * 16 + 8, cz * 16 + 8]));
-            best = (cells.into_iter())
-                .find_map(|(_, (rx, rz))| self.spec_start_chunk(spec, rx, rz))
-                .map(|(cx, cz)| [cx * 16, cz * 16]);
-        }
-        // The structures of one set share their places.
-        let mut sets: Vec<(_, Vec<&StructureSpec>)> = Vec::new();
-        for spec in specs().filter(|spec| spec.id != "minecraft:stronghold") {
-            let key = (spec.spacing, spec.separation, spec.salt);
-            match sets.iter_mut().find(|(set, _)| *set == key) {
-                Some((_, members)) => members.push(spec),
-                None => sets.push((key, vec![spec])),
-            }
-        }
-        for ring in 0..=radius {
-            let mut found = false;
-            for ((spacing, ..), members) in &sets {
-                let rx = x.div_euclid(16).div_euclid(*spacing);
-                let rz = z.div_euclid(16).div_euclid(*spacing);
-                let start = (-ring..=ring)
-                    .flat_map(|dx| (-ring..=ring).map(move |dz| (dx, dz)))
-                    .filter(|(dx, dz)| dx.abs() == ring || dz.abs() == ring)
-                    .find_map(|(dx, dz)| {
-                        (members.iter()).find_map(|spec| {
-                            let start = self.spec_start_chunk(spec, rx + dx, rz + dz)?;
-                            Some((spec.id, start))
-                        })
-                    });
-                if let Some((id, (cx, cz))) = start {
-                    // `StructurePlacement.locateOffset`.
-                    let offset = if id == "minecraft:buried_treasure" {
-                        9
-                    } else {
-                        0
-                    };
-                    let at = [cx * 16 + offset, cz * 16 + offset];
-                    if best.is_none_or(|best| away(at) < away(best)) {
-                        best = Some(at);
-                    }
-                    found = true;
-                }
-            }
-            if found {
-                break;
-            }
-        }
-        Ok(best.map(|[x, z]| (x, 0, z)))
+        let wanted = |spec: &StructureSpec| structure_matches(spec, target);
+        let found = self.nearest_start(dimension, &wanted, [x, z], radius, &|_, _| false);
+        Ok(found.map(|found| (found.at[0], 0, found.at[1])))
+    }
+
+    fn find_structure(
+        &self,
+        dimension: Dimension,
+        ids: &[String],
+        at: [i32; 2],
+        radius: i32,
+        taken: &dyn Fn(&str, (i32, i32)) -> bool,
+    ) -> Option<FoundStructure> {
+        let wanted = |spec: &StructureSpec| ids.iter().any(|id| structure_matches(spec, id));
+        self.nearest_start(dimension, &wanted, at, radius, taken)
     }
 
     fn structure_starts(
