@@ -182,7 +182,7 @@ def scenario(port, console):
     return screen_stats(packets)
 
 
-def run(folder, eula, command, probe=scenario):
+def run(folder, eula, command, probe=scenario, prepare=None):
     folder.mkdir()
     (folder / "eula.txt").symlink_to(eula)
     with socket.socket() as listener:
@@ -213,6 +213,8 @@ threads = 2
 [worldgen]
 seed = "1"
 """)
+    if prepare is not None:
+        prepare(folder)
     with (folder / "log").open("w") as log:
         process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE,
                                    stdout=log, stderr=subprocess.STDOUT, text=True,

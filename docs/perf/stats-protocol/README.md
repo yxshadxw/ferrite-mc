@@ -25,6 +25,7 @@ cargo build --release -p ferrite-server --bin ferrite-server
 python3 -B tools/compare_stats.py "$ACCEPTED_EULA" --extended > stats.json
 python3 -B tools/check_editor_packets.py "$ACCEPTED_EULA"
 python3 -B tools/check_automatic_scores.py "$ACCEPTED_EULA"
+python3 -B tools/check_configuration_packets.py "$ACCEPTED_EULA"
 ```
 
 확장 시나리오에서는 횃불을 설치한 자리에 채굴 패킷을 보내고 드롭을 습득한다. 참나무 원목으로 판자 네 개를 제작하고 내구도가 1 남은 철검으로 닭을 처치한다. 소를 피해 출처로 지정한 명령으로 사망한다. 전리품 위치에 따라 닭고기 습득이 달라지는 것을 확인하고 두 서버 모두 몹 전리품을 껐다. 난이도도 양쪽 모두 보통으로 명시했다. 몹 AI는 이 시나리오의 검증 대상에서 제외했다.
@@ -40,6 +41,10 @@ python3 -B tools/check_automatic_scores.py "$ACCEPTED_EULA"
 봇이 패킷 전송과 콘솔 입력 사이를 실제 경과 시간으로 기다린다. 서버별 틱 경계와 처리 지연에 따라 접속, 사망, 퇴장이 서로 다른 틱에 반영될 수 있다. 같은 틱 수를 강제한 시험은 아니므로 시간 차이 중 집계 로직이 차지하는 부분은 분리할 수 없다. 이 비교는 모든 custom 통계의 동작 일치를 입증하지 않는다.
 
 초기 대조에서는 마지막 일격의 철검 사용과 사망 원인인 소가 Ferrite에 기록되지 않았다. 내구도 차감 전에 무기 사용을 기록하고, 피해 출처 정보를 플레이어 소유 리전에 전달한 뒤 두 값이 모두 1로 일치했다. 최초 비교용 봇은 화이트리스트, 순간이동 확인 본문 누락, 클라이언트 틱 종료 누락으로 접속이나 이동에 실패했다. 로컬 전용 화이트리스트 설정과 프로토콜 777 형식으로 수정했다.
+
+## 설정 단계
+
+`tools/check_configuration_packets.py`는 기본 설정의 transfer 거절, 허용한 서버에서 한국어 행동 강령 안내와 응답, 색상과 문구가 담긴 필수 리소스팩 안내, 거절 시 연결 종료와 성공 시 설정 완료를 확인한다. 봇이 성공·거절 상태를 직접 전송한다. 실제 리소스팩 다운로드는 시험하지 않는다. 설정 재진입과 쿠키 교환은 `ferrite-net`의 TCP 테스트에서 별도로 검증한다.
 
 ## 두 플레이어의 점수판
 
