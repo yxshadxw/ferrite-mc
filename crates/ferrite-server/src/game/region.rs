@@ -5568,6 +5568,18 @@ impl Player {
                 },
             );
         }
+        for instance in ticks.restored {
+            send(
+                self,
+                &UpdateMobEffect {
+                    entity_id: VarInt(self.entity),
+                    effect: VarInt(instance.effect),
+                    amplifier: VarInt(instance.amplifier),
+                    duration: VarInt(instance.duration),
+                    flags: instance.flags(),
+                },
+            );
+        }
         self.apply_effect_events(ticks.events);
         self.refresh_attributes();
     }
