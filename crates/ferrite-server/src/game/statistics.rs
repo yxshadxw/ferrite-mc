@@ -88,11 +88,14 @@ impl Counters {
         self.award("minecraft:dropped", item, count);
         self.award("minecraft:custom", "minecraft:drop", 1);
     }
-    fn award(&mut self, category: &str, name: &str, count: i32) {
+    pub(super) fn award(&mut self, category: &str, name: &str, count: i32) {
         if count <= 0 {
             return;
         }
-        let values = self.other.entry(category.to_owned()).or_default();
+        if !self.other.contains_key(category) {
+            self.other.insert(category.to_owned(), BTreeMap::new());
+        }
+        let values = self.other.get_mut(category).unwrap();
         if let Some(value) = values.get_mut(name) {
             *value = value.saturating_add(count);
         } else {

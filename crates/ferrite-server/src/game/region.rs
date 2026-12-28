@@ -2819,6 +2819,7 @@ impl TraderSync<'_> {
         }
         let xp = player.take_trader_xp();
         let sold = merge_trader_trades(self.entities, player.uuid, trader, &trades);
+        player.stats.custom("minecraft:traded_with_villager", sold);
         push_trades(player.uuid, player.pos[1], sold);
         if sold > 0 || xp > 0 {
             add_trader_xp(self.entities, trader, xp);
@@ -4071,6 +4072,7 @@ impl Player {
                     self.inventory
                         .set(slot, held.copy_with_count(held.count - 1));
                 }
+                self.stats.custom("minecraft:interact_with_campfire", 1);
                 self.sync_block_entity([clicked.x, clicked.y, clicked.z]);
                 return;
             }
@@ -4458,6 +4460,7 @@ impl Player {
                 .block(clicked.x, clicked.y + 1, clicked.z)
                 .and_then(|state| u16::try_from(state).ok())
                 .is_none_or(is_air_state);
+            self.stats.custom("minecraft:tune_noteblock", 1);
             self.note_blocks
                 .push(([clicked.x, clicked.y, clicked.z], tuned, above_air));
             send(
@@ -4580,6 +4583,9 @@ impl Player {
         drop(positions);
         if placed {
             self.changed_blocks.push([target.x, target.y, target.z]);
+            if let Some(name) = item.name() {
+                self.stats.used(name);
+            }
             if ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
                 matches!(
                     name,
@@ -5086,6 +5092,7 @@ impl Player {
                     .and_then(|source| source.block(pos[0], pos[1] + 1, pos[2]))
                     .and_then(|state| u16::try_from(state).ok())
                     .is_none_or(is_air_state);
+                self.stats.custom("minecraft:play_noteblock", 1);
                 self.note_blocks.push((pos, state, above_air));
             }
             "minecraft:dragon_egg" => {
@@ -5416,6 +5423,7 @@ impl Player {
         } else {
             combat::damage_after_armor(amount, armor.defense, armor.toughness)
         };
+        let mut resisted = 0.0;
         let amount = if kind.bypasses_effects() {
             amount
         } else {
@@ -5423,7 +5431,9 @@ impl Player {
                 amount
             } else {
                 let reduction = self.effects.attributes().damage_reduction as f32;
-                (amount * (1.0 - reduction)).max(0.0)
+                let left = (amount * (1.0 - reduction)).max(0.0);
+                resisted = amount - left;
+                left
             };
             if kind.bypasses_enchantments() {
                 after_res
@@ -5451,6 +5461,11 @@ impl Player {
         ) else {
             return false;
         };
+        self.stats.damage("minecraft:damage_resisted", resisted);
+        let absorbed = self.survival.absorption.min(amount);
+        self.stats.damage("minecraft:damage_absorbed", absorbed);
+        self.stats
+            .damage("minecraft:damage_taken", amount - absorbed);
         let full = self.survival.take_hit(kind, dealt, amount);
         // Vanilla `LivingEntity.hurtArmor`: non-bypassing damage wears equipped armor pieces.
         if !kind.bypasses_armor() && raw_amount > 0.0 {
@@ -6081,6 +6096,10 @@ impl Player {
         // `fall_from_height` and `fall_after_explosion` fire when a fall ends, with the
         // distance and start height the survival tick just recorded.
         if let Some((distance, start_y)) = self.survival.last_fall.take() {
+            if distance >= 2.0 {
+                self.stats
+                    .custom("minecraft:fall_one_cm", (distance * 100.0).round() as i32);
+            }
             self.survival.last_fall_location = None;
             // `FarmlandBlock.fallOn`: the higher the fall, the likelier the soil is trampled.
             let below_y = (self.pos[1] - 0.2).floor() as i32;
@@ -6272,6 +6291,7 @@ impl Player {
         }
         // A spyglass is held to the eye; the region reports what it is looking at (`using_item`).
         if stack.name() == Some("minecraft:spyglass") {
+            self.stats.used("minecraft:spyglass");
             self.survival.using_spyglass = true;
             return;
         }
@@ -6696,6 +6716,7 @@ impl Player {
             return;
         }
         if let Some(name) = stack.name() {
+            self.stats.used(name);
             super::recipe_unlock::CONSUMED
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -8924,6 +8945,7 @@ impl Player {
                                 continue;
                             }
                             let from = std::mem::replace(&mut self.pos, to);
+                            self.moved_stats(from, p.flags & 1 != 0);
                             self.set_ground(p.flags & 1 != 0);
                             self.note_fall_step(from[1]);
                             changed = true;
@@ -8959,6 +8981,7 @@ impl Player {
                             let from = std::mem::replace(&mut self.pos, to);
                             self.yaw = p.yaw;
                             self.pitch = p.pitch;
+                            self.moved_stats(from, p.flags & 1 != 0);
                             self.set_ground(p.flags & 1 != 0);
                             self.note_fall_step(from[1]);
                             changed = true;
@@ -12455,6 +12478,9 @@ impl Region {
                         self.entities.insert(record);
                     }
                     if let Some(player) = bred.cause {
+                        if let Some(p) = self.players.get_mut(&player) {
+                            p.stats.custom("minecraft:animals_bred", 1);
+                        }
                         super::recipe_unlock::BRED
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -13178,6 +13204,9 @@ impl Region {
                 })
                 .unwrap_or_default();
             if let Some(killer) = killer {
+                if let Some(p) = self.players.get_mut(&killer) {
+                    p.stats.killed(kind.name());
+                }
                 super::recipe_unlock::KILLS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -15282,6 +15311,7 @@ impl Region {
             villager.offers
         };
         if let Some(p) = self.players.get_mut(&player) {
+            p.stats.custom("minecraft:talked_to_villager", 1);
             p.open_merchant_offers(
                 state.kind.display_name(),
                 offers,
@@ -15314,7 +15344,8 @@ impl Region {
             .collect();
         for (player, trader, trades, xp) in open {
             let sold = merge_trader_trades(&mut self.entities, player, trader, &trades);
-            if let Some(at) = self.players.get(&player) {
+            if let Some(at) = self.players.get_mut(&player) {
+                at.stats.custom("minecraft:traded_with_villager", sold);
                 push_trades(player, at.pos[1], sold);
             }
             add_trader_xp(&mut self.entities, trader, xp);
@@ -19879,6 +19910,10 @@ impl Region {
                 let died = matches!(hurt, mob::Hurt::Died);
                 let left = mob::state(&self.entities, key).map_or(0.0, |m| m.health);
                 self.damage_hearts(bbox.center(), health - left.max(0.0));
+                if let Some(p) = self.players.get_mut(&uuid) {
+                    p.stats
+                        .damage("minecraft:damage_dealt", health - left.max(0.0));
+                }
                 if matches!(hurt, mob::Hurt::Survived { .. } | mob::Hurt::Died) {
                     if fire_aspect > 0 && !mob_kind.is_some_and(mob::MobKind::is_fire_immune) {
                         mob::ignite(
@@ -20564,6 +20599,7 @@ impl Region {
         if shots.is_empty() {
             return;
         }
+        p.stats.used("minecraft:bow");
         let moved = p.known_movement();
         let start = ferrite_math::Vec3::new(p.pos[0], p.pos[1] + p.eye_height() - 0.1, p.pos[2]);
         let look = combat::look_vector(yaw, pitch);
@@ -20599,6 +20635,7 @@ impl Region {
         }
         let mut empty = crossbow.clone();
         set_charged_projectiles(&mut empty, &[]);
+        p.stats.used("minecraft:crossbow");
         p.inventory.set(slot, empty);
         super::recipe_unlock::push_plain(
             p.uuid,
@@ -20716,6 +20753,7 @@ impl Region {
                 },
             );
             // The living-entity flag 0x04 plays the spin for the twenty ticks of the launch.
+            p.stats.used("minecraft:trident");
             p.spin_ticks = 20;
             p.broadcast_spin(true);
             if p.gamemode != 1
@@ -20740,6 +20778,7 @@ impl Region {
             }
             return;
         }
+        p.stats.used("minecraft:trident");
         if !matches!(p.gamemode, 1 | 3) {
             p.inventory.remove(slot, 1);
             send(
@@ -20868,6 +20907,7 @@ impl Region {
             return;
         };
         if p.blocks_damage_from([from.x, from.y, from.z]) {
+            p.stats.damage("minecraft:damage_blocked_by_shield", amount);
             let at = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
             let pitch = 0.8 + self.rng.next_f32() * 0.4;
             self.play_sound_near(at, "minecraft:item.shield.block", 1.0, pitch);
@@ -20880,7 +20920,27 @@ impl Region {
             extra,
             ..p.hit_from([from.x, from.y, from.z])
         });
+        if p.survival.dead {
+            return;
+        }
+        let health = p.survival.health;
+        let absorbed = p.survival.absorption;
         p.hurt_with_message(DamageKind::Mob, amount, message);
+        let dealt = health - p.survival.health;
+        let absorbed = absorbed - p.survival.absorption;
+        let killed = p.survival.dead;
+        if killed {
+            p.stats.award("minecraft:killed_by", "minecraft:player", 1);
+        }
+        if let Some(owner) = self.players.get_mut(&attacker) {
+            owner.stats.damage("minecraft:damage_dealt", dealt);
+            owner
+                .stats
+                .damage("minecraft:damage_dealt_absorbed", absorbed);
+            if killed {
+                owner.stats.killed("minecraft:player");
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -20911,6 +20971,7 @@ impl Region {
             return;
         };
         if !kind.bypasses_shield() && p.blocks_damage_from([from.x, from.y, from.z]) {
+            p.stats.damage("minecraft:damage_blocked_by_shield", amount);
             // A blocked hit costs no health and knocks the attacker back
             // (`LivingEntity.blockUsingItem`).
             let shield_pos = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
@@ -20931,6 +20992,13 @@ impl Region {
         }
         p.look.hit = Some(hit);
         if p.hurt_with_message(kind, amount, message) {
+            if p.survival.dead
+                && let Some(kind) = attacker
+                    .and_then(|key| mob::state(&self.entities, key))
+                    .map(|m| m.kind.name())
+            {
+                p.stats.award("minecraft:killed_by", kind, 1);
+            }
             if kind.no_knockback() {
                 return;
             }
@@ -26776,6 +26844,7 @@ impl Region {
         let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
         let eye = combat::eye_position(feet);
         let Some(key) = bobber::find_for(&self.entities, p.uuid) else {
+            p.stats.used("minecraft:fishing_rod");
             let lure = match rod.effective_component(ferrite_item::component_ids::ENCHANTMENTS) {
                 Some(ferrite_item::Component::Enchantments(e)) => {
                     e.level("minecraft:lure").unwrap_or(0)
@@ -26801,6 +26870,13 @@ impl Region {
                 hook.map_or(0, |state| state.luck) as f32 + p.effects.attributes().luck as f32;
             let open_water = hook.is_none_or(|state| state.open_water);
             for stack in super::drops::fishing_catch(&rod, open_water, luck, &mut self.rng) {
+                if u16::try_from(stack.item_id)
+                    .ok()
+                    .and_then(ferrite_item::item_name)
+                    .is_some_and(|n| ferrite_data::tags::contains("item", "minecraft:fishes", n))
+                {
+                    p.stats.custom("minecraft:fish_caught", 1);
+                }
                 // `FishingHook.retrieve` -> `FISHING_ROD_HOOKED`: the `item` predicate is tried
                 // against each caught stack.
                 super::recipe_unlock::push_plain(

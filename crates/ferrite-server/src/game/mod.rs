@@ -58,6 +58,7 @@ pub use rust_gen::RustGenerator;
 mod names;
 mod player_xp;
 pub mod playerdata;
+mod stat_events;
 mod statistics;
 mod tag_query;
 mod text_components;
