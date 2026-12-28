@@ -32590,12 +32590,24 @@ mod tests {
         let ctx = tick_context();
         let mut player = test_player(Uuid::from_u128(0xABE), 1, [0., 64., 0.], 0, &ctx);
         let slot = player.hand_slot(0);
-        player.inventory.set(slot, ferrite_item::ItemStack::from_name("minecraft:snowball").unwrap());
+        player.inventory.set(
+            slot,
+            ferrite_item::ItemStack::from_name("minecraft:snowball").unwrap(),
+        );
         player.start_use(2);
         player.start_use(0);
         player.start_use(0);
         assert_eq!(player.menus.launched.len(), 1);
-        assert_eq!(player.stats.packet().0.iter().filter(|e| e.category == 2 && e.value == 1).count(), 1);
+        assert_eq!(
+            player
+                .stats
+                .packet()
+                .0
+                .iter()
+                .filter(|e| e.category == 2 && e.value == 1)
+                .count(),
+            1
+        );
     }
 
     #[test]
