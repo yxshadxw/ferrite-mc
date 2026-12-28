@@ -152,7 +152,7 @@ impl ferrite_loot::LootHost for ServerLootHost {
         );
         let level = world.dimension().sea_level();
         super::map_live::draw_outlines(&mut saved, |x, z| {
-            world.biome_at(x, level, z).is_some_and(|biome| {
+            world.blended_biome_at(x, level, z).is_some_and(|biome| {
                 biome.is_ok_and(|biome| {
                     ferrite_data::tags::contains("worldgen/biome", "water_on_map_outlines", &biome)
                 })

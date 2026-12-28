@@ -2862,7 +2862,27 @@ fn merge_trader_trades(
     let Some(villager) = data.villager.as_mut() else {
         return 0;
     };
+    let before: Vec<i32> = villager.offers.iter().map(|offer| offer.uses).collect();
     let sold = villager.merge_trades(trades);
+    // `rewardTradeXp`: every sale drops one orb, a richer one when it raises the level.
+    let (mut level, mut xp) = (villager.level, villager.xp);
+    let mut orbs = Vec::new();
+    for (offer, uses) in villager.offers.iter().zip(before) {
+        for _ in uses..offer.uses {
+            let mut value = 3 + i32::from(Uuid::new_v4().as_bytes()[0] & 3);
+            if village {
+                xp += offer.xp;
+                let next = ferrite_entity::villager::NEXT_LEVEL_XP.get(usize::from(level) - 1);
+                if next.is_some_and(|&needed| xp >= needed) {
+                    level += 1;
+                    value += 5;
+                }
+            }
+            if offer.reward_exp {
+                orbs.push(value);
+            }
+        }
+    }
     if village {
         for _ in 0..sold {
             villager.record_trade(player);
@@ -2870,6 +2890,12 @@ fn merge_trader_trades(
         // `Villager.rewardTradeXp` and `onReputationEventFrom`: a sale makes it happy.
         if sold > 0 {
             entities.push_status(key, ferrite_entity::villager::HAPPY);
+        }
+    }
+    if let Some(at) = entities.pos(key) {
+        for value in orbs {
+            let at = ferrite_math::Vec3::new(at.x, at.y + 0.5, at.z);
+            entities.insert(ferrite_entity::experience::new_orb(at, value));
         }
     }
     sold
@@ -2889,7 +2915,16 @@ fn add_trader_xp(entities: &mut EntityStore, trader: Uuid, xp: i32) {
             .as_ref()
             .is_some_and(|mob| mob.kind == MobKind::Villager)
     }) {
+        let level = |entities: &EntityStore| {
+            let villager = entities.data(key).and_then(|data| data.villager.as_ref());
+            villager.map(|villager| villager.level)
+        };
+        let before = level(entities);
         ferrite_entity::villager::add_trade_xp(entities, key, xp);
+        if level(entities) != before {
+            let regeneration = MobEffectInstance::new(Effect::Regeneration.id(), 200, 0);
+            mob::add_effect(entities, key, regeneration);
+        }
     }
 }
 
@@ -30903,6 +30938,44 @@ mod tests {
                 .get(alice, ferrite_entity::villager::GossipType::Trading),
             ferrite_entity::villager::TRADING_GOSSIP
         );
+    }
+
+    #[test]
+    fn every_sale_drops_an_experience_orb_and_a_new_level_a_richer_one() {
+        let mut store = ferrite_entity::EntityStore::default();
+        let at = ferrite_math::Vec3::new(0.5, 64.0, 0.5);
+        let record = mob::new_mob(mob::MobKind::Villager, at, &mut ferrite_entity::Rng::new(1));
+        let key = store.insert(record);
+        let uuid = store.data(key).unwrap().uuid;
+        let stack = |name| ferrite_item::ItemStack::from_name(name).unwrap();
+        let offer = |xp| ferrite_inventory::Trade::new(stack("emerald"), stack("bread"), 12, xp);
+        let mut quiet = offer(0);
+        quiet.reward_exp = false;
+        let mut offers = vec![offer(1), offer(10), quiet];
+        store
+            .data_mut(key)
+            .unwrap()
+            .villager
+            .as_mut()
+            .unwrap()
+            .offers = offers.clone();
+        let mut sell = |at: usize| {
+            offers[at].on_sale();
+            merge_trader_trades(&mut store, Uuid::from_u128(1), uuid, &offers);
+            let orbs: Vec<i32> = (store.keys().iter())
+                .filter(|&&other| other != key)
+                .map(|&orb| ferrite_entity::experience::value(store.data(orb).unwrap()))
+                .collect();
+            orbs
+        };
+        let first = sell(0);
+        assert!(first.len() == 1 && (3..=6).contains(&first[0]), "{first:?}");
+        let both = sell(1);
+        assert!(
+            both.len() == 2 && both.iter().any(|value| (8..=11).contains(value)),
+            "{both:?}"
+        );
+        assert_eq!(sell(2).len(), 2, "`rewardExp: 0b` drops none");
     }
 
     #[test]

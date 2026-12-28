@@ -436,54 +436,98 @@ fn item_stack_compound(stack: &ferrite_item::ItemStack) -> Option<Compound> {
     (!stack.is_empty()).then(|| stack.to_nbt().ok()).flatten()
 }
 
-/// One merchant offer of a saved villager.
+/// Vanilla `MerchantOffer.CODEC`: what is at its default stays out.
 fn offer_to_nbt(offer: &ferrite_inventory::Trade) -> Option<Compound> {
     let mut c = Compound::new();
-    c.insert(
-        "wants".into(),
-        Tag::Compound(item_stack_compound(&offer.wants)?),
-    );
-    c.insert(
-        "gives".into(),
-        Tag::Compound(item_stack_compound(&offer.gives)?),
-    );
+    let mut stack = |key: &str, stack: &ferrite_item::ItemStack| {
+        let tag = Tag::Compound(item_stack_compound(stack)?);
+        c.insert(key.into(), tag);
+        Some(())
+    };
+    stack("buy", &offer.wants)?;
     if let Some(second) = &offer.second_wants {
-        c.insert(
-            "second_wants".into(),
-            Tag::Compound(item_stack_compound(second)?),
-        );
+        stack("buyB", second)?;
     }
-    c.insert("uses".into(), Tag::Int(offer.uses));
-    c.insert("max_uses".into(), Tag::Int(offer.max_uses));
-    c.insert("xp".into(), Tag::Int(offer.xp));
-    c.insert("special_price".into(), Tag::Int(offer.special_price));
-    c.insert(
-        "price_multiplier".into(),
-        Tag::Float(offer.price_multiplier),
-    );
-    c.insert("demand".into(), Tag::Int(offer.demand));
+    stack("sell", &offer.gives)?;
+    for (key, value, default) in [
+        ("uses", offer.uses, 0),
+        ("maxUses", offer.max_uses, 4),
+        ("specialPrice", offer.special_price, 0),
+        ("demand", offer.demand, 0),
+        ("xp", offer.xp, 1),
+    ] {
+        if value != default {
+            c.insert(key.into(), Tag::Int(value));
+        }
+    }
+    if !offer.reward_exp {
+        c.insert("rewardExp".into(), Tag::Byte(0));
+    }
+    if offer.price_multiplier != 0.0 {
+        c.insert("priceMultiplier".into(), Tag::Float(offer.price_multiplier));
+    }
     Some(c)
 }
 
 fn offer_from_nbt(c: &Compound) -> Option<ferrite_inventory::Trade> {
     let stack = |key: &str| match c.get(key) {
-        Some(Tag::Compound(tag)) => ferrite_item::ItemStack::from_nbt(tag).ok(),
+        Some(Tag::Compound(tag)) => {
+            (ferrite_item::ItemStack::from_nbt(tag).ok()).filter(|stack| !stack.is_empty())
+        }
         _ => None,
     };
-    let wants = stack("wants")?;
-    let gives = stack("gives")?;
-    if wants.is_empty() || gives.is_empty() {
-        return None;
-    }
-    let max_uses = int(c, "max_uses").unwrap_or(12).max(1);
-    let mut trade =
-        ferrite_inventory::Trade::new(wants, gives, max_uses, int(c, "xp").unwrap_or(0));
-    trade.second_wants = stack("second_wants");
-    trade.uses = int(c, "uses").unwrap_or(0).clamp(0, max_uses);
-    trade.special_price = int(c, "special_price").unwrap_or(0);
-    trade.price_multiplier = float(c, "price_multiplier").unwrap_or(0.05);
+    // Ferrite wrote its own names before it wrote vanilla's.
+    let (keys, old) = if c.contains_key("wants") {
+        (
+            [
+                "wants",
+                "second_wants",
+                "gives",
+                "max_uses",
+                "special_price",
+                "price_multiplier",
+            ],
+            true,
+        )
+    } else {
+        (
+            [
+                "buy",
+                "buyB",
+                "sell",
+                "maxUses",
+                "specialPrice",
+                "priceMultiplier",
+            ],
+            false,
+        )
+    };
+    let [wants, second, gives, max_uses, special_price, multiplier] = keys;
+    let max_uses = int(c, max_uses).unwrap_or(if old { 12 } else { 4 });
+    let xp = int(c, "xp").unwrap_or(i32::from(!old));
+    let mut trade = ferrite_inventory::Trade::new(stack(wants)?, stack(gives)?, max_uses, xp);
+    trade.second_wants = stack(second);
+    trade.uses = int(c, "uses").unwrap_or(0);
+    trade.special_price = int(c, special_price).unwrap_or(0);
+    trade.price_multiplier = float(c, multiplier).unwrap_or(0.0);
     trade.demand = int(c, "demand").unwrap_or(0);
+    trade.reward_exp = !c.contains_key("rewardExp") || boolean(c, "rewardExp");
     Some(trade)
+}
+
+/// The saved offers of a merchant; `None` when it has not made any yet.
+fn offers_from_nbt(c: &Compound) -> Option<Vec<ferrite_inventory::Trade>> {
+    let recipes = match c.get("Offers")? {
+        Tag::Compound(offers) => offers.get("Recipes"),
+        old => Some(old),
+    };
+    match recipes {
+        Some(Tag::List(List::Compound(offers))) => {
+            // One unreadable offer discards the list, as decoding it does in vanilla.
+            offers.iter().map(offer_from_nbt).collect()
+        }
+        _ => Some(Vec::new()),
+    }
 }
 
 /// Writes the villager-specific fields of an entity compound: profession, offers and the
@@ -525,12 +569,14 @@ fn villager_to_nbt(state: &ferrite_entity::villager::VillagerState, c: &mut Comp
         Tag::Int(i32::from(state.search_timer)),
     );
     c.insert("Home".into(), Tag::List(List::Double(state.home.to_vec())));
-    c.insert(
-        "Offers".into(),
-        Tag::List(List::Compound(
-            state.offers.iter().filter_map(offer_to_nbt).collect(),
-        )),
-    );
+    if !state.offers.is_empty() {
+        let offers = state.offers.iter().filter_map(offer_to_nbt).collect();
+        let recipes = Tag::List(List::Compound(offers));
+        c.insert(
+            "Offers".into(),
+            Tag::Compound(Compound::from_iter([("Recipes".into(), recipes)])),
+        );
+    }
     let gossips: Vec<Compound> = state
         .gossips
         .entries()
@@ -620,13 +666,15 @@ fn villager_from_nbt(
     if let Some(home) = vec3(c, "Home") {
         state.home = [home.x, home.y, home.z];
     }
-    if let Some(Tag::List(List::Compound(offers))) = c.get("Offers") {
-        state.offers = offers.iter().filter_map(offer_from_nbt).collect();
-    }
+    let offers = offers_from_nbt(c);
+    let undecided = match &offers {
+        Some(offers) => offers.is_empty() && !matches!(c.get("Offers"), Some(Tag::Compound(_))),
+        None => true,
+    };
+    state.offers = offers.unwrap_or_default();
     state.gossips = gossips_from_nbt(c);
     // A record saved before offers were persisted gets the same deterministic draw back.
-    if state.offers.is_empty() && !matches!(state.profession, Profession::None | Profession::Nitwit)
-    {
+    if undecided && !matches!(state.profession, Profession::None | Profession::Nitwit) {
         state.draft_offers(uuid);
     }
     Some(state)
@@ -1864,7 +1912,9 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 ferrite_entity::villager::VillagerType::Plains,
                 [pos.x, pos.y, pos.z],
             );
-            if kind == MobKind::WanderingTrader {
+            if let Some(offers) = offers_from_nbt(c) {
+                state.offers = offers;
+            } else if kind == MobKind::WanderingTrader {
                 state.draft_trader_offers(data.uuid);
             }
             state
@@ -2684,6 +2734,53 @@ mod tests {
             "the entity id is set again on load"
         );
         assert_eq!(state.armor, 4);
+    }
+
+    #[test]
+    fn merchants_read_and_write_vanillas_offers() {
+        let stack = |id: &str, count| {
+            Tag::Compound(Compound::from_iter([
+                ("id".into(), Tag::String(id.into())),
+                ("count".into(), Tag::Int(count)),
+            ]))
+        };
+        let recipe = Compound::from_iter([
+            ("buy".into(), stack("minecraft:dirt", 3)),
+            ("sell".into(), stack("minecraft:diamond", 1)),
+            ("rewardExp".into(), Tag::Byte(0)),
+        ]);
+        let recipes = Tag::List(List::Compound(vec![recipe.clone()]));
+        let offers = Tag::Compound(Compound::from_iter([("Recipes".into(), recipes)]));
+        for id in ["minecraft:villager", "minecraft:wandering_trader"] {
+            let c = Compound::from_iter([
+                ("id".into(), Tag::String(id.into())),
+                ("Pos".into(), Tag::List(List::Double(vec![0.5, 64.0, 0.5]))),
+                ("Offers".into(), offers.clone()),
+            ]);
+            let record = entity_from_nbt(&c).expect("a merchant");
+            let state = record.data.villager.as_ref().unwrap();
+            let [offer] = &state.offers[..] else {
+                panic!("{id} has {} offers", state.offers.len());
+            };
+            assert_eq!((offer.wants.count, offer.max_uses, offer.xp), (3, 4, 1));
+            assert_eq!(offer.price_multiplier, 0.0);
+            assert!(!offer.reward_exp);
+            let saved = entity_to_nbt(&record).unwrap();
+            assert_eq!(saved.get("Offers"), Some(&offers), "{id}");
+        }
+        // Worlds saved by earlier versions keep their offers.
+        let old = Compound::from_iter([
+            ("wants".into(), stack("minecraft:dirt", 3)),
+            ("gives".into(), stack("minecraft:diamond", 1)),
+            ("uses".into(), Tag::Int(2)),
+        ]);
+        let c = Compound::from_iter([("Offers".into(), Tag::List(List::Compound(vec![old])))]);
+        let offers = offers_from_nbt(&c).unwrap();
+        assert_eq!(
+            (offers[0].uses, offers[0].max_uses, offers[0].xp),
+            (2, 12, 0)
+        );
+        assert!(offers[0].reward_exp);
     }
 
     #[test]

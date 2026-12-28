@@ -756,11 +756,9 @@ fn split(key: &'static str, data: &EntityData, mut raw: Compound) -> (Compound, 
         let cell = cell.iter().map(|axis| axis.floor() as i32).collect();
         raw.insert("block_pos".into(), Tag::IntArray(cell));
     }
-    for empty in ["Offers", "Gossips"] {
-        let nothing = matches!(raw.get(empty), Some(Tag::List(list)) if elements(list).is_empty());
-        if nothing && !template.contains_key(empty) {
-            raw.shift_remove(empty);
-        }
+    let quiet = matches!(raw.get("Gossips"), Some(Tag::List(list)) if elements(list).is_empty());
+    if quiet && !template.contains_key("Gossips") {
+        raw.shift_remove("Gossips");
     }
     if let Some(state) = data.block_state
         && raw.shift_remove("BlockState").is_some()

@@ -82,10 +82,11 @@ fn radial_search(
 ) {
     let mut angle = 0.0f32;
     let mut radius = step;
+    // The whole ring search stays centered on where it started.
+    let (origin_x, origin_z, _) = *best;
     while radius <= max_radius {
-        // Vanilla recenters on the best position found so far.
-        let x = best.0 + (f64::from(angle).sin() * f64::from(radius)) as i32;
-        let z = best.1 + (f64::from(angle).cos() * f64::from(radius)) as i32;
+        let x = origin_x + (f64::from(angle).sin() * f64::from(radius)) as i32;
+        let z = origin_z + (f64::from(angle).cos() * f64::from(radius)) as i32;
         let score = fitness(generator, x, z);
         if score < best.2 {
             *best = (x, z, score);
