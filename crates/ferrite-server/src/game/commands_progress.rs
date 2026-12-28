@@ -5,14 +5,14 @@
 //! toast) and saved per player; unlocked recipes go through [`super::recipe_packets`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError, NodeBuilder,
     argument, arguments::RegistryParser, literal,
 };
 
-use super::commands::{Action, Feedback, Source, failure, resolved_targets, send};
+use super::commands::{Action, Feedback, GameState, Source, failure, resolved_targets, send};
 use super::commands_meta::Tracker;
 
 /// One advancement: its parent and criterion names.
@@ -22,6 +22,8 @@ pub struct Advancement {
     pub criteria: Vec<String>,
     /// Groups of criteria: one of each group finishes the advancement.
     pub requirements: Vec<Vec<String>>,
+    /// How the client shows it, as the file has it.
+    pub display: Option<serde_json::Value>,
 }
 
 impl Advancement {
@@ -52,6 +54,7 @@ impl Known {
                 parent: json["parent"].as_str().map(ferrite_datapack::full_id),
                 criteria,
                 requirements,
+                display: json.get("display").cloned(),
             }
         };
         Self {
@@ -77,6 +80,20 @@ impl Known {
             .collect()
     }
 
+    /// Every advancement, for plugins.
+    pub fn described(&self) -> serde_json::Value {
+        let all = self.advancements.iter().map(|(id, it)| {
+            let it = serde_json::json!({
+                "parent": it.parent,
+                "criteria": it.criteria,
+                "requirements": it.requirements,
+                "display": it.display,
+            });
+            (id.clone(), it)
+        });
+        serde_json::Value::Object(all.collect())
+    }
+
     /// The same with other recipes.
     pub fn with_recipes(&self, source: &dyn ferrite_datapack::Source) -> Self {
         Self {
@@ -88,6 +105,11 @@ impl Known {
 
 fn known() -> Arc<Known> {
     super::packs::current().known()
+}
+
+/// Every advancement, for plugins.
+pub fn described() -> serde_json::Value {
+    known().described()
 }
 
 /// Whether the extracted vanilla data is on this machine.
@@ -115,6 +137,43 @@ fn id_argument(ctx: &CommandContext<Source>, name: &str) -> Result<String, Comma
 
 fn player_names(ctx: &CommandContext<Source>, uuids: &[uuid::Uuid]) -> Vec<String> {
     super::names::players(ctx.source(), uuids)
+}
+
+/// The criteria of an advancement that a player has met.
+pub fn criteria_met(state: &Mutex<GameState>, who: uuid::Uuid, id: &str) -> Vec<String> {
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let owned = state.more.advancements.get(&who).into_iter().flatten();
+    owned
+        .filter_map(|key| key.strip_prefix(id)?.strip_prefix('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Gives a player a criterion or takes it away; tells whether that changed anything.
+pub fn set_criterion(
+    state: &Mutex<GameState>,
+    who: uuid::Uuid,
+    (id, criterion): (&str, &str),
+    take: bool,
+) -> bool {
+    let known = known();
+    if !(known.advancements.get(id)).is_some_and(|it| it.criteria.iter().any(|c| c == criterion)) {
+        return false;
+    }
+    let key = format!("{id}#{criterion}");
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let more = &mut state.more;
+    let owned = more.advancements.entry(who).or_default();
+    if owned.contains(&key) != take {
+        return false;
+    }
+    if take {
+        owned.remove(&key);
+        more.advancements_rev = more.advancements_rev.wrapping_add(1);
+    } else {
+        super::recipe_unlock::earn(more, who, [key]);
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -466,7 +466,7 @@ public final class FerriteTypedMetas {
     }
 
     /** WritableBookMeta. */
-    static class WritableBook extends FerriteItemMeta implements WritableBookMeta {
+    static final class WritableBook extends WrittenBook {
         @Override
         protected FerriteItemMeta fresh() {
             return new WritableBook();
@@ -479,12 +479,41 @@ public final class FerriteTypedMetas {
 
         static final String CONTENT = "minecraft:writable_book_content";
 
+        /** Only pages: a book nobody signed has no title and no author. */
+        @Override
+        Object part(String name) {
+            return "pages".equals(name) ? texts() : null;
+        }
+
+        @Override
+        void part(String name, Object value) {
+            if ("pages".equals(name)) {
+                texts(new ArrayList<>(list(value)));
+            }
+        }
+
+        @Override
+        public boolean setTitle(String title) {
+            return false;
+        }
+
+        @Override
+        public BookMeta pages(List<Component> pages) {
+            setPages(pages.stream().map(WrittenBook::legacy).toList());
+            return this;
+        }
+
         private List<Object> texts() {
             return new ArrayList<>(list(map(component(CONTENT)).get("pages")));
         }
 
+        /** The server wants all pages in the same form. */
         private void texts(List<Object> pages) {
-            component(CONTENT, pages.isEmpty() ? null : Map.of("pages", List.copyOf(pages)));
+            List<Object> all = new ArrayList<>();
+            for (Object page : pages) {
+                all.add(page instanceof Map<?, ?> ? page : Map.of("raw", page));
+            }
+            component(CONTENT, all.isEmpty() ? null : Map.of("pages", all));
         }
 
         @Override
@@ -544,7 +573,7 @@ public final class FerriteTypedMetas {
     }
 
     /** BookMeta. */
-    static final class WrittenBook extends FerriteItemMeta implements BookMeta {
+    static class WrittenBook extends FerriteItemMeta implements BookMeta {
         @Override
         protected FerriteItemMeta fresh() {
             return new WrittenBook();
@@ -557,15 +586,15 @@ public final class FerriteTypedMetas {
 
         private static final String CONTENT = "minecraft:written_book_content";
 
-        private Object part(String name) {
+        Object part(String name) {
             return map(component(CONTENT)).get(name);
         }
 
-        private void part(String name, Object value) {
+        void part(String name, Object value) {
             component(CONTENT, with(map(component(CONTENT)), name, value));
         }
 
-        private static String legacy(Component text) {
+        static String legacy(Component text) {
             return LegacyComponentSerializer.legacySection().serialize(text);
         }
 

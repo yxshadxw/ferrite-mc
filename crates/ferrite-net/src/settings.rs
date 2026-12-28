@@ -1,7 +1,6 @@
-//! What the client reported in its `ClientInformation` packet during configuration, kept per
-//! player so server queries (locale, client view distance, main hand) can be answered.
-//!
-//! Settings the client changes later in play are not tracked: only the configuration values.
+//! What the client last reported in its `ClientInformation` packet, during configuration or in
+//! play, kept per player so server queries (locale, client view distance, main hand) can be
+//! answered.
 
 use ferrite_math::fx::FxMap as FastMap;
 use parking_lot::Mutex;

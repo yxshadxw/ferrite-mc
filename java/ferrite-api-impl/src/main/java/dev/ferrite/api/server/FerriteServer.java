@@ -57,6 +57,7 @@ public class FerriteServer extends UnsupportedServerBase {
     private final FerriteRuntime runtime;
     private final Map<NamespacedKey, KeyedBossBar> keyedBossBars = new LinkedHashMap<>();
     private final Recipes recipes;
+    private final Advancements advancements = new Advancements();
     private final dev.ferrite.api.item.FerriteItemFactory itemFactory =
             new dev.ferrite.api.item.FerriteItemFactory();
     private final FerriteServerTickManager tickManager = new FerriteServerTickManager();
@@ -1498,13 +1499,12 @@ public class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public org.bukkit.advancement.Advancement getAdvancement(NamespacedKey key) {
-        Objects.requireNonNull(key, "key");
-        return null;
+        return advancements.get(Objects.requireNonNull(key, "key"));
     }
 
     @Override
     public java.util.Iterator<org.bukkit.advancement.Advancement> advancementIterator() {
-        return java.util.Collections.emptyIterator();
+        return advancements.all().iterator();
     }
 
     @Override

@@ -502,7 +502,13 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     if item.age != INFINITE_LIFETIME && item.will_age {
         item.age += 1;
     }
-    let expired = item.age >= LIFETIME && !item.unlimited_lifetime;
+    let mut expired = item.age >= LIFETIME && !item.unlimited_lifetime;
+    if expired && !store.allows(crate::guard::Question::Expires { item: key }) {
+        expired = false;
+        if let Some(item) = store.data_mut(key).and_then(|data| data.item.as_mut()) {
+            item.age = 0;
+        }
+    }
     let vel = store.vel(key).unwrap();
     let flags = store.flags_mut(key).unwrap();
     if (vel - old_vel).length_sqr() > 0.01 {

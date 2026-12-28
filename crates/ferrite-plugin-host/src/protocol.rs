@@ -17,7 +17,7 @@ use crate::config::PluginHostConfig;
 use crate::error::{HostError, Result};
 
 /// Event names supported by the host contract. `HostEvents.java` is the same list.
-pub const EVENTS: [&str; 77] = [
+pub const EVENTS: [&str; 105] = [
     "player_join",
     "player_quit",
     "block_break",
@@ -95,6 +95,34 @@ pub const EVENTS: [&str; 77] = [
     "inventory_open",
     "inventory_creative",
     "inventory_prepare",
+    "player_fish",
+    "block_pressed",
+    "item_moves",
+    "item_sucked",
+    "player_portal",
+    "portal_create",
+    "hanging_place",
+    "hanging_break",
+    "entities_loaded",
+    "entities_unloaded",
+    "block_fertilize",
+    "entity_block_form",
+    "entity_transform",
+    "player_shear",
+    "player_settings",
+    "server_command",
+    "vehicle_damage",
+    "vehicle_destroy",
+    "entity_mount",
+    "entity_dismount",
+    "entity_resurrect",
+    "item_despawn",
+    "lingering_splash",
+    "pickup_arrow",
+    "edit_book",
+    "take_lectern_book",
+    "advancement_done",
+    "entity_place",
 ];
 
 /// Whether `name` is one of the v1 events.

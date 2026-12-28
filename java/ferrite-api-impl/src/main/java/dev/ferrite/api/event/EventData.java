@@ -105,9 +105,17 @@ final class EventData {
     }
 
     List<Entity> allComing(String name) {
+        return all(name, true);
+    }
+
+    List<Entity> allDescribed(String name) {
+        return all(name, false);
+    }
+
+    private List<Entity> all(String name, boolean coming) {
         List<Entity> entities = new ArrayList<>();
         for (Object entity : list(name)) {
-            Entity read = read(JSON.toJsonTree(entity), true);
+            Entity read = read(JSON.toJsonTree(entity), coming);
             if (read != null) {
                 entities.add(read);
             }

@@ -956,6 +956,22 @@ impl Player {
         }
     }
 
+    fn fertilize(
+        &mut self,
+        source: &super::anvil::AnvilChunkSource,
+        pos: ferrite_protocol::types::BlockPos,
+        state: u16,
+    ) -> Option<super::special_items::BoneMeal> {
+        let at = [pos.x, pos.y, pos.z];
+        let mut rng = self.rng.clone();
+        let may = self
+            .hears("block_fertilize")
+            .then_some(|changes: &mut Vec<_>| self.fertilizes(at, changes));
+        let grown = super::special_items::fertilize(source, at, state, &mut rng, may);
+        self.rng = rng;
+        grown
+    }
+
     /// `LecternMenu.clickMenuButton`: the page buttons and "take book".
     fn press_lectern_button(&mut self, button: i32) {
         let (Some(OpenAt::Lectern(at)), Some(source)) =
@@ -977,6 +993,12 @@ impl Player {
             1 => page - 1,
             2 => page + 1,
             3 if self.gamemode != 2 => {
+                if !self.may(
+                    "take_lectern_book",
+                    || serde_json::json!({"x": at[0], "y": at[1], "z": at[2]}),
+                ) {
+                    return;
+                }
                 if let Some(mut book) = super::block_entities_extra::take_lectern_book(&source, at)
                 {
                     self.inventory.add(&mut book, false);
@@ -2201,13 +2223,10 @@ impl Player {
         let state = source.block(pos.x, pos.y, pos.z);
         if let Some(cur_state) = state.and_then(|s| u16::try_from(s).ok()) {
             let hand_slot = self.hand_slot(hand);
-            if self.inventory.get(hand_slot).name() == Some("minecraft:bone_meal")
-                && let Some(outcome) = super::special_items::apply_bone_meal(
-                    &source,
-                    [pos.x, pos.y, pos.z],
-                    cur_state,
-                    &mut self.rng,
-                )
+            let used = self.inventory.get(hand_slot).name() == Some("minecraft:bone_meal");
+            if let Some(outcome) = used
+                .then(|| self.fertilize(&source, pos, cur_state))
+                .flatten()
             {
                 // `BoneMealItem.useOn`: the growth particles (level event 1505), then the tree
                 // of a stage-1 sapling, which the region grows.

@@ -10,8 +10,9 @@ use ferrite_protocol::{
     packets::play::{
         ContainerClick, LastSeenUpdate, MovePosition, MoveRotation, PlayerAction, PlayerInput,
         PlayerLoaded, RenameItem, ServerboundAttack, ServerboundChat, ServerboundChatCommand,
-        ServerboundClientCommand, ServerboundCommandSuggestion, ServerboundContainerClose,
-        ServerboundCustomPayload, ServerboundUseItem, SetHeldItem, UseItemOn,
+        ServerboundClientCommand, ServerboundClientInfoPlay, ServerboundCommandSuggestion,
+        ServerboundContainerClose, ServerboundCustomPayload, ServerboundEditBook,
+        ServerboundInteract, ServerboundUseItem, SetHeldItem, UseItemOn,
     },
     types::BlockPos,
 };
@@ -943,10 +944,16 @@ async fn plugins_decide_about_what_entities_do() {
         "execute if entity @e[type=pig,nbt={Health:10.0f}]",
         "Test passed"
     );
-    says!(
-        "execute if entity @e[type=cow,nbt={Health:10.0f}]",
-        "Test failed"
-    );
+    // The event comes before the harm it announces.
+    let mut unhurt = true;
+    for _ in 0..40 {
+        let said = says!("execute if entity @e[type=cow,nbt={Health:10.0f}]", "Test ");
+        unhurt = said.contains("Test passed");
+        if !unhurt {
+            break;
+        }
+    }
+    assert!(!unhurt, "the arrow does not hurt the cow");
 
     // A potion that only one of them gets.
     says!(
@@ -1477,4 +1484,685 @@ async fn plugins_show_windows_and_decide_about_clicks() {
     bot.during(console.wait_from(from, "heard InventoryCloseEvent CHEST PLUGIN -."))
         .await;
     bot.until_shows("no window", |bot| bot.window.0 == 0).await;
+}
+
+/// A server with the listeners of the plugin, and a player in it.
+struct Scene {
+    console: Console,
+    bot: Bot,
+}
+
+impl Scene {
+    async fn new(dir: &std::path::Path) -> Self {
+        let (console, bot) = with_bot(dir).await;
+        let mut scene = Self { console, bot };
+        scene.says("gamerule spawn_mobs false", "spawn_mobs").await;
+        scene.says("check things", "check things: ok").await;
+        scene
+    }
+
+    async fn says(&mut self, command: &str, answer: &str) -> String {
+        let said = Box::pin(self.console.run(command, answer));
+        self.bot.during(said).await
+    }
+
+    async fn gives(&mut self, item: &str) {
+        let command = format!("item replace entity Bot weapon.mainhand with {item}");
+        self.says(&command, "Replaced").await;
+    }
+
+    async fn passes(&mut self, condition: &str) {
+        self.says(&format!("execute if {condition}"), "Test passed")
+            .await;
+    }
+
+    /// The same for something that takes the server a few ticks.
+    async fn turns(&mut self, condition: &str) {
+        for _ in 0..40 {
+            let said = self.says(&format!("execute if {condition}"), "Test ").await;
+            if said.contains("Test passed") {
+                return;
+            }
+        }
+        panic!("never came true: {condition}");
+    }
+
+    async fn fails(&mut self, condition: &str) {
+        self.says(&format!("execute if {condition}"), "Test failed")
+            .await;
+    }
+
+    /// The bot does something, and the plugin says it heard of it.
+    async fn hears<P: ferrite_protocol::Packet>(&mut self, packet: P, event: &str) {
+        heard(&self.console, &mut self.bot, packet, event).await;
+    }
+
+    async fn id_of(&mut self, kind: &str) -> VarInt {
+        let start = format!("id of {kind}: ");
+        let said = self.says("check ids", &start).await;
+        let (_, id) = said.rsplit_once(&start).unwrap();
+        let id: String = id.chars().take_while(char::is_ascii_digit).collect();
+        VarInt(id.parse().unwrap())
+    }
+
+    /// A click with the main hand on an entity.
+    async fn click_on(&mut self, kind: &str) -> ServerboundInteract {
+        ServerboundInteract {
+            entity_id: self.id_of(kind).await,
+            hand: VarInt(0),
+            location: ferrite_protocol::types::LpVec3::ZERO,
+            using_secondary_action: false,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_plates_and_hoppers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    scene.says("check refuse", "check refuse: ok").await;
+
+    // Plates, which go down for a player and a pig unless a plugin minds.
+    scene
+        .says(
+            "setblock 8 101 8 stone_pressure_plate",
+            "heard PlayerInteractEvent PHYSICAL STONE_PRESSURE_PLATE.",
+        )
+        .await;
+    scene
+        .passes("block 8 101 8 stone_pressure_plate[powered=false]")
+        .await;
+    scene
+        .says("setblock 2 101 2 stone_pressure_plate", "Changed the block")
+        .await;
+    scene
+        .says(
+            "summon pig 2.5 101 2.5 {NoAI:1b}",
+            "heard EntityInteractEvent PIG STONE_PRESSURE_PLATE.",
+        )
+        .await;
+    scene
+        .passes("block 2 101 2 stone_pressure_plate[powered=false]")
+        .await;
+    scene.says("check allow", "check allow: ok").await;
+    scene
+        .passes("block 8 101 8 stone_pressure_plate[powered=true]")
+        .await;
+    scene
+        .passes("block 2 101 2 stone_pressure_plate[powered=true]")
+        .await;
+    scene.says("fill 0 101 0 15 101 15 air", "filled").await;
+    scene.says("kill @e[type=pig]", "Killed").await;
+
+    // Hoppers between two chests: kept, changed and let through.
+    scene.says("check refuse", "check refuse: ok").await;
+    scene
+        .says("setblock 1 101 1 chest", "Changed the block")
+        .await;
+    scene
+        .says("setblock 1 102 1 hopper", "Changed the block")
+        .await;
+    scene
+        .says(
+            "setblock 1 103 1 chest{Items:[{Slot:0b,id:\"minecraft:dirt\",count:2}]}",
+            "heard InventoryMoveItemEvent CHEST HOPPER DIRT HOPPER.",
+        )
+        .await;
+    scene
+        .bot
+        .during(tokio::time::sleep(Duration::from_secs(2)))
+        .await;
+    scene
+        .passes("items block 1 103 1 container.0 dirt[count=2]")
+        .await;
+    scene
+        .says(
+            "item replace block 1 103 1 container.0 with stone 2",
+            "heard InventoryMoveItemEvent CHEST HOPPER STONE HOPPER.",
+        )
+        .await;
+    scene
+        .says(
+            "check allow",
+            "heard InventoryMoveItemEvent HOPPER CHEST DIAMOND HOPPER.",
+        )
+        .await;
+    scene
+        .bot
+        .during(tokio::time::sleep(Duration::from_secs(2)))
+        .await;
+    scene
+        .passes("items block 1 101 1 container.0 diamond[count=2]")
+        .await;
+    scene.fails("items block 1 103 1 container.0 *").await;
+    scene
+        .says("setblock 1 103 1 air", "Changed the block")
+        .await;
+
+    // What lies on a hopper.
+    scene.says("check refuse", "check refuse: ok").await;
+    scene
+        .says(
+            "summon item 1.5 103 1.5 {Item:{id:\"minecraft:apple\",count:3}}",
+            "heard InventoryPickupItemEvent HOPPER APPLE.",
+        )
+        .await;
+    scene.passes("entity @e[type=item]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene
+        .bot
+        .during(tokio::time::sleep(Duration::from_secs(2)))
+        .await;
+    scene
+        .fails("entity @e[type=item,nbt={Item:{id:\"minecraft:apple\"}}]")
+        .await;
+    scene.says("fill 1 101 1 1 102 1 air", "filled").await;
+    scene.says("kill @e[type=item]", "").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_fishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // Fishing: the cast, the bite and the catch.
+    let using = |yaw: f32, pitch: f32| ServerboundUseItem {
+        hand: VarInt(0),
+        sequence: VarInt(3),
+        yaw,
+        pitch,
+    };
+    scene.says("fill 6 98 9 10 98 14 stone", "filled").await;
+    scene.says("fill 6 99 9 10 100 14 water", "filled").await;
+    scene.gives("fishing_rod[enchantments={lure:3}]").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    scene.says("tp Bot 8.5 101 8.5 0 50", "Teleported").await;
+    let cast = "PlayerFishEvent FISHING - false";
+    scene.hears(using(0.0, 50.0), cast).await;
+    scene.fails("entity @e[type=fishing_bobber]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(using(0.0, 50.0), cast).await;
+    let from = scene.console.mark();
+    let bites = "heard PlayerFishEvent BITE - false.";
+    for _ in 0..90 {
+        let logs = scene.console.logs.lock().unwrap()[from..].to_vec();
+        if logs.iter().any(|line| line.contains(bites)) {
+            break;
+        }
+        let second = tokio::time::sleep(Duration::from_secs(1));
+        scene.bot.during(second).await;
+    }
+    scene.bot.during(scene.console.wait_from(from, bites)).await;
+    scene.says("check refuse", "check refuse: ok").await;
+    let caught = "PlayerFishEvent CAUGHT_FISH + true";
+    scene.hears(using(0.0, 50.0), caught).await;
+    scene.passes("entity @e[type=fishing_bobber]").await;
+    scene.says("check allow", "check allow: ok").await;
+    // The fish may have let go by now.
+    let from = scene.console.mark();
+    scene.bot.send(&using(0.0, 50.0)).await;
+    let reeled = scene.console.wait_from(from, "heard PlayerFishEvent ");
+    scene.bot.during(reeled).await;
+    scene.turns("entity @a[name=Bot]").await;
+    scene.fails("entity @e[type=fishing_bobber]").await;
+    scene.says("kill @e[type=!player]", "").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_what_hangs_and_stands() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // A painting and an item frame on a wall.
+    scene
+        .says("setblock 8 102 11 stone", "Changed the block")
+        .await;
+    let hang = |at: [i32; 3]| UseItemOn {
+        face: VarInt(2),
+        cursor_z: 0.0,
+        ..use_on(at)
+    };
+    scene.says("check refuse", "check refuse: ok").await;
+    scene.gives("item_frame 2").await;
+    let placed = "HangingPlaceEvent ITEM_FRAME STONE NORTH";
+    scene.hears(hang([8, 102, 11]), placed).await;
+    scene.fails("entity @e[type=item_frame]").await;
+    scene
+        .passes("items entity Bot weapon.mainhand item_frame[count=2]")
+        .await;
+    scene.gives("painting").await;
+    let placed = "HangingPlaceEvent PAINTING STONE NORTH";
+    scene.hears(hang([8, 102, 11]), placed).await;
+    scene.fails("entity @e[type=painting]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(hang([8, 102, 11]), placed).await;
+    scene.passes("entity @e[type=painting]").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    let entity_id = scene.id_of("painting").await;
+    scene
+        .hears(
+            ServerboundAttack { entity_id },
+            "HangingBreakByEntityEvent PAINTING ENTITY PLAYER",
+        )
+        .await;
+    scene.passes("entity @e[type=painting]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene
+        .says(
+            "setblock 8 102 11 air",
+            "heard HangingBreakEvent PAINTING PHYSICS -.",
+        )
+        .await;
+    scene.fails("entity @e[type=painting]").await;
+
+    // An armor stand and a boat.
+    scene.says("check refuse", "check refuse: ok").await;
+    scene.gives("armor_stand").await;
+    let placed = "EntityPlaceEvent ARMOR_STAND STONE UP";
+    scene.hears(use_on([6, 100, 6]), placed).await;
+    scene.fails("entity @e[type=armor_stand]").await;
+    scene
+        .passes("items entity Bot weapon.mainhand armor_stand")
+        .await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(use_on([6, 100, 6]), placed).await;
+    scene.passes("entity @e[type=armor_stand]").await;
+    scene.says("kill @e[type=!player]", "").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_vehicles() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // A cart that takes more damage than it was dealt.
+    scene.says("check refuse", "check refuse: ok").await;
+    scene.gives("air").await;
+    scene.says("summon minecart 8.5 101 10.5", "Summoned").await;
+    let entity_id = scene.id_of("minecart").await;
+    let hit = "VehicleDamageEvent MINECART PLAYER 1.0";
+    scene.hears(ServerboundAttack { entity_id }, hit).await;
+    scene.passes("entity @e[type=minecart]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene
+        .bot
+        .during(tokio::time::sleep(Duration::from_secs(1)))
+        .await;
+    let gone = "VehicleDestroyEvent MINECART PLAYER";
+    scene.hears(ServerboundAttack { entity_id }, gone).await;
+    scene.fails("entity @e[type=minecart]").await;
+
+    // Riding a pig, and getting off again.
+    scene.says("check refuse", "check refuse: ok").await;
+    scene.says(
+        "summon pig 8.5 101 10.5 {NoAI:1b,equipment:{saddle:{id:\"minecraft:saddle\",count:1}}}",
+        "Summoned"
+    ).await;
+    let click = scene.click_on("pig").await;
+    let mounts = "EntityMountEvent PLAYER PIG";
+    scene.hears(click, mounts).await;
+    let click = scene.click_on("pig").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(click, "VehicleEnterEvent PIG").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    let leaves = "EntityDismountEvent PLAYER PIG";
+    scene.hears(PlayerInput { flags: 0x20 }, leaves).await;
+    scene.bot.send(&PlayerInput { flags: 0 }).await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(PlayerInput { flags: 0x20 }, leaves).await;
+    scene.bot.send(&PlayerInput { flags: 0 }).await;
+    scene.says("kill @e[type=!player]", "").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_chunks_and_portals() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // Chunks and what is in them.
+    scene
+        .says("forceload add 1600 1600", "heard ChunkLoadEvent 100 100.")
+        .await;
+    scene
+        .says(
+            "summon cow 1605 200 1605 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}",
+            "Summoned",
+        )
+        .await;
+    scene
+        .says(
+            "forceload remove 1600 1600",
+            "heard EntitiesUnloadEvent 100 100 [COW].",
+        )
+        .await;
+    scene
+        .says(
+            "forceload add 1600 1600",
+            "heard EntitiesLoadEvent 100 100 [COW].",
+        )
+        .await;
+
+    // A portal: lit, entered and built on the other side, each refused first.
+    scene
+        .says("fill 10 100 2 13 104 2 obsidian", "filled")
+        .await;
+    scene.says("fill 11 101 2 12 103 2 air", "filled").await;
+    scene.says("tp Bot 11.5 101 4.5", "Teleported").await;
+    scene.gives("flint_and_steel").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    let lit = "PortalCreateEvent FIRE NORMAL 6 PLAYER";
+    scene.hears(use_on([11, 100, 2]), lit).await;
+    scene.fails("block 11 101 2 nether_portal").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(use_on([11, 100, 2]), lit).await;
+    scene.passes("block 11 101 2 nether_portal").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    scene
+        .says(
+            "gamerule players_nether_portal_default_delay 1",
+            "players_nether_portal_default_delay",
+        )
+        .await;
+    scene
+        .says(
+            "tp Bot 11.5 101 2.5",
+            "heard PlayerPortalEvent NETHER_PORTAL NETHER 16.",
+        )
+        .await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.says("tp Bot 11.5 101 6.5", "Teleported").await;
+    scene
+        .bot
+        .during(tokio::time::sleep(Duration::from_secs(17)))
+        .await;
+    let from = scene.console.mark();
+    scene.says("tp Bot 11.5 101 2.5", "Teleported").await;
+    for event in [
+        "PlayerPortalEvent NETHER_PORTAL NETHER 16.",
+        "PortalCreateEvent NETHER_PAIR NETHER 6 PLAYER.",
+        "PlayerChangedWorldEvent world.",
+    ] {
+        scene
+            .bot
+            .during(scene.console.wait_from(from, &format!("heard {event}")))
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_growth_and_golems() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    scene
+        .says("gamerule random_tick_speed 0", "random_tick_speed")
+        .await;
+    scene.says("check refuse", "check refuse: ok").await;
+
+    // Bone meal: refused, let through, with something else in place of what grew.
+    scene.says("fill 6 100 6 7 100 6 farmland", "filled").await;
+    scene
+        .says("setblock 6 101 6 wheat", "Changed the block")
+        .await;
+    scene
+        .says("setblock 7 101 6 carrots", "Changed the block")
+        .await;
+    scene.gives("bone_meal 5").await;
+    let grows = "BlockFertilizeEvent WHEAT Bot 1";
+    scene.hears(use_on([6, 101, 6]), grows).await;
+    scene.passes("block 6 101 6 wheat[age=0]").await;
+    scene
+        .passes("items entity Bot weapon.mainhand bone_meal[count=5]")
+        .await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(use_on([6, 101, 6]), grows).await;
+    scene.fails("block 6 101 6 wheat[age=0]").await;
+    let grows = "BlockFertilizeEvent CARROTS Bot 1";
+    scene.hears(use_on([7, 101, 6]), grows).await;
+    scene.passes("block 7 101 6 glowstone").await;
+    scene.says("fill 0 100 0 15 100 15 stone", "filled").await;
+    scene.says("fill 0 101 0 15 101 15 air", "filled").await;
+
+    // Two blocks at once.
+    scene.gives("oak_door").await;
+    let placed = "BlockMultiPlaceEvent OAK_DOOR [101, 102]";
+    scene.hears(use_on([6, 100, 6]), placed).await;
+    scene.turns("block 6 101 6 oak_door").await;
+    scene
+        .says("setblock 6 101 6 air", "Changed the block")
+        .await;
+
+    // A snow golem leaves no snow, and then some.
+    scene.says("check refuse", "check refuse: ok").await;
+    scene
+        .says(
+            "summon snow_golem 4.5 101 4.5",
+            "heard EntityBlockFormEvent SNOW_GOLEM SNOW.",
+        )
+        .await;
+    scene.fails("block 4 101 4 snow").await;
+    scene.gives("shears").await;
+    scene
+        .says("tp @e[type=snow_golem] 8.5 101 9.5", "Teleported")
+        .await;
+    let click = scene.click_on("snow_golem").await;
+    let shears = "PlayerShearEntityEvent SNOW_GOLEM SHEARS";
+    scene.hears(click, shears).await;
+    scene
+        .passes("entity @e[type=snow_golem,nbt={Pumpkin:1b}]")
+        .await;
+    let click = scene.click_on("snow_golem").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(click, shears).await;
+    scene
+        .fails("entity @e[type=snow_golem,nbt={Pumpkin:1b}]")
+        .await;
+    scene.says("kill @e[type=!player]", "Killed").await;
+    scene.says("fill 0 101 0 15 101 15 air", "").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // A slime that falls apart into a single one, and a piglin that stays what it is at first.
+    scene
+        .says("summon slime 4.5 101 4.5 {Size:3,NoAI:1b}", "Summoned")
+        .await;
+    scene
+        .says(
+            "kill @e[type=slime]",
+            "heard EntityTransformEvent SLIME SLIME SPLIT.",
+        )
+        .await;
+    scene
+        .says(
+            "execute if entity @e[type=slime,name=new]",
+            "Test passed. Count: 1",
+        )
+        .await;
+    scene.says("kill @e[type=slime]", "Killed").await;
+    scene.says("kill @e[type=!player]", "").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    scene
+        .says(
+            "summon piglin 4.5 101 4.5 {TimeInOverworld:290}",
+            "heard EntityTransformEvent PIGLIN ZOMBIFIED_PIGLIN PIGLIN_ZOMBIFIED.",
+        )
+        .await;
+    scene.passes("entity @e[type=piglin]").await;
+    scene.says("kill @e[type=piglin]", "Killed").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene
+        .says(
+            "summon piglin 4.5 101 4.5 {TimeInOverworld:290}",
+            "heard EntityTransformEvent PIGLIN ZOMBIFIED_PIGLIN PIGLIN_ZOMBIFIED.",
+        )
+        .await;
+    scene
+        .passes("entity @e[type=zombified_piglin,name=new]")
+        .await;
+    scene.says("kill @e[type=!player]", "Killed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_lost_things_and_clouds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // Items and arrows that lie around.
+    scene.says("check refuse", "check refuse: ok").await;
+    let old = "summon item 2.5 101 13.5 {Age:5990s,Item:{id:\"minecraft:clay\",count:1}}";
+    scene.says(old, "heard ItemDespawnEvent CLAY.").await;
+    scene.passes("entity @e[type=item]").await;
+    scene.says("kill @e[type=item]", "Killed").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.says(old, "heard ItemDespawnEvent CLAY.").await;
+    scene.fails("entity @e[type=item]").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    scene
+        .says(
+            "summon arrow 8.5 101.2 9.6 {pickup:1b,item:{id:\"minecraft:arrow\",count:1}}",
+            "heard PlayerPickupArrowEvent ARROW ARROW.",
+        )
+        .await;
+    scene.passes("entity @e[type=arrow]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.passes("items entity Bot container.* arrow").await;
+    scene.fails("entity @e[type=arrow]").await;
+
+    // A potion that would leave a cloud.
+    let potion = "summon lingering_potion 3.5 103 4.5 {Item:{id:\"minecraft:lingering_potion\",count:1,components:{\"minecraft:potion_contents\":{potion:\"minecraft:poison\"}}}}";
+    let splash = "heard LingeringPotionSplashEvent LINGERING_POTION AREA_EFFECT_CLOUD.";
+    scene.says("check refuse", "check refuse: ok").await;
+    scene.says(potion, splash).await;
+    scene.fails("entity @e[type=area_effect_cloud]").await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.says(potion, splash).await;
+    scene.passes("entity @e[type=area_effect_cloud]").await;
+    scene.says("kill @e[type=!player]", "Killed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_books_and_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // Books.
+    let book = |title: Option<&str>| ServerboundEditBook {
+        slot: VarInt(0),
+        pages: vec!["first".into()],
+        title: title.map(str::to_owned),
+    };
+    scene
+        .says(
+            "item replace entity Bot hotbar.0 with writable_book",
+            "Replaced",
+        )
+        .await;
+    scene.says("check refuse", "check refuse: ok").await;
+    let edits = "PlayerEditBookEvent 0 0 first false";
+    scene.hears(book(None), edits).await;
+    scene
+        .passes("items entity Bot hotbar.0 writable_book[writable_book_content={pages:[]}]")
+        .await;
+    scene.says("check allow", "check allow: ok").await;
+    scene.hears(book(None), edits).await;
+    scene.passes(
+        "items entity Bot hotbar.0 writable_book[writable_book_content={pages:[\"first\",\"the end\"]}]"
+    ).await;
+    let edits = "PlayerEditBookEvent 0 2 first true";
+    scene.hears(book(Some("Tales")), edits).await;
+    scene.passes("items entity Bot hotbar.0 written_book").await;
+
+    // What the client is set to.
+    let from = scene.console.mark();
+    scene
+        .bot
+        .send(&ServerboundClientInfoPlay {
+            locale: "ko_kr".into(),
+            view_distance: 8,
+            chat_mode: VarInt(0),
+            chat_colors: true,
+            skin_parts: 0x7f,
+            main_hand: VarInt(0),
+            text_filtering: false,
+            allow_listing: true,
+            particle_status: VarInt(0),
+        })
+        .await;
+    for event in [
+        "PlayerChangedMainHandEvent RIGHT LEFT.",
+        "PlayerLocaleChangeEvent en_us ko_kr.",
+    ] {
+        scene
+            .bot
+            .during(scene.console.wait_from(from, &format!("heard {event}")))
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_decide_about_commands_and_rescue() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = Scene::new(dir.path()).await;
+    // Commands of the scene.console.
+    scene.says("nonsense", "check shortcut: ok").await;
+    scene.says("check refuse", "check refuse: ok").await;
+    let from = scene.console.mark();
+    scene
+        .says(
+            "forbidden words",
+            "heard ServerCommandEvent forbidden words.",
+        )
+        .await;
+    scene.says("check allow", "check allow: ok").await;
+    assert!(
+        !scene.console.logs.lock().unwrap()[from..]
+            .iter()
+            .any(|line| line.contains("Unknown")),
+        "the command never ran"
+    );
+
+    scene
+        .says(
+            "advancement grant Bot only minecraft:story/root",
+            "heard PlayerAdvancementDoneEvent minecraft:story/root.",
+        )
+        .await;
+
+    // Death passes by, with a totem and without.
+    scene.says("clear Bot", "").await;
+    scene.gives("totem_of_undying").await;
+    scene
+        .says(
+            "damage Bot 100 minecraft:generic",
+            "heard EntityResurrectEvent PLAYER HAND false.",
+        )
+        .await;
+    scene
+        .fails("items entity Bot weapon.mainhand totem_of_undying")
+        .await;
+    scene
+        .bot
+        .during(tokio::time::sleep(Duration::from_secs(1)))
+        .await;
+    scene
+        .says(
+            "damage Bot 100 minecraft:generic",
+            "heard EntityResurrectEvent PLAYER null true.",
+        )
+        .await;
+    scene.fails("entity @a[nbt={Health:0.0f}]").await;
+
+    // Someone who comes in somewhere else.
+    scene
+        .bot
+        .during(async {
+            let mut other = Bot::join(scene.console.addr, "Other").await;
+            other.until_spawned(1).await;
+            other
+                .during(tokio::time::sleep(Duration::from_secs(1)))
+                .await;
+            other
+                .during(scene.console.run(
+                    "execute if entity @a[name=Other,x=3.5,y=101,z=12.5,distance=..1]",
+                    "Test passed",
+                ))
+                .await;
+        })
+        .await;
 }

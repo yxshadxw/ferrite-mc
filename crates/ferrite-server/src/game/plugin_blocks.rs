@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use ferrite_entity::{EntityKey, EntityStore};
 use ferrite_item::ItemStack;
 use ferrite_math::Direction;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::plugin_events::ask;
+use super::plugin_events::{ask, stored_json};
 use super::plugin_types::{EventAnswer, ServerHooks};
 use super::region::plugin_world_name;
 use super::{PluginEventPolicy, WorldId};
@@ -16,7 +18,7 @@ use crate::plugin_host::item_json;
 type Hooks = (Arc<dyn ServerHooks>, PluginEventPolicy);
 type Pos = [i32; 3];
 
-const NATURAL: [&str; 12] = [
+const NATURAL: [&str; 21] = [
     "block_ignite",
     "block_spread",
     "block_grow",
@@ -29,6 +31,15 @@ const NATURAL: [&str; 12] = [
     "piston_retract",
     "structure_grow",
     "block_dispense",
+    "block_pressed",
+    "item_moves",
+    "item_sucked",
+    "block_fertilize",
+    "portal_create",
+    "chunk_loaded",
+    "chunk_unloaded",
+    "entities_loaded",
+    "entities_unloaded",
 ];
 
 /// The number of a direction in the protocol.
@@ -64,7 +75,16 @@ impl BlockGuard {
             })
     }
 
-    fn ask(&self, event: &'static str, at: Pos, data: Value) -> Option<EventAnswer> {
+    pub(super) fn hears(&self, event: &str) -> bool {
+        self.hooks.listens(event)
+    }
+
+    fn ask(
+        &self,
+        event: &'static str,
+        at: Pos,
+        data: impl FnOnce() -> Value,
+    ) -> Option<EventAnswer> {
         ask(Some(self.hooks.as_ref()), self.policy, event, || {
             let mut all = json!({
                 "world": plugin_world_name(self.world),
@@ -72,21 +92,21 @@ impl BlockGuard {
                 "y": at[1],
                 "z": at[2],
             });
-            if let (Some(all), Value::Object(data)) = (all.as_object_mut(), data) {
+            if let (Some(all), Value::Object(data)) = (all.as_object_mut(), data()) {
                 all.extend(data);
             }
             all
         })
     }
 
-    fn may(&self, event: &'static str, at: Pos, data: Value) -> bool {
+    fn may(&self, event: &'static str, at: Pos, data: impl FnOnce() -> Value) -> bool {
         self.ask(event, at, data)
             .is_none_or(|answer| !answer.cancelled)
     }
 
     /// The state a block turns into, or `None` when it stays as it is.
     pub(super) fn turns(&self, event: &'static str, at: Pos, from: Pos, state: u32) -> Option<u32> {
-        match self.ask(event, at, json!({"state": state, "from": from})) {
+        match self.ask(event, at, || json!({"state": state, "from": from})) {
             Some(answer) if answer.cancelled => None,
             Some(answer) => Some(
                 answer
@@ -109,16 +129,16 @@ impl BlockGuard {
         self.may(
             "block_ignite",
             at,
-            json!({"cause": cause, "from": from, "by": by}),
+            || json!({"cause": cause, "from": from, "by": by}),
         )
     }
 
     pub(super) fn burns(&self, at: Pos, from: Pos) -> bool {
-        self.may("block_burn", at, json!({"from": from}))
+        self.may("block_burn", at, || json!({"from": from}))
     }
 
     pub(super) fn flows(&self, from: Pos, to: Pos) -> bool {
-        self.may("block_from_to", from, json!({"to": to}))
+        self.may("block_from_to", from, || json!({"to": to}))
     }
 
     pub(super) fn piston(&self, at: Pos, facing: Direction, extends: bool, blocks: &[Pos]) -> bool {
@@ -133,12 +153,12 @@ impl BlockGuard {
         } else {
             "piston_retract"
         };
-        self.may(event, at, json!({"face": face, "blocks": blocks}))
+        self.may(event, at, || json!({"face": face, "blocks": blocks}))
     }
 
     /// What leaves a dispenser: `None` for nothing, else what a plugin put in place of `item`.
     pub(super) fn dispenses(&self, at: Pos, item: &ItemStack) -> Option<Option<ItemStack>> {
-        match self.ask("block_dispense", at, json!({"item": item_json(item)})) {
+        match self.ask("block_dispense", at, || json!({"item": item_json(item)})) {
             Some(answer) if answer.cancelled => None,
             Some(answer) => Some(answer.item("item")),
             None => Some(None),
@@ -163,7 +183,7 @@ impl BlockGuard {
         let Some(answer) = self.ask(
             "structure_grow",
             at,
-            json!({"sapling": sapling, "large": saplings.len() == 4, "blocks": list}),
+            || json!({"sapling": sapling, "large": saplings.len() == 4, "blocks": list}),
         ) else {
             return true;
         };
@@ -182,6 +202,126 @@ impl BlockGuard {
         }
         true
     }
+}
+
+/// What a hopper takes items out of or puts them into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Holder {
+    Block(Pos),
+    Entity(Uuid),
+}
+
+impl Holder {
+    fn json(self) -> Value {
+        match self {
+            Self::Block(at) => json!(at),
+            Self::Entity(id) => json!(id.to_string()),
+        }
+    }
+}
+
+impl BlockGuard {
+    /// Whether the entity `who` presses the plate at `at`.
+    pub(super) fn presses(&self, at: Pos, who: Uuid) -> bool {
+        self.may(
+            "block_pressed",
+            at,
+            || json!({"entity": {"uuid": who.to_string()}}),
+        )
+    }
+
+    /// `InventoryMoveItemEvent`: what goes from one container into the other, or `None`.
+    pub(super) fn moves(
+        &self,
+        hopper: Pos,
+        from: Holder,
+        to: Holder,
+        item: &ItemStack,
+        gives: bool,
+    ) -> Option<ItemStack> {
+        let data = || json!({"from": from.json(), "to": to.json(), "item": item_json(item), "gives": gives});
+        match self.ask("item_moves", hopper, data) {
+            Some(answer) if answer.cancelled => None,
+            Some(answer) => Some(answer.item("item").unwrap_or_else(|| item.clone())),
+            None => Some(item.clone()),
+        }
+    }
+
+    /// `InventoryPickupItemEvent`: whether a hopper takes an item that lies on it.
+    pub(super) fn sucks(&self, entities: &EntityStore, item: EntityKey, to: Holder) -> bool {
+        let at = entities.pos(item).map_or([0; 3], |pos| {
+            [pos.x, pos.y, pos.z].map(|at| at.floor() as i32)
+        });
+        self.may(
+            "item_sucked",
+            at,
+            || json!({"to": to.json(), "item": stored_json(entities, item, self.world)}),
+        )
+    }
+
+    /// `BlockFertilizeEvent` for bone meal out of a dispenser.
+    pub(super) fn fertilizes(&self, at: Pos, changes: &mut Vec<(Pos, u16)>) -> bool {
+        let answer = self.ask(
+            "block_fertilize",
+            at,
+            || json!({"blocks": blocks_json(changes)}),
+        );
+        keeps_blocks(answer, changes)
+    }
+
+    /// `PortalCreateEvent` for a frame nobody lights by hand.
+    pub(super) fn lights_portal(&self, at: Pos, blocks: &[(Pos, u16)]) -> bool {
+        let data = || json!({"blocks": blocks_json(blocks), "reason": "FIRE"});
+        self.may("portal_create", at, data)
+    }
+
+    /// Tells plugins that a chunk came or went, and which entities with it.
+    pub(super) fn chunk(
+        &self,
+        event: &'static str,
+        chunk: (i32, i32),
+        data: impl FnOnce() -> Value,
+    ) {
+        if !self.hears(event) {
+            return;
+        }
+        let mut all = json!({
+            "world": plugin_world_name(self.world),
+            "x": chunk.0,
+            "z": chunk.1,
+        });
+        if let (Some(all), Value::Object(data)) = (all.as_object_mut(), data()) {
+            all.extend(data);
+        }
+        self.hooks.tell(event, all);
+    }
+
+    pub(super) fn world(&self) -> WorldId {
+        self.world
+    }
+}
+
+/// Blocks that are about to change, each with the state it gets.
+pub(super) fn blocks_json(blocks: &[(Pos, u16)]) -> Value {
+    let one = |&([x, y, z], state): &(Pos, u16)| json!([x, y, z, state]);
+    blocks.iter().map(one).collect()
+}
+
+/// Leaves of `blocks` what plugins left, as they changed it; whether they change at all.
+pub(super) fn keeps_blocks(answer: Option<EventAnswer>, blocks: &mut Vec<(Pos, u16)>) -> bool {
+    let Some(answer) = answer else {
+        return true;
+    };
+    if let Some(left) = answer.changes.get("blocks").and_then(Value::as_array) {
+        *blocks = left
+            .iter()
+            .filter_map(|block| {
+                let at = |i: usize| i32::try_from(block.get(i)?.as_i64()?).ok();
+                Some(([at(0)?, at(1)?, at(2)?], u16::try_from(at(3)?).ok()?))
+            })
+            .collect();
+    }
+    !answer.cancelled
 }
 
 /// The event about a block at `at` that turns from `old` into `next` while the block at `origin`

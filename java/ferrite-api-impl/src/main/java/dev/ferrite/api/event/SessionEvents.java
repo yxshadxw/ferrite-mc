@@ -20,14 +20,18 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.logging.Level;
 import net.kyori.adventure.text.Component;
+import org.bukkit.Location;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
+import org.bukkit.event.player.PlayerChangedMainHandEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerKickEvent;
+import org.bukkit.event.player.PlayerLocaleChangeEvent;
 import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.event.player.PlayerPreLoginEvent;
 import org.bukkit.event.player.PlayerRegisterChannelEvent;
 import org.bukkit.event.player.PlayerUnregisterChannelEvent;
 import org.bukkit.inventory.MainHand;
+import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 
 /** Players who want to come in, come in, are thrown out, leave and go to other worlds. */
 public final class SessionEvents {
@@ -41,6 +45,7 @@ public final class SessionEvents {
             FerritePlayer player = arriving(runtime, data);
             FerriteHostInventoryBridge.attach(player);
             Component usual = Answer.component(data.text("message"));
+            spawn(player);
             Component message = runtime.joins(player, usual);
             return new Answer().message("message", usual, message).done();
         });
@@ -68,6 +73,15 @@ public final class SessionEvents {
 
         PlayerEvents.plain("player_changed_world", (player, data) ->
                 new PlayerChangedWorldEvent(player, data.world("from")), PlayerChangedWorldEvent.class);
+
+        on("player_settings", (runtime, data) -> {
+            FerritePlayer player = data.player();
+            EventData client = data.inner("client");
+            if (player != null && client != null) {
+                changed(player, client);
+            }
+            return EventResult.pass();
+        });
 
         // Plugins ask the player for these whether or not they listen.
         on("player_channels", (runtime, data) -> {
@@ -120,13 +134,46 @@ public final class SessionEvents {
             player.state().setVirtualHost(
                     InetSocketAddress.createUnresolved(client.text("host"), client.whole("port")));
         }
+        options(player, client);
+        return player;
+    }
+
+    /** What the client of the player is set to. */
+    private static void options(FerritePlayer player, EventData client) {
         if (client.has("locale")) {
             player.state().setLocale(client.text("locale"));
             player.state().setViewDistance(client.whole("view_distance"));
-            player.state().setMainHand(client.flag("left_handed") ? MainHand.LEFT : MainHand.RIGHT);
+            player.state().setMainHand(hand(client));
             player.state().skinParts().setRaw(client.whole("skin_parts"));
         }
-        return player;
+    }
+
+    private static MainHand hand(EventData client) {
+        return client.flag("left_handed") ? MainHand.LEFT : MainHand.RIGHT;
+    }
+
+    /** The player changed the settings of the client while online. */
+    private static void changed(FerritePlayer player, EventData client) {
+        MainHand hand = hand(client);
+        if (hand != player.getMainHand()) {
+            new PlayerChangedMainHandEvent(player, hand).callEvent();
+        }
+        String locale = client.text("locale");
+        if (locale != null && !locale.equals(player.getLocale())) {
+            new PlayerLocaleChangeEvent(player, locale).callEvent();
+        }
+        options(player, client);
+    }
+
+    /** Where a player comes in, which plugins may change before anyone sees them. */
+    @SuppressWarnings("deprecation")
+    private static void spawn(FerritePlayer player) {
+        Location usual = player.getLocation();
+        PlayerSpawnLocationEvent event = new PlayerSpawnLocationEvent(player, usual.clone());
+        event.callEvent();
+        if (!usual.equals(event.getSpawnLocation())) {
+            player.teleport(event.getSpawnLocation());
+        }
     }
 
     private static InetAddress address(EventData client) {

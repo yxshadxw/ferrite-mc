@@ -4925,8 +4925,8 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public org.bukkit.advancement.AdvancementProgress getAdvancementProgress(
             org.bukkit.advancement.Advancement advancement) {
-        Objects.requireNonNull(advancement, "advancement");
-        return playerNoopProxy(org.bukkit.advancement.AdvancementProgress.class);
+        return new dev.ferrite.api.server.FerriteAdvancementProgress(
+                getUniqueId(), Objects.requireNonNull(advancement, "advancement"));
     }
 
     @Override

@@ -817,7 +817,7 @@ pub enum MobEvent {
     },
     /// A snow golem wants to place a snow layer at `at`; the region checks `mobGriefing`, chunk
     /// ownership and support before placing `minecraft:snow`.
-    SnowTrail { at: [i32; 3] },
+    SnowTrail { key: crate::EntityKey, at: [i32; 3] },
     /// A frog ate a tiny `Slime` or `MagmaCube` with its tongue (`ShootTongue`).
     FrogEat {
         prey: crate::EntityKey,
@@ -1953,7 +1953,14 @@ pub fn tick_full_with_scratch(
             mob::hurt(store, key, crate::enderman::WATER_DAMAGE, None);
         }
         if kind == MobKind::SnowGolem {
-            crate::golem::emit_snow_trail(start, was_on_ground, *griefing, blocks, &mut events);
+            crate::golem::emit_snow_trail(
+                key,
+                start,
+                was_on_ground,
+                *griefing,
+                blocks,
+                &mut events,
+            );
         }
         if kind == MobKind::Enderman {
             // `EndermanLookForPlayerGoal`: a calm enderman angers at a player who stares at it.
@@ -11845,7 +11852,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, MobEvent::SnowTrail { at } if *at == [0, 64, 0])),
+                .any(|e| matches!(e, MobEvent::SnowTrail { at, .. } if *at == [0, 64, 0])),
             "snow golem on ground with mobGriefing=true should emit SnowTrail"
         );
 

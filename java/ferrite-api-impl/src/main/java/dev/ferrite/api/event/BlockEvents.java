@@ -11,8 +11,12 @@ import net.kyori.adventure.text.Component;
 import org.bukkit.ExplosionResult;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
+import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.Bed;
+import org.bukkit.block.data.type.Door;
 import org.bukkit.block.sign.Side;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Item;
@@ -20,6 +24,7 @@ import org.bukkit.event.block.BlockBreakEvent;
 import org.bukkit.event.block.BlockDamageEvent;
 import org.bukkit.event.block.BlockDropItemEvent;
 import org.bukkit.event.block.BlockExplodeEvent;
+import org.bukkit.event.block.BlockMultiPlaceEvent;
 import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.event.block.BlockRedstoneEvent;
 import org.bukkit.event.block.SignChangeEvent;
@@ -64,6 +69,17 @@ final class BlockEvents {
                 .done(), BlockRedstoneEvent.class);
     }
 
+    /** Where the other half of a bed or door that is about to be placed goes. */
+    private static Block otherHalf(Block block) {
+        return switch (block.getBlockData()) {
+            case Bed bed -> block.getRelative(
+                    bed.getPart() == Bed.Part.FOOT ? bed.getFacing() : bed.getFacing().getOppositeFace());
+            case Door door -> block.getRelative(
+                    door.getHalf() == Bisected.Half.BOTTOM ? BlockFace.UP : BlockFace.DOWN);
+            default -> null;
+        };
+    }
+
     private static void byPlayers() {
         PlayerEvents.of("block_damage", (player, data) -> {
             BlockDamageEvent event = new BlockDamageEvent(
@@ -97,14 +113,13 @@ final class BlockEvents {
                     .blockStore()
                     .show(block.getX(), block.getY(), block.getZ(), placed(data))) {
                 EquipmentSlot hand = data.hand();
-                BlockPlaceEvent event = new BlockPlaceEvent(
-                        block,
-                        replaced,
-                        block.getRelative(data.face().getOppositeFace()),
-                        player.getInventory().getItem(hand),
-                        player,
-                        true,
-                        hand);
+                Block against = block.getRelative(data.face().getOppositeFace());
+                ItemStack item = player.getInventory().getItem(hand);
+                Block other = otherHalf(block);
+                BlockPlaceEvent event = other == null
+                        ? new BlockPlaceEvent(block, replaced, against, item, player, true, hand)
+                        : new BlockMultiPlaceEvent(
+                                List.of(replaced, other.getState()), against, item, player, true, hand);
                 Answer answer = Answer.to(event);
                 return answer.cancelled(answer.cancelled() || !event.canBuild());
             }

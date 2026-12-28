@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use ferrite_item::ItemStack;
 use uuid::Uuid;
 
 use crate::{EntityKey, EntityStore};
@@ -61,7 +62,7 @@ pub enum Meets {
 
 /// Something an entity is about to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Question {
+pub enum Question<'a> {
     /// A projectile hits something. It flies on when it may not.
     Strikes { projectile: EntityKey, what: Meets },
     /// Somebody picks up an item, of which `left` stay on the ground.
@@ -70,16 +71,24 @@ pub enum Question {
         by: Uuid,
         left: i32,
     },
+    /// A player picks up an arrow that landed, as `stack`.
+    Collects {
+        arrow: EntityKey,
+        by: Uuid,
+        stack: &'a ItemStack,
+    },
+    /// An item has lain around for too long.
+    Expires { item: EntityKey },
 }
 
-type Ask = dyn Fn(&EntityStore, &Question) -> bool + Send + Sync;
+type Ask = dyn Fn(&EntityStore, &Question<'_>) -> bool + Send + Sync;
 
 /// Decides whether entities may do what they are about to do.
 #[derive(Clone)]
 pub struct EntityGuard(pub(crate) Arc<Ask>);
 
 impl EntityGuard {
-    pub fn new(ask: impl Fn(&EntityStore, &Question) -> bool + Send + Sync + 'static) -> Self {
+    pub fn new(ask: impl Fn(&EntityStore, &Question<'_>) -> bool + Send + Sync + 'static) -> Self {
         Self(Arc::new(ask))
     }
 }

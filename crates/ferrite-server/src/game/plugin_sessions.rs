@@ -206,6 +206,16 @@ fn client_json(uuid: Uuid, address: Option<IpAddr>) -> Value {
     })
 }
 
+/// Tells plugins that the client was set to something else.
+pub(super) fn settings_changed(hooks: &dyn ServerHooks, uuid: Uuid) {
+    if hooks.listens("player_settings") {
+        hooks.tell(
+            "player_settings",
+            json!({"player_uuid": uuid.to_string(), "client": client_json(uuid, None)}),
+        );
+    }
+}
+
 /// `PlayerJoinEvent`: the message everyone reads. `Some(None)` is no message, `None` the usual
 /// one.
 pub(super) fn joined(
@@ -260,6 +270,23 @@ fn passes(
         event
     })?;
     answer.message("message")
+}
+
+/// `PlayerAdvancementDoneEvent`: the message everyone reads in place of `usual`.
+pub(super) fn advanced(
+    hooks: Option<&dyn ServerHooks>,
+    uuid: Uuid,
+    id: &str,
+    usual: Option<PlainText>,
+) -> Option<PlainText> {
+    let answer = ask(hooks, PluginEventPolicy::Allow, "advancement_done", || {
+        let message = usual.as_ref().map(component_json);
+        json!({"player_uuid": uuid.to_string(), "id": id, "message": message})
+    });
+    match answer.and_then(|answer| answer.message("message")) {
+        Some(message) => message,
+        None => usual,
+    }
 }
 
 /// `PlayerKickEvent`: what the player reads, or `None` when a plugin keeps them in.

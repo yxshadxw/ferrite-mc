@@ -33,6 +33,8 @@ public final class FerriteEvents {
         BlockEvents.register();
         EntityEvents.register();
         MotionEvents.register();
+        ThingEvents.register();
+        LifeEvents.register();
         MenuEvents.register();
         WorldEvents.register();
     }

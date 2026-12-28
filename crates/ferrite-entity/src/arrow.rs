@@ -1633,6 +1633,16 @@ pub fn pick_up_arrows(
                 }),
             );
         }
+        if !store.allows(Question::Collects {
+            arrow: key,
+            by: picker.uuid,
+            stack: &stack,
+        }) {
+            continue;
+        }
+        let Some(data) = store.data(key) else {
+            continue;
+        };
         let mut full = stack;
         if !free && !picker.inventory.add(&mut full, picker.infinite) {
             continue;

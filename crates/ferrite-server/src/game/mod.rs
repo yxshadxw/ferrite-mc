@@ -169,7 +169,7 @@ mod commands_loot;
 mod commands_meta;
 mod commands_more;
 mod commands_player;
-mod commands_progress;
+pub(crate) mod commands_progress;
 mod commands_server;
 mod commands_time;
 #[cfg(test)]
@@ -2121,7 +2121,11 @@ impl World {
     pub async fn console_command(&self, command: String) -> anyhow::Result<bool> {
         let (complete, done) = oneshot::channel();
         self.sender
-            .send(GameMessage::Console { command, complete })
+            .send(GameMessage::Console {
+                command,
+                typed: true,
+                complete,
+            })
             .map_err(|_| anyhow::anyhow!("game loop stopped"))?;
         done.await
             .map_err(|_| anyhow::anyhow!("console response lost"))?
@@ -2139,6 +2143,7 @@ impl World {
             .sender
             .send(GameMessage::Console {
                 command: command.clone(),
+                typed: true,
                 complete,
             })
             .is_err()
@@ -4391,7 +4396,7 @@ async fn run(
                     }
                   },
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::Punch}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Animate{action:0});}}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){if let Some(hooks) = settings.plugins.as_deref() { plugin_sessions::settings_changed(hooks, uuid); } let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "GAMEMODE_SWITCHER")); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ChunkBatchReceived(rate)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) && rate.is_finite() {
                       if let Some(op) = online.get(&uuid) {
@@ -4472,14 +4477,22 @@ async fn run(
                       let _ = complete.send(result);
                   },
                   message @ (GameMessage::Console{..} | GameMessage::Unattended)=>{
-                      let (command, complete, unattended) = match message {
-                          GameMessage::Console { command, complete } => (command, Some(complete), None),
+                      let (mut command, typed, complete, unattended) = match message {
+                          GameMessage::Console { command, typed, complete } => (command, typed, Some(complete), None),
                           _ => match unattended_jobs.pop_front() {
-                              Some(job) => (String::new(), None, Some(job)),
+                              Some(job) => (String::new(), false, None, Some(job)),
                               None => continue,
                           },
                       };
                       let remote = console_capture.take_for(&command);
+                      if typed && let Some(hooks) = settings.plugins.as_deref() {
+                          let asked = plugin_events::ask(Some(hooks), settings.plugin_event_errors, "server_command", || serde_json::json!({"command": command, "remote": remote.is_some()}));
+                          if let Some(changed) = asked.as_ref().and_then(|answer| answer.text("command")) { changed.clone_into(&mut command); }
+                          if asked.is_some_and(|answer| answer.cancelled) {
+                              if let Some(complete) = complete { let _ = complete.send(Ok(false)); }
+                              continue;
+                          }
+                      }
                       // `RconConsoleSource` calls itself "Rcon".
                       let console_name = if remote.is_some() { "Rcon" } else { "Server" };
                       let capture = Some(remote.unwrap_or_default());
@@ -4881,7 +4894,8 @@ async fn run(
                              let Some(name) = online.get(&who).map(|p| p.name.clone()) else { continue };
                              // Loot and function rewards run as console commands aimed at the player.
                              for command in recipe_unlock::reward_commands(&id, &name) { unattended_jobs.push_back(Unattended::Command(command)); let _ = event_tx.send(GameMessage::Unattended); }
-                             if announce_advancements && let Some(comp) = advancement_packets::announcement_component(&name, &id) { let comp = names::in_line(&command_state.lock().unwrap_or_else(|e| e.into_inner()), comp); let pkt = game::packet(&SystemChat { content: comp, overlay: false }); for player in online.values() { let _ = player.outbound.send(pkt.clone()); } }
+                             let usual = announce_advancements.then(|| advancement_packets::announcement_component(&name, &id)).flatten();
+                             if let Some(comp) = plugin_sessions::advanced(settings.plugins.as_deref(), who, &id, usual) { let comp = names::in_line(&command_state.lock().unwrap_or_else(|e| e.into_inner()), comp); let pkt = game::packet(&SystemChat { content: comp, overlay: false }); for player in online.values() { let _ = player.outbound.send(pkt.clone()); } }
                          }
                      }
         laps.lap("recipes");
@@ -5363,7 +5377,7 @@ async fn run(
                          Some(crate::game::plugin_types::PlayerCommand::Console { command }) => {
                             // What it says goes to the log, as for any console command.
                             let (complete, _) = oneshot::channel();
-                            let _ = event_tx.send(GameMessage::Console { command, complete });
+                            let _ = event_tx.send(GameMessage::Console { command, typed: false, complete });
                          }
                          Some(crate::game::plugin_types::PlayerCommand::Broadcast { message }) => {
                             let bytes = game::packet(&SystemChat {
@@ -6174,6 +6188,7 @@ fn release_chunk_entities(
             }
             entity.data.tracker = Default::default();
         }
+        region.chunk_goes((chunk.0, chunk.1), &entities);
         let entities = Arc::new(entities);
         if let Some(transient) = transient {
             transient

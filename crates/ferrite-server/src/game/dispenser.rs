@@ -511,7 +511,7 @@ pub fn dispense(
     let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
     let data = load(source, pos);
     if kind == Kind::Crafter {
-        return craft(source, entities, pos, offset, data, rng);
+        return craft(source, entities, pos, offset, data, rng, plugins);
     }
     let Some(slot) = random_slot(&data.items, rng) else {
         return Action::Empty;
@@ -543,7 +543,7 @@ pub fn dispense(
         }
         // A container in front takes the item or the dropper keeps it.
         let mut one = [shot.stack().copy_with_count(1)];
-        return match super::hopper::give(source, entities, pos, offset, &mut one, rng) {
+        return match super::hopper::give(source, entities, pos, offset, &mut one, rng, plugins) {
             None => match shot.offered(plugins) {
                 Some(instead) => instead,
                 None => shot.eject(),
@@ -564,7 +564,7 @@ pub fn dispense(
         .name()
         .map(|name| name.strip_prefix("minecraft:").unwrap_or(name).to_owned())
         .unwrap_or_default();
-    behave(&mut shot, &name, peaceful, rng)
+    behave(&mut shot, &name, peaceful, rng, plugins)
 }
 
 /// `CrafterBlock.dispenseFrom`: matches the grid, uses one item of every slot and passes the
@@ -576,6 +576,7 @@ fn craft(
     offset: [i32; 3],
     mut data: DispenserData,
     rng: &mut Rng,
+    plugins: Option<&super::plugin_blocks::BlockGuard>,
 ) -> Action {
     let crafter = super::crafting::crafter();
     let disabled = data.disabled;
@@ -612,9 +613,9 @@ fn craft(
     for result in results {
         let mut rest = [result];
         while !rest[0].is_empty()
-            && super::hopper::give(source, entities, pos, offset, &mut rest, rng) == Some(true)
-        {
-        }
+            && super::hopper::give(source, entities, pos, offset, &mut rest, rng, plugins)
+                == Some(true)
+        {}
         let [rest] = rest;
         if !rest.is_empty() {
             drops.push(drop_of(pos, offset, rest));
@@ -848,7 +849,13 @@ fn skull_state(offset: [i32; 3]) -> Option<u16> {
 
 /// The `DispenseItemBehavior` registered for `name`, or the default for its kind
 /// (`DispenserBlock.getDefaultDispenseMethod`).
-fn behave(shot: &mut Shot<'_>, name: &str, peaceful: bool, rng: &mut Rng) -> Action {
+fn behave(
+    shot: &mut Shot<'_>,
+    name: &str,
+    peaceful: bool,
+    rng: &mut Rng,
+    plugins: Option<&super::plugin_blocks::BlockGuard>,
+) -> Action {
     let (source, pos, offset, target, slot) =
         (shot.source, shot.pos, shot.offset, shot.target, shot.slot);
     let Some(state) = state_at(source, target) else {
@@ -1010,7 +1017,15 @@ fn behave(shot: &mut Shot<'_>, name: &str, peaceful: bool, rng: &mut Rng) -> Act
             }
         }
         // `BoneMealItem.growCrop`; a failure keeps the item.
-        "bone_meal" => match super::special_items::apply_bone_meal(source, target, state, rng) {
+        "bone_meal" => match super::special_items::fertilize(
+            source,
+            target,
+            state,
+            rng,
+            plugins
+                .filter(|plugins| plugins.hears("block_fertilize"))
+                .map(|plugins| |changes: &mut Vec<_>| plugins.fertilizes(target, changes)),
+        ) {
             Some(outcome) => {
                 shot.take();
                 Action::BoneMeal {

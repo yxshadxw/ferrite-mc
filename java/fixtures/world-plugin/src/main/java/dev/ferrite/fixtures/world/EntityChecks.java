@@ -94,7 +94,7 @@ final class EntityChecks {
             same(Component.text("Changed"), pig.customName());
             yes(pig.getLocation().distance(at(10.5, 4.5)) < 3, "it is at " + pig.getLocation());
             pig.damage(1);
-            plugin.later(5, () -> same(3.0, pig.getHealth()));
+            plugin.soon(() -> same(3.0, pig.getHealth()));
         });
     }
 

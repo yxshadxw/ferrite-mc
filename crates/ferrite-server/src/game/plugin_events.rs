@@ -170,7 +170,7 @@ pub(super) fn stored_json(
     Some(entity_json(&record_of(entities, key)?, world))
 }
 
-fn record_of(entities: &EntityStore, key: EntityKey) -> Option<EntityRecord> {
+pub(super) fn record_of(entities: &EntityStore, key: EntityKey) -> Option<EntityRecord> {
     Some(EntityRecord {
         pos: entities.pos(key)?,
         vel: entities.vel(key)?,

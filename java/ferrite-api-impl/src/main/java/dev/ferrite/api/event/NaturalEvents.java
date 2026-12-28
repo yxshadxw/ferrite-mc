@@ -64,13 +64,7 @@ final class NaturalEvents {
             return Answer.to(event).item("item", item, event.getItem()).done();
         }, BlockDispenseEvent.class);
         on("structure_grow", (runtime, data) -> {
-            List<BlockState> before = new ArrayList<>();
-            for (Object described : data.list("blocks")) {
-                List<?> block = (List<?>) described;
-                before.add(state(
-                        data.world().getBlockAt(whole(block, 0), whole(block, 1), whole(block, 2)),
-                        whole(block, 3)));
-            }
+            List<BlockState> before = states(data);
             List<Object> planned = describe(before);
             List<BlockState> blocks = new ArrayList<>(before);
             StructureGrowEvent event = new StructureGrowEvent(
@@ -79,11 +73,23 @@ final class NaturalEvents {
         }, StructureGrowEvent.class);
     }
 
+    /** The blocks that are about to change, as they will be. */
+    static List<BlockState> states(EventData data) {
+        List<BlockState> states = new ArrayList<>();
+        for (Object described : data.list("blocks")) {
+            List<?> block = (List<?>) described;
+            states.add(state(
+                    data.world().getBlockAt(whole(block, 0), whole(block, 1), whole(block, 2)),
+                    whole(block, 3)));
+        }
+        return states;
+    }
+
     private static int whole(List<?> list, int at) {
         return ((Number) list.get(at)).intValue();
     }
 
-    private static List<Object> describe(List<BlockState> blocks) {
+    static List<Object> describe(List<BlockState> blocks) {
         List<Object> places = new ArrayList<>();
         for (BlockState block : blocks) {
             places.add(List.of(
@@ -92,11 +98,11 @@ final class NaturalEvents {
         return places;
     }
 
-    private static BlockState state(Block block, int state) {
+    static BlockState state(Block block, int state) {
         return FerriteBlockData.of(state).createBlockState().copy(block.getLocation());
     }
 
-    private static dev.ferrite.host.EventResult turned(Event event, BlockState state, EventData data) {
+    static dev.ferrite.host.EventResult turned(Event event, BlockState state, EventData data) {
         int before = data.whole("state");
         Answer answer = Answer.to(event);
         return answer.value("state", before, FerriteBlockData.state(state.getBlockData())).done();

@@ -1,11 +1,12 @@
-//! What plugins ask and change about recipes.
+//! What plugins ask and change about recipes and advancements.
 
 use ferrite_plugin_host::StateError;
 use serde_json::{Value, json};
 
 use super::entities::{self, item_json, item_of};
+use super::ops::text;
 use super::state::WorldStateProvider;
-use crate::game::plugin_recipes;
+use crate::game::{commands_progress, plugin_recipes};
 
 type Answer = Result<Value, StateError>;
 
@@ -23,6 +24,7 @@ fn names(request: &Value, name: &str) -> Vec<String> {
 
 pub(super) fn call(op: &str, request: &Value) -> Answer {
     match op {
+        "advancement.all" => Ok(commands_progress::described()),
         "recipe.all" => Ok(plugin_recipes::of_packs()),
         "recipe.change" => {
             let added = request.get("added").and_then(Value::as_object);
@@ -45,6 +47,22 @@ pub(super) fn call(op: &str, request: &Value) -> Answer {
         }
         _ => Err(StateError::invalid(format!("no operation '{op}'"))),
     }
+}
+
+/// What a player has of an advancement.
+pub(super) fn progress(provider: &WorldStateProvider, op: &str, request: &Value) -> Answer {
+    let player = entities::uuid(request)?;
+    let id = text(request, "id")?;
+    let Some(state) = provider.game_state() else {
+        return Ok(Value::Null);
+    };
+    if op == "player.advancement" {
+        return Ok(json!(commands_progress::criteria_met(&state, player, id)));
+    }
+    let criterion = text(request, "criterion")?;
+    let take = request.get("take").and_then(Value::as_bool) == Some(true);
+    let changed = commands_progress::set_criterion(&state, player, (id, criterion), take);
+    Ok(Value::Bool(changed))
 }
 
 /// The recipe book of a player.

@@ -155,6 +155,8 @@ pub enum GameMessage {
     Unattended,
     Console {
         command: String,
+        /// Whether someone typed it at the console or sent it over the remote console.
+        typed: bool,
         complete: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
     CreateRuntimeWorld {

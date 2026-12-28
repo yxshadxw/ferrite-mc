@@ -464,6 +464,14 @@ pub fn hurt(
     }
 }
 
+/// Keeps a vehicle whole after a hit that would have destroyed it.
+pub fn spare(store: &mut EntityStore, key: crate::EntityKey) {
+    if let Some(data) = store.data_mut(key) {
+        data.metadata
+            .set(vehicle_meta::DAMAGE, MetaValue::Float(40.0));
+    }
+}
+
 /// `VehicleEntity.getDropItem`: boats and carts drop themselves; a command block or spawner cart
 /// only the plain minecart.
 pub fn drop_item(name: &str) -> Option<ferrite_item::ItemStack> {

@@ -5,14 +5,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferrite_entity::guard::{EntityGuard, Meets, Question};
-use ferrite_entity::{EntityKey, EntityStore, Flags, mob};
+use ferrite_entity::{EntityKey, EntityStore, Flags, item, mob};
 use ferrite_item::ItemStack;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::plugin_blocks::face;
 use super::plugin_combat::party_json;
-use super::plugin_events::{EntityChange, ask, change_entity, stored_json};
+use super::plugin_events::{EntityChange, ask, change_entity, entity_json, stored_json};
 use super::plugin_types::ServerHooks;
 use super::region::plugin_world_name;
 use super::{PluginEventPolicy, WorldId};
@@ -34,7 +34,17 @@ pub(super) fn attend(hooks: &Option<Hooks>, entities: &mut EntityStore, world: W
     entities.set_questions(
         hooks
             .clone()
-            .filter(|_| listens(hooks, &["projectile_hit", "entity_pickup_item"]))
+            .filter(|_| {
+                listens(
+                    hooks,
+                    &[
+                        "projectile_hit",
+                        "entity_pickup_item",
+                        "pickup_arrow",
+                        "item_despawn",
+                    ],
+                )
+            })
             .map(|(hooks, policy)| {
                 EntityGuard::new(move |entities, question| {
                     allows(hooks.as_ref(), policy, entities, question, world)
@@ -47,7 +57,7 @@ fn allows(
     hooks: &dyn ServerHooks,
     policy: PluginEventPolicy,
     entities: &EntityStore,
-    question: &Question,
+    question: &Question<'_>,
     world: WorldId,
 ) -> bool {
     let answer = match *question {
@@ -76,6 +86,26 @@ fn allows(
                 })
             })
         }
+        Question::Collects { arrow, by, stack } => ask(Some(hooks), policy, "pickup_arrow", || {
+            let at = entities.pos(arrow).unwrap_or_default();
+            let item = item::new_item_stack(
+                at,
+                ferrite_math::Vec3::ZERO,
+                stack,
+                &mut ferrite_entity::Rng::new(1),
+            );
+            json!({
+                "arrow": stored_json(entities, arrow, world),
+                "item": entity_json(&item, world),
+                "player_uuid": by.to_string(),
+            })
+        }),
+        Question::Expires { item } => ask(
+            Some(hooks),
+            policy,
+            "item_despawn",
+            || json!({"item": stored_json(entities, item, world)}),
+        ),
     };
     answer.is_none_or(|answer| !answer.cancelled)
 }

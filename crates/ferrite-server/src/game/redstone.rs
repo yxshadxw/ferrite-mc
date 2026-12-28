@@ -84,9 +84,18 @@ pub trait RedstoneWorld {
     fn ticking(&self, _pos: [i32; 3]) -> bool {
         true
     }
+
+    /// Whether plugins let `who` press the plate.
+    fn may_press(&mut self, _plate: [i32; 3], _who: uuid::Uuid) -> bool {
+        true
+    }
 }
 
 impl<H: std::hash::BuildHasher> RedstoneWorld for RegionFluidWorld<'_, H> {
+    fn may_press(&mut self, plate: [i32; 3], who: uuid::Uuid) -> bool {
+        self.decide(true, |plugins| plugins.presses(plate, who))
+    }
+
     fn ticking(&self, pos: [i32; 3]) -> bool {
         RegionFluidWorld::ticking(self, pos[0], pos[2])
     }
@@ -1491,6 +1500,8 @@ pub struct Occupant {
     /// A minecart (detector rails ignore everything else) with what a comparator reads from it:
     /// a command block's success count or how full its container is.
     pub cart: Option<u8>,
+    /// Who it is, for plugins that decide whether a plate moves.
+    pub id: Option<uuid::Uuid>,
 }
 
 impl Occupant {
@@ -1502,6 +1513,7 @@ impl Occupant {
             height: 1.8,
             living: true,
             cart: None,
+            id: None,
         }
     }
 
@@ -1518,6 +1530,7 @@ impl Occupant {
             height,
             living: true,
             cart: None,
+            id: None,
         }
     }
 
@@ -2603,10 +2616,14 @@ impl Redstone {
             // Stone and blackstone plates sense living entities only.
             let living_only =
                 plate.starts_with("stone_") || plate.starts_with("polished_blackstone_");
-            let count = occupants
+            let mut touching = occupants
                 .iter()
                 .filter(|o| (!living_only || o.living) && o.touches(pos))
-                .count();
+                .filter(|o| current > 0 || o.id.is_none_or(|who| world.may_press(pos, who)));
+            let count = match weighted_max {
+                Some(_) => touching.count(),
+                None => usize::from(touching.next().is_some()),
+            };
             let signal = match weighted_max {
                 Some(max) if count > 0 => {
                     let held = count.min(max) as f32;
@@ -4087,6 +4104,7 @@ mod tests {
             height: 0.7,
             living: true,
             cart: None,
+            id: None,
         };
         let cart = Occupant {
             living: false,
@@ -4120,6 +4138,7 @@ mod tests {
             height: 0.25,
             living: false,
             cart: None,
+            id: None,
         };
         let mut grid = Grid::new();
         grid.add(

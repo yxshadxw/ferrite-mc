@@ -35,6 +35,7 @@ public final class WorldPlugin extends JavaPlugin {
         new MotionChecks(this).register();
         new SessionChecks(this).register();
         new GuiChecks(this).register();
+        new ThingChecks(this).register();
         KindChecks.register(this);
         TileChecks.register(this);
         RecipeChecks.register(this);
@@ -82,6 +83,24 @@ public final class WorldPlugin extends JavaPlugin {
             this.waiting = false;
             step(next);
         }, ticks);
+    }
+
+    /** Goes on with what becomes true after some ticks, at most a hundred. */
+    void soon(Check next) {
+        soon(next, 20);
+    }
+
+    private void soon(Check next, int tries) {
+        later(5, () -> {
+            try {
+                next.run();
+            } catch (AssertionError error) {
+                if (tries == 0) {
+                    throw error;
+                }
+                soon(next, tries - 1);
+            }
+        });
     }
 
     private void step(Check check) {
