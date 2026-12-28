@@ -54,6 +54,15 @@ impl Known {
                 requirements,
             }
         };
+        Self {
+            advancements: (source.entries("advancement").into_iter())
+                .map(|(id, json)| (id, advancement(&json)))
+                .collect(),
+            recipes: Self::recipes_of(source),
+        }
+    }
+
+    fn recipes_of(source: &dyn ferrite_datapack::Source) -> BTreeSet<String> {
         // `Recipe.isSpecial`: players do not learn what the server works out itself.
         let special = |json: &serde_json::Value| {
             json["type"].as_str().is_none_or(|kind| {
@@ -62,14 +71,17 @@ impl Known {
                     || kind.ends_with("brewing")
             })
         };
+        (source.entries("recipe").into_iter())
+            .filter(|(_, json)| !special(json))
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    /// The same with other recipes.
+    pub fn with_recipes(&self, source: &dyn ferrite_datapack::Source) -> Self {
         Self {
-            advancements: (source.entries("advancement").into_iter())
-                .map(|(id, json)| (id, advancement(&json)))
-                .collect(),
-            recipes: (source.entries("recipe").into_iter())
-                .filter(|(_, json)| !special(json))
-                .map(|(id, _)| id)
-                .collect(),
+            advancements: self.advancements.clone(),
+            recipes: Self::recipes_of(source),
         }
     }
 }

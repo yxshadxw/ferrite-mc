@@ -1,5 +1,6 @@
 package dev.ferrite.api.world;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.ferrite.api.FerriteRuntime;
@@ -55,6 +56,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private final BlockStore blocks;
     private final FerriteWorldBorder worldBorder;
     private final Map<String, Object> gameRules = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Changed> changed = new java.util.concurrent.ConcurrentHashMap<>();
     private final Set<Long> loadedChunks = ConcurrentHashMap.newKeySet();
     private final Set<Long> generatedChunks = ConcurrentHashMap.newKeySet();
     private final Set<Long> forceLoadedChunks = ConcurrentHashMap.newKeySet();
@@ -234,6 +236,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public Location getSpawnLocation() {
+        if (recent("spawn") instanceof Location set) {
+            return set.clone();
+        }
         JsonObject state = hostState();
         if (state != null) {
             var at = state.getAsJsonArray("spawn");
@@ -254,21 +259,40 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         if (location.getWorld() != null && !equals(location.getWorld())) {
             return false;
         }
+        Location before = getSpawnLocation();
         this.spawnX = location.getX();
         this.spawnY = location.getY();
         this.spawnZ = location.getZ();
         this.spawnYaw = location.getYaw();
         this.spawnPitch = location.getPitch();
+        if (spec.hosted()) {
+            Location now = new Location(
+                    this,
+                    location.getBlockX(),
+                    location.getBlockY(),
+                    location.getBlockZ(),
+                    location.getYaw(),
+                    location.getPitch());
+            changed("spawn", now);
+            dev.ferrite.api.server.FerriteConsole.run(String.format(
+                    java.util.Locale.ROOT,
+                    "execute in %s run setworldspawn %d %d %d %f %f",
+                    hostWorldKey(),
+                    now.getBlockX(),
+                    now.getBlockY(),
+                    now.getBlockZ(),
+                    now.getYaw(),
+                    now.getPitch()));
+        }
+        if (runtime.isPrimaryThread()) {
+            runtime.plugins().callEvent(new org.bukkit.event.world.SpawnChangeEvent(this, before));
+        }
         return true;
     }
 
     @Override
     public boolean setSpawnLocation(int x, int y, int z, float angle) {
-        this.spawnX = x;
-        this.spawnY = y;
-        this.spawnZ = z;
-        this.spawnYaw = angle;
-        return true;
+        return setSpawnLocation(new Location(this, x, y, z, angle, 0));
     }
 
     @Override
@@ -990,6 +1014,14 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             return legacyValue(legacy);
         }
         Object value = gameRules.get(rule.getName());
+        if (spec.hosted() && recent(rule.getName()) == null) {
+            JsonObject request = new JsonObject();
+            request.addProperty("rule", rule.getName());
+            JsonElement now = dev.ferrite.api.entity.FerriteEntity.find("world.rule", request);
+            if (now != null && !now.isJsonNull()) {
+                value = rule.getType() == Boolean.class ? (Object) now.getAsBoolean() : (Object) now.getAsInt();
+            }
+        }
         return value == null ? rule.getDefaultValue() : (T) value;
     }
 
@@ -1031,28 +1063,53 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     /** Keeps the value and has the server take it over: its rules hold for every world. */
     private boolean storeGameRule(GameRule<?> rule, Object value) {
         gameRules.put(rule.getName(), value);
+        changed(rule.getName(), value);
         dev.ferrite.api.server.FerriteConsole.run("gamerule " + rule.getName() + " " + value);
         return true;
     }
 
     @Override
     public boolean getPVP() {
-        return pvp;
+        return spec.hosted() ? Boolean.parseBoolean(getGameRuleValue("pvp")) : pvp;
     }
 
     @Override
     public void setPVP(boolean pvp) {
         this.pvp = pvp;
+        if (spec.hosted()) {
+            setGameRuleValue("pvp", String.valueOf(pvp));
+        }
     }
 
     @Override
     public org.bukkit.Difficulty getDifficulty() {
-        return difficulty;
+        if (recent("difficulty") instanceof org.bukkit.Difficulty set) {
+            return set;
+        }
+        JsonObject state = hostState();
+        return state == null ? difficulty : org.bukkit.Difficulty.values()[state.get("difficulty").getAsInt()];
     }
+
+    /** Remembers what a plugin set until the server has taken it over. */
+    private void changed(String what, Object value) {
+        this.changed.put(what, new Changed(value, runtime.currentTick()));
+    }
+
+    /** What a plugin set a moment ago; {@code null} when the server knows better. */
+    private Object recent(String what) {
+        Changed last = this.changed.get(what);
+        return last != null && runtime.currentTick() - last.tick() <= 2 ? last.value() : null;
+    }
+
+    private record Changed(Object value, int tick) {}
 
     @Override
     public void setDifficulty(org.bukkit.Difficulty difficulty) {
         this.difficulty = Objects.requireNonNull(difficulty, "difficulty");
+        if (spec.hosted()) {
+            changed("difficulty", difficulty);
+            dev.ferrite.api.server.FerriteConsole.run("difficulty " + difficulty.name().toLowerCase(java.util.Locale.ROOT));
+        }
     }
 
     @Override
@@ -1616,7 +1673,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public void save(boolean flush) {
-        // Facade state is already in-memory; save succeeds without native disk wait.
+        if (spec.hosted()) {
+            dev.ferrite.api.server.FerriteConsole.run(flush ? "save-all flush" : "save-all");
+        }
     }
 
     @Override

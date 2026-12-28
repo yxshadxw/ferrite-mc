@@ -17,6 +17,13 @@ pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> 
     match op {
         "world.list" => Ok(world_list()),
         "world.state" => world_state(provider, request),
+        "world.rule" => {
+            let state = provider.game_state().ok_or_else(StateError::unavailable)?;
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            let value =
+                (state.rules.as_ref()).and_then(|rules| rules.value(text(request, "rule").ok()?));
+            Ok(value.map_or(Value::Null, |value| json!(value.text())))
+        }
         "block.light" => light(provider, request),
         "block.entity_get" => block_entity(provider, request),
         "block.entity_set" => set_block_entity(provider, request),
@@ -58,6 +65,10 @@ pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> 
                 component_json,
             })?;
             Ok(Value::Null)
+        }
+        op if op.starts_with("recipe.") => super::recipes::call(op, request),
+        "player.recipes" | "player.recipes_change" => {
+            super::recipes::of_player(provider, op, request)
         }
         _ => entities::call(provider, op, request),
     }

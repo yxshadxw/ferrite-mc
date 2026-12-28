@@ -37,6 +37,8 @@ public final class WorldPlugin extends JavaPlugin {
         new GuiChecks(this).register();
         KindChecks.register(this);
         TileChecks.register(this);
+        RecipeChecks.register(this);
+        SettingChecks.register(this);
         check("shortcut", () -> {});
     }
 

@@ -178,7 +178,8 @@ final class GuiChecks implements Listener {
     @EventHandler
     void on(PrepareItemCraftEvent event) {
         plugin.heard(event, event.getRecipe() == null ? "-" : ((Keyed) event.getRecipe()).getKey());
-        if (event.getInventory().getResult() != null) {
+        ItemStack result = event.getInventory().getResult();
+        if (result != null && result.getType() == Material.STICK) {
             event.getInventory().setResult(named(Material.STICK, "Magic wand"));
         }
     }

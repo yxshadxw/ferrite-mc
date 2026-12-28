@@ -113,6 +113,29 @@ async fn plugins_use_what_is_in_blocks() {
     }
 }
 
+/// Difficulty, game rules and the spawn are the server's, whoever changes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_change_the_settings_of_a_world() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut console = Console::start(dir.path(), "world-plugin").await;
+    console
+        .check_all(&["settings-set", "settings-worlds"])
+        .await;
+    for (command, answer) in [
+        ("difficulty", "Hard"),
+        ("gamerule pvp", "false"),
+        ("gamerule random_tick_speed", "7"),
+        ("difficulty easy", "Easy"),
+        ("gamerule pvp true", "true"),
+        ("gamerule random_tick_speed 9", "9"),
+        ("setworldspawn 1 102 3", "1, 102, 3"),
+    ] {
+        console.run(command, answer).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    console.check_all(&["settings-changed"]).await;
+}
+
 /// Plugins still have the worlds and the players while they stop, and what they change is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plugins_use_the_world_while_the_server_stops() {
@@ -1099,6 +1122,79 @@ fn is(item: &ferrite_item::ItemStack, kind: &str, count: i32, name: Option<&str>
             Some(name) => format!("{given:?}").contains(name),
             None => given.is_none(),
         }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_add_and_remove_recipes() {
+    const PICKUP: i32 = 0;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut console, mut bot) = with_bot(dir.path()).await;
+    macro_rules! says {
+        ($command:expr, $answer:expr) => {
+            bot.during(console.run($command, $answer)).await
+        };
+    }
+    macro_rules! clicks {
+        ($slot:expr, $button:expr) => {{
+            let packet = click(&bot, $slot, $button, PICKUP);
+            bot.send(&packet).await;
+        }};
+    }
+    says!("check recipes-vanilla", "check recipes-vanilla: ok");
+    says!("check recipes-add", "check recipes-add: ok");
+    says!("recipe take Bot worldfixture:relic", "Took 1");
+    // Data packs that are read again leave them alone.
+    says!("reload", "Reloading");
+    bot.during(tokio::time::sleep(Duration::from_secs(3))).await;
+    says!("check recipes-kept", "check recipes-kept: ok");
+
+    // A player crafts with the right item, and not with one that only looks like it.
+    says!(
+        "item replace entity Bot hotbar.0 with minecraft:stick[custom_name=\"Rune\"]",
+        "Replaced"
+    );
+    says!(
+        "item replace entity Bot hotbar.1 with minecraft:stone 2",
+        "Replaced"
+    );
+    says!(
+        "item replace entity Bot hotbar.2 with minecraft:stick",
+        "Replaced"
+    );
+    says!("check workbench", "check workbench: ok");
+    bot.until_shows("the crafting table", |bot| bot.shown.len() == 46)
+        .await;
+    clicks!(38, 0);
+    clicks!(6, 1);
+    clicks!(38, 0);
+    clicks!(39, 0);
+    clicks!(5, 0);
+    bot.until_shows("the plain stick", |bot| is(&bot.shown[5], "stick", 1, None))
+        .await;
+    assert!(bot.shown[0].is_empty(), "{:?}", bot.shown[0]);
+    clicks!(37, 0);
+    clicks!(5, 0);
+    bot.until_shows("the relic", |bot| {
+        is(&bot.shown[0], "nether_star", 1, Some("Relic"))
+    })
+    .await;
+    clicks!(39, 0);
+    clicks!(0, 0);
+    bot.until_shows("the crafted relic", |bot| {
+        is(&bot.cursor, "nether_star", 1, Some("Relic")) && bot.shown[5].is_empty()
+    })
+    .await;
+
+    says!(
+        "setblock 3 101 3 minecraft:furnace{Items:[{Slot:0b,id:\"minecraft:dirt\",count:1},{Slot:1b,id:\"minecraft:coal\",count:1}]}",
+        "Changed the block"
+    );
+    bot.during(tokio::time::sleep(Duration::from_secs(2))).await;
+    says!(
+        "execute if items block 3 101 3 container.2 minecraft:gold_nugget[count=3]",
+        "Test passed"
+    );
+    says!("check recipes-reset", "check recipes-reset: ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

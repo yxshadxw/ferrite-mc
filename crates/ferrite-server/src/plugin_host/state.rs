@@ -241,6 +241,11 @@ impl WorldStateProvider {
         *self.game_state.write() = Some(state);
     }
 
+    /// The state that the commands work on, once the game runs.
+    pub(super) fn game_state(&self) -> Option<Arc<Mutex<GameState>>> {
+        self.game_state.read().clone()
+    }
+
     /// Copies what plugins ask about the worlds, so that asking never waits for the game loop.
     fn read_clock(&self) {
         let state = self.game_state.read().clone();

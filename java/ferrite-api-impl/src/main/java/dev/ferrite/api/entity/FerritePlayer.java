@@ -3989,35 +3989,78 @@ public final class FerritePlayer extends UnsupportedPlayerBase {
     @Override
     public int discoverRecipes(java.util.Collection<org.bukkit.NamespacedKey> recipes) {
         Objects.requireNonNull(recipes, "recipes");
-        int added = 0;
-        for (org.bukkit.NamespacedKey key : recipes) {
-            if (key != null && state.discoveredRecipes().add(key)) {
-                added++;
+        Set<org.bukkit.NamespacedKey> known = getDiscoveredRecipes();
+        java.util.List<org.bukkit.NamespacedKey> added = new java.util.ArrayList<>();
+        for (org.bukkit.NamespacedKey key : Set.copyOf(recipes)) {
+            if (known.contains(key)) {
+                continue;
+            }
+            if (!state.world().hosted()) {
+                added.add(key);
+                continue;
+            }
+            if (!runtime.server().hasRecipe(key)) {
+                continue;
+            }
+            var event = new org.bukkit.event.player.PlayerRecipeDiscoverEvent(this, key, true);
+            runtime.plugins().callEvent(event);
+            if (!event.isCancelled()) {
+                added.add(key);
             }
         }
-        return added;
+        return changeRecipes(added, false);
     }
 
     @Override
     public int undiscoverRecipes(java.util.Collection<org.bukkit.NamespacedKey> recipes) {
         Objects.requireNonNull(recipes, "recipes");
-        int removed = 0;
-        for (org.bukkit.NamespacedKey key : recipes) {
-            if (key != null && state.discoveredRecipes().remove(key)) {
-                removed++;
-            }
+        return changeRecipes(java.util.List.copyOf(Set.copyOf(recipes)), true);
+    }
+
+    private int changeRecipes(java.util.List<org.bukkit.NamespacedKey> recipes, boolean take) {
+        if (recipes.isEmpty()) {
+            return 0;
         }
-        return removed;
+        if (!state.world().hosted()) {
+            Set<org.bukkit.NamespacedKey> known = state.discoveredRecipes();
+            return (int) recipes.stream()
+                    .filter(key -> take ? known.remove(key) : known.add(key))
+                    .count();
+        }
+        com.google.gson.JsonArray names = new com.google.gson.JsonArray();
+        recipes.forEach(key -> names.add(key.toString()));
+        com.google.gson.JsonObject request = new com.google.gson.JsonObject();
+        request.addProperty("uuid", getUniqueId().toString());
+        request.add("recipes", names);
+        request.addProperty("take", take);
+        // The book shows a new recipe only once the server has it.
+        runtime.flush();
+        com.google.gson.JsonElement changed = FerriteEntity.ask("player.recipes_change", request);
+        return changed.isJsonNull() ? 0 : changed.getAsInt();
     }
 
     @Override
     public boolean hasDiscoveredRecipe(org.bukkit.NamespacedKey recipe) {
-        return recipe != null && state.discoveredRecipes().contains(recipe);
+        return recipe != null && getDiscoveredRecipes().contains(recipe);
     }
 
     @Override
     public Set<org.bukkit.NamespacedKey> getDiscoveredRecipes() {
-        return Set.copyOf(state.discoveredRecipes());
+        if (!state.world().hosted()) {
+            return Set.copyOf(state.discoveredRecipes());
+        }
+        com.google.gson.JsonObject request = new com.google.gson.JsonObject();
+        request.addProperty("uuid", getUniqueId().toString());
+        Set<org.bukkit.NamespacedKey> known = new java.util.LinkedHashSet<>();
+        if (FerriteEntity.ask("player.recipes", request) instanceof com.google.gson.JsonArray names) {
+            for (com.google.gson.JsonElement name : names) {
+                org.bukkit.NamespacedKey key = org.bukkit.NamespacedKey.fromString(name.getAsString());
+                if (key != null) {
+                    known.add(key);
+                }
+            }
+        }
+        return java.util.Collections.unmodifiableSet(known);
     }
 
     @Override

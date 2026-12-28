@@ -22,6 +22,7 @@ mod plugin_combat;
 mod plugin_entities;
 pub mod plugin_events;
 pub(crate) mod plugin_menus;
+pub(crate) mod plugin_recipes;
 mod plugin_sessions;
 pub mod plugin_types;
 pub mod plugin_world;
@@ -3191,7 +3192,7 @@ async fn run(
     // 10 Hz to keep CPU flat; outside that band it stays at 20 Hz (see waypoints::update_interval).
     let mut locator_ticks: u64 = 0;
     let mut last_adv_state: Option<(u64, u64)> = None;
-    let mut last_rec_state: Option<(u64, u64)> = None;
+    let mut last_rec_state: Option<(u64, u64, u64)> = None;
     let mut player_worlds: HashMap<Uuid, WorldId> = HashMap::new();
     let (inv_sync_tx, mut inv_sync_rx) =
         mpsc::unbounded_channel::<(Uuid, ferrite_inventory::PlayerInventory)>();
@@ -5054,11 +5055,11 @@ async fn run(
                                      game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
                                  }
                              }
-                             let rec_rev = game.more.recipes_rev;
-                             if last_rec_state != Some((online_membership_rev, rec_rev))
+                             let rec_state = (online_membership_rev, game.more.recipes_rev, packs::current().number);
+                             if last_rec_state != Some(rec_state)
                                  && (!online.is_empty() || last_rec_state.is_some())
                              {
-                                 last_rec_state = Some((online_membership_rev, rec_rev));
+                                 last_rec_state = Some(rec_state);
                                  Some((
                                      if game.more.recipes.is_empty() {
                                          Default::default()

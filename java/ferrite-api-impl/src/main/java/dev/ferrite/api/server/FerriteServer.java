@@ -56,8 +56,7 @@ public class FerriteServer extends UnsupportedServerBase {
 
     private final FerriteRuntime runtime;
     private final Map<NamespacedKey, KeyedBossBar> keyedBossBars = new LinkedHashMap<>();
-    private final Map<NamespacedKey, org.bukkit.inventory.Recipe> recipes =
-            java.util.Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Recipes recipes;
     private final dev.ferrite.api.item.FerriteItemFactory itemFactory =
             new dev.ferrite.api.item.FerriteItemFactory();
     private final FerriteServerTickManager tickManager = new FerriteServerTickManager();
@@ -74,6 +73,7 @@ public class FerriteServer extends UnsupportedServerBase {
 
     public FerriteServer(FerriteRuntime runtime) {
         this.runtime = runtime;
+        this.recipes = new Recipes(runtime);
     }
 
     @Override
@@ -1044,13 +1044,7 @@ public class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public boolean addRecipe(org.bukkit.inventory.Recipe recipe) {
-        if (recipe == null) {
-            return false;
-        }
-        if (recipe instanceof org.bukkit.Keyed keyed) {
-            return recipes.putIfAbsent(keyed.getKey(), recipe) == null;
-        }
-        return false;
+        return recipes.add(recipe);
     }
 
     @Override
@@ -1067,11 +1061,9 @@ public class FerriteServer extends UnsupportedServerBase {
     public List<org.bukkit.inventory.Recipe> getRecipesFor(org.bukkit.inventory.ItemStack result) {
         Objects.requireNonNull(result, "result");
         List<org.bukkit.inventory.Recipe> matching = new ArrayList<>();
-        synchronized (recipes) {
-            for (org.bukkit.inventory.Recipe recipe : recipes.values()) {
-                if (recipe.getResult().isSimilar(result)) {
-                    matching.add(recipe);
-                }
+        for (org.bukkit.inventory.Recipe recipe : recipes.list()) {
+            if (recipe.getResult().isSimilar(result)) {
+                matching.add(recipe);
             }
         }
         return matching;
@@ -1079,17 +1071,17 @@ public class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public org.bukkit.inventory.Recipe getRecipe(NamespacedKey recipeKey) {
-        return recipeKey == null ? null : recipes.get(recipeKey);
+        return recipes.get(recipeKey);
     }
 
     @Override
     public boolean hasRecipe(NamespacedKey recipeKey) {
-        return recipeKey != null && recipes.containsKey(recipeKey);
+        return recipes.has(recipeKey);
     }
 
     @Override
     public boolean removeRecipe(NamespacedKey recipeKey) {
-        return recipeKey != null && recipes.remove(recipeKey) != null;
+        return recipes.remove(recipeKey);
     }
 
     @Override
@@ -1104,9 +1096,7 @@ public class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public Iterator<org.bukkit.inventory.Recipe> recipeIterator() {
-        synchronized (recipes) {
-            return List.copyOf(recipes.values()).iterator();
-        }
+        return recipes.iterator();
     }
 
     @Override
@@ -1116,8 +1106,7 @@ public class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public void resetRecipes() {
-        // Facade stores runtime-added recipes only; reset clears custom recipes cleanly.
-        recipes.clear();
+        recipes.reset();
     }
 
     @Override
@@ -1291,7 +1280,9 @@ public class FerriteServer extends UnsupportedServerBase {
         if (existing != null) {
             return existing;
         }
-        return getWorlds().isEmpty() ? null : getWorlds().get(0);
+        // Another world in its place would have plugins build in the wrong one.
+        runtime.logger().warning("Plugins cannot make worlds yet, so there is no world '" + creator.name() + "'.");
+        return null;
     }
 
     @Override
@@ -1371,13 +1362,20 @@ public class FerriteServer extends UnsupportedServerBase {
     public void updateRecipes() {}
 
     @Override
-    public void savePlayers() {}
+    public void savePlayers() {
+        FerriteConsole.run("save-all");
+    }
 
     @Override
-    public void shutdown() {}
+    public void shutdown() {
+        FerriteConsole.run("stop");
+    }
 
     @Override
-    public void restart() {}
+    public void restart() {
+        // Whoever started the server starts it again.
+        shutdown();
+    }
 
     @Override
     public void reloadPermissions() {}
@@ -1385,7 +1383,7 @@ public class FerriteServer extends UnsupportedServerBase {
     @Override
     public org.bukkit.inventory.Recipe getCraftingRecipe(
             org.bukkit.inventory.ItemStack[] craftingMatrix, org.bukkit.World world) {
-        return null;
+        return recipes.crafted(craftingMatrix);
     }
 
     @Override
@@ -1393,7 +1391,7 @@ public class FerriteServer extends UnsupportedServerBase {
             org.bukkit.inventory.ItemStack[] craftingMatrix,
             org.bukkit.World world,
             org.bukkit.entity.Player player) {
-        return noopProxy(org.bukkit.inventory.ItemCraftResult.class);
+        return recipes.craft(craftingMatrix);
     }
 
     @Override

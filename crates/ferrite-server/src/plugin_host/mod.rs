@@ -7,6 +7,7 @@ mod hooks;
 mod interpreted;
 mod ops;
 mod profiler;
+mod recipes;
 mod state;
 
 pub use composite::CompositeHooks;
