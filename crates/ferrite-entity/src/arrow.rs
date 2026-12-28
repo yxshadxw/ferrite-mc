@@ -42,6 +42,31 @@ pub const SMALL_FIREBALL_ACCELERATION: f64 = 0.1;
 pub const SMALL_FIREBALL_INERTIA: f64 = 0.95;
 pub const SMALL_FIREBALL_WATER_INERTIA: f64 = 0.8;
 
+/// `AbstractArrow.Pickup`: who may take a landed arrow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pickup {
+    #[default]
+    Disallowed,
+    Allowed,
+    /// It cost nothing: it only disappears, for players who need no items.
+    CreativeOnly,
+}
+
+impl Pickup {
+    /// `Pickup.byOrdinal`.
+    pub fn from_ordinal(ordinal: i32) -> Self {
+        match ordinal {
+            1 => Self::Allowed,
+            2 => Self::CreativeOnly,
+            _ => Self::Disallowed,
+        }
+    }
+
+    pub fn ordinal(self) -> i8 {
+        self as i8
+    }
+}
+
 /// Per-arrow state beside the entity columns.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArrowState {
@@ -65,6 +90,7 @@ pub struct ArrowState {
     pub pierce_level: i32,
     /// `damage` is `AbstractArrow.baseDamage`: the hit is that times the arrow's speed.
     pub by_speed: bool,
+    pub pickup: Pickup,
 }
 
 impl ArrowState {
@@ -119,7 +145,16 @@ pub fn tipped_effects(stack: &ferrite_item::ItemStack) -> Vec<crate::effect::Mob
 /// Puts the arrow item on a flying arrow (`AbstractArrow.setPickupItemStack`): what is picked up
 /// again, the effects of a tipped one and its colour (`Arrow.updateColor`).
 pub fn set_pickup_item(record: &mut EntityRecord, stack: &ferrite_item::ItemStack) {
-    record.data.thrown_potion = Some(stack.copy_with_count(1));
+    let mut stack = stack.copy_with_count(1);
+    if stack
+        .components
+        .unset(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
+        .is_some()
+        && let Some(state) = record.data.arrow.as_mut()
+    {
+        state.pickup = Pickup::CreativeOnly;
+    }
+    record.data.thrown_potion = Some(stack.clone());
     if record.data.kind != arrow_type() {
         return;
     }
@@ -155,10 +190,11 @@ pub fn new_arrow_of(
     } else {
         new_arrow(pos, vel, base_damage, owner, rng)
     };
-    set_pickup_item(&mut record, stack);
     if let Some(state) = record.data.arrow.as_mut() {
         state.by_speed = true;
+        state.pickup = Pickup::Allowed;
     }
+    set_pickup_item(&mut record, stack);
     record
 }
 
@@ -314,6 +350,7 @@ pub fn new_arrow(
         punch: 0,
         pierce_level: 0,
         by_speed: false,
+        pickup: Pickup::Disallowed,
     });
     // Vanilla arrows do not randomise their start inside the block.
     EntityRecord {
@@ -1510,6 +1547,19 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
     (hits, block_hits)
 }
 
+/// `AbstractArrow.getPickupItem`: the item it was shot from, or the plain item of its type.
+pub fn pickup_stack(data: &EntityData) -> Option<ferrite_item::ItemStack> {
+    data.thrown_potion.clone().or_else(|| {
+        let name = match kind_of(data)? {
+            Kind::Arrow => "minecraft:arrow",
+            Kind::SpectralArrow => "minecraft:spectral_arrow",
+            Kind::Trident => "minecraft:trident",
+            _ => return None,
+        };
+        ferrite_item::ItemStack::from_name(name)
+    })
+}
+
 /// Picks up landed arrows a player touches (vanilla `AbstractArrow.playerTouch`). A tipped arrow
 /// keeps its custom potion effect as `minecraft:potion_contents`; a spectral arrow is recovered
 /// as a spectral arrow.
@@ -1535,21 +1585,21 @@ pub fn pick_up_arrows(
         let Some(kind) = kind_of(data) else {
             continue;
         };
-        if !matches!(kind, Kind::Arrow | Kind::SpectralArrow) {
+        if !matches!(kind, Kind::Arrow | Kind::SpectralArrow | Kind::Trident) {
             continue;
         }
-        // `AbstractArrow.Pickup`: a mob's arrow stays where it is, and one that cost nothing is
-        // only for players who need no items.
-        let Some(mut stack) = data.thrown_potion.clone() else {
+        // `ThrownTrident.playerTouch`: a trident waits for whoever threw it.
+        if kind == Kind::Trident && arrow.owner.is_some_and(|owner| owner != picker.uuid) {
+            continue;
+        }
+        // `AbstractArrow.tryPickup`.
+        let free = arrow.pickup == Pickup::CreativeOnly;
+        if arrow.pickup == Pickup::Disallowed || free && !picker.infinite {
+            continue;
+        }
+        let Some(mut stack) = pickup_stack(data) else {
             continue;
         };
-        let free = stack
-            .components
-            .get(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
-            .is_some();
-        if free && !picker.infinite {
-            continue;
-        }
         if let Some(effect) = arrow.effect {
             let effect_kind = crate::effect::Effect::from_id(effect.effect);
             let Some(component) = ferrite_item::component_id("minecraft:potion_contents") else {
@@ -1746,6 +1796,34 @@ mod tests {
         let shot = |pos, vel, rng: &mut Rng| new_arrow_of(&free, pos, vel, 2.0, None, rng);
         assert_eq!(picked_up(shot, false), None);
         assert!(picked_up(shot, true).is_some_and(|stack| stack.is_empty()));
+    }
+
+    /// `/summon arrow ~ ~ ~ {pickup:1b}`: the plain item of the type.
+    #[test]
+    fn an_allowed_arrow_without_an_item_gives_the_item_of_its_type() {
+        let allowed = |mut record: EntityRecord| {
+            record.data.arrow.as_mut().unwrap().pickup = Pickup::Allowed;
+            record
+        };
+        let arrow = |pos, vel, rng: &mut Rng| allowed(new_arrow(pos, vel, 2.0, None, rng));
+        assert_eq!(
+            picked_up(arrow, false).unwrap().name(),
+            Some("minecraft:arrow")
+        );
+        let spectral =
+            |pos, vel, rng: &mut Rng| allowed(new_spectral_arrow(pos, vel, 2.0, None, rng));
+        assert_eq!(
+            picked_up(spectral, false).unwrap().name(),
+            Some("minecraft:spectral_arrow")
+        );
+        let trident = |pos, vel, _: &mut Rng| allowed(new_trident(pos, vel, None));
+        assert_eq!(
+            picked_up(trident, false).unwrap().name(),
+            Some("minecraft:trident")
+        );
+        let other = Uuid::from_u128(77);
+        let theirs = |pos, vel, _: &mut Rng| allowed(new_trident(pos, vel, Some(other)));
+        assert_eq!(picked_up(theirs, false), None);
     }
 
     #[test]

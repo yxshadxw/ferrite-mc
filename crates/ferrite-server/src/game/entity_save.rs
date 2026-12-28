@@ -801,16 +801,22 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
         if !arrow.by_speed {
             c.insert("FlatDamage".into(), Tag::Byte(1));
         }
-        if let Some(item) = data.thrown_potion.as_ref().and_then(|s| s.to_nbt().ok()) {
-            // `AbstractArrow` saves the arrow it gives back, `ThrowableItemProjectile` its item.
-            let arrow = matches!(
-                ferrite_entity::arrow::kind_of(data),
-                Some(
-                    ferrite_entity::arrow::Kind::Arrow | ferrite_entity::arrow::Kind::SpectralArrow
-                )
-            );
+        // `AbstractArrow` saves the arrow it gives back, `ThrowableItemProjectile` its item.
+        let abstract_arrow = matches!(
+            ferrite_entity::arrow::kind_of(data),
+            Some(
+                ferrite_entity::arrow::Kind::Arrow
+                    | ferrite_entity::arrow::Kind::SpectralArrow
+                    | ferrite_entity::arrow::Kind::Trident
+            )
+        );
+        if abstract_arrow {
+            c.insert("pickup".into(), Tag::Byte(arrow.pickup.ordinal()));
+        }
+        if let Some(item) = ferrite_entity::arrow::pickup_stack(data).and_then(|s| s.to_nbt().ok())
+        {
             c.insert(
-                if arrow { "item" } else { "Item" }.into(),
+                if abstract_arrow { "item" } else { "Item" }.into(),
                 Tag::Compound(item),
             );
         }
@@ -1508,6 +1514,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                             | ferrite_entity::arrow::Kind::SpectralArrow
                     )
                 ),
+            pickup: ferrite_entity::arrow::Pickup::from_ordinal(int(c, "pickup").unwrap_or(0)),
         });
         if let Some(Tag::Compound(item)) = c.get("item").or_else(|| c.get("Item")) {
             arrow_item = ferrite_item::ItemStack::from_nbt(item)

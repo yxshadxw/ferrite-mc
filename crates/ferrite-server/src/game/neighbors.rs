@@ -65,7 +65,7 @@ const fn face_index(direction: Direction) -> usize {
     }
 }
 
-fn direction_of(name: &str) -> Option<Direction> {
+pub(super) fn direction_of(name: &str) -> Option<Direction> {
     match name {
         "down" => Some(Direction::Down),
         "up" => Some(Direction::Up),
@@ -81,7 +81,7 @@ fn short(name: &str) -> &str {
     name.strip_prefix("minecraft:").unwrap_or(name)
 }
 
-fn property(state: u16, key: &str) -> Option<&'static str> {
+pub(super) fn property(state: u16, key: &str) -> Option<&'static str> {
     let (_, props) = ferrite_data::blocks::state(state)?;
     props
         .iter()
@@ -89,11 +89,11 @@ fn property(state: u16, key: &str) -> Option<&'static str> {
         .map(|(_, value)| *value)
 }
 
-fn block_name(state: u16) -> Option<&'static str> {
+pub(super) fn block_name(state: u16) -> Option<&'static str> {
     ferrite_data::blocks::state(state).map(|(name, _)| short(name))
 }
 
-fn tagged(tag: &str, name: &str) -> bool {
+pub(super) fn tagged(tag: &str, name: &str) -> bool {
     ferrite_data::tags::contains("block", tag, name)
 }
 
@@ -115,7 +115,7 @@ fn with_property(state: u16, key: &str, value: &'static str) -> Option<u16> {
     ferrite_data::blocks::state_id(base_name, &properties)
 }
 
-fn direction_key(direction: Direction) -> &'static str {
+pub(super) fn direction_key(direction: Direction) -> &'static str {
     match direction {
         Direction::North => "north",
         Direction::South => "south",
@@ -139,7 +139,11 @@ fn is_wall(name: &str) -> bool {
     name.ends_with("_wall")
 }
 
-fn neighbor(world: &impl BlockWorld, pos: [i32; 3], direction: Direction) -> Option<u16> {
+pub(super) fn neighbor(
+    world: &impl BlockWorld,
+    pos: [i32; 3],
+    direction: Direction,
+) -> Option<u16> {
     let (dx, dy, dz) = direction.step();
     world.block(pos[0] + dx, pos[1] + dy, pos[2] + dz)
 }
@@ -276,7 +280,7 @@ fn joins(name: &str, neighbor_state: u16, toward: Direction) -> bool {
     is_pane(other) || is_wall(other) || is_wall(name) && gate_joins(neighbor_state, other, toward)
 }
 
-const SIDES: [Direction; 4] = [
+pub(super) const SIDES: [Direction; 4] = [
     Direction::North,
     Direction::East,
     Direction::South,
@@ -606,6 +610,14 @@ fn held_survives(name: &str, state: u16, pos: [i32; 3], world: &impl BlockWorld)
             }
         }
         // `SeaPickleBlock.mayPlaceOn`: anything with a top.
+        _ if name == "candle" || name.ends_with("_candle") => {
+            centre_support(world, pos, Direction::Down)
+        }
+        "cocoa" => property(state, "facing")
+            .and_then(direction_of)
+            .and_then(at)
+            .and_then(block_name)
+            .is_none_or(|trunk| tagged("supports_cocoa", trunk)),
         "sea_pickle" => below().is_none_or(|below| {
             sturdy(below, Direction::Up)
                 || collision_covers(below, Direction::Up, |x, z| inner(x) && inner(z))
@@ -815,8 +827,11 @@ pub fn dies_dry(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> Option<u1
     ferrite_data::blocks::state_id(&dead, &props)
 }
 
+/// The values of a `distance` property.
+const FAR: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+
 /// `ScaffoldingBlock.getDistance`: how far the nearest ground is along the scaffolding.
-fn scaffolding_distance(pos: [i32; 3], world: &impl BlockWorld) -> u8 {
+pub(super) fn scaffolding_distance(pos: [i32; 3], world: &impl BlockWorld) -> u8 {
     let reach = |state: u16| {
         (block_name(state) == Some("scaffolding"))
             .then(|| property(state, "distance")?.parse::<u8>().ok())
@@ -911,6 +926,55 @@ fn live_shape(
                 state
             }
         }
+        "tripwire" if !matches!(toward, Direction::Up | Direction::Down) => {
+            let joined = tripwire_joins(neighbor_state, toward);
+            with_property(
+                state,
+                direction_key(toward),
+                if joined { "true" } else { "false" },
+            )
+            .unwrap_or(state)
+        }
+        // `HugeMushroomBlock.updateShape`: only ever closes a side.
+        "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem"
+            if ferrite_data::blocks::same_block(state, neighbor_state) =>
+        {
+            with_property(state, direction_key(toward), "false").unwrap_or(state)
+        }
+        "bamboo_sapling"
+            if toward == Direction::Up && block_name(neighbor_state) == Some("bamboo") =>
+        {
+            ferrite_data::blocks::default_state("bamboo").unwrap_or(state)
+        }
+        "bamboo"
+            if toward == Direction::Up
+                && block_name(neighbor_state) == Some(name)
+                && property(state, "age") == Some("0")
+                && property(neighbor_state, "age") == Some("1") =>
+        {
+            with_property(state, "age", "1").unwrap_or(state)
+        }
+        // `GrowingPlantHeadBlock.updateShape`: a tip that is grown over becomes stem.
+        "kelp" | "twisting_vines" | "weeping_vines" | "cave_vines" => {
+            let stem = match name {
+                "kelp" => "kelp_plant",
+                "twisting_vines" => "twisting_vines_plant",
+                "weeping_vines" => "weeping_vines_plant",
+                _ => "cave_vines_plant",
+            };
+            let grown = growing_plant(stem).is_some_and(|(_, way)| way == toward)
+                && block_name(neighbor_state).is_some_and(|n| n == name || n == stem);
+            if grown {
+                ferrite_data::blocks::default_state(stem)
+                    .and_then(|stem| match property(state, "berries") {
+                        Some(berries) => with_property(stem, "berries", berries),
+                        None => Some(stem),
+                    })
+                    .unwrap_or(state)
+            } else {
+                shaped
+            }
+        }
         "big_dripleaf"
             if toward == Direction::Up && block_name(neighbor_state) == Some("big_dripleaf") =>
         {
@@ -941,7 +1005,6 @@ fn live_shape(
             return AIR;
         }
         "scaffolding" => {
-            const FAR: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
             let distance = scaffolding_distance(pos, world);
             let on_scaffolding =
                 neighbor(world, pos, Direction::Down).and_then(block_name) == Some(name);
@@ -961,6 +1024,120 @@ fn live_shape(
         return AIR;
     }
     state
+}
+
+/// `TripWireBlock.shouldConnectTo`.
+fn tripwire_joins(beside: u16, toward: Direction) -> bool {
+    match block_name(beside) {
+        Some("tripwire") => true,
+        Some("tripwire_hook") => {
+            property(beside, "facing") == Some(direction_key(toward.opposite()))
+        }
+        _ => false,
+    }
+}
+
+/// `MultifaceBlock.canAttachTo` for the block that lies `toward`.
+pub(super) fn face_supports_multiface(beside: u16, toward: Direction) -> bool {
+    sturdy(beside, toward.opposite()) || full_face(beside, toward.opposite())
+}
+
+/// `SpeleothemBlock.calculateSpeleothemThickness` of a spike that is being placed; two tips that
+/// meet grow together when `merges`.
+pub(super) fn tip_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld, merges: bool) -> u16 {
+    let Some(tip) = property(state, "vertical_direction").and_then(direction_of) else {
+        return state;
+    };
+    let meets = neighbor(world, pos, tip).is_some_and(|ahead| {
+        ferrite_data::blocks::same_block(ahead, state)
+            && property(ahead, "vertical_direction") == Some(direction_key(tip.opposite()))
+    });
+    let state = speleothem_shape(state, tip, pos, world);
+    if merges && meets {
+        return with_property(state, "thickness", "tip_merge").unwrap_or(state);
+    }
+    state
+}
+
+/// The part of `Block.getStateForPlacement` that joins a block to those around it.
+pub(super) fn placed_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> u16 {
+    let Some(name) = block_name(state) else {
+        return state;
+    };
+    let beside = |side| neighbor(world, pos, side);
+    let joined = |state, sides: &[Direction], joins: &dyn Fn(u16, Direction) -> bool| {
+        sides.iter().fold(state, |state, &side| {
+            let value = if beside(side).is_some_and(|beside| joins(beside, side)) {
+                "true"
+            } else {
+                "false"
+            };
+            with_property(state, direction_key(side), value).unwrap_or(state)
+        })
+    };
+    if let Some(shaped) = shape_for_placement(state, pos, world) {
+        return shaped;
+    }
+    if is_stairs(state) {
+        return stairs_shape(state, pos, world);
+    }
+    if tagged("leaves", name) {
+        let near = SHAPE_ORDER
+            .into_iter()
+            .filter_map(beside)
+            .filter_map(|beside| {
+                if block_name(beside).is_some_and(|n| tagged("prevents_nearby_leaf_decay", n)) {
+                    return Some(1);
+                }
+                let distance: u8 = property(beside, "distance")?.parse().ok()?;
+                Some(distance + 1)
+            })
+            .min()
+            .unwrap_or(7)
+            .min(7);
+        return with_property(state, "distance", FAR[usize::from(near)]).unwrap_or(state);
+    }
+    match name {
+        "scaffolding" => {
+            let distance = scaffolding_distance(pos, world);
+            let on_scaffolding = beside(Direction::Down).and_then(block_name) == Some(name);
+            let bottom = distance > 0 && !on_scaffolding;
+            with_property(state, "distance", FAR[usize::from(distance.min(7))])
+                .and_then(|state| {
+                    with_property(state, "bottom", if bottom { "true" } else { "false" })
+                })
+                .unwrap_or(state)
+        }
+        "chorus_plant" => joined(state, &SHAPE_ORDER, &|beside, side| {
+            block_name(beside).is_some_and(|n| {
+                matches!(n, "chorus_plant" | "chorus_flower")
+                    || side == Direction::Down && tagged("supports_chorus_plant", n)
+            })
+        }),
+        "tripwire" => joined(state, &SIDES, &tripwire_joins),
+        "brown_mushroom_block" | "red_mushroom_block" | "mushroom_stem" => {
+            joined(state, &SHAPE_ORDER, &|beside, _| {
+                !ferrite_data::blocks::same_block(beside, state)
+            })
+        }
+        "pale_moss_carpet" => pale_moss_carpet_shape(state, pos, world),
+        _ if tagged("fence_gates", name) => {
+            let Some(facing) = property(state, "facing").and_then(direction_of) else {
+                return state;
+            };
+            let low = [clockwise(facing), clockwise(facing).opposite()]
+                .into_iter()
+                .any(|side| beside(side).and_then(block_name).is_some_and(is_wall));
+            with_property(state, "in_wall", if low { "true" } else { "false" }).unwrap_or(state)
+        }
+        _ if property(state, "snowy").is_some() => {
+            let snowy = beside(Direction::Up)
+                .and_then(block_name)
+                .is_some_and(|n| tagged("snow", n));
+            with_property(state, "snowy", if snowy { "true" } else { "false" }).unwrap_or(state)
+        }
+        _ => state,
+    }
 }
 
 /// [`support_side`] of the blocks of [`held_survives`] and the lanterns.
@@ -1185,7 +1362,7 @@ fn is_chest(name: &str) -> bool {
     name.ends_with("chest") && name != "ender_chest"
 }
 
-fn clockwise(facing: Direction) -> Direction {
+pub(super) fn clockwise(facing: Direction) -> Direction {
     match facing {
         Direction::North => Direction::East,
         Direction::East => Direction::South,
@@ -1194,7 +1371,8 @@ fn clockwise(facing: Direction) -> Direction {
     }
 }
 
-/// `ChestBlock.updateShape`: the halves of a double chest find and lose each other.
+/// `ChestBlock.updateShape`: the halves of a double chest find and lose each other. Copper chests
+/// of any age and wax pair up, and the older half of a pair becomes the block of the other.
 fn chest_shape(state: u16, toward: Direction, beside: u16) -> u16 {
     let connects = |state| {
         let facing = property(state, "facing").and_then(direction_of)?;
@@ -1204,23 +1382,35 @@ fn chest_shape(state: u16, toward: Direction, beside: u16) -> u16 {
             _ => None,
         }
     };
+    let copper = |state| block_name(state).is_some_and(|name| tagged("copper_chests", name));
     let double = connects(state);
-    if ferrite_data::blocks::same_block(state, beside) {
-        if double.is_none()
-            && property(state, "facing") == property(beside, "facing")
-            && connects(beside) == Some(toward.opposite())
-        {
-            let half = if property(beside, "type") == Some("left") {
-                "right"
+    let shaped =
+        if ferrite_data::blocks::same_block(state, beside) || copper(state) && copper(beside) {
+            if double.is_none()
+                && property(state, "facing") == property(beside, "facing")
+                && connects(beside) == Some(toward.opposite())
+            {
+                let half = if property(beside, "type") == Some("left") {
+                    "right"
+                } else {
+                    "left"
+                };
+                with_property(state, "type", half).unwrap_or(state)
             } else {
-                "left"
-            };
-            return with_property(state, "type", half).unwrap_or(state);
-        }
-    } else if double == Some(toward) {
-        return with_property(state, "type", "single").unwrap_or(state);
+                state
+            }
+        } else if double == Some(toward) {
+            with_property(state, "type", "single").unwrap_or(state)
+        } else {
+            state
+        };
+    if copper(state) && copper(beside) && connects(shaped) == Some(toward) {
+        return ferrite_data::blocks::state(beside)
+            .zip(ferrite_data::blocks::state(shaped))
+            .and_then(|((other, _), (_, props))| ferrite_data::blocks::state_id(other, props))
+            .unwrap_or(shaped);
     }
-    state
+    shaped
 }
 
 /// Whether [`generated_shape`] can change `state`: everything else skips the update.

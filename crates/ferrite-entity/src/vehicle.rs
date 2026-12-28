@@ -76,7 +76,12 @@ pub struct BoatState {
     pub right: bool,
     /// Whether the hull was in water last tick (`AbstractBoat.oldStatus`).
     pub afloat: bool,
+    /// Ticks with water over the whole hull (`AbstractBoat.outOfControlTicks`).
+    pub out_of_control: u8,
 }
+
+/// `AbstractBoat.outOfControlTicks` from which a sunken boat throws its riders out.
+pub const OUT_OF_CONTROL_TICKS: u8 = 60;
 
 /// Persistent per-type minecart state (vanilla `MinecartFurnace`, `MinecartSpawner` and
 /// `MinecartCommandBlock`). Ordinary carts carry the default value so `/data` and the sidecar
@@ -309,6 +314,7 @@ pub fn tick_vehicles_full_with_speed(
             recover(data);
         }
         if is_boat_name(key_name) {
+            count_sunken(store, key, blocks);
             if has_rider(uuid) {
                 animate_paddles(store, key);
             } else {
@@ -603,6 +609,22 @@ fn tick_tnt(
             cart: key,
             speed_sqr,
         });
+    }
+}
+
+/// `AbstractBoat.tick`: counts how long water has been over the hull.
+fn count_sunken(store: &mut EntityStore, key: crate::EntityKey, blocks: &impl BlockGetter) {
+    let Some(bbox) = store.bbox(key) else {
+        return;
+    };
+    let sunken = physics::fluid_height(blocks, bbox, false) > bbox.max.y - bbox.min.y + 0.001;
+    if let Some(data) = store.data_mut(key) {
+        let boat = data.boat.get_or_insert_default();
+        boat.out_of_control = if sunken {
+            boat.out_of_control.saturating_add(1)
+        } else {
+            0
+        };
     }
 }
 

@@ -998,14 +998,6 @@ pub(super) fn broadcast_tracked_chunk(
     }
 }
 
-/// Vanilla `FrogspawnBlock` placement: using frogspawn on a water block targets the empty cell
-/// above the surface instead of replacing the water.
-fn frogspawn_targets_above_water(item: Option<&str>, clicked: u16, above: Option<u16>) -> bool {
-    item == Some("minecraft:frogspawn")
-        && ferrite_fluid::fluid_state(u32::from(clicked)).kind == ferrite_fluid::FluidKind::Water
-        && above.is_some_and(|state| ferrite_data::block_props::get(state).is_air)
-}
-
 /// `EntityType.getYOffset`: a mob starts at the top of the block and falls onto the shapes in it,
 /// or, `moved_up` from the block that was clicked, onto those of the block below as well.
 fn spawn_height(
@@ -2016,6 +2008,10 @@ pub struct Player {
     pub open_animal_chest: bool,
     /// Whether the player holds sneak (input bit 5).
     pub sneaking: bool,
+    /// `Entity.boardingCooldown`: ticks until the player may get into a vehicle again.
+    pub boarding_cooldown: u8,
+    /// The vehicle of the last tick.
+    pub rode: Option<Uuid>,
     /// Ticks left of a riptide spin (`LivingEntity.autoSpinAttackTicks`).
     pub spin_ticks: u8,
     /// What the running spin hurts each mob it touches for (`autoSpinAttackDmg`); 0 for a plain
@@ -4464,46 +4460,53 @@ impl Player {
         }) {
             return;
         }
-        // Vanilla `FrogspawnBlock` sits on the water surface: using frogspawn on water targets
-        // the air block above it instead of replacing the water block.
-        let above_water = frogspawn_targets_above_water(
-            item.name(),
-            clicked_state,
-            source
-                .block(clicked.x, clicked.y + 1, clicked.z)
-                .and_then(|state| u16::try_from(state).ok()),
-        );
-        let (dx, dy, dz) = if above_water {
-            (0, 1, 0)
-        } else if ferrite_data::block_props::get(clicked_state).replaceable {
-            (0, 0, 0)
-        } else {
-            face.step()
+        // `PlaceOnWaterBlockItem.useOn` leaves these to the aim (`PlaceOnWaterBlockItem.use`).
+        if !aimed
+            && matches!(
+                item.name(),
+                Some("minecraft:lily_pad" | "minecraft:frogspawn")
+            )
+        {
+            return;
+        }
+        // Vanilla `SolidBucketItem.useOn` places its block.
+        let powder_snow = item.name() == Some("minecraft:powder_snow_bucket");
+        let Some(block) = item.name().and_then(super::placement::block_of) else {
+            return;
         };
-        let target =
-            ferrite_protocol::types::BlockPos::new(clicked.x + dx, clicked.y + dy, clicked.z + dz);
+        if super::placement::is_game_master(block) && (self.gamemode != 1 || self.permission < 2) {
+            return;
+        }
+        let click = super::placement::Click {
+            pos: [clicked.x, clicked.y, clicked.z],
+            face,
+            cursor: [p.cursor_x, p.cursor_y, p.cursor_z],
+            inside: p.inside,
+            yaw: self.yaw,
+            pitch: self.pitch,
+            sneaking: self.sneaking,
+            random: self.rng.next_u64() as u32,
+        };
+        let Some(placement) = super::placement::place(source.as_ref(), block, click) else {
+            return;
+        };
+        let target = ferrite_protocol::types::BlockPos::new(
+            placement.pos[0],
+            placement.pos[1],
+            placement.pos[2],
+        );
         let Some(old) = source
             .block(target.x, target.y, target.z)
             .and_then(|s| u16::try_from(s).ok())
         else {
             return;
         };
-        if !ferrite_data::block_props::get(old).replaceable {
+        let state = placement.state;
+        let light = source.light_level(target.x, target.y, target.z);
+        let ground = source.block(target.x, target.y - 1, target.z);
+        if !super::placement::has_light(state, light, ground.unwrap_or(0) as u16) {
             return;
         }
-        let item_id = i32::from(item.item);
-        // Vanilla `SolidBucketItem.useOn` places its block.
-        let powder_snow = item.name() == Some("minecraft:powder_snow_bucket");
-        let state = if powder_snow {
-            ferrite_data::blocks::default_state("powder_snow").expect("vanilla powder snow")
-        } else {
-            let Some(state) =
-                super::interaction::placement_state(item_id, p.face.0, p.cursor_y, self.yaw, old)
-            else {
-                return;
-            };
-            state
-        };
         // Vanilla `NoteBlock.getStateForPlacement` -> `NoteBlock.setInstrument`: the block under
         // (or, for a head, over) the new note block decides how it sounds.
         let state = if ferrite_data::blocks::state(state)
@@ -4531,11 +4534,7 @@ impl Player {
             [target.x, target.y, target.z],
             state,
         );
-        // Vanilla `BlockItem.place` -> `BlockPlaceContext.canPlace` -> `canSurvive`.
-        if !super::neighbors::can_survive(state, [target.x, target.y, target.z], source.as_ref()) {
-            self.send_block_snapshot(target.pack());
-            return;
-        }
+        let state = super::placement::with_item_state(state, &item);
         if !self.block_place_allowed([target.x, target.y, target.z], p.face.0, state, old) {
             self.send_block_snapshot(target.pack());
             return;
@@ -4565,6 +4564,19 @@ impl Player {
         let placed = self.change_block(target.pack(), Some(u32::from(old)), u32::from(state));
         drop(positions);
         if placed {
+            // `Block.setPlacedBy`: the upper half or the head of the bed. A door takes the power
+            // its lower half found.
+            if let Some((at, other)) = placement.other {
+                let other = ["open", "powered"].into_iter().fold(other, |other, key| {
+                    super::blocks::property(state, key)
+                        .and_then(|value| super::blocks::with_props(other, &[(key, value)]))
+                        .unwrap_or(other)
+                });
+                let location = ferrite_protocol::types::BlockPos::new(at[0], at[1], at[2]).pack();
+                if self.change_block(location, None, u32::from(other)) {
+                    self.changed_blocks.push(at);
+                }
+            }
             self.changed_blocks.push([target.x, target.y, target.z]);
             if ferrite_data::blocks::state(state).is_some_and(|(name, _)| {
                 matches!(
@@ -5452,7 +5464,7 @@ impl Player {
             self.survival.food.add_exhaustion(exhaustion);
         }
         // `Player.checkTotemDeathProtection`: the totem revives before `ServerPlayer.die`.
-        if self.survival.dead && self.try_totem() {
+        if self.survival.dead && self.try_totem(kind) {
             if full {
                 self.show_hit(kind, hit);
             }
@@ -5661,24 +5673,56 @@ impl Player {
         self.sync_attributes();
     }
 
-    /// `Player.checkTotemDeathProtection`: consume a totem and revive with the vanilla buffs.
-    fn try_totem(&mut self) -> bool {
-        let Some(slot) = (0..ferrite_inventory::SIZE).find(|&slot| {
-            matches!(
-                self.inventory.get(slot).name(),
-                Some("minecraft:totem_of_undying")
-            )
-        }) else {
+    /// `ConsumeEffect.apply` of each one.
+    fn apply_consume_effects(&mut self, effects: Vec<super::consume::ConsumeEffect>) {
+        for effect in effects {
+            use super::consume::ConsumeEffect;
+            match effect {
+                ConsumeEffect::Apply {
+                    effects: given,
+                    probability,
+                } => {
+                    if random_unit() < f64::from(probability) {
+                        for instance in given {
+                            self.apply_effect(instance);
+                        }
+                    }
+                }
+                ConsumeEffect::Remove(kinds) => {
+                    for kind in kinds {
+                        self.remove_effect(kind);
+                    }
+                }
+                ConsumeEffect::ClearAll => self.clear_effects(),
+                ConsumeEffect::TeleportRandomly(diameter) => {
+                    self.menus.random_teleport = Some(diameter);
+                }
+            }
+        }
+    }
+
+    /// `LivingEntity.checkTotemDeathProtection`: a death protection item in a hand is used up and
+    /// revives, but not from the void or `/kill`.
+    fn try_totem(&mut self, kind: DamageKind) -> bool {
+        // The kinds that hurt creative players are `#bypasses_invulnerability`.
+        if !kind.ignores_creative() {
+            return false;
+        }
+        let held = [0, 1].into_iter().find_map(|hand| {
+            let slot = self.hand_slot(hand);
+            let stack = self.inventory.get(slot);
+            let protection = super::consume::death_protection(stack)?;
+            Some((slot, stack.name()?, protection))
+        });
+        let Some((slot, item, protection)) = held else {
             return false;
         };
-        if !matches!(self.gamemode, 1 | 3) {
-            self.inventory.remove(slot, 1);
-        }
+        self.inventory.remove(slot, 1);
         super::recipe_unlock::push_plain(
             self.uuid,
             super::recipe_unlock::PlainEvent {
                 trigger: "minecraft:used_totem",
-                item: Some("minecraft:totem_of_undying".into()),
+                item: Some(item.into()),
                 ..Default::default()
             },
         );
@@ -5688,10 +5732,7 @@ impl Player {
         self.survival.death_message = None;
         self.survival.death_component = None;
         self.survival.death_processed = false;
-        self.survival.absorption = 4.0;
-        self.apply_effect(MobEffectInstance::new(Effect::Regeneration.id(), 900, 1));
-        self.apply_effect(MobEffectInstance::new(Effect::Absorption.id(), 100, 1));
-        self.apply_effect(MobEffectInstance::new(Effect::FireResistance.id(), 800, 0));
+        self.apply_consume_effects(protection);
         // `EntityEvent.PROTECTED_FROM_DEATH`: the totem animation, particles and sound.
         let revived = packet(&EntityEvent {
             entity_id: self.entity,
@@ -6186,6 +6227,16 @@ impl Player {
     /// can eat the stack. The item is consumed by [`Player::tick_eating`] after
     /// `minecraft:consumable`'s 1.6 s.
     fn use_item(&mut self, p: &ferrite_protocol::packets::play::ServerboundUseItem) {
+        // `ServerGamePacketListenerImpl.handleUseItem`: the use looks where the packet says.
+        if (0..=1).contains(&p.hand.0)
+            && !self.inventory.get(self.hand_slot(p.hand.0)).is_empty()
+            && p.yaw.is_finite()
+            && p.pitch.is_finite()
+        {
+            let wrap = |degrees: f32| (degrees + 180.0).rem_euclid(360.0) - 180.0;
+            self.yaw = wrap(p.yaw);
+            self.pitch = wrap(p.pitch).clamp(-90.0, 90.0);
+        }
         if !self.use_aimed(p) {
             self.start_use(p.hand.0);
         }
@@ -6478,11 +6529,60 @@ impl Player {
         }
     }
 
+    /// `ServerPlayer.sendBuildLimitMessage` after a failed `wasBlockPlacementAttempt`.
+    fn hint_build_limit(&self, p: &UseItemOn, item: Option<&str>) {
+        let Some(item) = item else { return };
+        if super::placement::block_of(item).is_none()
+            && !(item.ends_with("_bucket") && item != "minecraft:milk_bucket")
+        {
+            return;
+        }
+        let y = ferrite_protocol::types::BlockPos::unpack(p.location).y;
+        let bottom = self.dimension.min_y();
+        let top = bottom + self.dimension.height() - 1;
+        if p.face.0 == 1 && y >= top {
+            self.send_red_hint("build.tooHigh", top.to_string());
+        } else if p.face.0 == 0 && y <= bottom {
+            self.send_red_hint("build.tooLow", bottom.to_string());
+        }
+    }
+
+    /// A red overlay message with one argument.
+    fn send_red_hint(&self, key: &str, argument: String) {
+        let args = [argument];
+        let english = super::commands::translate_key(key, &args);
+        send(
+            self,
+            &ferrite_protocol::packets::play::SystemChat {
+                content: ferrite_protocol::types::PlainText::translatable(
+                    key,
+                    &args,
+                    Some("red"),
+                    english.as_deref(),
+                ),
+                overlay: true,
+            },
+        );
+    }
+
+    /// What `handleUseItemOn` and `handleBlockBreakAction` say about a block that may not be
+    /// touched.
+    fn hint_untouchable(&self, at: [i32; 3], spawn: [f64; 3], using: bool) {
+        if self.spawn_protected(at, spawn) {
+            let [x, y, z] = at;
+            self.send_red_hint("build.spawn_protection", format!("{x}, {y}, {z}"));
+        } else if using {
+            let top = self.dimension.min_y() + self.dimension.height() - 1;
+            self.send_red_hint("build.tooHigh", top.to_string());
+        }
+    }
+
     /// `ServerGamePacketListenerImpl.handleUseItemOn` after the use: a use that did something
     /// swings the arm, and the others hear it.
     pub(super) fn after_use_on(&mut self, p: &UseItemOn, before: &UseMark, used: bool) {
         let after = self.use_mark(p);
         if !used && after.inventory == before.inventory && after.queued == before.queued {
+            self.hint_build_limit(p, before.item.name());
             return;
         }
         let name = before.item.name().unwrap_or("minecraft:air");
@@ -6724,31 +6824,7 @@ impl Player {
                 self.apply_effect(instance);
             }
         }
-        for effect in super::consume::consume_effects(&stack) {
-            use super::consume::ConsumeEffect;
-            match effect {
-                ConsumeEffect::Apply {
-                    effects,
-                    probability,
-                } => {
-                    if random_unit() < f64::from(probability) {
-                        for instance in effects {
-                            self.apply_effect(instance);
-                        }
-                    }
-                }
-                ConsumeEffect::Remove(kinds) => {
-                    for kind in kinds {
-                        self.remove_effect(kind);
-                    }
-                }
-                // The milk bucket is handled above.
-                ConsumeEffect::ClearAll => self.clear_effects(),
-                ConsumeEffect::TeleportRandomly(diameter) => {
-                    self.menus.random_teleport = Some(diameter);
-                }
-            }
-        }
+        self.apply_consume_effects(super::consume::consume_effects(&stack));
         // `Player.hasInfiniteMaterials`: creative does not use the item up.
         if !matches!(self.gamemode, 1 | 3) {
             let remainder = stack.effective_component(ferrite_item::component_ids::USE_REMAINDER);
@@ -8560,6 +8636,9 @@ impl Player {
                                 }
                             }
                         }
+                        0 if self.can_interact_block(pos) => {
+                            self.hint_untouchable([pos.x, pos.y, pos.z], spawn, false);
+                        }
                         1 => self.look.breaking_face = i32::from(p.face),
                         2 => self.breaking = None,
                         3 => {
@@ -8625,6 +8704,9 @@ impl Player {
                         }
                         self.after_use_on(&p, &before, used);
                     } else {
+                        if allowed && self.can_interact_block(clicked) {
+                            self.hint_untouchable([clicked.x, clicked.y, clicked.z], spawn, true);
+                        }
                         self.send_block_snapshot(p.location);
                     }
                     self.send_block_snapshot(p.location);
@@ -16209,7 +16291,7 @@ impl Region {
             && super::ride::passengers_of(cushion.uuid).is_empty()
         {
             let seat = cushion.uuid;
-            if super::ride::mount(uuid, seat, false).is_ok()
+            if self.board(uuid, key)
                 && let Some(pos) = self.entities.pos(key)
             {
                 self.play_sound_near(pos, "minecraft:entity.cushion.sit", 1.0, 1.0);
@@ -16329,6 +16411,9 @@ impl Region {
             return;
         }
         if self.use_furnace_minecart(uuid, key, &held, slot, gamemode) {
+            return;
+        }
+        if self.enter_vehicle(ctx, uuid, key) {
             return;
         }
         if self.use_trader(uuid, key) {
@@ -18625,7 +18710,7 @@ impl Region {
         let Some(horse) = self.entities.data(key).map(|d| d.uuid) else {
             return false;
         };
-        if super::ride::mount(uuid, horse, false).is_err() {
+        if !self.board(uuid, key) {
             return false;
         }
         let steerable = ferrite_entity::horse::is_steerable(&self.entities, key);
@@ -18636,6 +18721,57 @@ impl Region {
         }
         self.send_saddle(ctx, key);
         self.send_stats(ctx, key);
+        self.send_passengers(ctx, key);
+        self.record_started_riding(uuid, key);
+        true
+    }
+
+    /// `Entity.startRiding` of a player who clicked the vehicle: not while sneaking, not within
+    /// three seconds of getting off one, and only into a free seat.
+    fn board(&mut self, uuid: Uuid, key: ferrite_entity::EntityKey) -> bool {
+        if self
+            .players
+            .get(&uuid)
+            .is_some_and(|p| p.sneaking || p.boarding_cooldown > 0)
+        {
+            return false;
+        }
+        let Some((vehicle, kind)) = self
+            .entities
+            .data(key)
+            .map(|data| (data.uuid, ferrite_data::entity_props::get(data.kind).key))
+        else {
+            return false;
+        };
+        let old = super::ride::vehicle_of(uuid);
+        if old == Some(vehicle)
+            || super::ride::passengers_of(vehicle).len() >= super::ride::capacity_of(kind)
+        {
+            return false;
+        }
+        if old.is_some() {
+            super::ride::dismount(uuid);
+        }
+        super::ride::mount_in(uuid, vehicle, false, Some(kind)).is_ok()
+    }
+
+    /// `AbstractBoat.interact` and `Minecart.interact`.
+    fn enter_vehicle(
+        &mut self,
+        ctx: &TickContext,
+        uuid: Uuid,
+        key: ferrite_entity::EntityKey,
+    ) -> bool {
+        let Some(data) = self.entities.data(key) else {
+            return false;
+        };
+        let kind = ferrite_data::entity_props::get(data.kind).key;
+        let boat = ferrite_entity::vehicle::is_boat_name(kind);
+        // `AbstractBoat.canAddPassenger`: nobody gets into a boat under water.
+        let sunken = data.boat.is_some_and(|boat| boat.out_of_control > 0);
+        if !(boat && !sunken || kind == "minecraft:minecart") || !self.board(uuid, key) {
+            return false;
+        }
         self.send_passengers(ctx, key);
         self.record_started_riding(uuid, key);
         true
@@ -18708,10 +18844,7 @@ impl Region {
         {
             return false;
         }
-        let Some(pig) = self.entities.data(key).map(|d| d.uuid) else {
-            return false;
-        };
-        if super::ride::mount(uuid, pig, false).is_err() {
+        if !self.board(uuid, key) {
             return false;
         }
         self.send_saddle(ctx, key);
@@ -18761,7 +18894,7 @@ impl Region {
         let Some(strider) = self.entities.data(key).map(|data| data.uuid) else {
             return false;
         };
-        if super::ride::mount(uuid, strider, false).is_err() {
+        if !self.board(uuid, key) {
             return false;
         }
         super::ride::set_controlled(strider, true);
@@ -27622,6 +27755,14 @@ impl Region {
                 ) {
                     deferred_trample_sounds.push(sound);
                 }
+                // `Entity.boardingCooldown`: set by getting off, counted down every tick.
+                let riding = super::ride::vehicle_of(p.uuid);
+                if p.rode.is_some() && p.rode != riding {
+                    p.boarding_cooldown = 60;
+                } else {
+                    p.boarding_cooldown = p.boarding_cooldown.saturating_sub(1);
+                }
+                p.rode = riding;
                 self.tick_riding_advancements(p, &blocks);
                 p.survival_tick_with_feet_and_eye(
                     &blocks,
@@ -28256,6 +28397,21 @@ impl Region {
                         {
                             super::entity_chest::moved(data.uuid, [pos.x, pos.y, pos.z]);
                         }
+                    }
+                    let sunken: Vec<Uuid> = self
+                        .entities
+                        .keys()
+                        .iter()
+                        .filter_map(|&key| self.entities.data(key))
+                        .filter(|data| {
+                            data.boat.is_some_and(|boat| {
+                                boat.out_of_control >= ferrite_entity::vehicle::OUT_OF_CONTROL_TICKS
+                            })
+                        })
+                        .flat_map(|data| super::ride::passengers_of(data.uuid))
+                        .collect();
+                    for rider in sunken {
+                        super::ride::request_dismount(rider);
                     }
                     for event in vehicle_events {
                         match event {
@@ -32793,6 +32949,8 @@ mod tests {
             boost_ride: None,
             open_animal_chest: false,
             sneaking: false,
+            boarding_cooldown: 0,
+            rode: None,
             spin_ticks: 0,
             spin_damage: 0.0,
             spin_hit: Vec::new(),
@@ -38305,6 +38463,8 @@ mod tests {
             boost_ride: None,
             open_animal_chest: false,
             sneaking: false,
+            boarding_cooldown: 0,
+            rode: None,
             spin_ticks: 0,
             spin_damage: 0.0,
             spin_hit: Vec::new(),
@@ -42744,37 +42904,6 @@ mod sapling_growth_tests {
                 .liked_note_block(),
             None
         );
-    }
-}
-
-#[cfg(test)]
-mod frogspawn_placement_tests {
-    use super::frogspawn_targets_above_water;
-
-    #[test]
-    fn frogspawn_targets_the_air_above_clicked_water() {
-        let water = ferrite_data::blocks::default_state("water").unwrap();
-        let air = ferrite_data::blocks::default_state("air").unwrap();
-        let stone = ferrite_data::blocks::default_state("stone").unwrap();
-        assert!(frogspawn_targets_above_water(
-            Some("minecraft:frogspawn"),
-            water,
-            Some(air)
-        ));
-        assert!(
-            !frogspawn_targets_above_water(Some("minecraft:frogspawn"), water, Some(water)),
-            "water above the surface is not replaceable frogspawn space"
-        );
-        assert!(!frogspawn_targets_above_water(
-            Some("minecraft:oak_boat"),
-            water,
-            Some(air)
-        ));
-        assert!(!frogspawn_targets_above_water(
-            Some("minecraft:frogspawn"),
-            stone,
-            Some(air)
-        ));
     }
 }
 

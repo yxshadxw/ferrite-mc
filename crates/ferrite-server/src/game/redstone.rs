@@ -1135,14 +1135,25 @@ pub(super) fn placement_state(
     let Some(name) = name(state) else {
         return state;
     };
+    let world = Placing(source);
+    let analog = FxMap::default();
+    // `RedstoneWireBlock.getStateForPlacement` starts from the cross.
+    if name == "redstone_wire" {
+        let cross = SIDES.iter().position(|&side| side == "side").unwrap_or(0) as u8;
+        let cross = WireStates::get().encoded[WireStates::index(0, [cross; 4])];
+        return with_wire_shape(cross, 0, &world, pos).unwrap_or(state);
+    }
+    if name == "repeater" {
+        let locked = facing(state).is_some_and(|way| is_locked(&world, pos, way, &analog));
+        return with_properties(state, &[("locked", if locked { "true" } else { "false" })])
+            .unwrap_or(state);
+    }
     let door = name.ends_with("_door");
     let opens = door || name.ends_with("_trapdoor") || name.ends_with("_fence_gate");
     let powers = name.ends_with("_shelf") || name.ends_with("_head") || name.ends_with("_skull");
-    if !opens && !powers && name != "redstone_lamp" {
+    if !opens && !powers && !matches!(name, "redstone_lamp" | "crafter") {
         return state;
     }
-    let world = Placing(source);
-    let analog = FxMap::default();
     let powered = input_power(&world, pos, &analog) > 0
         || door && input_power(&world, offset(pos, Direction::Up), &analog) > 0;
     if !powered {
@@ -1150,6 +1161,7 @@ pub(super) fn placement_state(
     }
     let changes: &[_] = match name {
         "redstone_lamp" => &[("lit", "true")],
+        "crafter" => &[("triggered", "true")],
         _ if opens => &[("open", "true"), ("powered", "true")],
         _ => &[("powered", "true")],
     };

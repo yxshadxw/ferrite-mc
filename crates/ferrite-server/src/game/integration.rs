@@ -6108,7 +6108,10 @@ async fn totem_of_undying_prevents_death_with_bot() {
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    bot.raw(7, "kill @s").await;
+    world
+        .console_command("damage Lucky 1000".into())
+        .await
+        .unwrap();
     // `Player.checkTotemDeathProtection` revives at one health and applies the three buffs;
     // the death screen (`player_combat_kill`) must not open.
     let body = bot.until(UpdateMobEffect::ID).await;
