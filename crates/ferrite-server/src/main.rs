@@ -884,6 +884,64 @@ fn main() -> anyhow::Result<std::process::ExitCode> {
     Ok(std::process::ExitCode::SUCCESS)
 }
 
+/// Keeps other programs on the machine from holding up the ticks and the network.
+///
+/// Windows slows programs without a window in the foreground down to save power, and a server
+/// usually is one: its threads only got the efficiency cores, and next to other busy background
+/// programs the game loop waited there for seconds, with the other cores idle, and players got no
+/// chunks. When every core is busy, being in the same line as everybody else has the same effect,
+/// so the server also runs one priority class up. The chunk threads, which do most of the work,
+/// take that back for themselves (see `chunk_pool`).
+#[cfg(windows)]
+fn stay_responsive() {
+    use std::ffi::c_void;
+
+    /// `PROCESS_POWER_THROTTLING_STATE`
+    #[repr(C)]
+    struct PowerThrottling {
+        version: u32,
+        control: u32,
+        state: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessInformation(
+            process: *mut c_void,
+            class: i32,
+            information: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn GetPriorityClass(process: *mut c_void) -> u32;
+        fn SetPriorityClass(process: *mut c_void, class: u32) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const EXECUTION_SPEED: u32 = 1;
+    const NORMAL_CLASS: u32 = 0x20;
+    const ABOVE_NORMAL_CLASS: u32 = 0x8000;
+    // Taking control of the throttling and leaving it off.
+    let never = PowerThrottling {
+        version: 1,
+        control: EXECUTION_SPEED,
+        state: 0,
+    };
+    // SAFETY: the pseudo handle is always valid and `never` is what the information class expects.
+    // Versions of Windows that do not know it return an error and change nothing.
+    unsafe {
+        let process = GetCurrentProcess();
+        SetProcessInformation(
+            process,
+            PROCESS_POWER_THROTTLING,
+            (&raw const never).cast(),
+            size_of::<PowerThrottling>() as u32,
+        );
+        // Any other class was somebody's choice, such as `start /low`.
+        if GetPriorityClass(process) == NORMAL_CLASS {
+            SetPriorityClass(process, ABOVE_NORMAL_CLASS);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
@@ -892,6 +950,7 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = run_tool() {
         return code;
     }
+    stay_responsive();
     let launch = match parse_cli_args(std::env::args().skip(1)) {
         Ok(opts) => opts,
         Err(error) => {
