@@ -5585,6 +5585,18 @@ impl Player {
                 },
             );
         }
+        for instance in ticks.restored {
+            send(
+                self,
+                &UpdateMobEffect {
+                    entity_id: VarInt(self.entity),
+                    effect: VarInt(instance.effect),
+                    amplifier: VarInt(instance.amplifier),
+                    duration: VarInt(instance.duration),
+                    flags: instance.flags(),
+                },
+            );
+        }
         self.apply_effect_events(ticks.events);
         self.refresh_attributes();
     }
@@ -7123,12 +7135,24 @@ impl Player {
                     super::portal::SEARCH_RADIUS
                 };
                 let axis = left.map_or(super::portal::Axis::X, |portal| portal.axis);
+                let unloaded =
+                    super::portal::unloaded_known(target_source.as_ref(), origin, radius);
+                if !unloaded.is_empty() {
+                    for (x, z) in unloaded {
+                        target_source.prefetch(x, z, self.biome);
+                    }
+                    return;
+                }
+                if let (Some(source), Some(left)) = (self.source.as_ref(), left) {
+                    super::portal::remember(source, left.min);
+                }
                 super::portal::find_portal(target_source.as_ref(), origin, radius, &border)
                     .or_else(|| {
                         super::portal::create_portal(target_source.as_ref(), origin, axis, &border)
                     })
                     .and_then(|block| super::portal::rectangle(target_source.as_ref(), block))
                     .map(|exit| {
+                        super::portal::remember(target_source.as_ref(), exit.min);
                         if exit.axis != axis {
                             yaw += 90.0;
                         }
@@ -10335,9 +10359,74 @@ impl Region {
         }
     }
 
+    /// Every scheduled tick of this region, for the save at shutdown.
+    pub(super) fn saved_ticks(&self) -> Vec<super::saved_ticks::Saved> {
+        use super::saved_ticks::{Queue, Saved};
+        let tick = |queue, pos, kind, delay: u64, priority| Saved {
+            queue,
+            pos,
+            kind,
+            delay: u32::try_from(delay).unwrap_or(u32::MAX),
+            priority,
+        };
+        let fluids = self.fluid_ticks.delays().into_iter();
+        fluids
+            .map(|((x, y, z), delay)| tick(Queue::Fluid, [x, y, z], 0, delay, 0))
+            .chain(
+                (self.fire.delays()).map(|(pos, delay)| tick(Queue::Fire, pos, 0, delay.into(), 0)),
+            )
+            .chain(
+                (self.buttons.delays())
+                    .map(|(pos, delay)| tick(Queue::Button, pos, 0, delay.into(), 0)),
+            )
+            .chain(
+                (self.block_ticks.delays())
+                    .map(|(pos, kind, delay)| tick(Queue::Block, pos, kind as u8, delay.into(), 0)),
+            )
+            .chain(
+                (self.redstone.delays().into_iter()).map(|(pos, kind, delay, priority)| {
+                    tick(Queue::Redstone, pos, kind, delay, priority)
+                }),
+            )
+            .collect()
+    }
+
+    /// Takes over the saved ticks of the held chunks that have loaded since the restart.
+    fn restore_ticks(&mut self, ctx: &TickContext) {
+        use super::saved_ticks::Queue;
+        let Some(source) = ctx.source.as_deref() else {
+            return;
+        };
+        let held = &self.held_chunks;
+        let ticks = super::saved_ticks::take(source, |x, z| {
+            held.contains_key(&ChunkPos(x, z)) && source.with_loaded_chunk(x, z, |_| ()).is_some()
+        });
+        for tick in ticks {
+            let pos = tick.pos;
+            match tick.queue {
+                Queue::Fluid => {
+                    (self.fluid_ticks).schedule((pos[0], pos[1], pos[2]), u64::from(tick.delay))
+                }
+                Queue::Fire => self.fire.schedule(pos, tick.delay),
+                Queue::Button => self.buttons.schedule(pos, tick.delay),
+                Queue::Block => {
+                    let kinds = super::block_ticks::BlockTick::ALL;
+                    if let Some(&kind) = kinds.get(usize::from(tick.kind)) {
+                        self.block_ticks.schedule(pos, kind, tick.delay);
+                    }
+                }
+                Queue::Redstone => {
+                    self.redstone
+                        .restore(pos, tick.kind, u64::from(tick.delay), tick.priority);
+                }
+            }
+        }
+    }
+
     /// Vanilla scheduled block ticks this region owns: the composter's 20-tick ready step
     /// (`ComposterBlock.addLayer`) and frogspawn hatching (`FrogspawnBlock.tick`).
     fn tick_block_ticks(&mut self, ctx: &TickContext, changed: &mut Vec<[i32; 3]>) {
+        self.restore_ticks(ctx);
         self.tick_songs(ctx);
         let due = self.block_ticks.take_due();
         if due.is_empty() {
@@ -11749,7 +11838,7 @@ impl Region {
                 player.leads_mob = false;
             }
         }
-        if !self.sat_on.is_empty() {
+        if !self.sat_on.is_empty() || !super::ride::is_empty() {
             self.note_get_ups();
         }
         // `BlockAttachedEntity.tick` looks every 100 ticks.
@@ -23593,6 +23682,18 @@ impl Region {
     /// `Cushion.removePassenger`: a cushion that stays sounds when its sitter gets up.
     fn note_get_ups(&mut self) {
         let mut sat_on = std::mem::take(&mut self.sat_on);
+        // Cushions somebody got on without clicking them (`/ride`) sound too.
+        for seat in super::ride::vehicles() {
+            let cushion = !sat_on.contains(&seat)
+                && trader_key(&self.entities, seat)
+                    .and_then(|key| self.entities.data(key))
+                    .is_some_and(|data| {
+                        ferrite_data::entity_props::get(data.kind).key == "minecraft:cushion"
+                    });
+            if cushion {
+                sat_on.push(seat);
+            }
+        }
         sat_on.retain(|&seat| {
             let occupied = !super::ride::passengers_of(seat).is_empty();
             if !occupied

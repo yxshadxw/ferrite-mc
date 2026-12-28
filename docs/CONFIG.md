@@ -70,6 +70,7 @@ Ferrite는 실행 디렉터리의 `ferrite.toml`을 읽습니다. 파일이 없�
 지원하지 않는 `plugins/` 디렉터리는 생성하지 않으며 기존 사용자 파일은 덮어쓰지 않습니다.
 
 - `storage = "fworld"`(기본값): `config/`, `playerdata/`만 생성하며 월드는 `<world>.fworld` 단일 블롭으로 저장(`world/` Anvil 트리 미생성). 엔티티와 `level.dat`(시간/날씨/난이도)는 블롭 옆 `<world>-data/`에 저장됩니다.
+  - 서버가 켜져 있는 동안의 저장은 `<world>.fworld.journal`에 쌓이고, 정상 종료 때 `.fworld`에 합쳐집니다. 켜진 서버나 강제 종료된 월드를 직접 복사할 때는 두 파일을 함께 복사하세요. 백업으로 되돌릴 때는 서버를 끄고, 남아 있는 `.journal` 파일을 다른 곳으로 옮긴 뒤 `.fworld`를 바꾸세요.
 - `storage = "anvil"`: `config/`, `<world>/{data,datapacks,dimensions/minecraft/overworld/region,entities,playerdata}` 생성.
 
 ### EULA (`eula.txt`)

@@ -214,50 +214,105 @@ fn fishing_context(ctx: &CommandContext<Source>, tool: Tool) -> Result<LootConte
     Ok(context)
 }
 
-/// Vanilla `LootCommand.dropKillLoot`: the command source is the attacker. A player source sets
-/// `LAST_DAMAGE_PLAYER` (so `killed_by_player` conditions pass) and its main-hand looting level
-/// feeds `enchanted_count_increase`/`apply_bonus`.
-fn kill_context(source: &Source, entity_type: &str) -> LootContext {
+/// The loot facts of the entity `/loot kill` targets, read from its save data.
+fn target_facts(entity_type: &str, nbt: &ferrite_nbt::Compound) -> ferrite_loot::EntityFacts {
+    use ferrite_nbt::Tag;
+    let number = |name: &str| match nbt.get(name) {
+        Some(Tag::Byte(n)) => Some(i64::from(*n)),
+        Some(Tag::Short(n)) => Some(i64::from(*n)),
+        Some(Tag::Int(n)) => Some(i64::from(*n)),
+        _ => None,
+    };
+    let mut properties = Vec::new();
+    match entity_type {
+        "minecraft:sheep" => {
+            let color = (number("Color").unwrap_or(0) & 15) as u8;
+            let sheared = number("Sheared").unwrap_or(0) != 0;
+            properties = vec![
+                (
+                    "components/minecraft:sheep/color".to_owned(),
+                    ferrite_entity::sheep::color_name(color).to_owned(),
+                ),
+                (
+                    "type_specific/sheep/sheared".to_owned(),
+                    sheared.to_string(),
+                ),
+            ];
+        }
+        "minecraft:slime" | "minecraft:magma_cube" => {
+            let size = number("Size").unwrap_or(0).saturating_add(1).clamp(1, 127);
+            properties = super::drops::cube_mob_properties(size as u8);
+        }
+        "minecraft:pillager" => {
+            let captain = number("PatrolLeader").unwrap_or(0) != 0;
+            properties = super::drops::raider_properties(captain);
+        }
+        _ => {}
+    }
+    ferrite_loot::EntityFacts {
+        entity_type: entity_type.to_owned(),
+        on_fire: number("Fire").unwrap_or(0) > 0,
+        baby: number("Age").is_some_and(|age| age < 0),
+        properties: properties.into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+/// Vanilla `LootCommand.dropKillLoot`: the command source's entity is the attacker and the
+/// damage is magic. A player source sets `LAST_DAMAGE_PLAYER` (so `killed_by_player`
+/// conditions pass) and its main-hand looting level feeds `enchanted_count_increase`.
+fn kill_context(source: &Source, this_entity: ferrite_loot::EntityFacts) -> LootContext {
     let mut context = LootContext {
         origin: Some(source.origin),
         host: Some(super::drops::default_host()),
-        this_entity: Some(ferrite_loot::EntityFacts {
-            entity_type: entity_type.to_owned(),
-            ..Default::default()
+        this_entity: Some(this_entity),
+        damage_source: Some(ferrite_loot::DamageFacts {
+            damage_type: "minecraft:magic".to_owned(),
+            source_entity: None,
+            direct_entity: None,
         }),
         ..LootContext::default()
     };
     let Some(uuid) = source.uuid else {
         return context;
     };
-    let is_player = source
-        .state
-        .lock()
-        .map(|state| state.players.iter().any(|player| player.uuid == uuid))
-        .unwrap_or(false);
-    if !is_player {
-        return context;
-    }
-    context.killed_by_player = true;
-    let held = HELD_TOOLS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&uuid)
-        .and_then(|hands| hands[0].clone());
-    if let Some(held) = &held {
-        context.looting = held.looting;
-    }
-    // Vanilla `dropKillLoot`: the command source is the attacker and the direct attacker.
-    let attacker = ferrite_loot::EntityFacts {
-        entity_type: "minecraft:player".to_owned(),
-        mainhand: held.map(|held| (held.item, held.tool_enchantments)),
-        ..Default::default()
+    let (is_player, mob) = {
+        let Ok(state) = source.state.lock() else {
+            return context;
+        };
+        let is_player = state.players.iter().any(|player| player.uuid == uuid);
+        let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
+        let mob = (entities.get(uuid).filter(|_| !is_player)).map(|entity| entity.kind);
+        (is_player, mob)
     };
-    context.damage_source = Some(ferrite_loot::DamageFacts {
-        damage_type: "minecraft:generic_kill".to_owned(),
-        source_entity: Some(attacker.clone()),
-        direct_entity: Some(attacker),
-    });
+    let attacker = if is_player {
+        context.killed_by_player = true;
+        let held = HELD_TOOLS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&uuid)
+            .and_then(|hands| hands[0].clone());
+        if let Some(held) = &held {
+            context.looting = held.looting;
+        }
+        ferrite_loot::EntityFacts {
+            entity_type: "minecraft:player".to_owned(),
+            mainhand: held.map(|held| (held.item, held.tool_enchantments)),
+            ..Default::default()
+        }
+    } else {
+        let Some(kind) = mob else {
+            return context;
+        };
+        ferrite_loot::EntityFacts {
+            entity_type: ferrite_data::entity_props::get(kind).key.to_owned(),
+            ..Default::default()
+        }
+    };
+    if let Some(damage) = &mut context.damage_source {
+        damage.source_entity = Some(attacker.clone());
+        damage.direct_entity = Some(attacker);
+    }
     context
 }
 
@@ -444,8 +499,13 @@ fn rolled(ctx: &CommandContext<Source>, from: From) -> Result<Rolled, CommandErr
                 key.trim_start_matches("minecraft:")
             );
             let entity_type = format!("minecraft:{}", key.trim_start_matches("minecraft:"));
-            let stacks =
-                roll_stacks(&table, &kill_context(source, &entity_type)).ok_or_else(no_table)?;
+            let nbt = {
+                let state = source.state.lock().unwrap();
+                let entities = state.entities.lock().unwrap();
+                entities.nbt_of(first.uuid).unwrap_or_default()
+            };
+            let context = kill_context(source, target_facts(&entity_type, &nbt));
+            let stacks = roll_stacks(&table, &context).ok_or_else(no_table)?;
             Ok(Rolled {
                 stacks,
                 table: Some(table),
@@ -852,15 +912,30 @@ mod tests {
             .lock()
             .unwrap()
             .insert(player, [HeldTool::from_stack(&sword), None]);
-        let by_player = kill_context(&source(Some(player), state.clone()), "minecraft:blaze");
+        let blaze = || target_facts("minecraft:blaze", &ferrite_nbt::Compound::default());
+        let by_player = kill_context(&source(Some(player), state.clone()), blaze());
         assert!(by_player.killed_by_player);
         assert_eq!(by_player.looting, 3);
         // The console, or an entity that is not a player, kills without credit.
-        let console = kill_context(&source(None, state.clone()), "minecraft:blaze");
+        let console = kill_context(&source(None, state.clone()), blaze());
         assert!(!console.killed_by_player);
         assert_eq!(console.looting, 0);
-        let mob = kill_context(&source(Some(Uuid::from_u128(12)), state), "minecraft:blaze");
+        let mob = kill_context(&source(Some(Uuid::from_u128(12)), state), blaze());
         assert!(!mob.killed_by_player);
+    }
+
+    #[test]
+    fn kill_loot_reads_the_target_from_its_save_data() {
+        let mut nbt = ferrite_nbt::Compound::default();
+        nbt.insert("Color".into(), ferrite_nbt::Tag::Byte(4));
+        nbt.insert("Fire".into(), ferrite_nbt::Tag::Short(20));
+        let sheep = target_facts("minecraft:sheep", &nbt);
+        assert!(sheep.on_fire && !sheep.baby);
+        assert_eq!(
+            sheep.properties["components/minecraft:sheep/color"],
+            "yellow"
+        );
+        assert_eq!(sheep.properties["type_specific/sheep/sheared"], "false");
     }
 
     #[test]

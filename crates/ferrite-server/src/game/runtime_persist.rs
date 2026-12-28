@@ -167,6 +167,19 @@ pub(super) async fn persist_shutdown(
             },
         };
         if let Some(root) = root {
+            if let Some(source) = &source {
+                let ticks = (shutdown.regions.iter())
+                    .flat_map(|region| region.saved_ticks())
+                    .collect();
+                if let Err(error) = super::portal::save_known(&root, source) {
+                    errors.push(format!("failed to save portals of {world:?}: {error:#}"));
+                }
+                if let Err(error) = super::saved_ticks::save(&root, source, ticks) {
+                    errors.push(format!(
+                        "failed to save scheduled ticks of {world:?} during shutdown: {error:#}"
+                    ));
+                }
+            }
             if let Err(error) = entity_save::save_regions(&root, &mut shutdown.regions) {
                 errors.push(format!(
                     "failed to save entities of {world:?} during shutdown: {error:#}"
@@ -205,7 +218,7 @@ pub(super) async fn persist_shutdown(
     let mut flushed: BTreeSet<usize> = BTreeSet::new();
     for source in sources {
         if flushed.insert(Arc::as_ptr(&source) as usize)
-            && let Err(error) = source.flush_all().await
+            && let Err(error) = source.flush_and_compact().await
         {
             errors.push(format!(
                 "failed to save world chunks during shutdown: {error:#}"

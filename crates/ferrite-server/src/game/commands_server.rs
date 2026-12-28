@@ -335,7 +335,7 @@ fn poi_type(name: &str, properties: &[(&str, &str)]) -> Option<&'static str> {
     })
 }
 
-/// Looks through the loaded chunks; Ferrite keeps no record of the places in others.
+/// Looks through the loaded and saved chunks; Ferrite keeps no record of the places apart.
 fn locate_poi(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
     let (target, name) = resource_target(ctx, "poi")?;
     let wanted = |kind: &str| {

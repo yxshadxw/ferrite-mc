@@ -3999,7 +3999,8 @@ mod tests {
                 ..strong
             }]
         );
-        assert!(store.data(key).unwrap().effects.is_empty());
+        // The weaker one outlasts it and takes over.
+        assert_eq!(store.data(key).unwrap().effects.level(Effect::Speed), 1);
     }
 
     #[test]

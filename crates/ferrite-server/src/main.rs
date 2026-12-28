@@ -1594,10 +1594,14 @@ async fn run_server(
         let _ = started.send(());
     }
     let mut stopped = world.stop_signal();
+    // `kill`, `docker stop` and service managers ask with SIGTERM: save and stop as for Ctrl+C.
+    let terminate = terminate_signal();
+    tokio::pin!(terminate);
     let result = loop {
         tokio::select! {
             result = &mut server => break Some(result),
             _ = tokio::signal::ctrl_c() => break None,
+            () = &mut terminate => break None,
             Some(command) = console_rx.recv() => match world.console_command(command).await {
                 Ok(true) => break None,
                 Ok(false) => {},
@@ -1641,6 +1645,31 @@ async fn run_server(
     }
     Ok(())
 }
+/// Resolves when the process is asked to terminate. The handler is installed by the call, not
+/// by the first poll.
+#[cfg(unix)]
+fn terminate_signal() -> impl std::future::Future<Output = ()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let stream = signal(SignalKind::terminate());
+    async move {
+        match stream {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+}
+
+/// There is no SIGTERM here; Ctrl+C is handled above.
+#[cfg(not(unix))]
+fn terminate_signal() -> impl std::future::Future<Output = ()> {
+    std::future::pending()
+}
+
 /// Load the server-list icon, keeping the server up when it is missing or malformed.
 fn load_favicon(path: &std::path::Path) -> Option<String> {
     let bytes = match std::fs::read(path) {
