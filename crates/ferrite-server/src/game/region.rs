@@ -2181,6 +2181,8 @@ pub struct Region {
     cookers: super::cookers::Cookers,
     redstone: super::redstone::Redstone,
     command_blocks: super::command_block::CommandBlocks,
+    block_tests: Vec<editors::BlockTest>,
+    test_pulses: Vec<[i32; 3]>,
     /// Monotonic per-region tick counter, the `LastExecution` clock command blocks use.
     tick_clock: i64,
     held_chunks: FxMap<ChunkPos, usize>,
@@ -2325,6 +2327,8 @@ impl RegionData for Region {
         self.command_changes.extend(other.command_changes);
         self.command_destroyed.extend(other.command_destroyed);
         self.command_blocks.merge(other.command_blocks);
+        self.block_tests.append(&mut other.block_tests);
+        self.test_pulses.append(&mut other.test_pulses);
         self.tick_clock = self.tick_clock.max(other.tick_clock);
         self.songs.extend(other.songs);
         for update in other.delayed_updates {
@@ -2459,6 +2463,18 @@ impl RegionData for Region {
             redstone: self.redstone.split(|x, z| {
                 sections.contains(&SectionPos(x.div_euclid(16) >> 4, z.div_euclid(16) >> 4))
             }),
+            test_pulses: self
+                .test_pulses
+                .extract_if(.., |at| {
+                    sections.contains(&SectionPos(at[0] >> 8, at[2] >> 8))
+                })
+                .collect(),
+            block_tests: self
+                .block_tests
+                .extract_if(.., |test| {
+                    sections.contains(&SectionPos(test.pos[0] >> 8, test.pos[2] >> 8))
+                })
+                .collect(),
             command_blocks: self.command_blocks.split(|x, z| {
                 sections.contains(&SectionPos(x.div_euclid(16) >> 4, z.div_euclid(16) >> 4))
             }),
@@ -28261,6 +28277,7 @@ impl Region {
         {
             let _scope = timings.as_ref().map(|t| t.scope("gr/command-blocks"));
             self.tick_command_blocks(ctx, &changed);
+            self.tick_block_tests(ctx);
         }
         if !changed.is_empty() || !remote.is_empty() {
             blocks.seen.borrow_mut().clear();

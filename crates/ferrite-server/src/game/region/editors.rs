@@ -77,9 +77,16 @@ pub(in crate::game) fn schedule(
             pos,
             state,
         };
-        if let Err(e) = editor.run(action, key) {
+        let mut pending = None;
+        let replaces = matches!(&action, ServerboundPlay::TestInstanceBlockAction(p) if matches!(p.action.0,2..=4|6));
+        if let Err(e) = editor.run(action, key, &mut pending) {
             tracing::debug!(%e,?pos,"block edit rejected");
             p.sync_block_entity(pos);
+        } else if replaces {
+            for test in region.block_tests.iter_mut().filter(|test| test.pos == pos) {
+                test.cancelled = true;
+            }
+            region.block_tests.extend(pending);
         }
     });
 }
@@ -365,7 +372,12 @@ impl Editor<'_> {
         data.insert("seed".into(), p.seed.0.into());
         Ok(mode)
     }
-    fn test(&self, p: &TestInstanceBlockAction, data: &mut Compound) -> anyhow::Result<()> {
+    fn test(
+        &self,
+        p: &TestInstanceBlockAction,
+        data: &mut Compound,
+        pending: &mut Option<BlockTest>,
+    ) -> anyhow::Result<()> {
         let name = p.test.as_deref().map(ferrite_datapack::full_id);
         let instance = name.as_ref().and_then(|id| {
             let found = self
@@ -448,6 +460,43 @@ impl Editor<'_> {
                 status("Test export is disabled".into(), None);
                 return Ok(());
             }
+            6 if instance
+                .as_ref()
+                .is_some_and(|v| v["type"] == "minecraft:block_based") =>
+            {
+                let spec = instance.as_ref().unwrap();
+                let t = load().ok_or_else(|| anyhow::anyhow!("missing test structure"))?;
+                let (blocks, tags) = t.place_with_entities(
+                    Rotation::from_steps(p.rotation.0 as u8),
+                    Mirror::None,
+                    1.0,
+                    0,
+                );
+                let mut nodes = Vec::new();
+                for &(offset, state) in &blocks {
+                    if blocks::block_name(state) == Some("minecraft:test_block") {
+                        nodes.push((
+                            add(origin, offset),
+                            blocks::property(state, "mode").unwrap_or("log").to_owned(),
+                        ));
+                    }
+                }
+                anyhow::ensure!(
+                    nodes.iter().filter(|(_, mode)| mode == "start").count() == 1,
+                    "expected one start"
+                );
+                self.place(origin, blocks, tags)?;
+                result = "running";
+                *pending = Some(BlockTest {
+                    pos: self.pos,
+                    nodes,
+                    setup: spec["setup_ticks"].as_u64().unwrap_or_default(),
+                    remaining: spec["max_ticks"].as_u64().unwrap_or(1).max(1),
+                    started: false,
+
+                    cancelled: false,
+                });
+            }
             6 => {
                 result = "finished";
                 let passed = instance.as_ref().is_some_and(|v| {
@@ -477,7 +526,12 @@ impl Editor<'_> {
         data.shift_remove("errors");
         Ok(())
     }
-    fn run(&self, action: ServerboundPlay, key: &str) -> anyhow::Result<()> {
+    fn run(
+        &self,
+        action: ServerboundPlay,
+        key: &str,
+        pending: &mut Option<BlockTest>,
+    ) -> anyhow::Result<()> {
         use ServerboundPlay as P;
         let mut data = self.source.block_entity_at(self.pos).unwrap_or_default();
         data.insert("id".into(), key.into());
@@ -556,7 +610,7 @@ impl Editor<'_> {
             }
             P::SetStructureBlock(p) => mode = Some(self.structure(&p, &mut data)?),
             P::TestInstanceBlockAction(p) => {
-                self.test(&p, &mut data)?;
+                self.test(&p, &mut data, pending)?;
                 if matches!(p.action.0, 0 | 1 | 5) {
                     return Ok(());
                 }
@@ -574,6 +628,112 @@ impl Editor<'_> {
         );
         self.p.sync_block_entity(self.pos);
         Ok(())
+    }
+}
+
+pub(super) struct BlockTest {
+    pub(super) pos: Pos,
+    nodes: Vec<(Pos, String)>,
+    setup: u64,
+    remaining: u64,
+    started: bool,
+
+    cancelled: bool,
+}
+
+impl Region {
+    pub(super) fn tick_block_tests(&mut self, ctx: &super::TickContext) {
+        if self.block_tests.is_empty() && self.test_pulses.is_empty() {
+            return;
+        }
+        let Some(source) = ctx.source.as_ref() else {
+            return;
+        };
+        let mut world =
+            crate::game::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking);
+        let held = |[x, _, z]: Pos| self.held_chunks.contains_key(&ChunkPos(x >> 4, z >> 4));
+        let mut starts = Vec::new();
+        self.block_tests.retain_mut(|test| {
+            let Some((start, _)) = test.nodes.iter().find(|(_, mode)| mode == "start") else {
+                return false;
+            };
+            if test.cancelled || !held(test.pos) || !test.nodes.iter().all(|(at, _)| held(*at)) {
+                return false;
+            }
+            let Some(mut entity) = source.block_entity_at(test.pos) else {
+                return false;
+            };
+            let Some(Tag::Compound(data)) = entity.get_mut("data") else {
+                return false;
+            };
+            if string(data, "status") != Some("running") {
+                return false;
+            }
+            if test.setup > 0 {
+                test.setup -= 1;
+                return true;
+            }
+            if !test.started {
+                starts.push(*start);
+                test.started = true;
+
+                return true;
+            }
+            let mut accepted = false;
+            let mut failure = None;
+            for (at, mode) in &test.nodes {
+                if mode == "start" {
+                    continue;
+                }
+                let Some(mut node) = source.block_entity_at(*at) else {
+                    continue;
+                };
+                if string(&node, "id") != Some("minecraft:test_block") {
+                    continue;
+                }
+                let powered = self.redstone.power_at(&world, *at) > 0;
+                let previous = matches!(node.get("powered"), Some(Tag::Byte(1)));
+                if previous == powered {
+                    continue;
+                }
+                node.insert("powered".into(), powered.into());
+                source.set_block_entity(*at, &node);
+                if !powered {
+                    continue;
+                }
+                let message = string(&node, "message").unwrap_or_default();
+                match mode.as_str() {
+                    "accept" => accepted = true,
+                    "fail" => failure = Some(message.to_owned()),
+                    "log" => tracing::info!(?at,%message,"test block"),
+                    _ => {}
+                }
+            }
+            test.remaining -= 1;
+            if !accepted && failure.is_none() {
+                if test.remaining > 0 {
+                    return true;
+                }
+                failure = Some("Test timed out".into());
+            }
+            data.insert("status".into(), "finished".into());
+            if let Some(reason) = failure {
+                data.insert("error_message".into(), reason.into());
+            }
+            if source.set_block_entity(test.pos, &entity) {
+                for player in self.players.values() {
+                    player.sync_block_entity(test.pos);
+                }
+            }
+            false
+        });
+        for at in self.test_pulses.drain(..) {
+            self.redstone.test_pulse(&mut world, at, false);
+        }
+        for at in starts {
+            self.redstone.test_pulse(&mut world, at, true);
+            self.test_pulses.push(at);
+        }
     }
 }
 
