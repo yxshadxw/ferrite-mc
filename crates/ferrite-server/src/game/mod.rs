@@ -2008,7 +2008,10 @@ impl World {
         spawn: [i32; 3],
         settings: WorldSettings,
     ) -> Self {
-        let flat = source.as_ref().is_none_or(|source| source.is_flat());
+        let flat = source
+            .as_ref()
+            .and_then(|source| source.terrain())
+            .is_none_or(|terrain| terrain.is_flat_preset());
         let source = source.unwrap_or_else(anvil::AnvilChunkSource::new_memory);
         let dimensions = settings.dimensions.clone().unwrap_or_else(|| {
             DimensionRegistry::with_source(settings.dimension, Arc::clone(&source), spawn)

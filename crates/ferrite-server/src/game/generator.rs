@@ -61,6 +61,9 @@ pub struct FoundStructure {
 }
 
 pub trait ChunkGenerator: Send + Sync {
+    fn is_flat_preset(&self) -> bool {
+        false
+    }
     /// Generates the full column at chunk coordinates `(x, z)` for `dimension`.
     fn generate(&self, dimension: super::Dimension, x: i32, z: i32) -> anyhow::Result<Generated>;
 
