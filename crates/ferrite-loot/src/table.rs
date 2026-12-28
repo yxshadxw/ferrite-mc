@@ -8,6 +8,7 @@ use crate::function::{self, Function, FunctionKind};
 use crate::number::NumberProvider;
 use crate::tags::ItemTags;
 use crate::{Definitions, Error, LootContext, LootStack, Result, Rng, normalize_id};
+use ferrite_datapack::Source;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ impl LootTable {
 pub struct LootTables {
     definitions: std::sync::Arc<Definitions>,
     namespace: String,
-    tables: BTreeMap<String, LootTable>,
+    tables: BTreeMap<String, std::sync::Arc<LootTable>>,
     tag_count: usize,
     predicate_count: usize,
 }
@@ -136,22 +137,59 @@ impl LootTables {
             .unwrap_or("minecraft")
             .to_owned();
 
-        let tags = ItemTags::load(&base.join("tags/item"), &namespace)?;
+        let read = |dir: &Path| -> Result<Vec<ferrite_datapack::Entry>> {
+            let mut files = Vec::new();
+            for path in json_files(dir)? {
+                if let Some(relative) = relative_stem(&path, dir) {
+                    let id = format!("{namespace}:{relative}");
+                    files.push((id, std::sync::Arc::new(read_json(&path)?)));
+                }
+            }
+            Ok(files)
+        };
+        let mut files = BTreeMap::from([("loot_table".to_owned(), read(&loot_dir)?)]);
+        for kind in Self::kinds().into_iter().skip(1) {
+            let dir = base.join(&kind);
+            if dir.is_dir() {
+                files.insert(kind, read(&dir)?);
+            }
+        }
+        let (mut tables, mut failures) = Self::from_source(&files);
+        tables.namespace = namespace;
+        match failures.pop() {
+            Some((_, error)) => Err(error),
+            None => Ok(tables),
+        }
+    }
+
+    /// The kinds of files [`LootTables::from_source`] reads, the loot tables first.
+    pub fn kinds() -> Vec<String> {
+        [
+            "loot_table",
+            "predicate",
+            "enchantment",
+            "recipe",
+            "tags/item",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain((crate::data::TAG_REGISTRIES.iter()).map(|registry| format!("tags/{registry}")))
+        .collect()
+    }
+
+    /// Reads every table of `source`. A table that cannot be used is left out and told in the
+    /// second list with its id.
+    pub fn from_source(source: &dyn Source) -> (Self, Vec<(String, Error)>) {
+        let tags = ItemTags::from_source(source, "tags/item");
         let definitions = Definitions {
-            namespace: namespace.clone(),
-            predicates: load_predicates(&base.join("predicate"), &namespace)?,
-            data: std::sync::Arc::new(GameData::load(&base, &namespace, tags.clone())?),
+            namespace: "minecraft".to_owned(),
+            predicates: (source.entries("predicate").into_iter())
+                .map(|(id, value)| (id, (*value).clone()))
+                .collect(),
+            data: std::sync::Arc::new(GameData::from_source(source, tags.clone())),
             tags,
         };
-
-        let mut raw = BTreeMap::new();
-        for path in json_files(&loot_dir)? {
-            let Some(relative) = relative_stem(&path, &loot_dir) else {
-                continue;
-            };
-            raw.insert(format!("{namespace}:{relative}"), read_json(&path)?);
-        }
-
+        let raw: BTreeMap<_, _> = source.entries("loot_table").into_iter().collect();
         let tag_count = definitions.tags.len();
         let predicate_count = definitions.predicates.len();
         let definitions = std::sync::Arc::new(definitions);
@@ -161,18 +199,29 @@ impl LootTables {
             cache: BTreeMap::new(),
             stack: Vec::new(),
         };
+        let mut failures = Vec::new();
         let mut tables = BTreeMap::new();
-        for id in raw.keys() {
-            tables.insert(id.clone(), loader.build(id)?);
+        for (id, value) in &raw {
+            loader.stack.clear();
+            if !value.is_object() {
+                failures.push((id.clone(), Error::Malformed(id.clone())));
+                continue;
+            }
+            match loader.build(id) {
+                Ok(table) => {
+                    tables.insert(id.clone(), std::sync::Arc::new(table));
+                }
+                Err(error) => failures.push((id.clone(), error)),
+            }
         }
-
-        Ok(Self {
+        let tables = Self {
             definitions,
-            namespace,
+            namespace: "minecraft".to_owned(),
             tables,
             tag_count,
             predicate_count,
-        })
+        };
+        (tables, failures)
     }
 
     /// Parses one loot function (as written in a loot table or an item modifier) against this
@@ -192,7 +241,9 @@ impl LootTables {
         let mut loader = Loader {
             raw: &raw,
             definitions: &self.definitions,
-            cache: self.tables.clone(),
+            cache: (self.tables.iter())
+                .map(|(id, table)| (id.clone(), (**table).clone()))
+                .collect(),
             stack: Vec::new(),
         };
         loader.parse_table("inline", &with_full_types(value))
@@ -201,7 +252,14 @@ impl LootTables {
     /// Looks up a table by id. An omitted namespace defaults to the loaded
     /// pack's namespace.
     pub fn get(&self, id: &str) -> Option<&LootTable> {
-        self.tables.get(&qualify(id, &self.namespace))
+        self.tables
+            .get(&qualify(id, &self.namespace))
+            .map(|table| &**table)
+    }
+
+    /// [`LootTables::get`], to keep while the tables may be replaced.
+    pub fn shared(&self, id: &str) -> Option<std::sync::Arc<LootTable>> {
+        self.tables.get(&qualify(id, &self.namespace)).cloned()
     }
 
     /// Number of loaded tables.
@@ -229,6 +287,15 @@ impl LootTables {
         found.into_iter().collect()
     }
 
+    /// What table `id` uses that this crate does not evaluate, as [`LootTables::unsupported`].
+    pub fn unsupported_in(&self, id: &str) -> Vec<String> {
+        let mut found = std::collections::BTreeSet::new();
+        if let Some(table) = self.get(id) {
+            walk_table(table, &mut found);
+        }
+        found.into_iter().collect()
+    }
+
     /// Number of resolved item tags.
     pub fn tag_count(&self) -> usize {
         self.tag_count
@@ -240,7 +307,8 @@ impl LootTables {
     }
 }
 
-/// The same value with the namespace every `type` may leave out.
+/// The same value with the namespace every `type` may leave out. Block properties and
+/// components have names of their own there (a slab's `type` is `double`).
 fn with_full_types(value: &Value) -> Value {
     match value {
         Value::Array(list) => Value::Array(list.iter().map(with_full_types).collect()),
@@ -250,6 +318,9 @@ fn with_full_types(value: &Value) -> Value {
                     let inner = match inner {
                         Value::String(kind) if key == "type" => {
                             Value::String(qualify(kind, "minecraft"))
+                        }
+                        _ if matches!(key.as_str(), "properties" | "state" | "components") => {
+                            inner.clone()
                         }
                         other => with_full_types(other),
                     };
@@ -276,20 +347,6 @@ fn locate(path: &Path) -> (PathBuf, PathBuf) {
     (base, path.to_path_buf())
 }
 
-fn load_predicates(dir: &Path, namespace: &str) -> Result<BTreeMap<String, Value>> {
-    let mut predicates = BTreeMap::new();
-    if !dir.is_dir() {
-        return Ok(predicates);
-    }
-    for path in json_files(dir)? {
-        let Some(relative) = relative_stem(&path, dir) else {
-            continue;
-        };
-        predicates.insert(format!("{namespace}:{relative}"), read_json(&path)?);
-    }
-    Ok(predicates)
-}
-
 fn qualify(id: &str, namespace: &str) -> String {
     if id.contains(':') {
         id.to_owned()
@@ -300,7 +357,7 @@ fn qualify(id: &str, namespace: &str) -> String {
 
 /// Builds tables on demand, inlining references and rejecting cycles.
 struct Loader<'a> {
-    raw: &'a BTreeMap<String, Value>,
+    raw: &'a BTreeMap<String, std::sync::Arc<Value>>,
     definitions: &'a Definitions,
     cache: BTreeMap<String, LootTable>,
     stack: Vec<String>,
@@ -314,7 +371,7 @@ impl Loader<'_> {
         if self.stack.iter().any(|current| current == id) {
             return Err(Error::Cycle(id.to_owned()));
         }
-        let Some(value) = self.raw.get(id).cloned() else {
+        let Some(value) = self.raw.get(id).map(|value| with_full_types(value)) else {
             return Ok(LootTable::empty(id.to_owned()));
         };
 

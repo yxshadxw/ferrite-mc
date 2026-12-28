@@ -52,7 +52,19 @@ impl ItemTags {
         for name in names {
             resolve_tag(name, &raw, &mut sets, &mut state)?;
         }
+        Ok(Self::indexed(sets))
+    }
 
+    /// Tags whose members are worked out already (`ferrite_datapack::resolve_tags`).
+    pub fn from_resolved(tags: &ferrite_datapack::Tags) -> Self {
+        Self::indexed(
+            tags.iter()
+                .map(|(name, items)| (name.clone(), items.iter().cloned().collect()))
+                .collect(),
+        )
+    }
+
+    fn indexed(sets: HashMap<String, HashSet<String>>) -> Self {
         let mut by_item: HashMap<String, Vec<String>> = HashMap::new();
         for (tag, items) in &sets {
             for item in items {
@@ -64,7 +76,7 @@ impl ItemTags {
             tags.dedup();
         }
 
-        Ok(Self { sets, by_item })
+        Self { sets, by_item }
     }
 
     /// Whether `tag` contains `item`. Both names may omit `minecraft:`.

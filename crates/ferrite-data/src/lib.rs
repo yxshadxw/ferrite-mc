@@ -642,15 +642,73 @@ pub mod tags {
         TAGS.get(index)
     }
 
-    /// Whether the tag `name` in `registry` contains `entry`; names may omit `minecraft:`.
+    /// Members of a tag as full ids.
+    pub type Members = std::sync::Arc<std::collections::HashSet<String>>;
+
+    /// Every tag as data packs left them, per registry. Names lack `minecraft:`.
+    #[derive(Debug, Default)]
+    pub struct Live(std::collections::HashMap<String, std::collections::HashMap<String, Members>>);
+
+    impl Live {
+        /// Puts the tag `name` of `registry` in, with full ids for members.
+        pub fn insert(&mut self, registry: &str, name: &str, members: Members) {
+            self.0
+                .entry(super::key(registry).to_owned())
+                .or_default()
+                .insert(super::key(name).to_owned(), members);
+        }
+
+        /// The members of a tag, or `None` when there is no such tag.
+        pub fn members(&self, registry: &str, name: &str) -> Option<&Members> {
+            self.0.get(super::key(registry))?.get(super::key(name))
+        }
+
+        fn contains(&self, registry: &str, name: &str, entry: &str) -> bool {
+            self.members(registry, name).is_some_and(|members| {
+                if entry.contains(':') {
+                    members.contains(entry)
+                } else {
+                    members.contains(&format!("minecraft:{entry}"))
+                }
+            })
+        }
+    }
+
+    static LIVE: std::sync::LazyLock<arc_swap::ArcSwapOption<Live>> =
+        std::sync::LazyLock::new(Default::default);
+    /// Whether `LIVE` holds anything, so that a server without packs pays one plain read.
+    static HAS_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Replaces the tags [`contains`] answers from; `None` goes back to the built-in ones.
+    pub fn set_live(tags: Option<std::sync::Arc<Live>>) {
+        let any = tags.is_some();
+        LIVE.store(tags);
+        HAS_LIVE.store(any, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The tags data packs left, when any pack changed one.
+    pub fn live() -> Option<std::sync::Arc<Live>> {
+        HAS_LIVE
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then(|| LIVE.load_full())
+            .flatten()
+    }
+
+    /// Whether the tag `name` in `registry` contains `entry`; names may omit `minecraft:`. Data
+    /// packs count.
     pub fn contains(registry: &str, name: &str, entry: &str) -> bool {
+        if HAS_LIVE.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(live) = &*LIVE.load()
+        {
+            return live.contains(registry, name, entry);
+        }
         get(registry, name).is_some_and(|tag| tag.contains(entry))
     }
 
     /// Whether the tag `name` in `registry` contains the entry with the bare name `entry`, e.g.
     /// `contains_name("block", "logs", "oak_log")`.
     pub fn contains_name(registry: &str, name: &str, entry: &str) -> bool {
-        get(registry, name).is_some_and(|tag| tag.contains_name(entry))
+        contains(registry, name, entry)
     }
 }
 

@@ -2,16 +2,26 @@
 //! of the registries the shipped loot tables mention (enchantment, entity type, damage type,
 //! instrument, structure).
 //!
-//! Everything is read once by [`crate::LootTables::load`] from the sibling directories of the
-//! loot tables (`enchantment/`, `recipe/`, `tags/<registry>/`) and resolved, so rolling never
-//! touches the filesystem. A pack that lacks a directory simply has none of that data.
+//! Everything is read once with the loot tables (`enchantment/`, `recipe/`, `tags/<registry>/`)
+//! and resolved, so rolling never touches the filesystem. A kind without files is simply empty.
 
-use crate::files::{json_files, read_json, relative_stem};
+use crate::normalize_id;
 use crate::tags::ItemTags;
-use crate::{Result, normalize_id};
+use ferrite_datapack::{Entry, Source};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::Path;
+
+/// The registries, items aside, whose tags loot data mentions.
+pub(crate) const TAG_REGISTRIES: &[&str] = &[
+    "enchantment",
+    "entity_type",
+    "damage_type",
+    "instrument",
+    "potion",
+    "worldgen/structure",
+    "worldgen/biome",
+    "block",
+];
 
 /// A cost curve: `base + per_level_above_first * (level - 1)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -61,31 +71,22 @@ pub struct GameData {
 }
 
 impl GameData {
-    pub(crate) fn load(base: &Path, namespace: &str, item_tags: ItemTags) -> Result<Self> {
-        let mut tags = BTreeMap::new();
-        for registry in [
-            "enchantment",
-            "entity_type",
-            "damage_type",
-            "instrument",
-            "potion",
-            "worldgen/structure",
-            "worldgen/biome",
-            "block",
-        ] {
-            tags.insert(
-                registry.to_owned(),
-                ItemTags::load(&base.join("tags").join(registry), namespace)?,
-            );
-        }
+    pub(crate) fn from_source(source: &dyn Source, item_tags: ItemTags) -> Self {
+        let tags = TAG_REGISTRIES
+            .iter()
+            .map(|registry| {
+                let tags = ItemTags::from_source(source, &format!("tags/{registry}"));
+                ((*registry).to_owned(), tags)
+            })
+            .collect();
         let mut data = Self {
             item_tags,
             tags,
             ..Self::default()
         };
-        data.enchantments = load_enchantments(&base.join("enchantment"), namespace, &data)?;
-        data.smelting = load_smelting(&base.join("recipe"), &data)?;
-        Ok(data)
+        data.enchantments = load_enchantments(&source.entries("enchantment"), &data);
+        data.smelting = load_smelting(&source.entries("recipe"), &data);
+        data
     }
 
     /// The members of a `#tag`, a plain id or an array of either, resolved against `registry`.
@@ -152,16 +153,9 @@ fn cost(value: Option<&Value>) -> Cost {
     }
 }
 
-fn load_enchantments(dir: &Path, namespace: &str, data: &GameData) -> Result<Vec<Enchantment>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
+fn load_enchantments(files: &[Entry], data: &GameData) -> Vec<Enchantment> {
     let mut out = Vec::new();
-    for path in json_files(dir)? {
-        let Some(relative) = relative_stem(&path, dir) else {
-            continue;
-        };
-        let value = read_json(&path)?;
+    for (id, value) in files {
         let items = |key: &str| {
             value
                 .get(key)
@@ -179,7 +173,7 @@ fn load_enchantments(dir: &Path, namespace: &str, data: &GameData) -> Result<Vec
             .map(|value| data.resolve_ids("enchantment", value))
             .unwrap_or_default();
         out.push(Enchantment {
-            id: format!("{namespace}:{relative}"),
+            id: id.clone(),
             weight: value.get("weight").and_then(Value::as_i64).unwrap_or(1) as i32,
             max_level: value.get("max_level").and_then(Value::as_i64).unwrap_or(1) as i32,
             min_cost: cost(value.get("min_cost")),
@@ -189,17 +183,16 @@ fn load_enchantments(dir: &Path, namespace: &str, data: &GameData) -> Result<Vec
             exclusive,
         });
     }
-    Ok(out)
+    out
 }
 
-fn load_smelting(dir: &Path, data: &GameData) -> Result<Vec<Smelting>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
+fn load_smelting(files: &[Entry], data: &GameData) -> Vec<Smelting> {
     let mut out = Vec::new();
-    for path in json_files(dir)? {
-        let value = read_json(&path)?;
-        if value.get("type").and_then(Value::as_str) != Some("minecraft:smelting") {
+    for (_, value) in files {
+        if !matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("minecraft:smelting" | "smelting")
+        ) {
             continue;
         }
         let Some(ingredient) = value.get("ingredient") else {
@@ -224,5 +217,5 @@ fn load_smelting(dir: &Path, data: &GameData) -> Result<Vec<Smelting>> {
             count,
         });
     }
-    Ok(out)
+    out
 }

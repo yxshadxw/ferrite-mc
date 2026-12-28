@@ -6,9 +6,8 @@
 //! type. Targets other than `give` (`insert`, `replace`, `spawn`) write through the shared slot
 //! and item-entity paths.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError, NodeBuilder,
@@ -289,13 +288,13 @@ struct Rolled {
 }
 
 /// The table the argument `loot_table` names or spells out.
-fn table(ctx: &CommandContext<Source>) -> Result<Cow<'static, LootTable>, CommandError> {
+fn table(ctx: &CommandContext<Source>) -> Result<Arc<LootTable>, CommandError> {
     const NAME: &str = "loot_table";
     let raw = ctx.string(NAME).unwrap_or_default();
     let missing = || missing_element(ctx, NAME, "minecraft:loot_table");
     let tables = super::drops::tables().ok_or_else(missing)?;
     if !raw.starts_with(['{', '[']) {
-        return tables.get(raw).map(Cow::Borrowed).ok_or_else(missing);
+        return tables.shared(raw).ok_or_else(missing);
     }
     let bad = |reason: &str| unreadable_element(ctx, NAME, reason);
     let value = ferrite_nbt::snbt::parse(raw).map_err(|error| bad(error.message()))?;
@@ -303,7 +302,7 @@ fn table(ctx: &CommandContext<Source>) -> Result<Cow<'static, LootTable>, Comman
     let table = tables
         .parse_table(&value)
         .map_err(|error| bad(&error.to_string()))?;
-    Ok(Cow::Owned(table))
+    Ok(Arc::new(table))
 }
 
 /// An unknown table is told before anything else that is wrong.

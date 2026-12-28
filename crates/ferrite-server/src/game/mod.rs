@@ -44,6 +44,7 @@ mod java_order;
 mod java_set;
 mod lighting;
 mod localize;
+mod packs;
 mod painting;
 mod particle_options;
 #[cfg(test)]
@@ -2981,7 +2982,7 @@ async fn run(
     initial_state.more.simulation_distance =
         chunk_level::server_simulation(settings.simulation_distance);
     let command_state = Arc::new(Mutex::new(initial_state));
-    functions::reload(world_path, &command_state, &command_tree);
+    functions::start(world_path, &command_state, &command_tree);
     // Runtime worlds read the live command tree through the shared handle, so commands
     // registered after a world was created still reach its command blocks.
     let make_runtime_ctx =

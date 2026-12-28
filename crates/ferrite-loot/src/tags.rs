@@ -4,11 +4,9 @@
 //! references inside `match_tool` item predicates. Tags are resolved once at
 //! load time so evaluation never touches the filesystem.
 
-use crate::files::{json_files, read_json, relative_stem};
-use crate::{Result, normalize_id};
-use serde_json::Value;
+use crate::normalize_id;
+use ferrite_datapack::Source;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 /// Resolved item tags for one namespace.
 #[derive(Debug, Default, Clone)]
@@ -18,44 +16,21 @@ pub(crate) struct ItemTags {
 }
 
 impl ItemTags {
-    /// Loads every tag below `dir/**/*.json`.
-    ///
-    /// A missing directory yields no tags (and therefore no tag drops); every
-    /// tag that is present is resolved, skipping nested references this pack
-    /// does not define.
-    pub(crate) fn load(dir: &Path, namespace: &str) -> Result<Self> {
-        if !dir.is_dir() {
-            return Ok(Self::default());
-        }
-
-        let mut raw: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for path in json_files(dir)? {
-            let Some(relative) = relative_stem(&path, dir) else {
-                continue;
-            };
-            let value = read_json(&path)?;
-            let Some(values) = value.get("values").and_then(Value::as_array) else {
-                continue;
-            };
-            let mut entries = Vec::with_capacity(values.len());
-            for value in values {
-                match value {
-                    Value::String(id) => entries.push(id.clone()),
-                    Value::Object(object) => {
-                        if let Some(id) = object.get("id").and_then(Value::as_str) {
-                            entries.push(id.to_owned());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let name = format!("{namespace}:{relative}");
-            raw.insert(name, entries);
-        }
-
-        Ok(Self {
+    /// The tags of `kind` (`tags/item`), resolved; nested references nothing defines are
+    /// skipped.
+    pub(crate) fn from_source(source: &dyn Source, kind: &str) -> Self {
+        let raw = (source.entries(kind).into_iter())
+            .map(|(name, value)| {
+                let entries = (value["values"].as_array().into_iter().flatten())
+                    .filter_map(|entry| entry.as_str().or_else(|| entry["id"].as_str()))
+                    .map(str::to_owned)
+                    .collect();
+                (name, entries)
+            })
+            .collect();
+        Self {
             sets: resolve(&raw),
-        })
+        }
     }
 
     /// The resolved items of a tag, or `None` when the tag is unknown.

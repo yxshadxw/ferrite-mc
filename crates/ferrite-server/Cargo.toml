@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
+ferrite-datapack.workspace = true
 tempfile = "3"
 regex = "1"
 ferrite-net.workspace = true

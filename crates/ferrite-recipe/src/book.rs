@@ -13,7 +13,7 @@ use std::path::Path;
 /// Crafting, cooking and stonecutting lookups use an index over the most
 /// selective ingredient of each recipe (and over recipe results), so matching
 /// does not scan all 1,763 recipes.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct RecipeBook {
     recipes: Vec<Recipe>,
     tags: ItemTags,
@@ -75,6 +75,34 @@ impl RecipeBook {
             let value = read_json(&path)?;
             recipes.push(parse_recipe(&id, &value)?);
         }
+        Self::build(recipes, tags)
+    }
+
+    /// The recipes among `files` with `tags`, brewing aside (it is not part of the recipe
+    /// manager's crafting). A recipe that cannot be used is left out and told in the second list
+    /// with its id.
+    pub fn from_entries(
+        files: &[ferrite_datapack::Entry],
+        tags: ItemTags,
+    ) -> (Self, Vec<(String, Error)>) {
+        let mut failures = Vec::new();
+        let mut recipes = Vec::with_capacity(files.len());
+        for (id, value) in files {
+            let kind = value.get("type").and_then(serde_json::Value::as_str);
+            if matches!(kind, Some("minecraft:brewing" | "brewing")) {
+                continue;
+            }
+            match parse_recipe(id, value) {
+                Ok(recipe) => recipes.push(recipe),
+                Err(error) => failures.push((id.clone(), error)),
+            }
+        }
+        // Ids come from a map's keys, so none is there twice.
+        let book = Self::build(recipes, tags).unwrap_or_default();
+        (book, failures)
+    }
+
+    fn build(mut recipes: Vec<Recipe>, tags: ItemTags) -> Result<Self> {
         recipes.sort_by(|left, right| left.id.cmp(&right.id));
 
         let mut by_id = HashMap::with_capacity(recipes.len());

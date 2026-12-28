@@ -1,7 +1,7 @@
 //! Crafting recipes for container menus, matched with `ferrite-recipe`.
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,13 +17,35 @@ use serde_json::Value;
 /// are assembled by [`special_craft`]. A transmute recipe (dyeing a shulker box or bundle,
 /// cloning a map) keeps the components of its input stack, as `TransmuteRecipe.assemble` does
 /// with `transmuteCopy`; every other ordinary result is its item and count.
-struct RecipeCrafter(RecipeBook);
+pub(super) struct RecipeCrafter(RecipeBook);
+
+/// The stack a recipe's `result` describes.
+fn result_stack(result: &ferrite_recipe::ItemStack) -> Option<ItemStack> {
+    let count = i32::try_from(result.count).ok()?;
+    let mut stack = ItemStack::from_name(&result.item)?.copy_with_count(count);
+    add_components(&mut stack, result);
+    Some(stack)
+}
+
+/// Puts the components a recipe's `result` lists on `stack`.
+fn add_components(stack: &mut ItemStack, result: &ferrite_recipe::ItemStack) {
+    let listed = result.components.as_ref().and_then(Value::as_object);
+    for (name, value) in listed.into_iter().flatten() {
+        if let Some(id) = ferrite_item::component_id(name)
+            && let Some(tag) = ferrite_loot::json_to_tag(value)
+        {
+            stack.components.insert(id, Component::from_nbt(id, &tag));
+        }
+    }
+}
 
 /// A matched crafting recipe: its id and its result.
 struct Crafted {
     id: String,
     item: String,
     count: u32,
+    /// What an ordinary recipe makes.
+    result: Option<ItemStack>,
     /// The matched recipe when it is a transmute recipe.
     transmute: Option<ferrite_recipe::CraftingTransmute>,
     /// A special recipe's fully assembled stack.
@@ -52,6 +74,7 @@ impl RecipeCrafter {
                     .map(|result| result.item.clone())
                     .unwrap_or_default(),
                 count: transmute.result.as_ref().map_or(1, |result| result.count),
+                result: None,
                 transmute: Some(transmute.clone()),
                 assembled: None,
             });
@@ -61,6 +84,7 @@ impl RecipeCrafter {
             id: recipe.id.clone(),
             item: result.item.clone(),
             count: result.count,
+            result: result_stack(result),
             transmute: None,
             assembled: None,
         })
@@ -82,6 +106,7 @@ impl RecipeCrafter {
                 id: recipe.id.clone(),
                 item: String::new(),
                 count: 0,
+                result: None,
                 transmute: None,
                 assembled: Some(assembled),
             });
@@ -156,8 +181,7 @@ impl RecipeCrafter {
         let RecipeKind::Cooking(cooking) = &recipe.kind else {
             return None;
         };
-        let result = ItemStack::from_name(&cooking.result.item)?
-            .copy_with_count(i32::try_from(cooking.result.count).ok()?);
+        let result = result_stack(&cooking.result)?;
         Some(CookingOutput {
             result,
             cook_time: i32::try_from(cooking.cooking_time).ok()?,
@@ -808,9 +832,13 @@ impl Crafter for RecipeCrafter {
                 }
                 let count = i32::try_from(crafted.count).ok()?;
                 if let Some(transmute) = &crafted.transmute {
-                    return self.transmute(grid, transmute, &crafted.item, count);
+                    let mut out = self.transmute(grid, transmute, &crafted.item, count)?;
+                    if let Some(result) = &transmute.result {
+                        add_components(&mut out, result);
+                    }
+                    return Some(out);
                 }
-                Some(ItemStack::from_name(&crafted.item)?.copy_with_count(count))
+                crafted.result
             })
             .unwrap_or_default()
     }
@@ -915,11 +943,7 @@ impl Crafter for RecipeCrafter {
         self.0
             .stonecutting_options(name)
             .into_iter()
-            .filter_map(|recipe| {
-                let result = recipe.result()?;
-                let count = i32::try_from(result.count).ok()?;
-                Some(ItemStack::from_name(&result.item)?.copy_with_count(count))
-            })
+            .filter_map(|recipe| result_stack(recipe.result()?))
             .collect()
     }
 
@@ -1030,6 +1054,7 @@ impl RecipeCrafter {
             // sword upgrades to an enchanted netherite sword.
             let mut out = base_stack.copy_with_count(count);
             out.item = ItemStack::from_name(&transform.result.item)?.item;
+            add_components(&mut out, &transform.result);
             return Some((recipe.id.clone(), out));
         }
         None
@@ -1137,24 +1162,31 @@ fn data_dir() -> Option<PathBuf> {
     dir.join("recipe").is_dir().then_some(dir)
 }
 
-fn load() -> Option<RecipeCrafter> {
-    let Some(dir) = data_dir() else {
+/// The recipes of `source` that can be used, with what is wrong with the others.
+pub(super) fn load(
+    source: &dyn ferrite_datapack::Source,
+) -> (Option<Arc<RecipeCrafter>>, Vec<String>) {
+    let files = source.entries("recipe");
+    if files.is_empty() {
         tracing::warn!("no vanilla recipe data found; crafting is disabled");
-        return None;
-    };
-    match RecipeBook::load(&dir) {
-        Ok(book) => {
-            tracing::info!(recipes = book.len(), "loaded crafting recipes");
-            Some(RecipeCrafter(book))
-        }
-        Err(error) => {
-            tracing::error!(%error, "failed to load recipes; crafting is disabled");
-            None
+        return (None, Vec::new());
+    }
+    let (tags, _) = ferrite_datapack::resolve_tags(&source.entries("tags/item"), &|_| true);
+    let tags = ferrite_recipe::ItemTags::from_resolved(&tags);
+    let (book, failures) = RecipeBook::from_entries(&files, tags);
+    let mut failures: Vec<String> = (failures.into_iter())
+        .map(|(_, error)| error.to_string())
+        .collect();
+    for recipe in book.recipes() {
+        if let Some(result) = recipe.result()
+            && ItemStack::from_name(&result.item).is_none()
+        {
+            failures.push(format!("recipe {}: no item {}", recipe.id, result.item));
         }
     }
+    tracing::info!(recipes = book.len(), "loaded crafting recipes");
+    (Some(Arc::new(RecipeCrafter(book))), failures)
 }
-
-static BOOK: OnceLock<Option<RecipeCrafter>> = OnceLock::new();
 
 /// Loads the recipe book on a background thread so cold boot is not blocked and the first
 /// crafting click does not stall a region tick.
@@ -1162,7 +1194,7 @@ pub fn preload() {
     let _ = std::thread::Builder::new()
         .name("ferrite-crafting-recipes".into())
         .spawn(|| {
-            BOOK.get_or_init(load);
+            super::packs::current().recipes();
         });
 }
 
@@ -1171,16 +1203,16 @@ pub fn crafter_recipe(grid: &[ItemStack], width: usize) -> Option<String> {
     if width == 0 || !grid.len().is_multiple_of(width) {
         return None;
     }
-    BOOK.get_or_init(load)
-        .as_ref()?
+    super::packs::current()
+        .recipes()?
         .find(grid, width, grid.len() / width)
         .map(|crafted| crafted.id)
 }
 
 /// Campfire cooking for `input`: the vanilla `campfire_cooking` recipe.
 pub fn campfire_recipe(input: &ItemStack) -> Option<CookingOutput> {
-    BOOK.get_or_init(load)
-        .as_ref()?
+    super::packs::current()
+        .recipes()?
         .cooking_of(CookingKind::CampfireCooking, input)
 }
 
@@ -1190,7 +1222,7 @@ pub fn campfire_recipe(input: &ItemStack) -> Option<CookingOutput> {
 pub(super) fn smithing_trim_book_entries(
     index_of: &mut dyn FnMut(&str) -> i32,
 ) -> Vec<(String, super::recipe_wire::Encoded)> {
-    let Some(book) = BOOK.get_or_init(load).as_ref() else {
+    let Some(book) = super::packs::current().recipes() else {
         return Vec::new();
     };
     let mut entries = Vec::new();
@@ -1211,12 +1243,96 @@ pub(super) fn smithing_trim_book_entries(
     entries
 }
 
+/// The recipes in use when each question is asked, so a menu that is open during `/reload` goes
+/// on with the new ones.
+struct LiveCrafter;
+
+fn with_live<T>(ask: impl FnOnce(&dyn Crafter) -> T) -> T {
+    match super::packs::current().recipes() {
+        Some(book) => ask(&*book),
+        None => ask(&NoCrafting),
+    }
+}
+
+impl Crafter for LiveCrafter {
+    fn craft(&self, grid: &[ItemStack], width: usize) -> ItemStack {
+        with_live(|crafter| crafter.craft(grid, width))
+    }
+
+    fn enchantment_rules(&self, enchantment: &str, item: &ItemStack) -> Option<EnchantRules> {
+        with_live(|crafter| crafter.enchantment_rules(enchantment, item))
+    }
+
+    fn enchantments_exclusive(&self, a: &str, b: &str) -> bool {
+        with_live(|crafter| crafter.enchantments_exclusive(a, b))
+    }
+
+    fn grindstone_enchantment(&self, enchantment: &str, level: i32) -> Option<(i32, bool)> {
+        with_live(|crafter| crafter.grindstone_enchantment(enchantment, level))
+    }
+
+    fn random_below(&self, bound: i32) -> i32 {
+        with_live(|crafter| crafter.random_below(bound))
+    }
+
+    fn recipe_id(&self, grid: &[ItemStack], width: usize) -> Option<String> {
+        with_live(|crafter| crafter.recipe_id(grid, width))
+    }
+
+    fn remainder(&self, grid: &[ItemStack], width: usize) -> Option<usize> {
+        with_live(|crafter| crafter.remainder(grid, width))
+    }
+
+    fn recipe_layout(&self, id: &str, width: usize) -> Option<Vec<Option<Vec<String>>>> {
+        with_live(|crafter| crafter.recipe_layout(id, width))
+    }
+
+    fn cook(&self, kind: FurnaceKind, input: &ItemStack) -> Option<CookingOutput> {
+        with_live(|crafter| crafter.cook(kind, input))
+    }
+
+    fn burn_time(&self, item: &ItemStack) -> i32 {
+        with_live(|crafter| crafter.burn_time(item))
+    }
+
+    fn furnace_burn_time(&self, kind: FurnaceKind, item: &ItemStack) -> i32 {
+        with_live(|crafter| crafter.furnace_burn_time(kind, item))
+    }
+
+    fn brew(&self, ingredient: &ItemStack, bottle: &ItemStack) -> Option<ItemStack> {
+        with_live(|crafter| crafter.brew(ingredient, bottle))
+    }
+
+    fn is_brewing_ingredient(&self, item: &ItemStack) -> bool {
+        with_live(|crafter| crafter.is_brewing_ingredient(item))
+    }
+
+    fn stonecutting(&self, input: &ItemStack) -> Vec<ItemStack> {
+        with_live(|crafter| crafter.stonecutting(input))
+    }
+
+    fn smithing(
+        &self,
+        template: &ItemStack,
+        base: &ItemStack,
+        addition: &ItemStack,
+    ) -> Option<ItemStack> {
+        with_live(|crafter| crafter.smithing(template, base, addition))
+    }
+
+    fn smithing_recipe_id(
+        &self,
+        template: &ItemStack,
+        base: &ItemStack,
+        addition: &ItemStack,
+    ) -> Option<String> {
+        with_live(|crafter| crafter.smithing_recipe_id(template, base, addition))
+    }
+}
+
 /// The crafter every menu uses.
 pub fn crafter() -> &'static dyn Crafter {
-    match BOOK.get_or_init(load) {
-        Some(book) => book,
-        None => &NoCrafting,
-    }
+    &LiveCrafter
 }
 
 #[cfg(test)]

@@ -3,23 +3,17 @@
 use ferrite_loot::{LootContext, LootTables};
 use ferrite_nbt::{Compound, Tag};
 use ferrite_protocol::packets::play::ItemStack;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-/// Loot tables from the extracted vanilla data, loaded on first use. `None` (no data on this
-/// machine, or a load error) means blocks drop nothing.
-pub(super) fn tables() -> Option<&'static LootTables> {
-    static TABLES: OnceLock<Option<LootTables>> = OnceLock::new();
-    TABLES
-        .get_or_init(|| {
-            let dir = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-                "CARGO_MANIFEST_DIR"
-            ))))
-            .join("data/minecraft/loot_table");
-            LootTables::load(&dir)
-                .inspect_err(|error| tracing::warn!(%error, "block drops disabled: no loot tables"))
-                .ok()
-        })
-        .as_ref()
+/// The loot tables in use, data packs included. `None` (no data on this machine) means blocks
+/// drop nothing.
+pub(super) fn tables() -> Option<Arc<LootTables>> {
+    super::packs::current().loot()
+}
+
+/// One of the [`tables`].
+fn table(id: &str) -> Option<Arc<ferrite_loot::LootTable>> {
+    tables()?.shared(id)
 }
 
 /// What loot functions ask the server: item defaults, and blocks from a world when `/loot` has
@@ -204,7 +198,7 @@ pub fn roll_table_stacks(id: &str, context: &LootContext) -> Option<Vec<ferrite_
     } else {
         format!("minecraft:{id}")
     };
-    Some(roll_stacks_of(tables()?.get(&id)?, context))
+    Some(roll_stacks_of(&*table(&id)?, context))
 }
 
 /// What `table` gives, with a seed of its own.
@@ -306,14 +300,12 @@ fn roll_block(
         return Vec::new();
     };
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
-    let Some(table) = tables().and_then(|t| {
-        // Wall torches, signs, banners, heads and coral fans use the table of the standing form.
-        t.get(&format!("minecraft:blocks/{short}")).or_else(|| {
-            t.get(&format!(
-                "minecraft:blocks/{}",
-                short.replacen("wall_", "", 1)
-            ))
-        })
+    // Wall torches, signs, banners, heads and coral fans use the table of the standing form.
+    let Some(table) = table(&format!("minecraft:blocks/{short}")).or_else(|| {
+        table(&format!(
+            "minecraft:blocks/{}",
+            short.replacen("wall_", "", 1)
+        ))
     }) else {
         return Vec::new();
     };
@@ -600,7 +592,7 @@ pub fn mob_drops_caused(
     properties: &[(String, String)],
     cause: &DeathCause,
 ) -> Vec<ItemStack> {
-    let Some(table) = tables().and_then(|tables| tables.get(kind.loot_table())) else {
+    let Some(table) = table(kind.loot_table()) else {
         return Vec::new();
     };
     let weapon = killer.and_then(|uuid| {
@@ -697,7 +689,7 @@ fn shearing_table_drops(
     properties: &[(String, String)],
     rng: &mut ferrite_entity::Rng,
 ) -> Vec<ferrite_item::ItemStack> {
-    let Some(table) = tables().and_then(|tables| tables.get(table_name)) else {
+    let Some(table) = table(table_name) else {
         return Vec::new();
     };
     let context = LootContext {
@@ -767,7 +759,7 @@ pub fn fishing_catch(
     luck: f32,
     rng: &mut ferrite_entity::Rng,
 ) -> Vec<ItemStack> {
-    let Some(table) = tables().and_then(|tables| tables.get("minecraft:gameplay/fishing")) else {
+    let Some(table) = table("minecraft:gameplay/fishing") else {
         return Vec::new();
     };
     let mut hook = ferrite_loot::EntityFacts {
@@ -808,9 +800,7 @@ pub fn rod_luck_of_the_sea(rod: &ferrite_item::ItemStack) -> i32 {
 /// Rolls the piglin bartering loot table (`minecraft:gameplay/piglin_bartering`) and preserves
 /// components such as `soul_speed` enchantments and `fire_resistance`/`water` potion contents.
 pub fn piglin_barter(rng: &mut ferrite_entity::Rng) -> Vec<ferrite_item::ItemStack> {
-    let Some(table) =
-        tables().and_then(|tables| tables.get(ferrite_entity::piglin::BARTER_LOOT_TABLE))
-    else {
+    let Some(table) = table(ferrite_entity::piglin::BARTER_LOOT_TABLE) else {
         return Vec::new();
     };
     let context = LootContext {
@@ -833,7 +823,7 @@ pub fn villager_gift(
     table_id: &str,
     rng: &mut ferrite_entity::Rng,
 ) -> Vec<ferrite_item::ItemStack> {
-    let Some(table) = tables().and_then(|tables| tables.get(table_id)) else {
+    let Some(table) = table(table_id) else {
         return Vec::new();
     };
     let context = LootContext {
