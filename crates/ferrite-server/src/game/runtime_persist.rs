@@ -205,7 +205,7 @@ pub(super) async fn persist_shutdown(
     let mut flushed: BTreeSet<usize> = BTreeSet::new();
     for source in sources {
         if flushed.insert(Arc::as_ptr(&source) as usize)
-            && let Err(error) = source.flush_all().await
+            && let Err(error) = source.flush_and_compact().await
         {
             errors.push(format!(
                 "failed to save world chunks during shutdown: {error:#}"

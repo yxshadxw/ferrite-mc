@@ -1,0 +1,423 @@
+//! Incremental saving for [`FworldColdStore`].
+//!
+//! Rewriting the whole blob for every autosave costs time and disk writes in proportion to the
+//! world, however little changed. [`FworldColdStore::save`] appends the changed chunks to
+//! `<blob>.journal` instead and rewrites the blob only once the journal has grown large, or in
+//! [`FworldColdStore::compact`]. The blob keeps its format.
+//!
+//! Journal (`FWJL` v1, big-endian): a 24-byte header `magic, version u16, compression u8, 0u8,
+//! base chunk count u32, base raw length u64, base digest u32`, then one batch per save:
+//! `body_len u32, xxh32(body) u32, body`, where `body` is a run of
+//! `[x: i32, z: i32, raw_len: u32, stored_len: u32, xxh32: u32, payload]` records.
+//!
+//! What a crash can leave behind:
+//! - A half-written batch at the end fails its length or checksum, and is dropped on load.
+//! - A journal next to a blob it was not written for (the crash came between the rewrite of the
+//!   blob and the removal of the journal, or somebody put an older blob back) names another base
+//!   in its header, and is ignored.
+
+use std::collections::HashSet;
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use xxhash_rust::xxh32::{Xxh32, xxh32};
+
+use super::{
+    BlobCompression, BlobError, CompressedChunkRecord, FworldColdStore,
+    MAX_FWORLD_UNCOMPRESSED_BYTES, RECORD_HEADER_LEN_V3,
+};
+
+const MAGIC: &[u8; 4] = b"FWJL";
+const VERSION: u16 = 1;
+const HEADER_LEN: usize = 24;
+const BATCH_HEADER_LEN: usize = 8;
+/// The journal may grow to a quarter of the blob, and to this much for small worlds, before the
+/// blob is rewritten.
+const MIN_COMPACT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The journal that belongs to the blob at `path`: `world.fworld` -> `world.fworld.journal`.
+pub fn fworld_journal_path(path: impl AsRef<Path>) -> PathBuf {
+    let mut name = path.as_ref().as_os_str().to_os_string();
+    name.push(".journal");
+    PathBuf::from(name)
+}
+
+/// Which blob a journal continues. Computed from the chunk checksums, so it does not depend on
+/// the compression the records happen to be held in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BaseId {
+    spawn: [i32; 3],
+    count: u32,
+    raw_len: u64,
+    digest: u32,
+}
+
+impl BaseId {
+    fn of(store: &FworldColdStore) -> Self {
+        let mut entries: Vec<_> = store.chunks.iter().collect();
+        entries.sort_unstable_by_key(|&(&key, _)| key);
+        let mut hasher = Xxh32::new(0);
+        for axis in store.spawn {
+            hasher.update(&axis.to_be_bytes());
+        }
+        let mut raw_len = 0u64;
+        for (&(x, z), record) in entries {
+            for word in [x as u32, z as u32, record.raw_len, record.checksum] {
+                hasher.update(&word.to_be_bytes());
+            }
+            raw_len += u64::from(record.raw_len);
+        }
+        Self {
+            spawn: store.spawn,
+            count: store.chunks.len() as u32,
+            raw_len,
+            digest: hasher.digest(),
+        }
+    }
+
+    fn header(&self, compression: BlobCompression) -> [u8; HEADER_LEN] {
+        let mut header = [0u8; HEADER_LEN];
+        header[0..4].copy_from_slice(MAGIC);
+        header[4..6].copy_from_slice(&VERSION.to_be_bytes());
+        header[6] = compression as u8;
+        header[8..12].copy_from_slice(&self.count.to_be_bytes());
+        header[12..20].copy_from_slice(&self.raw_len.to_be_bytes());
+        header[20..24].copy_from_slice(&self.digest.to_be_bytes());
+        header
+    }
+}
+
+/// What of a store is already on disk.
+#[derive(Debug, Default)]
+pub(super) struct SaveState {
+    /// Chunks changed since they were last written.
+    pub(super) unsaved: HashSet<(i32, i32)>,
+    /// The blob on disk. `None` until the store was read from or written to one.
+    base: Option<BaseId>,
+    /// Bytes of the journal that hold good data; `0` means there is no journal.
+    journal_len: u64,
+}
+
+/// What [`FworldColdStore::save`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveKind {
+    /// Nothing had changed.
+    Unchanged,
+    /// The changed chunks were added to the journal, this many bytes.
+    Appended(u64),
+    /// The whole blob was rewritten and the journal removed.
+    Rewritten,
+}
+
+impl FworldColdStore {
+    /// Makes the changes since the last save durable at `path`. `path` must be the blob this
+    /// store was read from, or one it is the first to write.
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<SaveKind, BlobError> {
+        let path = path.as_ref();
+        let mut state = self.save_state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(base) = state.base else {
+            return self.rewrite(path, &mut state);
+        };
+        if base.spawn != self.spawn || !path.exists() {
+            return self.rewrite(path, &mut state);
+        }
+        if state.unsaved.is_empty() {
+            return Ok(SaveKind::Unchanged);
+        }
+        let records: Vec<_> = state
+            .unsaved
+            .iter()
+            .filter_map(|key| self.chunks.get(key).map(|record| (*key, record)))
+            .collect();
+        let body_len: usize = records
+            .iter()
+            .map(|(_, record)| RECORD_HEADER_LEN_V3 + record.stored.len())
+            .sum();
+        let blob_len = std::fs::metadata(path)?.len();
+        let grown = state.journal_len + (BATCH_HEADER_LEN + body_len) as u64;
+        if grown > (blob_len / 4).max(MIN_COMPACT_BYTES) {
+            return self.rewrite(path, &mut state);
+        }
+
+        let mut batch = Vec::with_capacity(BATCH_HEADER_LEN + body_len);
+        batch.extend_from_slice(&[0; BATCH_HEADER_LEN]);
+        for ((x, z), record) in &records {
+            batch.extend_from_slice(&x.to_be_bytes());
+            batch.extend_from_slice(&z.to_be_bytes());
+            batch.extend_from_slice(&record.raw_len.to_be_bytes());
+            batch.extend_from_slice(&(record.stored.len() as u32).to_be_bytes());
+            batch.extend_from_slice(&record.checksum.to_be_bytes());
+            batch.extend_from_slice(&record.stored);
+        }
+        let checksum = xxh32(&batch[BATCH_HEADER_LEN..], 0);
+        batch[0..4].copy_from_slice(&(body_len as u32).to_be_bytes());
+        batch[4..8].copy_from_slice(&checksum.to_be_bytes());
+
+        let journal = fworld_journal_path(path);
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&journal)?;
+        let start = state.journal_len;
+        // Drops the tail of a write that never finished, or a journal of another blob.
+        file.set_len(start)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut written = batch.len() as u64;
+        if start == 0 {
+            file.write_all(&base.header(self.compression))?;
+            written += HEADER_LEN as u64;
+        }
+        file.write_all(&batch)?;
+        file.sync_all()?;
+        if start == 0 {
+            sync_parent(path);
+        }
+        state.journal_len += written;
+        state.unsaved.clear();
+        Ok(SaveKind::Appended(written))
+    }
+
+    /// Folds the journal and every unsaved change into the blob, so that the blob alone holds
+    /// the world. Used when the world closes: tools and older versions read only the blob.
+    pub fn compact(&self, path: impl AsRef<Path>) -> Result<SaveKind, BlobError> {
+        let path = path.as_ref();
+        let mut state = self.save_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.base.is_some_and(|base| base.spawn == self.spawn)
+            && state.journal_len == 0
+            && state.unsaved.is_empty()
+            && path.exists()
+        {
+            return Ok(SaveKind::Unchanged);
+        }
+        self.rewrite(path, &mut state)
+    }
+
+    fn rewrite(&self, path: &Path, state: &mut SaveState) -> Result<SaveKind, BlobError> {
+        self.write_file_atomic(path)?;
+        // The new blob has to be in the directory for good before the journal goes.
+        sync_parent(path);
+        // Set before the removal: if that fails, the next append starts the journal over
+        // instead of adding to one that names the old blob.
+        state.base = Some(BaseId::of(self));
+        state.journal_len = 0;
+        state.unsaved.clear();
+        match std::fs::remove_file(fworld_journal_path(path)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        Ok(SaveKind::Rewritten)
+    }
+
+    /// Applies the journal read next to the blob this store was just loaded from.
+    pub(super) fn replay(&mut self, journal: Option<Vec<u8>>) -> Result<(), BlobError> {
+        let base = BaseId::of(self);
+        let mut good = 0usize;
+        if let Some(data) = journal
+            && data.len() >= HEADER_LEN
+        {
+            let compression = BlobCompression::from_u8(data[6])?;
+            let mut expected = base.header(compression);
+            // The spawn point is not in the header: it is the blob's.
+            expected[7] = data[7];
+            if data[..HEADER_LEN] == expected {
+                good = HEADER_LEN;
+                while let Some(records) = next_batch(&data[good..]) {
+                    good += BATCH_HEADER_LEN + records.len();
+                    self.apply(records, compression)?;
+                }
+                if good < data.len() {
+                    tracing::warn!(
+                        dropped = data.len() - good,
+                        "the .fworld journal ends in an unfinished save"
+                    );
+                }
+            } else {
+                tracing::warn!("ignoring a .fworld journal written for another blob");
+            }
+        }
+        let state = self.save_state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.base = Some(base);
+        state.journal_len = good as u64;
+        state.unsaved.clear();
+        Ok(())
+    }
+
+    fn apply(&mut self, mut body: &[u8], compression: BlobCompression) -> Result<(), BlobError> {
+        while !body.is_empty() {
+            let (header, rest) = body
+                .split_at_checked(RECORD_HEADER_LEN_V3)
+                .ok_or(BlobError::Truncated)?;
+            let word = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().unwrap());
+            let (stored, rest) = rest
+                .split_at_checked(word(12) as usize)
+                .ok_or(BlobError::Truncated)?;
+            let key = (word(0) as i32, word(4) as i32);
+            let record = CompressedChunkRecord {
+                raw_len: word(8),
+                checksum: word(16),
+                stored: stored.to_vec(),
+            };
+            if compression == self.compression {
+                self.chunks.insert(key, record);
+            } else {
+                let raw = record.decompress(compression, MAX_FWORLD_UNCOMPRESSED_BYTES)?;
+                self.insert_raw(key.0, key.1, &raw)?;
+            }
+            body = rest;
+        }
+        Ok(())
+    }
+}
+
+/// The records of the batch at the start of `data`, if it was written in full.
+fn next_batch(data: &[u8]) -> Option<&[u8]> {
+    let (header, rest) = data.split_at_checked(BATCH_HEADER_LEN)?;
+    let len = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
+    let checksum = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    let body = rest.get(..len)?;
+    (len > 0 && xxh32(body, 0) == checksum).then_some(body)
+}
+
+/// Makes a rename or a new file in `path`'s directory durable. Windows cannot open a directory
+/// for this and journals its metadata itself.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(%error, "could not sync the world directory");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk(store: &mut FworldColdStore, x: i32, value: u8) {
+        store.insert_raw(x, 0, &vec![value; 4096]).unwrap();
+    }
+
+    fn value(store: &FworldColdStore, x: i32) -> Option<u8> {
+        store.get_raw(x, 0).unwrap().map(|raw| raw[0])
+    }
+
+    fn load(path: &Path) -> FworldColdStore {
+        FworldColdStore::read_file(path, BlobCompression::Lz4).unwrap()
+    }
+
+    /// A blob holding chunks 0 and 1 with value 1, then a journal with two saves on top:
+    /// chunk 0 becomes 2, then chunk 1 becomes 3 and chunk 2 appears.
+    fn journalled(dir: &Path) -> (PathBuf, FworldColdStore) {
+        let path = dir.join("world.fworld");
+        let mut store = FworldColdStore::new([0, 64, 0], BlobCompression::Lz4);
+        chunk(&mut store, 0, 1);
+        chunk(&mut store, 1, 1);
+        assert_eq!(store.save(&path).unwrap(), SaveKind::Rewritten);
+        chunk(&mut store, 0, 2);
+        assert!(matches!(store.save(&path).unwrap(), SaveKind::Appended(_)));
+        chunk(&mut store, 1, 3);
+        chunk(&mut store, 2, 3);
+        assert!(matches!(store.save(&path).unwrap(), SaveKind::Appended(_)));
+        assert_eq!(store.save(&path).unwrap(), SaveKind::Unchanged);
+        (path, store)
+    }
+
+    #[test]
+    fn a_save_appends_only_what_changed_and_loads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.fworld");
+        let mut store = FworldColdStore::new([0, 64, 0], BlobCompression::None);
+        for x in 0..50 {
+            chunk(&mut store, x, 1);
+        }
+        store.save(&path).unwrap();
+        let blob = std::fs::read(&path).unwrap();
+        chunk(&mut store, 7, 9);
+        let written = (HEADER_LEN + BATCH_HEADER_LEN + RECORD_HEADER_LEN_V3 + 4096) as u64;
+        assert_eq!(store.save(&path).unwrap(), SaveKind::Appended(written));
+        assert_eq!(std::fs::read(&path).unwrap(), blob);
+        // Read in another compression than it was written in.
+        let loaded = load(&path);
+        assert_eq!(value(&loaded, 7), Some(9));
+        assert_eq!(value(&loaded, 8), Some(1));
+    }
+
+    #[test]
+    fn a_save_cut_short_keeps_the_saves_before_it_and_later_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let full = std::fs::read(&journal).unwrap();
+        for cut in [full.len() - 1, full.len() - 20] {
+            std::fs::write(&journal, &full[..cut]).unwrap();
+            let mut loaded = load(&path);
+            // Nothing of the second save shows, all of the first.
+            assert_eq!(value(&loaded, 0), Some(2));
+            assert_eq!(value(&loaded, 1), Some(1));
+            assert_eq!(value(&loaded, 2), None);
+            chunk(&mut loaded, 3, 4);
+            loaded.save(&path).unwrap();
+            let again = load(&path);
+            assert_eq!(value(&again, 0), Some(2));
+            assert_eq!(value(&again, 3), Some(4));
+        }
+        // Less than a header: as if there were no journal.
+        std::fs::write(&journal, &full[..HEADER_LEN - 1]).unwrap();
+        assert_eq!(value(&load(&path), 0), Some(1));
+    }
+
+    #[test]
+    fn a_damaged_batch_ends_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let mut data = std::fs::read(&journal).unwrap();
+        *data.last_mut().unwrap() ^= 0xff;
+        std::fs::write(&journal, data).unwrap();
+        let loaded = load(&path);
+        assert_eq!(value(&loaded, 0), Some(2));
+        assert_eq!(value(&loaded, 2), None);
+    }
+
+    #[test]
+    fn a_journal_left_behind_by_a_rewrite_or_a_restored_blob_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut store) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let old = std::fs::read(&journal).unwrap();
+        chunk(&mut store, 0, 5);
+        assert_eq!(store.compact(&path).unwrap(), SaveKind::Rewritten);
+        assert!(!journal.exists());
+        assert_eq!(store.compact(&path).unwrap(), SaveKind::Unchanged);
+        // The crash came after the new blob and before the journal was removed.
+        std::fs::write(&journal, old).unwrap();
+        let mut loaded = load(&path);
+        assert_eq!(value(&loaded, 0), Some(5));
+        chunk(&mut loaded, 1, 6);
+        loaded.save(&path).unwrap();
+        let again = load(&path);
+        assert_eq!(value(&again, 0), Some(5));
+        assert_eq!(value(&again, 1), Some(6));
+    }
+
+    #[test]
+    fn a_large_journal_is_folded_into_the_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.fworld");
+        let mut store = FworldColdStore::new([0, 64, 0], BlobCompression::None);
+        chunk(&mut store, 0, 1);
+        store.save(&path).unwrap();
+        store
+            .insert_raw(1, 0, &vec![2; MIN_COMPACT_BYTES as usize])
+            .unwrap();
+        assert_eq!(store.save(&path).unwrap(), SaveKind::Rewritten);
+        assert!(!fworld_journal_path(&path).exists());
+    }
+}

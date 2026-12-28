@@ -2436,11 +2436,9 @@ impl AnvilChunkSource {
                     if fworld.dirty.swap(false, Ordering::AcqRel) {
                         let store = Arc::clone(fworld);
                         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                            store
-                                .world
-                                .write()
-                                .unwrap()
-                                .write_file_atomic(&store.blob_path)?;
+                            // A read lock: chunk loads go on while the blob is written, and
+                            // `flush_lock` already keeps two writes of it apart.
+                            store.world.read().unwrap().save(&store.blob_path)?;
                             Ok(())
                         })
                         .await;
@@ -2691,6 +2689,20 @@ impl AnvilChunkSource {
             }
         }
     }
+    /// [`Self::flush_all`] for a world that is closing: a `.fworld` blob then holds everything
+    /// itself, without its journal.
+    pub async fn flush_and_compact(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.flush_all().await?;
+        let Some(fworld) = &self.fworld else {
+            return Ok(());
+        };
+        let _guard = self.flush_lock.lock().await;
+        let store = Arc::clone(fworld);
+        tokio::task::spawn_blocking(move || store.world.read().unwrap().compact(&store.blob_path))
+            .await??;
+        Ok(())
+    }
+
     /// Flush after callers have stopped scheduling loads and mutations for this source.
     /// Existing background loads are allowed to finish before generated columns are saved.
     pub async fn flush_quiesced(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -2703,7 +2715,7 @@ impl AnvilChunkSource {
             }
             notified.await;
         }
-        self.flush_all().await
+        self.flush_and_compact().await
     }
     /// Encoded `level_chunk_with_light` body for `(x, z)`, starting a
     /// background load on first use. `None` means the chunk is still loading.
@@ -4592,6 +4604,54 @@ mod tests {
         assert!(second.chunk_saved(0, 0));
         let _ = ready(&second, 0, 0, 0).await;
         assert_eq!(second.block(3, 70, 5), Some(STONE));
+    }
+
+    #[tokio::test]
+    async fn a_later_fworld_save_goes_to_the_journal_until_the_world_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("world.fworld");
+        let journal = ferrite_world::fworld_journal_path(&blob);
+        let registry = Arc::new(
+            RuntimeRegistry::load(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../vanilla/26.3/generated"),
+            )
+            .unwrap(),
+        );
+        let open = || {
+            AnvilChunkSource::with_fworld(
+                blob.clone(),
+                registry.clone(),
+                None,
+                Dimension::Overworld,
+                ferrite_world::BlobCompression::Lz4,
+                [0, 65, 0],
+            )
+            .unwrap()
+        };
+        let first = open();
+        let _ = ready(&first, 0, 0, 0).await;
+        first.set_block(3, 70, 5, 1).unwrap();
+        first.flush_all().await.unwrap();
+        let written = std::fs::read(&blob).unwrap();
+        first.set_block(4, 70, 5, 1).unwrap();
+        first.flush_all().await.unwrap();
+        assert!(journal.is_file());
+        assert_eq!(std::fs::read(&blob).unwrap(), written);
+        // Dropped without closing, as in a crash.
+        drop(first);
+
+        let second = open();
+        let _ = ready(&second, 0, 0, 0).await;
+        assert_eq!(second.block(4, 70, 5), Some(1));
+        second.flush_and_compact().await.unwrap();
+        assert!(!journal.exists());
+        drop(second);
+
+        let third = open();
+        let _ = ready(&third, 0, 0, 0).await;
+        assert_eq!(third.block(3, 70, 5), Some(1));
+        assert_eq!(third.block(4, 70, 5), Some(1));
     }
 
     /// Regression: the dragon fight was never saved on `.fworld` worlds, so every restart in the
