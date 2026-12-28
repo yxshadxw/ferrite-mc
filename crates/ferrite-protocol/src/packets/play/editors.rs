@@ -33,6 +33,25 @@ macro_rules! inbound {
     };
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StartConfiguration;
+impl Encode for StartConfiguration {
+    fn encode(&self, _: &mut Vec<u8>) {}
+}
+impl Decode for StartConfiguration {
+    fn decode(b: &mut &[u8]) -> Result<Self, DecodeError> {
+        if b.is_empty() {
+            Ok(Self)
+        } else {
+            Err(DecodeError::Invalid("start configuration"))
+        }
+    }
+}
+impl Packet for StartConfiguration {
+    const ID: i32 = 120;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Clientbound;
+}
 inbound!(ConfigurationAcknowledged, 16, {}, p, true);
 inbound!(EntityTagQuery,25,{transaction:VarInt,entity:VarInt},p,p.entity.0>=0);
 inbound!(JigsawGenerate,27,{location:i64,levels:VarInt,keep:bool},p,(0..=7).contains(&p.levels.0));
@@ -161,6 +180,7 @@ mod tests {
     }
     #[test]
     fn ui_packets() {
+        check(StartConfiguration);
         check(ConfigurationAcknowledged {});
         check(DebugSubscriptionRequest(vec![VarInt(1), VarInt(15)]));
         check(EntityTagQuery {

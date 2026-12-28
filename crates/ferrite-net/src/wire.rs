@@ -19,6 +19,18 @@ pub struct Wire {
     scratch: Vec<u8>,
 }
 impl Wire {
+    pub fn reunite(reader: WireReader, writer: WireWriter) -> std::io::Result<Self> {
+        let stream = reader
+            .stream
+            .reunite(writer.stream)
+            .map_err(std::io::Error::other)?;
+        Ok(Self {
+            stream,
+            read: reader.cipher,
+            write: writer.cipher,
+            scratch: Vec::new(),
+        })
+    }
     pub fn new(stream: TcpStream) -> Self {
         Self {
             stream,

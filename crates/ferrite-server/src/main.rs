@@ -1244,6 +1244,12 @@ async fn run_server(
     }
     let properties = ferrite_config::FerriteConfig::load(&startup_dirs.config);
     let server_properties = properties.as_ref().ok().map(|cfg| cfg.server_properties());
+    let accepts_transfers = server_properties.is_some_and(|p| p.accepts_transfers);
+    let code_of_conduct = if server_properties.is_some_and(|p| p.enable_code_of_conduct) {
+        resource_pack::conduct(std::path::Path::new("codeofconduct"))?
+    } else {
+        Default::default()
+    };
     let level_type = server_properties
         .filter(|_| launch.generator.is_none())
         .map_or("normal", |p| p.level_type.as_str());
@@ -1593,6 +1599,8 @@ async fn run_server(
             read_timeout: ferrite_net::DEFAULT_READ_TIMEOUT,
             rate_limits,
             perform_username_validation,
+            accepts_transfers,
+            code_of_conduct: std::sync::Arc::new(code_of_conduct),
             resource_pack: resource_pack.map(std::sync::Arc::new),
             game: Some(world.sender.clone()),
             ..Default::default()

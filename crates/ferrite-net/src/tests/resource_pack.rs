@@ -83,3 +83,90 @@ async fn resource_pack_decline_controls_configuration_exit() {
         }
     }
 }
+
+#[tokio::test]
+async fn conduct_and_reconfiguration_use_the_same_connection() {
+    use ferrite_protocol::packets::{
+        configuration::{AcceptCodeOfConduct, AcknowledgeFinishConfiguration, CodeOfConduct},
+        play::{ConfigurationAcknowledged, StartConfiguration},
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let config = ServerConfig {
+        online_mode: false,
+        game: Some(tx),
+        code_of_conduct: Arc::new([("en_us".into(), "rules".into())].into()),
+        ..Default::default()
+    };
+    let task = tokio::spawn(configure(
+        Wire::new(server),
+        FrameDecoder::default(),
+        FrameEncoder::default(),
+        config,
+        Profile {
+            uuid: uuid::Uuid::new_v4(),
+            name: "Rules".into(),
+            properties: vec![],
+            address: None,
+            chat_visibility: 0,
+        },
+    ));
+    let mut decoder = FrameDecoder::default();
+    send_packet(&mut client, &LoginAcknowledged).await.unwrap();
+    for round in 0..2 {
+        let mut accepted = false;
+        loop {
+            let bytes = read_packet_timeout(&mut client, &mut decoder, Duration::from_secs(10))
+                .await
+                .unwrap();
+            let mut b = bytes.as_slice();
+            match VarInt::decode(&mut b).unwrap().0 {
+                ClientboundKnownPacks::ID => send_packet(
+                    &mut client,
+                    &ServerboundKnownPacks {
+                        packs: ClientboundKnownPacks::decode(&mut b).unwrap().packs,
+                    },
+                )
+                .await
+                .unwrap(),
+                CodeOfConduct::ID => {
+                    assert_eq!(CodeOfConduct::decode(&mut b).unwrap().text, "rules");
+                    send_packet(&mut client, &AcceptCodeOfConduct)
+                        .await
+                        .unwrap();
+                    accepted = true;
+                }
+                FinishConfiguration::ID => {
+                    assert!(accepted);
+                    send_packet(&mut client, &AcknowledgeFinishConfiguration)
+                        .await
+                        .unwrap();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(game::GameMessage::Joined { outbound, .. }) = rx.recv().await else {
+            panic!("missing play join")
+        };
+        if round == 0 {
+            outbound.reconfigure().unwrap();
+            let bytes = read_packet_timeout(&mut client, &mut decoder, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(bytes, [StartConfiguration::ID as u8]);
+            send_packet(&mut client, &ConfigurationAcknowledged {})
+                .await
+                .unwrap();
+            assert!(matches!(
+                rx.recv().await,
+                Some(game::GameMessage::Left { .. })
+            ));
+        }
+    }
+    task.abort();
+}
