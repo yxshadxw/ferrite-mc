@@ -31,9 +31,9 @@ Edits across region boundaries can be rejected. The owner checks the session bef
 
 Operators can query loaded block entities with F3+I. The owner region reads the saved contents and the game loop checks the requester’s session, world and permission before sending the result. Missing or oversized tags produce an empty reply.
 
-Behaviour of an unknown id: `decode_play_after_id` returns `None`, `read_play_packet` hands it on, and
-the play loop skips it. A malformed handled packet logs a warning with its id and is skipped
-instead of closing the connection; only a broken frame closes it.
+Unknown IDs are skipped. For malformed recognized packets the transport logs the
+packet ID and closes that connection. The localhost test in `tools/check_editor_packets.py`
+opens a separate connection for each rejection.
 
 ## Configuration state
 
