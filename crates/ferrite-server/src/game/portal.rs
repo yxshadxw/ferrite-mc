@@ -366,7 +366,7 @@ pub fn create_portal(
     }
     let dimension = source.dimension();
     let min_y = dimension.min_y();
-    let logical_height = if dimension == Dimension::Nether {
+    let logical_height = if dimension.shape() == Dimension::Nether {
         128
     } else {
         dimension.height()
