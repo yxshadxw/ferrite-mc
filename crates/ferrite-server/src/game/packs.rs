@@ -14,7 +14,11 @@ use arc_swap::ArcSwap;
 use ferrite_datapack::{Entry, Folder, Pack, Resources, Source};
 use ferrite_loot::LootTables;
 
+use super::advancement_packets::Entry as Advancement;
+use super::commands_progress::Known;
 use super::crafting::RecipeCrafter;
+use super::recipe_packets::Shown;
+use super::recipe_unlock::Rules;
 
 /// Everything one set of data packs defines. Each part is worked out once.
 pub struct Generation {
@@ -22,6 +26,10 @@ pub struct Generation {
     pub number: u64,
     loot: OnceLock<Option<Arc<LootTables>>>,
     recipes: OnceLock<Option<Arc<RecipeCrafter>>>,
+    rules: OnceLock<Arc<Rules>>,
+    advancements: OnceLock<Arc<BTreeMap<String, Advancement>>>,
+    known: OnceLock<Arc<Known>>,
+    shown: OnceLock<Arc<Shown>>,
     /// The merged tags, when a pack changes one.
     tags: Option<Arc<ferrite_data::tags::Live>>,
 }
@@ -40,7 +48,7 @@ pub fn install(next: Generation) {
     CURRENT.store(Arc::new(next));
 }
 
-fn vanilla_data() -> Folder {
+pub fn vanilla_data() -> Folder {
     Folder(
         ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
             .join("data"),
@@ -55,6 +63,10 @@ impl Generation {
             number: NUMBER.fetch_add(1, Ordering::Relaxed),
             loot: OnceLock::new(),
             recipes: OnceLock::new(),
+            rules: OnceLock::new(),
+            advancements: OnceLock::new(),
+            known: OnceLock::new(),
+            shown: OnceLock::new(),
             tags: None,
         }
     }
@@ -69,6 +81,43 @@ impl Generation {
         self.recipes
             .get_or_init(|| super::crafting::load(&vanilla_data()).0)
             .clone()
+    }
+
+    /// What earns each advancement and what it gives.
+    pub fn rules(&self) -> Arc<Rules> {
+        let rules = self
+            .rules
+            .get_or_init(|| Arc::new(Rules::read(&vanilla_data())));
+        Arc::clone(rules)
+    }
+
+    /// Whether [`Generation::rules`] can answer without reading files.
+    pub fn has_rules(&self) -> bool {
+        self.rules.get().is_some()
+    }
+
+    /// The advancements clients are told of.
+    pub fn advancements(&self) -> Arc<BTreeMap<String, Advancement>> {
+        let all = self
+            .advancements
+            .get_or_init(|| Arc::clone(super::advancement_packets::vanilla()));
+        Arc::clone(all)
+    }
+
+    /// What `/advancement` and `/recipe` can name.
+    pub fn known(&self) -> Arc<Known> {
+        let known = self
+            .known
+            .get_or_init(|| Arc::new(Known::read(&vanilla_data())));
+        Arc::clone(known)
+    }
+
+    /// The recipe book clients are sent.
+    pub fn shown(&self) -> Arc<Shown> {
+        let shown = self
+            .shown
+            .get_or_init(|| Arc::new(Shown::vanilla(self.recipes().as_deref())));
+        Arc::clone(shown)
     }
 }
 
@@ -116,6 +165,7 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
         return (next, Vec::new());
     }
     let mut kinds = LootTables::kinds();
+    kinds.push("advancement".to_owned());
     kinds.extend(tag_registries().map(|registry| format!("tags/{registry}")));
     kinds.sort();
     kinds.dedup();
@@ -153,6 +203,28 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
     let (recipes, bad) = super::crafting::load(&source);
     failures.extend(bad);
 
+    let changed = |kind: &str| -> BTreeMap<&str, Arc<serde_json::Value>> {
+        (resources.changed(kind))
+            .filter_map(|id| Some((id, Arc::clone(resources.get(kind, id)?))))
+            .collect()
+    };
+    let mut changed_advancements = std::collections::BTreeSet::new();
+    for (id, file) in changed("advancement") {
+        if let Err(reason) = super::recipe_unlock::check(&file) {
+            failures.push(format!("advancement {id}: {reason}"));
+        }
+        changed_advancements.insert(id);
+    }
+    let (advancements, bad) = super::advancement_wire::build(
+        &resources.entries("advancement"),
+        super::advancement_packets::vanilla(),
+        &changed_advancements,
+    );
+    failures.extend(bad);
+    let shown = recipes
+        .as_ref()
+        .map(|recipes| Arc::new(Shown::with_packs(recipes, &changed("recipe"))));
+
     let mut live = ferrite_data::tags::Live::default();
     for (registry, tags) in &tags {
         for (name, members) in tags {
@@ -164,6 +236,10 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
         number: next.number,
         loot: loot.into(),
         recipes: recipes.into(),
+        rules: Arc::new(Rules::read(&source)).into(),
+        advancements: Arc::new(advancements).into(),
+        known: Arc::new(Known::read(&source)).into(),
+        shown: shown.map_or_else(OnceLock::new, OnceLock::from),
         tags: tags_changed.then(|| Arc::new(live)),
     };
     (next, failures)
@@ -325,6 +401,57 @@ mod tests {
     }
 
     #[test]
+    fn packs_change_what_players_can_earn_and_see() {
+        if !has_vanilla() {
+            return;
+        }
+        let (_root, pack) = pack(&[
+            (
+                "test/advancement/root.json",
+                r#"{"criteria":{"tick":{"trigger":"minecraft:tick"}},"rewards":{"experience":7,"recipes":["test:gem"]},
+                    "display":{"title":{"text":"Gems"},"description":"Find one","icon":{"id":"minecraft:emerald"}}}"#,
+            ),
+            (
+                "test/advancement/quiet.json",
+                r#"{"criteria":{"a":{"trigger":"minecraft:impossible"}},"parent":"test:root"}"#,
+            ),
+            (
+                "test/recipe/gem.json",
+                r#"{"type":"minecraft:crafting_shapeless","group":"planks","ingredients":["minecraft:dirt"],"result":{"id":"minecraft:emerald"}}"#,
+            ),
+            (
+                "test/recipe/cut.json",
+                r#"{"type":"minecraft:stonecutting","ingredient":"minecraft:dirt","result":{"id":"minecraft:emerald"}}"#,
+            ),
+        ]);
+        let next = prepare(&[pack]).unwrap();
+        let rules = next.rules();
+        let rule = rules.iter().find(|rule| rule.id == "test:root").unwrap();
+        assert_eq!(
+            (rule.experience, &rule.recipes[..]),
+            (7, &["test:gem".to_owned()][..])
+        );
+        let shown = next.advancements();
+        assert!(shown["test:root"].displayed && !shown["test:quiet"].displayed);
+        let vanilla = Generation::vanilla();
+        if !vanilla.advancements().is_empty() {
+            assert_eq!(shown.len(), vanilla.advancements().len() + 2);
+            let (book, own) = (next.shown(), vanilla.shown());
+            // The new recipe joins the button of the vanilla planks.
+            let entry = |book: &Shown, id: &str| book.recipe(id).unwrap().displays[0].clone();
+            assert_eq!(
+                entry(&book, "test:gem").group(),
+                entry(&own, "minecraft:oak_planks").group()
+            );
+            assert_eq!(
+                entry(&book, "minecraft:stick").wire,
+                entry(&own, "minecraft:stick").wire
+            );
+            assert!(book.update().len() > own.update().len(), "one more to cut");
+        }
+    }
+
+    #[test]
     fn every_file_that_cannot_be_used_is_told() {
         if !has_vanilla() {
             return;
@@ -346,6 +473,10 @@ mod tests {
                 "t/recipe/item.json",
                 r#"{"type":"minecraft:stonecutting","ingredient":"minecraft:stone","result":{"id":"t:none"}}"#,
             ),
+            (
+                "t/advancement/trigger.json",
+                r#"{"criteria":{"a":{"trigger":"t:none"}}}"#,
+            ),
             ("t/tags/item/bad.json", r#"{"values":["t:none"]}"#),
             (
                 "t/tags/item/fine.json",
@@ -361,13 +492,14 @@ mod tests {
             "t:shape",
             "no item t:none",
             "item tag t:bad",
+            "t:trigger: criterion a: no trigger `t:none`",
         ] {
             assert!(
                 failures.iter().any(|failure| failure.contains(part)),
                 "{part} in {failures:#?}"
             );
         }
-        assert_eq!(failures.len(), 6, "{failures:#?}");
+        assert_eq!(failures.len(), 7, "{failures:#?}");
         // When the server starts, the rest is used.
         let next = prepare_usable(&packs);
         let tags = next.tags.as_ref().unwrap();

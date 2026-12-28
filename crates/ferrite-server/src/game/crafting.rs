@@ -1216,31 +1216,31 @@ pub fn campfire_recipe(input: &ItemStack) -> Option<CookingOutput> {
         .cooking_of(CookingKind::CampfireCooking, input)
 }
 
-/// Encodes the vanilla smithing trim recipe book entries at runtime (they have no fixed result
-/// item, so their preview is generated from the pattern). `index_of` assigns each recipe id a
-/// display id.
-pub(super) fn smithing_trim_book_entries(
-    index_of: &mut dyn FnMut(&str) -> i32,
-) -> Vec<(String, super::recipe_wire::Encoded)> {
-    let Some(book) = super::packs::current().recipes() else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for recipe in book.0.recipes() {
-        if matches!(recipe.kind, RecipeKind::SmithingTrim(_)) {
-            let index = index_of(&recipe.id);
-            if let Some(encoded) = super::recipe_wire::encode_entry(
-                recipe,
-                book.0.tags(),
-                index,
-                None,
-                &ItemStack::empty(),
-            ) {
-                entries.push((recipe.id.clone(), encoded));
-            }
-        }
+impl RecipeCrafter {
+    pub(super) fn recipes(&self) -> &[ferrite_recipe::Recipe] {
+        self.0.recipes()
     }
-    entries
+
+    /// The recipe book entry of one recipe. A smithing trim has no fixed result; its preview comes
+    /// from the pattern.
+    pub(super) fn encode(
+        &self,
+        recipe: &ferrite_recipe::Recipe,
+        index: i32,
+        group: Option<i32>,
+    ) -> Option<super::recipe_wire::Encoded> {
+        let result = match recipe.result() {
+            Some(result) => result_stack(result)?,
+            None => ItemStack::empty(),
+        };
+        super::recipe_wire::encode_entry(recipe, self.0.tags(), index, group, &result)
+    }
+
+    /// The body of `update_recipes` for these recipes; `base` is the game's own.
+    pub(super) fn update_body(&self, base: &[u8]) -> Option<Vec<u8>> {
+        let result_of = |recipe: &ferrite_recipe::Recipe| result_stack(recipe.result()?);
+        super::recipe_wire::update_body(base, &self.0, &|_| true, &[], &result_of)
+    }
 }
 
 /// The recipes in use when each question is asked, so a menu that is open during `/reload` goes
@@ -1672,15 +1672,13 @@ mod tests {
 
     #[test]
     fn smithing_trims_get_a_runtime_recipe_book_entry() {
-        let mut next = 10_000;
-        let entries = smithing_trim_book_entries(&mut |_| {
-            next += 1;
-            next
-        });
+        let recipes = super::super::packs::current().recipes().expect("recipes");
         assert!(
-            entries
-                .iter()
-                .any(|(id, encoded)| id.ends_with("_smithing_trim") && !encoded.display.is_empty()),
+            recipes.recipes().iter().any(|recipe| {
+                recipe.id.ends_with("_smithing_trim")
+                    && (recipes.encode(recipe, 10_001, None))
+                        .is_some_and(|encoded| !encoded.display.is_empty())
+            }),
             "vanilla trims are encoded at runtime"
         );
     }

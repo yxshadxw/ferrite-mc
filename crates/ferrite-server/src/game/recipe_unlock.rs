@@ -5,8 +5,7 @@
 //! advancement data.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
@@ -294,7 +293,7 @@ fn used_on_block(conditions: &serde_json::Value) -> Option<UsedOnBlock> {
 /// Advancement criteria completed by using an item on a block.
 pub fn criteria_for_used(used: &UsedRecord) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::UsedOnBlock(wanted) if wanted.matches(used)) {
                 out.push(format!("{}#{name}", rule.id));
@@ -491,7 +490,7 @@ pub static CRAFTED: Mutex<Vec<(Uuid, String)>> = Mutex::new(Vec::new());
 /// Advancement criteria completed by crafting a recipe.
 pub fn criteria_for_crafted(recipe: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::Crafts(wanted) if wanted == recipe) {
                 out.push(format!("{}#{name}", rule.id));
@@ -513,32 +512,13 @@ pub static BIOMES: Mutex<Vec<(Uuid, String)>> = Mutex::new(Vec::new());
 
 /// Advancement criteria completed by standing in a biome.
 pub fn criteria_for_biome(biome: &str) -> Vec<String> {
-    static BY_BIOME: OnceLock<std::collections::HashMap<String, Vec<String>>> = OnceLock::new();
-    BY_BIOME
-        .get_or_init(|| {
-            let mut by_biome: std::collections::HashMap<String, Vec<String>> =
-                std::collections::HashMap::new();
-            for rule in rules() {
-                for (name, criterion) in &rule.criteria {
-                    if let Criterion::InBiome(wanted) = criterion {
-                        by_biome
-                            .entry(wanted.clone())
-                            .or_default()
-                            .push(format!("{}#{name}", rule.id));
-                    }
-                }
-            }
-            by_biome
-        })
-        .get(biome)
-        .cloned()
-        .unwrap_or_default()
+    rules().in_biome.get(biome).cloned().unwrap_or_default()
 }
 
 /// Advancement criteria completed by entering a block.
 pub fn criteria_for_block(record: &BlockRecord) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if let Criterion::InBlock(wanted) = criterion
                 && wanted.matches(record.block, record.props)
@@ -551,19 +531,8 @@ pub fn criteria_for_block(record: &BlockRecord) -> Vec<String> {
 }
 
 /// Advancement criteria completed by the unconditioned `tick` trigger.
-pub fn criteria_for_tick() -> &'static [String] {
-    static TICK_CRITERIA: OnceLock<Vec<String>> = OnceLock::new();
-    TICK_CRITERIA.get_or_init(|| {
-        let mut out = Vec::new();
-        for rule in rules() {
-            for (name, criterion) in &rule.criteria {
-                if matches!(criterion, Criterion::Ticks) {
-                    out.push(format!("{}#{name}", rule.id));
-                }
-            }
-        }
-        out
-    })
+pub fn criteria_for_tick() -> Vec<String> {
+    rules().on_tick.clone()
 }
 
 /// Blocks players placed since the last drain (the state they were placed with).
@@ -572,7 +541,7 @@ pub static PLACED: Mutex<Vec<BlockRecord>> = Mutex::new(Vec::new());
 /// Advancement criteria completed by placing a block.
 pub fn criteria_for_placed(record: &BlockRecord) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::Places(wanted) if wanted.matches(record.block, record.props))
             {
@@ -657,7 +626,7 @@ pub static EFFECTS: Mutex<BTreeMap<Uuid, Vec<EffectFact>>> = Mutex::new(BTreeMap
 /// Advancement criteria completed by having these effects active at once.
 pub fn criteria_for_effects(active: &[EffectFact]) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             let Criterion::HasEffects(wanted) = criterion else {
                 continue;
@@ -1513,7 +1482,7 @@ pub fn push_event(player: Uuid, event: Event) {
 /// Advancement criteria (`<advancement>#<criterion>`) an event completes.
 pub fn criteria_for_event(event: &Event) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             let hit = match (criterion, event) {
                 (Criterion::Sleeps, Event::SleptInBed) => true,
@@ -1553,7 +1522,7 @@ pub static BRED: Mutex<Vec<(Uuid, &'static str)>> = Mutex::new(Vec::new());
 /// Advancement criteria completed by breeding a child of this type.
 pub fn criteria_for_bred(child: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::Breeds(wanted) if wanted == "*" || wanted == child)
                 || matches!(criterion, Criterion::BredParents(wanted) if wanted == child)
@@ -1572,7 +1541,7 @@ pub static TAMED: Mutex<Vec<(Uuid, &'static str, Option<&'static str>)>> = Mutex
 /// Advancement criteria completed by taming an `entity` (its type id) with this `variant`.
 pub fn criteria_for_tamed(entity: &str, variant: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             let hit = match criterion {
                 Criterion::Tames => true,
@@ -1600,7 +1569,7 @@ pub static CONSUMED: Mutex<Vec<(Uuid, &'static str)>> = Mutex::new(Vec::new());
 /// Advancement criteria completed by entering a dimension (`minecraft:the_end`, ...).
 pub fn criteria_for_dimension(dimension: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::EntersDimension(to) if to == dimension) {
                 out.push(format!("{}#{name}", rule.id));
@@ -1613,7 +1582,7 @@ pub fn criteria_for_dimension(dimension: &str) -> Vec<String> {
 /// Advancement criteria completed by consuming an item.
 pub fn criteria_for_consumed(item: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::Consumes(wanted) if wanted == "*" || wanted == item) {
                 out.push(format!("{}#{name}", rule.id));
@@ -1629,7 +1598,7 @@ pub static KILLS: Mutex<Vec<(Uuid, &'static str)>> = Mutex::new(Vec::new());
 /// Advancement criteria (`<advancement>#<criterion>`) completed by killing an entity type.
 pub fn criteria_for_kill(entity: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if matches!(criterion, Criterion::Kills(kind) if kind == entity) {
                 out.push(format!("{}#{name}", rule.id));
@@ -1781,7 +1750,7 @@ fn matches(entry: &[String], held: &BTreeSet<String>) -> bool {
 #[cfg(test)]
 pub fn coverage(recipes: bool) -> BTreeMap<String, (usize, usize)> {
     let mut table: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         if rule.id.starts_with("minecraft:recipes/") != recipes {
             continue;
         }
@@ -1842,80 +1811,80 @@ pub fn preload() {
         .ok();
 }
 
-static ALL: OnceLock<Vec<Rule>> = OnceLock::new();
-
 /// Whether the rules are loaded; the coordinator skips rule lookups until then instead of
 /// waiting seconds for the first load.
 pub fn ready() -> bool {
-    ALL.get().is_some()
+    super::packs::current().has_rules()
 }
 
-fn rules() -> &'static Vec<Rule> {
-    ALL.get_or_init(|| {
-        let dir =
-            ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-                .join("data/minecraft/advancement");
-        if !dir.is_dir() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut stack = vec![dir.clone()];
-        while let Some(current) = stack.pop() {
-            for entry in std::fs::read_dir(current).into_iter().flatten().flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let Ok(rel) = path.strip_prefix(&dir) else {
-                    continue;
-                };
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                let Some(stem) = rel.strip_suffix(".json") else {
-                    continue;
-                };
-                let id = format!("minecraft:{stem}");
-                if let Some(rule) = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .and_then(|j: serde_json::Value| parse_rule(&id, &j))
-                {
-                    out.push(rule);
-                }
-            }
-        }
-        out
-    })
+fn rules() -> Arc<Rules> {
+    super::packs::current().rules()
 }
 
-/// Which rule an advancement is, and the criteria waiting for each recipe (`recipe_unlocked`).
-struct Index {
-    by_id: HashMap<&'static str, &'static Rule>,
-    on_recipe: HashMap<&'static str, Vec<String>>,
+/// Every advancement rule, with the criteria waiting for each recipe, biome and tick.
+#[derive(Debug, Default)]
+pub struct Rules {
+    all: Vec<Rule>,
+    by_id: HashMap<String, usize>,
+    on_recipe: HashMap<String, Vec<String>>,
+    in_biome: HashMap<String, Vec<String>>,
+    on_tick: Vec<String>,
 }
 
-fn index() -> &'static Index {
-    static INDEX: OnceLock<Index> = OnceLock::new();
-    INDEX.get_or_init(|| {
-        let mut on_recipe: HashMap<&str, Vec<String>> = HashMap::new();
-        for rule in rules() {
+impl std::ops::Deref for Rules {
+    type Target = [Rule];
+
+    fn deref(&self) -> &[Rule] {
+        &self.all
+    }
+}
+
+impl Rules {
+    pub fn read(source: &dyn ferrite_datapack::Source) -> Self {
+        let mut rules = Self {
+            all: (source.entries("advancement").iter())
+                .filter_map(|(id, file)| parse_rule(id, file))
+                .collect(),
+            ..Self::default()
+        };
+        for (at, rule) in rules.all.iter().enumerate() {
+            rules.by_id.insert(rule.id.clone(), at);
             for (name, criterion) in &rule.criteria {
-                if let Criterion::Recipe(recipe) = criterion {
-                    let waiting = on_recipe.entry(recipe).or_default();
-                    waiting.push(format!("{}#{name}", rule.id));
-                }
+                let waiting = match criterion {
+                    Criterion::Recipe(recipe) => rules.on_recipe.entry(recipe.clone()).or_default(),
+                    Criterion::InBiome(biome) => rules.in_biome.entry(biome.clone()).or_default(),
+                    Criterion::Ticks => &mut rules.on_tick,
+                    _ => continue,
+                };
+                waiting.push(format!("{}#{name}", rule.id));
             }
         }
-        Index {
-            by_id: rules().iter().map(|rule| (&*rule.id, rule)).collect(),
-            on_recipe,
+        rules
+    }
+
+    fn rule(&self, id: &str) -> Option<&Rule> {
+        self.by_id.get(id).map(|at| &self.all[*at])
+    }
+}
+
+/// What is wrong with the triggers and rewards of an advancement file, apart from its display.
+pub fn check(file: &serde_json::Value) -> Result<(), String> {
+    for (name, criterion) in file["criteria"].as_object().into_iter().flatten() {
+        let trigger = criterion["trigger"].as_str().unwrap_or_default();
+        if ferrite_data::registries::id("minecraft:trigger_type", trigger).is_none() {
+            return Err(format!("criterion {name}: no trigger `{trigger}`"));
         }
-    })
+    }
+    match file.get("rewards") {
+        None | Some(serde_json::Value::Object(_)) => Ok(()),
+        Some(_) => Err("`rewards` must be an object".to_owned()),
+    }
 }
 
 /// `PlayerAdvancements.award` for each `advancement#criterion`: an advancement this finishes
 /// gives its recipes at once. Its other rewards follow when its completion is noticed.
 pub fn earn(more: &mut MoreState, who: Uuid, criteria: impl IntoIterator<Item = String>) {
+    let rules = rules();
     let owned = more.advancements.entry(who).or_default();
     let known = more.recipes.entry(who).or_default();
     let (criteria_before, recipes_before) = (owned.len(), known.len());
@@ -1924,7 +1893,7 @@ pub fn earn(more: &mut MoreState, who: Uuid, criteria: impl IntoIterator<Item = 
         if owned.contains(&key) {
             continue;
         }
-        let rule = (key.split_once('#')).and_then(|(id, _)| index().by_id.get(id));
+        let rule = (key.split_once('#')).and_then(|(id, _)| rules.rule(id));
         let finished = |owned: &BTreeSet<String>| {
             rule.is_some_and(|rule| {
                 let met = |name: &String| owned.contains(&format!("{}#{name}", rule.id));
@@ -1938,14 +1907,7 @@ pub fn earn(more: &mut MoreState, who: Uuid, criteria: impl IntoIterator<Item = 
         }
         for recipe in rule.into_iter().flat_map(|rule| &rule.recipes) {
             if known.insert(recipe.clone()) {
-                waiting.extend(
-                    index()
-                        .on_recipe
-                        .get(&**recipe)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
+                waiting.extend(rules.on_recipe.get(recipe).into_iter().flatten().cloned());
             }
         }
     }
@@ -1969,23 +1931,21 @@ pub fn learn<'a>(
         .collect();
     if !new.is_empty() {
         more.recipes_rev = more.recipes_rev.wrapping_add(1);
-        let criteria = (new.iter()).filter_map(|recipe| index().on_recipe.get(&***recipe));
+        let rules = rules();
+        let criteria = (new.iter()).filter_map(|recipe| rules.on_recipe.get(*recipe));
         earn(more, who, criteria.flatten().cloned());
     }
     new
 }
 
 /// Recipes an advancement rewards when completed.
-pub fn reward_recipes(advancement: &str) -> &'static [String] {
-    (index().by_id.get(advancement)).map_or(&[], |rule| &rule.recipes)
+pub fn reward_recipes(advancement: &str) -> Vec<String> {
+    (rules().rule(advancement)).map_or_else(Vec::new, |rule| rule.recipes.clone())
 }
 
 /// Experience points an advancement rewards when completed.
 pub fn reward_experience(advancement: &str) -> i32 {
-    rules()
-        .iter()
-        .find(|r| r.id == advancement)
-        .map_or(0, |r| r.experience)
+    (rules().rule(advancement)).map_or(0, |rule| rule.experience)
 }
 
 /// The console commands that hand a rule's loot and function rewards to `player`: each loot
@@ -2006,9 +1966,7 @@ pub fn rule_reward_commands(rule: &Rule, player: &str) -> Vec<String> {
 
 /// [`rule_reward_commands`] for the advancement with this id.
 pub fn reward_commands(advancement: &str, player: &str) -> Vec<String> {
-    rules()
-        .iter()
-        .find(|r| r.id == advancement)
+    (rules().rule(advancement))
         .map(|rule| rule_reward_commands(rule, player))
         .unwrap_or_default()
 }
@@ -2017,7 +1975,7 @@ pub fn reward_commands(advancement: &str, player: &str) -> Vec<String> {
 /// advancement with an `inventory_changed` criterion.
 pub fn criteria_for(held: &BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
-    for rule in rules() {
+    for rule in rules().iter() {
         for (name, criterion) in &rule.criteria {
             if let Criterion::Holds(entries) = criterion
                 && !entries.is_empty()
@@ -2104,7 +2062,8 @@ mod tests {
             "minecraft:adventure/who_needs_rockets#who_needs_rockets",
         ] {
             let (rule_id, name) = id.split_once('#').unwrap();
-            let rule = rules().iter().find(|rule| rule.id == rule_id).unwrap();
+            let rules = rules();
+            let rule = rules.iter().find(|rule| rule.id == rule_id).unwrap();
             assert!(
                 matches!(rule.criteria[name], Criterion::Plain(_)),
                 "{id} is not a plain criterion: {:?}",

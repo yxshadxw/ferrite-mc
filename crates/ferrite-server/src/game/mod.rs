@@ -1,4 +1,5 @@
 mod advancement_packets;
+mod advancement_wire;
 pub mod anti_xray;
 mod anvil;
 #[allow(dead_code)] // not yet wired into the persistence path
