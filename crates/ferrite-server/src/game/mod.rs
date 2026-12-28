@@ -3393,6 +3393,13 @@ async fn run(
                           });
                       }
                   },
+                  Signal::ExitAwards{origin,world,awards}=>{
+                      let actions=awards.apply(&mut command_state.lock().unwrap_or_else(|e|e.into_inner()));
+                      if !actions.is_empty(){
+                          unattended_jobs.push_back(Unattended::Block { origin, world, actions });
+                          let _=event_tx.send(GameMessage::Unattended);
+                      }
+                  },
                   Signal::BlockActions{origin,world,actions}=>{unattended_jobs.push_back(Unattended::Block { origin, world, actions }); let _ = event_tx.send(GameMessage::Unattended);},
                   Signal::LevelEvent{dimension,event,at,data,global}=>{worlds.schedule_global(move |g| g.level_event(dimension,event,at,data,global));},
                   Signal::EnderPearlTeleport{dimension,player,pos}=>{if let Some((_,mailbox,_))=mailboxes.get(&player){mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::EnderPearlTeleport{dimension,pos});}},

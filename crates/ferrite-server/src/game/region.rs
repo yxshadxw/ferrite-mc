@@ -1164,6 +1164,11 @@ fn turtle_egg_break_particles(
     broadcast_tracked_chunk(&tracking.lock().unwrap(), world, chunk, &update);
 }
 pub enum Signal {
+    ExitAwards {
+        origin: [f64; 3],
+        world: super::WorldId,
+        awards: super::automatic_scores::ExitAwards,
+    },
     BlockTagQueryComplete {
         world: super::WorldId,
         player: Uuid,
@@ -7675,6 +7680,7 @@ impl Player {
                 Command::Leave => {
                     trader.commit(self);
                     self.save_on_exit();
+                    self.flush_exit_awards();
                     // After the save, which records the vehicle the player was riding.
                     super::ride::forget(self.uuid);
                     return false;

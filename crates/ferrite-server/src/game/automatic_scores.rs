@@ -51,6 +51,67 @@ fn event_value(
     value
 }
 
+fn publish(state: &mut GameState, updates: Vec<((String, String), i32)>) -> Vec<Action> {
+    let mut actions = Vec::with_capacity(updates.len());
+    for (key, value) in updates {
+        let objective = &key.1;
+        actions.push(Action::Packets {
+            targets: Vec::new(),
+            packet: PlayerPacket::SetScore(SetScore {
+                entity: key.0.clone(),
+                objective: objective.clone(),
+                value: VarInt(value),
+                display_name: state.more.score_display_name.get(&key).map(|s| styled(s)),
+                number_format: state.more.score_number_format.get(&key).cloned(),
+            }),
+        });
+        state.scores.insert(key, value);
+    }
+    actions
+}
+
+/// Flush the last tick after the player has left its region's publication set.
+pub struct ExitAwards {
+    name: String,
+    events: Vec<Change>,
+}
+
+impl ExitAwards {
+    pub(super) fn apply(self, state: &mut GameState) -> Vec<Action> {
+        let updates = state
+            .objectives
+            .iter()
+            .filter_map(|(id, def)| {
+                let key = (self.name.clone(), id.clone());
+                let old = state.scores.get(&key).copied();
+                let value = event_value(state, &def.criteria, old, &self.events)?;
+                (old != Some(value)).then_some((key, value))
+            })
+            .collect();
+        publish(state, updates)
+    }
+}
+
+impl Player {
+    pub(super) fn flush_exit_awards(&mut self) {
+        if let Some(events) = self
+            .stats
+            .changes
+            .take()
+            .filter(|events| !events.is_empty())
+        {
+            let _ = self.signals.send(Signal::ExitAwards {
+                origin: self.pos,
+                world: self.world_id,
+                awards: ExitAwards {
+                    name: self.name.clone(),
+                    events,
+                },
+            });
+        }
+    }
+}
+
 impl Player {
     pub(super) fn publish_scores(&mut self, state: &mut GameState) {
         if state.objectives.is_empty() {
@@ -58,7 +119,7 @@ impl Player {
             return;
         }
         let events = self.stats.changes.get_or_insert_default();
-        let mut actions = Vec::new();
+        let mut updates = Vec::new();
         for (objective, definition) in &state.objectives {
             let key = (self.name.clone(), objective.clone());
             let old = state.scores.get(&key).copied();
@@ -84,19 +145,10 @@ impl Player {
             let Some(value) = value.filter(|v| Some(*v) != old) else {
                 continue;
             };
-            actions.push(Action::Packets {
-                targets: Vec::new(),
-                packet: PlayerPacket::SetScore(SetScore {
-                    entity: self.name.clone(),
-                    objective: objective.clone(),
-                    value: VarInt(value),
-                    display_name: state.more.score_display_name.get(&key).map(|s| styled(s)),
-                    number_format: state.more.score_number_format.get(&key).cloned(),
-                }),
-            });
-            state.scores.insert(key, value);
+            updates.push((key, value));
         }
         events.clear();
+        let actions = publish(state, updates);
         if !actions.is_empty() {
             let _ = self.signals.send(Signal::BlockActions {
                 origin: self.pos,
@@ -132,4 +184,32 @@ fn objectives_count_only_new_awards_and_reset_timers_in_order() {
             "{criteria}"
         );
     }
+}
+
+#[test]
+fn disconnect_flushes_pending_changes_without_an_online_player() {
+    let mut state = GameState::new(0, 0, 10);
+    let mut counters = super::statistics::Counters::default();
+    counters.changes = Some(Vec::new());
+    counters.leave();
+    for (id, criteria) in [
+        ("exits", "minecraft.custom:minecraft.leave_game"),
+        ("unrelated", "food"),
+    ] {
+        state.objectives.insert(
+            id.into(),
+            super::commands::Objective {
+                criteria: criteria.into(),
+                display_name: id.into(),
+                render_type: 0,
+            },
+        );
+    }
+    let actions = ExitAwards {
+        name: "Alice".into(),
+        events: counters.changes.unwrap(),
+    }
+    .apply(&mut state);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(state.scores[&("Alice".into(), "exits".into())], 1);
 }
