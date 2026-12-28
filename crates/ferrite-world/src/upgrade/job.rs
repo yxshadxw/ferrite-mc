@@ -274,7 +274,11 @@ impl Job {
             .join("entities")
             .join(dest.file_name().unwrap());
         let entities = RegionFile::offline(&entity_path, rx, rz);
-        if fs::metadata(&src)?.len() < 8192 {
+        let length = fs::metadata(&src)?.len();
+        if length == 0 {
+            return Ok(());
+        }
+        if length < 8192 {
             let mut issues = Issues::default();
             issues.add("corrupt region", "short header");
             return log(report, path, None, issues);
@@ -468,6 +472,7 @@ mod tests {
         let src = Path::new(&args[0]);
         let dest = Path::new(&args[1]);
         fs::create_dir(src.join("region")).unwrap();
+        fs::write(src.join("region/r.-1.0.mca"), []).unwrap();
         let region = RegionFile::offline(&src.join("region/r.0.0.mca"), 0, 0);
         region
             .write_chunk(0, 0, b"broken", RegionCompression::Zlib)
@@ -478,6 +483,7 @@ mod tests {
         run(&args).unwrap();
         assert_eq!(before, fingerprint(src).unwrap());
         let report = fs::read_to_string(dest.join(REPORT)).unwrap();
+        assert!(!report.contains("short header"));
         assert!(
             report.contains("corrupt chunk")
                 && report.contains("mod:wrench")

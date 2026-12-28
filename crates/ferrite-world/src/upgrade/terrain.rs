@@ -238,6 +238,52 @@ pub(super) fn upgrade(
     ) {
         return Err(io::Error::other("invalid sections"));
     }
+    if let Some(Tag::List(List::Compound(sections))) = c.get_mut("sections") {
+        for section in sections {
+            if v < 3463 {
+                section.shift_remove("SkyLight");
+                section.shift_remove("BlockLight");
+            }
+            let Some(Tag::Compound(states)) = section.get_mut("block_states") else {
+                continue;
+            };
+            match states.get_mut("palette") {
+                Some(Tag::List(List::Compound(entries))) => {
+                    for entry in entries {
+                        rename(entry, "Name", "id");
+                        rename(entry, "Properties", "properties");
+                        let id = if entry.contains_key("") {
+                            text(entry, "")
+                        } else {
+                            text(entry, "id")
+                        };
+                        if ferrite_data::blocks::default_state(id).is_none() {
+                            issues.add("unknown block", id);
+                        } else if let Some(Tag::Compound(properties)) = entry.get("properties") {
+                            let pairs: Vec<_> = properties
+                                .keys()
+                                .map(|k| (k.as_str(), text(properties, k)))
+                                .collect();
+                            if ferrite_data::blocks::state_id(id, &pairs).is_none() {
+                                issues.add("unknown block properties", id);
+                            }
+                        }
+                    }
+                }
+                Some(Tag::List(List::String(names))) => {
+                    for name in names {
+                        if ferrite_data::blocks::default_state(name).is_none() {
+                            issues.add("unknown block", name);
+                        }
+                    }
+                }
+                _ => return Err(io::Error::other("invalid block palette")),
+            }
+        }
+    }
+    if v < 3463 {
+        c.shift_remove("isLightOn");
+    }
     if v < DATA_VERSION {
         let original = text(c, "Status").to_owned();
         let status = match original.trim_start_matches("minecraft:") {
@@ -282,6 +328,24 @@ pub(super) fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modern_block_state_fields_and_unknown_ids() {
+        let Tag::Compound(mut c)=ferrite_nbt::snbt::parse(r#"{Status:full,sections:[{Y:0b,block_states:{palette:[{Name:"mod:block",Properties:{lit:"true"}}]}}]}"#).unwrap() else {panic!()};
+        let mut issues = Issues::default();
+        upgrade(&mut c, 4903, true, &mut issues).unwrap();
+        let Tag::List(List::Compound(sections)) = &c["sections"] else {
+            panic!()
+        };
+        let Tag::Compound(states) = &sections[0]["block_states"] else {
+            panic!()
+        };
+        let Tag::List(List::Compound(p)) = &states["palette"] else {
+            panic!()
+        };
+        assert_eq!(text(&p[0], "id"), "mod:block");
+        assert!(p[0].contains_key("properties"));
+        assert_eq!(issues.0[&("unknown block".into(), "mod:block".into())], 1);
+    }
     #[test]
     fn spanning_words() {
         let mut words = vec![0; 320];

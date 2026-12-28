@@ -266,13 +266,6 @@ fn visit(c: &mut Compound, v: i32, issues: &mut Issues) {
             fix(c);
         }
     }
-    let name = text(c, "Name");
-    if name.contains(':')
-        && !c.contains_key("Base")
-        && ferrite_data::blocks::default_state(name).is_none()
-    {
-        issues.add("unknown block or name", name);
-    }
     let id = text(c, "id");
     if !id.is_empty() {
         if c.contains_key("count") && ferrite_data::registries::id("item", id).is_none() {
