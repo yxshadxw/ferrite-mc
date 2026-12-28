@@ -1521,17 +1521,7 @@ impl assembly::Terrain for StructureTerrain<'_> {
     }
 
     fn could_exist_in_column(&self, x: i32, z: i32) -> bool {
-        let settings = &self.generator.generator_for(self.dimension).settings;
-        let generator = self.generator.generator_for(self.dimension);
-        let mut quart_y = (settings.min_y - 1) >> 2;
-        while quart_y <= (settings.min_y + settings.height) >> 2 {
-            let id = generator.biome_id_at((x >> 2) << 2, quart_y << 2, (z >> 2) << 2);
-            if self.allowed_biomes.contains(&id) {
-                return true;
-            }
-            quart_y += 1;
-        }
-        false
+        (self.generator).column_has_biome(self.dimension, &self.allowed_biomes, x, z)
     }
 
     fn min_y(&self) -> i32 {
@@ -2425,18 +2415,39 @@ impl RustGenerator {
         tops.0 + i32::from(top)
     }
 
-    /// Whether the biome at a block position is in a biome tag, sampled like vanilla at the
-    /// quart position.
-    fn biome_in_tag(&self, dimension: Dimension, tag: &str, x: i32, y: i32, z: i32) -> bool {
+    /// The ids of the biomes in a biome tag.
+    fn biomes_in_tag(&self, tag: &str) -> &[u32] {
         let tag = tag.strip_prefix('#').unwrap_or(tag);
         let key = if tag.contains(':') {
             std::borrow::Cow::Borrowed(tag)
         } else {
             std::borrow::Cow::Owned(format!("minecraft:{tag}"))
         };
-        let Some(allowed) = self.biome_tags.get(key.as_ref()) else {
+        self.biome_tags.get(key.as_ref()).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether any height of a column, or the quart below or above the world, has one of the
+    /// biomes.
+    fn column_has_biome(&self, dimension: Dimension, allowed: &[u32], x: i32, z: i32) -> bool {
+        let generator = self.generator_for(dimension);
+        let settings = &generator.settings;
+        let (x, z) = ((x >> 2) << 2, (z >> 2) << 2);
+        let mut found = [settings.min_y - 4, settings.min_y + settings.height]
+            .into_iter()
+            .any(|y| allowed.contains(&generator.biome_id_at(x, y, z)));
+        if !found {
+            generator.visit_column_biomes(x, z, |id| found |= allowed.contains(&id));
+        }
+        found
+    }
+
+    /// Whether the biome at a block position is in a biome tag, sampled like vanilla at the
+    /// quart position.
+    fn biome_in_tag(&self, dimension: Dimension, tag: &str, x: i32, y: i32, z: i32) -> bool {
+        let allowed = self.biomes_in_tag(tag);
+        if allowed.is_empty() {
             return false;
-        };
+        }
         let id =
             self.generator_for(dimension)
                 .biome_id_at((x >> 2) << 2, (y >> 2) << 2, (z >> 2) << 2);
@@ -2459,7 +2470,28 @@ impl RustGenerator {
         if !there {
             return false;
         }
-        let Some((x, y, z)) = self.generation_point(dimension, member.id, cx, cz) else {
+        // The biome settles most starts. What it needs of the height and of the pieces is slow to
+        // compute, so columns without any fitting biome are ruled out first.
+        let column = match member.id {
+            "mineshaft" | "mineshaft_mesa" => Some((cx * 16 + 8, cz * 16)),
+            "desert_pyramid" | "jungle_pyramid" | "igloo" | "swamp_hut" | "buried_treasure"
+            | "monument" | "ocean_ruin_cold" | "ocean_ruin_warm" | "shipwreck"
+            | "shipwreck_beached" => Some((cx * 16 + 8, cz * 16 + 8)),
+            _ => None,
+        };
+        let allowed = self.biomes_in_tag(member.biomes);
+        if column.is_some_and(|(x, z)| !self.column_has_biome(dimension, allowed, x, z)) {
+            return false;
+        }
+        let point = if self.assembly.knows(member.id) {
+            let terrain = self.structure_terrain(dimension, member.id);
+            (self.assembly)
+                .start_position(member.id, self.seed, cx, cz, &terrain)
+                .map(|at| (at[0], at[1], at[2]))
+        } else {
+            self.generation_point(dimension, member.id, cx, cz)
+        };
+        let Some((x, y, z)) = point else {
             return false;
         };
         if !self.biome_in_tag(dimension, member.biomes, x, y, z) {
@@ -2602,21 +2634,26 @@ impl RustGenerator {
         );
         let slot = CACHE.get_or_init(|| ShardedOnceCache::new(2048)).slot(key);
         slot.get_or_init(|| {
-            let tag = self
-                .tables
-                .set_of(id)
-                .and_then(|set| set.members.iter().find(|m| m.id == id))
-                .map_or("minecraft:has_structure/village_plains", |m| m.biomes);
-            let terrain = StructureTerrain {
-                generator: self,
-                dimension,
-                allowed_biomes: self.resolve_biome_targets(&format!("#{tag}")),
-            };
+            let terrain = self.structure_terrain(dimension, id);
             self.assembly
                 .assemble(id, self.seed, cx, cz, &terrain)
                 .map(Arc::new)
         })
         .clone()
+    }
+
+    /// The terrain the jigsaw structure `id` is assembled on.
+    fn structure_terrain(&self, dimension: Dimension, id: &str) -> StructureTerrain<'_> {
+        let tag = self
+            .tables
+            .set_of(id)
+            .and_then(|set| set.members.iter().find(|m| m.id == id))
+            .map_or("minecraft:has_structure/village_plains", |m| m.biomes);
+        StructureTerrain {
+            generator: self,
+            dimension,
+            allowed_biomes: self.resolve_biome_targets(&format!("#{tag}")),
+        }
     }
 
     /// `Structure.findGenerationPoint`: where a structure starts in its placement chunk, or none

@@ -1496,6 +1496,38 @@ impl NoiseChunkGenerator {
         })
     }
 
+    /// Calls `visit` with every biome [`Self::biome_id_at`] gives in the column of quarts at
+    /// `(wx, wz)`, some of them more than once.
+    pub fn visit_column_biomes(&self, wx: i32, wz: i32, mut visit: impl FnMut(u32)) {
+        let settings = &self.settings;
+        let heights = (settings.min_y..settings.min_y + settings.height).step_by(4);
+        // The climate of the column, and its biome where there is no depth.
+        visit(self.biome_id_at(wx, settings.min_y, wz));
+        let column = climate_column_lookup(self.column_cache_id, wx >> 2, wz >> 2);
+        let Some((base_2d, Some((surface, distance)))) = column else {
+            heights.for_each(|wy| visit(self.biome_id_at(wx, wy, wz)));
+            return;
+        };
+        let source = &settings.biome_source;
+        let edge = source.on_surface_edge(base_2d);
+        with_eval_cache(self.cache_count, |cache| {
+            for wy in heights {
+                let at = FunctionContext::new(wx, wy, wz);
+                let target =
+                    (settings.climate).sample_depth_with_2d(at, &self.noises, cache, base_2d);
+                if edge || source.may_tie(target, surface, distance) {
+                    visit(self.stored_tied_biome(wx, wy, wz, cache));
+                } else if settings.dimension == DimensionKind::Overworld && target[4] <= 0.0 {
+                    // The overworld's depth only falls with height.
+                    visit(surface);
+                    return;
+                } else {
+                    visit(source.find_biome_with_column_zero_depth(target, surface, distance));
+                }
+            }
+        });
+    }
+
     /// Returns the biome registry IDs at 16 block positions sharing the same `wy`.
     pub fn biome_ids_at_y_batch(&self, xs: &[i32; 16], wy: i32, zs: &[i32; 16]) -> [u32; 16] {
         let settings = &self.settings;

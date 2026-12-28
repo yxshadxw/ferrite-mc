@@ -164,10 +164,69 @@ struct Template {
     jigsaws: Vec<Jigsaw>,
 }
 
+/// The templates read so far, by their id without the game's own namespace.
+struct Templates {
+    /// `<vanilla data>/data/minecraft`.
+    root: PathBuf,
+    read: Mutex<FxMap<String, Option<Arc<Template>>>>,
+}
+
+impl Templates {
+    fn get(&self, id: &str) -> Option<Arc<Template>> {
+        let short = id.strip_prefix("minecraft:").unwrap_or(id);
+        if let Some(hit) = self
+            .read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(short)
+        {
+            return hit.clone();
+        }
+        let loaded = std::fs::read(
+            self.root
+                .join(format!("structure/{}.nbt", file_name(short))),
+        )
+        .ok()
+        .and_then(|bytes| binary::read_compressed(&bytes, binary::Compression::Gzip).ok())
+        .and_then(|(_, root)| parse_template(&root))
+        .map(Arc::new);
+        self.read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(short.to_owned(), loaded.clone());
+        loaded
+    }
+}
+
+/// The template of a pool element, read on first use: a pool has many and a structure that turns
+/// out not to start only looks at one.
+struct LazyTemplate {
+    templates: Arc<Templates>,
+    location: String,
+    read: std::sync::OnceLock<Arc<Template>>,
+}
+
+impl std::ops::Deref for LazyTemplate {
+    type Target = Template;
+
+    fn deref(&self) -> &Template {
+        self.read.get_or_init(|| {
+            // `StructureTemplateManager.getOrCreate`: a missing file (the data has one, in
+            // `ancient_city/walls/no_corners`) is an empty template of size zero.
+            self.templates.get(&self.location).unwrap_or_else(|| {
+                Arc::new(Template {
+                    size: [0, 0, 0],
+                    jigsaws: Vec::new(),
+                })
+            })
+        })
+    }
+}
+
 enum Element {
     Empty,
     Single {
-        template: Arc<Template>,
+        template: LazyTemplate,
         rigid: bool,
         /// The element's `location` and `processors` (a list name or an inline list).
         location: String,
@@ -530,7 +589,7 @@ pub(super) struct Start {
 /// Lazy loader and cache of the pool, template and structure data.
 pub(super) struct Library {
     root: PathBuf,
-    templates: Mutex<FxMap<String, Option<Arc<Template>>>>,
+    templates: Arc<Templates>,
     pools: Mutex<FxMap<String, Option<Arc<Pool>>>>,
     defs: Mutex<FxMap<String, Option<Arc<Def>>>>,
     /// Structure id to `(index in its generation step, step ordinal)`, read on first use.
@@ -539,9 +598,13 @@ pub(super) struct Library {
 
 impl Library {
     pub(super) fn new(vanilla_data: &Path) -> Self {
+        let root = vanilla_data.join("data/minecraft");
         Self {
-            root: vanilla_data.join("data/minecraft"),
-            templates: Mutex::new(FxMap::default()),
+            templates: Arc::new(Templates {
+                root: root.clone(),
+                read: Mutex::new(FxMap::default()),
+            }),
+            root,
             pools: Mutex::new(FxMap::default()),
             defs: Mutex::new(FxMap::default()),
             decoration: std::sync::OnceLock::new(),
@@ -668,16 +731,12 @@ impl Library {
             }),
             "single_pool_element" | "legacy_single_pool_element" => {
                 let location = json.get("location")?.as_str()?;
-                // `StructureTemplateManager.getOrCreate`: a missing file (the data has one, in
-                // `ancient_city/walls/no_corners`) is an empty template of size zero.
-                let template = self.template(location).unwrap_or_else(|| {
-                    Arc::new(Template {
-                        size: [0, 0, 0],
-                        jigsaws: Vec::new(),
-                    })
-                });
                 Some(Element::Single {
-                    template,
+                    template: LazyTemplate {
+                        templates: Arc::clone(&self.templates),
+                        location: location.to_owned(),
+                        read: std::sync::OnceLock::new(),
+                    },
                     rigid,
                     location: location.to_owned(),
                     processors: json.get("processors").cloned().unwrap_or(Value::Null),
@@ -688,35 +747,9 @@ impl Library {
         }
     }
 
-    fn template(&self, id: &str) -> Option<Arc<Template>> {
-        let short = id.strip_prefix("minecraft:").unwrap_or(id);
-        if let Some(hit) = self
-            .templates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(short)
-        {
-            return hit.clone();
-        }
-        let short = short.to_owned();
-        let loaded = std::fs::read(
-            self.root
-                .join(format!("structure/{}.nbt", file_name(&short))),
-        )
-        .ok()
-        .and_then(|bytes| binary::read_compressed(&bytes, binary::Compression::Gzip).ok())
-        .and_then(|(_, root)| parse_template(&root))
-        .map(Arc::new);
-        self.templates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(short, loaded.clone());
-        loaded
-    }
-
     /// The size of a structure template, or `None` when the file is missing.
     pub(super) fn template_size(&self, id: &str) -> Option<[i32; 3]> {
-        self.template(id).map(|t| t.size)
+        self.templates.get(id).map(|t| t.size)
     }
 
     /// The parsed `worldgen/structure/<id>.json` of a structure.
@@ -743,6 +776,31 @@ impl Library {
         cz: i32,
         terrain: &dyn Terrain,
     ) -> Option<Start> {
+        self.start(structure, seed, (cx, cz), terrain, true)
+    }
+
+    /// The position of [`Self::assemble`] without laying out the pieces.
+    pub(super) fn start_position(
+        &self,
+        structure: &str,
+        seed: u64,
+        cx: i32,
+        cz: i32,
+        terrain: &dyn Terrain,
+    ) -> Option<[i32; 3]> {
+        self.start(structure, seed, (cx, cz), terrain, false)
+            .map(|start| start.position)
+    }
+
+    /// The structure with all its pieces, or only with the one in its middle.
+    fn start(
+        &self,
+        structure: &str,
+        seed: u64,
+        (cx, cz): (i32, i32),
+        terrain: &dyn Terrain,
+        whole: bool,
+    ) -> Option<Start> {
         let def = self.def(structure)?;
         // `GenerationContext.random`: `setLargeFeatureSeed`.
         let mut random = Legacy::large_feature_seed(seed as i64, cx, cz);
@@ -757,7 +815,7 @@ impl Library {
             }
         };
         let position = [cx * 16, height, cz * 16];
-        self.add_pieces(&def, seed, position, &mut random, terrain)
+        self.add_pieces(&def, seed, position, &mut random, terrain, whole)
     }
 
     /// `JigsawPlacement.addPieces`.
@@ -768,6 +826,7 @@ impl Library {
         position: [i32; 3],
         random: &mut Legacy,
         terrain: &dyn Terrain,
+        whole: bool,
     ) -> Option<Start> {
         let aliases = alias_lookup(&def.aliases, position, seed);
         let lookup = |pool: &str| -> String {
@@ -838,7 +897,7 @@ impl Library {
             bounds: center_bounds,
             junctions: Vec::new(),
         }];
-        if def.max_depth > 0 {
+        if whole && def.max_depth > 0 {
             let outer = [
                 center_x - def.max_horizontal,
                 (center_y - def.max_vertical).max(terrain.min_y() + def.padding_bottom),
@@ -1440,6 +1499,8 @@ mod tests {
             let start = lib
                 .assemble(structure, 777, cx, cz, &Flat(-60))
                 .unwrap_or_else(|| panic!("{structure} {cx} {cz} starts"));
+            let position = lib.start_position(structure, 777, cx, cz, &Flat(-60));
+            assert_eq!(position, Some(start.position), "{structure} {cx} {cz}");
             let mut folded: u64 = 0;
             for piece in &start.pieces {
                 for value in piece.bounds {
