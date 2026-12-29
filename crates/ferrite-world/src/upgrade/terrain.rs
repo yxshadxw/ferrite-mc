@@ -265,7 +265,7 @@ pub(super) fn upgrade(
         return Err(io::Error::other("invalid sections"));
     }
     if let Some(Tag::List(List::Compound(sections))) = c.get_mut("sections") {
-        for section in sections {
+        for section in sections.iter_mut() {
             if v < 3463 {
                 section.shift_remove("SkyLight");
                 section.shift_remove("BlockLight");
@@ -305,6 +305,10 @@ pub(super) fn upgrade(
                 }
                 _ => return Err(io::Error::other("invalid block palette")),
             }
+        }
+        if v < 2860 && !overworld {
+            // Light-only sentinels at -1 and 16 carry no cells after invalidation.
+            sections.retain(|s| !(s.len() == 1 && matches!(s.get("Y"), Some(Tag::Byte(-1 | 16)))));
         }
     }
     if v < DATA_VERSION
@@ -434,6 +438,21 @@ mod tests {
             };
             assert_eq!(bits[0] as u64, 0x0001000100010001_u64 << x);
         }
+    }
+    #[test]
+    fn light_sentinels_do_not_become_empty_terrain() {
+        let Tag::Compound(mut c) = ferrite_nbt::snbt::parse(
+            "{Level:{Status:full,Sections:[{Y:-1b,SkyLight:[B;1b]},{Y:16b,extra:1}]}}",
+        )
+        .unwrap() else {
+            panic!()
+        };
+        upgrade(&mut c, 2730, false, &mut Issues::default()).unwrap();
+        let Tag::List(List::Compound(s)) = &c["sections"] else {
+            panic!()
+        };
+        assert_eq!(s.len(), 17);
+        assert!(s[0].contains_key("extra"));
     }
     #[test]
     fn retired_beds_do_not_discard_mod_data() {

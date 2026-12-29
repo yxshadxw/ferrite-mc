@@ -40,6 +40,34 @@ fn uuid(c: &mut Compound) {
         c.insert("Dimension".into(), minecraft(name).into());
     }
 }
+fn spawner(c: &mut Compound) {
+    if !matches!(
+        text(c, "id"),
+        "minecraft:mob_spawner" | "minecraft:spawner_minecart"
+    ) {
+        return;
+    }
+    let wrap = |entity: Tag| {
+        let mut data = Compound::new();
+        data.insert("entity".into(), entity);
+        Tag::Compound(data)
+    };
+    if let Some(tag @ Tag::Compound(_)) = c.get_mut("SpawnData")
+        && matches!(&*tag,Tag::Compound(data) if data.contains_key("id") && !data.contains_key("entity"))
+    {
+        *tag = wrap(tag.clone());
+    }
+    if let Some(Tag::List(List::Compound(potentials))) = c.get_mut("SpawnPotentials") {
+        for entry in potentials {
+            if !entry.contains_key("data")
+                && let Some(entity) = entry.shift_remove("Entity")
+            {
+                entry.insert("data".into(), wrap(entity));
+            }
+            rename(entry, "Weight", "weight");
+        }
+    }
+}
 fn sign(c: &mut Compound) {
     if !text(c, "id").ends_with("sign") || !c.contains_key("Text1") {
         return;
@@ -270,6 +298,7 @@ fn current(c: &mut Compound) {
 type Fix = fn(&mut Compound);
 const STEPS: &[(i32, Fix)] = &[
     (2566, uuid),
+    (2860, spawner),
     (3463, sign),
     (3578, contents::effects),
     (3837, stack),
@@ -393,6 +422,13 @@ mod tests {
         let expected = c.clone();
         current(&mut c);
         assert_eq!(c, expected);
+    }
+    #[test]
+    fn spawner_wraps_entities_and_preserves_weights() {
+        let Tag::Compound(mut c)=ferrite_nbt::snbt::parse(r#"{id:"minecraft:mob_spawner",SpawnData:{id:"minecraft:blaze"},SpawnPotentials:[{Entity:{id:"minecraft:blaze"},Weight:3}]}"#).unwrap() else{panic!()};
+        spawner(&mut c);
+        spawner(&mut c);
+        assert_eq!(Tag::Compound(c),ferrite_nbt::snbt::parse(r#"{id:"minecraft:mob_spawner",SpawnData:{entity:{id:"minecraft:blaze"}},SpawnPotentials:[{data:{entity:{id:"minecraft:blaze"}},weight:3}]}"#).unwrap());
     }
     #[test]
     fn uuid_halves() {
