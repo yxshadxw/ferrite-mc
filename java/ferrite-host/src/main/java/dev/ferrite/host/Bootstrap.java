@@ -326,6 +326,16 @@ public final class Bootstrap {
         return HostBridge.chunkStatesFast(world, x, z, load);
     }
 
+    /** Runs a task a plugin gave a region: on the thread of the region if it is {@code owned}. */
+    public static void runRegionTask(long task, boolean owned) {
+        HostRuntime.withApi(api -> api.runRegionTask(task, owned));
+    }
+
+    /** Runs what other threads wait for on the thread of the plugins. */
+    public static void runWaiting() {
+        HostRuntime.withApi(HostApi::runWaiting);
+    }
+
     /** Calls any operation of the server; the answer says whether it worked. */
     public static String hostCall(String op, String requestJson) {
         return guarded(() -> HostBridge.call(op, requestJson));

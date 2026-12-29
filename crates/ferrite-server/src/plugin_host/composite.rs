@@ -456,6 +456,12 @@ impl ServerHooks for CompositeHooks {
         Ok(())
     }
 
+    fn region_task_without_region(&self, task: RegionTask) {
+        for layer in &self.layers {
+            layer.region_task_without_region(task.clone());
+        }
+    }
+
     fn take_entity_tasks(&self) -> Vec<EntityTask> {
         self.layers
             .iter()

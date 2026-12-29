@@ -52,12 +52,24 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
      */
     private final SimplePluginManager shared;
     private final Map<String, JavaPlugin> plugins = new LinkedHashMap<>();
+    /** The plugins that say {@code folia-supported}. */
+    private final Set<Plugin> regional = java.util.Collections.newSetFromMap(
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>()));
 
     public FerritePluginManager(FerriteRuntime runtime) {
         this.runtime = runtime;
         this.shared = new SimplePluginManager(runtime.server(),
                 (SimpleCommandMap) runtime.commandDispatcher().commandMap());
         this.shared.paperPluginManager = this;
+    }
+
+    /** Notes that a plugin may run on the threads of regions, at the same time as itself. */
+    public void supportsRegions(Plugin plugin) {
+        regional.add(plugin);
+    }
+
+    public boolean isRegional(Plugin plugin) {
+        return regional.contains(plugin);
     }
 
     /** The object plugins get from the server. */
@@ -184,7 +196,7 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     }
 
     /** Tells the server which events have a listener, so that it sends no others. */
-    public void syncEventMaskToHost() {
+    public synchronized void syncEventMaskToHost() {
         try {
             dev.ferrite.host.Bootstrap.eventMaskSync(FerriteEvents.wanted().toLongArray());
         } catch (UnsatisfiedLinkError ignored) {
@@ -203,7 +215,36 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
         } else {
             runtime.requirePrimaryThread("Event " + event.getEventName());
         }
-        for (RegisteredListener listener : event.getHandlers().getRegisteredListeners()) {
+        RegisteredListener[] listeners = event.getHandlers().getRegisteredListeners();
+        if (!runtime.inRegion()) {
+            callListeners(event, listeners, 0, listeners.length);
+            return;
+        }
+        // Plugins that know nothing of regions count on their one thread.
+        int from = 0;
+        while (from < listeners.length) {
+            boolean here = isRegional(listeners[from].getPlugin());
+            int to = from + 1;
+            while (to < listeners.length && isRegional(listeners[to].getPlugin()) == here) {
+                to++;
+            }
+            if (here) {
+                callListeners(event, listeners, from, to);
+            } else {
+                int first = from;
+                int end = to;
+                runtime.callOnPluginThread(() -> {
+                    callListeners(event, listeners, first, end);
+                    return null;
+                });
+            }
+            from = to;
+        }
+    }
+
+    private void callListeners(Event event, RegisteredListener[] listeners, int from, int to) {
+        for (int at = from; at < to; at++) {
+            RegisteredListener listener = listeners[at];
             try {
                 listener.callEvent(event);
             } catch (Throwable throwable) {
@@ -279,6 +320,13 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     @Override
     public void enablePlugin(Plugin plugin) {
         Objects.requireNonNull(plugin, "plugin");
+        if (runtime.inRegion()) {
+            runtime.callOnPluginThread(() -> {
+                enablePlugin(plugin);
+                return null;
+            });
+            return;
+        }
         if (!(plugin instanceof JavaPlugin javaPlugin)) {
             throw new IllegalArgumentException("Ferrite plugins must extend JavaPlugin, got "
                     + plugin.getClass().getName());
@@ -300,6 +348,13 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     public void disablePlugin(Plugin plugin) {
         Objects.requireNonNull(plugin, "plugin");
         if (!(plugin instanceof JavaPlugin javaPlugin) || !javaPlugin.isEnabled()) {
+            return;
+        }
+        if (runtime.inRegion()) {
+            runtime.callOnPluginThread(() -> {
+                disablePlugin(plugin);
+                return null;
+            });
             return;
         }
         try {

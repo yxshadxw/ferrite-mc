@@ -1525,6 +1525,8 @@ pub trait ServerHooks: Send + Sync {
     fn run_region_task(&self, _task: RegionTask) -> Result<(), Error> {
         Ok(())
     }
+    /// A region-scheduler task whose chunk no region owns; must not wait for the task.
+    fn region_task_without_region(&self, _task: RegionTask) {}
     /// Entity-scheduler tasks that became due this tick; the server routes them to the region
     /// that owns the entity.
     fn take_entity_tasks(&self) -> Vec<EntityTask> {

@@ -1436,6 +1436,21 @@ impl<D: RegionData, G: Send + 'static> Clone for Handle<D, G> {
     }
 }
 impl<D: RegionData, G: Send + 'static> Handle<D, G> {
+    /// The region that owns `chunk` now.
+    pub fn owner(&self, chunk: ChunkPos) -> Option<RegionId> {
+        self.shared.state.lock().topology.owner(chunk)
+    }
+    /// Whether `region` owns every chunk from `from` to `to`, both included.
+    pub fn owns(&self, region: RegionId, from: ChunkPos, to: ChunkPos) -> bool {
+        let s = self.shared.state.lock();
+        let (from, to) = (s.topology.section_of(from), s.topology.section_of(to));
+        (from.0..=to.0).all(|x| {
+            (from.1..=to.1).all(|z| {
+                let section = s.topology.sections.get(&SectionPos(x, z));
+                section.is_some_and(|(_, owner)| *owner == region)
+            })
+        })
+    }
     /// Runs `task` on the region that owns `chunk` as soon as that region is not ticking.
     /// `false` when no region owns the chunk or the scheduler is stopping.
     pub fn run_soon(&self, chunk: ChunkPos, task: impl FnOnce(&mut D) + Send + 'static) -> bool {

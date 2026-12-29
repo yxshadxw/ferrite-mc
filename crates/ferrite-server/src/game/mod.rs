@@ -23,6 +23,7 @@ mod plugin_entities;
 pub mod plugin_events;
 pub(crate) mod plugin_menus;
 pub(crate) mod plugin_recipes;
+pub(crate) mod plugin_regions;
 mod plugin_sessions;
 pub mod plugin_types;
 pub mod plugin_world;
@@ -5139,30 +5140,7 @@ async fn run(
                          if let Err(error) = plugins.tick() {
                              tracing::warn!(%error, "plugin tick failed");
                          }
-                         // Paper's / Folia's region scheduler: run each due task on the thread owning its chunk.
-                         for task in plugins.take_region_tasks() {
-                             let target = if task.world == crate::game::plugin_types::default_world_id().to_string() {
-                                 WorldId::Vanilla(Dimension::Overworld)
-                             } else if let Some(dimension) = Dimension::from_key(&task.world) {
-                                 WorldId::Vanilla(dimension)
-                             } else if let Ok(uuid) = Uuid::parse_str(&task.world) {
-                                 WorldId::Runtime(uuid)
-                             } else {
-                                 tracing::debug!(world = %task.world, "plugin region task for an unknown world");
-                                 continue;
-                             };
-                             if !worlds.schedulers.contains_key(&target) {
-                                 tracing::debug!(world = %task.world, "plugin region task for an unloaded world");
-                                 continue;
-                             }
-                             let chunk = ChunkPos(task.chunk_x, task.chunk_z);
-                             let plugins = Arc::clone(plugins);
-                             worlds.schedule_at_world_chunk(target, chunk, move |_| {
-                                 if let Err(error) = plugins.run_region_task(task) {
-                                     tracing::warn!(%error, "plugin region task failed");
-                                 }
-                             });
-                         }
+                         plugin_regions::run_due(&worlds, plugins);
                          // Paper's entity scheduler: the only entities plugins hold are players, whose
                          // mailbox is drained by whichever region owns them, hand-offs included.
                          for task in plugins.take_entity_tasks() {
