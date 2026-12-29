@@ -24,6 +24,33 @@ def digest(world):
     return h.hexdigest()
 
 
+def terrain_slots(world):
+    """Read only Anvil location tables, retaining the dimension in every key."""
+    slots = set()
+    for region in world.rglob("r.*.*.mca"):
+        if region.parent.name != "region":
+            continue
+        root = region.parent.parent.relative_to(world).as_posix()
+        dimension = {".": "minecraft/overworld", "DIM-1": "minecraft/the_nether",
+                     "DIM1": "minecraft/the_end"}.get(root, root.removeprefix("dimensions/"))
+        _, x, z, _ = region.name.split(".")
+        with region.open("rb") as f:
+            header = f.read(4096)
+        for i in range(1024):
+            if int.from_bytes(header[4*i:4*i+3], "big"):
+                slots.add((dimension, 32*int(x) + i % 32, 32*int(z) + i // 32))
+    return slots
+
+
+def coverage(source, reference, converted):
+    original, oracle, output = map(terrain_slots, (source, reference, converted))
+    return {"source": len(original), "reference": len(oracle), "converted": len(output),
+            "missing_source_slots": sorted(original - output),
+            "only_generated_by_oracle": sorted(oracle - original - output),
+            "missing_from_oracle": sorted(original - oracle),
+            "added_by_converter": sorted(output - original)}
+
+
 def server(args, folder, jar, commands, *, force=False):
     folder.mkdir(exist_ok=True)
     shutil.copyfile(args.eula, folder / "eula.txt")
@@ -109,13 +136,20 @@ def compare(args, root, jar):
     if digest(source) != before:
         raise RuntimeError("source changed")
     report = json.loads(subprocess.check_output([args.compare, reference / "world", world]))
+    report["coverage"] = coverage(source, reference / "world", world)
+    if args.repeat:
+        repeat = root / "repeat"
+        shutil.copytree(source, repeat / "world")
+        server(args, repeat, args.target, queries, force=True)
+        report["repeat"] = json.loads(subprocess.check_output(
+            [args.compare, reference / "world", repeat / "world"]))
     subprocess.run([args.check, world], check=True)
     report["source_sha256"] = before
     report["issues"] = [json.loads(line) for line in
                         (world / "ferrite-upgrade.jsonl").read_text().splitlines()[1:]]
     other = root / "ferrite"
     shutil.copytree(world, other / "world")
-    report["checks"] = {}
+    report["checks"] = {"source chunks preserved": not report["coverage"]["missing_source_slots"]}
     for engine, log in (("Ferrite", ferrite(args, other, queries)),
                         ("Java", server(args, converted, args.target, queries))):
         for marker in ("minecraft:apple", "count: 3", "Armor Stand has", "Test has 5"):
@@ -128,6 +162,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--eula", required=True, type=Path)
     cli.add_argument("--target", default=Path("vanilla/26.3/server.jar"), type=Path)
+    cli.add_argument("--repeat", action="store_true", help="compare two independent force upgrades")
     cli.add_argument("--java", default="java")
     cli.add_argument("--ferrite", default=Path("target/debug/ferrite-server"), type=Path)
     cli.add_argument("--compare", default=Path("target/debug/examples/compare_upgrade"), type=Path)
