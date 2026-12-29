@@ -2074,6 +2074,14 @@ async fn write_raw_fast<W: wire::BatchWriter>(
     Ok(())
 }
 
+// A login burst can grow this per-connection buffer to hundreds of KiB.
+// Keep scratch for ordinary play, but release large batches after the write.
+fn release_large_batch(buf: &mut Vec<u8>) {
+    if buf.capacity() > 32 * 1024 {
+        *buf = Vec::new();
+    }
+}
+
 async fn flush_bodies_with_timer<W: wire::BatchWriter>(
     writer: &mut W,
     encoder: &Arc<FrameEncoder>,
@@ -2093,6 +2101,27 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
         out_cap += body.wire_len(enc_cfg);
     }
     stats::add_out(out_cap);
+    // A few raw packets (e.g. chunk batch delimiters) would otherwise
+    // force a copy of all the shared frames into per-connection scratch.
+    // Frame just those packets and let the existing writev path send them.
+    if !encrypted
+        && work_bytes < offload_bytes
+        && out_cap > 32 * 1024
+        && bodies.iter().any(|body| {
+            matches!(
+                body,
+                QueuedBody::SharedFramed(_)
+                    | QueuedBody::SharedFramedRange(..)
+                    | QueuedBody::Shared(_)
+            )
+        })
+    {
+        for body in bodies.iter_mut() {
+            if let QueuedBody::Raw(bytes) = body {
+                *body = QueuedBody::Framed(encoder.encode_to_vec(bytes));
+            }
+        }
+    }
     if work_bytes >= offload_bytes {
         let enc = Arc::clone(encoder);
         let mut cipher = writer.take_cipher();
@@ -2118,10 +2147,7 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
         *batch_buf = returned_buf;
         writer.restore_cipher(cipher);
         let res = write_raw_fast(writer, batch_buf, write_timeout, write_timer).await;
-        if batch_buf.capacity() > 512 * 1024 {
-            batch_buf.clear();
-            batch_buf.shrink_to(65_536);
-        }
+        release_large_batch(batch_buf);
         res
     } else if !encrypted
         && !bodies.is_empty()
@@ -2188,10 +2214,7 @@ async fn flush_bodies_with_timer<W: wire::BatchWriter>(
         } else {
             write_batch_with_timer(writer, batch_buf, write_timeout, write_timer).await
         };
-        if batch_buf.capacity() > 512 * 1024 {
-            batch_buf.clear();
-            batch_buf.shrink_to(65_536);
-        }
+        release_large_batch(batch_buf);
         res
     }
 }
@@ -4249,6 +4272,63 @@ mod outbound_fanout_tests {
         async fn write_batch(&mut self, batch: &mut [u8]) -> std::io::Result<()> {
             self.0.lock().unwrap().extend_from_slice(batch);
             Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn large_shared_batch_preserves_raw_delimiters_without_copying_the_chunk() {
+        let encoder = Arc::new(FrameEncoder::new_compressed(Some(256), 6, true));
+        let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut writer = RecordingWriter(Arc::clone(&wire));
+        let mut scratch = Vec::with_capacity(8192);
+        let chunk: Arc<[u8]> = vec![17; 100_000].into();
+        let mut expected = Vec::new();
+        encoder.encode(&[1], &mut expected);
+        expected.extend_from_slice(&chunk);
+        encoder.encode(&[2], &mut expected);
+        let mut bodies = vec![
+            QueuedBody::Raw(vec![1].into()),
+            QueuedBody::SharedFramed(chunk),
+            QueuedBody::Raw(vec![2].into()),
+        ];
+        flush_bodies_with(
+            &mut writer,
+            &encoder,
+            &mut bodies,
+            &mut scratch,
+            Duration::from_secs(5),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*wire.lock().unwrap(), expected);
+        assert_eq!(scratch.capacity(), 8192);
+    }
+
+    #[tokio::test]
+    async fn writer_releases_login_scratch_and_preserves_the_next_frame() {
+        let encoder = Arc::new(FrameEncoder::default());
+        for offload in [0, usize::MAX] {
+            let wire = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut writer = RecordingWriter(Arc::clone(&wire));
+            let mut scratch = Vec::new();
+            let mut expected = Vec::new();
+            for len in [256 * 1024, 16] {
+                let body = vec![42; len];
+                encoder.encode(&body, &mut expected);
+                flush_bodies_with(
+                    &mut writer,
+                    &encoder,
+                    &mut vec![QueuedBody::Raw(body.into())],
+                    &mut scratch,
+                    Duration::from_secs(5),
+                    offload,
+                )
+                .await
+                .unwrap();
+                assert_eq!(*wire.lock().unwrap(), expected);
+                assert_eq!(scratch.capacity() == 0, len > 32 * 1024);
+            }
         }
     }
 
