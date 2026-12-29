@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default, serde::Serialize)]
 pub(super) struct Semantic {
     compared: BTreeMap<String, u64>,
+    light_only_sections: u64,
     differences: BTreeMap<String, u64>,
     samples: BTreeMap<String, Vec<String>>,
 }
@@ -33,7 +34,11 @@ impl Semantic {
             for (y, s) in sections(a)? {
                 let loc = format!("{pos} section {y}");
                 let Some(t) = other.remove(&y) else {
-                    self.difference("missing section", &loc, 1);
+                    if light_only(s) {
+                        self.light_only_sections += 1;
+                    } else {
+                        self.difference("missing section", &loc, 1);
+                    }
                     continue;
                 };
                 for (field, count, width) in [("block_states", 4096, 16), ("biomes", 64, 4)] {
@@ -72,8 +77,12 @@ impl Semantic {
                     }
                 }
             }
-            for y in other.keys() {
-                self.difference("extra section", &format!("{pos} section {y}"), 1);
+            for (y, s) in other {
+                if light_only(s) {
+                    self.light_only_sections += 1;
+                } else {
+                    self.difference("extra section", &format!("{pos} section {y}"), 1);
+                }
             }
             self.records("block_entities", pos, a, b)?;
             self.records("entities", pos, a, b)?;
@@ -144,8 +153,16 @@ fn entries(v: Option<&Tag>) -> &[Compound] {
         _ => &[],
     }
 }
+fn light_only(s: &Compound) -> bool {
+    s.keys()
+        .all(|k| matches!(k.as_str(), "Y" | "SkyLight" | "BlockLight"))
+        && (s.contains_key("SkyLight") || s.contains_key("BlockLight"))
+}
 fn normalized(c: &Compound) -> Compound {
     let mut c = c.clone();
+    if matches!(c.get("components"),Some(Tag::Compound(extra)) if extra.is_empty()) {
+        c.shift_remove("components");
+    }
     // Attribute holders are a map by registry id. Never collapse duplicates.
     if let Some(Tag::List(List::Compound(attrs))) = c.get_mut("attributes") {
         attrs.sort_by_key(|a| match a.get("id") {
@@ -203,6 +220,24 @@ fn state(tag: &Tag, block: bool) -> State {
     let id = match tag {
         Tag::String(v) if !block => return State::Biome(v.clone()),
         Tag::String(v) => v,
+        // A forced upgrade can leave a few original post-1.18 palettes.
+        Tag::Compound(c)
+            if block
+                && c.contains_key("Name")
+                && c.keys()
+                    .all(|k| matches!(k.as_str(), "Name" | "Properties")) =>
+        {
+            let converted = c
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        (if k == "Name" { "id" } else { "properties" }).into(),
+                        v.clone(),
+                    )
+                })
+                .collect();
+            return state(&Tag::Compound(converted), block);
+        }
         // Java encodes strings inside mixed compound lists under the empty key.
         Tag::Compound(c) if c.len() == 1 && matches!(c.get(""), Some(Tag::String(_))) => {
             let Tag::String(v) = &c[""] else {
@@ -310,6 +345,25 @@ mod tests {
         let changed = record("1", r#"["minecraft:stone","minecraft:dirt"]"#, 16);
         s.chunk("region", "test", &l, &changed).unwrap();
         assert_eq!(s.differences["block_states"], 2);
+    }
+    #[test]
+    fn light_outside_build_height_has_no_cells() {
+        let Tag::Compound(mut c) = ferrite_nbt::snbt::parse("{Y:-5b,SkyLight:[B;0b]}").unwrap()
+        else {
+            panic!()
+        };
+        assert!(light_only(&c));
+        c.insert("biomes".into(), Compound::new().into());
+        assert!(!light_only(&c));
+        let old =
+            ferrite_nbt::snbt::parse(r#"{Name:"minecraft:oak_log",Properties:{axis:x}}"#).unwrap();
+        let now =
+            ferrite_nbt::snbt::parse(r#"{id:"minecraft:oak_log",properties:{axis:x}}"#).unwrap();
+        assert_eq!(state(&old, true), state(&now, true));
+        assert_ne!(
+            state(&old, true),
+            state(&Tag::from("minecraft:oak_log"), true)
+        );
     }
     #[test]
     fn mixed_palette_strings_require_an_exact_wrapper() {

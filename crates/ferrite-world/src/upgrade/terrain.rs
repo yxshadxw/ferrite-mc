@@ -307,6 +307,31 @@ pub(super) fn upgrade(
             }
         }
     }
+    if v < DATA_VERSION
+        && let Some(Tag::List(List::Compound(entries))) = c.get_mut("block_entities")
+    {
+        entries.retain(|e| {
+            if text(e, "id") != "minecraft:bed" {
+                return true;
+            }
+            // Beds no longer have a block entity. Preserve unknown extension data.
+            let empty = e
+                .keys()
+                .all(|k| matches!(k.as_str(), "id" | "x" | "y" | "z" | "keepPacked"));
+            issues.add(
+                if empty {
+                    "retired bed record"
+                } else {
+                    "custom bed record retained"
+                },
+                "minecraft:bed",
+            );
+            !empty
+        });
+        if entries.is_empty() {
+            c.insert("block_entities".into(), Tag::List(List::End));
+        }
+    }
     if v < 3463 {
         c.shift_remove("isLightOn");
     }
@@ -409,6 +434,16 @@ mod tests {
             };
             assert_eq!(bits[0] as u64, 0x0001000100010001_u64 << x);
         }
+    }
+    #[test]
+    fn retired_beds_do_not_discard_mod_data() {
+        let Tag::Compound(mut c)=ferrite_nbt::snbt::parse(r#"{sections:[],block_entities:[{id:"minecraft:bed",x:0},{id:"minecraft:bed",x:1,mod:1}]}"#).unwrap() else {panic!()};
+        upgrade(&mut c, 2860, true, &mut Issues::default()).unwrap();
+        let Tag::List(List::Compound(records)) = &c["block_entities"] else {
+            panic!()
+        };
+        assert_eq!(records.len(), 1);
+        assert!(records[0].contains_key("mod"));
     }
     #[test]
     fn only_active_heightmaps_shift_with_min_y() {
