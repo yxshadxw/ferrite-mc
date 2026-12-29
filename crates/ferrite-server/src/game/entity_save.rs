@@ -1657,7 +1657,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         {
             super::equine_chest::from_nbt(data.uuid, items);
         }
-        mob.armor_points = float(c, "ArmorPoints").unwrap_or(0.0);
+        mob.armor_points = float(c, "ArmorPoints").unwrap_or(mob.kind.base_armor());
         mob.speed = float(c, "HorseSpeed").unwrap_or(0.0);
         mob.jump = float(c, "HorseJump").unwrap_or(0.0);
         mob.armor = int(c, "Armor").unwrap_or(0).clamp(0, i32::from(u16::MAX)) as u16;
@@ -2037,6 +2037,22 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         let fw = ferrite_entity::firework::new_firework(pos, 1, 0, None, &mut rng);
         data.metadata = fw.data.metadata;
         data.firework = fw.data.firework;
+        let stack = match c.get("FireworksItem") {
+            Some(Tag::Compound(item)) => ferrite_item::ItemStack::from_nbt(item).ok(),
+            _ => None,
+        };
+        if let Some(stack) = stack {
+            if let Some(rocket) = &mut data.firework {
+                (rocket.flight, rocket.explosions) = super::region::firework_facts(&stack);
+            }
+            ferrite_entity::firework::carry(&mut data, &stack);
+        }
+        data.metadata.set(
+            ferrite_entity::metadata::firework::SHOT_AT_ANGLE,
+            MetaValue::Boolean(
+                matches!(c.get("ShotAtAngle"), Some(Tag::Byte(angled)) if *angled != 0),
+            ),
+        );
     }
     if props.key == "minecraft:eye_of_ender" && data.eye.is_none() {
         let mut rng = ferrite_entity::Rng::new(data.uuid.as_u128() as u64);

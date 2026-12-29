@@ -6,6 +6,7 @@
 //! arrow against the region's blocks and entities and reports player hits, which the region
 //! applies because players are not in the entity store.
 
+use crate::game_event::{self, Event, Source, post, post_block, post_from};
 use crate::guard::{Meets, Question};
 use crate::id::EntityKey;
 use crate::metadata::thrown;
@@ -607,6 +608,15 @@ pub fn set_trident_item(record: &mut EntityRecord, stack: &ferrite_item::ItemSta
 }
 
 /// `ThrownTrident.onHitEntity`: it bounces off what it hit and hurts nobody else.
+/// `Projectile.tick`: the first tick of a projectile is heard as its shot.
+pub fn post_shot(store: &EntityStore, key: EntityKey, owner: Option<Uuid>) {
+    if game_event::heard()
+        && let Some(at) = store.pos(key)
+    {
+        post(Event::ProjectileShoot, at, owner.map(Source::new), None);
+    }
+}
+
 fn bounce_trident(store: &mut EntityStore, key: EntityKey, vel: Vec3, mut arrow: ArrowState) {
     // `ProjectileDeflection.REVERSE` turns it round at half the speed.
     let mut back = Vec3::new(
@@ -720,6 +730,10 @@ pub fn tick_thrown(
             .is_some_and(|flags| flags.has(Flags::REMOVED))
         {
             continue;
+        }
+        let shot = state.age == 0;
+        if shot && kind == Kind::ShulkerBullet {
+            post_shot(store, key, state.owner);
         }
         state.age += 1;
         let lifetime = match kind {
@@ -837,6 +851,10 @@ pub fn tick_thrown(
         let from = store.pos(key).unwrap_or_default();
         physics::move_entity(store, key, vel, blocks);
         let pos = store.pos(key).unwrap_or_default();
+        if shot && kind != Kind::ShulkerBullet {
+            // `ThrowableProjectile.tick` moves it before `Projectile.tick` tells of the shot.
+            post_shot(store, key, state.owner);
+        }
         let block = store.bbox(key).map(|bbox| collision_block(pos, vel, bbox));
         let cell = [
             pos.x.floor() as i32,
@@ -850,6 +868,15 @@ pub fn tick_thrown(
             let egg_variant = (kind == Kind::Egg)
                 .then(|| store.data(key).and_then(thrown_egg_variant))
                 .flatten();
+            let source = store.data(key).map(Source::of);
+            match hit {
+                HitTarget::Block { .. } => {
+                    let at = block.unwrap_or(cell);
+                    let state = blocks.block_state(at[0], at[1], at[2]);
+                    post_block(Event::ProjectileLand, at, source, state);
+                }
+                _ => post(Event::ProjectileLand, pos, source, None),
+            }
             landings.push(Landing {
                 egg_variant,
                 kind,
@@ -1147,7 +1174,11 @@ fn collision_block(pos: Vec3, vel: Vec3, bbox: AABB) -> [i32; 3] {
 }
 
 /// Where the segment `from..to` first meets a block (`Level.clip` with the collision shapes).
-fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<BlockOnPath> {
+pub(crate) fn block_on_path(
+    blocks: &impl BlockGetter,
+    from: Vec3,
+    to: Vec3,
+) -> Option<BlockOnPath> {
     let path = to - from;
     let hit = ferrite_math::raycast_shapes(from, path, path.length(), |at| {
         physics::shape(blocks.block_state(at.x, at.y, at.z))
@@ -1162,10 +1193,10 @@ fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<Bloc
     })
 }
 
-struct BlockOnPath {
-    block: [i32; 3],
+pub(crate) struct BlockOnPath {
+    pub(crate) block: [i32; 3],
     face: ferrite_math::Direction,
-    at: Vec3,
+    pub(crate) at: Vec3,
 }
 
 /// What an arrow met on its path.
@@ -1180,13 +1211,13 @@ enum Struck {
 const ARMOR_STAND_FLAGS: u8 = 15;
 const ARMOR_STAND_MARKER: i8 = 16;
 
-fn is_vehicle(data: &EntityData) -> bool {
+pub fn is_vehicle(data: &EntityData) -> bool {
     crate::vehicle::is_vehicle_name(ferrite_data::entity_props::get(data.kind).key)
 }
 
 /// `Entity.canBeHitByProjectile` for what is neither a mob nor a player: vehicles, everything
 /// that hangs on a block and armor stands without the marker flag.
-fn stops_projectiles(store: &EntityStore, key: EntityKey) -> bool {
+pub(crate) fn stops_projectiles(store: &EntityStore, key: EntityKey) -> bool {
     if store
         .flags(key)
         .is_none_or(|flags| flags.has(Flags::REMOVED))
@@ -1319,7 +1350,8 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 if let Some(data) = store.data_mut(key) {
                     data.arrow = Some(ArrowState {
                         stuck: false,
-                        age: 0,
+                        // It was shot already.
+                        age: 1,
                         in_ground: 0,
                         ..arrow
                     });
@@ -1360,6 +1392,10 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 }
             }
             continue;
+        }
+        let shot = arrow.age == 0;
+        if shot && kind == Kind::LlamaSpit {
+            post_shot(store, key, arrow.owner);
         }
         arrow.age += 1;
         if arrow.age > LIFETIME && (arrow.trident.loyalty == 0 || arrow.pickup != Pickup::Allowed) {
@@ -1465,6 +1501,19 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 || allows(Meets::Block(wall.block, Some(wall.face)))
         });
         let end = wall.as_ref().map_or(to, |wall| wall.at);
+        if shot && kind != Kind::LlamaSpit {
+            // `AbstractArrow.tick` tells of the shot once the arrow has moved.
+            let at = match &struck {
+                Some((distance, _)) => from + vel.normalize() * *distance,
+                None => end,
+            };
+            post(
+                Event::ProjectileShoot,
+                at,
+                arrow.owner.map(Source::new),
+                None,
+            );
+        }
         if let (None, Some(BlockOnPath { block, at, .. })) = (&struck, wall) {
             // `AbstractArrow.onHitBlock` backs out of the block a little.
             let pos = Vec3::new(
@@ -1478,6 +1527,12 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 remove(store, key);
                 continue;
             }
+            post_block(
+                Event::ProjectileLand,
+                block,
+                store.data(key).map(Source::of),
+                blocks.block_state(block[0], block[1], block[2]),
+            );
             block_hits.push(BlockImpact {
                 kind,
                 uuid: data_uuid,
@@ -1533,6 +1588,9 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         } else {
             Vec::new()
         };
+        if struck.is_some() {
+            post_from(Event::ProjectileLand, store, key, None);
+        }
         if let Some((_, Struck::Player(uuid))) = &struck {
             hits.push(PlayerHit {
                 kind,

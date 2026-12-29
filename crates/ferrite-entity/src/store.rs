@@ -57,6 +57,8 @@ impl Flags {
     pub const INVULNERABLE: u16 = 1 << 8;
     /// `Entity.isSilent`: it makes no sound.
     pub const SILENT: u16 = 1 << 9;
+    /// It has moved down since it last stood on something (`fallDistance` above zero).
+    pub const FALLING: u16 = 1 << 10;
 
     pub fn has(self, flag: u16) -> bool {
         self.0 & flag != 0
@@ -117,6 +119,7 @@ pub struct EntityData {
     pub firework: Option<crate::firework::FireworkState>,
     /// Eye of ender state, for `minecraft:eye_of_ender`.
     pub eye: Option<crate::eye::EyeState>,
+    pub bolt: Option<crate::lightning::Bolt>,
     /// Potion stack carried by a thrown splash or lingering potion so it crosses region
     /// transfers by value alongside the entity record.
     pub thrown_potion: Option<ferrite_item::ItemStack>,
@@ -210,6 +213,7 @@ impl EntityData {
             origin_owner: None,
             firework: None,
             eye: None,
+            bolt: None,
             thrown_potion: None,
             framed: None,
             custom_name: None,
@@ -255,6 +259,7 @@ impl EntityData {
             origin_owner: self.origin_owner,
             firework: self.firework.clone(),
             eye: self.eye.clone(),
+            bolt: self.bolt.clone(),
             thrown_potion: self.thrown_potion.clone(),
             framed: self.framed.clone(),
             custom_name: self.custom_name.clone(),

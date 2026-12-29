@@ -174,7 +174,7 @@ mod mineshaft_blocks;
 mod ocean_monument;
 #[path = "rust_ore_features.rs"]
 mod ore_features;
-pub(super) use ore_features::{cos_table, sin_table};
+pub(super) use ore_features::{cos_table, sculk_spread, sin_table};
 #[path = "rust_other_worlds.rs"]
 mod other_worlds;
 #[path = "rust_pieces.rs"]

@@ -2,6 +2,7 @@
 //! `inventoryMenu`/`containerMenu` and the container handlers of
 //! `ServerGamePacketListenerImpl`).
 
+use ferrite_entity::game_event::Event;
 use ferrite_inventory::{ClickInput, Clicker, Crafter, Menu, PlayerInventory, Sync};
 use ferrite_item::{HashedSlot, ItemStack};
 use ferrite_protocol::VarInt;
@@ -1674,6 +1675,12 @@ impl Player {
         let Some(&anchor) = positions.first() else {
             return;
         };
+        let event = if open {
+            Event::ContainerOpen
+        } else {
+            Event::ContainerClose
+        };
+        self.post_at(event, anchor, None);
         let chunk = (anchor[0].div_euclid(16), anchor[2].div_euclid(16));
         let block_id =
             block_name.and_then(|name| ferrite_data::registries::id("minecraft:block", name));

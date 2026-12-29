@@ -510,6 +510,8 @@ pub struct Survival {
     /// Where the client went since the last tick, when it sent more than one move: a late
     /// connection delivers a whole fall and its landing at once.
     pub fall_steps: Vec<FallStep>,
+    /// The last tick ended a fall.
+    pub landed: bool,
     /// The ground a landing of this tick hits.
     pub ground: FallGround,
     /// The distance and start height of the last landing, for `fall_from_height`.
@@ -525,7 +527,6 @@ pub struct Survival {
     /// The player is currently sliding down a honey block (`slide_down_block`).
     pub honey_slide: bool,
     /// Ticks before a sneaking player may complete `avoid_vibration` again.
-    pub avoid_vibration_cooldown: u16,
     /// The position used to measure movement, jumps and fall distance.
     pub last_pos: [f64; 3],
     pub was_ground: bool,
@@ -624,6 +625,7 @@ impl Default for Survival {
             fall_distance: 0.0,
             fall_reset: false,
             fall_steps: Vec::new(),
+            landed: false,
             ground: FallGround::default(),
             last_fall: None,
             last_fall_location: None,
@@ -631,7 +633,6 @@ impl Default for Survival {
             using_spyglass: false,
             riding_lava: 0.0,
             honey_slide: false,
-            avoid_vibration_cooldown: 0,
             last_pos: [0.0; 3],
             was_ground: true,
             sprinting: false,
@@ -908,6 +909,7 @@ impl Survival {
             }
             self.fall_distance = 0.0;
         }
+        self.landed = landing > 0.0;
         if landing > 0.0 && survival {
             let damage = self.ground.damage(landing);
             if damage > 0.0 {
@@ -917,6 +919,10 @@ impl Survival {
         self.last_pos = pos;
         self.was_ground = on_ground;
 
+        // `Player.setRemainingFireTicks`: the invulnerable never burn longer than a tick.
+        if !survival {
+            self.fire_ticks = self.fire_ticks.min(1);
+        }
         // `Player.tick`: fire ticks burn for 1 damage every second.
         if self.fire_ticks > 0 {
             if self.fire_ticks % 20 == 0 {

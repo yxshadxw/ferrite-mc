@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use ferrite_entity::effect::Effect;
+use ferrite_entity::{effect::Effect, game_event::Event};
 use ferrite_protocol::VarInt;
 use ferrite_protocol::packets::play::{
     AttributeModifier, AttributeSnapshot, DamageEvent, HurtAnimation, MetaEntry, MetaValue,
@@ -163,6 +163,10 @@ pub struct Look {
     /// Ticks for which nothing hurts the player, because the client has not said yet that it
     /// shows the world (`ServerGamePacketListenerImpl.clientLoadedTimeoutTimer`).
     pub(in super::super) loading: u8,
+    /// Ticks for which the shield has been up.
+    pub(in super::super) raised: u8,
+    /// The world's difficulty, once a region has ticked the player.
+    pub(in super::super) difficulty: Option<i32>,
     /// `/attribute` values of this player, as of the revision in the attribute key.
     commanded: BTreeMap<String, Stored>,
     commanded_rev: Option<u64>,
@@ -188,6 +192,7 @@ pub struct Look {
     /// Arrows sticking in the body, and the ticks until one falls out.
     pub(super) arrows: i32,
     pub(super) arrow_ticks: i32,
+    pub(super) pace: super::events::Pace,
     /// Where the damage dealt next comes from; [`Player::hurt`] takes it.
     pub(super) hit: Option<Hit>,
     /// What hurt the player last, while there are plugins.
@@ -563,6 +568,10 @@ impl Player {
             }
             slots.push((index as u8, new.clone()));
             let same_item = new.item == old.item && new.components == old.components;
+            if !first && !same_item && index >= 2 {
+                let worn = Equippable::of(new).is_some();
+                self.post(if worn { Event::Equip } else { Event::Unequip });
+            }
             if first || self.gamemode == 3 || new.is_empty() || same_item {
                 continue;
             }

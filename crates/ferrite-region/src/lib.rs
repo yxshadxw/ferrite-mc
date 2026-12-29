@@ -62,6 +62,10 @@ pub trait RegionData: Default + Send + 'static {
         self.merge(other);
     }
     fn split(&mut self, sections: &HashSet<SectionPos>) -> Self;
+    /// Called on the worker thread right before queued tasks run on this region.
+    fn before_tasks(&mut self) {}
+    /// Called on the same thread once they have run.
+    fn after_tasks(&mut self) {}
 }
 
 struct Region<D> {
@@ -1255,8 +1259,12 @@ fn worker<D: RegionData, G: Send + 'static>(
         let started = Instant::now();
         match work {
             Work::Region(id, mut data, tasks) => {
-                for (_, task) in tasks {
-                    task(&mut data);
+                if !tasks.is_empty() {
+                    data.before_tasks();
+                    for (_, task) in tasks {
+                        task(&mut data);
+                    }
+                    data.after_tasks();
                 }
                 tick(&mut data);
                 let now = Instant::now();
@@ -1288,8 +1296,12 @@ fn worker<D: RegionData, G: Send + 'static>(
                 finish_region_safe_point(&mut s, &shared, id);
             }
             Work::ImmediateRegion(id, mut data, tasks) => {
-                for (_, task) in tasks {
-                    task(&mut data);
+                if !tasks.is_empty() {
+                    data.before_tasks();
+                    for (_, task) in tasks {
+                        task(&mut data);
+                    }
+                    data.after_tasks();
                 }
                 let mut s = shared.state.lock();
                 let r = s.topology.regions.get_mut(&id).unwrap();

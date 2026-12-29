@@ -150,8 +150,9 @@ pub mod map;
 mod map_live;
 mod map_menu;
 pub mod movement;
-pub mod sculk;
+mod sculk;
 pub mod special_items;
+mod vibrations;
 pub use map::primary_store as primary_map_store;
 /// Registers the primary world directory every world's saved maps live under.
 pub use map::set_server_root as set_map_server_root;
@@ -933,37 +934,6 @@ mod tests {
 
         add_holds(&worlds, &mut holds, root, world, [away]);
         assert_eq!(live_mobs(&worlds, world, away), vec![expected]);
-        worlds.shutdown();
-    }
-
-    #[test]
-    fn a_blocked_cross_region_melee_knocks_the_attacking_mob_back() {
-        let (worlds, world, _dir) = persistent_fixture();
-        let chunk = ChunkPos(0, 0);
-        let mut holds = HashMap::new();
-        add_holds(&worlds, &mut holds, None, world, [chunk]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        worlds.schedule_at_world_chunk(world, chunk, move |region| {
-            let mut rng = ferrite_entity::Rng::default();
-            let zombie = ferrite_entity::mob::new_mob(
-                ferrite_entity::mob::MobKind::Zombie,
-                ferrite_math::Vec3::new(8.5, 64.0, 8.5),
-                &mut rng,
-            );
-            let _ = tx.send(zombie.data.uuid);
-            region.entities.insert(zombie);
-        });
-        let attacker = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-
-        // The blocking player stands west of the zombie, in a region this one cannot reach.
-        route_mob_knockback(&worlds, world, attacker, [8.5, 64.0, 8.5], [6.5, 64.0, 8.5]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        worlds.schedule_at_world_chunk(world, chunk, move |region| {
-            let key = region.entities.keys()[0];
-            let _ = tx.send(region.entities.vel(key).unwrap());
-        });
-        let vel = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-        assert!(vel.x > 0.3, "pushed away from the shield, got {vel:?}");
         worlds.shutdown();
     }
 
@@ -3428,7 +3398,6 @@ async fn run(
                   Signal::LevelEvent{dimension,event,at,data,global}=>{worlds.schedule_global(move |g| g.level_event(dimension,event,at,data,global));},
                   Signal::EnderPearlTeleport{dimension,player,pos}=>{if let Some((_,mailbox,_))=mailboxes.get(&player){mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::EnderPearlTeleport{dimension,pos});}},
                   Signal::MobMelee{dimension,player,damage,from,attacker,knockback_xz,launch_y,poison_ticks}=>{if let Some((_,mailbox,_))=mailboxes.get(&player){mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::MobMelee{dimension,damage,from,attacker,knockback_xz,launch_y,poison_ticks});}},
-                  Signal::MobKnockback{world_id,attacker,at,source}=>route_mob_knockback(&worlds,world_id,attacker,at,source),
                   Signal::PiglinGuardAlert{world_id,player,pos,require_los,chunks}=>route_piglin_guard_alert(&worlds,&dimensions,&runtime_world_catalog,world_id,player,pos,require_los,chunks),
                   Signal::SaveEntities{world,chunk,entities}=>{if let Some(dir)=world_storage_root(entity_world.as_deref(),world,&runtime_world_catalog) && let Err(error)=entity_save::save(&dir, (chunk.0, chunk.1), &entities){tracing::error!(%error, chunk=?chunk, "failed to save chunk entities");}},
                   Signal::SaveCachedEntities{world,chunk,entities}=>{if let Some(dir)=world_storage_root(entity_world.as_deref(),world,&runtime_world_catalog) {match entity_save::save(&dir,(chunk.0,chunk.1),&entities){Ok(())=>if let Some(cache)=&worlds.transient_entities{let mut cache=cache.lock().unwrap_or_else(|e| e.into_inner());if cache.get(&(world,chunk)).is_some_and(|cached| Arc::ptr_eq(cached,&entities)){cache.remove(&(world,chunk));}},Err(error)=>tracing::error!(%error,chunk=?chunk,"failed to save chunk entities")}}},
@@ -6347,25 +6316,6 @@ fn sync_holds_with_regions(
         (chunk, task)
     });
     scheduler.schedule_at_chunks(tasks);
-}
-/// Sends a shield-blocked melee recoil to the region that owns the attacking mob.
-fn route_mob_knockback(
-    worlds: &Worlds,
-    world: WorldId,
-    attacker: Uuid,
-    at: [f64; 3],
-    source: [f64; 3],
-) {
-    if !worlds.schedulers.contains_key(&world) {
-        return;
-    }
-    let chunk = ChunkPos((at[0].floor() as i32) >> 4, (at[2].floor() as i32) >> 4);
-    worlds.schedule_at_world_chunk(world, chunk, move |region| {
-        region.knock_back_by_uuid(
-            attacker,
-            ferrite_math::Vec3::new(source[0], source[1], source[2]),
-        );
-    });
 }
 /// Alerts nearby idle adult piglins in neighbouring regions when a player opens or breaks a
 /// `#minecraft:guarded_by_piglins` block near a region boundary.

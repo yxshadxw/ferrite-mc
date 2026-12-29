@@ -12,6 +12,8 @@
 //! Vanilla marks the bobber as not serializable, so it is never saved; the region drops it
 //! when its owner is gone.
 
+use crate::arrow;
+use crate::game_event::{self, Event};
 use crate::metadata::fishing_hook as meta;
 use crate::mob;
 use crate::physics::{self, BlockGetter};
@@ -95,6 +97,24 @@ pub fn bobber_type() -> u16 {
     })
 }
 
+/// `Mth.sin`: the entry of vanilla's table of 65,536 sines. The rounding matters looking
+/// straight up or down, where a plain cosine comes out on the wrong side of zero.
+fn sin(angle: f32) -> f32 {
+    table_sine(f64::from(angle) * TABLE_SCALE)
+}
+
+/// `Mth.cos`
+fn cos(angle: f32) -> f32 {
+    table_sine(f64::from(angle) * TABLE_SCALE + 16384.0)
+}
+
+const TABLE_SCALE: f64 = 65536.0 / std::f64::consts::TAU;
+
+fn table_sine(at: f64) -> f32 {
+    let index = (at as i64) & 0xFFFF;
+    (index as f64 / TABLE_SCALE).sin() as f32
+}
+
 /// A bobber cast from `eye` along `yaw` and `pitch` (degrees) by the player `owner`, whose
 /// network id goes in the spawn packet.
 pub fn cast(
@@ -111,10 +131,10 @@ pub fn cast(
     // `0.6 / length` plus a triangular spread of 0.5 +- 0.0103365 on every axis.
     let rad = std::f32::consts::PI / 180.0;
     let yaw_arg = -yaw * rad - std::f32::consts::PI;
-    let cos_yaw = f64::from(yaw_arg.cos());
-    let sin_yaw = f64::from(yaw_arg.sin());
-    let cos_pitch = -f64::from((-pitch * rad).cos());
-    let sin_pitch = f64::from((-pitch * rad).sin());
+    let cos_yaw = f64::from(cos(yaw_arg));
+    let sin_yaw = f64::from(sin(yaw_arg));
+    let cos_pitch = -f64::from(cos(-pitch * rad));
+    let sin_pitch = f64::from(sin(-pitch * rad));
     let aim = Vec3::new(
         -sin_yaw,
         (-(sin_pitch / cos_pitch)).clamp(-5.0, 5.0),
@@ -222,6 +242,12 @@ pub fn tick_with_weather(
     {
         return false;
     }
+    if let Some(data) = store.data_mut(key) {
+        data.tick_count += 1;
+        if data.tick_count == 1 {
+            arrow::post_shot(store, key, Some(state.owner));
+        }
+    }
     let on_ground = store
         .flags(key)
         .is_some_and(|flags| flags.has(Flags::ON_GROUND));
@@ -292,7 +318,17 @@ pub fn tick_with_weather(
                 state.out_of_water_time = (state.out_of_water_time + 1).min(10);
             }
         }
-        _ => {}
+        // `FishingHook.checkCollision`: the cast is heard where it meets a block.
+        _ => {
+            if game_event::heard()
+                && let Some(wall) = arrow::block_on_path(blocks, pos, pos + vel)
+            {
+                let [x, y, z] = wall.block;
+                let source = store.data(key).map(game_event::Source::of);
+                let state = blocks.block_state(x, y, z);
+                game_event::post_block(Event::ProjectileLand, wall.block, source, state);
+            }
+        }
     }
     if !in_water && !on_ground {
         vel.y -= GRAVITY;
@@ -577,6 +613,15 @@ mod tests {
 
     fn cast_up(rng: &mut Rng) -> EntityRecord {
         cast(OWNER, 3, Vec3::new(0.5, 64.0, 0.5), 0.0, 0.0, 0, rng)
+    }
+
+    #[test]
+    fn a_cast_straight_down_goes_down() {
+        for (pitch, down) in [(90.0, true), (-90.0, false), (45.0, true)] {
+            let eye = Vec3::new(0.5, 65.62, 0.5);
+            let bobber = cast(Uuid::nil(), 1, eye, 30.0, pitch, 0, &mut Rng::new(1));
+            assert_eq!(bobber.vel.y < 0.0, down, "{pitch}: {:?}", bobber.vel);
+        }
     }
 
     #[test]

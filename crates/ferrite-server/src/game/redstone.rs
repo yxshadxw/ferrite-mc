@@ -155,6 +155,15 @@ impl<H: std::hash::BuildHasher> RedstoneWorld for RegionFluidWorld<'_, H> {
                     0
                 });
             }
+            "sculk_sensor" | "calibrated_sculk_sensor" => {
+                let active = property(state, "sculk_sensor_phase") == Some("active");
+                let frequency = if active {
+                    super::sculk::last_frequency(self.source, pos)
+                } else {
+                    0
+                };
+                return Some(frequency);
+            }
             "decorated_pot" => {
                 return Some(super::block_entities_extra::pot_signal(self.source, pos));
             }
@@ -678,6 +687,7 @@ fn reacts(name: &str) -> bool {
         "_fence_gate",
         "_shelf",
         "copper_bulb",
+        "lightning_rod",
         "_head",
         "_skull",
     ]
@@ -742,7 +752,6 @@ fn is_signal_source_by_name(name: &str) -> bool {
             | "observer"
             | "target"
             | "daylight_detector"
-            | "lightning_rod"
             | "tripwire_hook"
             | "detector_rail"
             | "trapped_chest"
@@ -750,6 +759,7 @@ fn is_signal_source_by_name(name: &str) -> bool {
             | "sculk_sensor"
             | "calibrated_sculk_sensor"
     ) || name.ends_with("_button")
+        || name.ends_with("lightning_rod")
         || name.ends_with("_pressure_plate")
 }
 
@@ -807,7 +817,12 @@ fn signal_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
         "target"
         | "daylight_detector"
         | "light_weighted_pressure_plate"
-        | "heavy_weighted_pressure_plate" => property_u8(state, "power").unwrap_or(0),
+        | "heavy_weighted_pressure_plate"
+        | "sculk_sensor" => property_u8(state, "power").unwrap_or(0),
+        // `CalibratedSculkSensorBlock.getSignal`: nothing towards the side it listens on.
+        "calibrated_sculk_sensor" if facing(state) != Some(toward) => {
+            property_u8(state, "power").unwrap_or(0)
+        }
         "redstone_wire" => {
             if !wires || toward == Direction::Down {
                 return 0;
@@ -822,7 +837,10 @@ fn signal_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
                 0
             }
         }
-        name if name.ends_with("_button") || name.ends_with("_pressure_plate") => {
+        name if name.ends_with("_button")
+            || name.ends_with("_pressure_plate")
+            || name.ends_with("lightning_rod") =>
+        {
             lit(property_bool(state, "powered"))
         }
         _ => 0,
@@ -853,6 +871,10 @@ fn direct_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
                 0
             }
         }
+        // `LightningRodBlock.getDirectSignal`: only into the block it stands on.
+        name if name.ends_with("lightning_rod") && facing(state) == Some(toward) => {
+            signal_toward(state, output, toward, wires)
+        }
         // `DetectorRailBlock.getDirectSignal`: powered rails only push upwards.
         "detector_rail" if toward == Direction::Up => signal_toward(state, output, toward, wires),
         // `TripWireHookBlock.getDirectSignal`: powered and facing `toward`.
@@ -861,7 +883,10 @@ fn direct_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
         }
         // `TrappedChestBlock.getDirectSignal`: only upwards.
         // `LecternBlock.getDirectSignal`: a turned page powers the block below.
-        "trapped_chest" | "lectern" if toward == Direction::Up => {
+        // `SculkSensorBlock.getDirectSignal`: only upwards.
+        "trapped_chest" | "lectern" | "sculk_sensor" | "calibrated_sculk_sensor"
+            if toward == Direction::Up =>
+        {
             signal_toward(state, output, toward, wires)
         }
         name if name.ends_with("_pressure_plate") && toward == Direction::Up => {
@@ -1797,6 +1822,24 @@ impl Redstone {
         input_power(world, pos, &self.analog)
     }
 
+    /// `Level.getSignal` of the block beside `pos` in `direction`.
+    pub(super) fn power_from(
+        &self,
+        world: &impl RedstoneWorld,
+        pos: [i32; 3],
+        direction: Direction,
+    ) -> u8 {
+        power_from(world, pos, direction, &self.analog)
+    }
+
+    /// Carries changes made after this tick's pass through gates and wires at once.
+    pub(super) fn settle(&mut self, world: &mut impl RedstoneWorld, changed: &[[i32; 3]]) {
+        self.blocks_changed(world, changed);
+        self.flush_dirty(world);
+        self.update_wires(world);
+        self.flush_dirty(world);
+    }
+
     pub(super) fn test_pulse(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], high: bool) {
         if high {
             self.analog.insert(pos, 15);
@@ -2175,6 +2218,12 @@ impl Redstone {
                     self.schedule(pos, Kind::Button, delay);
                 }
             }
+            // `LightningRodBlock.ACTIVATION_TICKS`
+            _ if name.ends_with("lightning_rod") => {
+                if property_bool(state, "powered") {
+                    self.schedule(pos, Kind::Button, 8);
+                }
+            }
             _ if name.ends_with("_pressure_plate") || name == "detector_rail" => {
                 self.plates.insert(pos);
             }
@@ -2344,11 +2393,12 @@ impl Redstone {
             return;
         };
         let lectern = name(state) == Some("lectern");
-        if (is_button(state) || lectern)
+        let rod = name(state).is_some_and(|name| name.ends_with("lightning_rod"));
+        if (is_button(state) || lectern || rod)
             && property_bool(state, "powered")
             && let Some(next) = with_properties(state, &[("powered", "false")])
         {
-            if !lectern {
+            if !lectern && !rod {
                 self.click_sound(pos, state, false);
             }
             self.write(world, pos, next);
@@ -4868,6 +4918,14 @@ mod tests {
         assert_eq!(signal_toward(hook, 0, Direction::East, true), 15);
         assert_eq!(direct_toward(hook, 0, Direction::North, true), 15);
         assert_eq!(direct_toward(hook, 0, Direction::South, true), 0);
+
+        // A struck rod powers the block it stands on, whatever its stage.
+        for rod in ["lightning_rod", "waxed_oxidized_lightning_rod"] {
+            let rod = make(rod, &[("facing", "up"), ("powered", "true")]);
+            assert_eq!(signal_toward(rod, 0, Direction::East, true), 15);
+            assert_eq!(direct_toward(rod, 0, Direction::Up, true), 15);
+            assert_eq!(direct_toward(rod, 0, Direction::Down, true), 0);
+        }
 
         let chest = make("trapped_chest", &[("facing", "north"), ("type", "single")]);
         assert_eq!(signal_toward(chest, 0, Direction::Up, true), 0);

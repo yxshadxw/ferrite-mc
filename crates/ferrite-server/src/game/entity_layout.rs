@@ -710,9 +710,17 @@ fn split(key: &'static str, data: &EntityData, mut raw: Compound) -> (Compound, 
             rename(&mut raw, "OrbValue", "Value");
         }
         "firework_rocket" => {
+            rename(&mut raw, "owner", "Owner");
             if let Some(rocket) = &data.firework {
                 raw.insert("Life".into(), Tag::Int(rocket.life));
                 raw.insert("LifeTime".into(), Tag::Int(rocket.life_time));
+                let angled = ferrite_entity::firework::shot_at_angle(data);
+                raw.insert("ShotAtAngle".into(), Tag::Byte(i8::from(angled)));
+                let stack = (data.thrown_potion.clone())
+                    .or_else(|| ferrite_item::ItemStack::from_name("minecraft:firework_rocket"));
+                if let Some(item) = stack.and_then(|stack| stack.to_nbt().ok()) {
+                    raw.insert("FireworksItem".into(), Tag::Compound(item));
+                }
             }
         }
         "area_effect_cloud" => {

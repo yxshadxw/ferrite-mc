@@ -27,6 +27,10 @@ use serde_json::Value;
 
 use crate::game::fx::{FxMap, FxSet};
 
+#[path = "rust_ore_features/sculk_spread.rs"]
+pub(in crate::game) mod sculk_spread;
+use sculk_spread::SculkCursor;
+
 /// Finaliser for packed overlay keys: FxHash's single multiply leaves the low bucket bits
 /// dependent only on the low key bits (x alone), so high bits (y/z) must be folded down first.
 #[derive(Default)]
@@ -801,16 +805,6 @@ struct SculkPatch {
     spread_attempts: i32,
     growth_rounds: i32,
     spread_rounds: i32,
-}
-
-/// `SculkSpreader.ChargeCursor`.
-struct SculkCursor {
-    pos: [i32; 3],
-    charge: i32,
-    update_delay: i32,
-    decay_delay: i32,
-    /// The faces of the vein the cursor last stood on, as indices into [`MF_DIRECTIONS`].
-    facings: Option<Vec<usize>>,
 }
 
 struct Spike {
@@ -3616,9 +3610,6 @@ pub(super) fn is_water_source(state: u16) -> bool {
     )
 }
 
-/// `SculkSpreader.createWorldGenSpreader`: one draw in this many costs a charge.
-const SCULK_CHARGE_DECAY: i32 = 5;
-
 pub(super) fn is_fungus(state: u16) -> bool {
     is_block(state, "minecraft:brown_mushroom") || is_block(state, "minecraft:red_mushroom")
 }
@@ -4865,6 +4856,22 @@ impl crate::game::neighbors::BlockWorld for World<'_> {
 impl crate::game::neighbors::GeneratedWorld for World<'_> {
     fn put(&mut self, [x, y, z]: [i32; 3], state: u16) {
         self.set_world_block(x, y, z, state);
+    }
+}
+
+impl sculk_spread::SculkWorld for World<'_> {
+    const RULES: sculk_spread::Rules = sculk_spread::WORLD_GENERATION;
+
+    fn at(&self, pos: [i32; 3]) -> u16 {
+        self.state_or_air(pos)
+    }
+
+    fn put(&mut self, [x, y, z]: [i32; 3], state: u16) {
+        self.set_world_block(x, y, z, state);
+    }
+
+    fn mark(&self, pos: [i32; 3]) {
+        self.mark_for_post_processing(pos);
     }
 }
 
@@ -7966,7 +7973,7 @@ impl World<'_> {
                 continue;
             };
             let replaceable = if is_sculk_vein(cfg.block) {
-                self.sculk_vein_replaces(pos, target, face, existing)
+                sculk_spread::vein_replaces(self, pos, target, face, existing)
             } else {
                 ferrite_data::block_props::get(existing).is_air
                     || ferrite_data::blocks::state(existing).is_some_and(|(n, _)| {
@@ -8033,341 +8040,17 @@ impl World<'_> {
         for round in 0..cfg.spread_rounds + cfg.growth_rounds {
             // `SculkSpreader.addCursors`: at most 32 cursors.
             let mut cursors: Vec<SculkCursor> = (0..cfg.charge_count.min(32))
-                .map(|_| SculkCursor {
-                    pos: origin,
-                    charge: cfg.amount_per_charge,
-                    update_delay: 0,
-                    decay_delay: 1,
-                    facings: None,
-                })
+                .map(|_| SculkCursor::new(origin, cfg.amount_per_charge))
                 .collect();
             let spread_veins = round < cfg.spread_rounds;
             for _ in 0..cfg.spread_attempts {
                 cursors.retain_mut(|cursor| {
-                    self.update_sculk_cursor(cursor, origin, random, spread_veins);
+                    sculk_spread::update_cursor(self, cursor, origin, random, spread_veins);
                     cursor.charge > 0
                 });
             }
         }
         true
-    }
-
-    /// `ChargeCursor.update` during world generation.
-    fn update_sculk_cursor(
-        &mut self,
-        cursor: &mut SculkCursor,
-        origin: [i32; 3],
-        random: &mut WorldgenRandom,
-        spread_veins: bool,
-    ) {
-        if cursor.update_delay > 0 {
-            cursor.update_delay -= 1;
-            return;
-        }
-        let pos = cursor.pos;
-        let mut state = self.state_or_air(pos);
-        if spread_veins {
-            let spread = if is_sculk(state) || is_sculk_vein(state) {
-                self.spread_sculk_vein(state, pos, 3)
-            } else {
-                match &cursor.facings {
-                    None => self.spread_sculk_vein(state, pos, 1),
-                    Some(faces) if faces.is_empty() => self.spread_sculk_vein(state, pos, 3),
-                    Some(faces) => self.regrow_sculk_vein(state, pos, faces),
-                }
-            };
-            if spread && !is_sculk(state) {
-                state = self.state_or_air(pos);
-            }
-        }
-        cursor.charge = if is_sculk(state) {
-            self.use_sculk_charge(cursor, origin, random)
-        } else if is_sculk_vein(state) {
-            if spread_veins && self.grow_sculk_behind(pos, random) {
-                cursor.charge - 1
-            } else if random.next_i32_bound(SCULK_CHARGE_DECAY) == 0 {
-                cursor.charge / 2
-            } else {
-                cursor.charge
-            }
-        } else if cursor.decay_delay > 0 {
-            cursor.charge
-        } else {
-            0
-        };
-        if cursor.charge <= 0 {
-            self.discharge_sculk_vein(state, pos);
-            return;
-        }
-        let next = self.next_sculk_position(pos, origin, random);
-        self.discharge_sculk_vein(state, pos);
-        let Some(next) = next else {
-            cursor.charge = 0;
-            return;
-        };
-        cursor.pos = next;
-        let moved_to = self.state_or_air(next);
-        if is_sculk(moved_to) || is_sculk_vein(moved_to) {
-            let faces = (0..6).filter(|&f| Self::mf_has_face(moved_to, f));
-            cursor.facings = Some(faces.collect());
-        }
-        cursor.decay_delay = if is_sculk(state) || is_sculk_vein(state) {
-            1
-        } else {
-            (cursor.decay_delay - 1).max(0)
-        };
-        cursor.update_delay = 1;
-    }
-
-    /// `SculkBlock.attemptUseCharge`: the charge left after decaying or growing a sensor or a
-    /// shrieker on top.
-    fn use_sculk_charge(
-        &mut self,
-        cursor: &SculkCursor,
-        origin: [i32; 3],
-        random: &mut WorldgenRandom,
-    ) -> i32 {
-        const GROWTH_COST: i32 = 50;
-        const NO_GROWTH_RADIUS: i32 = 1;
-        let (pos, charge) = (cursor.pos, cursor.charge);
-        if charge == 0 || random.next_i32_bound(SCULK_CHARGE_DECAY) != 0 {
-            return charge;
-        }
-        let distance_sq: i32 = (0..3).map(|i| (pos[i] - origin[i]).pow(2)).sum();
-        let near = distance_sq < NO_GROWTH_RADIUS * NO_GROWTH_RADIUS;
-        if !near && self.can_place_sculk_growth(pos) {
-            if random.next_i32_bound(GROWTH_COST) < charge {
-                let above = relative(pos, UP);
-                let mut growth = if random.next_i32_bound(11) == 0 {
-                    let shrieker = cached_state("minecraft:sculk_shrieker");
-                    set_property(shrieker, "can_summon", "true")
-                } else {
-                    cached_state("minecraft:sculk_sensor")
-                };
-                let fluid = ferrite_data::block_props::get(self.state_or_air(above)).fluid;
-                if fluid.is_some() {
-                    growth = set_property(growth, "waterlogged", "true");
-                }
-                self.set_world_block(above[0], above[1], above[2], growth);
-            }
-            return (charge - GROWTH_COST).max(0);
-        }
-        if random.next_i32_bound(10) != 0 {
-            return charge;
-        }
-        if near {
-            return charge - 1;
-        }
-        let beyond = f64::from(distance_sq).sqrt() as f32 - NO_GROWTH_RADIUS as f32;
-        let reach = (24 - NO_GROWTH_RADIUS).pow(2) as f32;
-        let share = (beyond * beyond / reach).min(1.0);
-        charge - ((charge as f32 * share * 0.5) as i32).max(1)
-    }
-
-    /// `SculkBlock.canPlaceGrowth`.
-    fn can_place_sculk_growth(&self, pos: [i32; 3]) -> bool {
-        let above = self.state_or_air(relative(pos, UP));
-        if !state_is_air(above) && !is_full_water(above) {
-            return false;
-        }
-        let mut inhibitors = 0;
-        for y in 0..=2 {
-            for z in -4..=4 {
-                for x in -4..=4 {
-                    let state = self.state_or_air([pos[0] + x, pos[1] + y, pos[2] + z]);
-                    if Self::tag_has("minecraft:sculk_growth_inhibitors", state) {
-                        inhibitors += 1;
-                    }
-                }
-            }
-        }
-        inhibitors <= 2
-    }
-
-    /// `ChargeCursor.getValidMovementPos`: the last sculk neighbour tried, or the first vein with
-    /// something left to convert.
-    fn next_sculk_position(
-        &self,
-        pos: [i32; 3],
-        origin: [i32; 3],
-        random: &mut WorldgenRandom,
-    ) -> Option<[i32; 3]> {
-        // `NON_CORNER_NEIGHBOURS`, in `BlockPos.betweenClosed` order.
-        let mut offsets = Vec::with_capacity(18);
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    if (x == 0 || y == 0 || z == 0) && [x, y, z] != [0, 0, 0] {
-                        offsets.push([x, y, z]);
-                    }
-                }
-            }
-        }
-        shuffle_list(&mut offsets, random);
-        let mut found = None;
-        for by in offsets {
-            let next = [pos[0] + by[0], pos[1] + by[1], pos[2] + by[2]];
-            if (next[0] - origin[0]).pow(2) + (next[2] - origin[2]).pow(2) > 144 {
-                continue;
-            }
-            let state = self.state_or_air(next);
-            if !(is_sculk(state) || is_sculk_vein(state)) || !self.sculk_can_move(pos, by) {
-                continue;
-            }
-            found = Some(next);
-            let has_substrate = is_sculk_vein(state)
-                && (0..6).any(|face| {
-                    Self::mf_has_face(state, face)
-                        && Self::tag_has(
-                            "minecraft:sculk_replaceable",
-                            self.state_or_air(relative(next, face)),
-                        )
-                });
-            if has_substrate {
-                break;
-            }
-        }
-        found
-    }
-
-    /// `ChargeCursor.isMovementUnobstructed`: a diagonal step needs one of its two corners open.
-    fn sculk_can_move(&self, pos: [i32; 3], by: [i32; 3]) -> bool {
-        let open = |axis: usize| {
-            by[axis] != 0 && {
-                let face = [[4, 5], [0, 1], [2, 3]][axis][usize::from(by[axis] > 0)];
-                !self.sturdy_at(relative(pos, face), face ^ 1)
-            }
-        };
-        by.iter().map(|d| d.abs()).sum::<i32>() == 1 || (0..3).any(open)
-    }
-
-    /// `MultifaceSpreader.spreadAll` of the sculk vein with its first `types` spread types.
-    fn spread_sculk_vein(&mut self, state: u16, pos: [i32; 3], types: usize) -> bool {
-        let vein = cached_state("minecraft:sculk_vein");
-        let from_vein = is_sculk_vein(state);
-        let mut spread = false;
-        for from in 0..6 {
-            if from_vein && !Self::mf_has_face(state, from) {
-                continue;
-            }
-            for toward in 0..6 {
-                if toward / 2 == from / 2 || from_vein && Self::mf_has_face(state, toward) {
-                    continue;
-                }
-                let beside = relative(pos, toward);
-                let candidates = [
-                    (pos, toward),
-                    (beside, from),
-                    (relative(beside, from), toward ^ 1),
-                ];
-                for (target, face) in candidates.into_iter().take(types) {
-                    let old = self.state_or_air(target);
-                    if self.sculk_vein_replaces(pos, target, face, old)
-                        && let Some(new) = self.mf_state_for_placement(vein, old, target, face)
-                    {
-                        self.mark_for_post_processing(target);
-                        self.set_world_block(target[0], target[1], target[2], new);
-                        spread = true;
-                        break;
-                    }
-                }
-            }
-        }
-        spread
-    }
-
-    /// `SculkVeinSpreaderConfig.stateCanBeReplaced`.
-    fn sculk_vein_replaces(&self, from: [i32; 3], target: [i32; 3], face: usize, old: u16) -> bool {
-        let support = self.state_or_air(relative(target, face));
-        if is_sculk(support)
-            || ferrite_data::blocks::state(support).is_some_and(|(name, _)| {
-                matches!(name, "minecraft:sculk_catalyst" | "minecraft:moving_piston")
-            })
-        {
-            return false;
-        }
-        let distance: i32 = (0..3).map(|i| (from[i] - target[i]).abs()).sum();
-        if distance == 2 && self.sturdy_at(relative(from, face ^ 1), face) {
-            return false;
-        }
-        let props = ferrite_data::block_props::get(old);
-        if props.fluid.is_some_and(|fluid| fluid.0 != FluidKind::Water)
-            || Self::tag_has("minecraft:fire", old)
-        {
-            return false;
-        }
-        props.replaceable || props.is_air || is_sculk_vein(old) || is_full_water(old)
-    }
-
-    /// `SculkVeinBlock.regrow`.
-    fn regrow_sculk_vein(&mut self, state: u16, pos: [i32; 3], faces: &[usize]) -> bool {
-        let props = ferrite_data::block_props::get(state);
-        if !props.is_air && !props.fluid.is_some_and(|fluid| fluid.0 == FluidKind::Water) {
-            return false;
-        }
-        let mut vein = cached_state("minecraft:sculk_vein");
-        let mut attached = false;
-        for &face in faces {
-            if self.mf_can_attach(pos, face) {
-                vein = set_property(vein, MF_DIRECTIONS[face].0, "true");
-                attached = true;
-            }
-        }
-        if attached {
-            if props.fluid.is_some() {
-                vein = set_property(vein, "waterlogged", "true");
-            }
-            self.set_world_block(pos[0], pos[1], pos[2], vein);
-        }
-        attached
-    }
-
-    /// `SculkVeinBlock.attemptPlaceSculk`: turns one block behind the vein into sculk.
-    fn grow_sculk_behind(&mut self, pos: [i32; 3], random: &mut WorldgenRandom) -> bool {
-        let state = self.state_or_air(pos);
-        let mut order = [0, 1, 2, 3, 4, 5];
-        shuffle_list(&mut order, random);
-        for face in order {
-            if !Self::mf_has_face(state, face) {
-                continue;
-            }
-            let behind = relative(pos, face);
-            let replaced = self.state_or_air(behind);
-            if !Self::tag_has("minecraft:sculk_replaceable_world_gen", replaced) {
-                continue;
-            }
-            let sculk = cached_state("minecraft:sculk");
-            self.set_world_block(behind[0], behind[1], behind[2], sculk);
-            self.spread_sculk_vein(sculk, behind, 3);
-            for around in (0..6).filter(|&f| f != face ^ 1) {
-                let next = relative(behind, around);
-                self.discharge_sculk_vein(self.state_or_air(next), next);
-            }
-            return true;
-        }
-        false
-    }
-
-    /// `SculkVeinBlock.onDischarged`: the vein lets go of the blocks that became sculk.
-    fn discharge_sculk_vein(&mut self, state: u16, pos: [i32; 3]) {
-        if !is_sculk_vein(state) {
-            return;
-        }
-        let mut left = state;
-        for (face, direction) in MF_DIRECTIONS.iter().enumerate() {
-            if Self::mf_has_face(state, face) && is_sculk(self.state_or_air(relative(pos, face))) {
-                left = set_property(left, direction.0, "false");
-            }
-        }
-        if !(0..6).any(|face| Self::mf_has_face(left, face)) {
-            let fluid = ferrite_data::block_props::get(self.state_or_air(pos)).fluid;
-            left = if fluid.is_some() {
-                cached_state("minecraft:water")
-            } else {
-                self.air_state()
-            };
-        }
-        self.set_world_block(pos[0], pos[1], pos[2], left);
     }
 
     fn speleo_is_base(&self, state: u16, b: &SpeleothemBlocks) -> bool {

@@ -279,7 +279,45 @@ fn seat(
         },
     );
     sync_ride_count(&rides);
+    note_heard(rider, vehicle, true);
     Ok(())
+}
+
+thread_local! {
+    /// Riders that got on (`true`) or off a vehicle in the region this thread ticks.
+    static HEARD: std::cell::RefCell<Vec<(Uuid, Uuid, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_heard(rider: Uuid, vehicle: Uuid, on: bool) {
+    if ferrite_entity::game_event::heard() {
+        HEARD.with_borrow_mut(|list| list.push((rider, vehicle, on)));
+    } else {
+        let mut elsewhere = elsewhere();
+        // Nobody listens where the old ones happened.
+        elsewhere.retain(|(at, ..)| at.elapsed() < std::time::Duration::from_secs(1));
+        elsewhere.push((std::time::Instant::now(), rider, vehicle, on));
+    }
+}
+
+type Told = (std::time::Instant, Uuid, Uuid, bool);
+
+/// The same of what no region did itself, such as `/ride`.
+fn elsewhere() -> std::sync::MutexGuard<'static, Vec<Told>> {
+    static ELSEWHERE: std::sync::Mutex<Vec<Told>> = std::sync::Mutex::new(Vec::new());
+    ELSEWHERE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes those of them whose rider or vehicle is `here`.
+pub fn take_elsewhere(here: impl Fn(Uuid) -> bool) -> Vec<(Uuid, Uuid, bool)> {
+    (elsewhere().extract_if(.., |(_, rider, vehicle, _)| here(*rider) || here(*vehicle)))
+        .map(|(_, rider, vehicle, on)| (rider, vehicle, on))
+        .collect()
+}
+
+/// Who got on or off what since the last call, while somebody listens.
+pub fn take_heard() -> Vec<(Uuid, Uuid, bool)> {
+    HEARD.with_borrow_mut(std::mem::take)
 }
 
 /// Seats `rider` on `vehicle` again after a reload. The saved pair was valid when it was written,
@@ -331,6 +369,7 @@ pub fn dismount(rider: Uuid) -> Option<Uuid> {
         set_controlled(vehicle, false);
     }
     if let Some(vehicle) = removed {
+        note_heard(rider, vehicle, false);
         GOT_OFF
             .lock()
             .unwrap_or_else(|e| e.into_inner())

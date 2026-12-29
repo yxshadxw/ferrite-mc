@@ -368,6 +368,10 @@ pub struct AnvilChunkSource {
     /// Monotonically incremented whenever a block entity is mutated or a chunk carrying block
     /// entities enters the cache, allowing regions to skip held-chunk scans when unchanged.
     block_entity_rev: AtomicU64,
+    /// Blocks that changed under their block entity, and how many sweeps ago
+    /// ([`Self::sweep_block_entities`]).
+    orphans: parking_lot::Mutex<Vec<([i32; 3], u8)>>,
+    has_orphans: AtomicBool,
     /// Chunks known to contain at least one pressure plate block, plus a monotonic revision so
     /// regions can cache a local copy and skip per-entity plate probing on all other chunks.
     plate_chunks: RwLock<FxSet<(i32, i32)>>,
@@ -477,6 +481,8 @@ impl AnvilChunkSource {
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
             has_shared_compression: AtomicBool::new(false),
             block_entity_rev: AtomicU64::new(1),
+            orphans: parking_lot::Mutex::new(Vec::new()),
+            has_orphans: AtomicBool::new(false),
             plate_chunks: RwLock::new(FxSet::default()),
             plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
@@ -531,6 +537,8 @@ impl AnvilChunkSource {
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
             has_shared_compression: AtomicBool::new(false),
             block_entity_rev: AtomicU64::new(1),
+            orphans: parking_lot::Mutex::new(Vec::new()),
+            has_orphans: AtomicBool::new(false),
             plate_chunks: RwLock::new(FxSet::default()),
             plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
@@ -585,6 +593,8 @@ impl AnvilChunkSource {
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
             has_shared_compression: AtomicBool::new(false),
             block_entity_rev: AtomicU64::new(1),
+            orphans: parking_lot::Mutex::new(Vec::new()),
+            has_orphans: AtomicBool::new(false),
             plate_chunks: RwLock::new(FxSet::default()),
             plate_chunks_rev: AtomicU64::new(0),
             runtime_id: Default::default(),
@@ -1743,6 +1753,26 @@ impl AnvilChunkSource {
         z: i32,
         f: impl FnOnce(&mut Option<ferrite_world::BlockEntity>) -> (bool, R),
     ) -> anyhow::Result<R> {
+        let result = self.update_block_entity_data(x, y, z, |entity| {
+            let (changed, result) = f(entity);
+            (changed, (changed, result))
+        });
+        result.map(|(changed, result)| {
+            if changed {
+                self.block_entity_rev.fetch_add(1, Ordering::Release);
+            }
+            result
+        })
+    }
+
+    /// [`Self::update_block_entity`] for data nobody looks for: regions keep their lists.
+    pub fn update_block_entity_data<R>(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        f: impl FnOnce(&mut Option<ferrite_world::BlockEntity>) -> (bool, R),
+    ) -> anyhow::Result<R> {
         let key = (x.div_euclid(16), z.div_euclid(16));
         let local = (x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8);
         let mut shard = self.shard(key.0, key.1).write();
@@ -1758,7 +1788,6 @@ impl AnvilChunkSource {
                 }
                 d.frame = None;
                 d.version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-                self.block_entity_rev.fetch_add(1, Ordering::Release);
                 invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
             }
             return Ok(result);
@@ -1785,12 +1814,65 @@ impl AnvilChunkSource {
         } else {
             chunk_mut.block_entities.remove(&local);
         }
-        self.block_entity_rev.fetch_add(1, Ordering::Release);
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
         shard.put_dirty(key, chunk, light, version);
         Ok(result)
     }
+
+    fn note_orphan(&self, chunk: &ferrite_world::Chunk, [x, y, z]: [i32; 3], state: u32) {
+        let local = (x.rem_euclid(16) as u8, y, z.rem_euclid(16) as u8);
+        if chunk.block_entities.is_empty() || !chunk.block_entities.contains_key(&local) {
+            return;
+        }
+        let name = |state: u32| {
+            let state = u16::try_from(state).ok()?;
+            Some(ferrite_data::blocks::state(state)?.0)
+        };
+        if chunk.block(local.0, y, local.2).and_then(name) != name(state) {
+            self.orphans.lock().push(([x, y, z], 0));
+            self.has_orphans.store(true, Ordering::Release);
+        }
+    }
+
+    /// `LevelChunk.setBlockState` drops the block entity of a block that is replaced. Here that
+    /// waits a tick, because the contents still have to fall out of it. `mine` says which chunks
+    /// the caller looks after.
+    pub fn sweep_block_entities(&self, mine: impl Fn(i32, i32) -> bool) {
+        if !self.has_orphans.load(Ordering::Acquire) {
+            return;
+        }
+        let mut due = Vec::new();
+        {
+            let mut orphans = self.orphans.lock();
+            orphans.retain_mut(|(pos, age)| {
+                if mine(pos[0].div_euclid(16), pos[2].div_euclid(16)) {
+                    *age += 1;
+                    if *age > 1 {
+                        due.push(*pos);
+                    }
+                }
+                *age <= 1
+            });
+            // Nobody comes for blocks that were set in chunks no region holds.
+            let extra = orphans.len().saturating_sub(4096);
+            due.extend(orphans.drain(..extra).map(|(pos, _)| pos));
+            self.has_orphans
+                .store(!orphans.is_empty(), Ordering::Release);
+        }
+        for [x, y, z] in due {
+            let Some(state) = self.block(x, y, z).and_then(|s| u16::try_from(s).ok()) else {
+                continue;
+            };
+            let name = ferrite_data::blocks::state(state).map_or("", |(name, _)| name);
+            let _ = self.update_block_entity(x, y, z, |slot| {
+                let keep = (slot.as_ref())
+                    .is_some_and(|entity| super::commands_world::may_hold(name, entity.type_id));
+                (!keep && slot.take().is_some(), ())
+            });
+        }
+    }
+
     pub fn set_block(&self, x: i32, y: i32, z: i32, state: u32) -> anyhow::Result<()> {
         self.compare_set_block(x, y, z, None, state)
     }
@@ -1813,6 +1895,7 @@ impl AnvilChunkSource {
             if let Some(expected) = expected {
                 anyhow::ensure!(d.chunk.block(lx, y, lz) == Some(expected), "block changed");
             }
+            self.note_orphan(&d.chunk, [x, y, z], state);
             Arc::make_mut(&mut d.chunk).set_block(lx, y, lz, state, &*self.registry)?;
             let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             d.frame = None;
@@ -1836,6 +1919,7 @@ impl AnvilChunkSource {
         if let Some(expected) = expected {
             anyhow::ensure!(chunk.block(lx, y, lz) == Some(expected), "block changed");
         }
+        self.note_orphan(&chunk, [x, y, z], state);
         Arc::make_mut(&mut chunk).set_block(lx, y, lz, state, &*self.registry)?;
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
         invalidate(&mut shard, &self.pending, &self.stats, key.0, key.1);
@@ -1867,6 +1951,7 @@ impl AnvilChunkSource {
             if let Some(expected) = expected {
                 anyhow::ensure!(d.chunk.block(lx, y, lz) == Some(expected), "block changed");
             }
+            self.note_orphan(&d.chunk, [x, y, z], state);
             Arc::make_mut(&mut d.chunk).set_block(lx, y, lz, state, &*self.registry)?;
             let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
             d.frame = None;
@@ -1890,6 +1975,7 @@ impl AnvilChunkSource {
         if let Some(expected) = expected {
             anyhow::ensure!(chunk.block(lx, y, lz) == Some(expected), "block changed");
         }
+        self.note_orphan(&chunk, [x, y, z], state);
         Arc::make_mut(&mut chunk).set_block(lx, y, lz, state, &*self.registry)?;
         shard.mutations += 1;
         let version = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1960,6 +2046,7 @@ impl AnvilChunkSource {
                 chunk.block(local_x, y, local_z) == Some(expected),
                 "block changed"
             );
+            self.note_orphan(chunk, [x, y, z], state);
             Arc::make_mut(chunk).set_block(local_x, y, local_z, state, &*self.registry)?;
         }
         if self.path.is_some() {

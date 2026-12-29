@@ -8,7 +8,7 @@
 //!
 //! Only players are suspects here, and the only vibrations modelled are their steps.
 
-use crate::ai::{MobEvent, PlayerSnapshot, Target};
+use crate::ai::{MobEvent, Target};
 use crate::mob::{self, MobKind};
 use crate::store::Flags;
 use crate::{EntityKey, EntityStore, Rng};
@@ -33,7 +33,8 @@ const DISTURBED: u16 = 35;
 const ROAR_ANGER: u16 = 20;
 const HURT_ANGER: u16 = ANGRY + 20;
 /// `Warden$VibrationUser.GAME_EVENT_LISTENER_RANGE`.
-const HEARING_RANGE: f64 = 16.0;
+const PROJECTILE_ANGER: u16 = 10;
+const PROJECTILE_MEMORY: u8 = 100;
 const VIBRATION_COOLDOWN: u8 = 40;
 const TOUCH_COOLDOWN: u8 = 20;
 const DISTURBANCE_TICKS: u8 = 100;
@@ -75,6 +76,16 @@ struct Suspect {
     anger: u16,
 }
 
+/// A vibration as `Warden$VibrationUser.onReceiveVibration` gets it. Entities the warden may not
+/// target are left out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Heard {
+    pub at: Vec3,
+    pub source: Option<Uuid>,
+    /// Whoever fired the projectile that made it, and where they are if within 30 blocks.
+    pub shooter: Option<(Uuid, Option<Vec3>)>,
+}
+
 /// The memories of a warden's brain.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mind {
@@ -84,6 +95,10 @@ pub struct Mind {
     attack_target: Option<Uuid>,
     roar_target: Option<Uuid>,
     vibration_cooldown: u8,
+    /// A vibration that reached it, until its next tick.
+    pub heard: Option<Heard>,
+    /// `RECENT_PROJECTILE`.
+    projectile_ticks: u8,
     touch_cooldown: u8,
     sniff_cooldown: u16,
     dig_cooldown: u16,
@@ -101,6 +116,8 @@ impl Default for Mind {
             attack_target: None,
             roar_target: None,
             vibration_cooldown: 0,
+            heard: None,
+            projectile_ticks: 0,
             touch_cooldown: 0,
             sniff_cooldown: 0,
             dig_cooldown: DIG_COOLDOWN,
@@ -115,6 +132,11 @@ impl Mind {
     /// Whether nothing can hurt it (`Warden.isDiggingOrEmerging`).
     pub fn underground(&self) -> bool {
         matches!(self.phase, Phase::Digging | Phase::Emerging)
+    }
+
+    /// Whether a vibration can reach it now (`Warden$VibrationUser.canReceiveVibration`).
+    pub fn listens(&self) -> bool {
+        self.vibration_cooldown == 0 && self.heard.is_none() && !self.underground()
     }
 
     /// `AngerManagement.getActiveEntity` with its anger.
@@ -209,7 +231,6 @@ pub fn tick(
     start: Vec3,
     on_ground: bool,
     players: &[Target],
-    info: impl Fn(Uuid) -> Option<PlayerSnapshot>,
     rng: &mut Rng,
     events: &mut Vec<MobEvent>,
 ) -> Step {
@@ -233,6 +254,7 @@ pub fn tick(
 
     mind.clock = mind.clock.wrapping_add(1);
     mind.vibration_cooldown = mind.vibration_cooldown.saturating_sub(1);
+    mind.projectile_ticks = mind.projectile_ticks.saturating_sub(1);
     mind.touch_cooldown = mind.touch_cooldown.saturating_sub(1);
     mind.sniff_cooldown = mind.sniff_cooldown.saturating_sub(1);
     mind.dig_cooldown = mind.dig_cooldown.saturating_sub(1);
@@ -303,20 +325,29 @@ pub fn tick(
             mind.disturb(touching.pos);
         }
         // `Warden$VibrationUser.onReceiveVibration`.
-        if mind.vibration_cooldown == 0
-            && let Some(heard) = players.iter().find(|p| {
-                p.pos.distance_to_sqr(start) <= HEARING_RANGE * HEARING_RANGE
-                    && info(p.uuid)
-                        .is_some_and(|i| !i.sneaking && !i.riding && i.vel.x.hypot(i.vel.z) > 0.05)
-            })
-        {
+        if let Some(heard) = mind.heard.take() {
             mind.vibration_cooldown = VIBRATION_COOLDOWN;
             events.push(MobEvent::Status { key, status: 61 });
             sound(events, "minecraft:entity.warden.tendril_clicks", 5.0, voice);
-            mind.increase(heard.uuid, DISTURBED);
-            listening(events, &mind);
-            if mind.active().is_some_and(|(uuid, _)| uuid == heard.uuid) {
-                mind.disturb(heard.pos);
+            let mut suspicious = heard.at;
+            if let Some((shooter, near)) = heard.shooter {
+                if let Some(near) = near {
+                    let again = mind.projectile_ticks > 0;
+                    if again {
+                        suspicious = near;
+                    }
+                    mind.increase(shooter, if again { DISTURBED } else { PROJECTILE_ANGER });
+                    listening(events, &mind);
+                }
+                mind.projectile_ticks = PROJECTILE_MEMORY;
+            } else if let Some(source) = heard.source {
+                mind.increase(source, DISTURBED);
+                listening(events, &mind);
+            }
+            if heard.shooter.is_some()
+                || (mind.active()).is_none_or(|(uuid, _)| Some(uuid) == heard.source)
+            {
+                mind.disturb(suspicious);
             }
         }
     }
@@ -480,38 +511,33 @@ mod tests {
         (store, key, rng)
     }
 
-    fn walking(sneaking: bool) -> PlayerSnapshot {
-        PlayerSnapshot {
-            sneaking,
-            vel: Vec3::new(0.2, 0.0, 0.0),
-            ..PlayerSnapshot::full_health()
-        }
-    }
+    const START: Vec3 = Vec3::new(0.5, 64.0, 0.5);
+    const THERE: Vec3 = Vec3::new(8.5, 64.0, 0.5);
 
+    /// Ticks the warden beside the player, whose steps reach it whenever it listens.
     fn run(
         store: &mut EntityStore,
         key: EntityKey,
         rng: &mut Rng,
-        info: PlayerSnapshot,
+        steps: bool,
         ticks: usize,
     ) -> (Vec<MobEvent>, Step) {
         let players = [Target {
             uuid: PLAYER,
-            pos: Vec3::new(8.5, 64.0, 0.5),
+            pos: THERE,
         }];
         let mut events = Vec::new();
         let mut step = Step::Idle;
         for _ in 0..ticks {
-            step = tick(
-                store,
-                key,
-                Vec3::new(0.5, 64.0, 0.5),
-                true,
-                &players,
-                |_| Some(info),
-                rng,
-                &mut events,
-            );
+            let mind = &mut mob::state_mut(store, key).unwrap().warden;
+            if steps && mind.listens() {
+                mind.heard = Some(Heard {
+                    at: THERE,
+                    source: Some(PLAYER),
+                    shooter: None,
+                });
+            }
+            step = tick(store, key, START, true, &players, rng, &mut events);
         }
         (events, step)
     }
@@ -526,18 +552,18 @@ mod tests {
     #[test]
     fn steps_make_it_listen_then_roar_and_only_then_attack() {
         let (mut store, key, mut rng) = warden();
-        let (events, step) = run(&mut store, key, &mut rng, walking(false), 1);
+        let (events, step) = run(&mut store, key, &mut rng, true, 1);
         assert!(events.contains(&MobEvent::Status { key, status: 61 }));
         assert_eq!(sounds(&events, "tendril_clicks"), 1);
         assert_eq!(mob::state(&store, key).unwrap().anger, 35);
         assert!(matches!(step, Step::Investigate(_)));
         // The third vibration, 80 ticks later, makes it angry: it roars and does not attack yet.
-        let (_, step) = run(&mut store, key, &mut rng, walking(false), 80);
+        let (_, step) = run(&mut store, key, &mut rng, true, 82);
         assert_eq!(step, Step::Still(Some(Vec3::new(8.5, 64.0, 0.5))));
         assert_eq!(store.data(key).unwrap().metadata.pose(), POSE_ROARING);
-        let (events, _) = run(&mut store, key, &mut rng, walking(false), 30);
+        let (events, _) = run(&mut store, key, &mut rng, true, 30);
         assert_eq!(sounds(&events, "warden.roar"), 1);
-        let (_, step) = run(&mut store, key, &mut rng, walking(false), 60);
+        let (_, step) = run(&mut store, key, &mut rng, true, 60);
         assert!(matches!(step, Step::Fight(t) if t.uuid == PLAYER));
         assert_eq!(store.data(key).unwrap().metadata.pose(), POSE_STANDING);
     }
@@ -545,14 +571,35 @@ mod tests {
     #[test]
     fn a_sneaking_player_is_not_heard_but_is_sniffed_out() {
         let (mut store, key, mut rng) = warden();
-        let (events, _) = run(&mut store, key, &mut rng, walking(true), 1);
+        let (events, _) = run(&mut store, key, &mut rng, false, 1);
         assert!(!events.contains(&MobEvent::Status { key, status: 61 }));
         assert_eq!(sounds(&events, "warden.sniff"), 1);
         assert_eq!(store.data(key).unwrap().metadata.pose(), POSE_SNIFFING);
         // Eight blocks is out of the sniff's reach: it only comes closer.
-        let (_, step) = run(&mut store, key, &mut rng, walking(true), 85);
+        let (_, step) = run(&mut store, key, &mut rng, false, 85);
         assert_eq!(mob::state(&store, key).unwrap().anger, 0);
         assert!(matches!(step, Step::Investigate(_)));
+    }
+
+    #[test]
+    fn a_second_projectile_gives_the_shooter_away() {
+        let (mut store, key, mut rng) = warden();
+        let landed = Vec3::new(0.5, 64.0, 9.5);
+        let hit = |store: &mut EntityStore, rng: &mut Rng| {
+            let mind = &mut mob::state_mut(store, key).unwrap().warden;
+            assert!(mind.listens());
+            mind.heard = Some(Heard {
+                at: landed,
+                source: None,
+                shooter: Some((PLAYER, Some(THERE))),
+            });
+            run(store, key, rng, false, 1).1
+        };
+        assert_eq!(hit(&mut store, &mut rng), Step::Investigate(landed));
+        run(&mut store, key, &mut rng, false, 40);
+        assert_eq!(hit(&mut store, &mut rng), Step::Investigate(THERE));
+        // Ten for the first, 35 for the second, less what faded in between.
+        assert_eq!(mob::state(&store, key).unwrap().anger, 43);
     }
 
     #[test]
@@ -561,7 +608,7 @@ mod tests {
         let state = mob::state_mut(&mut store, key).unwrap();
         state.last_killer = Some(PLAYER);
         state.hurt_time = mob::HURT_COOLDOWN - 1;
-        let (_, step) = run(&mut store, key, &mut rng, walking(true), 1);
+        let (_, step) = run(&mut store, key, &mut rng, false, 1);
         assert!(matches!(step, Step::Fight(t) if t.uuid == PLAYER));
         let state = mob::state(&store, key).unwrap();
         assert_eq!((state.anger, state.special_cooldown), (100, 200));
@@ -578,7 +625,6 @@ mod tests {
                 Vec3::new(0.5, 64.0, 0.5),
                 true,
                 &[],
-                |_| None,
                 &mut rng,
                 &mut events,
             );
