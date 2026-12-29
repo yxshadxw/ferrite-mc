@@ -134,6 +134,9 @@ fn rule(key: &str, value: Tag) -> (String, Tag) {
             value = Tag::Int(if value == Tag::Byte(0) { 0 } else { 128 });
             "fire_spread_radius_around_player".into()
         }
+        "maxCommandForkCount" => "max_command_forks".into(),
+        "commandBlocksEnabled" => "command_blocks_work".into(),
+        "spawnerBlocksEnabled" => "spawner_blocks_work".into(),
         "doTraderSpawning" => "spawn_wandering_traders".into(),
         "commandModificationBlockLimit" => "max_block_modifications".into(),
         "snowAccumulationHeight" => "max_snow_accumulation_height".into(),
@@ -477,6 +480,17 @@ mod tests {
         ] {
             assert_eq!(destination(Path::new(a)), Path::new(b));
         }
+    }
+    #[test]
+    fn renamed_rules() {
+        assert_eq!(
+            rule("maxCommandForkCount", "42".into()),
+            ("minecraft:max_command_forks".into(), Tag::Int(42))
+        );
+        assert_eq!(
+            rule("commandBlocksEnabled", "false".into()),
+            ("minecraft:command_blocks_work".into(), Tag::Byte(0))
+        );
     }
     #[test]
     fn split_level() {

@@ -289,23 +289,18 @@ pub(super) fn upgrade(
         let status = match original.trim_start_matches("minecraft:") {
             "fullchunk" | "postprocessed" | "finalized" => "full",
             "heightmaps" => "spawn",
-            "liquid_carvers" => "carvers",
-            "light" => "light",
-            "structure_references" => "structure_references",
+            "carved" | "liquid_carved" | "liquid_carvers" | "carvers" | "noise" | "surface"
+            | "base" => "terrain",
+            "decorated" => "features",
+            "lighted" => "light",
+            "mobs_spawned" => "spawn",
             "" => "empty",
             s => s,
         };
         if overworld
             && matches!(
                 status,
-                "full"
-                    | "spawn"
-                    | "light"
-                    | "features"
-                    | "initialize_light"
-                    | "carvers"
-                    | "surface"
-                    | "noise"
+                "full" | "spawn" | "light" | "features" | "initialize_light" | "terrain"
             )
         {
             let mut blend = Compound::new();
@@ -320,6 +315,9 @@ pub(super) fn upgrade(
                 || format!("minecraft:{status}"),
                 |_| text(c, "Status").to_owned(),
             );
+        if ferrite_data::registries::id("chunk_status", &status).is_none() {
+            issues.add("unknown chunk status", &status);
+        }
         c.insert("Status".into(), status.into());
     }
     Ok(())
@@ -328,6 +326,23 @@ pub(super) fn upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partially_generated_chunks_use_registered_status() {
+        for (old, expected) in [
+            ("carved", "minecraft:terrain"),
+            ("liquid_carved", "minecraft:terrain"),
+            ("decorated", "minecraft:features"),
+            ("minecraft:carvers", "minecraft:terrain"),
+        ] {
+            let mut c = Compound::new();
+            c.insert("Status".into(), old.into());
+            c.insert("sections".into(), Tag::List(List::End));
+            let mut issues = Issues::default();
+            upgrade(&mut c, 2860, true, &mut issues).unwrap();
+            assert_eq!(text(&c, "Status"), expected);
+            assert!(issues.0.is_empty());
+        }
+    }
     #[test]
     fn modern_block_state_fields_and_unknown_ids() {
         let Tag::Compound(mut c)=ferrite_nbt::snbt::parse(r#"{Status:full,sections:[{Y:0b,block_states:{palette:[{Name:"mod:block",Properties:{lit:"true"}}]}}]}"#).unwrap() else {panic!()};
