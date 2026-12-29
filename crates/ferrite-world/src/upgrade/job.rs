@@ -211,7 +211,7 @@ impl Job {
             && matches!(folder, "region" | "entities" | "poi")
             && rel.starts_with("dimensions")
         {
-            self.region(&mut report, path, &dest, rx, rz)?;
+            self.region(&mut report, path, &dir, rx, rz)?;
         } else if path == Path::new("level.dat") {
             let (name, mut root) = read_dat(&source)?;
             let Some(Tag::Compound(d)) = root.get_mut("Data") else {
@@ -243,6 +243,19 @@ impl Job {
             if rel.starts_with("players/data") {
                 player::export(&dir, name, &root, &mut issues)?;
             }
+            if rel == Path::new("data/minecraft/scoreboard.dat")
+                && !self
+                    .source
+                    .join("data/ferrite/command_state.dat")
+                    .try_exists()?
+                && let Some(Tag::Compound(data)) = root.get("data")
+            {
+                write_dat(
+                    &dir.join("data/ferrite/command_state.dat"),
+                    "",
+                    companions::command_state(data),
+                )?;
+            }
             write_dat(&dest, &root_name, root)?;
         } else if path != Path::new("session.lock")
             && !(name.ends_with(".mcc") && matches!(folder, "region" | "entities" | "poi"))
@@ -258,7 +271,7 @@ impl Job {
         &self,
         report: &mut File,
         path: &Path,
-        dest: &Path,
+        tree: &Path,
         rx: i32,
         rz: i32,
     ) -> io::Result<()> {
@@ -267,6 +280,8 @@ impl Job {
         }
         let src = self.source.join(path);
         let region = RegionFile::offline(&src, rx, rz);
+        let destination = tree.join(metadata::destination(path));
+        let dest = destination.as_path();
         let output = RegionFile::offline(dest, rx, rz);
         let parent = dest.parent().unwrap();
         let terrain = parent.ends_with("region");
@@ -309,6 +324,11 @@ impl Job {
             };
             match decode() {
                 Ok((name, mut c)) => {
+                    if parent.ends_with("entities")
+                        && matches!(c.get("Entities"),Some(Tag::List(List::Compound(items))) if !items.is_empty())
+                    {
+                        companions::sidecar(tree, parent.parent().unwrap(), x, z, &c)?;
+                    }
                     if terrain
                         && let Some(Tag::List(List::Compound(items))) = c.get("Entities")
                         && !items.is_empty()
@@ -321,6 +341,7 @@ impl Job {
                         ]
                         .into_iter()
                         .collect();
+                        companions::sidecar(tree, parent.parent().unwrap(), x, z, &data)?;
                         write_chunk(&entities, x, z, "", data)?;
                     }
                     write_chunk(&output, x, z, &name, c)?;
@@ -356,6 +377,22 @@ impl Job {
                     .map_err(|e| err(format!("assembling {}: {e}", out.display())))
             })
         })?;
+        // Ferrite still opens Nether and End Anvil terrain from their old paths.
+        // Never hard-link these to the vanilla copies. Later writes must be independent.
+        for (dim, legacy) in [("the_nether", "DIM-1"), ("the_end", "DIM1")] {
+            let source = ready.join("dimensions/minecraft").join(dim).join("region");
+            if source.is_dir() {
+                let target = ready.join(legacy).join("region");
+                fs::create_dir_all(&target)?;
+                for file in fs::read_dir(source)? {
+                    let file = file?;
+                    if file.file_type()?.is_file() {
+                        let mut out = File::create_new(target.join(file.file_name()))?;
+                        io::copy(&mut File::open(file.path())?, &mut out)?;
+                    }
+                }
+            }
+        }
         Ok(ready)
     }
 }
@@ -380,7 +417,7 @@ fn read_dat(path: &Path) -> io::Result<(String, Compound)> {
     };
     Ok((name, root))
 }
-fn write_dat(path: &Path, name: &str, root: Compound) -> io::Result<()> {
+pub(super) fn write_dat(path: &Path, name: &str, root: Compound) -> io::Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     fs::write(
         path,

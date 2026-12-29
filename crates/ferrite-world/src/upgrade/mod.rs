@@ -3,6 +3,7 @@ use std::{fs, io, path::Path};
 
 use crate::DATA_VERSION;
 use ferrite_nbt::{Compound, Tag, binary};
+mod companions;
 mod fixes;
 mod job;
 mod metadata;
