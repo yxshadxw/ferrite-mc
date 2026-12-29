@@ -336,29 +336,35 @@ fn offset(pos: [i32; 3], direction: Direction) -> [i32; 3] {
 
 mod tripwire;
 
-/// What the hot redstone loops ask about a block state, as bits of one byte per state, so they
+/// What the hot redstone loops ask about a block state, as bits of one number per state, so they
 /// do not compare block names.
 mod class {
     use super::{blocks, can_hold_wire_by_name, is_signal_source_by_name, name, reacts};
 
-    pub(super) const WIRE: u8 = 1;
+    pub(super) const WIRE: u16 = 1;
     /// `BlockState.isRedstoneConductor`.
-    pub(super) const CONDUCTOR: u8 = 1 << 1;
+    pub(super) const CONDUCTOR: u16 = 1 << 1;
     /// `BlockState.isSignalSource`; every block that can emit any signal is one.
-    pub(super) const SOURCE: u8 = 1 << 2;
-    pub(super) const PISTON: u8 = 1 << 3;
+    pub(super) const SOURCE: u16 = 1 << 2;
+    pub(super) const PISTON: u16 = 1 << 3;
     /// A wire on top of this block is reachable from the side (`canSurviveOn` or a trapdoor).
-    pub(super) const HOLDS_WIRE: u8 = 1 << 4;
+    pub(super) const HOLDS_WIRE: u16 = 1 << 4;
     /// `Redstone::update_component` does something for this block.
-    pub(super) const REACTS: u8 = 1 << 5;
+    pub(super) const REACTS: u16 = 1 << 5;
+    /// It breaks as soon as it hears of a change without a block that holds it.
+    pub(super) const NEEDS_FLOOR: u16 = 1 << 6;
+    pub(super) const DISPENSES: u16 = 1 << 7;
+    pub(super) const LIQUID: u16 = 1 << 8;
+    /// A rail that curves.
+    pub(super) const TRACK: u16 = 1 << 9;
 
-    pub(super) fn of(state: u16) -> u8 {
-        static TABLE: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+    pub(super) fn of(state: u16) -> u16 {
+        static TABLE: std::sync::LazyLock<Box<[u16]>> = std::sync::LazyLock::new(|| {
             (0..blocks::STATE_COUNT)
                 .map(|id| {
                     let state = id as u16;
                     let name = name(state).unwrap_or("");
-                    let bit = |on: bool, bit: u8| if on { bit } else { 0 };
+                    let bit = |on: bool, bit: u16| if on { bit } else { 0 };
                     bit(name == "redstone_wire", WIRE)
                         | bit(
                             ferrite_data::block_props::get(state).is_redstone_conductor,
@@ -371,13 +377,24 @@ mod class {
                             HOLDS_WIRE,
                         )
                         | bit(reacts(name), REACTS)
+                        | bit(
+                            matches!(name, "redstone_wire" | "repeater" | "comparator")
+                                || name.ends_with("rail"),
+                            NEEDS_FLOOR,
+                        )
+                        | bit(
+                            matches!(name, "dispenser" | "dropper" | "crafter"),
+                            DISPENSES,
+                        )
+                        | bit(ferrite_fluid::is_liquid_block(u32::from(state)), LIQUID)
+                        | bit(name == "rail", TRACK)
                 })
                 .collect()
         });
         TABLE.get(usize::from(state)).copied().unwrap_or(0)
     }
 
-    pub(super) fn has(state: u16, bits: u8) -> bool {
+    pub(super) fn has(state: u16, bits: u16) -> bool {
         of(state) & bits != 0
     }
 }
@@ -1137,7 +1154,9 @@ fn power_from(
 /// The powered blocks with a `neighborChanged` but no `onPlace`.
 fn ignores_its_own_placement(state: u16) -> bool {
     name(state).is_some_and(|name| {
-        matches!(name, "bell" | "note_block" | "redstone_lamp")
+        matches!(name, "bell" | "note_block" | "redstone_lamp" | "comparator")
+            || name.ends_with("_head")
+            || name.ends_with("_skull")
             || name.ends_with("_door")
             || name.ends_with("_trapdoor")
             || name.ends_with("_fence_gate")
@@ -1330,6 +1349,20 @@ pub(super) fn toggle_wire(
     (next != state).then_some(next)
 }
 
+fn power_of_wire(state: u16) -> u8 {
+    WireStates::get()
+        .decode(state)
+        .map_or(0, |(power, _)| power)
+}
+
+/// The wire `state` reaching out to every side.
+fn crossed(state: u16) -> Option<u16> {
+    let states = WireStates::get();
+    let (power, sides) = states.decode(state)?;
+    let side = SIDES.iter().position(|&side| side == "side")? as u8;
+    (sides == [0; 4]).then(|| states.encoded[WireStates::index(power, [side; 4])])
+}
+
 fn with_wire_shape(
     state: u16,
     power: u8,
@@ -1517,9 +1550,10 @@ enum Kind {
     Diode,
     Torch,
     Button,
-    ObserverPulse,
-    ObserverOff,
-    Daylight,
+    /// It starts the pulse of an observer or ends it, whichever is due then.
+    Observer,
+    // 4 was the end of a pulse; files may still say so.
+    Daylight = 5,
     LampOff,
     /// `TripWireHookBlock.tick`.
     Hook,
@@ -1619,7 +1653,8 @@ pub struct BlockCue {
 #[derive(Debug, Default)]
 pub struct Redstone {
     /// Blocks set by a command since the last pass (see [`Redstone::set_by_command`]).
-    set_by_command: FxSet<[i32; 3]>,
+    /// With what was there before.
+    set_by_command: FxMap<[i32; 3], Option<u16>>,
     /// Entities other than players this tick (set by the region before [`Redstone::tick`]).
     occupants: Vec<Occupant>,
     /// When a pressed plate looks again (`getPressedTime` after the last check).
@@ -1638,7 +1673,19 @@ pub struct Redstone {
     queue: BinaryHeap<Reverse<QueuedTick>>,
     /// Reused list of the ticks due this tick.
     due_scratch: Vec<([i32; 3], Kind)>,
+    /// The ticks of this moment that did not run yet. A block may ask for another meanwhile.
+    running: FxSet<([i32; 3], Kind)>,
     dirty: VecDeque<[i32; 3]>,
+    /// Wires that only turned their sides.
+    turned: Vec<[i32; 3]>,
+    /// What stood where a block changed, for those the region knows it of.
+    known: FxMap<[i32; 3], u16>,
+    /// Components that broke because nothing held them, to be told to those around them.
+    gone: VecDeque<([i32; 3], u16)>,
+    /// The same for the region, which drops them.
+    fallen: Vec<([i32; 3], u16)>,
+    /// Components other than wires that switched: the blocks around them see a new shape.
+    reshaped: Vec<[i32; 3]>,
     wires: FxSet<[i32; 3]>,
     /// Computed comparator strength per position (the state only carries `powered`).
     analog: FxMap<[i32; 3], u8>,
@@ -1662,6 +1709,14 @@ pub struct Redstone {
     /// events (`PistonBaseBlock.checkIfExtend`).
     pistons: Vec<[i32; 3]>,
     told_pistons: FxSet<[i32; 3]>,
+    /// Dispensers, droppers and crafters told of a change.
+    dispensers: Vec<[i32; 3]>,
+    /// Fluids told of a change two steps away.
+    fluids: Vec<[i32; 3]>,
+    /// Whether the change that is being told of is one of something that sends power.
+    from_source: bool,
+    /// Whether the block that is gone broke as a command set it.
+    fleeting: bool,
 }
 
 /// What stood where a block changed, as far as it is known.
@@ -1669,7 +1724,11 @@ pub struct Redstone {
 enum Before {
     /// The same block in another state.
     Same,
+    /// The same wire with other sides: only the shape is another one.
+    Shape,
     Was(u16),
+    /// A component that broke for want of support tells everything two blocks around.
+    Fell(u16),
     Unknown,
 }
 
@@ -1718,8 +1777,8 @@ impl Redstone {
             Kind::Diode,
             Kind::Torch,
             Kind::Button,
-            Kind::ObserverPulse,
-            Kind::ObserverOff,
+            Kind::Observer,
+            Kind::Observer,
             Kind::Daylight,
             Kind::LampOff,
             Kind::Hook,
@@ -1744,15 +1803,20 @@ impl Redstone {
 
     /// `TickNextTickData`/`willTickThisTick`: a tick for this block is already due now.
     fn will_tick_this_tick(&self, pos: [i32; 3], kind: Kind) -> bool {
-        self.scheduled
-            .get(&(pos, kind))
-            .is_some_and(|due| *due <= self.clock)
+        self.running.contains(&(pos, kind))
     }
 
     /// `Level.markAndNotifyBlock`: notify the changed block and its six neighbours.
     pub fn blocks_changed(&mut self, world: &mut impl RedstoneWorld, positions: &[[i32; 3]]) {
         for &pos in positions {
-            self.after_change(world, pos, true, Before::Unknown);
+            // What broke as it was set was never seen by a wire.
+            self.fleeting = self.set_by_command.contains_key(&pos) && self.known.contains_key(&pos);
+            // What a command set may be gone again already.
+            let before = (self.known.get(&pos).copied())
+                .or_else(|| self.set_by_command.get(&pos).copied().flatten())
+                .map_or(Before::Unknown, Before::Was);
+            self.after_change(world, pos, true, before);
+            self.fleeting = false;
             self.line_changed(world, pos);
             // `ShelfBlock.onPlace`: a shelf placed with power joins the row beside it.
             if let Some(state) = world.block(pos)
@@ -1766,13 +1830,29 @@ impl Redstone {
             }
         }
         self.set_by_command.clear();
+        self.known.clear();
         self.sheared.clear();
     }
 
     /// `/setblock` tells the neighbours of a block, not the block: a gate, lamp, bell or note
     /// block without an `onPlace` keeps the state it was given beside a power source.
-    pub fn set_by_command(&mut self, pos: [i32; 3]) {
-        self.set_by_command.insert(pos);
+    pub fn set_by_command(&mut self, pos: [i32; 3], before: Option<u16>) {
+        self.set_by_command.insert(pos, before);
+    }
+
+    /// What stood at `pos` before the change the next pass hears of.
+    pub fn was_there(&mut self, pos: [i32; 3], before: u16) {
+        self.known.insert(pos, before);
+    }
+
+    /// The components that broke, for the region to drop.
+    pub fn take_fallen(&mut self) -> Vec<([i32; 3], u16)> {
+        std::mem::take(&mut self.fallen)
+    }
+
+    /// The components that switched.
+    pub fn take_reshaped(&mut self) -> Vec<[i32; 3]> {
+        std::mem::take(&mut self.reshaped)
     }
 
     /// Re-evaluates a change another region made across the boundary. It never wakes back to
@@ -1783,7 +1863,7 @@ impl Redstone {
         pos: [i32; 3],
         origin: [i32; 3],
     ) {
-        self.after_change(world, pos, false, Before::Same);
+        self.tell(world, pos);
         // `ObserverBlock.updateShape`: an observer looking at the changed block across the
         // boundary pulses; the region that made the change cannot schedule it.
         if let Some(state) = world.block(pos)
@@ -1791,7 +1871,7 @@ impl Redstone {
             && facing(state).is_some_and(|facing| offset(pos, facing) == origin)
             && !property_bool(state, "powered")
         {
-            self.schedule(pos, Kind::ObserverPulse, 2);
+            self.schedule(pos, Kind::Observer, 2);
         }
     }
 
@@ -1807,6 +1887,23 @@ impl Redstone {
     /// Note blocks powered this tick (`[pos, state]`), played by the region.
     pub fn take_notes(&mut self) -> Vec<([i32; 3], u16)> {
         std::mem::take(&mut self.notes)
+    }
+
+    /// The dispensers, droppers and crafters that heard of a change since the last time.
+    pub fn take_told_dispensers(&mut self) -> Vec<[i32; 3]> {
+        std::mem::take(&mut self.dispensers)
+    }
+
+    /// The fluids that heard of a change since the last time.
+    pub fn take_told_fluids(&mut self) -> Vec<[i32; 3]> {
+        std::mem::take(&mut self.fluids)
+    }
+
+    /// The piston at `pos` has just answered whatever it was told.
+    pub fn piston_answered(&mut self, pos: [i32; 3]) {
+        if self.told_pistons.remove(&pos) {
+            self.pistons.retain(|&told| told != pos);
+        }
     }
 
     pub fn has_told_pistons(&self) -> bool {
@@ -1905,7 +2002,7 @@ impl Redstone {
                     && facing(state) == Some(direction.opposite())
                     && !property_bool(state, "powered")
                 {
-                    self.schedule(neighbour, Kind::ObserverPulse, 2);
+                    self.schedule(neighbour, Kind::Observer, 2);
                 }
             }
         }
@@ -1922,8 +2019,8 @@ impl Redstone {
             return;
         };
         if !property_bool(state, "powered") {
-            self.schedule(pos, Kind::ObserverPulse, 2);
-        } else if !self.scheduled.contains_key(&(pos, Kind::ObserverOff)) {
+            self.schedule(pos, Kind::Observer, 2);
+        } else if !self.scheduled.contains_key(&(pos, Kind::Observer)) {
             self.unpulse_observer(world, pos);
         }
     }
@@ -2052,6 +2149,10 @@ impl Redstone {
             let key = (pos, kind);
             if self.scheduled.get(&key) == Some(&time) && self.sequence.get(&key) == Some(&order) {
                 if world.ticking(pos) {
+                    self.scheduled.remove(&key);
+                    self.priorities.remove(&key);
+                    self.sequence.remove(&key);
+                    self.running.insert(key);
                     due.push(key);
                 } else {
                     frozen.push(entry);
@@ -2060,15 +2161,21 @@ impl Redstone {
         }
         self.queue.extend(frozen);
         for &(pos, kind) in &due {
-            self.scheduled.remove(&(pos, kind));
-            self.priorities.remove(&(pos, kind));
-            self.sequence.remove(&(pos, kind));
+            self.running.remove(&(pos, kind));
             match kind {
                 Kind::Diode => self.update_diode(world, pos),
                 Kind::Torch => self.update_torch(world, pos),
                 Kind::Button => self.release_button(world, pos),
-                Kind::ObserverPulse => self.pulse_observer(world, pos),
-                Kind::ObserverOff => self.unpulse_observer(world, pos),
+                Kind::Observer => {
+                    if world
+                        .block(pos)
+                        .is_some_and(|state| property_bool(state, "powered"))
+                    {
+                        self.unpulse_observer(world, pos);
+                    } else {
+                        self.pulse_observer(world, pos);
+                    }
+                }
                 Kind::Daylight => self.update_daylight(world, pos),
                 Kind::LampOff => self.lamp_off(world, pos),
                 Kind::Hook => self.tick_hook(world, pos),
@@ -2080,13 +2187,24 @@ impl Redstone {
 
     fn flush_dirty(&mut self, world: &mut impl RedstoneWorld) {
         let mut budget = UPDATE_LIMIT;
-        while let Some(pos) = self.dirty.pop_front() {
+        loop {
+            let (pos, before) = if let Some((pos, state)) = self.gone.pop_front() {
+                (pos, Before::Fell(state))
+            } else if let Some(pos) = self.dirty.pop_front() {
+                (pos, Before::Same)
+            } else if let Some(pos) = self.turned.pop() {
+                (pos, Before::Shape)
+            } else {
+                break;
+            };
             if budget == 0 {
                 self.dirty.clear();
+                self.turned.clear();
+                self.gone.clear();
                 break;
             }
             budget -= 1;
-            self.after_change(world, pos, true, Before::Same);
+            self.after_change(world, pos, true, before);
         }
     }
 
@@ -2108,7 +2226,9 @@ impl Redstone {
                 let Some(next) = with_wire_shape(state, power, world, wire) else {
                     continue;
                 };
-                if next != state {
+                if next != state && power_of_wire(next) == power_of_wire(state) {
+                    self.turn_wire(world, wire, state);
+                } else if next != state {
                     self.write(world, wire, next);
                     rewired += 1;
                     // A wire that changed may reach components directly next to it.
@@ -2139,6 +2259,88 @@ impl Redstone {
         }
         world.set_block(pos, state);
         self.dirty.push_back(pos);
+        self.watched(world, pos);
+        self.reshape(world, pos, state);
+    }
+
+    /// `ObserverBlock.updateShape` of the observers that look at `pos`. They see the change before
+    /// whatever changed there asks for a tick of its own.
+    fn watched(&mut self, world: &impl RedstoneWorld, pos: [i32; 3]) {
+        for direction in UPDATE_ORDER {
+            let at = offset(pos, direction);
+            // One that is already pulsing ignores it.
+            if let Some(state) = world.block(at)
+                && is_observer(state)
+                && facing(state) == Some(direction.opposite())
+                && !property_bool(state, "powered")
+            {
+                self.schedule(at, Kind::Observer, 2);
+            }
+        }
+    }
+
+    /// The sides of a wire follow what is beside it at once; its power comes later.
+    fn turn_wire(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], state: u16) {
+        if let Some(next) = with_wire_shape(state, power_of_wire(state), world, pos)
+            && next != state
+        {
+            world.set_block(pos, next);
+            self.turned.push(pos);
+            self.watched(world, pos);
+            self.reshape(world, pos, next);
+        }
+    }
+
+    /// The blocks around `pos` see a new shape there. Few of them mind one of a wire.
+    fn reshape(&mut self, world: &impl RedstoneWorld, pos: [i32; 3], state: u16) {
+        let hangs = |direction: Direction| {
+            world.block(offset(pos, direction)).is_some_and(|state| {
+                state != 0
+                    && !is_wire(state)
+                    && !is_conductor(state)
+                    && (direction == Direction::Up || holder(state) == Some(direction.opposite()))
+            })
+        };
+        if !is_wire(state) || Direction::ALL.into_iter().any(hangs) {
+            self.reshaped.push(pos);
+        }
+    }
+
+    /// A wire, diode or rail that hears of a change and has lost its hold breaks
+    /// (`DiodeBlock.neighborChanged`, `RedStoneWireBlock.neighborChanged`,
+    /// `BaseRailBlock.neighborChanged`). Returns whether it did.
+    fn falls(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], state: u16) -> bool {
+        let Some(below) = world.block(offset(pos, Direction::Down)) else {
+            return false;
+        };
+        if !class::has(state, class::NEEDS_FLOOR) {
+            return false;
+        }
+        let leans = |world: &_| {
+            // `BaseRailBlock.shouldBeRemoved`: a slope leans on the block it climbs.
+            let Some(up) = property(state, "shape").and_then(|s| s.strip_prefix("ascending_"))
+            else {
+                return true;
+            };
+            let side = HORIZONTAL
+                .into_iter()
+                .find(|&side| super::neighbors::direction_key(side) == up);
+            side.and_then(|side| RedstoneWorld::block(world, offset(pos, side)))
+                .is_none_or(super::neighbors::supports_rigid)
+        };
+        let holds = if is_wire(state) {
+            can_hold_wire(below)
+        } else {
+            (class::has(below, class::CONDUCTOR) || super::neighbors::supports_rigid(below))
+                && (is_repeater(state) || is_comparator(state) || leans(world))
+        };
+        if holds {
+            return false;
+        }
+        world.set_block(pos, super::neighbors::left_behind(state, 0));
+        self.gone.push_back((pos, state));
+        self.fallen.push((pos, state));
+        true
     }
 
     fn after_change(
@@ -2150,37 +2352,38 @@ impl Redstone {
     ) {
         let mut wakes = Vec::new();
         let now = world.block(pos).unwrap_or(0);
-        for dx in -2..=2 {
-            for dy in -2..=1 {
-                for dz in -2..=2 {
-                    let candidate = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
-                    let Some(candidate_state) = world.block(candidate) else {
-                        continue;
-                    };
-                    let class = class::of(candidate_state);
-                    if class & (class::PISTON | class::WIRE) == 0 {
-                        continue;
-                    }
-                    if class & class::PISTON != 0
-                        && tells(pos, now, before, candidate)
-                        && self.told_pistons.insert(candidate)
-                    {
-                        self.pistons.push(candidate);
-                    }
-                    // Wires link diagonally up and down staircases, so a change reaches wires
-                    // one block away in any direction.
-                    if is_wire(candidate_state) && dx.abs() <= 1 && dy.abs() <= 1 && dz.abs() <= 1 {
-                        self.wires.insert(candidate);
-                    }
-                }
-            }
-        }
-        if world.block(pos).is_some_and(is_wire) {
+        let commanded = self.set_by_command.contains_key(&pos);
+        let stood = match before {
+            Before::Was(state) | Before::Fell(state) => Some(state),
+            _ => None,
+        };
+        let arrived = stood.is_some_and(|before| name(before) != name(now));
+        if matches!(before, Before::Shape) {
+        } else if is_wire(now) {
             self.wires.insert(pos);
-        } else if let Some(state) = world.block(pos)
-            && !(self.set_by_command.contains(&pos) && ignores_its_own_placement(state))
+        } else if commanded && is_observer(now) {
+            self.observer_arrived(world, pos);
+        } else if commanded && is_repeater(now) {
+            self.update_lock(world, pos, now);
+        } else if class::has(now, class::NEEDS_FLOOR)
+            && super::rails::is_rail(now)
+            && (arrived || matches!(before, Before::Unknown))
         {
-            self.update_component(world, pos, state);
+            self.connect_rail(world, pos, true);
+            let now = world.block(pos).unwrap_or(now);
+            self.update_component(world, pos, now);
+        } else if is_piston(now) {
+            // `PistonBaseBlock.onPlace`.
+            if arrived {
+                self.tell(world, pos);
+            }
+        } else if !(commanded && ignores_its_own_placement(now)) {
+            self.update_component(world, pos, now);
+        }
+        // `updateShape` of the six blocks beside it.
+        let still = matches!(before, Before::Same | Before::Shape);
+        if !still {
+            self.watched(world, pos);
         }
         for direction in UPDATE_ORDER {
             let neighbour = offset(pos, direction);
@@ -2191,48 +2394,149 @@ impl Redstone {
                 continue;
             };
             if is_wire(state) {
-                self.wires.insert(neighbour);
-            } else if is_observer(state) && facing(state) == Some(direction.opposite()) {
-                // `ObserverBlock.updateShape`: the observer saw a block change in front;
-                // one that is already pulsing ignores it.
-                if !property_bool(state, "powered") {
-                    self.schedule(neighbour, Kind::ObserverPulse, 2);
+                // It had reached out to what was here and lets go of it as a cross.
+                let reached = |other: u16| should_connect_to(other, Some(direction.opposite()));
+                if direction != Direction::Up
+                    && direction != Direction::Down
+                    && !self.fleeting
+                    && stood.is_some_and(reached)
+                    && !reached(now)
+                    && let Some(cross) = crossed(state)
+                {
+                    self.turn_wire(world, neighbour, cross);
+                    if world.block(neighbour) == Some(state) {
+                        world.set_block(neighbour, cross);
+                    }
+                } else if !still {
+                    self.turn_wire(world, neighbour, state);
                 }
-            } else {
-                self.update_component(world, neighbour, state);
+                self.wires.insert(neighbour);
+            } else if is_repeater(state) {
+                self.update_lock(world, neighbour, state);
             }
         }
-        // Strong power reaches components through one conductive block. A lever on a wall
-        // powers the stone behind it, which in turn powers the torch standing on that stone.
-        for direction in UPDATE_ORDER {
-            let carrier = offset(pos, direction);
-            let Some(carrier_state) = world.block(carrier) else {
-                if wake {
-                    wakes.push((carrier, pos));
-                }
-                continue;
-            };
-            if !is_conductor(carrier_state) {
-                continue;
-            }
-            for inner in UPDATE_ORDER {
-                let target = offset(carrier, inner);
-                if target == pos {
-                    continue;
-                }
-                if let Some(state) = world.block(target) {
-                    if is_wire(state) {
-                        self.wires.insert(target);
-                    } else {
-                        // Lamps, note blocks and the like are conductive consumers too.
-                        self.update_component(world, target, state);
+        // Wires link up and down staircases (`updateIndirectNeighbourShapes`).
+        let wired = |before| match before {
+            Before::Same | Before::Shape => false,
+            Before::Was(state) | Before::Fell(state) => is_wire(state),
+            Before::Unknown => true,
+        };
+        if is_wire(now) || wired(before) {
+            for side in HORIZONTAL {
+                for way in [Direction::Down, Direction::Up] {
+                    let beside = offset(offset(pos, side), way);
+                    if world.block(beside).is_some_and(is_wire) {
+                        self.wires.insert(beside);
                     }
-                } else if wake {
-                    // Strong power carried through this conductor reaches a block the
-                    // neighbouring region owns.
-                    wakes.push((target, pos));
                 }
             }
+        }
+        // `PistonHeadBlock.affectNeighborsAfterRemoval`: a piston does not outlive its head.
+        if let Some(head) = stood.filter(|&state| arrived && name(state) == Some("piston_head"))
+            && let Some(front) = facing(head)
+        {
+            let base = offset(pos, front.opposite());
+            if let Some(state) = world.block(base)
+                && super::piston::piston(state)
+                    == Some((front, property(head, "type") == Some("sticky"), true))
+            {
+                world.set_block(base, 0);
+                self.gone.push_back((base, state));
+                self.fallen.push((base, state));
+            }
+        }
+        // `neighborChanged` of those who hear of it.
+        let told = Told::of(pos, now, before, commanded);
+        self.from_source = class::has(now, class::SOURCE)
+            || (told.all || told.around[0].is_some())
+                && stood.is_some_and(|state| class::has(state, class::SOURCE));
+        if told.beside {
+            for direction in UPDATE_ORDER {
+                self.tell(world, offset(pos, direction));
+            }
+        } else {
+            for direction in UPDATE_ORDER {
+                let other = offset(pos, direction);
+                if told.reaches(other) {
+                    self.tell(world, other);
+                }
+            }
+        }
+        for step in RING.iter() {
+            let other = [pos[0] + step[0], pos[1] + step[1], pos[2] + step[2]];
+            let hears = told.reaches(other)
+                || told.output
+                    && step[1] == 0
+                    && (step[0] == 0 || step[2] == 0)
+                    && world.block(other).is_some_and(is_comparator)
+                    && (world.block([pos[0] + step[0] / 2, pos[1], pos[2] + step[2] / 2]))
+                        .is_some_and(is_conductor);
+            if hears
+                && world
+                    .block(other)
+                    .is_some_and(|state| class::has(state, class::LIQUID))
+            {
+                self.fluids.push(other);
+            }
+            if hears && !self.tell(world, other) && wake {
+                // Most of the cells two steps away hold nothing that listens.
+                let listens = world.signal_block(other).is_none_or(|state| {
+                    class::has(
+                        state,
+                        class::WIRE
+                            | class::PISTON
+                            | class::REACTS
+                            | class::DISPENSES
+                            | class::LIQUID
+                            | class::TRACK,
+                    )
+                });
+                if listens {
+                    wakes.push((other, pos));
+                }
+            }
+        }
+        // Whoever changes blocks himself tells the fluids beside them.
+        if matches!(before, Before::Same) {
+            self.fluids.extend(
+                UPDATE_ORDER
+                    .map(|side| offset(pos, side))
+                    .into_iter()
+                    .filter(|&at| {
+                        (told.beside || told.reaches(at))
+                            && world
+                                .block(at)
+                                .is_some_and(|state| class::has(state, class::LIQUID))
+                    }),
+            );
+        }
+        // `RedStoneWireBlock.updateNeighborsOfNeighboringWires`.
+        if arrived && (is_wire(now) || stood.is_some_and(is_wire)) {
+            for side in HORIZONTAL {
+                let beside = offset(pos, side);
+                let solid = world.block(beside).is_some_and(is_conductor);
+                let way = if solid {
+                    Direction::Up
+                } else {
+                    Direction::Down
+                };
+                for wire in [beside, offset(beside, way)] {
+                    if world.block(wire).is_some_and(is_wire) {
+                        for direction in UPDATE_ORDER {
+                            self.tell(world, offset(wire, direction));
+                        }
+                        for step in RING.iter() {
+                            self.tell(
+                                world,
+                                [wire[0] + step[0], wire[1] + step[1], wire[2] + step[2]],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if told.itself {
+            self.tell(world, pos);
         }
         wakes.sort_unstable();
         wakes.dedup();
@@ -2241,8 +2545,44 @@ impl Redstone {
         }
     }
 
+    /// `neighborChanged` of the block at `pos`. False if this region does not know the block.
+    fn tell(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3]) -> bool {
+        let Some(state) = world.block(pos) else {
+            return false;
+        };
+        if is_piston(state) {
+            if self.told_pistons.insert(pos) {
+                self.pistons.push(pos);
+            }
+        } else if class::has(state, class::DISPENSES) {
+            self.dispensers.push(pos);
+        } else if class::has(state, class::TRACK) {
+            if !self.falls(world, pos, state)
+                && self.from_source
+                && super::rails::switches(|at| world.block(at), pos)
+            {
+                self.connect_rail(world, pos, false);
+            }
+        } else if is_wire(state) {
+            if !self.falls(world, pos, state) {
+                self.wires.insert(pos);
+            }
+        } else {
+            self.update_component(world, pos, state);
+        }
+        true
+    }
+
+    /// `BaseRailBlock.updateDir`.
+    fn connect_rail(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], placed: bool) {
+        let powered = input_power(world, pos, &self.analog) > 0;
+        for (at, state) in super::rails::connect(|at| world.block(at), pos, powered, placed) {
+            self.write(world, at, state);
+        }
+    }
+
     fn update_component(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], state: u16) {
-        if !class::has(state, class::REACTS) {
+        if !class::has(state, class::REACTS) || self.falls(world, pos, state) {
             return;
         }
         let Some(name) = name(state) else {
@@ -2671,22 +3011,14 @@ impl Redstone {
         let output = Probe::new(world, &self.analog).comparator_output(pos, state);
         let previous = self.analog.insert(pos, output);
         if previous != Some(output) {
-            for beside in Direction::ALL {
-                let at = offset(offset(pos, facing.opposite()), beside);
-                if (world.block(at)).is_some_and(|state| class::has(state, class::PISTON))
-                    && self.told_pistons.insert(at)
-                {
-                    self.pistons.push(at);
-                }
-            }
             // The comparator's state only carries `powered`; a change between two non-zero
-            // strengths must still refresh what it feeds.
-            for direction in Direction::ALL {
-                let neighbour = offset(pos, direction);
-                if world.block(neighbour).is_some_and(is_wire) {
-                    self.wires.insert(neighbour);
-                } else if let Some(state) = world.block(neighbour) {
-                    self.update_component(world, neighbour, state);
+            // strengths must still refresh what it feeds (`DiodeBlock.updateNeighborsInFront`).
+            let front = offset(pos, facing.opposite());
+            self.tell(world, front);
+            for direction in UPDATE_ORDER {
+                let other = offset(front, direction);
+                if other != pos {
+                    self.tell(world, other);
                 }
             }
         }
@@ -2764,7 +3096,7 @@ impl Redstone {
         }
         if let Some(next) = with_properties(state, &[("powered", "true")]) {
             self.write(world, pos, next);
-            self.schedule(pos, Kind::ObserverOff, 2);
+            self.schedule(pos, Kind::Observer, 2);
         }
     }
 
@@ -3219,46 +3551,239 @@ impl Redstone {
     }
 }
 
-/// Whether a block that changed at `pos` tells the block at `other` (`Level.updateNeighborsAt`).
-/// Most blocks tell the six around them; what sends power through a block also tells those
-/// around that one. A piston powered from above notices nothing else.
-fn tells(pos: [i32; 3], now: u16, before: Before, other: [i32; 3]) -> bool {
-    let apart = |a: [i32; 3]| (0..3).map(|i| (a[i] - other[i]).abs()).sum::<i32>();
-    let distance = apart(pos);
-    let through = |state: u16| {
-        let Some(name) = name(state) else {
-            return false;
+/// Who hears of a changed block (`neighborChanged`).
+#[derive(Default)]
+struct Told {
+    /// The six blocks beside it.
+    beside: bool,
+    /// Every block up to two steps away.
+    all: bool,
+    /// These blocks and those beside them.
+    around: [Option<[i32; 3]>; 4],
+    /// The comparators that read it through a block (`updateNeighbourForOutputSignal`).
+    output: bool,
+    /// The block itself, by way of those beside it.
+    itself: bool,
+}
+
+impl Told {
+    fn of(pos: [i32; 3], now: u16, before: Before, commanded: bool) -> Self {
+        let mut told = Self {
+            beside: true,
+            output: true,
+            ..Self::default()
         };
-        let around = |direction: Direction| apart(offset(pos, direction)) <= 1;
+        match before {
+            Before::Shape => return Self::default(),
+            Before::Same => {
+                told.beside = !switches_quietly(now);
+                told.sends(pos, now);
+            }
+            Before::Was(state) if name(state) == name(now) => {
+                told.beside = commanded || !switches_quietly(now);
+                // `RedstoneTorchBlock.onPlace` and `DiodeBlock.onPlace` ask no questions.
+                if matches!(
+                    name(now),
+                    Some("redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator")
+                ) {
+                    told.sends(pos, now);
+                }
+            }
+            Before::Was(state) => {
+                told.leaves(pos, state);
+                told.arrives(pos, now);
+            }
+            Before::Fell(state) => {
+                told.leaves(pos, state);
+                told.all |= matches!(name(state), Some("repeater" | "comparator"));
+            }
+            // Whatever sent power from here is gone; what was put here instead of air did not.
+            Before::Unknown => {
+                told.sends(pos, now);
+                told.all |= !ferrite_data::block_props::get(now).blocks_motion;
+            }
+        }
+        told
+    }
+
+    fn around(&mut self, pos: [i32; 3], toward: Option<Direction>) {
+        if let Some(toward) = toward
+            && let Some(free) = self.around.iter_mut().find(|at| at.is_none())
+        {
+            *free = Some(offset(pos, toward));
+        }
+    }
+
+    /// The notices of a component that switched.
+    fn sends(&mut self, pos: [i32; 3], state: u16) {
+        self.all |= is_wire(state);
+        if !class::has(state, class::SOURCE) {
+            return;
+        }
+        let Some(name) = name(state) else {
+            return;
+        };
         match name {
-            "redstone_wire" | "redstone_torch" | "redstone_wall_torch" => distance <= 2,
-            "repeater" | "comparator" | "observer" => {
-                facing(state).is_some_and(|facing| around(facing.opposite()))
+            "redstone_torch" | "redstone_wall_torch" => self.all = true,
+            "repeater" | "comparator" | "observer" | "tripwire_hook" => {
+                self.around(pos, facing(state).map(Direction::opposite));
             }
             "detector_rail"
             | "lectern"
             | "trapped_chest"
             | "sculk_sensor"
-            | "calibrated_sculk_sensor" => around(Direction::Down),
-            "tripwire_hook" => facing(state).is_some_and(|facing| around(facing.opposite())),
-            "lever" => support(state).is_some_and(around),
-            _ if name.ends_with("_pressure_plate") => around(Direction::Down),
-            _ if name.ends_with("_button") => support(state).is_some_and(around),
+            | "calibrated_sculk_sensor" => self.around(pos, Some(Direction::Down)),
+            "lever" => self.around(pos, support(state)),
+            _ if name.ends_with("_pressure_plate") => self.around(pos, Some(Direction::Down)),
+            _ if name.ends_with("_button") => self.around(pos, support(state)),
             _ if name.ends_with("lightning_rod") => {
-                facing(state).is_some_and(|facing| around(facing.opposite()))
+                self.around(pos, facing(state).map(Direction::opposite));
             }
-            _ => false,
+            _ => {}
         }
-    };
-    if distance <= 1 || through(now) {
-        return true;
     }
-    match before {
-        Before::Same => false,
-        Before::Was(state) => through(state),
-        // Whatever sent power from here is gone; what was put here instead of air did not.
-        Before::Unknown => distance <= 2 && !ferrite_data::block_props::get(now).blocks_motion,
+
+    /// `BlockBehaviour.onPlace`.
+    fn arrives(&mut self, pos: [i32; 3], state: u16) {
+        match name(state) {
+            Some("redstone_wire") => {
+                self.around(pos, Some(Direction::Up));
+                self.around(pos, Some(Direction::Down));
+                self.itself = true;
+            }
+            Some("redstone_torch" | "redstone_wall_torch" | "repeater" | "comparator") => {
+                self.sends(pos, state);
+            }
+            _ => {}
+        }
     }
+
+    /// `BlockBehaviour.affectNeighborsAfterRemoval`.
+    fn leaves(&mut self, pos: [i32; 3], state: u16) {
+        let Some(name) = name(state) else {
+            return;
+        };
+        if name.ends_with("rail") {
+            if property(state, "shape").is_some_and(|shape| shape.starts_with("ascending")) {
+                self.around(pos, Some(Direction::Up));
+            }
+            if name != "rail" {
+                self.around(pos, Some(Direction::Down));
+            }
+            self.itself = true;
+            return;
+        }
+        match name {
+            "redstone_wire" | "redstone_torch" | "redstone_wall_torch" => {
+                self.all = true;
+                self.itself = true;
+            }
+            "repeater" | "comparator" => self.sends(pos, state),
+            "trapped_chest" => {}
+            // Only what sent power is missed.
+            _ if !class::has(state, class::SOURCE) => {}
+            _ if property_bool(state, "powered")
+                || property_u8(state, "power").is_some_and(|power| power > 0)
+                || property(state, "sculk_sensor_phase") == Some("active") =>
+            {
+                self.sends(pos, state);
+                self.itself = !matches!(name, "observer" | "tripwire_hook");
+            }
+            _ => {}
+        }
+    }
+
+    fn reaches(&self, other: [i32; 3]) -> bool {
+        self.all
+            || self
+                .around
+                .iter()
+                .flatten()
+                .any(|at| (0..3).map(|i| (at[i] - other[i]).abs()).sum::<i32>() <= 1)
+    }
+}
+
+/// The cells that hear that `state` is gone from `pos`, before those beside it do, in order.
+pub(super) fn told_of_leaving(pos: [i32; 3], state: u16) -> Vec<[i32; 3]> {
+    let mut told = Told::default();
+    if class::has(state, class::SOURCE | class::NEEDS_FLOOR) {
+        told.leaves(pos, state);
+    }
+    let all = Direction::ALL
+        .into_iter()
+        .filter(|_| told.all)
+        .map(|side| offset(pos, side));
+    (told.around.into_iter().flatten().chain(all))
+        .flat_map(|at| UPDATE_ORDER.map(|side| offset(at, side)))
+        .collect()
+}
+
+/// Whether a block does anything when a fluid beside it changes.
+pub(super) fn minds_fluids(state: u16) -> bool {
+    static TABLE: std::sync::LazyLock<Box<[bool]>> = std::sync::LazyLock::new(|| {
+        (0..blocks::STATE_COUNT)
+            .map(|id| {
+                let state = id as u16;
+                let Some(name) = name(state) else {
+                    return false;
+                };
+                class::has(
+                    state,
+                    class::WIRE | class::REACTS | class::PISTON | class::NEEDS_FLOOR,
+                ) || matches!(
+                    name,
+                    "observer" | "dispenser" | "dropper" | "crafter" | "sponge"
+                ) || name.ends_with("_concrete_powder")
+                    || name.contains("coral")
+            })
+            .collect()
+    });
+    TABLE.get(usize::from(state)).copied().unwrap_or(false)
+}
+
+/// The components that switch without `Block.UPDATE_NEIGHBORS`; diodes and observers tell those in
+/// front of them.
+fn switches_quietly(state: u16) -> bool {
+    name(state).is_some_and(|name| {
+        matches!(
+            name,
+            "repeater"
+                | "comparator"
+                | "observer"
+                | "redstone_lamp"
+                | "hopper"
+                | "redstone_wire"
+                | "dispenser"
+                | "dropper"
+                | "crafter"
+        ) || name.ends_with("_trapdoor")
+            || name.ends_with("_fence_gate")
+            || name.ends_with("_door")
+    })
+}
+
+/// The cells two steps away, in the order in which `updateNeighborsAt` of the six blocks beside a
+/// block reaches them.
+static RING: std::sync::LazyLock<Vec<[i32; 3]>> = std::sync::LazyLock::new(|| {
+    let mut ring = Vec::new();
+    for first in Direction::ALL {
+        for second in UPDATE_ORDER {
+            let at = offset(offset([0; 3], first), second);
+            if at != [0; 3] && !ring.contains(&at) {
+                ring.push(at);
+            }
+        }
+    }
+    ring
+});
+
+fn is_piston(state: u16) -> bool {
+    class::has(state, class::PISTON)
+}
+
+/// The side on which a block that hangs on another one or stands on it asks for it.
+fn holder(state: u16) -> Option<Direction> {
+    super::neighbors::holder(state)
 }
 
 /// The side a lever or button hangs on.
@@ -3435,6 +3960,8 @@ fn torch_input(
 }
 
 #[cfg(test)]
+mod orders;
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -3461,11 +3988,26 @@ mod tests {
         pub(super) fn state(&self, pos: [i32; 3]) -> u16 {
             self.block(pos).unwrap()
         }
+
+        /// What stands on something in the real world stands on glass here, unless the test
+        /// says what is below it.
+        fn state_or_floor(&self, pos: [i32; 3]) -> u16 {
+            let above = offset(pos, Direction::Up);
+            let stands = |state: &u16| class::has(*state, class::NEEDS_FLOOR);
+            match self.blocks.get(&pos) {
+                Some(state) => *state,
+                None if self.blocks.get(&above).is_some_and(stands) => {
+                    // Glass holds them up and carries no power.
+                    blocks::default_state("glass").expect("vanilla glass")
+                }
+                None => air(),
+            }
+        }
     }
 
     impl RedstoneWorld for Grid {
         fn block(&self, pos: [i32; 3]) -> Option<u16> {
-            Some(self.blocks.get(&pos).copied().unwrap_or_else(air))
+            Some(self.state_or_floor(pos))
         }
 
         fn set_block(&mut self, pos: [i32; 3], state: u16) {
@@ -5324,9 +5866,14 @@ mod tests {
     #[test]
     fn boundary_circuits_wake_the_other_region() {
         let mut left = Edge::new(true);
-        left.blocks.insert([14, 64, 0], make("stone", &[]));
         left.blocks.insert([15, 64, 0], make("stone", &[]));
         let mut redstone = Redstone::default();
+        left.blocks.insert(
+            [14, 64, 0],
+            make("repeater", &[("facing", "west"), ("powered", "true")]),
+        );
+        left.blocks.insert([14, 63, 0], make("stone", &[]));
+        left.blocks.insert([16, 64, 0], make("redstone_lamp", &[]));
         redstone.blocks_changed(&mut left, &[[14, 64, 0]]);
         assert!(
             left.wakes.contains(&([16, 64, 0], [14, 64, 0])),
@@ -5344,7 +5891,7 @@ mod tests {
         assert!(
             redstone
                 .scheduled
-                .contains_key(&([16, 64, 0], Kind::ObserverPulse))
+                .contains_key(&([16, 64, 0], Kind::Observer))
         );
         // An observer facing away is not looking at the change.
         let mut other = Redstone::default();
@@ -5361,6 +5908,7 @@ mod tests {
     #[test]
     fn a_repeater_next_to_the_boundary_reacts_and_wakes_back() {
         let mut right = Edge::new(false);
+        right.blocks.insert([16, 63, 0], make("stone", &[]));
         right.blocks.insert(
             [16, 64, 0],
             make(

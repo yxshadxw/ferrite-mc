@@ -145,6 +145,13 @@ def case(name, lines):
     return {"name": name, "ticks": last + 40, "place": place + probes, "acts": acts, "steps": lines}
 
 
+def parse(line):
+    """The case that `oracle.py random` printed as `line`."""
+    name, _, steps = line.partition(": ")
+    lines = [step.partition(": ") for step in steps.split(" / ")]
+    return case(name, [(int(tick), what) for tick, _, what in lines])
+
+
 def cases(seed, count):
     return [case(f"seed {number}", steps(number)) for number in range(seed, seed + count)]
 

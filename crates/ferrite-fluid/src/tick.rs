@@ -461,6 +461,9 @@ impl FluidTicks {
         };
         if old != new {
             world.set_block(pos.0, pos.1, pos.2, new);
+            for cell in world.missed() {
+                self.wake(world, cell);
+            }
             self.changed(world, pos, state.kind);
         }
     }

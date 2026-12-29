@@ -167,6 +167,8 @@ pub struct Change {
     pub state: u32,
     /// Whether the state fits the blocks around it already ([`settled`]).
     pub settled: bool,
+    /// What was there, where the command knows it.
+    pub before: Option<u32>,
 }
 
 /// The writes a command performed and the feedback line to send.
@@ -1085,6 +1087,7 @@ pub fn execute_with_limit(
                         location: BlockPos::new(x, y, z).pack(),
                         state: u32::from(*state),
                         settled: false,
+                        before: None,
                     });
                 }
             }
@@ -1174,6 +1177,7 @@ fn fix_template_edges<W: WorldBlocks + ?Sized>(
                 location: BlockPos::new(at[0], at[1], at[2]).pack(),
                 state: u32::from(air),
                 settled: false,
+                before: None,
             });
         }
     };
@@ -1368,6 +1372,7 @@ fn set_block(
             location: BlockPos::new(x, y, z).pack(),
             state: u32::from(block),
             settled: settles,
+            before: Some(old),
         }],
         destroyed: destroyed.into_iter().collect(),
         message: format!("Changed the block at {x}, {y}, {z}"),
@@ -1439,6 +1444,7 @@ fn fill(
                         location: BlockPos::new(x, y, z).pack(),
                         state: u32::from(target),
                         settled: given.is_some(),
+                        before: Some(old),
                     });
                 }
             }
@@ -1560,6 +1566,7 @@ fn note_change(at: [i32; 3], state: u32, changes: &mut Vec<Change>) {
         location,
         state,
         settled: false,
+        before: None,
     });
 }
 

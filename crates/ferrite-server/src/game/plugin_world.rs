@@ -281,6 +281,7 @@ fn write_all(
             location: ferrite_protocol::types::BlockPos::new(x, y, z).pack(),
             state,
             settled: false,
+            before: old,
         };
         shown.push(change);
         if write.updates {

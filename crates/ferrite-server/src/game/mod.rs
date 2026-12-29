@@ -1392,6 +1392,7 @@ mod observers;
 pub mod piston;
 mod placement;
 mod raid;
+mod rails;
 mod random_tick;
 mod redstone;
 mod region;

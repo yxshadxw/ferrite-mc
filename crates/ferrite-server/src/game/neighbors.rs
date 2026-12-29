@@ -202,8 +202,44 @@ fn inner(pixel: u8) -> bool {
     matches!(pixel, 7 | 8)
 }
 
+/// The only side from which a block looks whether it is still held (`updateShape`), for blocks
+/// that ask for nothing else there.
+pub(super) fn holder(state: u16) -> Option<Direction> {
+    let name = block_name(state)?;
+    if name.ends_with("wall_torch")
+        || name.ends_with("_wall_sign") && !name.ends_with("_hanging_sign")
+        || matches!(name, "ladder" | "tripwire_hook")
+    {
+        return facing_of(state).map(Direction::opposite);
+    }
+    if name == "lever" || name.ends_with("_button") {
+        return match property(state, "face") {
+            Some("floor") => Some(Direction::Down),
+            Some("ceiling") => Some(Direction::Up),
+            _ => facing_of(state).map(Direction::opposite),
+        };
+    }
+    let stands = matches!(
+        name,
+        "redstone_wire" | "repeater" | "comparator" | "flower_pot" | "cake"
+    ) || name.ends_with("torch")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("candle_cake")
+        || name.starts_with("potted_")
+        || name.ends_with("_sign") && !name.contains("hanging")
+        || name.ends_with("_banner") && !name.contains("wall");
+    stands.then_some(Direction::Down)
+}
+
+fn facing_of(state: u16) -> Option<Direction> {
+    let facing = property(state, "facing")?;
+    SHAPE_ORDER
+        .into_iter()
+        .find(|&side| direction_key(side) == facing)
+}
+
 /// Vanilla `Block.canSupportRigidBlock`: the support shape fills the outer two pixels of the top.
-fn supports_rigid(state: u16) -> bool {
+pub(super) fn supports_rigid(state: u16) -> bool {
     let rim = |pixel: u8| !(2..14).contains(&pixel);
     sturdy(state, Direction::Up)
         || !block_name(state).is_some_and(|name| tagged("leaves", name))
@@ -1015,6 +1051,15 @@ pub(super) fn settled_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) 
     state
 }
 
+fn toward_is_no_matter(state: u16, toward: Direction) -> bool {
+    static TABLE: std::sync::LazyLock<Box<[Option<Direction>]>> = std::sync::LazyLock::new(|| {
+        (0..ferrite_data::blocks::STATE_COUNT)
+            .map(|state| holder(state as u16))
+            .collect()
+    });
+    (TABLE.get(usize::from(state)).copied().flatten()).is_some_and(|held| held != toward)
+}
+
 /// `BlockState.updateShape` in a running world: [`generated_shape`] plus the blocks that only
 /// a change around them cuts loose. The result is air when the block breaks.
 fn live_shape(
@@ -1028,6 +1073,27 @@ fn live_shape(
     let Some(name) = block_name(state) else {
         return state;
     };
+    if toward_is_no_matter(state, toward) {
+        return state;
+    }
+    // `PistonHeadBlock.canSurvive`.
+    if name == "piston_head" {
+        let behind = facing_of(state).map(Direction::opposite);
+        let fits = || {
+            block_name(neighbor_state) == Some("moving_piston")
+                && facing_of(neighbor_state) == facing_of(state)
+                || super::piston::piston(neighbor_state).is_some_and(|(front, sticky, extended)| {
+                    extended
+                        && Some(front) == facing_of(state)
+                        && sticky == (property(state, "type") == Some("sticky"))
+                })
+        };
+        return if behind == Some(toward) && !fits() {
+            AIR
+        } else {
+            state
+        };
+    }
     // Scaffolding and leaves work out how far they are in a tick of their own.
     if name == "scaffolding" || tagged("leaves", name) || is_bubble_cell(state) {
         return state;
@@ -2080,13 +2146,21 @@ pub(in crate::game) fn update_shapes_at_edge(
     }
 }
 
+/// Where a pending change comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Here,
+    /// Another region: its unowned neighbours are not forwarded again.
+    Remote,
+    /// A component that switched: nothing is asked of the block itself.
+    Switched,
+}
+
 /// Pending block changes: each origin notifies its neighbours, and a removed block becomes a new
 /// origin, so one break cascades until nothing is left unsupported.
 #[derive(Debug, Default)]
 pub struct Updates {
-    /// `(origin, remote)`: a remote origin was changed by another region, so its unowned
-    /// neighbours are not forwarded again.
-    queue: VecDeque<([i32; 3], bool)>,
+    queue: VecDeque<([i32; 3], Origin)>,
     /// Blocks whose `updateShape` only schedules a tick, and the delay of that tick.
     deferred: Vec<([i32; 3], u32)>,
     /// Blocks a command set, which take the shape their neighbours ask for.
@@ -2274,13 +2348,19 @@ impl Updates {
 
     /// Queues the block at `pos` as changed (vanilla `Level.markAndNotifyBlock`).
     pub fn block_changed(&mut self, pos: [i32; 3]) {
-        self.queue.push_back((pos, false));
+        self.queue.push_back((pos, Origin::Here));
+    }
+
+    /// Queues a block that stays the same but for its state, set without telling its neighbours:
+    /// they only see its new shape.
+    pub fn shape_changed(&mut self, pos: [i32; 3]) {
+        self.queue.push_back((pos, Origin::Switched));
     }
 
     /// Queues a change another region made at `pos`: only this region's neighbours of it are
     /// re-validated, and nothing is forwarded back.
     pub fn remote_changed(&mut self, pos: [i32; 3]) {
-        self.queue.push_back((pos, true));
+        self.queue.push_back((pos, Origin::Remote));
     }
 
     /// Flushes the queue. Returns the blocks that no longer survive, with their old states;
@@ -2312,19 +2392,22 @@ impl Updates {
                 world.set_block(pos[0], pos[1], pos[2], state);
             }
         }
-        while let Some((pos, remote)) = self.queue.pop_front() {
+        while let Some((pos, origin)) = self.queue.pop_front() {
+            let remote = origin == Origin::Remote;
+            let itself = origin != Origin::Switched;
             if budget == 0 {
                 self.queue.clear();
                 break;
             }
             budget -= 1;
-            if let Some(times) = to_come.get_mut(&pos).filter(|_| !remote) {
+            if let Some(times) = to_come.get_mut(&pos).filter(|_| origin == Origin::Here) {
                 *times = times.saturating_sub(1);
             }
             // The changed block itself may be a fence, pane or wall whose placement state was
             // computed without a world. Vanilla does this in `getStateForPlacement`; applying
             // the same connection pass here also covers `/setblock`, pistons and dispensers.
-            if world.owns(pos[0], pos[2])
+            if itself
+                && world.owns(pos[0], pos[2])
                 && !settled.contains(&pos)
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
                 && let Some(shaped) = shape_for_placement(state, pos, world)
@@ -2332,18 +2415,21 @@ impl Updates {
             {
                 world.set_block(pos[0], pos[1], pos[2], shaped);
             }
-            if world.owns(pos[0], pos[2])
+            if itself
+                && world.owns(pos[0], pos[2])
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
                 && dies_dry(state, pos, world).is_some()
             {
                 self.dry.push(pos);
             }
-            if world.owns(pos[0], pos[2])
+            if itself
+                && world.owns(pos[0], pos[2])
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
             {
                 self.heard(pos, state, !remote);
             }
-            if world.owns(pos[0], pos[2])
+            if itself
+                && world.owns(pos[0], pos[2])
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
             {
                 let asked = if to_come.contains_key(&pos) && !settled.contains(&pos) {
@@ -2358,7 +2444,8 @@ impl Updates {
                 }
             }
             // `Block.updateFromNeighbourShapes` asks a freshly set block too.
-            if world.owns(pos[0], pos[2])
+            if itself
+                && world.owns(pos[0], pos[2])
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
                 && state != air
                 && !survives_where_set(state, pos, world)
@@ -2384,7 +2471,9 @@ impl Updates {
                 let Some(state) = world.block(target[0], target[1], target[2]) else {
                     continue;
                 };
-                self.heard(target, state, false);
+                if itself {
+                    self.heard(target, state, false);
+                }
                 if dies_dry(state, target, world).is_some() {
                     self.dry.push(target);
                 }
@@ -2398,7 +2487,7 @@ impl Updates {
                 }
                 if shaped != air {
                     world.set_block(target[0], target[1], target[2], shaped);
-                    self.queue.push_back((target, false));
+                    self.queue.push_back((target, Origin::Here));
                     continue;
                 }
                 if to_come.get(&target).is_some_and(|times| *times > 0) {
@@ -2411,7 +2500,7 @@ impl Updates {
                 // `Block.updateOrDestroy`: the block breaks and drops, its water stays.
                 world.set_block(target[0], target[1], target[2], left_behind(state, air));
                 removed.push((target, state));
-                self.queue.push_back((target, false));
+                self.queue.push_back((target, Origin::Here));
             }
         }
     }
@@ -2967,9 +3056,8 @@ mod tests {
             let mut grid = Grid::new();
             grid.set([0, 63, 0], below);
             grid.set_state([0, 64, 0], wire);
-            grid.set([1, 64, 0], "stone");
             let (mut updates, mut removed) = (Updates::default(), Vec::new());
-            updates.block_changed([1, 64, 0]);
+            updates.block_changed([0, 63, 0]);
             updates.apply(&mut grid, &mut removed);
             assert_eq!(removed.is_empty(), stays, "on {below}");
         }

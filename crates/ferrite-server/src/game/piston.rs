@@ -970,7 +970,9 @@ pub fn extension(world: &impl PistonWorld, base: [i32; 3]) -> Option<Operation> 
     let front = offset(base, facing);
     let head = MovingBlock::new(front, head_state(facing, sticky)?, facing, true, true);
     desired.insert(front, head.block()?);
-    operation.shown.retain(|&at| at != front);
+    if !operation.destroyed.iter().any(|&(at, _)| at == front) {
+        operation.shown.retain(|&at| at != front);
+    }
     if !operation.told.iter().any(|&(at, _)| at == front) {
         operation.told.push((front, world.block(front)?));
     }

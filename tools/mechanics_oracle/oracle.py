@@ -235,7 +235,8 @@ def show(case, traces, ticks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases", "random"])
+    parser.add_argument("what", choices=["cases", "random", "steps"])
+    parser.add_argument("--steps", metavar="FILE", help="structures as `random` prints them: `seed 1: 0: 2 0 2 R / 3: ...`")
     parser.add_argument("--official", default=str(ROOT / "vanilla/26.3/server.jar"))
     parser.add_argument("--ferrite", required=True)
     parser.add_argument("--folder", default="/tmp/mechanics-oracle")
@@ -248,7 +249,11 @@ def main():
     parser.add_argument("--show", type=int, metavar="TICKS", help="print the traces")
     options = parser.parse_args()
     if options.what == "random":
-        chosen = chance.cases(options.seed, options.count)
+        chosen = [case for case in chance.cases(options.seed, options.count)
+                  if re.search(options.only, case["name"])]
+    elif options.what == "steps":
+        chosen = [chance.parse(line) for line in Path(options.steps).read_text().splitlines()
+                  if re.match(r"\S.*?: \d+: ", line) and re.search(options.only, line.partition(":")[0])]
     else:
         chosen = [case for case in CASES if re.search(options.only, case["name"])]
     servers = Servers(options.folder, options.official, options.ferrite, options.runs)
@@ -264,7 +269,9 @@ def main():
                 sys.stdout.flush()
             random = options.what == "random"
             more, found = report(part, results, io.StringIO() if random else sys.stdout)
-            if random and found:
+            if random:
+                print(f"seeds {options.seed + at}-{options.seed + at + len(part) - 1}: {more}/{len(part)}", flush=True)
+            if random and found and options.shrink:
                 found = small(servers, part, found, options.shrink)
             same += more
             differing += found

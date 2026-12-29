@@ -257,6 +257,10 @@ pub(super) struct RegionFluidWorld<'a, H = std::collections::hash_map::RandomSta
     pub(super) signals: Option<&'a UnboundedSender<Signal>>,
     /// Blocks flowing water destroyed (`WaterFluid.beforeDestroyingBlock` drops their loot).
     pub(super) washed: Vec<([i32; 3], u16)>,
+    /// Every block written, with what was there before.
+    pub(super) flowed: Vec<([i32; 3], u16)>,
+    /// See [`FluidWorld::missed`].
+    missed: Vec<ferrite_fluid::Position>,
     /// Where still water formed: a bubble column may rise there.
     pub(super) sources: Vec<[i32; 3]>,
     /// When set, block updates are queued per viewer and sent as one batch by [`Self::flush_updates`].
@@ -318,6 +322,8 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             spread_vines: true,
             signals: None,
             washed: Vec::new(),
+            flowed: Vec::new(),
+            missed: Vec::new(),
             sources: Vec::new(),
             batch_updates: false,
             chunk_batches: FxMap::default(),
@@ -668,6 +674,14 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
             self.dirty_chunks.insert((cx, cz));
         }
         self.write_gen = self.write_gen.wrapping_add(1);
+        if self.batch_updates
+            && let Ok(old) = u16::try_from(old)
+        {
+            self.flowed.push(([x, y, z], old));
+            let told = super::redstone::told_of_leaving([x, y, z], old);
+            self.missed
+                .extend(told.into_iter().map(|[x, y, z]| (x, y, z)));
+        }
         // `WaterFluid.beforeDestroyingBlock`: water that takes the place of a plant, torch,
         // button or similar block drops what it would have dropped when broken. Lava only
         // burns it, and waterlogging keeps the block.
@@ -730,6 +744,10 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
     fn owns(&self, x: i32, z: i32) -> bool {
         RegionFluidWorld::owns(self, x, z)
     }
+    fn missed(&mut self) -> Vec<ferrite_fluid::Position> {
+        std::mem::take(&mut self.missed)
+    }
+
     fn ticking(&self, x: i32, z: i32) -> bool {
         RegionFluidWorld::ticking(self, x, z)
     }

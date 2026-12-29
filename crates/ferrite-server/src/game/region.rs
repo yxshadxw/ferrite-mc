@@ -2181,6 +2181,8 @@ pub struct Region {
     remote_changes: Vec<[i32; 3]>,
     /// Blocks a command changed since the last tick, which redstone has yet to see.
     command_changes: Vec<[i32; 3]>,
+    /// Where fluids flowed this tick beside something that minds, with what was there before.
+    flowed: Vec<([i32; 3], u16)>,
     /// Blocks a command's `destroy` mode broke, waiting for their effect and drops.
     pub(super) command_destroyed: Vec<([i32; 3], u16)>,
     random_ticks: super::random_tick::RandomTicks,
@@ -2465,6 +2467,7 @@ impl RegionData for Region {
             fluid_wakes: Vec::new(),
             remote_changes: Vec::new(),
             command_changes: Vec::new(),
+            flowed: Vec::new(),
             command_destroyed: Vec::new(),
             random_ticks,
             updates: super::neighbors::Updates::default(),
@@ -9775,6 +9778,9 @@ fn add_or_append(
     }
 }
 
+/// How often what breaks around redstone may break something else in one go.
+const SHAPE_ROUNDS: usize = 64;
+
 impl Region {
     pub fn hold_chunk(&mut self, chunk: ChunkPos) {
         let first = !self.held_chunks.contains_key(&chunk);
@@ -11090,6 +11096,7 @@ impl Region {
                 ferrite_fluid::FluidWorld::set_block(&mut world, pos[0], pos[1], pos[2], next);
             }
             self.updates.block_changed(pos);
+            self.redstone.was_there(pos, state);
             changed.push(pos);
         }
     }
@@ -11200,6 +11207,14 @@ impl Region {
                 (source.block(pos[0], pos[1], pos[2])).and_then(|state| u16::try_from(state).ok());
             if let Some(id) = id {
                 self.sculk_placed(source, pos, id);
+                // `ComposterBlock.onPlace`.
+                if super::blocks::property(id, "level") == Some("7")
+                    && ferrite_data::blocks::state(id)
+                        .is_some_and(|(name, _)| name == "minecraft:composter")
+                {
+                    self.block_ticks
+                        .schedule(pos, BlockTick::ComposterReady, 20);
+                }
             }
             let state = id.and_then(ferrite_data::blocks::state);
             let (kind, least, most): (_, u32, u32) = match state {
@@ -11596,7 +11611,21 @@ impl Region {
             self.updates.apply(&mut world, &mut removed);
         }
         world.flush_updates();
+        // `Level.setBlock` tells the blocks around every cell; most of them are fluid, air or
+        // plain ground.
+        let mut flowed = std::mem::take(&mut world.flowed);
+        flowed.retain(|(pos, _)| {
+            super::neighbors::SHAPE_ORDER.iter().any(|side| {
+                let (x, y, z) = side.step();
+                super::neighbors::BlockWorld::block(&world, pos[0] + x, pos[1] + y, pos[2] + z)
+                    .is_none_or(super::redstone::minds_fluids)
+            })
+        });
+        flowed.retain(|cell| !washed.contains(cell));
+        flowed.extend(&washed);
         drop(world);
+        self.flowed.append(&mut flowed);
+        self.flowed.extend(removed.iter().copied());
         for (pos, state) in &washed {
             self.spawn_block_drops(source, *pos, *state);
         }
@@ -11607,30 +11636,22 @@ impl Region {
         if !washed.is_empty() || !removed.is_empty() {
             let mut changed: Vec<[i32; 3]> = washed.iter().map(|(pos, _)| *pos).collect();
             changed.extend(removed.iter().map(|(pos, _)| *pos));
-            // Redstone beside a destroyed block needs its own wake; the fluid signal only
-            // schedules fluid ticks. The world loop routes this to the component's owner.
-            let positions = changed
-                .iter()
-                .flat_map(|&pos| {
-                    [
-                        (0, 0, 0),
-                        (1, 0, 0),
-                        (-1, 0, 0),
-                        (0, 1, 0),
-                        (0, -1, 0),
-                        (0, 0, 1),
-                        (0, 0, -1),
-                    ]
-                    .into_iter()
-                    .map(move |(dx, dy, dz)| ([pos[0] + dx, pos[1] + dy, pos[2] + dz], pos))
-                })
-                .collect();
-            let _ = signals.send(Signal::RedstoneChange {
-                dimension: source.dimension(),
-                positions,
-            });
             self.schedule_gravity(source, &changed);
         }
+    }
+
+    /// Redstone, powder and sponges beside the cells where fluids flowed this tick.
+    fn settle_flows(&mut self, ctx: &TickContext, source: &super::anvil::AnvilChunkSource) {
+        let mut flowed = std::mem::take(&mut self.flowed);
+        if flowed.is_empty() {
+            return;
+        }
+        // A cell that was written twice was what it was before the first time.
+        let mut seen = std::collections::HashSet::new();
+        flowed.retain(|(pos, _)| seen.insert(*pos));
+        let cells: Vec<_> = flowed.iter().map(|&(pos, _)| pos).collect();
+        self.blocks_moved(ctx, source, flowed, &cells);
+        self.redstone_outcome(ctx, source);
     }
 
     /// Applies a fluid placement handed over by the region that simulated it. The world loop
@@ -11819,7 +11840,8 @@ impl Region {
             if u16::try_from(change.state).is_ok_and(super::golem::is_trigger_state) {
                 self.command_pumpkins.push(at);
             }
-            self.redstone.set_by_command(at);
+            let before = change.before.and_then(|state| u16::try_from(state).ok());
+            self.redstone.set_by_command(at, before);
             self.command_changes.push(at);
         }
     }
@@ -15577,10 +15599,19 @@ impl Region {
         };
         {
             let mut world =
-                super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking);
+                super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                    .with_signals(&ctx.signals)
+                    .with_ticking(&self.ticking);
+            let mut told = Vec::with_capacity(blocks.len());
             for (at, state) in blocks {
                 let chunk = ChunkPos(at[0].div_euclid(16), at[2].div_euclid(16));
                 if self.held_chunks.contains_key(&chunk) {
+                    if let Some(before) =
+                        super::neighbors::BlockWorld::block(&world, at[0], at[1], at[2])
+                        && before != *state
+                    {
+                        told.push((*at, before));
+                    }
                     ferrite_fluid::FluidWorld::set_block(
                         &mut world,
                         at[0],
@@ -15590,6 +15621,8 @@ impl Region {
                     );
                 }
             }
+            let seen: Vec<_> = told.iter().map(|&(at, _)| at).collect();
+            self.redstone.settle_moved(&mut world, &told, &seen);
         }
         for (at, _) in blocks {
             self.updates.block_changed(*at);
@@ -22629,6 +22662,7 @@ impl Region {
         for (pos, state) in removed {
             self.spawn_block_drops(source, pos, state);
             self.wake_fluid(ctx, pos);
+            self.redstone.was_there(pos, state);
             changed.push(pos);
         }
         changed
@@ -25696,6 +25730,7 @@ impl Region {
         if !self.redstone.press(&mut world) {
             return false;
         }
+        (self.dispensers).tell(source, &self.redstone.take_told_dispensers());
         let triggered = self.dispensers.notice(source, &self.redstone, &world);
         drop(world);
         if !triggered.is_empty() {
@@ -25723,14 +25758,16 @@ impl Region {
                 .with_plugins(self.natural.as_ref());
         self.redstone.settle(&mut world, changed);
         self.dispensers.blocks_changed(source, changed);
+        (self.dispensers).tell(source, &self.redstone.take_told_dispensers());
         let triggered = self.dispensers.notice(source, &self.redstone, &world);
         drop(world);
         if !triggered.is_empty() {
             self.place_blocks(ctx, &triggered);
         }
+        self.redstone_outcome(ctx, source);
     }
 
-    fn tick_redstone(&mut self, ctx: &TickContext, changed: &mut [[i32; 3]], has_item_frame: bool) {
+    fn tick_redstone(&mut self, ctx: &TickContext, changed: &[[i32; 3]], has_item_frame: bool) {
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
@@ -25778,6 +25815,43 @@ impl Region {
         }
         drop(world);
         self.redstone_outcome(ctx, source);
+    }
+
+    /// `updateShape` of what is around the components that changed, and what follows from it.
+    fn settle_shapes(&mut self, ctx: &TickContext, source: &super::anvil::AnvilChunkSource) {
+        // `onPlace` and `affectNeighborsAfterRemoval` come before the notices to those beside it.
+        let told = self.redstone.take_told_fluids();
+        (self.fluid_wakes).splice(0..0, told.into_iter().map(|[x, y, z]| ((x, y, z), None)));
+        for _ in 0..SHAPE_ROUNDS {
+            let fallen = self.redstone.take_fallen();
+            let reshaped = self.redstone.take_reshaped();
+            if fallen.is_empty() && reshaped.is_empty() {
+                return;
+            }
+            for pos in reshaped {
+                self.updates.shape_changed(pos);
+            }
+            for (pos, state) in fallen {
+                self.spawn_block_drops(source, pos, state);
+                self.updates.block_changed(pos);
+                self.wake_fluid(ctx, pos);
+            }
+            let mut broken = Vec::new();
+            self.apply_neighbor_updates(source, ctx, &mut broken);
+            if broken.is_empty() {
+                continue;
+            }
+            for &(pos, state) in &broken {
+                self.spawn_block_drops(source, pos, state);
+                self.wake_fluid(ctx, pos);
+            }
+            let mut world =
+                super::fluid::RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
+                    .with_signals(&ctx.signals)
+                    .with_ticking(&self.ticking)
+                    .with_plugins(self.natural.as_ref());
+            self.redstone.settle_moved(&mut world, &broken, &[]);
+        }
     }
 
     /// What the redstone did to be heard or spawned: notes, sounds and lit TNT.
@@ -25843,6 +25917,7 @@ impl Region {
         for (at, state, above_air) in notes {
             self.play_note_block(ctx, at, state, above_air);
         }
+        self.settle_shapes(ctx, source);
         for (pos, fuse) in self.redstone.take_primed() {
             game_event::post_block(Event::PrimeFuse, pos, None, None);
             self.spawn_tnt(pos, fuse);
@@ -25851,12 +25926,13 @@ impl Region {
     /// Fires droppers and dispensers whose redstone input rose this tick (vanilla
     /// `DispenserBlock.neighborChanged`).
     fn tick_dispensers(&mut self, ctx: &TickContext) {
-        if self.dispensers.is_empty() {
-            return;
-        }
         let Some(source) = ctx.source.as_deref() else {
             return;
         };
+        (self.dispensers).tell(source, &self.redstone.take_told_dispensers());
+        if self.dispensers.is_empty() {
+            return;
+        }
         // `WitherSkullBlock.canSpawnMob` refuses to place a skull in Peaceful.
         let peaceful = ctx
             .state
@@ -29239,7 +29315,8 @@ impl Region {
         drop(_scan_scope);
         {
             let _scope = timings.as_ref().map(|t| t.scope("gr/redstone"));
-            self.tick_redstone(ctx, &mut changed, has_item_frame);
+            // Redstone has heard of the first ones between the ticks.
+            self.tick_redstone(ctx, &changed[settled..], has_item_frame);
         }
         if runs {
             let _scope = timings.as_ref().map(|t| t.scope("gr/dispensers"));
@@ -29259,6 +29336,9 @@ impl Region {
                 self.settle_fluids(source, &ctx.tracking, &ctx.signals);
             }
             fluids(self);
+            if let Some(source) = ctx.source.as_deref() {
+                self.settle_flows(ctx, source);
+            }
         }
         if runs
             && let Some(source) = ctx.source.as_deref()
@@ -38346,6 +38426,7 @@ mod tests {
             location: ferrite_protocol::types::BlockPos::new(4, 70, 3).pack(),
             state: 0,
             settled: false,
+            before: None,
         }]);
         region.tick(&ctx);
         assert_eq!(source.block(4, 70, 4), Some(0));
@@ -38540,6 +38621,7 @@ mod tests {
             location: ferrite_protocol::types::BlockPos::new(3, 64, 3).pack(),
             state: 1,
             settled: false,
+            before: None,
         }]);
         assert_eq!(region.tick_block_updates(&ctx), [[3, 64, 3]]);
         assert!(region.tick_block_updates(&ctx).is_empty());
@@ -44736,6 +44818,7 @@ mod steady_state_skip_tests {
             location: ferrite_protocol::types::BlockPos::new(4, 67, 4).pack(),
             state: pumpkin,
             settled: false,
+            before: None,
         }]);
         region.tick(&ctx);
         let has_snow_golem = region.entities.keys().iter().any(|&k| {
