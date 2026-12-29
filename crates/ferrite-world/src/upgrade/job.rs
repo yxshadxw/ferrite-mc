@@ -138,6 +138,17 @@ pub(crate) fn run(args: &[String]) -> io::Result<()> {
     if fingerprint(&job.source)? != hash {
         return Err(err("source changed during conversion"));
     }
+    let chunks = totals.get("corrupt chunk").copied().unwrap_or_default();
+    let regions = totals.get("corrupt region").copied().unwrap_or_default();
+    if chunks != 0 || regions != 0 {
+        let warning = format!(
+            "WARNING: INCOMPLETE WORLD. Skipped {chunks} corrupt chunks and {regions} corrupt regions.\n\
+             Opening this world may permanently replace missing terrain. Java ignores this warning.\n\
+             Review {REPORT}. Repair the source copy and convert again, or explicitly accept regeneration by removing {DAMAGE} before starting Ferrite.\n"
+        );
+        File::create_new(ready.join(DAMAGE))?.write_all(warning.as_bytes())?;
+        eprintln!("{warning}");
+    }
     check_empty(&output)?;
     if output.try_exists()? {
         fs::remove_dir(&output)?;
@@ -578,6 +589,21 @@ mod tests {
         check_world(Path::new(&args[1])).unwrap();
     }
     #[test]
+    fn damaged_region_also_blocks_startup() {
+        let (_temp, args) = setup();
+        let src = Path::new(&args[0]);
+        fs::create_dir(src.join("region")).unwrap();
+        fs::write(src.join("region/r.0.0.mca"), [1; 120]).unwrap();
+        run(&args).unwrap();
+        let dest = Path::new(&args[1]);
+        assert!(check_world(dest).is_err());
+        assert!(
+            fs::read_to_string(dest.join(DAMAGE))
+                .unwrap()
+                .contains("1 corrupt regions")
+        );
+    }
+    #[test]
     fn damaged_neighbor_and_modded_stack() {
         let (_temp, args) = setup();
         let src = Path::new(&args[0]);
@@ -594,6 +620,14 @@ mod tests {
         run(&args).unwrap();
         assert_eq!(before, fingerprint(src).unwrap());
         let report = fs::read_to_string(dest.join(REPORT)).unwrap();
+        assert!(check_world(dest).unwrap_err().to_string().contains(DAMAGE));
+        assert!(
+            fs::read_to_string(dest.join(DAMAGE))
+                .unwrap()
+                .contains("1 corrupt chunks")
+        );
+        fs::remove_file(dest.join(DAMAGE)).unwrap();
+        check_world(dest).unwrap();
         assert!(!report.contains("short header"));
         assert!(
             report.contains("corrupt chunk")

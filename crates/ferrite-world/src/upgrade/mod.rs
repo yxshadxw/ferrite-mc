@@ -11,8 +11,16 @@ mod player;
 mod terrain;
 pub(crate) use job::run;
 
+const DAMAGE: &str = "FERRITE-INCOMPLETE.txt";
+
 /// Run before any startup write (including configured difficulty).
 pub fn check_world(world: &Path) -> io::Result<()> {
+    if world.join(DAMAGE).try_exists()? {
+        return Err(io::Error::other(format!(
+            "Incomplete world upgrade at {}. Read {DAMAGE} and ferrite-upgrade.jsonl before allowing terrain regeneration.",
+            world.display()
+        )));
+    }
     let level = world.join("level.dat");
     let invalid = |why: &str| {
         io::Error::new(
