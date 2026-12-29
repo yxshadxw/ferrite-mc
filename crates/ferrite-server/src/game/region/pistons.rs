@@ -229,6 +229,10 @@ impl Region {
         }
         let seen: Vec<Pos> = operation.edits.iter().map(|&(at, _, _)| at).collect();
         self.blocks_moved(ctx, source, operation.told, &seen);
+        if extending {
+            // It counts as extended only after all of them have heard of it.
+            self.redstone.piston_answered(pos);
+        }
         let (sound, spread) = if extending {
             ("minecraft:block.piston.extend", 0.25)
         } else {
@@ -320,6 +324,7 @@ impl Region {
             let mut world = self.piston_world(ctx, source);
             redstone.settle_moved(&mut world, &told, seen);
             dispensers.blocks_changed(source, &changed);
+            dispensers.tell(source, &redstone.take_told_dispensers());
             dispensers.notice(source, &redstone, &world)
         };
         self.redstone = redstone;

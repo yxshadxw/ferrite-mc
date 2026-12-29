@@ -1299,8 +1299,9 @@ pub struct Fired {
 /// The droppers, dispensers and crafters a region watches.
 #[derive(Debug, Default)]
 pub struct Dispensers {
-    /// Whether the block still waits for its first neighbor update: a block placed next to a
-    /// signal does not notice it (`neighborChanged` never ran), except for a crafter.
+    /// The blocks something happens to. One that waits has not heard of a change since it last
+    /// looked at its signal (`neighborChanged`): a block placed next to a signal does not notice
+    /// it, except for a crafter.
     known: HashMap<[i32; 3], bool>,
     /// Ticks until a triggered block dispenses.
     due: HashMap<[i32; 3], u8>,
@@ -1330,21 +1331,15 @@ impl Dispensers {
     }
 
     pub fn blocks_changed(&mut self, source: &AnvilChunkSource, positions: &[[i32; 3]]) {
-        // A lever on the far side of a block, or beside the space above, is two steps away.
-        // Large edits only look at direct neighbors.
-        let reach = if positions.len() <= 64 { 2 } else { 1 };
-        for &[x, y, z] in positions {
-            self.observe(source, [x, y, z], true);
-            for dx in -reach..=reach {
-                for dy in -reach..=reach {
-                    for dz in -reach..=reach {
-                        let distance = i32::abs(dx) + i32::abs(dy) + i32::abs(dz);
-                        if (1..=reach).contains(&distance) {
-                            self.observe(source, [x + dx, y + dy, z + dz], false);
-                        }
-                    }
-                }
-            }
+        for &pos in positions {
+            self.observe(source, pos, true);
+        }
+    }
+
+    /// The blocks at `positions` hear of a change beside them.
+    pub fn tell(&mut self, source: &AnvilChunkSource, positions: &[[i32; 3]]) {
+        for &pos in positions {
+            self.observe(source, pos, false);
         }
     }
 
@@ -1383,22 +1378,21 @@ impl Dispensers {
         kind: Kind,
         state: u16,
     ) -> u16 {
+        if !matches!(self.known.insert(pos, true), Some(false)) {
+            return state;
+        }
         let powered = redstone.power_at(world, pos) > 0
             || (kind != Kind::Crafter
                 && redstone.power_at(world, [pos[0], pos[1] + 1, pos[2]]) > 0);
         let triggered = property_at(source, pos, "triggered") == Some("true");
-        let waiting = self.known.get_mut(&pos);
         if !powered {
-            if let Some(waiting) = waiting {
-                *waiting = false;
-            }
             if triggered {
                 if kind == Kind::Crafter {
                     set_crafter(source, pos, "triggered", 0);
                 }
                 return with(with(state, "triggered", false), "crafting", false);
             }
-        } else if !triggered && !waiting.is_some_and(|waiting| *waiting) {
+        } else if !triggered {
             self.due.entry(pos).or_insert(DELAY);
             if kind == Kind::Crafter {
                 set_crafter(source, pos, "triggered", 1);
@@ -1477,6 +1471,9 @@ impl Dispensers {
                 fired.states.push((pos, next));
             }
         }
+        self.known.retain(|pos, waits| {
+            !*waits || self.due.contains_key(pos) || self.crafting.contains_key(pos)
+        });
         fired
     }
 
@@ -1662,7 +1659,7 @@ mod tests {
         };
         assert_eq!(tick(&mut dispensers, &near), 0, "no signal yet");
         set(&source, [5, 66, 4], block("redstone_block"));
-        dispensers.blocks_changed(&source, &[[5, 66, 4]]);
+        dispensers.tell(&source, &[at]);
         for _ in 0..10 {
             assert_eq!(tick(&mut dispensers, &far), 0, "a frozen dropper waits");
         }
@@ -1670,7 +1667,7 @@ mod tests {
         let fired: Vec<_> = (0..8).map(|_| tick(&mut dispensers, &near)).collect();
         assert_eq!(fired, [0, 0, 0, 1, 1, 1, 1, 1]);
         set(&source, [5, 66, 4], 0);
-        dispensers.blocks_changed(&source, &[[5, 66, 4]]);
+        dispensers.tell(&source, &[at]);
         tick(&mut dispensers, &near);
         assert_eq!(property_at(&source, at, "triggered"), Some("false"));
     }
