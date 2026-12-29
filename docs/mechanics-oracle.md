@@ -33,7 +33,7 @@ Three differences are not chance between two official runs, but are not a fault 
 ## Results
 
 Structures that agree in every tick, 2026-12-29. Structures that differed ran again, because a
-busy machine shifts whole batches by a tick; the numbers count those that agreed in either run.
+busy machine shifts whole batches by a tick; the numbers count those that agreed in any run.
 
 | Structures | At the start | Now |
 |---|---:|---:|
