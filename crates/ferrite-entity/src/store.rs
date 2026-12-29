@@ -142,6 +142,8 @@ pub struct EntityData {
     pub minecart: Option<crate::vehicle::MinecartState>,
     /// `Entity.remainingFireTicks` of a vehicle; mobs keep theirs in their own state.
     pub burning: i32,
+    /// `Entity.stuckSpeedMultiplier`: how much of its next step a web leaves it.
+    pub stuck: Vec3,
     /// The last paddle input a client sent for a boat.
     pub boat: Option<crate::vehicle::BoatState>,
     /// Scoreboard tags (`/tag`), which entity selectors match with `tag=`.
@@ -226,6 +228,7 @@ impl EntityData {
             absorbed: Vec::new(),
             minecart: None,
             burning: 0,
+            stuck: Vec3::ZERO,
             boat: None,
             tags: BTreeSet::new(),
             extra: ferrite_nbt::Compound::new(),
@@ -273,6 +276,7 @@ impl EntityData {
             absorbed: self.absorbed.clone(),
             minecart: self.minecart.clone(),
             burning: self.burning,
+            stuck: self.stuck,
             boat: self.boat,
             tags: self.tags.clone(),
             extra: self.extra.clone(),

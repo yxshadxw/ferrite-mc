@@ -422,22 +422,14 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     let no_gravity = store.flags(key).unwrap().has(Flags::NO_GRAVITY);
     let mut vel = old_vel;
     let (water_depth, lava_depth) = physics::fluid_heights(blocks, bbox);
-    let in_lava = lava_depth > 0.1;
-    let at_block = blocks
-        .block_state(
-            old_pos.x.floor() as i32,
-            old_pos.y.floor() as i32,
-            old_pos.z.floor() as i32,
-        )
-        .and_then(ferrite_data::blocks::state)
-        .map(|(name, _)| name.strip_prefix("minecraft:").unwrap_or(name));
-    let in_fire = matches!(at_block, Some("fire" | "soul_fire"));
-    let in_cactus = matches!(at_block, Some("cactus"));
-    if in_cactus || ((in_lava || in_fire) && !is_fire_resistant(store.data(key).unwrap())) {
-        // Vanilla `ItemEntity.hurtServer`: cactus destroys all items; lava and fire burn
-        // non-fire-resistant items (Netherite gear, ancient debris, nether star, heavy core survive).
-        store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
-        return;
+    // `Entity.baseTick`: what burns loses one health a second.
+    let data = store.data_mut(key).unwrap();
+    if data.burning > 0 {
+        let burns = data.burning % 20 == 0 && lava_depth <= 0.0;
+        data.burning -= 1;
+        if burns && hurt(store, key, 1) {
+            return;
+        }
     }
     let deep = f64::from(0.1_f32);
     let in_water = water_depth > deep;
@@ -466,10 +458,15 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         && (tick_count as i64 + i64::from(id)) % 4 != 0;
     if !resting {
         physics::move_entity(store, key, vel, blocks);
+        if touch(store, key, old_pos, blocks) {
+            return;
+        }
         let pos = store.pos(key).unwrap();
         let on_ground = store.flags(key).unwrap().has(Flags::ON_GROUND);
         let ground = if on_ground {
-            AIR_DRAG * physics::friction(blocks, physics::on_pos(pos, 0.999_999))
+            let bounds = store.bbox(key).unwrap();
+            let below = physics::carrying_pos(blocks, bounds, pos, pos - old_pos, physics::BELOW);
+            drag_on(physics::friction(blocks, below))
         } else {
             AIR_DRAG
         };
@@ -479,6 +476,10 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
             vel.y *= -0.5;
         }
         store.set_vel(key, vel);
+    }
+    // `applyEffectsFromBlocksForLastMovements`: the blocks act a second time.
+    if touch(store, key, old_pos, blocks) {
+        return;
     }
     let pos = store.pos(key).unwrap();
     let moved = old_pos.x.floor() != pos.x.floor()
@@ -511,6 +512,52 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     if expired {
         flags.set(Flags::REMOVED, true);
     }
+}
+
+/// The drag on a block of this friction, in single precision like the official server.
+pub(crate) fn drag_on(friction: f64) -> f64 {
+    f64::from(0.98_f32 * friction as f32)
+}
+
+/// `ItemEntity.hurtServer`. Returns whether the item is gone.
+fn hurt(store: &mut EntityStore, key: EntityKey, amount: i32) -> bool {
+    let Some(item) = store.data_mut(key).and_then(|data| data.item.as_mut()) else {
+        return true;
+    };
+    item.health -= amount;
+    if item.health > 0 {
+        return false;
+    }
+    store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
+    true
+}
+
+/// What the blocks on its way do to an item: lava and fire burn it unless it is made of
+/// netherite and the like, a cactus wears down any. Returns whether the item is gone.
+fn touch(store: &mut EntityStore, key: EntityKey, from: Vec3, blocks: &impl BlockGetter) -> bool {
+    let touched = physics::touch_blocks(store, key, from, blocks);
+    if touched == physics::Touched::default() {
+        return false;
+    }
+    let data = store.data_mut(key).unwrap();
+    let mut damage = 0;
+    if !is_fire_resistant(data) {
+        if touched.fire > 0.0 {
+            data.burning = data.burning.max(160);
+            damage += touched.fire as i32;
+        }
+        if touched.lava {
+            data.burning = data.burning.max(300);
+            damage += 4;
+        }
+    }
+    if touched.water {
+        data.burning = 0;
+    }
+    if touched.cactus {
+        damage += 1;
+    }
+    damage > 0 && hurt(store, key, damage)
 }
 
 /// Vanilla `Item.isFireResistant`: Netherite gear, ancient debris, nether star, and heavy core
@@ -1029,10 +1076,44 @@ mod tests {
         ));
 
         tick_items(&mut store, &world, &mut rng);
+        assert!(store.flags(k_cobble).unwrap().has(Flags::REMOVED));
+        // A cactus takes one of its five health twice a tick.
+        assert!(!store.flags(k_cactus).unwrap().has(Flags::REMOVED));
+        for _ in 0..2 {
+            tick_items(&mut store, &world, &mut rng);
+        }
 
         assert!(store.flags(k_cobble).unwrap().has(Flags::REMOVED));
         assert!(!store.flags(k_netherite).unwrap().has(Flags::REMOVED));
         assert!(store.flags(k_cactus).unwrap().has(Flags::REMOVED));
+    }
+
+    #[test]
+    fn a_web_holds_an_item_and_slime_throws_it_back() {
+        let mut world = TestWorld::flat(64);
+        let block = |name| ferrite_data::blocks::default_state(name).unwrap();
+        world.blocks.insert((0, 66, 0), block("cobweb"));
+        world.blocks.insert((4, 64, 0), block("slime_block"));
+        let mut store = EntityStore::default();
+        let mut rng = Rng::new(3);
+        let stone = ferrite_item::ItemStack::from_name("minecraft:stone").unwrap();
+        let mut drop = |x, y| {
+            let at = Vec3::new(x, y, 0.5);
+            store.insert(new_item_stack(at, Vec3::ZERO, &stone, &mut Rng::new(1)))
+        };
+        let (held, thrown) = (drop(0.5, 68.0), drop(4.5, 69.0));
+        let (mut fastest, mut highest) = (0.0_f64, f64::MIN);
+        for tick in 0..60 {
+            tick_items(&mut store, &world, &mut rng);
+            if tick > 20 {
+                fastest = fastest.max(store.vel(held).unwrap().y.abs());
+                highest = highest.max(store.vel(thrown).unwrap().y);
+            }
+        }
+        assert_eq!(fastest, 0.0);
+        let y = store.pos(held).unwrap().y;
+        assert!((66.5..66.99).contains(&y), "{y}");
+        assert!(highest > 0.0, "{highest}");
     }
 
     #[test]

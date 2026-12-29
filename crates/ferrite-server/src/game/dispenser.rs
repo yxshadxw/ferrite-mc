@@ -58,6 +58,12 @@ pub enum Action {
         pos: [f64; 3],
         direction: [f64; 3],
     },
+    /// `ShulkerBoxDispenseBehavior`: the box, with what `stack` holds.
+    PlaceShulker {
+        pos: [i32; 3],
+        state: u16,
+        stack: ItemStack,
+    },
     /// A block set by a behaviour.
     PlaceBlock { pos: [i32; 3], state: u16 },
     /// `Level.destroyBlock(pos, true)` followed by the new block: a bucket emptied into grass.
@@ -415,6 +421,25 @@ fn drop_of(pos: [i32; 3], offset: [i32; 3], stack: ItemStack) -> Action {
         pos: at,
         facing: offset,
         stack,
+    }
+}
+
+/// `stack` pops out of the dispenser at `pos`.
+pub fn drop_from(source: &AnvilChunkSource, pos: [i32; 3], stack: ItemStack) -> Option<Action> {
+    Some(drop_of(pos, facing(source, pos)?, stack))
+}
+
+/// Writes a number into a crafter's block entity.
+fn set_crafter(source: &AnvilChunkSource, [x, y, z]: [i32; 3], key: &str, value: i32) {
+    let result = source.update_block_entity(x, y, z, |entity| {
+        let Some(entity) = entity else {
+            return (false, ());
+        };
+        entity.data.insert(key.into(), Tag::Int(value));
+        (true, ())
+    });
+    if let Err(error) = result {
+        tracing::warn!(x, y, z, %error, "could not store a crafter's state");
     }
 }
 
@@ -1230,15 +1255,11 @@ fn shulker_box(shot: &mut Shot<'_>, name: &str, state: u16) -> Option<Action> {
     };
     let placed = blocks::state_id(name, &[("facing", facing)])?;
     let stack = shot.take();
-    let _ = source.set_block(target[0], target[1], target[2], u32::from(placed));
-    let mut done = vec![Action::PlaceBlock {
+    Some(Action::PlaceShulker {
         pos: target,
         state: placed,
-    }];
-    for rejected in super::shulker::apply_item(source, target, &stack) {
-        done.push(drop_of(shot.pos, shot.offset, rejected));
-    }
-    Some(Action::Many(done))
+        stack,
+    })
 }
 
 /// The item entity of an ejected stack (`DefaultDispenseItemBehavior.spawnItem`), for the region
@@ -1264,8 +1285,8 @@ pub fn item_entity(action: &Action, rng: &mut Rng) -> Option<ferrite_entity::Ent
 
 /// Ticks between the rising signal and the dispense (`level.scheduleTick(pos, this, 4)`).
 const DELAY: u8 = 4;
-/// `CrafterBlockEntity.setCraftingTicksRemaining(6)`.
-const CRAFTING_TICKS: u8 = 6;
+/// `CrafterBlockEntity.setCraftingTicksRemaining(6)`, one of which goes by in the same tick.
+const CRAFTING_TICKS: u8 = 5;
 
 /// What one [`Dispensers::tick_in`] did.
 #[derive(Debug, Default)]
@@ -1372,10 +1393,16 @@ impl Dispensers {
                 *waiting = false;
             }
             if triggered {
+                if kind == Kind::Crafter {
+                    set_crafter(source, pos, "triggered", 0);
+                }
                 return with(with(state, "triggered", false), "crafting", false);
             }
         } else if !triggered && !waiting.is_some_and(|waiting| *waiting) {
             self.due.entry(pos).or_insert(DELAY);
+            if kind == Kind::Crafter {
+                set_crafter(source, pos, "triggered", 1);
+            }
             return with(state, "triggered", true);
         }
         state
@@ -1420,7 +1447,9 @@ impl Dispensers {
                 }
                 if let Some(left) = self.crafting.get_mut(&pos) {
                     *left -= 1;
-                    if *left == 0 {
+                    let left = *left;
+                    set_crafter(source, pos, "crafting_ticks_remaining", i32::from(left));
+                    if left == 0 {
                         self.crafting.remove(&pos);
                         next = with(next, "crafting", false);
                     }
@@ -1431,6 +1460,12 @@ impl Dispensers {
                 let action = dispense(source, entities, pos, kind, peaceful, rng, plugins);
                 if matches!(action, Action::Crafted { .. }) {
                     self.crafting.insert(pos, CRAFTING_TICKS);
+                    set_crafter(
+                        source,
+                        pos,
+                        "crafting_ticks_remaining",
+                        i32::from(CRAFTING_TICKS),
+                    );
                     next = with(next, "crafting", true);
                 }
                 if action != Action::Nothing {
@@ -1972,10 +2007,15 @@ mod tests {
         put_stack(&source, AT, Kind::Dispenser, shulker);
         let action = fire(&source, AT, Kind::Dispenser);
         assert!(
-            matches!(&action, Action::Many(list)
-                if matches!(list[0], Action::PlaceBlock { pos: FRONT, .. })),
+            matches!(&action, Action::PlaceShulker { pos: FRONT, .. }),
             "{action:?}"
         );
+        let Action::PlaceShulker { state, stack, .. } = action else {
+            return;
+        };
+        // The region puts it down, so that everyone near sees it.
+        set(&source, FRONT, u32::from(state));
+        assert!(super::super::shulker::apply_item(&source, FRONT, &stack).is_empty());
         let placed = block_container::load_slots(&source, FRONT, 27);
         assert_eq!(placed[0].count, 5);
         assert_eq!(placed[0].name(), Some("minecraft:stone"));

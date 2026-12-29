@@ -236,14 +236,7 @@ fn tick_orb(
     // The level increments `tickCount` before ticking (`ServerLevel.tickNonPassenger`).
     data.tick_count += 1;
     let tick_count = data.tick_count;
-    let Some(orb) = data.orb.as_mut() else {
-        return;
-    };
-    orb.age += 1;
-    if orb.age >= LIFETIME {
-        if let Some(flags) = store.flags_mut(key) {
-            flags.set(Flags::REMOVED, true);
-        }
+    if data.orb.is_none() {
         return;
     }
     let old_pos = store.pos(key).unwrap();
@@ -261,6 +254,9 @@ fn tick_orb(
     } else if !blocked {
         vel.y -= store.gravity(key, GRAVITY);
     }
+    if tick_count % 20 == 1 {
+        merge_nearby(store, key);
+    }
     // `followNearbyPlayer`: accelerate toward the nearest player within eight blocks.
     if let Some(target) = nearest_player(players, old_pos) {
         // The player's eye height is 1.62; vanilla aims at `getEyeHeight() / 2`.
@@ -276,23 +272,36 @@ fn tick_orb(
         let center = Vec3::new(old_pos.x, (bbox.min.y + bbox.max.y) / 2.0, old_pos.z);
         physics::move_towards_closest_space(store, key, center, blocks, rng);
     }
+    let vel = store.vel(key).unwrap();
     physics::move_entity(store, key, vel, blocks);
-    let pos = store.pos(key).unwrap();
+    physics::touch_blocks(store, key, old_pos, blocks);
     let on_ground = store.flags(key).unwrap().has(Flags::ON_GROUND);
     let drag = if on_ground {
-        AIR_DRAG * physics::friction(blocks, physics::on_pos(pos, 0.999_999))
+        let below = physics::carrying_pos(
+            blocks,
+            store.bbox(key).unwrap(),
+            store.pos(key).unwrap(),
+            store.pos(key).unwrap() - old_pos,
+            physics::BELOW,
+        );
+        crate::item::drag_on(physics::friction(blocks, below))
     } else {
         AIR_DRAG
     };
-    let mut vel = store.vel(key).unwrap();
-    vel = Vec3::new(vel.x * drag, vel.y * AIR_DRAG, vel.z * drag);
-    // Vanilla orbs lose 60% of their downward speed on landing instead of stopping.
-    if on_ground && vel.y < 0.0 {
-        vel.y *= -0.4;
+    let fell = vel.y;
+    let mut vel = store.vel(key).unwrap() * drag;
+    // An orb that lands is thrown back with two fifths of its speed.
+    if on_ground && fell < -store.gravity(key, GRAVITY) {
+        vel.y = -fell * 0.4;
     }
     store.set_vel(key, vel);
-    if tick_count % 20 == 1 {
-        merge_nearby(store, key);
+    if let Some(orb) = store.data_mut(key).and_then(|data| data.orb.as_mut()) {
+        orb.age += 1;
+        if orb.age >= LIFETIME
+            && let Some(flags) = store.flags_mut(key)
+        {
+            flags.set(Flags::REMOVED, true);
+        }
     }
 }
 

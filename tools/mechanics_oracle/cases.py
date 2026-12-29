@@ -14,7 +14,7 @@ PLAIN = {
     "L": "redstone_lamp", "S": "slime_block", "H": "honey_block", "G": "glass", "b": "barrel",
     "g": "gravel", "a": "sand", "T": "tnt", "N": "note_block", "A": "target", "W": "water", "V": "lava",
     "O": "obsidian", "I": "ice", "B": "copper_bulb", "=": "rail[shape=east_west]", "C": "white_concrete_powder",
-    "gt": "glazed_terracotta", "f": "oak_fence",
+    "gt": "white_glazed_terracotta", "f": "oak_fence",
 }
 
 
@@ -22,6 +22,9 @@ def block(word):
     """The block a word stands for."""
     if word[0] == "!":
         return word[1:]
+    if word[-1] == "}":
+        word, _, data = word.partition("{")
+        return block(word) + "{" + data
     if word in PLAIN:
         return PLAIN[word]
     kind, way = word[:-1], word[-1]
@@ -221,7 +224,7 @@ case("sand on soul sand", "!soul_sand\n\n.", {0: "0 4 0 a"}, 30)
 case("sand in water", "W W\n\n.", {20: "0 6 0 a", 30: "1 6 0 C"}, 70)
 case("sand on wire", "w w w", {0: "1 4 0 a"}, 30)
 case("scaffolding falls", "\n\n".join(["!scaffolding[distance=0]"] * 4), {0: "0 0 0 ."}, 40)
-case("stalactite falls", "s\n\n.\n\n.\n\n!pointed_dripstone[vertical_direction=down,thickness=tip]\n\n!pointed_dripstone[vertical_direction=down,thickness=frustum]\n\ns", {0: "0 5 0 ."}, 40)
+case("stalactite falls", "s", {0: "0 5 0 ."}, 40, ["setblock <0 5 0> stone", "setblock <0 4 0> pointed_dripstone[vertical_direction=down,thickness=tip]", "setblock <0 3 0> pointed_dripstone[vertical_direction=down,thickness=tip]"])
 case("falling block entity", ". .", {0: ['summon falling_block <2.5 5 2.5> {BlockState:"minecraft:stone",Time:1}', 'summon falling_block <4.5 5 2.5> {BlockState:"minecraft:sand",Time:1,Motion:[0.2d,0.4d,0.1d]}']}, 50)
 
 # Explosions.

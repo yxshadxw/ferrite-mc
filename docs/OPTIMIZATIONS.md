@@ -480,7 +480,7 @@ Paper의 `0005-Optimize-Connection...`, `0008-Use-Velocity-compression-and-ciphe
 | 청크를 리전으로 묶고 리전별 독립 틱 루프 | `io.papermc.paper.threadedregions.ThreadedRegionizer`, `TickRegions`, `TickRegionScheduler` | `ferrite-region` | ✅ (regionizer v3) |
 | 리전별 데이터/태스크 큐 | `RegionizedWorldData`, `RegionizedData`, `RegionizedTaskQueue` | `ferrite-region` | ✅ / 🔧 (deferred mutation 큐) |
 | 리전 경계 안전 지점(teleport/엔티티 이동) | `RegionizedServer`, `TeleportUtils.teleport`, `TickRegions.TickRegionSectionData` | `ferrite-region` | ✅ |
-| 엔티티/글로벌 스케줄러 | `EntityScheduler.java`, `scheduler/FoliaRegionScheduler.java`, `FoliaGlobalRegionScheduler.java` | `ferrite-region` | 🔧 |
+| 엔티티/글로벌 스케줄러 | `EntityScheduler.java`, `scheduler/FoliaRegionScheduler.java`, `FoliaGlobalRegionScheduler.java` | `java/ferrite-api-impl` `scheduler/`, `ferrite-server` `plugin_regions.rs` | ✅ (`folia-supported` 플러그인) |
 | 리전별 스레드 로컬 난수 | `util/SimpleThreadLocalRandomSource.java` | `ferrite-math` | 📋 |
 | 리전 프로파일러 | `features/0007-Region-profiler.patch` | `ferrite-profiler` | 📋 (크레이트 🔧) |
 | 청크 시스템 처리량 카운터(TPS에 표시) | `features/0003-Add-chunk-system-throughput-counters-to-tps.patch` | `ferrite-profiler` | 📋 |

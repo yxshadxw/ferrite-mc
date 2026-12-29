@@ -242,6 +242,7 @@ fn tick_falling(
     vel.y -= store.gravity(key, GRAVITY);
     store.set_vel(key, vel);
     physics::move_entity(store, key, vel, world);
+    physics::touch_blocks(store, key, before, world);
     let vel = store.vel(key).unwrap_or_default();
     let moved = store.pos(key).unwrap_or_default().y - before.y;
     if moved < 0.0 {

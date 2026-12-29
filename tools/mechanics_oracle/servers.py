@@ -208,8 +208,12 @@ class Server:
         return self.rcon.run(command)
 
     def time(self):
-        answer = self.run("time query gametime")
-        return int(re.search(r"(\d+)", answer)[1])
+        for _ in range(20):
+            answer = self.run("time query gametime")
+            if found := re.search(r"(\d+)", answer):
+                return int(found[1])
+            time.sleep(0.1)
+        raise RuntimeError(f"{self.kind}: no time: {answer!r}")
 
     def mark(self):
         """The blocks that changed since the last mark."""

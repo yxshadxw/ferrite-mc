@@ -280,6 +280,7 @@ fn write_all(
         let change = Change {
             location: ferrite_protocol::types::BlockPos::new(x, y, z).pack(),
             state,
+            settled: false,
         };
         shown.push(change);
         if write.updates {

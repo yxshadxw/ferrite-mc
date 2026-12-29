@@ -257,6 +257,8 @@ pub(super) struct RegionFluidWorld<'a, H = std::collections::hash_map::RandomSta
     pub(super) signals: Option<&'a UnboundedSender<Signal>>,
     /// Blocks flowing water destroyed (`WaterFluid.beforeDestroyingBlock` drops their loot).
     pub(super) washed: Vec<([i32; 3], u16)>,
+    /// Where still water formed: a bubble column may rise there.
+    pub(super) sources: Vec<[i32; 3]>,
     /// When set, block updates are queued per viewer and sent as one batch by [`Self::flush_updates`].
     batch_updates: bool,
     chunk_batches: FxMap<(i32, i32), ChunkBatch>,
@@ -316,6 +318,7 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             spread_vines: true,
             signals: None,
             washed: Vec::new(),
+            sources: Vec::new(),
             batch_updates: false,
             chunk_batches: FxMap::default(),
             dirty_chunks: FxSet::default(),
@@ -676,6 +679,9 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
             && !ferrite_data::block_props::get(old_id).is_air
         {
             self.washed.push(([x, y, z], old_id));
+        }
+        if super::neighbors::is_still_water(state) {
+            self.sources.push([x, y, z]);
         }
         let chunk = (x.div_euclid(16), z.div_euclid(16));
         if self.batch_updates {

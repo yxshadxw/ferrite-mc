@@ -462,7 +462,7 @@ fn appear(source: &Source, name: &str, entry: super::entity_index::CommandEntity
     entities.insert(entry);
     let key = ferrite_data::entity_props::by_name(name).map_or(name, |props| props.key);
     let hard = state.difficulty == 3;
-    let made = super::entity_save::summoned(key, pos, &none, uuid, hard);
+    let made = ferrite_entity::sketch(|| super::entity_save::summoned(key, pos, &none, uuid, hard));
     for (_, record) in made.into_iter().flatten() {
         entities.announce(record, source.dimension);
     }

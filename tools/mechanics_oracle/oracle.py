@@ -1,13 +1,19 @@
 """Compares Ferrite with the official server tick by tick.
 
     python3 tools/mechanics_oracle/oracle.py cases --ferrite <server> [--only pattern]
+    python3 tools/mechanics_oracle/oracle.py random --ferrite <server> --seed 0 --count 10000
 
 The same boxes run on several servers at once: the official one twice or more, and Ferrite. What
 differs between the official runs is chance; from the tick it starts, that kind of thing is left
 out of the comparison of that box.
+
+An item that lies still only moves every fourth tick, and its entity id says which. The ids of two
+servers have nothing to do with each other, so Ferrite runs four times, with ids that lie zero to
+three further on, and each box is judged by the run that agrees longest.
 """
 import argparse
 import collections
+import io
 import json
 import multiprocessing
 import re
@@ -17,15 +23,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import arena  # noqa: E402
+import chance  # noqa: E402
+from cases import CASES  # noqa: E402
 from servers import ROOT  # noqa: E402
 
 KINDS = ("blocks", "entities", "containers")
 
 
-def worker(kind, folder, program, pipe):
+def worker(kind, folder, program, shift, pipe):
     place = None
     try:
-        place = arena.Arena(kind, folder, program)
+        place = arena.Arena(kind, folder, program, shift)
         pipe.send(("up", None))
         while (cases := pipe.recv()) is not None:
             pipe.send(("trace", place.run(cases)))
@@ -44,11 +52,14 @@ class Servers:
 
     def __init__(self, folder, official, ferrite, runs=2):
         self.workers = []
-        programs = [("official", official)] * runs + [("ferrite", ferrite)] * bool(ferrite)
-        for index, (kind, program) in enumerate(programs):
+        programs = [("official", official, 0)] * runs
+        if ferrite:
+            programs += [("ferrite", ferrite, shift) for shift in range(4)]
+        self.runs = runs
+        for index, (kind, program, shift) in enumerate(programs):
             here, there = multiprocessing.Pipe()
             process = multiprocessing.Process(
-                target=worker, args=(kind, f"{folder}/{kind}{index}", program, there))
+                target=worker, args=(kind, f"{folder}/{kind}{index}", program, shift, there))
             process.start()
             there.close()
             self.workers.append((process, here))
@@ -67,7 +78,13 @@ class Servers:
     def run(self, cases):
         for _, pipe in self.workers:
             pipe.send(cases)
-        return self.answers()
+        traces = self.answers()
+        official, ferrite = traces[:self.runs], traces[self.runs:]
+        if not ferrite:
+            return official
+        return official + [[
+            max((run[index] for run in ferrite), key=lambda trace: agreement([one[index] for one in official] + [trace]))
+            for index in range(len(cases))]]
 
     def stop(self):
         for process, pipe in self.workers:
@@ -84,7 +101,10 @@ def close(a, b):
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return len(a) == len(b) and all(close(x, y) for x, y in zip(a, b))
     if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(close(a[key], b[key]) for key in a)
+        return a.keys() == b.keys() and all(
+            # The official server works angles out from a table.
+            all(abs(x - y) < 0.02 for x, y in zip(a[key], b[key])) if key == "Rotation" else close(a[key], b[key])
+            for key in a)
     if isinstance(a, float) and isinstance(b, float):
         return abs(a - b) < 1e-9
     if a == b:
@@ -121,6 +141,11 @@ def judge(traces):
         if tick is not None and tick < chance.get(kind, 1 << 30):
             found[kind] = tick
     return chance, found
+
+
+def agreement(traces):
+    """The tick up to which Ferrite does the same."""
+    return min(judge(traces)[1].values(), default=1 << 30)
 
 
 def describe(a, b, kind, tick):
@@ -170,6 +195,27 @@ def report(cases, results, out, show=6):
     return same, differing
 
 
+def small(servers, part, found, most):
+    """Makes the first differing structures smaller and prints them."""
+    by_name = {case["name"]: case for case in part}
+
+    def differs(cases):
+        results = servers.run(cases)
+        return [judge([traces[index] for traces in results])[1] or None for index in range(len(cases))]
+
+    least = chance.shrink(differs, [by_name[one["name"]] for one in found[:most]], arena.CELLS)
+    _, again = report(least, servers.run(least), io.StringIO())
+    again = {one["name"]: one for one in again}
+    for case in least:
+        one = again.get(case["name"])
+        if one:
+            one |= {"steps": case["steps"], "sort": chance.sort(case["steps"])}
+            print(f"{one['name']}: {' / '.join(f'{tick}: {line}' for tick, line in case['steps'])}")
+            print(f"    tick {one['tick']} {one['kind']}: {' ; '.join(one['lines'][:2])[:300]}")
+    sys.stdout.flush()
+    return [again.get(one["name"], one) for one in found]
+
+
 def show(case, traces, ticks):
     """Prints what changes in every tick, on the official server and on Ferrite."""
     print("==", case["name"])
@@ -189,17 +235,22 @@ def show(case, traces, ticks):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["cases"])
+    parser.add_argument("what", choices=["cases", "random"])
     parser.add_argument("--official", default=str(ROOT / "vanilla/26.3/server.jar"))
     parser.add_argument("--ferrite", required=True)
     parser.add_argument("--folder", default="/tmp/mechanics-oracle")
     parser.add_argument("--only", default="", help="a pattern for the names")
     parser.add_argument("--runs", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=0, help="the first of the random structures")
+    parser.add_argument("--count", type=int, default=arena.CELLS)
+    parser.add_argument("--shrink", type=int, default=40, help="how many of a batch are made smaller")
     parser.add_argument("--json")
     parser.add_argument("--show", type=int, metavar="TICKS", help="print the traces")
     options = parser.parse_args()
-    from cases import CASES
-    chosen = [case for case in CASES if re.search(options.only, case["name"])]
+    if options.what == "random":
+        chosen = chance.cases(options.seed, options.count)
+    else:
+        chosen = [case for case in CASES if re.search(options.only, case["name"])]
     servers = Servers(options.folder, options.official, options.ferrite, options.runs)
     try:
         started = time.time()
@@ -211,9 +262,16 @@ def main():
                 for index, case in enumerate(part):
                     show(case, [traces[index] for traces in results], options.show)
                 sys.stdout.flush()
-            more, found = report(part, results, sys.stdout)
+            random = options.what == "random"
+            more, found = report(part, results, io.StringIO() if random else sys.stdout)
+            if random and found:
+                found = small(servers, part, found, options.shrink)
             same += more
             differing += found
+        if options.what == "random":
+            groups = collections.Counter(one["sort"] for one in differing if "sort" in one)
+            for name, count in groups.most_common(40):
+                print(f"{count:5} {name}")
         print(f"total {same}/{len(chosen)} in {time.time() - started:.0f} s")
     finally:
         servers.stop()

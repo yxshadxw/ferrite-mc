@@ -679,6 +679,8 @@ fn reacts(name: &str) -> bool {
             | "bell"
             | "tnt"
             | "powered_rail"
+            | "activator_rail"
+            | "hopper"
             | "daylight_detector"
     ) || [
         "_button",
@@ -1549,6 +1551,7 @@ pub struct Occupant {
 }
 
 impl Occupant {
+    #[cfg(test)]
     /// A player's box: 0.6 wide, 1.8 tall.
     pub fn player(pos: [f64; 3]) -> Self {
         Self {
@@ -1644,8 +1647,6 @@ pub struct Redstone {
     /// Recent off->on transitions for `RedstoneTorchBlock` burnout.
     toggles: FxMap<[i32; 3], VecDeque<u64>>,
     plates: FxSet<[i32; 3]>,
-    /// Distinct feet positions seen by the current `probe_plates` pass.
-    probe_seen: FxSet<[i32; 3]>,
     daylights: FxSet<[i32; 3]>,
     primed: Vec<([i32; 3], i32)>,
     /// Note blocks whose signal turned on this tick, with the state they are played in
@@ -1950,35 +1951,23 @@ impl Redstone {
         self.flush_dirty(world);
     }
 
+    /// A whole tick at once: [`Redstone::advance`], then the entities, then [`Redstone::press`].
+    #[cfg(test)]
     pub fn tick(&mut self, world: &mut impl RedstoneWorld, players: &[[f64; 3]]) {
-        self.clock = self.clock.wrapping_add(1);
-        // `BasePressurePlateBlock.entityInside`: plates loaded from disk are found from the
-        // player's feet block, not only when a neighbour changes.
-        let Self {
-            occupants, plates, ..
-        } = self;
-        let mut last_feet = [i32::MIN; 3];
-        for pos_f in players
-            .iter()
-            .copied()
-            .chain(occupants.iter().map(|o| o.pos))
-        {
-            let bx = pos_f[0].floor() as i32;
-            let by = pos_f[1].floor() as i32;
-            let bz = pos_f[2].floor() as i32;
-            let feet = [bx, by, bz];
-            if feet == last_feet {
-                continue;
-            }
-            last_feet = feet;
-            if world.block(feet).is_some_and(is_pressed_by_entities) {
-                plates.insert(feet);
-            }
-            let below = [bx, by - 1, bz];
-            if world.block(below).is_some_and(is_pressure_plate) {
-                plates.insert(below);
-            }
+        let others = self.occupants.clone();
+        let players = players.iter().map(|&pos| Occupant::player(pos));
+        self.occupants = players.chain(others.iter().copied()).collect();
+        self.advance(world);
+        for occupant in self.occupants.clone() {
+            self.find_plates(&occupant, |at| world.block(at));
         }
+        self.press(world);
+        self.occupants = others;
+    }
+
+    /// The scheduled ticks and what follows from them.
+    pub fn advance(&mut self, world: &mut impl RedstoneWorld) {
+        self.clock = self.clock.wrapping_add(1);
         if self.scheduled.is_empty()
             && self.dirty.is_empty()
             && self.wires.is_empty()
@@ -1988,13 +1977,55 @@ impl Redstone {
             return;
         }
         self.run_scheduled(world);
-        self.tick_plates(world, players);
+        self.tick_plates(world, true);
         self.flush_dirty(world);
         self.update_wires(world);
         // Wire writes can change adjacent components in the same tick.
         self.flush_dirty(world);
         if self.clock.is_multiple_of(20) {
             self.tick_daylights(world);
+        }
+    }
+
+    /// Whether a pressed plate looks again in the next [`Redstone::advance`], which then needs the
+    /// occupants.
+    pub fn plates_are_due(&self) -> bool {
+        self.plates
+            .iter()
+            .any(|pos| (self.plate_due.get(pos)).is_none_or(|due| *due <= self.clock + 1))
+    }
+
+    /// `BlockBehaviour.entityInside` of what entities press, after they moved: plates, detector
+    /// rails and string that nothing pressed so far. Returns whether anything may have changed.
+    pub fn press(&mut self, world: &mut impl RedstoneWorld) -> bool {
+        if self.plates.is_empty() {
+            return false;
+        }
+        self.tick_plates(world, false);
+        if self.dirty.is_empty() && self.wires.is_empty() {
+            return false;
+        }
+        self.settle_rest(world);
+        true
+    }
+
+    /// Finds the plates, detector rails and strings that an entity is in.
+    pub fn find_plates(
+        &mut self,
+        occupant: &Occupant,
+        mut read: impl FnMut([i32; 3]) -> Option<u16>,
+    ) {
+        let [x, y, z] = occupant.pos;
+        let block = |at: f64| at.floor() as i32;
+        let half = occupant.half - 1.0E-5;
+        for y in block(y + 1.0E-5)..=block(y + occupant.height - 1.0E-5) {
+            for z in block(z - half)..=block(z + half) {
+                for x in block(x - half)..=block(x + half) {
+                    if read([x, y, z]).is_some_and(is_pressed_by_entities) {
+                        self.plates.insert([x, y, z]);
+                    }
+                }
+            }
         }
     }
 
@@ -2294,7 +2325,19 @@ impl Redstone {
                     self.primed.push((pos, ferrite_entity::tnt::FUSE));
                 }
             }
-            "powered_rail" => {
+            // `HopperBlock.checkPoweredState`.
+            "hopper" => {
+                let enabled = input_power(world, pos, &self.analog) == 0;
+                if enabled != property_bool(state, "enabled")
+                    && let Some(next) = with_properties(
+                        state,
+                        &[("enabled", if enabled { "true" } else { "false" })],
+                    )
+                {
+                    self.write(world, pos, next);
+                }
+            }
+            "powered_rail" | "activator_rail" => {
                 let powered = rail_powered(world, pos, state, &self.analog);
                 if powered != property_bool(state, "powered")
                     && let Some(next) = with_properties(
@@ -2770,12 +2813,11 @@ impl Redstone {
     /// Vanilla `BasePressurePlateBlock`: a released plate presses as soon as something touches it
     /// (`entityInside`); a pressed one looks again only when its scheduled tick comes up, 20 ticks
     /// after the last look (10 for weighted plates), and keeps looking while it is occupied.
-    fn tick_plates(&mut self, world: &mut impl RedstoneWorld, players: &[[f64; 3]]) {
-        let occupants: Vec<Occupant> = players
-            .iter()
-            .map(|&pos| Occupant::player(pos))
-            .chain(self.occupants.iter().copied())
-            .collect();
+    ///
+    /// `pressed` says which of the two: the pressed ones, in the time of the scheduled ticks, or
+    /// the released ones, once the entities have moved.
+    fn tick_plates(&mut self, world: &mut impl RedstoneWorld, pressed: bool) {
+        let occupants = std::mem::take(&mut self.occupants);
         let plates: Vec<_> = self.plates.iter().copied().collect();
         for pos in plates {
             if !world.ticking(pos) {
@@ -2784,6 +2826,11 @@ impl Redstone {
             let Some(state) = world.block(pos) else {
                 continue;
             };
+            let is_pressed = property_bool(state, "powered")
+                || property_u8(state, "power").is_some_and(|power| power > 0);
+            if is_pressed != pressed && is_pressed_by_entities(state) {
+                continue;
+            }
             if is_detector_rail(state) {
                 self.tick_detector_rail(world, pos, state, &occupants);
                 continue;
@@ -2858,8 +2905,10 @@ impl Redstone {
                 self.plate_due.insert(pos, self.clock + time);
             } else {
                 self.plate_due.remove(&pos);
+                self.plates.remove(&pos);
             }
         }
+        self.occupants = occupants;
     }
 
     /// `DetectorRailBlock.checkPressed`: a cart presses the rail as soon as it touches it; a
@@ -3001,7 +3050,7 @@ impl Redstone {
         !self.chests.is_empty()
     }
 
-    /// Whether any pressure plate is being watched, so the region can skip gathering entities.
+    /// Whether any pressure plate may be pressed or let go.
     pub fn has_plates(&self) -> bool {
         !self.plates.is_empty()
     }
@@ -3022,36 +3071,6 @@ impl Redstone {
     #[inline]
     pub fn advance_idle_clock(&mut self) {
         self.clock = self.clock.wrapping_add(1);
-    }
-
-    /// Probes feet and feet-below blocks for pressure plates using a caller-supplied block
-    /// lookup (e.g. the tick's already-warm `TickBlocks` cache).
-    pub fn probe_plates(
-        &mut self,
-        mut read: impl FnMut([i32; 3]) -> Option<u16>,
-        positions: impl IntoIterator<Item = [f64; 3]>,
-    ) {
-        // Bots cluster: the old consecutive-only dedupe still read the same crowded feet
-        // block once per bot. Deduplicate every distinct feet position for this probe.
-        let mut seen = std::mem::take(&mut self.probe_seen);
-        seen.clear();
-        for pos_f in positions {
-            let bx = pos_f[0].floor() as i32;
-            let by = pos_f[1].floor() as i32;
-            let bz = pos_f[2].floor() as i32;
-            let feet = [bx, by, bz];
-            if !seen.insert(feet) {
-                continue;
-            }
-            if read(feet).is_some_and(is_pressed_by_entities) {
-                self.plates.insert(feet);
-            }
-            let below = [bx, by - 1, bz];
-            if read(below).is_some_and(is_pressure_plate) {
-                self.plates.insert(below);
-            }
-        }
-        self.probe_seen = seen;
     }
 
     /// Keep tick data with the half of the region that still owns it (`RegionData::split`).
@@ -3351,14 +3370,30 @@ fn rail_chain(
         }
         _ => return false,
     }
-    rail_same_with_power(world, [x, y, z], forward, depth, axis_east_west, analog)
-        || (check
-            && rail_same_with_power(world, [x, y - 1, z], forward, depth, axis_east_west, analog))
+    rail_same_with_power(
+        world,
+        name(state),
+        [x, y, z],
+        forward,
+        depth,
+        axis_east_west,
+        analog,
+    ) || (check
+        && rail_same_with_power(
+            world,
+            name(state),
+            [x, y - 1, z],
+            forward,
+            depth,
+            axis_east_west,
+            analog,
+        ))
 }
 
 /// `PoweredRailBlock.isSameRailWithPower`.
 fn rail_same_with_power(
     world: &impl RedstoneWorld,
+    kind: Option<&str>,
     pos: [i32; 3],
     forward: bool,
     depth: i32,
@@ -3368,7 +3403,7 @@ fn rail_same_with_power(
     let Some(state) = world.signal_block(pos) else {
         return false;
     };
-    if name(state) != Some("powered_rail") {
+    if name(state) != kind {
         return false;
     }
     let crosses = match property(state, "shape") {

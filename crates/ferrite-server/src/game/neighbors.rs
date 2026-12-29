@@ -856,6 +856,154 @@ pub(super) fn scaffolding_distance(pos: [i32; 3], world: &impl BlockWorld) -> u8
     distance
 }
 
+/// `ScaffoldingBlock.tick`: the scaffolding at `pos` with the distance and foot it has now.
+pub(super) fn scaffolding_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> u16 {
+    let distance = scaffolding_distance(pos, world);
+    let stacked = neighbor(world, pos, Direction::Down).and_then(block_name) == Some("scaffolding");
+    let bottom = if distance > 0 && !stacked {
+        "true"
+    } else {
+        "false"
+    };
+    with_property(state, "distance", FAR[usize::from(distance.min(7))])
+        .and_then(|state| with_property(state, "bottom", bottom))
+        .unwrap_or(state)
+}
+
+/// `LeavesBlock.getOptionalDistanceAt`: how far a block is from the nearest log.
+fn log_distance(state: u16) -> Option<u8> {
+    if block_name(state).is_some_and(|name| tagged("prevents_nearby_leaf_decay", name)) {
+        return Some(0);
+    }
+    property(state, "distance")?.parse().ok()
+}
+
+/// `LeavesBlock.updateDistance`.
+pub(super) fn leaves_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> u16 {
+    let near = SHAPE_ORDER
+        .into_iter()
+        .filter_map(|side| log_distance(neighbor(world, pos, side)?))
+        .map(|distance| distance + 1)
+        .min()
+        .unwrap_or(7)
+        .min(7);
+    with_property(state, "distance", FAR[usize::from(near)]).unwrap_or(state)
+}
+
+/// Still water or a bubble column: what a column can stand in (`BubbleColumnBlock.canOccupy`).
+fn is_bubble_cell(state: u16) -> bool {
+    static CELLS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    CELLS
+        .get_or_init(|| {
+            ["true", "false"]
+                .iter()
+                .filter_map(|drag| {
+                    ferrite_data::blocks::state_id("bubble_column", &[("drag", drag)])
+                })
+                .chain(ferrite_data::blocks::default_state("water"))
+                .collect()
+        })
+        .contains(&state)
+}
+
+/// Whether `state` is the block of still water.
+pub(super) fn is_still_water(state: u32) -> bool {
+    static WATER: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    WATER
+        .get_or_init(|| ferrite_data::blocks::default_state("water"))
+        .is_some_and(|water| u32::from(water) == state)
+}
+
+/// Whether the block below `pos` makes the still water there rise or sink.
+pub(super) fn feeds_bubbles(pos: [i32; 3], world: &impl BlockWorld) -> bool {
+    neighbor(world, pos, Direction::Down)
+        .and_then(block_name)
+        .is_some_and(|name| {
+            tagged("enables_bubble_column_push_up", name)
+                || tagged("enables_bubble_column_drag_down", name)
+        })
+}
+
+/// `BubbleColumnBlock.updateColumn` from `pos` up: the cells to write, lowest first.
+pub(super) fn bubble_column(
+    pos: [i32; 3],
+    world: &impl BlockWorld,
+) -> Option<Vec<([i32; 3], u16)>> {
+    let state = world.block(pos[0], pos[1], pos[2])?;
+    if !is_bubble_cell(state) {
+        return None;
+    }
+    let below = neighbor(world, pos, Direction::Down)?;
+    let name = block_name(below)?;
+    let drags = |drag| ferrite_data::blocks::state_id("bubble_column", &[("drag", drag)]);
+    let next = if name == "bubble_column" {
+        below
+    } else if tagged("enables_bubble_column_push_up", name) {
+        drags("false")?
+    } else if tagged("enables_bubble_column_drag_down", name) {
+        drags("true")?
+    } else {
+        ferrite_data::blocks::default_state("water")?
+    };
+    let mut cells = Vec::new();
+    if next != state {
+        cells.push((pos, next));
+    }
+    for y in pos[1] + 1.. {
+        match world.block(pos[0], y, pos[2]) {
+            Some(above) if above != next && is_bubble_cell(above) => {
+                cells.push(([pos[0], y, pos[2]], next));
+            }
+            _ => break,
+        }
+    }
+    Some(cells)
+}
+
+/// The tick a block asks for when the block that lies `toward` changes, or when it was itself
+/// set (`None`): the `scheduleTick` calls of `updateShape`, `onPlace` and `neighborChanged` of the
+/// blocks that only act in that tick.
+fn tick_asked(
+    state: u16,
+    toward: Option<Direction>,
+    pos: [i32; 3],
+    world: &impl BlockWorld,
+) -> Option<u32> {
+    let name = block_name(state)?;
+    if is_bubble_cell(state) {
+        if name == "water" {
+            return feeds_bubbles(pos, world).then_some(20);
+        }
+        let above = || neighbor(world, pos, Direction::Up);
+        let asks = match toward {
+            Some(Direction::Down) => true,
+            Some(Direction::Up)
+                if above().is_some_and(|above| {
+                    block_name(above) == Some("water") && is_bubble_cell(above)
+                }) =>
+            {
+                true
+            }
+            _ => !survives_where_set(state, pos, world),
+        };
+        return asks.then_some(5);
+    }
+    if name == "scaffolding" {
+        return Some(1);
+    }
+    if tagged("leaves", name) {
+        let distance = neighbor(world, pos, toward?)
+            .and_then(log_distance)
+            .unwrap_or(7)
+            + 1;
+        return (distance != 1 || log_distance(state) != Some(distance)).then_some(1);
+    }
+    if is_speleothem(name) && held_side(name, state) == toward && !can_survive(state, pos, world) {
+        return Some(if toward == Some(Direction::Up) { 2 } else { 1 });
+    }
+    None
+}
+
 /// `Block.updateFromNeighbourShapes`: what a block becomes where it is put, air when it breaks.
 pub(super) fn settled_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> u16 {
     let mut state = state;
@@ -880,6 +1028,16 @@ fn live_shape(
     let Some(name) = block_name(state) else {
         return state;
     };
+    // Scaffolding and leaves work out how far they are in a tick of their own.
+    if name == "scaffolding" || tagged("leaves", name) || is_bubble_cell(state) {
+        return state;
+    }
+    if is_speleothem(name)
+        && held_side(name, state) == Some(toward)
+        && !can_survive(state, pos, world)
+    {
+        return state;
+    }
     // `RedStoneWireBlock.neighborChanged` asks on every change around it.
     if name == "redstone_wire" && !can_survive(state, pos, world) {
         return AIR;
@@ -1024,19 +1182,6 @@ fn live_shape(
         {
             return AIR;
         }
-        "scaffolding" => {
-            let distance = scaffolding_distance(pos, world);
-            let on_scaffolding =
-                neighbor(world, pos, Direction::Down).and_then(block_name) == Some(name);
-            let bottom = if distance > 0 && !on_scaffolding {
-                "true"
-            } else {
-                "false"
-            };
-            with_property(state, "distance", FAR[usize::from(distance.min(7))])
-                .and_then(|state| with_property(state, "bottom", bottom))
-                .unwrap_or(state)
-        }
         _ => shaped,
     };
     let checked = held_side(name, state).is_none_or(|side| side == toward);
@@ -1102,32 +1247,10 @@ pub(super) fn placed_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -
         return stairs_shape(state, pos, world);
     }
     if tagged("leaves", name) {
-        let near = SHAPE_ORDER
-            .into_iter()
-            .filter_map(beside)
-            .filter_map(|beside| {
-                if block_name(beside).is_some_and(|n| tagged("prevents_nearby_leaf_decay", n)) {
-                    return Some(1);
-                }
-                let distance: u8 = property(beside, "distance")?.parse().ok()?;
-                Some(distance + 1)
-            })
-            .min()
-            .unwrap_or(7)
-            .min(7);
-        return with_property(state, "distance", FAR[usize::from(near)]).unwrap_or(state);
+        return leaves_shape(state, pos, world);
     }
     match name {
-        "scaffolding" => {
-            let distance = scaffolding_distance(pos, world);
-            let on_scaffolding = beside(Direction::Down).and_then(block_name) == Some(name);
-            let bottom = distance > 0 && !on_scaffolding;
-            with_property(state, "distance", FAR[usize::from(distance.min(7))])
-                .and_then(|state| {
-                    with_property(state, "bottom", if bottom { "true" } else { "false" })
-                })
-                .unwrap_or(state)
-        }
+        "scaffolding" => scaffolding_shape(state, pos, world),
         "chorus_plant" => joined(state, &SHAPE_ORDER, &|beside, side| {
             block_name(beside).is_some_and(|n| {
                 matches!(n, "chorus_plant" | "chorus_flower")
@@ -1185,6 +1308,9 @@ fn held_side(name: &str, state: u16) -> Option<Direction> {
             .map(Direction::opposite),
         _ if name.contains("coral") => Some(Direction::Down),
         _ if name.ends_with("_hanging_sign") => Some(Direction::Up),
+        _ if is_speleothem(name) => property(state, "vertical_direction")
+            .and_then(direction_of)
+            .map(Direction::opposite),
         _ if name.ends_with("lantern") => Some(if property(state, "hanging") == Some("true") {
             Direction::Up
         } else {
@@ -1964,9 +2090,12 @@ pub struct Updates {
     /// Blocks whose `updateShape` only schedules a tick, and the delay of that tick.
     deferred: Vec<([i32; 3], u32)>,
     /// Blocks a command set, which take the shape their neighbours ask for.
-    placed: Vec<[i32; 3]>,
+    /// With each whether it fits the blocks around it already.
+    placed: Vec<([i32; 3], bool)>,
     /// Living corals that no water touches.
     dry: Vec<[i32; 3]>,
+    /// Sponges that were placed (true) or heard of a change beside them.
+    thirsty: Vec<([i32; 3], bool)>,
 }
 
 /// The blocks that lose their support in a scheduled tick (`scheduleTick(pos, this, 1)`), not in
@@ -2066,7 +2195,6 @@ fn unsupported_when_placed(state: u16, pos: [i32; 3], world: &impl BlockWorld) -
         "fire" | "soul_fire" | "powered_rail" | "detector_rail" | "activator_rail"
         | "redstone_wire" => Unsupported::Breaks,
         "bubble_column" => Unsupported::Later(5),
-        "scaffolding" => Unsupported::Later(1),
         _ if is_speleothem(name) => {
             Unsupported::Later(if property(state, "vertical_direction") == Some("up") {
                 1
@@ -2091,11 +2219,20 @@ fn unsupported_when_placed(state: u16, pos: [i32; 3], world: &impl BlockWorld) -
     }
 }
 
+fn is_sponge(state: u16) -> bool {
+    static SPONGE: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    *SPONGE.get_or_init(|| ferrite_data::blocks::default_state("sponge")) == Some(state)
+}
+
 impl Updates {
     /// The blocks to break in a coming tick, if they still lack their support then, and how
     /// many ticks that is away.
     pub fn take_deferred(&mut self) -> Vec<([i32; 3], u32)> {
-        std::mem::take(&mut self.deferred)
+        // `LevelTicks.schedule`: a block that waits already does not wait again.
+        let mut waiting = std::collections::HashSet::new();
+        let mut deferred = std::mem::take(&mut self.deferred);
+        deferred.retain(|(pos, _)| waiting.insert(*pos));
+        deferred
     }
 
     /// The corals that begin to die (`tryScheduleDieTick`).
@@ -2103,9 +2240,26 @@ impl Updates {
         std::mem::take(&mut self.dry)
     }
 
+    /// The sponges that look for water (`SpongeBlock.tryAbsorbWater`).
+    pub fn take_thirsty(&mut self) -> Vec<([i32; 3], bool)> {
+        std::mem::take(&mut self.thirsty)
+    }
+
+    fn heard(&mut self, pos: [i32; 3], state: u16, placed: bool) {
+        if is_sponge(state) && self.thirsty.iter().all(|(at, _)| *at != pos) {
+            self.thirsty.push((pos, placed));
+        }
+    }
+
     /// `Block.updateFromNeighbourShapes` for a block that `/setblock` and the like put at `pos`.
     pub fn block_placed(&mut self, pos: [i32; 3]) {
-        self.placed.push(pos);
+        self.placed.push((pos, false));
+        self.block_changed(pos);
+    }
+
+    /// The same for one that has the shape already that it should have.
+    pub fn block_settled(&mut self, pos: [i32; 3]) {
+        self.placed.push((pos, true));
         self.block_changed(pos);
     }
 
@@ -2115,6 +2269,7 @@ impl Updates {
             && self.placed.is_empty()
             && self.deferred.is_empty()
             && self.dry.is_empty()
+            && self.thirsty.is_empty()
     }
 
     /// Queues the block at `pos` as changed (vanilla `Level.markAndNotifyBlock`).
@@ -2137,8 +2292,13 @@ impl Updates {
         // How often each block is still to be set: a command that ran after a change is not
         // undone by it.
         let mut to_come: HashMap<[i32; 3], u32> = HashMap::new();
-        for pos in std::mem::take(&mut self.placed) {
+        let mut settled: std::collections::HashSet<[i32; 3]> = std::collections::HashSet::new();
+        for (pos, fits) in std::mem::take(&mut self.placed) {
             *to_come.entry(pos).or_default() += 1;
+            if fits {
+                settled.insert(pos);
+                continue;
+            }
             let Some(before) = world
                 .owns(pos[0], pos[2])
                 .then(|| world.block(pos[0], pos[1], pos[2]))
@@ -2165,6 +2325,7 @@ impl Updates {
             // computed without a world. Vanilla does this in `getStateForPlacement`; applying
             // the same connection pass here also covers `/setblock`, pistons and dispensers.
             if world.owns(pos[0], pos[2])
+                && !settled.contains(&pos)
                 && let Some(state) = world.block(pos[0], pos[1], pos[2])
                 && let Some(shaped) = shape_for_placement(state, pos, world)
                 && shaped != state
@@ -2176,6 +2337,25 @@ impl Updates {
                 && dies_dry(state, pos, world).is_some()
             {
                 self.dry.push(pos);
+            }
+            if world.owns(pos[0], pos[2])
+                && let Some(state) = world.block(pos[0], pos[1], pos[2])
+            {
+                self.heard(pos, state, !remote);
+            }
+            if world.owns(pos[0], pos[2])
+                && let Some(state) = world.block(pos[0], pos[1], pos[2])
+            {
+                let asked = if to_come.contains_key(&pos) && !settled.contains(&pos) {
+                    SHAPE_ORDER
+                        .into_iter()
+                        .find_map(|toward| tick_asked(state, Some(toward), pos, world))
+                } else {
+                    tick_asked(state, None, pos, world)
+                };
+                if let Some(ticks) = asked {
+                    self.deferred.push((pos, ticks));
+                }
             }
             // `Block.updateFromNeighbourShapes` asks a freshly set block too.
             if world.owns(pos[0], pos[2])
@@ -2204,8 +2384,12 @@ impl Updates {
                 let Some(state) = world.block(target[0], target[1], target[2]) else {
                     continue;
                 };
+                self.heard(target, state, false);
                 if dies_dry(state, target, world).is_some() {
                     self.dry.push(target);
+                }
+                if let Some(ticks) = tick_asked(state, Some(direction.opposite()), target, world) {
+                    self.deferred.push((target, ticks));
                 }
                 let neighbor_state = world.block(pos[0], pos[1], pos[2]).unwrap_or(state);
                 let shaped = live_shape(state, direction.opposite(), neighbor_state, target, world);
@@ -2596,8 +2780,6 @@ mod tests {
             "snow",
             "amethyst_cluster",
             "sea_pickle",
-            "scaffolding",
-            "pointed_dripstone",
             "bell",
             "nether_wart",
         ] {
@@ -2619,6 +2801,22 @@ mod tests {
             updates.apply(&mut grid, &mut removed);
             assert!(removed.is_empty());
             assert_eq!(updates.take_deferred(), [([0, 64, 0], 1)]);
+        }
+        // So do these; a hanging spike takes two ticks.
+        let hanging = state_with("pointed_dripstone", &[("vertical_direction", "down")]);
+        for (block, holder, ticks) in [
+            (state("scaffolding"), [0, 63, 0], 1),
+            (state("pointed_dripstone"), [0, 63, 0], 1),
+            (hanging, [0, 65, 0], 2),
+        ] {
+            let mut grid = Grid::new();
+            grid.set(holder, "air");
+            grid.set_state([0, 64, 0], block);
+            let (mut updates, mut removed) = (Updates::default(), Vec::new());
+            updates.block_changed(holder);
+            updates.apply(&mut grid, &mut removed);
+            assert!(removed.is_empty());
+            assert_eq!(updates.take_deferred(), [([0, 64, 0], ticks)]);
         }
         // A change beside a wall torch is none of its business.
         let mut grid = Grid::new();

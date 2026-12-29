@@ -56,6 +56,12 @@ pub fn new_primed_tnt_owned(pos: Vec3, fuse: i32, owner: Option<uuid::Uuid>) -> 
     }
 }
 
+/// The hop of a TNT block that is lit (`PrimedTnt(Level, double, double, double, LivingEntity)`).
+pub fn hop(rng: &mut crate::Rng) -> Vec3 {
+    let turn = rng.next_f64() * std::f64::consts::TAU;
+    Vec3::new(-turn.sin() * 0.02, f64::from(0.2_f32), -turn.cos() * 0.02)
+}
+
 /// Ticks every primed TNT in the store; returns the positions whose fuse ended, where the
 /// caller runs the vanilla `Explosion`.
 pub fn tick_tnt(store: &mut EntityStore, blocks: &impl BlockGetter) -> Vec<Vec3> {
@@ -71,28 +77,37 @@ pub fn tick_tnt_with_owners(
     store: &mut EntityStore,
     blocks: &impl BlockGetter,
 ) -> Vec<(Vec3, Option<uuid::Uuid>, uuid::Uuid)> {
+    primed(store)
+        .into_iter()
+        .filter_map(|key| tick_one(store, key, blocks))
+        .collect()
+}
+
+/// The primed TNT in the store, in the order it ticks.
+pub fn primed(store: &EntityStore) -> Vec<EntityKey> {
     if !store.has_tnt() {
         return Vec::new();
     }
     let kind = tnt_type();
-    let keys = store.keys().to_vec();
-    let mut explosions = Vec::new();
-    for key in keys {
-        let Some(data) = store.data_mut(key) else {
-            continue;
-        };
-        if data.kind != kind || data.fuse.is_none() {
-            continue;
-        }
-        let (owner, uuid) = (data.origin_owner, data.uuid);
-        if store.flags(key).unwrap().has(Flags::REMOVED) {
-            continue;
-        }
-        if let Some(pos) = tick_primed_tnt(store, key, blocks) {
-            explosions.push((pos, owner, uuid));
-        }
+    let lit = |key: &EntityKey| {
+        (store.data(*key)).is_some_and(|data| data.kind == kind && data.fuse.is_some())
+    };
+    store.keys().iter().copied().filter(lit).collect()
+}
+
+/// Ticks one of them; what [`tick_tnt_with_owners`] returns for it if its fuse ended. The blast
+/// comes before the next TNT ticks.
+pub fn tick_one(
+    store: &mut EntityStore,
+    key: EntityKey,
+    blocks: &impl BlockGetter,
+) -> Option<(Vec3, Option<uuid::Uuid>, uuid::Uuid)> {
+    if store.flags(key)?.has(Flags::REMOVED) {
+        return None;
     }
-    explosions
+    let data = store.data(key)?;
+    let (owner, uuid) = (data.origin_owner, data.uuid);
+    tick_primed_tnt(store, key, blocks).map(|pos| (pos, owner, uuid))
 }
 
 fn tick_primed_tnt(
@@ -107,7 +122,9 @@ fn tick_primed_tnt(
         vel.y -= GRAVITY;
     }
     store.set_vel(key, vel);
+    let from = store.pos(key).unwrap_or_default();
     physics::move_entity(store, key, vel, blocks);
+    physics::touch_blocks(store, key, from, blocks);
     let mut vel = store.vel(key).unwrap_or_default();
     vel = Vec3::new(vel.x * AIR_DRAG, vel.y * AIR_DRAG, vel.z * AIR_DRAG);
     if store.flags(key).unwrap_or_default().has(Flags::ON_GROUND) {

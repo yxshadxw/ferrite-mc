@@ -10,83 +10,119 @@ use super::Dimension;
 use super::anvil::AnvilChunkSource;
 use super::blocks::{property, with_props};
 
-/// Vanilla `SpongeBlock.removeWaterBreadthFirstSearch`: maximum 65 water blocks within Manhattan
-/// distance 6 are drained into air, converting `sponge` -> `wet_sponge`. In the Nether, placing
-/// `wet_sponge` dries it immediately into `sponge`. Returns `(pos, new_state)` updates.
-pub fn handle_sponge(
+/// `WetSpongeBlock.onPlace`: a wet sponge dries at once in the Nether. Returns the change.
+pub fn dry_sponge(
     source: &AnvilChunkSource,
     pos: [i32; 3],
-    block_name: &str,
     dimension: Dimension,
-) -> Vec<([i32; 3], u16)> {
-    if block_name == "minecraft:wet_sponge" && dimension.shape() == Dimension::Nether {
-        if let Some(dry) = ferrite_data::blocks::default_state("sponge")
-            && source
-                .set_block(pos[0], pos[1], pos[2], u32::from(dry))
-                .is_ok()
-        {
-            return vec![(pos, dry)];
-        }
-        return Vec::new();
-    }
-    if block_name != "minecraft:sponge" {
-        return Vec::new();
-    }
-    let Some(air) = ferrite_data::blocks::default_state("air") else {
-        return Vec::new();
-    };
-    let Some(wet) = ferrite_data::blocks::default_state("wet_sponge") else {
-        return Vec::new();
-    };
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(pos);
-    queue.push_back((pos, 0u8));
-    let mut drained = Vec::new();
+) -> Option<([i32; 3], u16)> {
+    let dry = ferrite_data::blocks::default_state("sponge")?;
+    (dimension.shape() == Dimension::Nether
+        && source
+            .set_block(pos[0], pos[1], pos[2], u32::from(dry))
+            .is_ok())
+    .then_some((pos, dry))
+}
 
-    while let Some((cur, dist)) = queue.pop_front() {
-        if drained.len() >= 65 {
-            break;
+/// What a sponge does to the blocks around it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Soaked {
+    /// The drained cells, then the sponge, which is wet now. Empty if there was no water.
+    pub changes: Vec<([i32; 3], u16)>,
+    /// Water plants that come loose.
+    pub uprooted: Vec<([i32; 3], u16)>,
+}
+
+/// `SpongeBlock.removeWaterBreadthFirstSearch`: the sponge at `pos` drains 64 cells of connected
+/// water within six steps. One just `placed` hears of the first cell it drains and starts over
+/// before it goes on, so it gets one more.
+pub fn soak(block: impl Fn([i32; 3]) -> Option<u16>, pos: [i32; 3], placed: bool) -> Soaked {
+    let mut soaked = Soaked::default();
+    let (Some(sponge), Some(wet)) = (
+        ferrite_data::blocks::default_state("sponge"),
+        ferrite_data::blocks::default_state("wet_sponge"),
+    ) else {
+        return soaked;
+    };
+    if block(pos) != Some(sponge) {
+        return soaked;
+    }
+    drain(&block, pos, placed, &mut soaked);
+    if !soaked.changes.is_empty() {
+        soaked.changes.push((pos, wet));
+    }
+    soaked
+}
+
+/// One search from the sponge; `again` starts another one after the first drained cell.
+fn drain(
+    block: &impl Fn([i32; 3]) -> Option<u16>,
+    pos: [i32; 3],
+    mut again: bool,
+    soaked: &mut Soaked,
+) {
+    const REACH: u8 = 6;
+    const CELLS: usize = 65;
+    let mut visited = HashSet::new();
+    let mut found = 0;
+    let mut queue = VecDeque::from([(pos, 0u8)]);
+    while let Some((at, steps)) = queue.pop_front() {
+        if !visited.insert(at) {
+            continue;
         }
-        for (dx, dy, dz) in [
-            (1, 0, 0),
-            (-1, 0, 0),
-            (0, 1, 0),
-            (0, -1, 0),
-            (0, 0, 1),
-            (0, 0, -1),
-        ] {
-            if drained.len() >= 65 {
-                break;
-            }
-            let next = [cur[0] + dx, cur[1] + dy, cur[2] + dz];
-            if !visited.insert(next) {
+        if at != pos {
+            if soaked.changes.iter().any(|(drained, _)| *drained == at) {
                 continue;
             }
-            let is_water = source.block(next[0], next[1], next[2]).is_some_and(|s| {
-                ferrite_fluid::fluid_state(s).kind == ferrite_fluid::FluidKind::Water
-            });
-            if is_water {
-                if source
-                    .set_block(next[0], next[1], next[2], u32::from(air))
-                    .is_ok()
-                {
-                    drained.push((next, air));
-                }
-                if dist < 6 {
-                    queue.push_back((next, dist + 1));
-                }
+            let Some((state, left)) = block(at).and_then(|state| Some((state, drained(state)?)))
+            else {
+                continue;
+            };
+            if left == 0
+                && !matches!(
+                    super::neighbors::block_name(state),
+                    Some("water" | "bubble_column")
+                )
+            {
+                soaked.uprooted.push((at, state));
+            }
+            soaked.changes.push((at, left));
+            if std::mem::take(&mut again) {
+                drain(block, pos, false, soaked);
+            }
+        }
+        found += 1;
+        if found >= CELLS {
+            break;
+        }
+        if steps < REACH {
+            // `Direction.values()`.
+            for (dx, dy, dz) in [
+                (0, -1, 0),
+                (0, 1, 0),
+                (0, 0, -1),
+                (0, 0, 1),
+                (-1, 0, 0),
+                (1, 0, 0),
+            ] {
+                queue.push_back(([at[0] + dx, at[1] + dy, at[2] + dz], steps + 1));
             }
         }
     }
-    if !drained.is_empty()
-        && source
-            .set_block(pos[0], pos[1], pos[2], u32::from(wet))
-            .is_ok()
-    {
-        drained.push((pos, wet));
+}
+
+/// What a sponge leaves of a cell with water in it; `None` if it cannot drain it.
+fn drained(state: u16) -> Option<u16> {
+    if ferrite_fluid::fluid_state(u32::from(state)).kind != ferrite_fluid::FluidKind::Water {
+        return None;
     }
-    drained
+    match super::neighbors::block_name(state)? {
+        "water" | "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" => Some(0),
+        _ if property(state, "waterlogged") == Some("true") => {
+            with_props(state, &[("waterlogged", "false")])
+        }
+        _ => None,
+    }
 }
 
 /// What bone meal did to a block: the block changes, and a stage-1 sapling whose tree the region
@@ -963,28 +999,36 @@ mod tests {
         source.set_block(5, 64, 5, u32::from(sponge)).unwrap();
         source.set_block(6, 64, 5, u32::from(water)).unwrap();
         source.set_block(7, 64, 5, u32::from(water)).unwrap();
-        let updates = handle_sponge(
-            &source,
+        let soaked = soak(
+            |[x, y, z]| source.block(x, y, z)?.try_into().ok(),
             [5, 64, 5],
-            "minecraft:sponge",
-            Dimension::Overworld,
+            true,
         );
-        assert_eq!(updates.len(), 3, "2 water blocks + wet_sponge");
+        let air = ferrite_data::blocks::default_state("air").unwrap();
+        let wet = ferrite_data::blocks::default_state("wet_sponge").unwrap();
         assert_eq!(
-            ferrite_data::blocks::state(source.block(5, 64, 5).unwrap() as u16).map(|(n, _)| n),
-            Some("minecraft:wet_sponge")
+            soaked.changes,
+            [([6, 64, 5], air), ([7, 64, 5], air), ([5, 64, 5], wet)]
         );
-        let dry = handle_sponge(
-            &source,
-            [5, 64, 5],
-            "minecraft:wet_sponge",
-            Dimension::Nether,
-        );
-        assert_eq!(dry.len(), 1);
+        source.set_block(5, 64, 5, u32::from(wet)).unwrap();
+        assert_eq!(dry_sponge(&source, [5, 64, 5], Dimension::Overworld), None);
         assert_eq!(
-            ferrite_data::blocks::state(source.block(5, 64, 5).unwrap() as u16).map(|(n, _)| n),
-            Some("minecraft:sponge")
+            dry_sponge(&source, [5, 64, 5], Dimension::Nether),
+            Some(([5, 64, 5], sponge))
         );
+        assert_eq!(source.block(5, 64, 5), Some(u32::from(sponge)));
+
+        // In a wide sheet of water one that was placed drains a cell more than one that a change woke.
+        let sea = |at: [i32; 3]| match at {
+            [0, 0, 0] => Some(sponge),
+            [_, 0, _] => Some(water),
+            _ => Some(air),
+        };
+        for (placed, cells) in [(true, 65), (false, 64)] {
+            let soaked = soak(sea, [0, 0, 0], placed);
+            assert_eq!(soaked.changes.len(), cells + 1, "{placed}");
+            assert_eq!(soaked.changes.last(), Some(&([0, 0, 0], wet)));
+        }
 
         // 2. Bone meal advances wheat crop age.
         let wheat = ferrite_data::blocks::default_state("wheat").unwrap();

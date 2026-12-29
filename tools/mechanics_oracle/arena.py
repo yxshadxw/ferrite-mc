@@ -84,9 +84,10 @@ def fields(text):
 
 
 class Arena:
-    def __init__(self, kind, folder, program):
+    def __init__(self, kind, folder, program, shift=0):
         self.functions = Path(folder) / "world/datapacks/oracle/data/oracle/function"
         self.reloads = 0
+        self.shift = shift
         boxes = []
         for cell in range(CELLS):
             x, y, z = corner(cell)
@@ -129,7 +130,8 @@ class Arena:
         for old in self.functions.glob("t*.mcfunction"):
             old.unlink()
         last = max(case["ticks"] for case in cases)
-        lines = {0: []}
+        # Each takes an entity id; `clear` cannot be used for it, as it ends before the settling.
+        lines = {0: ["summon marker 0 130 0"] * self.shift + ["kill @e[type=marker]"]}
         for cell, case in enumerate(cases):
             x, y, z = corner(cell)
             at = f"execute positioned {x + 1} {y + 1} {z + 1} run "
@@ -213,6 +215,11 @@ class Arena:
                     x, y, z = kept["Motion"].split(",")
                     if kept.get("OnGround") == "1b" or y.strip() in RESTING:
                         kept["Motion"] = f"{x}, 0.0d,{z}"
+                if "BlockState" in kept:
+                    # The properties of a state come in no order.
+                    kept["BlockState"] = ", ".join(sorted(re.findall(r'(\w+: "[^"]*")', kept["BlockState"])))
+                if "Rotation" in kept:
+                    kept["Rotation"] = [float(part.strip(" f")) for part in kept["Rotation"].strip("[]").split(",")]
                 found.setdefault(cell, []).append((name, kept))
             name = part[len(body):]
         for entities in found.values():

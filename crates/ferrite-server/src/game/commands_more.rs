@@ -2673,6 +2673,7 @@ fn test_create(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
                 mode: super::commands_world::FillMode::Replace,
                 filter: None,
                 strict: false,
+                given: Vec::new(),
             }),
         );
     }

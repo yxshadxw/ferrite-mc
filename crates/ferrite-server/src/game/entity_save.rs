@@ -819,8 +819,18 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
                 );
             }
         }
-        if let Some(item) = ferrite_entity::arrow::pickup_stack(data).and_then(|s| s.to_nbt().ok())
-        {
+        use ferrite_entity::arrow::Kind;
+        let plain = match ferrite_entity::arrow::kind_of(data) {
+            Some(Kind::Snowball | Kind::Egg | Kind::EnderPearl | Kind::ExperienceBottle) => {
+                Some(props.key)
+            }
+            Some(Kind::Fireball | Kind::SmallFireball) => Some("minecraft:fire_charge"),
+            _ => None,
+        };
+        let item = ferrite_entity::arrow::pickup_stack(data)
+            .or_else(|| ferrite_item::item_id(plain?).map(ferrite_item::ItemStack::new))
+            .and_then(|stack| stack.to_nbt().ok());
+        if let Some(item) = item {
             c.insert(
                 if abstract_arrow { "item" } else { "Item" }.into(),
                 Tag::Compound(item),

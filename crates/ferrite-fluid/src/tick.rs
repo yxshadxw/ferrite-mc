@@ -25,22 +25,63 @@ impl Hasher for FluidFxHasher {
         self.0 = h;
     }
     #[inline]
+    fn write_isize(&mut self, i: isize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
     fn write_i32(&mut self, i: i32) {
         self.0 = (self.0.rotate_left(5) ^ u64::from(i as u32)).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 }
 
-type FastPosMap<V> = HashMap<Position, V, BuildHasherDefault<FluidFxHasher>>;
+type FastCellMap<V> = HashMap<Cell, V, BuildHasherDefault<FluidFxHasher>>;
+
+/// The fluid a tick was asked for. `LevelTicks` keeps one tick of each per block, and a tick does
+/// nothing once another fluid is there, be it only a source that flows now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+enum Asked {
+    /// Whatever is there: a tick that was read from a file, or for a chunk that was made just now.
+    Any,
+    Water,
+    FlowingWater,
+    Lava,
+    FlowingLava,
+}
+
+impl Asked {
+    const ALL: [Self; 5] = [
+        Self::Any,
+        Self::Water,
+        Self::FlowingWater,
+        Self::Lava,
+        Self::FlowingLava,
+    ];
+
+    fn of(fluid: FluidState) -> Self {
+        match (fluid.kind, fluid.source) {
+            (FluidKind::Empty, _) => Self::Any,
+            (FluidKind::Water, true) => Self::Water,
+            (FluidKind::Water, false) => Self::FlowingWater,
+            (FluidKind::Lava, true) => Self::Lava,
+            (FluidKind::Lava, false) => Self::FlowingLava,
+        }
+    }
+}
+
+type Cell = (Position, Asked);
 
 pub type Position = (i32, i32, i32);
 const SIDES: [(i32, i32, i32); 4] = [(0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)];
+/// `NeighborUpdater.UPDATE_ORDER`: fluid ticks run in the order they were asked for, and the way a
+/// flow dries up depends on it.
 const NEIGHBORS: [(i32, i32, i32); 6] = [
-    (0, 0, -1),
-    (0, 0, 1),
     (-1, 0, 0),
     (1, 0, 0),
     (0, -1, 0),
     (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
 ];
 fn offset(p: Position, d: Position) -> Option<Position> {
     Some((
@@ -76,18 +117,17 @@ pub struct FluidTicks {
     /// Every tick before this one has run.
     ran: u64,
     seq: u64,
-    wheel: [Vec<(u64, u64, Position)>; 64],
+    wheel: [Vec<(u64, u64, Cell)>; 64],
     wheel_mask: u64,
-    queue: BinaryHeap<Reverse<(u64, u64, Position)>>,
-    pending: FastPosMap<(u64, u64)>,
-    /// Entries of the slot being drained that are not due yet. Swapped with the slot's own
-    /// buffer afterwards, so the two keep their capacity and no slot allocates per tick.
-    scratch: Vec<(u64, u64, Position)>,
+    queue: BinaryHeap<Reverse<(u64, u64, Cell)>>,
+    pending: FastCellMap<(u64, u64)>,
+    /// The entries of the tick being run, kept so that no tick allocates.
+    scratch: Vec<(u64, u64, Cell)>,
     /// State of the generator behind `LavaFluid.getSpreadDelay`'s one-in-four roll.
     rolls: u64,
     /// Due ticks held back because their chunk was not block ticking, by chunk. Each entry
     /// keeps its `pending` slot (so it is not scheduled twice) but sits in no wheel or queue.
-    parked: HashMap<(i32, i32), Vec<Position>, BuildHasherDefault<FluidFxHasher>>,
+    parked: HashMap<(i32, i32), Vec<Cell>, BuildHasherDefault<FluidFxHasher>>,
     /// Ticking-set generation at the last parked-chunk scan.
     unpark_generation: u64,
 }
@@ -100,7 +140,7 @@ impl Default for FluidTicks {
             wheel: std::array::from_fn(|_| Vec::new()),
             wheel_mask: 0,
             queue: BinaryHeap::new(),
-            pending: FastPosMap::default(),
+            pending: FastCellMap::default(),
             scratch: Vec::new(),
             rolls: 0,
             parked: HashMap::default(),
@@ -120,12 +160,18 @@ impl FluidTicks {
 
     /// Whether a tick is already queued for `pos`.
     pub fn contains(&self, pos: Position) -> bool {
-        self.pending.contains_key(&pos)
+        Asked::ALL
+            .iter()
+            .any(|&asked| self.pending.contains_key(&(pos, asked)))
     }
+    /// Schedules a tick of whatever fluid is at `pos` then.
     pub fn schedule(&mut self, pos: Position, delay: u64) {
+        self.ask((pos, Asked::Any), delay);
+    }
+    fn ask(&mut self, cell: Cell, delay: u64) {
         let due = self.now.saturating_add(delay);
         let seq = self.seq;
-        match self.pending.entry(pos) {
+        match self.pending.entry(cell) {
             std::collections::hash_map::Entry::Occupied(_) => return,
             std::collections::hash_map::Entry::Vacant(slot) => {
                 slot.insert((due, seq));
@@ -134,20 +180,26 @@ impl FluidTicks {
         self.seq += 1;
         if delay < 64 {
             let slot = (due & 63) as usize;
-            self.wheel[slot].push((due, seq, pos));
+            self.wheel[slot].push((due, seq, cell));
             self.wheel_mask |= 1u64 << slot;
         } else {
-            self.queue.push(Reverse((due, seq, pos)));
+            self.queue.push(Reverse((due, seq, cell)));
         }
     }
-    /// Every queued position with the ticks it has left, in the order they would run.
-    pub fn delays(&self) -> Vec<(Position, u64)> {
+    /// A tick that [`Self::delays`] told of, with the number it gave the fluid.
+    pub fn restore(&mut self, pos: Position, fluid: u8, delay: u64) {
+        let asked = Asked::ALL.get(usize::from(fluid)).copied();
+        self.ask((pos, asked.unwrap_or(Asked::Any)), delay);
+    }
+    /// Every queued position with a number for the fluid it waits for and the ticks it has left,
+    /// in the order they would run.
+    pub fn delays(&self) -> Vec<(Position, u8, u64)> {
         let mut entries: Vec<_> = (self.pending.iter())
-            .map(|(&pos, &(due, seq))| (due, seq, pos))
+            .map(|(&cell, &(due, seq))| (due, seq, cell))
             .collect();
         entries.sort_unstable();
         (entries.into_iter())
-            .map(|(due, _, pos)| (pos, due.saturating_sub(self.now)))
+            .map(|(due, _, (pos, asked))| (pos, asked as u8, due.saturating_sub(self.now)))
             .collect()
     }
     /// Transfer selected positions while preserving remaining delay and order.
@@ -156,19 +208,19 @@ impl FluidTicks {
         let mut entries: Vec<_> = self
             .pending
             .iter()
-            .filter(|(pos, _)| select(**pos))
-            .map(|(&pos, &(due, seq))| (due, seq, pos))
+            .filter(|((pos, _), _)| select(*pos))
+            .map(|(&cell, &(due, seq))| (due, seq, cell))
             .collect();
         entries.sort_unstable();
         if !self.parked.is_empty() {
             for chunk in self.parked.values_mut() {
-                chunk.retain(|&pos| !select(pos));
+                chunk.retain(|&(pos, _)| !select(pos));
             }
             self.parked.retain(|_, chunk| !chunk.is_empty());
         }
-        for (due, _, pos) in entries {
-            self.pending.remove(&pos);
-            destination.schedule(pos, due.saturating_sub(self.now));
+        for (due, _, cell) in entries {
+            self.pending.remove(&cell);
+            destination.ask(cell, due.saturating_sub(self.now));
         }
     }
     /// Number of ticks parked because their chunk was not block ticking.
@@ -190,11 +242,11 @@ impl FluidTicks {
             .filter(|&(cx, cz)| ticking(cx, cz))
             .collect();
         for chunk in ready {
-            let mut positions = self.parked.remove(&chunk).unwrap_or_default();
-            positions.sort_unstable();
-            for pos in positions {
-                if self.pending.remove(&pos).is_some() {
-                    self.schedule(pos, 1);
+            let mut cells = self.parked.remove(&chunk).unwrap_or_default();
+            cells.sort_unstable();
+            for cell in cells {
+                if self.pending.remove(&cell).is_some() {
+                    self.ask(cell, 1);
                 }
             }
         }
@@ -265,44 +317,40 @@ impl FluidTicks {
                     break;
                 }
             }
+            // `LevelTicks.collectTicks` takes everything that is due off the schedule before the
+            // first of it runs, so a cell still to come this tick can be scheduled again.
+            let mut due_now = std::mem::take(&mut self.scratch);
+            due_now.clear();
             let slot = (cursor & 63) as usize;
             if self.wheel_mask & (1u64 << slot) != 0 {
-                let mut entries = std::mem::take(&mut self.wheel[slot]);
-                let mut remaining = std::mem::take(&mut self.scratch);
-                remaining.clear();
-                for (due, seq, pos) in entries.drain(..) {
-                    if due <= cursor {
-                        if let std::collections::hash_map::Entry::Occupied(entry) =
-                            self.pending.entry(pos)
-                            && *entry.get() == (due, seq)
-                        {
-                            entry.remove();
-                            self.now = due;
-                            self.tick(world, pos);
-                        }
-                    } else {
-                        remaining.push((due, seq, pos));
+                self.wheel[slot].retain(|&entry| {
+                    if entry.0 <= cursor {
+                        due_now.push(entry);
                     }
-                }
-                if remaining.is_empty() {
+                    entry.0 > cursor
+                });
+                if self.wheel[slot].is_empty() {
                     self.wheel_mask &= !(1u64 << slot);
                 }
-                self.wheel[slot] = remaining;
-                self.scratch = entries;
             }
-            while let Some(&Reverse((due, seq, pos))) = self.queue.peek() {
-                if due > cursor {
-                    break;
-                }
+            while let Some(&Reverse(entry)) = self.queue.peek().filter(|entry| entry.0.0 <= cursor)
+            {
                 self.queue.pop();
-                if let std::collections::hash_map::Entry::Occupied(entry) = self.pending.entry(pos)
-                    && *entry.get() == (due, seq)
-                {
-                    entry.remove();
-                    self.now = due;
-                    self.tick(world, pos);
-                }
+                due_now.push(entry);
             }
+            due_now.sort_unstable_by_key(|&(due, seq, _)| (due, seq));
+            due_now.retain(|&(due, seq, cell)| {
+                let current = self.pending.get(&cell) == Some(&(due, seq));
+                if current {
+                    self.pending.remove(&cell);
+                }
+                current
+            });
+            for &(due, _, cell) in &due_now {
+                self.now = due;
+                self.tick(world, cell);
+            }
+            self.scratch = due_now;
             cursor = match cursor.checked_add(1) {
                 Some(next) => next,
                 None => break,
@@ -326,7 +374,8 @@ impl FluidTicks {
         if fluid.kind == FluidKind::Lava && self.lava_reaction(world, pos, fluid) {
             return;
         }
-        self.schedule(pos, u64::from(tick_delay(fluid.kind, world.ultrawarm())));
+        let delay = u64::from(tick_delay(fluid.kind, world.ultrawarm()));
+        self.ask((pos, Asked::of(fluid)), delay);
     }
     fn changed(&mut self, world: &mut impl FluidWorld, pos: Position, kind: FluidKind) {
         // Waterlogged blocks also schedule fluid ticks (SimpleWaterloggedBlock.placeLiquid).
@@ -335,7 +384,8 @@ impl FluidTicks {
         let ultrawarm = world.ultrawarm();
         let delay = u64::from(tick_delay(kind, ultrawarm));
         if delay > 0 && world.owns(pos.0, pos.2) {
-            self.schedule(pos, delay);
+            let here = fluid_state(block(world, pos));
+            self.ask((pos, Asked::of(here)), delay);
         }
         let mut lava_neighbors = [(0, 0, 0); 6];
         let mut lava_count = 0usize;
@@ -344,7 +394,8 @@ impl FluidTicks {
                 let f = fluid_state(block(world, n));
                 if f.kind != FluidKind::Empty {
                     if world.owns(n.0, n.2) {
-                        self.schedule(n, u64::from(tick_delay(f.kind, ultrawarm)));
+                        let delay = u64::from(tick_delay(f.kind, ultrawarm));
+                        self.ask((n, Asked::of(f)), delay);
                     }
                     if f.kind == FluidKind::Lava {
                         has_lava = true;
@@ -413,7 +464,8 @@ impl FluidTicks {
             self.changed(world, pos, state.kind);
         }
     }
-    fn tick(&mut self, world: &mut impl FluidWorld, pos: Position) {
+    fn tick(&mut self, world: &mut impl FluidWorld, cell: Cell) {
+        let (pos, asked) = cell;
         // Entries transferred by a region split are selected by section; an entry left behind
         // for a chunk this region no longer owns must not simulate it.
         if !world.owns(pos.0, pos.2) {
@@ -423,16 +475,17 @@ impl FluidTicks {
         if !world.ticking(pos.0, pos.2) {
             let seq = self.seq;
             self.seq += 1;
-            self.pending.insert(pos, (self.now, seq));
+            self.pending.insert(cell, (self.now, seq));
             self.parked
                 .entry((pos.0.div_euclid(16), pos.2.div_euclid(16)))
                 .or_default()
-                .push(pos);
+                .push(cell);
             return;
         }
         let state = block(world, pos);
         let mut current = fluid_state(state);
-        if current.kind == FluidKind::Empty {
+        if current.kind == FluidKind::Empty || (asked != Asked::Any && asked != Asked::of(current))
+        {
             return;
         }
         // `LiquidBlock.java#shouldSpreadLiquid` reacts on the lava block.
@@ -465,9 +518,9 @@ impl FluidTicks {
                 if grew {
                     // `LavaFluid.getSpreadDelay`: a rising lava level reacts four times slower
                     // three times out of four.
-                    self.pending.remove(&pos);
+                    self.pending.remove(&(pos, Asked::of(next)));
                     let slow = u64::from(tick_delay(FluidKind::Lava, world.ultrawarm())) * 4;
-                    self.schedule(pos, slow);
+                    self.ask((pos, Asked::of(next)), slow);
                 }
                 current = next;
             }

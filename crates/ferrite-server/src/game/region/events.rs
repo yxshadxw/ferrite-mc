@@ -155,7 +155,9 @@ pub(super) fn post_dispensed(action: &Action, dispenser: Pos) {
         Action::Fallback(inner) | Action::Overflow(inner) => {
             return post_dispensed(inner, dispenser);
         }
-        Action::PlaceBlock { pos, state } | Action::ReplaceBlock { pos, state, .. } => {
+        Action::PlaceBlock { pos, state }
+        | Action::PlaceShulker { pos, state, .. }
+        | Action::ReplaceBlock { pos, state, .. } => {
             let placed = ferrite_data::blocks::state(*state).map_or("air", |(name, _)| short(name));
             if placed == "air" {
                 (Event::FluidPickup, *pos, None)
