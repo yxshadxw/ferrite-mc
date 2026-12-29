@@ -118,6 +118,7 @@ class Client:
         try:
             while self.sock.recv(1 << 20):
                 pass
+            raise ConnectionError("closed")
         except BlockingIOError:
             pass
         finally:
@@ -177,13 +178,64 @@ def half_login(client, rng, until):
         client.send(rng.randrange(12), odd_fields(rng, 6))
 
 
+def place(rng):
+    if rng.random() < .2:
+        return struct.pack(">q", rng.getrandbits(64) - 2**63)
+    x, y, z = (rng.randrange(-5, 6) for _ in range(3))
+    return struct.pack(">Q", (x & 0x3FFFFFF) << 38 | (z & 0x3FFFFFF) << 12 | (y + 64) & 0xFFF)
+
+
+def well_formed(rng):
+    """A packet the server can read; what it asks for is another matter."""
+    number = lambda: varint(rng.choice([0, 1, 2, 3, 7, 40, -1, 2**31 - 1]))
+    short = lambda: struct.pack(">h", rng.choice([-32768, -999, -1, 0, 5, 9, 36, 44, 45, 32767]))
+    double = lambda: struct.pack(">d", rng.choice([0, .5, 64, -64, 3e7, 1e300]))
+    single = lambda: struct.pack(">f", rng.choice([0, .5, 90, -1e30]))
+    byte = lambda: bytes([rng.randrange(256)])
+    flag = lambda: bytes([rng.randrange(2)])
+    packet, fields = rng.choice([
+        (1, [number]),
+        (3, [number, number]),
+        (12, [number]),
+        (15, [number, lambda: text(rng.choice(["/", "/give @s ", "/execute as @e run ", "\u0130 "]))]),
+        (17, [number, number]),
+        (18, [number, number, short, byte, number, lambda: b"\0", lambda: b"\0"]),
+        (19, [number]),
+        (24, [number, lambda: varint(3) + text("page") * 3, lambda: b"\1" + text("title")]),
+        (26, [number, number, lambda: b"\0", flag]),
+        (30, [double, double, double, byte]),
+        (31, [double, double, double, single, single, byte]),
+        (33, [byte]),
+        (39, [number, number, flag]),
+        (41, [number, lambda: place(rng), byte, number]),
+        (42, [number, number, number]),
+        (43, [byte]),
+        (49, [lambda: text("x" * rng.randrange(200))]),
+        (52, [number]),
+        (54, [short]),
+        (62, [lambda: place(rng), lambda: text("line") * 4, number]),
+        (66, [number, lambda: place(rng), number, single, single, single, flag, flag, number]),
+        (67, [number, number, single, single]),
+    ])
+    return packet, b"".join(field() for field in fields)
+
+
 def strange_play(client, rng, until):
-    """Joins and sends well-formed frames whose contents make no sense, at a client's pace."""
+    """Plays for half a minute at a client's pace, with packets whose contents make no sense."""
     client.join(f"strange{rng.randrange(10**6)}")
-    for _ in range(600):
-        client.send(rng.randrange(75), odd_fields(rng, 10))
+    for _ in range(1500):
+        if time.monotonic() > until:
+            return
+        client.send(*well_formed(rng))
         client.drain()
         time.sleep(.02)
+
+
+def broken_play(client, rng, until):
+    client.join(f"broken{rng.randrange(10**6)}")
+    for _ in range(100):
+        client.send(rng.randrange(75), odd_fields(rng, 10))
+        client.drain()
 
 
 def flood(client, rng, until):
@@ -218,7 +270,8 @@ def deaf(client, rng, until):
         time.sleep(.05)
 
 
-WAYS = [garbage, false_length, slow, pings, join_leave, half_login, strange_play, flood, heavy, deaf]
+WAYS = [garbage, false_length, slow, pings, join_leave, half_login, strange_play,
+        strange_play, strange_play, broken_play, flood, heavy, deaf]
 
 
 def worker(port, until, seed, seen):
