@@ -1487,6 +1487,21 @@ fn sync_viewer_order<V>(order: &mut Vec<Uuid>, present: &HashMap<Uuid, V>) {
     }
 }
 
+/// The box in which a player keeps blocks out (`Entity.blocksBuilding`).
+fn building_body(p: &Player) -> Option<ferrite_math::AABB> {
+    let height = if p.sneaking { 1.5 } else { 1.8 };
+    (p.gamemode != 3 && !p.survival.dead).then(|| {
+        ferrite_math::AABB::new(
+            p.pos[0] - 0.3,
+            p.pos[1],
+            p.pos[2] - 0.3,
+            p.pos[0] + 0.3,
+            p.pos[1] + height,
+            p.pos[2] + 0.3,
+        )
+    })
+}
+
 /// `Entity.isIgnoringBlockTriggers`: what does not press plates or string.
 fn ignores_block_triggers(data: &ferrite_entity::EntityData) -> bool {
     match ferrite_data::entity_props::get(data.kind).key {
@@ -4662,30 +4677,24 @@ impl Player {
             self.send_block_snapshot(target.pack());
             return;
         }
-        let positions = self.positions.lock().unwrap();
+        // `Level.isUnobstructed`: nothing that keeps blocks out may stand in the shape.
         let offset = ferrite_math::Vec3::new(target.x as f64, target.y as f64, target.z as f64);
-        if positions.iter().any(|(uuid, pos)| {
-            let pos = if *uuid == self.uuid { &self.pos } else { pos };
-            let player_box = ferrite_math::AABB::new(
-                pos[0] - 0.3,
-                pos[1],
-                pos[2] - 0.3,
-                pos[0] + 0.3,
-                pos[1] + 1.8,
-                pos[2] + 0.3,
-            );
-            ferrite_data::block_props::collision_shape(state)
-                .iter()
-                .any(|b| {
-                    player_box.intersects(
-                        ferrite_math::AABB::new(b[0], b[1], b[2], b[3], b[4], b[5]).move_by(offset),
-                    )
-                })
-        }) {
+        let body = building_body(self);
+        let in_the_way = ferrite_data::block_props::collision_shape(state)
+            .iter()
+            .map(|b| ferrite_math::AABB::new(b[0], b[1], b[2], b[3], b[4], b[5]).move_by(offset))
+            .any(|part| {
+                body.is_some_and(|body| body.intersects(part))
+                    || self
+                        .look
+                        .obstacles
+                        .iter()
+                        .any(|obstacle| obstacle.intersects(part))
+            });
+        if in_the_way {
             return;
         }
         let placed = self.change_block(target.pack(), Some(u32::from(old)), u32::from(state));
-        drop(positions);
         if placed {
             // `Block.setPlacedBy`: the upper half or the head of the bed. A door takes the power
             // its lower half found.
@@ -26704,6 +26713,48 @@ impl Region {
 
     /// Ticks every area effect cloud (lingering potions and dragon breath) and applies what it
     /// reaches to the players and mobs of this region.
+    /// The boxes around a player in which no block can be placed (`Entity.blocksBuilding`): mobs,
+    /// armor stands, vehicles, falling blocks, lit TNT and end crystals, and the `bodies` of the
+    /// other players.
+    fn building_obstacles(
+        &self,
+        uuid: Uuid,
+        pos: [f64; 3],
+        bodies: &[(Uuid, ferrite_math::AABB)],
+    ) -> Vec<ferrite_math::AABB> {
+        // Reach, one block beyond it and the way a player may move within the tick.
+        let reach = ferrite_math::AABB::new(pos[0], pos[1], pos[2], pos[0], pos[1], pos[2])
+            .inflate(12.0, 12.0, 12.0);
+        let mut out: Vec<_> = bodies
+            .iter()
+            .filter(|(other, body)| *other != uuid && body.intersects(reach))
+            .map(|(_, body)| *body)
+            .collect();
+        self.entities.query(reach, |key| {
+            let removed = self
+                .entities
+                .flags(key)
+                .is_none_or(|flags| flags.has(Flags::REMOVED));
+            if !removed
+                && self.entities.data(key).is_some_and(|data| {
+                    data.mob.is_some()
+                        || data.boat.is_some()
+                        || data.minecart.is_some()
+                        || data.block_state.is_some()
+                        || data.fuse.is_some()
+                        || matches!(
+                            ferrite_data::entity_props::get(data.kind).key,
+                            "minecraft:armor_stand" | "minecraft:end_crystal"
+                        )
+                })
+                && let Some(area) = self.entities.bbox(key)
+            {
+                out.push(area);
+            }
+        });
+        out
+    }
+
     /// The dragon's cloud within reach of a player's glass bottle (`BottleItem.use`).
     fn breath_cloud(&self, pos: [f64; 3], height: f64) -> Option<usize> {
         let reach = ferrite_math::AABB::new(
@@ -28413,6 +28464,32 @@ impl Region {
             self.moving_pistons.active().to_vec()
         };
         let mut players = std::mem::take(&mut self.players);
+        // Whoever is about to use an item on a block needs to know what is in the way.
+        let placing: Vec<Uuid> = players
+            .values_mut()
+            .filter_map(|p| {
+                p.look.obstacles.clear();
+                let mailbox = p.mailbox.lock().unwrap_or_else(|e| e.into_inner());
+                let uses = mailbox.iter().any(|command| {
+                    matches!(
+                        command,
+                        Command::Input(ServerboundPlay::UseItemOn(_) | ServerboundPlay::UseItem(_))
+                    )
+                });
+                uses.then_some(p.uuid)
+            })
+            .collect();
+        if !placing.is_empty() {
+            let bodies: Vec<_> = players
+                .values()
+                .filter_map(|p| Some((p.uuid, building_body(p)?)))
+                .collect();
+            for uuid in placing {
+                if let Some(p) = players.get_mut(&uuid) {
+                    p.look.obstacles = self.building_obstacles(uuid, p.pos, &bodies);
+                }
+            }
+        }
         let mut deferred_announce_shoulders = Vec::new();
         let mut deferred_release_shoulders = Vec::new();
         let mut deferred_trample_sounds = Vec::new();
@@ -36090,6 +36167,46 @@ mod tests {
         region.return_tridents();
         assert!((region.entities.flags(key)).is_some_and(|f| f.has(Flags::REMOVED)));
         assert_eq!(dropped_items(&region), vec!["minecraft:trident"]);
+    }
+
+    #[test]
+    fn mobs_vehicles_and_players_keep_blocks_out_but_items_do_not() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let at = |x: f64| ferrite_math::Vec3::new(x, 65.0, 0.5);
+        region
+            .entities
+            .insert(mob::new_mob(MobKind::Cow, at(2.5), &mut Rng::new(1)));
+        region.entities.insert(
+            ferrite_entity::vehicle::new_vehicle("minecraft:minecart", at(4.5), 0.0).unwrap(),
+        );
+        region.entities.insert(
+            ferrite_entity::non_mob::new_non_mob("minecraft:armor_stand", at(6.5), 0.0).unwrap(),
+        );
+        region.entities.insert(item::new_item_stack(
+            at(1.5),
+            ferrite_math::Vec3::ZERO,
+            &ferrite_item::ItemStack::from_name("minecraft:stone").unwrap(),
+            &mut Rng::new(1),
+        ));
+        region
+            .entities
+            .insert(mob::new_mob(MobKind::Cow, at(80.5), &mut Rng::new(1)));
+        let me = test_player(Uuid::from_u128(1), 1, [0.5, 65.0, 0.5], 0, &ctx);
+        let other = test_player(Uuid::from_u128(2), 2, [3.5, 65.0, 0.5], 0, &ctx);
+        let ghost = test_player(Uuid::from_u128(3), 3, [5.5, 65.0, 0.5], 3, &ctx);
+        assert!(building_body(&ghost).is_none());
+        let bodies: Vec<_> = [&me, &other]
+            .into_iter()
+            .map(|p| (p.uuid, building_body(p).unwrap()))
+            .collect();
+        let mut middles: Vec<_> = region
+            .building_obstacles(me.uuid, me.pos, &bodies)
+            .iter()
+            .map(|area| (area.min.x + area.max.x) / 2.0)
+            .collect();
+        middles.sort_by(f64::total_cmp);
+        assert_eq!(middles, [2.5, 3.5, 4.5, 6.5]);
     }
 
     #[test]

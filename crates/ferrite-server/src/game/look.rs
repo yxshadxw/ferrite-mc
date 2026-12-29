@@ -176,6 +176,8 @@ pub struct Look {
     pub(in super::super) clicked: Option<super::super::block_use::Click>,
     /// The dragon's breath is within reach of a bottle.
     pub(in super::super) breath_near: bool,
+    /// What keeps blocks out around a player who is about to place one.
+    pub(super) obstacles: Vec<ferrite_math::AABB>,
     /// Arrows sticking in the body, and the ticks until one falls out.
     pub(super) arrows: i32,
     pub(super) arrow_ticks: i32,
