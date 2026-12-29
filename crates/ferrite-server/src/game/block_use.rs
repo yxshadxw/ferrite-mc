@@ -4,6 +4,7 @@
 //! bottles, boats and lily pads.
 
 use ferrite_data::{blocks, tags};
+use ferrite_entity::game_event::Event;
 use ferrite_fluid::FluidKind;
 use ferrite_item::ItemStack;
 use ferrite_math::{AABB, Vec3};
@@ -855,8 +856,12 @@ impl Player {
                 _ => "minecraft:item.bucket.empty_fish",
             };
             super::blocks::broadcast_block_sound_to_others(self, at, sound, 1.0, 1.0);
+            if mob.is_none() {
+                self.post_at(Event::FluidPlace, at, None);
+            }
         }
         if let Some(kind) = mob {
+            self.post_at(Event::EntityPlace, aimed, None);
             // `checkExtraContent` lets the mob out where the bucket was aimed.
             let at = [
                 f64::from(aimed[0]) + 0.5,

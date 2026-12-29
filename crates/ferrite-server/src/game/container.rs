@@ -2,6 +2,7 @@
 //! `inventoryMenu`/`containerMenu` and the container handlers of
 //! `ServerGamePacketListenerImpl`).
 
+use ferrite_entity::game_event::Event;
 use ferrite_inventory::{ClickInput, Clicker, Crafter, Menu, PlayerInventory, Sync};
 use ferrite_item::{HashedSlot, ItemStack};
 use ferrite_protocol::VarInt;
@@ -61,6 +62,8 @@ pub struct Containers {
     pub placed_entities: Vec<(&'static str, [f64; 3], i32, f32, ItemStack)>,
     /// Diameter of a random teleport a consumed item asked for (chorus fruit).
     pub random_teleport: Option<f64>,
+    /// String this player cut with shears this tick.
+    pub sheared_string: Vec<[i32; 3]>,
     /// Stage-1 saplings bone meal grew: the region asks the worldgen host for the tree.
     pub tree_growth: Vec<[i32; 3]>,
     /// What the shulker boxes this player just broke wrote onto their items, by position, until
@@ -190,6 +193,7 @@ impl Default for Containers {
             songs: Vec::new(),
             bone_meal_used: Vec::new(),
             random_teleport: None,
+            sheared_string: Vec::new(),
             placed_entities: Vec::new(),
             tree_growth: Vec::new(),
             broken_entities: Default::default(),
@@ -1671,6 +1675,12 @@ impl Player {
         let Some(&anchor) = positions.first() else {
             return;
         };
+        let event = if open {
+            Event::ContainerOpen
+        } else {
+            Event::ContainerClose
+        };
+        self.post_at(event, anchor, None);
         let chunk = (anchor[0].div_euclid(16), anchor[2].div_euclid(16));
         let block_id =
             block_name.and_then(|name| ferrite_data::registries::id("minecraft:block", name));

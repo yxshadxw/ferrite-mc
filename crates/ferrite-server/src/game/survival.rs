@@ -249,6 +249,26 @@ impl DamageKind {
         )
     }
 
+    /// `DamageType.exhaustion` of the damage types this stands for.
+    pub fn exhaustion(self) -> f32 {
+        match self {
+            Self::Fall
+            | Self::Drown
+            | Self::Fire
+            | Self::Void
+            | Self::Starve
+            | Self::Magic
+            | Self::Wither
+            | Self::SonicBoom
+            | Self::Freeze
+            | Self::InWall
+            | Self::OutsideBorder
+            | Self::GenericKill
+            | Self::Generic => 0.0,
+            _ => 0.1,
+        }
+    }
+
     /// Whether survival mode should be the only game mode that takes this damage. Creative is
     /// invulnerable to everything except the bypassing sources; spectators take nothing.
     pub fn ignores_creative(self) -> bool {
@@ -325,6 +345,12 @@ pub struct FoodData {
     pub exhaustion: f32,
     /// `tickTimer`, shared by regeneration and starvation, like vanilla.
     tick_timer: i32,
+}
+
+impl FoodData {
+    pub fn tick_timer(&self) -> i32 {
+        self.tick_timer
+    }
 }
 
 impl Default for FoodData {
@@ -484,6 +510,8 @@ pub struct Survival {
     /// Where the client went since the last tick, when it sent more than one move: a late
     /// connection delivers a whole fall and its landing at once.
     pub fall_steps: Vec<FallStep>,
+    /// The last tick ended a fall.
+    pub landed: bool,
     /// The ground a landing of this tick hits.
     pub ground: FallGround,
     /// The distance and start height of the last landing, for `fall_from_height`.
@@ -499,7 +527,6 @@ pub struct Survival {
     /// The player is currently sliding down a honey block (`slide_down_block`).
     pub honey_slide: bool,
     /// Ticks before a sneaking player may complete `avoid_vibration` again.
-    pub avoid_vibration_cooldown: u16,
     /// The position used to measure movement, jumps and fall distance.
     pub last_pos: [f64; 3],
     pub was_ground: bool,
@@ -525,6 +552,8 @@ pub struct Survival {
     pub shrieker_warning: u8,
     /// Ticks remaining before this player can trigger another sculk shrieker (90 ticks vanilla).
     pub shrieker_cooldown: u16,
+    /// `WardenSpawnTracker.ticksSinceLastWarning`: the level falls by one every 12,000 ticks.
+    pub since_warning: u16,
     /// Currently selected sub-item index inside a bundle (`ServerboundSelectBundleItemPacket`).
     pub bundle_selected: i32,
     /// The `TIME_SINCE_REST` statistic in ticks: time since the player last slept. Phantoms
@@ -596,6 +625,7 @@ impl Default for Survival {
             fall_distance: 0.0,
             fall_reset: false,
             fall_steps: Vec::new(),
+            landed: false,
             ground: FallGround::default(),
             last_fall: None,
             last_fall_location: None,
@@ -603,7 +633,6 @@ impl Default for Survival {
             using_spyglass: false,
             riding_lava: 0.0,
             honey_slide: false,
-            avoid_vibration_cooldown: 0,
             last_pos: [0.0; 3],
             was_ground: true,
             sprinting: false,
@@ -617,6 +646,7 @@ impl Default for Survival {
             eating: None,
             shrieker_warning: 0,
             shrieker_cooldown: 0,
+            since_warning: 0,
             bundle_selected: -1,
             ticks_since_rest: 0,
             phantom_attempt: 0,
@@ -824,7 +854,6 @@ impl Survival {
         feet_in_lava: bool,
         fire_block: bool,
         gamemode: i32,
-        sprinting: bool,
     ) -> EnvironmentDamage {
         let mut queue = [None; 4];
         if self.invulnerable > 0 {
@@ -839,19 +868,6 @@ impl Survival {
         let survival = gamemode == 0 || gamemode == 2;
         let creative = gamemode == 1;
 
-        // Movement exhaustion (`Player.travel`): sprinting costs 0.1 per metre; a jump costs
-        // 0.05, or 0.2 when sprint-jumping (`Player.jumpFromGround`).
-        if survival {
-            let dx = pos[0] - self.last_pos[0];
-            let dz = pos[2] - self.last_pos[2];
-            if sprinting && on_ground {
-                self.food
-                    .add_exhaustion(0.1 * (dx * dx + dz * dz).sqrt() as f32);
-            }
-            if self.was_ground && pos[1] > self.last_pos[1] + 0.1 {
-                self.food.add_exhaustion(if sprinting { 0.2 } else { 0.05 });
-            }
-        }
         // Fall distance accumulates while airborne and resets on landing or in a fluid
         // (`Entity.checkFallDamage`).
         // A drop larger than any real fall in one tick is a teleport (terminal velocity is
@@ -893,6 +909,7 @@ impl Survival {
             }
             self.fall_distance = 0.0;
         }
+        self.landed = landing > 0.0;
         if landing > 0.0 && survival {
             let damage = self.ground.damage(landing);
             if damage > 0.0 {
@@ -902,6 +919,10 @@ impl Survival {
         self.last_pos = pos;
         self.was_ground = on_ground;
 
+        // `Player.setRemainingFireTicks`: the invulnerable never burn longer than a tick.
+        if !survival {
+            self.fire_ticks = self.fire_ticks.min(1);
+        }
         // `Player.tick`: fire ticks burn for 1 damage every second.
         if self.fire_ticks > 0 {
             if self.fire_ticks % 20 == 0 {
@@ -1100,8 +1121,7 @@ mod tests {
 
     #[test]
     fn underwater_air_follows_the_effects() {
-        let tick =
-            |s: &mut Survival| s.environment_tick([0.0; 3], true, true, false, false, 0, false);
+        let tick = |s: &mut Survival| s.environment_tick([0.0; 3], true, true, false, false, 0);
         let mut s = Survival {
             air: 100,
             ..Default::default()
@@ -1155,7 +1175,7 @@ mod tests {
         assert!(!s.damage(DamageKind::Fall, 3.0));
         assert!(!s.damage(DamageKind::Void, 1.0));
         // A harder hit takes only the difference, and does not start the cooldown again.
-        s.environment_tick([0.0; 3], true, false, false, false, 0, false);
+        s.environment_tick([0.0; 3], true, false, false, false, 0);
         assert!(s.damage(DamageKind::Void, 4.0));
         assert_eq!((s.absorption, s.health), (1.0, 20.0));
         assert_eq!(s.invulnerable, DAMAGE_COOLDOWN - 1);
@@ -1163,7 +1183,7 @@ mod tests {
         // Half the cooldown later the next hit counts in full.
         for _ in 1..DAMAGE_COOLDOWN / 2 {
             assert!(!s.damage(DamageKind::Magic, 1.0));
-            s.environment_tick([0.0; 3], true, false, false, false, 0, false);
+            s.environment_tick([0.0; 3], true, false, false, false, 0);
         }
         assert!(s.damage(DamageKind::Magic, 3.0));
         assert_eq!((s.absorption, s.health), (0.0, 18.0));
@@ -1288,7 +1308,7 @@ mod tests {
             last_pos: [0.5, 100.0, 0.5],
             ..Default::default()
         };
-        let queue = s.environment_tick([0.5, 60.0, 0.5], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 60.0, 0.5], true, false, false, false, 0);
         assert!(damage(queue).is_empty());
         // Creative flight down, then switching to survival and landing, deals nothing.
         let mut s = Survival {
@@ -1296,9 +1316,9 @@ mod tests {
             ..Default::default()
         };
         s.fall_reset = true;
-        s.environment_tick([0.5, 65.0, 0.5], false, false, false, false, 1, false);
+        s.environment_tick([0.5, 65.0, 0.5], false, false, false, false, 1);
         s.fall_reset = false;
-        let queue = s.environment_tick([0.5, 64.0, 0.5], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 64.0, 0.5], true, false, false, false, 0);
         assert!(damage(queue).is_empty());
         // Sliding down a ladder (fall_reset) lands without damage.
         let mut s = Survival {
@@ -1306,9 +1326,9 @@ mod tests {
             ..Default::default()
         };
         s.fall_reset = true;
-        s.environment_tick([0.5, 62.0, 0.5], false, false, false, false, 0, false);
+        s.environment_tick([0.5, 62.0, 0.5], false, false, false, false, 0);
         s.fall_reset = false;
-        let queue = s.environment_tick([0.5, 61.0, 0.5], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 61.0, 0.5], true, false, false, false, 0);
         assert!(damage(queue).is_empty());
     }
 
@@ -1320,18 +1340,18 @@ mod tests {
             ..Default::default()
         };
         // 3.0 blocks of fall: no damage, but the distance resets on landing.
-        let queue = s.environment_tick([0.5, 67.0, 0.5], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 67.0, 0.5], true, false, false, false, 0);
         assert!(damage(queue).is_empty());
         assert_eq!(s.fall_distance, 0.0);
         // 6.2 blocks: floor(3.2) = 3 damage.
         s.last_pos = [0.5, 70.0, 0.5];
         s.was_ground = false;
-        let queue = s.environment_tick([0.5, 63.8, 0.5], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 63.8, 0.5], true, false, false, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Fall, 3.0)]);
         // Falling into water takes no fall damage.
         s.last_pos = [0.5, 70.0, 0.5];
         s.was_ground = false;
-        let queue = s.environment_tick([0.5, 60.0, 0.5], true, true, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 60.0, 0.5], true, true, false, false, 0);
         assert!(damage(queue).is_empty());
     }
 
@@ -1350,7 +1370,7 @@ mod tests {
             ..Default::default()
         };
         s.fall_steps = vec![step(74.0, 64.0, true), step(64.0, 64.42, false)];
-        let queue = s.environment_tick([0.5, 64.42, 0.5], false, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 64.42, 0.5], false, false, false, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Fall, 7.0)]);
         assert_eq!(s.fall_distance, 0.0);
         assert!(s.fall_steps.is_empty());
@@ -1362,7 +1382,7 @@ mod tests {
         let mut web = step(74.0, 66.0, false);
         web.reset = true;
         s.fall_steps = vec![web, step(66.0, 64.0, true)];
-        let queue = s.environment_tick([0.5, 64.0, 0.5], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.5, 64.0, 0.5], true, false, false, false, 0);
         assert!(damage(queue).is_empty());
     }
 
@@ -1373,10 +1393,10 @@ mod tests {
             air: -19,
             ..Default::default()
         };
-        let queue = s.environment_tick([0.0; 3], true, true, false, false, 0, false);
+        let queue = s.environment_tick([0.0; 3], true, true, false, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Drown, 2.0)]);
         assert_eq!(s.air, 0);
-        let queue = s.environment_tick([0.0; 3], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.0; 3], true, false, false, false, 0);
         assert!(damage(queue).is_empty());
         assert_eq!(s.air, 4);
 
@@ -1385,33 +1405,25 @@ mod tests {
             fire_ticks: 20,
             ..Default::default()
         };
-        let queue = s.environment_tick([0.0; 3], true, false, false, false, 0, false);
+        let queue = s.environment_tick([0.0; 3], true, false, false, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Fire, 1.0)]);
         assert_eq!(s.fire_ticks, 19);
 
         // Lava deals 4 and sets 15 s of fire.
         let mut s = Survival::new();
-        let queue = s.environment_tick([0.0; 3], true, false, true, false, 0, false);
+        let queue = s.environment_tick([0.0; 3], true, false, true, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Lava, 4.0)]);
         assert_eq!(s.fire_ticks, LAVA_FIRE_TICKS);
 
         // Standing in fire refreshes 8 s.
         let mut s = Survival::new();
-        let queue = s.environment_tick([0.0; 3], true, false, false, true, 0, false);
+        let queue = s.environment_tick([0.0; 3], true, false, false, true, 0);
         assert!(damage(queue).is_empty());
         assert_eq!(s.fire_ticks, FIRE_BLOCK_TICKS);
 
         // Below the world hurts every tick.
         let mut s = Survival::new();
-        let queue = s.environment_tick(
-            [0.0, VOID_Y - 1.0, 0.0],
-            false,
-            false,
-            false,
-            false,
-            0,
-            false,
-        );
+        let queue = s.environment_tick([0.0, VOID_Y - 1.0, 0.0], false, false, false, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Void, 4.0)]);
     }
 
@@ -1419,27 +1431,11 @@ mod tests {
     fn void_damage_can_be_changed_or_disabled() {
         let mut state = Survival::new();
         state.void_damage = Some(9.0);
-        let queue = state.environment_tick(
-            [0.0, VOID_Y - 1.0, 0.0],
-            false,
-            false,
-            false,
-            false,
-            0,
-            false,
-        );
+        let queue = state.environment_tick([0.0, VOID_Y - 1.0, 0.0], false, false, false, false, 0);
         assert_eq!(damage(queue), [(DamageKind::Void, 9.0)]);
         let mut state = Survival::new();
         state.void_damage = None;
-        let queue = state.environment_tick(
-            [0.0, VOID_Y - 1.0, 0.0],
-            false,
-            false,
-            false,
-            false,
-            0,
-            false,
-        );
+        let queue = state.environment_tick([0.0, VOID_Y - 1.0, 0.0], false, false, false, false, 0);
         assert!(damage(queue).is_empty());
     }
 
@@ -1448,7 +1444,7 @@ mod tests {
         // The end and the nether start at y 0, so falling to y -65 is already the void there.
         let mut state = Survival::new();
         state.void_y = -64.0;
-        let queue = state.environment_tick([0.0, -65.0, 0.0], false, false, false, false, 0, false);
+        let queue = state.environment_tick([0.0, -65.0, 0.0], false, false, false, false, 0);
         assert!(
             queue
                 .iter()
@@ -1456,7 +1452,7 @@ mod tests {
                 .any(|(kind, _)| *kind == DamageKind::Void)
         );
         let mut state = Survival::new();
-        let queue = state.environment_tick([0.0, -65.0, 0.0], false, false, false, false, 0, false);
+        let queue = state.environment_tick([0.0, -65.0, 0.0], false, false, false, false, 0);
         assert!(
             !queue
                 .iter()
@@ -1469,30 +1465,11 @@ mod tests {
     #[test]
     fn creative_ignores_hazards_but_not_void_and_spectators_take_nothing() {
         let mut s = Survival::new();
-        let queue = s.environment_tick([0.0, VOID_Y - 1.0, 0.0], true, true, true, true, 1, false);
+        let queue = s.environment_tick([0.0, VOID_Y - 1.0, 0.0], true, true, true, true, 1);
         assert_eq!(damage(queue), [(DamageKind::Void, 4.0)]);
         let mut s = Survival::new();
-        let queue = s.environment_tick([0.0, VOID_Y - 1.0, 0.0], true, true, true, true, 3, false);
+        let queue = s.environment_tick([0.0, VOID_Y - 1.0, 0.0], true, true, true, true, 3);
         assert!(damage(queue).is_empty());
-    }
-
-    #[test]
-    fn sprinting_and_jumping_add_exhaustion() {
-        let mut s = Survival {
-            last_pos: [0.0, 64.0, 0.0],
-            was_ground: true,
-            ..Default::default()
-        };
-        // One tick of sprinting at 0.25 blocks horizontally.
-        s.environment_tick([0.25, 64.0, 0.0], true, false, false, false, 0, true);
-        assert!((s.food.exhaustion - 0.025).abs() < 1e-6);
-        // Jumping costs 0.05 (non-sprint), sprint-jumping 0.2.
-        s.environment_tick([0.25, 65.0, 0.0], false, false, false, false, 0, false);
-        assert!((s.food.exhaustion - 0.075).abs() < 1e-6);
-        s.was_ground = true;
-        s.last_pos = [0.25, 64.0, 0.0];
-        s.environment_tick([0.5, 65.0, 0.0], false, false, false, false, 0, true);
-        assert!((s.food.exhaustion - 0.275).abs() < 1e-6);
     }
 
     #[test]

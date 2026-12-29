@@ -12,6 +12,7 @@
 //! explosions are a region concern.
 
 use crate::EntityKey;
+use crate::game_event::{self, Event};
 use crate::guard::Blame;
 use crate::mob::{self, MobKind};
 use crate::path;
@@ -2131,7 +2132,6 @@ pub fn tick_full_with_scratch(
                     start,
                     was_on_ground,
                     hostile_targets,
-                    |uuid| player_info.get(&uuid).copied(),
                     rng,
                     &mut events,
                 ) {
@@ -2584,6 +2584,7 @@ pub fn tick_full_with_scratch(
                                 );
                             }
                             if hiss {
+                                game_event::post_from(Event::PrimeFuse, store, key, None);
                                 events.push(MobEvent::Hiss { at: start });
                             }
                             if explode {
@@ -3886,6 +3887,7 @@ pub fn tick_full_with_scratch(
                             crate::creeper::explosion_power(state.explosion_radius, state.powered);
                     }
                     if hiss {
+                        game_event::post_from(Event::PrimeFuse, store, key, None);
                         events.push(MobEvent::Hiss { at: start });
                     }
                     if explode {
@@ -5805,6 +5807,7 @@ pub fn tick_full_with_scratch(
         let silent = store.flags(key).is_some_and(|f| f.has(Flags::SILENT));
         if let Some(state) = mob::state_mut(store, key) {
             let size = state.cube_size;
+            let before = state.next_step;
             let noises = [
                 crate::voice::tick_ambient(state, rng, in_water, directed),
                 crate::voice::tick_step(state, rng, walked, ground, in_water),
@@ -5825,6 +5828,16 @@ pub fn tick_full_with_scratch(
                         noise,
                     }),
             );
+            let stepped = state.next_step != before;
+            if game_event::heard() {
+                let moved = Moved {
+                    distance: (end_pos - start).length(),
+                    stepped,
+                    ground,
+                    was_in_water: in_water,
+                };
+                post_movement(store, key, blocks, &moved);
+            }
         }
 
         // Fall distance grows while airborne and hurts on the landing tick.
@@ -5841,6 +5854,9 @@ pub fn tick_full_with_scratch(
         } else if on_ground {
             let distance = state.fall_distance + fallen;
             state.fall_distance = 0.0;
+            if distance > 0.0 {
+                game_event::post_from(Event::HitGround, store, key, ground);
+            }
             if distance > 0.0 && fall_multiplier > 0.0 {
                 mob::apply_fall_damage_scaled(
                     store,
@@ -7213,6 +7229,69 @@ fn is_water_animal(kind: MobKind) -> bool {
 /// Vanilla `WaterAnimal.handleAirSupply`: out of water the air runs down one per tick, and at
 /// -20 it resets to 0 and the animal takes 2 drowning damage, so a stranded fish or squid dies
 /// instead of living on land. In water the supply refills to 300.
+/// How a mob moved this tick, for whoever hears it.
+struct Moved {
+    distance: f64,
+    stepped: bool,
+    ground: Option<u16>,
+    was_in_water: bool,
+}
+
+/// `Entity.applyMovementEmissionAndPlaySound` and `doWaterSplashEffect`, as far as they are heard.
+fn post_movement(
+    store: &mut EntityStore,
+    key: EntityKey,
+    blocks: &impl BlockGetter,
+    moved: &Moved,
+) {
+    let Some(kind) = mob::state(store, key).map(|state| state.kind) else {
+        return;
+    };
+    if !moved.was_in_water
+        && (store.bbox(key)).is_some_and(|bbox| physics::fluid_height(blocks, bbox, false) > 0.0)
+    {
+        game_event::post_from(Event::Splash, store, key, None);
+    }
+    if kind == MobKind::Shulker {
+        return;
+    }
+    if moved.stepped {
+        let event = if moved.ground.is_some() {
+            Event::Step
+        } else {
+            Event::Swim
+        };
+        game_event::post_from(event, store, key, moved.ground);
+    }
+    if moved.ground.is_none() && !moved.was_in_water && flaps(store, key, kind, moved.distance) {
+        game_event::post_from(Event::Flap, store, key, None);
+    }
+}
+
+/// `Entity.isFlapping` of the mobs that have wings.
+fn flaps(store: &mut EntityStore, key: EntityKey, kind: MobKind, distance: f64) -> bool {
+    let ticks = store.data(key).map_or(0, |data| data.tick_count);
+    match kind {
+        MobKind::Allay => true,
+        MobKind::Bee => ticks.is_multiple_of(2),
+        MobKind::Vex => ticks.is_multiple_of(4),
+        MobKind::Bat => ticks.is_multiple_of(10),
+        MobKind::Phantom => ticks.is_multiple_of(25),
+        MobKind::Chicken | MobKind::Parrot => {
+            let Some(state) = mob::state_mut(store, key) else {
+                return false;
+            };
+            state.flown += (distance * 0.6) as f32;
+            let flaps = state.flown > 0.5;
+            if flaps {
+                state.flown = 0.0;
+            }
+            flaps
+        }
+        _ => false,
+    }
+}
+
 fn tick_water_animal_air(store: &mut EntityStore, key: EntityKey, in_water: bool) {
     let Some(state) = mob::state_mut(store, key) else {
         return;
@@ -7331,12 +7410,17 @@ fn tick_wolf_shake(
     None
 }
 
-/// Applies Strength (+3/level) and Weakness (-4/level) to a mob's melee attack damage.
+/// `Mob.doHurtTarget`: a mob's melee damage with Strength (+3/level), Weakness (-4/level) and
+/// what it holds.
 fn melee_damage(store: &EntityStore, key: EntityKey, base: f32) -> f32 {
-    let bonus = store
-        .data(key)
-        .map_or(0.0, |data| data.effects.attributes().attack_damage as f32);
-    (base + bonus).max(0.0)
+    let Some(data) = store.data(key) else {
+        return base;
+    };
+    let bonus = data.effects.attributes().attack_damage;
+    match data.equipment.get(crate::EquipmentSlot::MainHand) {
+        Some(held) => crate::combat::armed_damage(held, f64::from(base), bonus) as f32,
+        None => (base + bonus as f32).max(0.0),
+    }
 }
 
 /// Vanilla contact damage from fire, soul fire, cactus, lit campfires, magma blocks, wither roses,

@@ -73,43 +73,61 @@ pub(super) fn is_consumable(stack: &ItemStack) -> bool {
         .is_some()
 }
 
-/// Everything that happens to the consumer beyond nutrition and potion contents.
-pub(super) fn consume_effects(stack: &ItemStack) -> Vec<ConsumeEffect> {
+/// `DeathProtection.deathEffects`: what an item that saves a life does then; `None` for an item
+/// that does not.
+pub(super) fn death_protection(stack: &ItemStack) -> Option<Vec<ConsumeEffect>> {
+    match stack.effective_component(component_ids::DEATH_PROTECTION)? {
+        Component::Opaque(Tag::Compound(protection)) => {
+            Some(parse(protection.get("death_effects")))
+        }
+        _ => Some(Vec::new()),
+    }
+}
+
+/// A list of `ConsumeEffect`s.
+fn parse(entries: Option<&Tag>) -> Vec<ConsumeEffect> {
     let mut out = Vec::new();
-    if let Some(Tag::Compound(consumable)) = opaque(stack, component_ids::CONSUMABLE) {
-        for entry in compounds(consumable.get("on_consume_effects")) {
-            let Some(Tag::String(kind)) = entry.get("type") else {
-                continue;
-            };
-            match kind.strip_prefix("minecraft:").unwrap_or(kind) {
-                "apply_effects" => out.push(ConsumeEffect::Apply {
-                    effects: compounds(entry.get("effects"))
+    for entry in compounds(entries) {
+        let Some(Tag::String(kind)) = entry.get("type") else {
+            continue;
+        };
+        match kind.strip_prefix("minecraft:").unwrap_or(kind) {
+            "apply_effects" => out.push(ConsumeEffect::Apply {
+                effects: compounds(entry.get("effects"))
+                    .into_iter()
+                    .filter_map(|c| instance(c, 0))
+                    .collect(),
+                probability: number(entry.get("probability")).map_or(1.0, |v| v as f32),
+            }),
+            "remove_effects" => {
+                let names: Vec<&String> = match entry.get("effects") {
+                    Some(Tag::String(name)) => vec![name],
+                    Some(Tag::List(List::String(names))) => names.iter().collect(),
+                    _ => Vec::new(),
+                };
+                out.push(ConsumeEffect::Remove(
+                    names
                         .into_iter()
-                        .filter_map(|c| instance(c, 0))
+                        .filter_map(|n| effect_by_name(n))
                         .collect(),
-                    probability: number(entry.get("probability")).map_or(1.0, |v| v as f32),
-                }),
-                "remove_effects" => {
-                    let names: Vec<&String> = match entry.get("effects") {
-                        Some(Tag::String(name)) => vec![name],
-                        Some(Tag::List(List::String(names))) => names.iter().collect(),
-                        _ => Vec::new(),
-                    };
-                    out.push(ConsumeEffect::Remove(
-                        names
-                            .into_iter()
-                            .filter_map(|n| effect_by_name(n))
-                            .collect(),
-                    ));
-                }
-                "clear_all_effects" => out.push(ConsumeEffect::ClearAll),
-                "teleport_randomly" => out.push(ConsumeEffect::TeleportRandomly(
-                    number(entry.get("diameter")).unwrap_or(16.0),
-                )),
-                _ => {}
+                ));
             }
+            "clear_all_effects" => out.push(ConsumeEffect::ClearAll),
+            "teleport_randomly" => out.push(ConsumeEffect::TeleportRandomly(
+                number(entry.get("diameter")).unwrap_or(16.0),
+            )),
+            _ => {}
         }
     }
+    out
+}
+
+/// Everything that happens to the consumer beyond nutrition and potion contents.
+pub(super) fn consume_effects(stack: &ItemStack) -> Vec<ConsumeEffect> {
+    let mut out = match opaque(stack, component_ids::CONSUMABLE) {
+        Some(Tag::Compound(consumable)) => parse(consumable.get("on_consume_effects")),
+        _ => Vec::new(),
+    };
     let stew: Vec<_> = opaque(stack, component_ids::SUSPICIOUS_STEW_EFFECTS)
         .map(|tag| {
             compounds(Some(&tag))

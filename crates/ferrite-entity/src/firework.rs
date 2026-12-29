@@ -1,11 +1,12 @@
 //! Firework rockets (vanilla `FireworkRocketEntity`): a rocket climbs with a little horizontal
-//! drift for `10 * flight + rand(6) + rand(7)` ticks, then bursts. A rocket used while gliding is
-//! attached to that player, who is pushed along their look direction until it bursts.
+//! drift for `10 * (1 + flight) + rand(6) + rand(7)` ticks, then bursts. A rocket used while
+//! gliding is attached to that player, whose client pushes them along their look direction.
 
+use crate::game_event::{self, Event, Source};
 use crate::physics::{self, BlockGetter};
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{EntityKey, Rng, allocate_id, random_uuid};
-use ferrite_math::Vec3;
+use ferrite_math::{AABB, Vec3};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -23,6 +24,8 @@ pub struct FireworkState {
     pub explosions: u8,
     /// The gliding player the rocket pushes, if any.
     pub attached: Option<Uuid>,
+    /// `Projectile.leftOwner`: until it has, a rocket does not hit who launched it.
+    pub left_owner: bool,
 }
 
 /// Entity type id of `minecraft:firework_rocket`.
@@ -66,23 +69,31 @@ pub fn new_firework(
     );
     data.firework = Some(FireworkState {
         life: 0,
-        life_time: 10 * i32::from(flight) + rng.next_int(6) + rng.next_int(7),
+        life_time: 10 * (1 + i32::from(flight)) + rng.next_int(6) + rng.next_int(7),
         flight,
         explosions,
         attached,
+        left_owner: false,
     });
-    let drift = |rng: &mut Rng| rng.range(-0.001, 0.001);
-    let vel = if attached.is_some() {
-        Vec3::default()
-    } else {
-        Vec3::new(drift(rng), 0.05, drift(rng))
-    };
+    data.origin_owner = attached;
+    let drift = |rng: &mut Rng| rng.triangle(0.0, 0.002297);
+    let vel = Vec3::new(drift(rng), 0.05, drift(rng));
     EntityRecord {
         pos,
         vel,
         flags: Flags::default(),
         data,
     }
+}
+
+/// Gives a rocket the stack it was launched from, which clients read the stars from.
+pub fn carry(data: &mut EntityData, stack: &ferrite_item::ItemStack) {
+    use ferrite_protocol::packets::play::MetaValue;
+    data.metadata.set(
+        crate::metadata::firework::ITEM,
+        MetaValue::ItemStack(crate::item::plain_stack(stack)),
+    );
+    data.thrown_potion = Some(stack.clone());
 }
 
 /// A rocket that burst this tick.
@@ -92,6 +103,7 @@ pub struct Burst {
     pub pos: Vec3,
     pub explosions: u8,
     pub attached: Option<Uuid>,
+    pub owner: Option<Uuid>,
 }
 
 /// What one tick of every rocket asks of the region.
@@ -99,83 +111,183 @@ pub struct Burst {
 pub struct Tick {
     /// Rockets that burst (already marked removed); the region sends the burst event and damages.
     pub bursts: Vec<Burst>,
-    /// `(rocket, player)` pairs: move the rocket to the player and push the player.
-    pub attached: Vec<(EntityKey, Uuid)>,
+    /// Where rockets were in their first tick, which is when they are heard.
+    pub launched: Vec<Vec3>,
 }
 
-/// Ticks every rocket. Free rockets climb (`vel * (1.15, 1, 1.15) + (0, 0.04, 0)`) and burst on
-/// hitting a block; attached rockets are left to the region, which owns the player.
-pub fn tick_fireworks(store: &mut EntityStore, blocks: &impl BlockGetter) -> Tick {
+pub fn shot_at_angle(data: &EntityData) -> bool {
+    use ferrite_protocol::packets::play::MetaValue;
+    matches!(
+        data.metadata.get(crate::metadata::firework::SHOT_AT_ANGLE),
+        Some(MetaValue::Boolean(true))
+    )
+}
+
+/// `ProjectileUtil.getHitResultOnMoveVector`: whether something stops the rocket between `from`
+/// and `from + vel`. The block it met, or none when it was an entity.
+fn hit_ahead(
+    store: &EntityStore,
+    key: EntityKey,
+    blocks: &impl BlockGetter,
+    players: &[(Uuid, AABB)],
+    from: Vec3,
+    vel: Vec3,
+) -> Option<Option<[i32; 3]>> {
+    let data = store.data(key)?;
+    let to = from + vel;
+    let wall = crate::arrow::block_on_path(blocks, from, to);
+    let end = wall.as_ref().map_or(to, |wall| wall.at);
+    let margin = ((f64::from(data.tick_count) - 2.0) / 20.0).clamp(0.0, 0.3);
+    let struck = |target: AABB| {
+        let target = target.inflate(margin, margin, margin);
+        target.contains(from) || target.clip(from, end).is_some()
+    };
+    let spared = data.origin_owner.filter(|_| {
+        data.firework
+            .as_ref()
+            .is_some_and(|state| !state.left_owner)
+    });
+    let area = AABB::new(from.x, from.y, from.z, from.x, from.y, from.z)
+        .union(AABB::new(end.x, end.y, end.z, end.x, end.y, end.z))
+        .inflate(1.0, 1.0, 1.0);
+    let entity = players
+        .iter()
+        .any(|(uuid, area)| spared != Some(*uuid) && struck(*area))
+        || store.query_vec(area).into_iter().any(|other| {
+            other != key
+                && (crate::mob::is_mob(store, other)
+                    || crate::arrow::stops_projectiles(store, other))
+                && store
+                    .data(other)
+                    .is_some_and(|data| spared != Some(data.uuid))
+                && store.bbox(other).is_some_and(struck)
+        });
+    if entity {
+        Some(None)
+    } else {
+        wall.map(|wall| Some(wall.block))
+    }
+}
+
+/// Ticks every rocket (`FireworkRocketEntity.tick`). Free ones fly and climb, attached ones stay
+/// with their player; one with stars bursts on the block it meets, and any bursts on an entity.
+/// `players` are the hitboxes of the players it can meet.
+pub fn tick_fireworks(
+    store: &mut EntityStore,
+    blocks: &impl BlockGetter,
+    players: &[(Uuid, AABB)],
+) -> Tick {
     if !store.has_fireworks() {
         return Tick::default();
     }
     let kind = firework_type();
     let mut tick = Tick::default();
     for key in store.keys().to_vec() {
-        let Some(data) = store.data(key) else {
+        let Some(data) = store.data_mut(key) else {
             continue;
         };
         if data.kind != kind || data.firework.is_none() {
             continue;
         }
-        if store
-            .flags(key)
-            .is_none_or(|flags| flags.has(Flags::REMOVED))
-        {
+        data.tick_count += 1;
+        let angled = shot_at_angle(data);
+        let owner = data.origin_owner;
+        let state = data.firework.clone().unwrap();
+        let flags = store.flags(key).unwrap_or_default();
+        if flags.has(Flags::REMOVED) {
             continue;
         }
-        let attached = data.firework.as_ref().and_then(|state| state.attached);
-        let mut hit = false;
-        if attached.is_none() {
-            let mut vel = store.vel(key).unwrap_or_default();
-            vel = Vec3::new(vel.x * 1.15, vel.y + 0.04, vel.z * 1.15);
-            store.set_vel(key, vel);
-            physics::move_entity(store, key, vel, blocks);
-            let flags = store.flags(key).unwrap_or_default();
-            hit = flags.has(Flags::HORIZONTAL_COLLISION) || flags.has(Flags::VERTICAL_COLLISION);
+        let from = store.pos(key).unwrap_or_default();
+        let mut vel = store.vel(key).unwrap_or_default();
+        if !state.left_owner {
+            // `Projectile.checkLeftOwner`
+            let near = store.bbox(key).is_some_and(|area| {
+                let area = area.expand_towards(vel).inflate(1.0, 1.0, 1.0);
+                players
+                    .iter()
+                    .any(|(uuid, player)| owner == Some(*uuid) && player.intersects(area))
+            });
+            if !near && let Some(state) = store.data_mut(key).unwrap().firework.as_mut() {
+                state.left_owner = true;
+            }
         }
-        let data = store.data_mut(key).unwrap();
-        data.tick_count += 1;
-        let state = data.firework.as_mut().unwrap();
+        let hit = if let Some(player) = state.attached {
+            match players.iter().find(|(uuid, _)| *uuid == player) {
+                Some((_, area)) => {
+                    let at = Vec3::new(
+                        (area.min.x + area.max.x) / 2.0,
+                        area.min.y,
+                        (area.min.z + area.max.z) / 2.0,
+                    );
+                    // The first tick has no last place to tell the player's speed from.
+                    vel = if state.life > 0 {
+                        at - from
+                    } else {
+                        Vec3::ZERO
+                    };
+                    store.set_pos(key, at);
+                    store.set_vel(key, vel);
+                    hit_ahead(store, key, blocks, players, at, vel)
+                }
+                None => {
+                    store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
+                    continue;
+                }
+            }
+        } else {
+            if !angled {
+                let speed_up = if flags.has(Flags::HORIZONTAL_COLLISION) {
+                    1.0
+                } else {
+                    1.15
+                };
+                vel = Vec3::new(vel.x * speed_up, vel.y + 0.04, vel.z * speed_up);
+            }
+            let hit = hit_ahead(store, key, blocks, players, from, vel);
+            physics::move_entity(store, key, vel, blocks);
+            store.set_vel(key, vel);
+            hit
+        };
+        let pos = store.pos(key).unwrap_or_default();
+        if let Some(block) = hit {
+            let source = store.data(key).map(Source::of);
+            match block {
+                Some(block) => game_event::post_block(
+                    Event::ProjectileLand,
+                    block,
+                    source,
+                    blocks.block_state(block[0], block[1], block[2]),
+                ),
+                None => game_event::post(Event::ProjectileLand, pos, source, None),
+            }
+        }
+        if state.life == 0 {
+            tick.launched.push(pos);
+        }
+        let state = store.data_mut(key).unwrap().firework.as_mut().unwrap();
         // Saturate so an externally clamped or pre-set age near `i32::MAX` cannot overflow.
         state.life = state.life.saturating_add(1);
-        let done = hit || state.life > state.life_time;
-        let (explosions, attached_to) = (state.explosions, state.attached);
-        if done {
-            let pos = store.pos(key).unwrap_or_default();
+        let blocked = hit.is_some_and(|block| block.is_none() || state.explosions > 0);
+        if blocked || state.life > state.life_time {
+            let (explosions, attached) = (state.explosions, state.attached);
+            let by = owner.map(Source::new);
+            game_event::post(Event::Explode, pos, by, None);
             store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
             tick.bursts.push(Burst {
                 key,
                 pos,
                 explosions,
-                attached: attached_to,
+                attached,
+                owner,
             });
-        } else if let Some(player) = attached_to {
-            tick.attached.push((key, player));
         }
     }
     tick
 }
 
-/// The velocity a boosted player has after one tick (vanilla `FireworkRocketEntity.tick`):
-/// `delta + look * 0.1 + (look * 1.5 - delta) * 0.5`.
-pub fn boost(delta: Vec3, look: Vec3) -> Vec3 {
-    Vec3::new(
-        delta.x + look.x * 0.1 + (look.x * 1.5 - delta.x) * 0.5,
-        delta.y + look.y * 0.1 + (look.y * 1.5 - delta.y) * 0.5,
-        delta.z + look.z * 0.1 + (look.z * 1.5 - delta.z) * 0.5,
-    )
-}
-
-/// The velocity an attached rocket gives its rider this tick. The region does not integrate
-/// player movement, so the rider's current delta is how far they moved since the rocket was last
-/// put on them (`previous`, one tick ago) — this keeps a fast glider fast, where boosting from
-/// rest would pull them back to under one block per tick.
-pub fn rider_velocity(previous: Vec3, now: Vec3, look: Vec3) -> Vec3 {
-    boost(
-        Vec3::new(now.x - previous.x, now.y - previous.y, now.z - previous.z),
-        look,
-    )
+/// Whether nothing solid is between two points (`Level.clip` misses).
+pub fn clear_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> bool {
+    crate::arrow::block_on_path(blocks, from, to).is_none()
 }
 
 /// The damage a burst does to a living entity within five blocks: `5 + explosions * 2`, or none
@@ -213,11 +325,11 @@ mod tests {
             .as_ref()
             .unwrap()
             .life_time;
-        assert!((10..=21).contains(&life_time), "{life_time}");
+        assert!((20..=31).contains(&life_time), "{life_time}");
         let mut burst = None;
         let mut last_y = 70.0;
         for tick in 1..=life_time + 1 {
-            let result = tick_fireworks(&mut store, &Open);
+            let result = tick_fireworks(&mut store, &Open, &[]);
             if let Some(found) = result.bursts.first() {
                 burst = Some((tick, found.clone()));
                 break;
@@ -241,13 +353,13 @@ mod tests {
         let key = store.insert(new_firework(
             Vec3::new(0.5, 198.0, 0.5),
             3,
-            0,
+            1,
             None,
             &mut rng,
         ));
         let mut bursts = 0;
         for _ in 0..20 {
-            bursts += tick_fireworks(&mut store, &Open).bursts.len();
+            bursts += tick_fireworks(&mut store, &Open, &[]).bursts.len();
             if bursts > 0 {
                 break;
             }
@@ -260,17 +372,41 @@ mod tests {
     }
 
     #[test]
-    fn an_attached_rocket_is_reported_to_the_region_and_bursts_on_schedule() {
+    fn a_rocket_with_no_stars_presses_on_against_a_ceiling() {
+        let mut store = EntityStore::default();
+        let mut rng = Rng::new(1);
+        let at = Vec3::new(0.5, 198.0, 0.5);
+        let key = store.insert(new_firework(at, 1, 0, None, &mut rng));
+        for _ in 0..20 {
+            assert!(tick_fireworks(&mut store, &Open, &[]).bursts.is_empty());
+        }
+        assert!(store.pos(key).unwrap().y < 201.0);
+    }
+
+    #[test]
+    fn a_rocket_bursts_on_the_mob_above_it() {
+        let mut store = EntityStore::default();
+        let mut rng = Rng::new(1);
+        let pig = crate::mob::new_mob(
+            crate::mob::MobKind::Pig,
+            Vec3::new(0.5, 75.0, 0.5),
+            &mut rng,
+        );
+        store.insert(pig);
+        let at = Vec3::new(0.5, 70.0, 0.5);
+        store.insert(new_firework(at, 3, 1, None, &mut rng));
+        let burst = (0..20).find_map(|_| tick_fireworks(&mut store, &Open, &[]).bursts.pop());
+        let burst = burst.expect("the pig is in its way");
+        assert!((73.0..76.0).contains(&burst.pos.y), "{burst:?}");
+    }
+
+    #[test]
+    fn an_attached_rocket_follows_its_player_and_bursts_on_schedule() {
         let player = Uuid::from_u128(5);
         let mut store = EntityStore::default();
         let mut rng = Rng::new(3);
-        let key = store.insert(new_firework(
-            Vec3::new(0.0, 70.0, 0.0),
-            1,
-            0,
-            Some(player),
-            &mut rng,
-        ));
+        let at = Vec3::new(0.0, 70.0, 0.0);
+        let key = store.insert(new_firework(at, 1, 0, Some(player), &mut rng));
         let life_time = store
             .data(key)
             .unwrap()
@@ -278,45 +414,16 @@ mod tests {
             .as_ref()
             .unwrap()
             .life_time;
-        let first = tick_fireworks(&mut store, &Open);
-        assert_eq!(first.attached, vec![(key, player)]);
-        assert!(first.bursts.is_empty());
-        assert_eq!(
-            store.pos(key).unwrap(),
-            Vec3::new(0.0, 70.0, 0.0),
-            "the store does not move it"
-        );
-        let mut last = Tick::default();
-        for _ in 0..=life_time {
-            last = tick_fireworks(&mut store, &Open);
-            if !last.bursts.is_empty() {
-                break;
-            }
+        let mut burst = None;
+        for step in 1..=life_time + 1 {
+            let x = f64::from(step);
+            let body = [(player, AABB::new(x - 0.3, 70.0, -0.3, x + 0.3, 71.8, 0.3))];
+            let tick = tick_fireworks(&mut store, &Open, &body);
+            assert_eq!(tick.launched.len(), usize::from(step == 1));
+            assert!((store.pos(key).unwrap().x - x).abs() < 1e-9);
+            burst = tick.bursts.into_iter().next().map(|burst| (step, burst));
         }
-        assert_eq!(last.bursts[0].attached, Some(player));
-    }
-
-    /// Regression: the boost was computed from a standing start every tick, which slowed a
-    /// glider already past 1.5 blocks per tick down to 0.85 of the look vector.
-    #[test]
-    fn a_rider_already_moving_fast_keeps_its_speed_under_the_boost() {
-        let look = Vec3::new(0.0, 0.0, 1.0);
-        let previous = Vec3::new(0.0, 100.0, 0.0);
-        let now = Vec3::new(0.0, 100.0, 2.0);
-        let v = rider_velocity(previous, now, look);
-        // 2.0 + 0.1 + (1.5 - 2.0) * 0.5 = 1.85
-        assert!((v.z - 1.85).abs() < 1e-9, "{v:?}");
-        assert!(rider_velocity(previous, previous, look).z < 1.0);
-    }
-
-    #[test]
-    fn the_boost_pulls_the_player_toward_one_and_a_half_times_the_look() {
-        let look = Vec3::new(0.0, 0.0, 1.0);
-        let mut delta = Vec3::default();
-        for _ in 0..20 {
-            delta = boost(delta, look);
-        }
-        assert!((delta.z - 1.5 - 0.1 * 2.0).abs() < 0.01, "{delta:?}");
-        assert!(delta.x.abs() < 1e-9 && delta.y.abs() < 1e-9);
+        let (step, burst) = burst.expect("it bursts");
+        assert_eq!((step, burst.attached), (life_time + 1, Some(player)));
     }
 }

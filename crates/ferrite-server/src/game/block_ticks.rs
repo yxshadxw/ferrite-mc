@@ -23,16 +23,19 @@ pub(super) enum BlockTick {
     CoralDeath,
     /// `FrostedIceBlock.tick`: the ice of Frost Walker gets thinner and melts.
     FrostedIceMelt,
+    /// The next phase of a sculk sensor, shrieker or catalyst.
+    Sculk,
 }
 
 impl BlockTick {
     /// Every behavior, in the order saves number them.
-    pub(super) const ALL: [Self; 5] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::ComposterReady,
         Self::FrogspawnHatch,
         Self::Unsupported,
         Self::CoralDeath,
         Self::FrostedIceMelt,
+        Self::Sculk,
     ];
 }
 
@@ -56,6 +59,10 @@ impl BlockTicks {
             self.due
                 .push((pos, self.clock.wrapping_add(delay.max(1)), kind));
         }
+    }
+
+    pub(super) fn waits(&self, pos: Pos, kind: BlockTick) -> bool {
+        self.scheduled.contains(&(pos, kind))
     }
 
     /// Moves the entries whose block lies in `keep`'s sections into a new region.

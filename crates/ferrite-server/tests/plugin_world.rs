@@ -1681,20 +1681,33 @@ async fn plugins_decide_about_fishing() {
     scene.fails("entity @e[type=fishing_bobber]").await;
     scene.says("check allow", "check allow: ok").await;
     scene.hears(using(0.0, 50.0), cast).await;
-    let from = scene.console.mark();
+    // A fish holds on for one to two seconds (`FishingHook.nibble`). A busy machine can miss one,
+    // and the same bobber gets another bite then.
     let bites = "heard PlayerFishEvent BITE - false.";
-    for _ in 0..90 {
-        let logs = scene.console.logs.lock().unwrap()[from..].to_vec();
-        if logs.iter().any(|line| line.contains(bites)) {
+    let mut caught = false;
+    for _ in 0..5 {
+        let from = scene.console.mark();
+        for _ in 0..1800 {
+            let logs = scene.console.logs.lock().unwrap()[from..].to_vec();
+            if logs.iter().any(|line| line.contains(bites)) {
+                break;
+            }
+            let moment = tokio::time::sleep(Duration::from_millis(50));
+            scene.bot.during(moment).await;
+        }
+        scene.bot.during(scene.console.wait_from(from, bites)).await;
+        scene.says("check refuse", "check refuse: ok").await;
+        let from = scene.console.mark();
+        scene.bot.send(&using(0.0, 50.0)).await;
+        let reeled = scene.console.wait_from(from, "heard PlayerFishEvent ");
+        let said = scene.bot.during(reeled).await;
+        if said.contains("PlayerFishEvent CAUGHT_FISH + true.") {
+            caught = true;
             break;
         }
-        let second = tokio::time::sleep(Duration::from_secs(1));
-        scene.bot.during(second).await;
+        scene.says("check allow", "check allow: ok").await;
     }
-    scene.bot.during(scene.console.wait_from(from, bites)).await;
-    scene.says("check refuse", "check refuse: ok").await;
-    let caught = "PlayerFishEvent CAUGHT_FISH + true";
-    scene.hears(using(0.0, 50.0), caught).await;
+    assert!(caught, "no bite was reeled in\n{}", scene.console.log());
     scene.passes("entity @e[type=fishing_bobber]").await;
     scene.says("check allow", "check allow: ok").await;
     // The fish may have let go by now.

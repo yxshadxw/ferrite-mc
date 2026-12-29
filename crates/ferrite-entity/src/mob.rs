@@ -6,6 +6,7 @@
 //! reports instead of being restated here. Active mob behaviour (goals, spawning) lives in
 //! [`crate::ai`] and [`crate::spawn`].
 
+use crate::game_event::{self, Event};
 use crate::guard::Blame;
 use crate::id::{EntityKey, allocate_id, random_uuid};
 use crate::rng::Rng;
@@ -1407,6 +1408,8 @@ pub struct MobState {
     /// `Entity.moveDist` and `Entity.nextStep`: the distance walked and where the next step sounds.
     pub step_distance: f32,
     pub next_step: f32,
+    /// Distance flown since the wings last beat (`Entity.flyDist` up to `nextFlap`).
+    pub flown: f32,
     /// An idle look: ticks left and the yaw looked at, `None` for the nearest player
     /// (`RandomLookAroundGoal`, `LookAtPlayerGoal`).
     pub look_time: u8,
@@ -1636,6 +1639,8 @@ impl MobState {
             ambient_time: 0,
             step_distance: 0.0,
             next_step: 1.0,
+            // `Entity.nextFlap` starts at 1.
+            flown: -0.5,
             look_time: 0,
             look_yaw: None,
             immune_to_zombification: false,
@@ -2514,6 +2519,18 @@ pub fn set_equipment_stack(
     slot: crate::EquipmentSlot,
     item: Option<ferrite_item::ItemStack>,
 ) -> bool {
+    // `LivingEntity.onEquipItem`.
+    if game_event::heard()
+        && store.data(key).is_some_and(|data| data.tick_count > 0)
+        && equipment_stack(store, key, slot).unwrap_or_default() != item.clone().unwrap_or_default()
+    {
+        let worn = item.as_ref().is_some_and(|item| {
+            item.effective_component(ferrite_item::component_ids::EQUIPPABLE)
+                .is_some()
+        });
+        let event = if worn { Event::Equip } else { Event::Unequip };
+        game_event::post_from(event, store, key, None);
+    }
     let Some(data) = store.data_mut(key) else {
         return false;
     };
@@ -2752,6 +2769,9 @@ pub fn hurt_with(
             // `SilverfishWakeUpFriendsGoal.notifyHurt`.
             mob.friend_timer = crate::silverfish::WAKE_DELAY_TICKS;
         }
+    }
+    if amount > 0.0 {
+        game_event::post_from(Event::EntityDamage, store, key, None);
     }
     // Vanilla `LivingEntity.hurtServer`: follow-up hits during the invulnerability window
     // (`!full_hit`) apply the damage difference without re-triggering knockback or hurt sounds.

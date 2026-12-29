@@ -6,6 +6,7 @@
 //! arrow against the region's blocks and entities and reports player hits, which the region
 //! applies because players are not in the entity store.
 
+use crate::game_event::{self, Event, Source, post, post_block, post_from};
 use crate::guard::{Meets, Question};
 use crate::id::EntityKey;
 use crate::metadata::thrown;
@@ -43,6 +44,31 @@ pub const SMALL_FIREBALL_ACCELERATION: f64 = 0.1;
 pub const SMALL_FIREBALL_INERTIA: f64 = 0.95;
 pub const SMALL_FIREBALL_WATER_INERTIA: f64 = 0.8;
 
+/// `AbstractArrow.Pickup`: who may take a landed arrow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Pickup {
+    #[default]
+    Disallowed,
+    Allowed,
+    /// It cost nothing: it only disappears, for players who need no items.
+    CreativeOnly,
+}
+
+impl Pickup {
+    /// `Pickup.byOrdinal`.
+    pub fn from_ordinal(ordinal: i32) -> Self {
+        match ordinal {
+            1 => Self::Allowed,
+            2 => Self::CreativeOnly,
+            _ => Self::Disallowed,
+        }
+    }
+
+    pub fn ordinal(self) -> i8 {
+        self as i8
+    }
+}
+
 /// Per-arrow state beside the entity columns.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ArrowState {
@@ -66,6 +92,23 @@ pub struct ArrowState {
     pub pierce_level: i32,
     /// `damage` is `AbstractArrow.baseDamage`: the hit is that times the arrow's speed.
     pub by_speed: bool,
+    pub pickup: Pickup,
+    /// Ticks in the ground (`AbstractArrow.inGroundTime`), counted up to 5.
+    pub in_ground: u8,
+    pub trident: TridentState,
+}
+
+/// What `ThrownTrident` adds to an arrow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TridentState {
+    /// It hit something or came to rest, and hurts nobody any more.
+    pub dealt_damage: bool,
+    /// The level of `minecraft:loyalty`.
+    pub loyalty: u8,
+    /// The level of `minecraft:impaling`.
+    pub impaling: u8,
+    /// It flies back to its owner through everything.
+    pub returning: bool,
 }
 
 impl ArrowState {
@@ -120,7 +163,16 @@ pub fn tipped_effects(stack: &ferrite_item::ItemStack) -> Vec<crate::effect::Mob
 /// Puts the arrow item on a flying arrow (`AbstractArrow.setPickupItemStack`): what is picked up
 /// again, the effects of a tipped one and its colour (`Arrow.updateColor`).
 pub fn set_pickup_item(record: &mut EntityRecord, stack: &ferrite_item::ItemStack) {
-    record.data.thrown_potion = Some(stack.copy_with_count(1));
+    let mut stack = stack.copy_with_count(1);
+    if stack
+        .components
+        .unset(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
+        .is_some()
+        && let Some(state) = record.data.arrow.as_mut()
+    {
+        state.pickup = Pickup::CreativeOnly;
+    }
+    record.data.thrown_potion = Some(stack.clone());
     if record.data.kind != arrow_type() {
         return;
     }
@@ -156,10 +208,11 @@ pub fn new_arrow_of(
     } else {
         new_arrow(pos, vel, base_damage, owner, rng)
     };
-    set_pickup_item(&mut record, stack);
     if let Some(state) = record.data.arrow.as_mut() {
         state.by_speed = true;
+        state.pickup = Pickup::Allowed;
     }
+    set_pickup_item(&mut record, stack);
     record
 }
 
@@ -315,6 +368,9 @@ pub fn new_arrow(
         punch: 0,
         pierce_level: 0,
         by_speed: false,
+        pickup: Pickup::Disallowed,
+        in_ground: 0,
+        trident: TridentState::default(),
     });
     // Vanilla arrows do not randomise their start inside the block.
     EntityRecord {
@@ -514,6 +570,68 @@ pub fn new_trident(pos: Vec3, vel: Vec3, owner: Option<Uuid>) -> EntityRecord {
     record
 }
 
+/// Puts the trident item on a thrown trident: what comes back, and its enchantments.
+pub fn set_trident_item(record: &mut EntityRecord, stack: &ferrite_item::ItemStack) {
+    set_pickup_item(record, stack);
+    let level =
+        |name: &str| match stack.effective_component(ferrite_item::component_ids::ENCHANTMENTS) {
+            Some(ferrite_item::Component::Enchantments(enchantments)) => {
+                enchantments.level(name).unwrap_or(0).clamp(0, 127) as u8
+            }
+            _ => 0,
+        };
+    let loyalty = level("minecraft:loyalty");
+    if let Some(state) = record.data.arrow.as_mut() {
+        state.channeling = level("minecraft:channeling") > 0;
+        state.trident.loyalty = loyalty;
+        state.trident.impaling = level("minecraft:impaling");
+    }
+    let foil = match stack
+        .effective_component(ferrite_item::component_ids::ENCHANTMENT_GLINT_OVERRIDE)
+        .and_then(|component| component.to_nbt().ok())
+    {
+        Some(ferrite_nbt::Tag::Byte(shown)) => shown != 0,
+        _ => matches!(
+            stack.effective_component(ferrite_item::component_ids::ENCHANTMENTS),
+            Some(ferrite_item::Component::Enchantments(enchantments)) if !enchantments.is_empty()
+        ),
+    };
+    let metadata = &mut record.data.metadata;
+    metadata.set(
+        crate::metadata::arrow::TRIDENT_LOYALTY,
+        MetaValue::Byte(loyalty as i8),
+    );
+    metadata.set(
+        crate::metadata::arrow::TRIDENT_FOIL,
+        MetaValue::Boolean(foil),
+    );
+}
+
+/// `ThrownTrident.onHitEntity`: it bounces off what it hit and hurts nobody else.
+/// `Projectile.tick`: the first tick of a projectile is heard as its shot.
+pub fn post_shot(store: &EntityStore, key: EntityKey, owner: Option<Uuid>) {
+    if game_event::heard()
+        && let Some(at) = store.pos(key)
+    {
+        post(Event::ProjectileShoot, at, owner.map(Source::new), None);
+    }
+}
+
+fn bounce_trident(store: &mut EntityStore, key: EntityKey, vel: Vec3, mut arrow: ArrowState) {
+    // `ProjectileDeflection.REVERSE` turns it round at half the speed.
+    let mut back = Vec3::new(
+        vel.x * -0.5 * 0.02 * DRAG,
+        vel.y * -0.5 * 0.2 * DRAG,
+        vel.z * -0.5 * 0.02 * DRAG,
+    );
+    back.y -= store.gravity(key, GRAVITY);
+    store.set_vel(key, back);
+    arrow.trident.dealt_damage = true;
+    if let Some(data) = store.data_mut(key) {
+        data.arrow = Some(arrow);
+    }
+}
+
 /// Damage of a thrown trident (`ThrownTrident.BASE_DAMAGE`).
 pub const TRIDENT_DAMAGE: f32 = 8.0;
 /// A trident is thrown after being drawn this many ticks (`TridentItem.releaseUsing`).
@@ -612,6 +730,10 @@ pub fn tick_thrown(
             .is_some_and(|flags| flags.has(Flags::REMOVED))
         {
             continue;
+        }
+        let shot = state.age == 0;
+        if shot && kind == Kind::ShulkerBullet {
+            post_shot(store, key, state.owner);
         }
         state.age += 1;
         let lifetime = match kind {
@@ -729,6 +851,10 @@ pub fn tick_thrown(
         let from = store.pos(key).unwrap_or_default();
         physics::move_entity(store, key, vel, blocks);
         let pos = store.pos(key).unwrap_or_default();
+        if shot && kind != Kind::ShulkerBullet {
+            // `ThrowableProjectile.tick` moves it before `Projectile.tick` tells of the shot.
+            post_shot(store, key, state.owner);
+        }
         let block = store.bbox(key).map(|bbox| collision_block(pos, vel, bbox));
         let cell = [
             pos.x.floor() as i32,
@@ -742,6 +868,15 @@ pub fn tick_thrown(
             let egg_variant = (kind == Kind::Egg)
                 .then(|| store.data(key).and_then(thrown_egg_variant))
                 .flatten();
+            let source = store.data(key).map(Source::of);
+            match hit {
+                HitTarget::Block { .. } => {
+                    let at = block.unwrap_or(cell);
+                    let state = blocks.block_state(at[0], at[1], at[2]);
+                    post_block(Event::ProjectileLand, at, source, state);
+                }
+                _ => post(Event::ProjectileLand, pos, source, None),
+            }
             landings.push(Landing {
                 egg_variant,
                 kind,
@@ -909,6 +1044,7 @@ pub fn wind_burst(store: &mut EntityStore, center: Vec3) -> Vec<PlayerHit> {
 /// A player an arrow hit; the region applies the damage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerHit {
+    pub kind: Kind,
     pub uuid: Uuid,
     pub damage: f32,
     pub effects: Vec<crate::effect::MobEffectInstance>,
@@ -1038,7 +1174,11 @@ fn collision_block(pos: Vec3, vel: Vec3, bbox: AABB) -> [i32; 3] {
 }
 
 /// Where the segment `from..to` first meets a block (`Level.clip` with the collision shapes).
-fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<BlockOnPath> {
+pub(crate) fn block_on_path(
+    blocks: &impl BlockGetter,
+    from: Vec3,
+    to: Vec3,
+) -> Option<BlockOnPath> {
     let path = to - from;
     let hit = ferrite_math::raycast_shapes(from, path, path.length(), |at| {
         physics::shape(blocks.block_state(at.x, at.y, at.z))
@@ -1053,10 +1193,10 @@ fn block_on_path(blocks: &impl BlockGetter, from: Vec3, to: Vec3) -> Option<Bloc
     })
 }
 
-struct BlockOnPath {
-    block: [i32; 3],
+pub(crate) struct BlockOnPath {
+    pub(crate) block: [i32; 3],
     face: ferrite_math::Direction,
-    at: Vec3,
+    pub(crate) at: Vec3,
 }
 
 /// What an arrow met on its path.
@@ -1071,13 +1211,13 @@ enum Struck {
 const ARMOR_STAND_FLAGS: u8 = 15;
 const ARMOR_STAND_MARKER: i8 = 16;
 
-fn is_vehicle(data: &EntityData) -> bool {
+pub fn is_vehicle(data: &EntityData) -> bool {
     crate::vehicle::is_vehicle_name(ferrite_data::entity_props::get(data.kind).key)
 }
 
 /// `Entity.canBeHitByProjectile` for what is neither a mob nor a player: vehicles, everything
 /// that hangs on a block and armor stands without the marker flag.
-fn stops_projectiles(store: &EntityStore, key: EntityKey) -> bool {
+pub(crate) fn stops_projectiles(store: &EntityStore, key: EntityKey) -> bool {
     if store
         .flags(key)
         .is_none_or(|flags| flags.has(Flags::REMOVED))
@@ -1190,6 +1330,15 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         {
             continue;
         }
+        if arrow.trident.returning {
+            // `ThrownTrident.tick` set its course; nothing stops it on the way.
+            let drag = |vel: Vec3| Vec3::new(vel.x * DRAG, vel.y * DRAG, vel.z * DRAG);
+            let vel = store.vel(key).unwrap_or_default();
+            let at = store.pos(key).unwrap_or_default();
+            store.set_pos(key, at + vel);
+            store.set_vel(key, drag(vel));
+            continue;
+        }
         if arrow.stuck {
             // `AbstractArrow.startFalling`: the block it stuck in is gone.
             let at = store.pos(key).unwrap_or_default();
@@ -1201,7 +1350,9 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 if let Some(data) = store.data_mut(key) {
                     data.arrow = Some(ArrowState {
                         stuck: false,
-                        age: 0,
+                        // It was shot already.
+                        age: 1,
+                        in_ground: 0,
                         ..arrow
                     });
                     if kind != Kind::LlamaSpit {
@@ -1213,8 +1364,15 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 }
                 continue;
             }
-            // A landed arrow no longer moves, but still ages out like vanilla.
-            arrow.age += 1;
+            // A landed arrow no longer moves, but still ages out like vanilla, except for a
+            // loyal trident that somebody may pick up.
+            arrow.in_ground = arrow.in_ground.saturating_add(1);
+            if kind == Kind::Trident && arrow.in_ground > 4 {
+                arrow.trident.dealt_damage = true;
+            }
+            if arrow.trident.loyalty == 0 || arrow.pickup != Pickup::Allowed {
+                arrow.age += 1;
+            }
             if arrow.age > LIFETIME {
                 remove(store, key);
             } else if let Some(data) = store.data_mut(key) {
@@ -1235,8 +1393,12 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             }
             continue;
         }
+        let shot = arrow.age == 0;
+        if shot && kind == Kind::LlamaSpit {
+            post_shot(store, key, arrow.owner);
+        }
         arrow.age += 1;
-        if arrow.age > LIFETIME {
+        if arrow.age > LIFETIME && (arrow.trident.loyalty == 0 || arrow.pickup != Pickup::Allowed) {
             remove(store, key);
             continue;
         }
@@ -1318,6 +1480,8 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
             .filter(|&other| !owner_grace || store.data(other).is_none_or(|data| !is_vehicle(data)))
             .filter_map(|other| Some((struck(store.bbox(other)?)?, Struck::Thing(other))));
         let struck = player.chain(part).chain(mobs).chain(things).min_by(nearest);
+        // `ThrownTrident.findHitEntity`.
+        let struck = struck.filter(|_| !arrow.trident.dealt_damage);
         let allows = |what: Meets| {
             store.allows(Question::Strikes {
                 projectile: key,
@@ -1337,6 +1501,19 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 || allows(Meets::Block(wall.block, Some(wall.face)))
         });
         let end = wall.as_ref().map_or(to, |wall| wall.at);
+        if shot && kind != Kind::LlamaSpit {
+            // `AbstractArrow.tick` tells of the shot once the arrow has moved.
+            let at = match &struck {
+                Some((distance, _)) => from + vel.normalize() * *distance,
+                None => end,
+            };
+            post(
+                Event::ProjectileShoot,
+                at,
+                arrow.owner.map(Source::new),
+                None,
+            );
+        }
         if let (None, Some(BlockOnPath { block, at, .. })) = (&struck, wall) {
             // `AbstractArrow.onHitBlock` backs out of the block a little.
             let pos = Vec3::new(
@@ -1350,6 +1527,12 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 remove(store, key);
                 continue;
             }
+            post_block(
+                Event::ProjectileLand,
+                block,
+                store.data(key).map(Source::of),
+                blocks.block_state(block[0], block[1], block[2]),
+            );
             block_hits.push(BlockImpact {
                 kind,
                 uuid: data_uuid,
@@ -1405,8 +1588,12 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         } else {
             Vec::new()
         };
+        if struck.is_some() {
+            post_from(Event::ProjectileLand, store, key, None);
+        }
         if let Some((_, Struck::Player(uuid))) = &struck {
             hits.push(PlayerHit {
+                kind,
                 uuid: *uuid,
                 damage: hit_damage,
                 effects: hit_effects,
@@ -1416,7 +1603,11 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 entity: store.data(key).map_or(0, |data| data.id),
                 owner: arrow.owner,
             });
-            remove(store, key);
+            if kind == Kind::Trident {
+                bounce_trident(store, key, vel, arrow);
+            } else {
+                remove(store, key);
+            }
             continue;
         }
         if let Some((_, Struck::Thing(thing))) = struck {
@@ -1429,10 +1620,27 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 speed_sqr: vel.length_sqr(),
             };
             THING_HITS.with(|cell| cell.borrow_mut().push(hit));
-            remove(store, key);
+            if kind == Kind::Trident {
+                bounce_trident(store, key, vel, arrow);
+            } else {
+                remove(store, key);
+            }
             continue;
         }
         if let Some((_, Struck::Mob(target, part))) = struck {
+            // `minecraft:impaling`: 2.5 a level against what lives in water.
+            let hit_damage = if arrow.trident.impaling > 0
+                && store.data(target).is_some_and(|data| {
+                    ferrite_data::tags::contains(
+                        "entity_type",
+                        "sensitive_to_impaling",
+                        ferrite_data::entity_props::get(data.kind).key,
+                    )
+                }) {
+                hit_damage + 2.5 * f32::from(arrow.trident.impaling)
+            } else {
+                hit_damage
+            };
             let damage = part.map_or(hit_damage, |part| {
                 crate::dragon::damage_on_part(part, hit_damage)
             });
@@ -1561,7 +1769,11 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
                 store.set_pos(key, end);
                 continue;
             }
-            remove(store, key);
+            if kind == Kind::Trident {
+                bounce_trident(store, key, vel, arrow);
+            } else {
+                remove(store, key);
+            }
             continue;
         }
         if let Some(data) = store.data_mut(key) {
@@ -1569,6 +1781,19 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         }
     }
     (hits, block_hits)
+}
+
+/// `AbstractArrow.getPickupItem`: the item it was shot from, or the plain item of its type.
+pub fn pickup_stack(data: &EntityData) -> Option<ferrite_item::ItemStack> {
+    data.thrown_potion.clone().or_else(|| {
+        let name = match kind_of(data)? {
+            Kind::Arrow => "minecraft:arrow",
+            Kind::SpectralArrow => "minecraft:spectral_arrow",
+            Kind::Trident => "minecraft:trident",
+            _ => return None,
+        };
+        ferrite_item::ItemStack::from_name(name)
+    })
 }
 
 /// Picks up landed arrows a player touches (vanilla `AbstractArrow.playerTouch`). A tipped arrow
@@ -1590,27 +1815,27 @@ pub fn pick_up_arrows(
         let Some(arrow) = data.arrow else {
             continue;
         };
-        if !arrow.stuck || data.mob.is_some() {
+        if !(arrow.stuck || arrow.trident.returning) || data.mob.is_some() {
             continue;
         }
         let Some(kind) = kind_of(data) else {
             continue;
         };
-        if !matches!(kind, Kind::Arrow | Kind::SpectralArrow) {
+        if !matches!(kind, Kind::Arrow | Kind::SpectralArrow | Kind::Trident) {
             continue;
         }
-        // `AbstractArrow.Pickup`: a mob's arrow stays where it is, and one that cost nothing is
-        // only for players who need no items.
-        let Some(mut stack) = data.thrown_potion.clone() else {
+        // `ThrownTrident.playerTouch`: a trident waits for whoever threw it.
+        if kind == Kind::Trident && arrow.owner.is_some_and(|owner| owner != picker.uuid) {
+            continue;
+        }
+        // `AbstractArrow.tryPickup`.
+        let free = arrow.pickup == Pickup::CreativeOnly;
+        if arrow.pickup == Pickup::Disallowed || free && !picker.infinite {
+            continue;
+        }
+        let Some(mut stack) = pickup_stack(data) else {
             continue;
         };
-        let free = stack
-            .components
-            .get(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
-            .is_some();
-        if free && !picker.infinite {
-            continue;
-        }
         if let Some(effect) = arrow.effect {
             let effect_kind = crate::effect::Effect::from_id(effect.effect);
             let Some(component) = ferrite_item::component_id("minecraft:potion_contents") else {
@@ -1817,6 +2042,34 @@ mod tests {
         let shot = |pos, vel, rng: &mut Rng| new_arrow_of(&free, pos, vel, 2.0, None, rng);
         assert_eq!(picked_up(shot, false), None);
         assert!(picked_up(shot, true).is_some_and(|stack| stack.is_empty()));
+    }
+
+    /// `/summon arrow ~ ~ ~ {pickup:1b}`: the plain item of the type.
+    #[test]
+    fn an_allowed_arrow_without_an_item_gives_the_item_of_its_type() {
+        let allowed = |mut record: EntityRecord| {
+            record.data.arrow.as_mut().unwrap().pickup = Pickup::Allowed;
+            record
+        };
+        let arrow = |pos, vel, rng: &mut Rng| allowed(new_arrow(pos, vel, 2.0, None, rng));
+        assert_eq!(
+            picked_up(arrow, false).unwrap().name(),
+            Some("minecraft:arrow")
+        );
+        let spectral =
+            |pos, vel, rng: &mut Rng| allowed(new_spectral_arrow(pos, vel, 2.0, None, rng));
+        assert_eq!(
+            picked_up(spectral, false).unwrap().name(),
+            Some("minecraft:spectral_arrow")
+        );
+        let trident = |pos, vel, _: &mut Rng| allowed(new_trident(pos, vel, None));
+        assert_eq!(
+            picked_up(trident, false).unwrap().name(),
+            Some("minecraft:trident")
+        );
+        let other = Uuid::from_u128(77);
+        let theirs = |pos, vel, _: &mut Rng| allowed(new_trident(pos, vel, Some(other)));
+        assert_eq!(picked_up(theirs, false), None);
     }
 
     #[test]
@@ -2434,7 +2687,33 @@ mod tests {
         }
         let health = mob::state(&store, cow).map_or(0.0, |m| m.health);
         assert_eq!(health, MobKind::Cow.max_health() - TRIDENT_DAMAGE);
-        assert!(store.flags(trident).unwrap().has(Flags::REMOVED));
+        // It bounced off and lies on the ground in front of the cow.
+        assert!(!store.flags(trident).unwrap().has(Flags::REMOVED));
+        let state = store.data(trident).unwrap().arrow.unwrap();
+        assert!(state.stuck && state.trident.dealt_damage);
+        assert!(store.pos(trident).unwrap().z < 6.0);
+    }
+
+    #[test]
+    fn impaling_hurts_only_what_lives_in_water() {
+        for (kind, bonus) in [(MobKind::Guardian, 2.5), (MobKind::Cow, 0.0)] {
+            let world = TestWorld::flat(64);
+            let mut store = EntityStore::default();
+            let target = store.insert(new_mob(kind, Vec3::new(0.5, 64.0, 3.0), &mut Rng::new(2)));
+            let mut trident =
+                new_trident(Vec3::new(0.5, 64.3, 0.5), Vec3::new(0.0, 0.0, 2.0), None);
+            trident.data.arrow.as_mut().unwrap().trident.impaling = 1;
+            store.insert(trident);
+            for _ in 0..10 {
+                tick_arrows(&mut store, &world, &[]);
+            }
+            let health = mob::state(&store, target).map_or(0.0, |m| m.health);
+            assert_eq!(
+                health,
+                kind.max_health() - TRIDENT_DAMAGE - bonus,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -2512,6 +2791,7 @@ mod tests {
         assert_eq!(
             hits,
             [PlayerHit {
+                kind: Kind::Arrow,
                 uuid: target,
                 damage: 4.0,
                 effects: Vec::new(),
@@ -2546,6 +2826,7 @@ mod tests {
         assert_eq!(
             hits,
             [PlayerHit {
+                kind: Kind::Arrow,
                 uuid: shooter,
                 damage: 4.0,
                 effects: Vec::new(),
@@ -2608,6 +2889,7 @@ mod tests {
         assert_eq!(
             hits,
             [PlayerHit {
+                kind: Kind::Arrow,
                 uuid: player,
                 damage: 2.0,
                 effects: vec![poison],

@@ -715,7 +715,7 @@ fn give(player: &mut Player, item: &str) {
 }
 
 /// A copy of `state` as the block `to`, keeping the properties both blocks have.
-fn as_block(state: u16, to: &str) -> Option<u16> {
+pub(super) fn as_block(state: u16, to: &str) -> Option<u16> {
     let (_, props) = blocks::state(state)?;
     blocks::state_id(to, props)
 }
@@ -821,7 +821,7 @@ fn other_half(pos: [i32; 3], state: u16) -> Option<[i32; 3]> {
 }
 
 /// The block one oxidation stage below `short_name` (`weathered_cut_copper` -> `exposed_cut_copper`).
-fn scraped(short_name: &str) -> Option<String> {
+pub(super) fn scraped(short_name: &str) -> Option<String> {
     let (stage, rest) = ["oxidized_", "weathered_", "exposed_"]
         .into_iter()
         .find_map(|p| short_name.strip_prefix(p).map(|rest| (p, rest)))?;

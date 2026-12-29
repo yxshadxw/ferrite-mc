@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use ferrite_entity::effect::Effect;
+use ferrite_entity::{effect::Effect, game_event::Event};
 use ferrite_protocol::VarInt;
 use ferrite_protocol::packets::play::{
     AttributeModifier, AttributeSnapshot, DamageEvent, HurtAnimation, MetaEntry, MetaValue,
@@ -156,6 +156,17 @@ pub struct Look {
     meta: Meta,
     pub(super) attributes: BTreeMap<String, Stored>,
     attribute_key: Option<AttributeKey>,
+    /// How often the attributes were worked out anew.
+    pub(in super::super) attribute_changes: u64,
+    /// What `/data` was last told of the parts that seldom change.
+    pub(in super::super) kept: super::super::player_nbt::Kept,
+    /// Ticks for which nothing hurts the player, because the client has not said yet that it
+    /// shows the world (`ServerGamePacketListenerImpl.clientLoadedTimeoutTimer`).
+    pub(in super::super) loading: u8,
+    /// Ticks for which the shield has been up.
+    pub(in super::super) raised: u8,
+    /// The world's difficulty, once a region has ticked the player.
+    pub(in super::super) difficulty: Option<i32>,
     /// `/attribute` values of this player, as of the revision in the attribute key.
     commanded: BTreeMap<String, Stored>,
     commanded_rev: Option<u64>,
@@ -176,15 +187,18 @@ pub struct Look {
     pub(in super::super) clicked: Option<super::super::block_use::Click>,
     /// The dragon's breath is within reach of a bottle.
     pub(in super::super) breath_near: bool,
+    /// What keeps blocks out around a player who is about to place one.
+    pub(super) obstacles: Vec<ferrite_math::AABB>,
     /// Arrows sticking in the body, and the ticks until one falls out.
     pub(super) arrows: i32,
     pub(super) arrow_ticks: i32,
+    pub(super) pace: super::events::Pace,
     /// Where the damage dealt next comes from; [`Player::hurt`] takes it.
     pub(super) hit: Option<Hit>,
     /// What hurt the player last, while there are plugins.
     pub(in super::super) blame: ferrite_entity::guard::Blame,
     /// `LivingEntity.deathTime`.
-    pub(super) death_ticks: u32,
+    pub(in super::super) death_ticks: u32,
     /// What plugins read of the player.
     pub(in super::super) shown: super::super::player_view::Shown,
     /// The hand of the last click on a block, and whether plugins let its item be used.
@@ -283,8 +297,11 @@ fn add(
         .insert(id, (amount, operation));
 }
 
+/// How long the server waits for a client to say that it shows the world.
+pub(in super::super) const LOADING_TICKS: u8 = 60;
+
 /// The base value a client starts a player's attribute with.
-fn default_base(path: &str) -> Option<f64> {
+pub(in super::super) fn default_base(path: &str) -> Option<f64> {
     if path == "movement_speed" {
         return Some(f64::from(0.1f32));
     }
@@ -551,6 +568,10 @@ impl Player {
             }
             slots.push((index as u8, new.clone()));
             let same_item = new.item == old.item && new.components == old.components;
+            if !first && !same_item && index >= 2 {
+                let worn = Equippable::of(new).is_some();
+                self.post(if worn { Event::Equip } else { Event::Unequip });
+            }
             if first || self.gamemode == 3 || new.is_empty() || same_item {
                 continue;
             }
@@ -656,6 +677,31 @@ impl Player {
         if on_soul { level } else { 0 }
     }
 
+    /// The attributes a save holds: those of equipment and movement come back by themselves.
+    pub(in super::super) fn saved_attributes(&self) -> BTreeMap<String, Stored> {
+        let mut map = self.look.commanded.clone();
+        for path in self.look.attributes.keys() {
+            map.entry(path.clone()).or_default();
+        }
+        self.add_effect_attributes(&mut map);
+        map
+    }
+
+    fn add_effect_attributes(&self, map: &mut BTreeMap<String, Stored>) {
+        for effect in self.effects.iter() {
+            let kind = effect.kind();
+            if let Some((attribute, amount, operation)) = effect_attribute(kind) {
+                add(
+                    map,
+                    attribute,
+                    format!("minecraft:effect.{}", kind.name()),
+                    amount * f64::from(effect.amplifier + 1),
+                    operation,
+                );
+            }
+        }
+    }
+
     fn work_out_attributes(&self, key: &AttributeKey) -> BTreeMap<String, Stored> {
         let mut map = self.look.commanded.clone();
         // The health bar follows the survival state, which also takes plugin changes.
@@ -711,18 +757,7 @@ impl Player {
                 }
             }
         }
-        for effect in self.effects.iter() {
-            let kind = effect.kind();
-            if let Some((attribute, amount, operation)) = effect_attribute(kind) {
-                add(
-                    &mut map,
-                    attribute,
-                    format!("minecraft:effect.{}", kind.name()),
-                    amount * f64::from(effect.amplifier + 1),
-                    operation,
-                );
-            }
-        }
+        self.add_effect_attributes(&mut map);
         if key.sprinting {
             add(
                 &mut map,
@@ -801,6 +836,7 @@ impl Player {
         }
         let now = self.work_out_attributes(&key);
         self.look.attribute_key = Some(key);
+        self.look.attribute_changes += 1;
         let unset = Stored::default();
         let old = std::mem::take(&mut self.look.attributes);
         let mut paths: Vec<&String> = old.keys().chain(now.keys()).collect();
