@@ -34,13 +34,33 @@ def server(args, folder, jar, commands, *, force=False):
     command = [args.java, "-XX:ActiveProcessorCount=2", "-Xmx1200m", "-jar", str(jar.resolve()), "nogui"]
     if force:
         command.append("--forceUpgrade")
+    return run_console(folder, command, "Done (", commands)
+
+
+def ferrite(args, folder, commands):
+    shutil.copyfile(args.eula, folder / "eula.txt")
+    # Use the generated registry reports from the current checkout. Never
+    # start the network setup path in a test that lacks the required data.
+    generated = Path("vanilla/26.3/generated")
+    if not generated.is_dir():
+        raise RuntimeError("missing vanilla/26.3/generated")
+    shutil.copytree(generated, folder / generated)
+    (folder / "ferrite.toml").write_text(
+        'bind-address = "127.0.0.1:0"\nonline-mode = false\nview-distance = 2\nstorage = "anvil"\n'
+    )
+    command = [str(args.ferrite.resolve()), "--threads", "2", "--anvil",
+               "--generator", "superflat", "--lang", "en"]
+    return run_console(folder, command, "listener started", commands)
+
+
+def run_console(folder, command, ready, commands):
     log = folder / "run.log"
     with log.open("w") as stream:
         process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=stream,
                                    stderr=subprocess.STDOUT, text=True)
         try:
             deadline = time.monotonic() + 300
-            while "Done (" not in log.read_text(errors="replace"):
+            while ready not in log.read_text(errors="replace"):
                 if process.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError(log.read_text(errors="replace")[-3000:])
                 time.sleep(0.5)
@@ -82,8 +102,14 @@ def compare(args, root, jar):
     report["source_sha256"] = before
     report["issues"] = [json.loads(line) for line in
                         (world / "ferrite-upgrade.jsonl").read_text().splitlines()[1:]]
-    log = server(args, converted, args.target, queries)
-    report["checks"] = {s: s in log for s in ("minecraft:apple", "Armor Stand", "Test has 5")}
+    other = root / "ferrite"
+    shutil.copytree(world, other / "world")
+    report["checks"] = {}
+    for engine, log in (("Ferrite", ferrite(args, other, queries)),
+                        ("Java", server(args, converted, args.target, queries))):
+        for marker in ("minecraft:apple", "count: 3", "Armor Stand has", "Test has 5"):
+            report["checks"][f"{engine} {marker}"] = marker in log
+        report["checks"][f"{engine} clean log"] = "ERROR" not in log
     return report
 
 
