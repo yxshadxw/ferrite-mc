@@ -22,6 +22,14 @@ const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
 fn configure_allocator() {
     // SAFETY: called first in `main`, before any other thread reads or writes mimalloc options.
     unsafe { libmimalloc_sys::mi_option_set_default(MI_OPTION_PURGE_DELAY, 0) }
+    // mimalloc asks Linux for 2 MiB pages, and Linux fills the parts that were given back when it
+    // makes such a page again. That kept a third more memory resident, and more every hour.
+    // `MIMALLOC_ALLOW_THP=1` allows the large pages again.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MIMALLOC_ALLOW_THP").is_none_or(|allow| allow == "0") {
+        // SAFETY: takes no pointers; it only sets a flag of this process.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2103,6 +2111,18 @@ mod tests {
         // SAFETY: reading an option; only `configure_allocator` writes this one.
         let delay = unsafe { libmimalloc_sys::mi_option_get(super::MI_OPTION_PURGE_DELAY) };
         assert_eq!(delay, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_pages_do_not_fill_freed_memory_again() {
+        if std::env::var_os("MIMALLOC_ALLOW_THP").is_some() {
+            return;
+        }
+        super::configure_allocator();
+        // SAFETY: only reads a flag of this process.
+        let off = unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) };
+        assert_eq!(off, 1);
     }
 
     use super::*;
