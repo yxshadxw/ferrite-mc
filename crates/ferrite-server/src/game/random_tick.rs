@@ -203,8 +203,11 @@ fn lava_tick(
     rng: &mut Rng,
     fire: &mut super::fire::FireTicks,
 ) {
-    let mut view = FireView(world);
-    if let Some(target) = super::fire::lava_ignites(&mut view, [pos.0, pos.1, pos.2], rng) {
+    let pos = [pos.0, pos.1, pos.2];
+    if !fire.reach.covers(pos) {
+        return;
+    }
+    for target in super::fire::lava_ignites(&mut FireView(world), pos, rng) {
         let delay = super::fire::tick_delay(rng);
         fire.schedule(target, delay);
     }

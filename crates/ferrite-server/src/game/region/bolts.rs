@@ -4,13 +4,17 @@ use super::{DamageKind, Region, TickBlocks, TickContext, lock_game_state, look};
 use crate::game::{
     blocks::{as_block, scraped, with_props},
     commands::Weather,
+    enchant_table::VanillaEnchantTable,
     recipe_unlock::{PlainEvent, push_plain},
 };
 use ferrite_entity::{
-    Flags,
+    EntityKey, EntityRecord, EquipmentSlot, Flags,
     lightning::{self, Flash},
-    mob,
+    mob::{self, MobKind},
+    spawn,
 };
+use ferrite_inventory::EnchantTable;
+use ferrite_item::ItemStack;
 use ferrite_math::Vec3;
 use ferrite_region::ChunkPos;
 use ferrite_world::HeightmapKind;
@@ -20,6 +24,15 @@ type Pos = [i32; 3];
 
 /// How far a rod draws lightning (`ServerLevel.findLightningRod`).
 const ROD_REACH: i32 = 128;
+
+/// `SkeletonHorse.TRAP_MAX_LIFE`
+const TRAP_TICKS: u32 = 18_000;
+
+fn make_visual(bolt: &mut EntityRecord) {
+    if let Some(bolt) = &mut bolt.data.bolt {
+        bolt.visual_only = true;
+    }
+}
 
 fn short_name(state: u16) -> Option<&'static str> {
     let (name, _) = ferrite_data::blocks::state(state)?;
@@ -94,9 +107,145 @@ impl Region {
             };
             if ferrite_entity::physics::BlockGetter::rain_at(&blocks, x, y, z) == Some(true) {
                 let at = Vec3::new(f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5);
-                self.entities.insert(lightning::new_lightning(at));
+                let mut bolt = lightning::new_lightning(at);
+                if self.rolls_trap(ctx, [x, y, z]) {
+                    let corner = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+                    let mut horse = mob::new_mob(MobKind::SkeletonHorse, corner, &mut self.rng);
+                    if let Some(state) = horse.data.mob.as_mut() {
+                        state.lifetime = 1;
+                    }
+                    self.entities.insert(horse);
+                    make_visual(&mut bolt);
+                }
+                self.entities.insert(bolt);
             }
         }
+    }
+
+    /// Local and special difficulty at `at` (`Level.getCurrentDifficultyAt`).
+    fn difficulty_near(&self, at: Vec3) -> (f64, f32) {
+        let (base, time, day) = self.summon_env.unwrap_or_default();
+        let chunk = ChunkPos(at.x.floor() as i32 >> 4, at.z.floor() as i32 >> 4);
+        let inhabited = self.inhabited.get(&chunk).copied().unwrap_or(0);
+        let moon = crate::game::variants::moon_brightness(day);
+        (
+            spawn::LocalDifficulty::new(base, time, inhabited, moon).value(),
+            spawn::special_multiplier(base, time, inhabited, moon as f32),
+        )
+    }
+
+    /// Whether the bolt about to fall at `at` brings a skeleton horse trap instead.
+    fn rolls_trap(&mut self, ctx: &TickContext, at: Pos) -> bool {
+        let spawns = (ctx.rules.lock().unwrap_or_else(|e| e.into_inner()))
+            .get_bool("spawn_mobs")
+            .unwrap_or(true);
+        let (difficulty, _) = self.difficulty_near(Vec3::new(at[0].into(), 0.0, at[2].into()));
+        spawns
+            && self.rng.next_f64() < difficulty * 0.01
+            && !Self::block_at(ctx, [at[0], at[1] - 1, at[2]]).is_some_and(is_rod)
+    }
+
+    /// `SkeletonHorse.aiStep` and `SkeletonTrapGoal`: a trap waits 15 minutes for a player
+    /// within 10 blocks, then turns into four horsemen.
+    pub(super) fn tick_skeleton_traps(&mut self) {
+        let traps: Vec<_> = (self.entities.keys().iter().copied())
+            .filter(|&key| {
+                mob::state(&self.entities, key).is_some_and(|state| {
+                    state.kind == MobKind::SkeletonHorse && state.lifetime > 0 && !state.is_dead()
+                })
+            })
+            .collect();
+        for key in traps {
+            let Some(at) = self.entities.pos(key) else {
+                continue;
+            };
+            let Some(state) = mob::state_mut(&mut self.entities, key) else {
+                continue;
+            };
+            if !state.persistent {
+                state.lifetime += 1;
+                if state.lifetime > TRAP_TICKS + 1 {
+                    if let Some(flags) = self.entities.flags_mut(key) {
+                        flags.set(Flags::REMOVED, true);
+                    }
+                    continue;
+                }
+            }
+            let near = self.players.values().any(|p| {
+                let to = Vec3::new(p.pos[0], p.pos[1], p.pos[2]) - at;
+                !p.survival.dead && p.gamemode != 3 && to.length() < 10.0
+            });
+            if near {
+                self.spring_trap(key, at);
+            }
+        }
+    }
+
+    fn spring_trap(&mut self, key: EntityKey, at: Vec3) {
+        let (_, special) = self.difficulty_near(at);
+        let mut bolt = lightning::new_lightning(at);
+        make_visual(&mut bolt);
+        self.entities.insert(bolt);
+        if let Some(state) = mob::state_mut(&mut self.entities, key) {
+            state.lifetime = 0;
+            state.age = 0;
+            // Tame, but nobody's.
+            state.owner = Some(Uuid::nil());
+        }
+        if let Some(data) = self.entities.data_mut(key) {
+            mob::sync_state_metadata(data);
+            let horse = data.uuid;
+            self.seat_horseman(horse, at, special);
+        }
+        if let Some(state) = mob::state_mut(&mut self.entities, key) {
+            state.has_rider = true;
+        }
+        for _ in 0..3 {
+            let mut horse = mob::new_mob(MobKind::SkeletonHorse, at, &mut self.rng);
+            if let Some(state) = horse.data.mob.as_mut() {
+                state.persistent = true;
+                state.age = 0;
+                state.owner = Some(Uuid::nil());
+                state.has_rider = true;
+            }
+            mob::sync_state_metadata(&mut horse.data);
+            horse.vel.x += self.rng.triangle(0.0, 1.1485);
+            horse.vel.z += self.rng.triangle(0.0, 1.1485);
+            let uuid = horse.data.uuid;
+            self.entities.insert(horse);
+            self.seat_horseman(uuid, at, special);
+        }
+    }
+
+    /// `SkeletonTrapGoal.createSkeleton`: an enchanted bow and helmet, on `horse`.
+    fn seat_horseman(&mut self, horse: Uuid, at: Vec3, special: f32) {
+        let mut skeleton = mob::new_mob(MobKind::Skeleton, at, &mut self.rng);
+        if let Some(state) = skeleton.data.mob.as_mut() {
+            state.persistent = true;
+        }
+        for (slot, item) in [
+            (EquipmentSlot::MainHand, "minecraft:bow"),
+            (EquipmentSlot::Head, "minecraft:iron_helmet"),
+        ] {
+            let worn = skeleton.data.equipment.get(slot).cloned();
+            let Some(mut stack) = worn.or_else(|| ItemStack::from_name(item)) else {
+                continue;
+            };
+            // `mob_spawn_equipment`: 5 to 5 + 17 times the special multiplier.
+            let cost = 5 + self.rng.next_int((special * 17.0) as i32 + 1);
+            let seed = self.rng.next_u64() as i32;
+            let mut enchantments = ferrite_item::Enchantments::default();
+            for (name, level) in VanillaEnchantTable.enchantments(&stack, 0, cost, seed) {
+                enchantments.set(&name, level);
+            }
+            let component = ferrite_item::Component::Enchantments(enchantments);
+            let id = ferrite_item::component_ids::ENCHANTMENTS;
+            stack.components.insert(id, component);
+            mob::set_equipment_stack_on_data(&mut skeleton.data, slot, Some(stack));
+        }
+        let rider = skeleton.data.uuid;
+        self.entities.insert(skeleton);
+        let _ = crate::game::ride::mount_in(rider, horse, false, Some("minecraft:skeleton_horse"));
     }
 
     /// `ServerLevel.findLightningTargetAround`: the nearest rod that tops its column, else
@@ -171,7 +320,8 @@ impl Region {
         for flash in flashes {
             let cell = [flash.pos.x, flash.pos.y, flash.pos.z].map(|axis| axis.floor() as i32);
             if flash.lands || flash.relights {
-                let around = if flash.lands && difficulty >= 2 { 4 } else { 0 };
+                let fires = flash.lands && difficulty >= 2 && !flash.visual_only;
+                let around = if fires { 4 } else { 0 };
                 if around > 0 || flash.relights {
                     self.spread_bolt_fire(ctx, &flash, cell, around);
                 }

@@ -841,20 +841,25 @@ async fn plugins_decide_about_what_blocks_do_by_themselves() {
     );
     // Fire that spreads but burns nothing.
     sets!(
-        "10 101 10 oak_log",
-        "11 102 10 oak_log",
-        "9 102 10 oak_log",
-        "10 104 10 oak_log"
+        "10 101 10 white_wool",
+        "11 102 10 white_wool",
+        "9 102 10 white_wool",
+        "10 104 10 white_wool"
     );
+    // Whether it spreads is up to chance, so give it many tries.
+    says!("tick rate 200", "200");
     let from = console.mark();
     let lights = "BlockIgniteEvent FLINT_AND_STEEL Bot";
     heard(&console, &mut bot, use_on([10, 101, 10]), lights).await;
     says!("execute if block 10 102 10 fire", "Test passed");
-    for event in ["BlockIgniteEvent SPREAD -.", "BlockBurnEvent OAK_LOG FIRE."] {
+    for event in [
+        "BlockIgniteEvent SPREAD -.",
+        "BlockBurnEvent WHITE_WOOL FIRE.",
+    ] {
         bot.during(console.wait_from(from, &format!("heard {event}")))
             .await;
     }
-    says!("execute if block 10 101 10 oak_log", "Test passed");
+    says!("execute if block 10 101 10 white_wool", "Test passed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -970,9 +975,9 @@ async fn plugins_decide_about_what_entities_do() {
     );
     says!("kill @e[type=!player]", "Killed");
 
-    // Targets. The husk never gets to the player.
+    // Targets. The husk stands beside the player and leaves them alone.
     says!(
-        "summon husk 8.5 101 11.5",
+        "summon husk 8.5 101 9.5",
         "heard EntityTargetLivingEntityEvent HUSK PLAYER CLOSEST_PLAYER."
     );
     bot.during(tokio::time::sleep(Duration::from_secs(3))).await;

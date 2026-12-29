@@ -1326,8 +1326,16 @@ fn gen_block_props(path: &Path) -> String {
                 }
                 0
             });
+        if state.get("igniteOdds").is_none() {
+            panic!(
+                "{}: block states have no `igniteOdds` field; rerun \
+                 `cargo run -p ferrite-fetch -- --force`",
+                path.display()
+            );
+        }
         let entry = format!(
-            "BlockProps {{ step_sound: {}, place_sound: {}, sound_volume: {}, sound_pitch: {}, light_emission: {}, light_opacity: {}, map_color: {map_color}, can_occlude: {}, \
+            "BlockProps {{ step_sound: {}, place_sound: {}, sound_volume: {}, sound_pitch: {}, light_emission: {}, light_opacity: {}, map_color: {map_color}, \
+             ignited_by_lava: {}, ignite_odds: {}, burn_odds: {}, can_occlude: {}, \
              use_shape_for_light_occlusion: {}, propagates_skylight_down: {}, is_air: {}, \
              blocks_motion: {}, is_solid_render: {}, is_redstone_conductor: {}, \
              instrument: {}, fluid: {fluid}, \
@@ -1340,6 +1348,9 @@ fn gen_block_props(path: &Path) -> String {
             float(state, "soundPitch", id),
             integer(state, "lightEmission", id),
             integer(state, "lightOpacity", id),
+            boolean(state, "ignitedByLava", id),
+            integer(state, "igniteOdds", id),
+            integer(state, "burnOdds", id),
             boolean(state, "canOcclude", id),
             boolean(state, "useShapeForLightOcclusion", id),
             boolean(state, "propagatesSkylightDown", id),

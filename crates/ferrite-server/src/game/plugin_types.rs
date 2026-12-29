@@ -1563,7 +1563,7 @@ pub struct EntityTask {
 }
 
 /// What plugins can ask about blocks that is not part of their states: by the block's name its
-/// friction, whether it falls, how fast it burns away and catches fire, and its instrument.
+/// friction, whether it falls, how readily it burns, whether lava lights it, and its instrument.
 pub fn block_traits() -> serde_json::Value {
     use ferrite_data::{block_props, blocks};
     let mut all = serde_json::Map::new();
@@ -1575,14 +1575,14 @@ pub fn block_traits() -> serde_json::Value {
             continue;
         }
         let props = block_props::get(state);
-        let (burns, catches) = super::fire::flammable(state).unwrap_or_default();
+        let (burns, _) = super::fire::flammable(state).unwrap_or_default();
         all.insert(
             name.to_owned(),
             serde_json::json!([
                 props.friction,
                 super::gravity::is_gravity(state),
                 burns,
-                catches,
+                u8::from(props.ignited_by_lava),
                 props.instrument as usize,
             ]),
         );

@@ -35,6 +35,8 @@ pub struct Bolt {
     /// Who channeled it.
     pub cause: Option<Uuid>,
     pub blocks_set_on_fire: i32,
+    /// It only looks and sounds like one (`LightningBolt.visualOnly`).
+    pub visual_only: bool,
 }
 
 /// Constructs a new `minecraft:lightning_bolt` entity at `pos`.
@@ -46,6 +48,7 @@ pub fn new_lightning(pos: Vec3) -> EntityRecord {
         flashes: 1 + (id.as_u128() % 3) as i32,
         cause: None,
         blocks_set_on_fire: 0,
+        visual_only: false,
     });
     EntityRecord {
         pos,
@@ -184,6 +187,8 @@ pub struct Flash {
     pub relights: bool,
     /// It strikes what is near.
     pub strikes: bool,
+    /// It sets nothing on fire.
+    pub visual_only: bool,
     /// It is gone, having set this many blocks on fire.
     pub gone: Option<i32>,
 }
@@ -215,6 +220,7 @@ pub fn tick_lightning(store: &mut EntityStore, rng: &mut Rng) -> Vec<Flash> {
             lands: bolt.life == START_LIFE,
             relights: false,
             strikes: false,
+            visual_only: false,
             gone: None,
         };
         bolt.life -= 1;
@@ -224,10 +230,11 @@ pub fn tick_lightning(store: &mut EntityStore, rng: &mut Rng) -> Vec<Flash> {
             } else if bolt.life < -rng.next_int(10) {
                 bolt.flashes -= 1;
                 bolt.life = 1;
-                flash.relights = true;
+                flash.relights = !bolt.visual_only;
             }
         }
-        flash.strikes = bolt.life >= 0;
+        flash.strikes = bolt.life >= 0 && !bolt.visual_only;
+        flash.visual_only = bolt.visual_only;
         data.tick_count = data.tick_count.saturating_add(1);
         if flash.lands {
             game_event::post_from(Event::LightningStrike, store, key, None);
