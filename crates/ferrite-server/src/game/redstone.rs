@@ -1844,12 +1844,13 @@ impl Redstone {
     /// `Level.markAndNotifyBlock`: notify the changed block and its six neighbours.
     pub fn blocks_changed(&mut self, world: &mut impl RedstoneWorld, positions: &[[i32; 3]]) {
         for &pos in positions {
-            // A wire never saw what broke as it was set, unless that hears of it only later.
+            // A wire never saw what broke as it was set. Diodes and rails hear of it only later;
+            // another wire is gone at once.
             self.fleeting = self.set_by_command.contains_key(&pos)
                 && self
                     .known
                     .get(&pos)
-                    .is_some_and(|&state| !class::has(state, class::NEEDS_FLOOR));
+                    .is_some_and(|&state| is_wire(state) || !class::has(state, class::NEEDS_FLOOR));
             // What a command set may be gone again already.
             let before = (self.known.get(&pos).copied())
                 .or_else(|| self.set_by_command.get(&pos).copied().flatten())
