@@ -35219,13 +35219,8 @@ mod tests {
                 assert!(state.critical && state.by_speed);
                 let speed = region.entities.vel(key).unwrap().length();
                 assert!((3.0..3.3).contains(&speed), "{speed}");
-                let intangible = data.thrown_potion.as_ref().is_some_and(|stack| {
-                    stack
-                        .components
-                        .get(ferrite_item::component_ids::INTANGIBLE_PROJECTILE)
-                        .is_some()
-                });
-                (data.yaw, intangible)
+                // `AbstractArrow`: the marker of the ammunition turns into who may pick it up.
+                (data.yaw, state.pickup == arrow::Pickup::CreativeOnly)
             })
             .collect();
         assert_eq!(arrows.len(), 3);
