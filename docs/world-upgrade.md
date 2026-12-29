@@ -65,7 +65,8 @@ guarantee for hardware failures or concurrent filesystem changes.
 identifies the source version and fingerprint. Issue lines contain a source
 file, optional chunk coordinates, category, detail and count. Block counts are
 palette entries, item counts are stacks. Unreadable chunks are omitted and may
-regenerate if opened. Inspect every such location against the original.
+regenerate if opened. A last sector without padding, left by a killed server,
+is read normally. Inspect every such location against the original.
 Unknown ids are kept where possible, so unsupported states can still fail
 Ferrite's strict loader. Unrecognized files are copied as opaque data.
 External .mcc payloads are consumed through the parent region. Orphans
@@ -77,20 +78,21 @@ remain only in the source.
   plus independent Ferrite copies of Nether and End terrain, per-chunk
   entity sidecars, a scoreboard import and JSON player saves. These can
   diverge after either server saves. Test each server on a separate copy.
-* The Rust fixes cover common vanilla schemas. They do not implement every
-  Mojang rule. The lower bound is 1519 and the upper bound is 5023. Numeric
+* Items, entities, block entities, players, stats, advancements, scoreboards,
+  maps, raids and boss bars are converted by typed rules in
+  `ferrite-world/src/upgrade/records`. Each rule applies only below the
+  DataVersion that made it necessary. The rules are compared with the official
+  converter for single records. The lower bound is 1519 and the upper bound is 5023. Numeric
   bounds are not a promise of snapshot, experimental or modpack compatibility.
 * Legacy biome resampling, flat generator options, structure references,
-  unfinished terrain, below-zero generation, lighting, scheduled ticks,
-  active raids, POI changes, complex text and item components can differ.
+  unfinished terrain, below-zero generation and lighting can differ.
   Unknown numeric biomes use plains and are counted. The pre-1.16 generator
   fallback cannot reproduce arbitrary custom presets. Missing saved defaults
   may be created when the server opens the world.
 * The Ferrite JSON companion imports supported stacks, position, rotation,
   selected slot, game mode and basic vitals. The vanilla record retains
   additional fields. Effects, mounts, full teams and plugin-specific command
-  state are outside the companion mapping. Stats and advancement JSON are
-  relocated with their original contents.
+  state are outside the companion mapping.
 * Conflicts between old and new files targeting the same output, including
   mixed embedded and external entity regions, stop assembly. This protects
   both sources from a last-writer overwrite. No automatic conflict resolution
@@ -123,7 +125,10 @@ The standalone comparator counts matching NBT records and differences by
 field path across named .dat and .nbt files and populated Anvil slots.
 Compound order and compression do not matter. Different list lengths count
 once, compound list entries compare in order, and arrays count as one field.
-A wholly missing file is a single difference. The official server runs ticks,
+A wholly missing file is a single difference. The `semantic` part of the output
+compares blocks, biomes, entities, block entities and items by meaning.
+`examples/compare_records.rs` compares single records with the answers of
+`tools/world_upgrade/FixRecords.java`. The official server runs ticks,
 loads spawn chunks and may generate terrain and save data, so timestamps,
 world times, light caches, new defaults and added records remain visible.
 The comparator does not mask these differences or equate them with lost blocks.

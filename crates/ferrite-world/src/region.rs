@@ -218,9 +218,11 @@ impl RegionFile {
         }
         let sector = (location >> 8) as u64;
         let sectors = (location & 255) as usize;
+        // The vanilla server pads the last sector only when it closes the file. After a crash the
+        // last chunk is complete but the file ends inside its sector.
         if sector < 2
             || sectors == 0
-            || sector * SECTOR as u64 + sectors as u64 * SECTOR as u64 > inner.file_len
+            || sector + sectors as u64 > inner.file_len.div_ceil(SECTOR as u64)
         {
             return Err(RegionError::Invalid("invalid sector location"));
         }
