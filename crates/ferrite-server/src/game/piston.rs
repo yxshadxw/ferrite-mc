@@ -250,7 +250,7 @@ fn reaction(world: &impl PistonWorld, pos: [i32; 3], state: u16) -> Reaction {
         return Reaction::Air;
     }
     let piston = piston_props::get(state);
-    if world.has_block_entity(pos) || piston.has_block_entity || physical.hardness < 0.0 {
+    if physical.hardness < 0.0 {
         return Reaction::Block;
     }
     if matches!(name, "piston" | "sticky_piston") {
@@ -261,6 +261,12 @@ fn reaction(world: &impl PistonWorld, pos: [i32; 3], state: u16) -> Reaction {
         };
     }
     match piston.reaction {
+        // Skulls, shulker boxes and pots break; what else keeps data stays where it is.
+        piston_props::PushReaction::PushPull | piston_props::PushReaction::IgnoreEntity
+            if piston.has_block_entity || world.has_block_entity(pos) =>
+        {
+            Reaction::Block
+        }
         piston_props::PushReaction::PushPull | piston_props::PushReaction::IgnoreEntity => {
             Reaction::Move
         }
@@ -1578,6 +1584,22 @@ mod unsupported_settings_tests {
                 resolve(&grid, [0, 64, 0], Direction::East, true).is_none(),
                 "{name} behind a pushed block must stop the push"
             );
+        }
+    }
+
+    #[test]
+    fn skulls_and_pots_break_but_chests_stop_a_piston() {
+        for (name, moves) in [
+            ("skeleton_skull", true),
+            ("shulker_box", true),
+            ("decorated_pot", true),
+            ("chest", false),
+            ("beacon", false),
+        ] {
+            let mut grid = Grid::default();
+            grid.0.insert([1, 64, 0], state(name));
+            let push = resolve(&grid, [0, 64, 0], Direction::East, true);
+            assert_eq!(push.is_some(), moves, "{name}");
         }
     }
 
