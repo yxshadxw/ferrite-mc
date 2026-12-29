@@ -96,6 +96,7 @@ fn stack(c: &mut Compound) {
         }
         None => Compound::new(),
     };
+    contents::components(text(c, "id"), &mut old, &mut parts);
     for (a, b) in [
         ("Damage", "damage"),
         ("RepairCost", "repair_cost"),
@@ -209,6 +210,7 @@ fn equipment(c: &mut Compound) {
     }
 }
 fn current(c: &mut Compound) {
+    contents::living(c);
     if c.contains_key("Pos") && c.contains_key("Motion") {
         if c.get("HurtByTimestamp") == Some(&Tag::Int(0)) {
             c.shift_remove("HurtByTimestamp");
@@ -269,6 +271,7 @@ type Fix = fn(&mut Compound);
 const STEPS: &[(i32, Fix)] = &[
     (2566, uuid),
     (3463, sign),
+    (3578, contents::effects),
     (3837, stack),
     (4325, equipment),
     (DATA_VERSION, current),
