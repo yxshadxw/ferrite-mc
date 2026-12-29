@@ -215,9 +215,24 @@ fn legacy(c: &mut Compound, overworld: bool, issues: &mut Issues) -> io::Result<
     }
     c.insert("sections".into(), Tag::List(List::Compound(sections)));
     if let Some(Tag::Compound(maps)) = c.get_mut("Heightmaps") {
-        for tag in maps.values_mut() {
+        for (key, tag) in maps {
+            // LIGHT_BLOCKING was retired before the world height change.
+            // Java repacks it but only rebases the six active map types.
+            let active = matches!(
+                key.as_str(),
+                "WORLD_SURFACE"
+                    | "WORLD_SURFACE_WG"
+                    | "OCEAN_FLOOR"
+                    | "OCEAN_FLOOR_WG"
+                    | "MOTION_BLOCKING"
+                    | "MOTION_BLOCKING_NO_LEAVES"
+            );
+            if !active && key != "LIGHT_BLOCKING" {
+                issues.add("unknown heightmap retained", key);
+                continue;
+            }
             if let Tag::LongArray(words) = tag {
-                *words = padded(words, 9, 256, if overworld { 64 } else { 0 })?;
+                *words = padded(words, 9, 256, if overworld && active { 64 } else { 0 })?;
             }
         }
     }
@@ -391,6 +406,33 @@ mod tests {
             };
             assert_eq!(bits[0] as u64, 0x0001000100010001_u64 << x);
         }
+    }
+    #[test]
+    fn only_active_heightmaps_shift_with_min_y() {
+        let mut level = Compound::new();
+        level.insert("Sections".into(), Tag::List(List::End));
+        let mut maps = Compound::new();
+        for key in ["WORLD_SURFACE", "LIGHT_BLOCKING"] {
+            let mut words = vec![0; 36];
+            words[0] = 4;
+            maps.insert(key.into(), Tag::LongArray(words));
+        }
+        maps.insert("mod:custom".into(), Tag::LongArray(vec![1]));
+        level.insert("Heightmaps".into(), maps.into());
+        let mut c = Compound::new();
+        c.insert("Level".into(), level.into());
+        legacy(&mut c, true, &mut Issues::default()).unwrap();
+        let Tag::Compound(maps) = &c["Heightmaps"] else {
+            panic!()
+        };
+        for (key, height) in [("WORLD_SURFACE", 68), ("LIGHT_BLOCKING", 4)] {
+            let Tag::LongArray(words) = &maps[key] else {
+                panic!()
+            };
+            assert_eq!(words.len(), 37);
+            assert_eq!(words[0], height);
+        }
+        assert_eq!(maps["mod:custom"], Tag::LongArray(vec![1]));
     }
     #[test]
     fn legacy_height_and_biomes() {

@@ -216,6 +216,12 @@ fn current(c: &mut Compound) {
         c.entry("current_impulse_context_reset_grace_time".into())
             .or_insert(Tag::Int(0));
         if text(c, "id") == "minecraft:armor_stand" {
+            c.shift_remove("Dimension");
+            c.entry("Brain".into()).or_insert_with(|| {
+                let mut brain = Compound::new();
+                brain.insert("memories".into(), Compound::new().into());
+                brain.into()
+            });
             let attr: Compound = [
                 ("id".into(), Tag::from("minecraft:movement_speed")),
                 ("base".into(), Tag::Double(0.7)),
@@ -233,6 +239,9 @@ fn current(c: &mut Compound) {
         }
     }
     if c.contains_key("Items") && c.contains_key("x") && c.contains_key("id") {
+        if matches!(c.get("Lock"),Some(Tag::String(v)) if v.is_empty()) {
+            c.shift_remove("Lock");
+        }
         c.entry("components".into())
             .or_insert_with(|| Compound::new().into());
     }
@@ -348,6 +357,19 @@ mod tests {
     fn opaque_mod_compound() {
         let c = fix(r#"{id:"mod:sign",Text1:"raw",UUIDMost:1L,UUIDLeast:2L}"#);
         assert!(c.contains_key("Text1") && c.contains_key("UUIDLeast"));
+    }
+    #[test]
+    fn only_empty_container_locks_are_removed() {
+        let Tag::Compound(mut c) =
+            ferrite_nbt::snbt::parse(r#"{id:"minecraft:chest",Items:[],x:0,Lock:""}"#).unwrap()
+        else {
+            panic!()
+        };
+        current(&mut c);
+        assert!(!c.contains_key("Lock"));
+        c.insert("Lock".into(), "key".into());
+        current(&mut c);
+        assert_eq!(c["Lock"], Tag::from("key"));
     }
     #[test]
     fn armor_stand_defaults_do_not_replace_explicit_attributes() {
