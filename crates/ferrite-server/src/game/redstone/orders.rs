@@ -204,3 +204,26 @@ fn an_observer_sees_a_shape_that_changed_beside_it() {
     tick(&mut redstone, &mut grid, 2);
     assert!(property_bool(grid.state(at), "powered"));
 }
+
+#[test]
+fn a_wire_never_sees_another_one_that_could_not_stay() {
+    let mut grid = Grid::new();
+    let mut redstone = Redstone::default();
+    let at = [0, 64, 0];
+    let dot = make(
+        "redstone_wire",
+        &[
+            ("north", "none"),
+            ("south", "none"),
+            ("east", "none"),
+            ("west", "none"),
+        ],
+    );
+    grid.add(at, dot);
+    let beside = [1, 64, 0];
+    grid.add(beside, AIR);
+    redstone.set_by_command(beside, Some(AIR));
+    redstone.was_there(beside, make("redstone_wire", &[]));
+    redstone.settle(&mut grid, &[beside]);
+    assert_eq!(grid.state(at), dot);
+}
