@@ -711,6 +711,16 @@ pub(super) fn worn_stack(
     Some(stack)
 }
 
+/// `ItemStack.nextDamageWillBreak`.
+fn next_damage_will_break(stack: &ferrite_item::ItemStack) -> bool {
+    ferrite_item::item_defaults(stack.item)
+        .and_then(|defaults| defaults.max_damage)
+        .is_some_and(|max| stack.damage() >= max - 1)
+        && stack
+            .effective_component(ferrite_item::component_ids::UNBREAKABLE)
+            .is_none()
+}
+
 /// A written book with plain-text pages, as the client reads it from a hand.
 pub(super) fn written_book(
     title: &str,
@@ -2129,8 +2139,6 @@ pub struct Region {
     late_sounds: Vec<LateSound>,
     /// Client-side moving-piston blocks that have not reached the two-tick completion yet.
     pub moving_pistons: super::piston::Animations,
-    /// The stack of every trident in flight, by entity uuid, so it can drop as it was thrown.
-    pub thrown_tridents: HashMap<Uuid, (Uuid, ferrite_item::ItemStack)>,
     /// The game time each armor stand was last hit; a second hit soon after breaks it.
     stand_hits: HashMap<Uuid, i64>,
     /// Cushions someone sat down on, watched until they get up.
@@ -2408,7 +2416,6 @@ impl RegionData for Region {
             songs,
             late_sounds: Vec::new(),
             moving_pistons,
-            thrown_tridents: HashMap::new(),
             stand_hits: HashMap::new(),
             sat_on: Vec::new(),
             stunned: Vec::new(),
@@ -5212,7 +5219,12 @@ impl Player {
         let Some(max) = ferrite_item::item_defaults(stack.item).and_then(|d| d.max_damage) else {
             return;
         };
-        if stack.is_empty() || max <= 0 {
+        if stack.is_empty()
+            || max <= 0
+            || stack
+                .effective_component(ferrite_item::component_ids::UNBREAKABLE)
+                .is_some()
+        {
             return;
         }
         let unbreaking = combat::enchantment_level(&stack, "minecraft:unbreaking").max(0);
@@ -6500,6 +6512,9 @@ impl Player {
                 return;
             }
             Some("minecraft:trident") => {
+                if next_damage_will_break(&stack) {
+                    return;
+                }
                 self.using_bow = true;
                 self.trident_draw = true;
                 self.bow_charge = 0;
@@ -18178,7 +18193,6 @@ impl Region {
         }
     }
 
-    /// [`play_sound_near`] with an explicit `SoundSource` id.
     /// [`Self::play_sound_near_with_source`], also while the players are being ticked.
     fn play_sound_late(
         &mut self,
@@ -20820,15 +20834,14 @@ impl Region {
     }
 
     /// `TridentItem.releaseUsing`: the held trident leaves the hand and flies where the player
-    /// looks. shortcut: loyalty returns it the moment it lands (no flight back); riptide launches the
-    /// player and starts the spin pose; channeling calls lightning on a mob during thunder. Without loyalty it drops as an item where it ends.
+    /// looks. Riptide launches the player and starts the spin pose instead.
     fn throw_trident(&mut self, uuid: Uuid, yaw: f32, pitch: f32, raining: bool) {
         let Some(p) = self.players.get_mut(&uuid) else {
             return;
         };
         let slot = p.hand_slot(0);
         let stack = p.inventory.get(slot).clone();
-        if stack.name() != Some("minecraft:trident") {
+        if stack.name() != Some("minecraft:trident") || next_damage_will_break(&stack) {
             return;
         }
         let riptide = match stack
@@ -20896,6 +20909,9 @@ impl Region {
             }
             return;
         }
+        // `ItemStack.hurtWithoutBreaking`: the throw wears it by one.
+        p.wear_slot_by(slot, 1, false);
+        let thrown = p.inventory.get(slot).copy_with_count(1);
         if !matches!(p.gamemode, 1 | 3) {
             p.inventory.remove(slot, 1);
             send(
@@ -20906,6 +20922,7 @@ impl Region {
                 },
             );
         }
+        let creative = p.gamemode == 1;
         let feet = ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]);
         let eye = combat::eye_position(feet);
         let direction = combat::look_vector(yaw, pitch);
@@ -20921,67 +20938,82 @@ impl Region {
         );
         let mut record = arrow::new_trident(start, vel, Some(uuid));
         if let Some(state) = &mut record.data.arrow {
-            state.channeling = matches!(
-                stack.components.get(ferrite_item::component_ids::ENCHANTMENTS),
-                Some(ferrite_item::Component::Enchantments(e))
-                    if e.level("minecraft:channeling").is_some_and(|l| l > 0)
-            );
+            state.pickup = if creative {
+                arrow::Pickup::CreativeOnly
+            } else {
+                arrow::Pickup::Allowed
+            };
         }
-        self.thrown_tridents
-            .insert(record.data.uuid, (uuid, stack.copy_with_count(1)));
+        arrow::set_trident_item(&mut record, &thrown);
+        self.play_sound_late(start, "minecraft:item.trident.throw", 1.0, 1.0, 7);
         self.entities.insert(record);
     }
 
-    /// Drops the item of every trident that ended its flight this tick.
-    fn land_tridents(&mut self) {
-        let ended: Vec<_> = self
-            .entities
-            .keys()
-            .iter()
-            .copied()
-            .filter(|&key| {
-                self.entities
-                    .data(key)
-                    .is_some_and(|d| arrow::kind_of(d) == Some(arrow::Kind::Trident))
-                    && self
-                        .entities
-                        .flags(key)
-                        .is_some_and(|f| f.has(ferrite_entity::Flags::REMOVED))
-            })
-            .collect();
-        for key in ended {
-            let (Some(uuid), Some(pos)) = (
-                self.entities.data(key).map(|d| d.uuid),
-                self.entities.pos(key),
-            ) else {
+    /// `ThrownTrident.tick`: a loyal trident that has hit something flies back to its owner.
+    fn return_tridents(&mut self) {
+        let mut lost = Vec::new();
+        for key in self.entities.keys().to_vec() {
+            let Some(data) = self.entities.data(key) else {
                 continue;
             };
-            if let Some((owner, stack)) = self.thrown_tridents.remove(&uuid) {
-                let loyal = matches!(
-                    stack.components.get(ferrite_item::component_ids::ENCHANTMENTS),
-                    Some(ferrite_item::Component::Enchantments(e)) if e.level("minecraft:loyalty").is_some_and(|l| l > 0)
-                );
-                if loyal && let Some(p) = self.players.get_mut(&owner) {
-                    let leftover = p.inventory.place_back(stack);
-                    p.sync_containers();
-                    let Some(stack) = leftover else {
-                        continue;
-                    };
-                    self.entities.insert(item::new_item_stack(
-                        pos,
-                        ferrite_math::Vec3::ZERO,
-                        &stack,
-                        &mut self.rng,
-                    ));
-                    continue;
-                }
-                let mut record =
-                    item::new_item_stack(pos, ferrite_math::Vec3::ZERO, &stack, &mut self.rng);
-                if let Some(state) = &mut record.data.item {
-                    state.pickup_delay = 10;
-                }
-                self.entities.insert(record);
+            let Some(state) = data.arrow.filter(|state| {
+                state.trident.loyalty > 0 && (state.trident.dealt_damage || state.trident.returning)
+            }) else {
+                continue;
+            };
+            if (self.entities.flags(key)).is_some_and(|f| f.has(ferrite_entity::Flags::REMOVED)) {
+                continue;
             }
+            // An owner who is elsewhere is waited for.
+            let Some(owner) = state.owner.and_then(|owner| self.players.get(&owner)) else {
+                continue;
+            };
+            let Some(at) = self.entities.pos(key) else {
+                continue;
+            };
+            if owner.survival.dead || owner.gamemode == 3 {
+                if state.pickup == arrow::Pickup::Allowed
+                    && let Some(stack) = arrow::pickup_stack(data)
+                {
+                    lost.push((at, stack));
+                }
+                if let Some(flags) = self.entities.flags_mut(key) {
+                    flags.set(ferrite_entity::Flags::REMOVED, true);
+                }
+                continue;
+            }
+            let eye = combat::eye_position(ferrite_math::Vec3::new(
+                owner.pos[0],
+                owner.pos[1],
+                owner.pos[2],
+            ));
+            let way = eye - at;
+            let loyalty = f64::from(state.trident.loyalty);
+            self.entities.set_pos(
+                key,
+                ferrite_math::Vec3::new(at.x, at.y + way.y * 0.015 * loyalty, at.z),
+            );
+            let vel = self.entities.vel(key).unwrap_or_default();
+            self.entities
+                .set_vel(key, vel * 0.95 + way.normalize() * (0.05 * loyalty));
+            if !state.trident.returning {
+                self.play_sound_near_with_source(at, "minecraft:item.trident.return", 10.0, 1.0, 6);
+            }
+            if let Some(flags) = self.entities.flags_mut(key) {
+                flags.set(ferrite_entity::Flags::NO_PHYSICS, true);
+            }
+            if let Some(state) = (self.entities.data_mut(key)).and_then(|data| data.arrow.as_mut())
+            {
+                state.trident.returning = true;
+            }
+        }
+        for (at, stack) in lost {
+            let mut record =
+                item::new_item_stack(at, ferrite_math::Vec3::ZERO, &stack, &mut self.rng);
+            if let Some(state) = &mut record.data.item {
+                state.pickup_delay = 10;
+            }
+            self.entities.insert(record);
         }
     }
 
@@ -21480,6 +21512,7 @@ impl Region {
             .get_bool("projectiles_can_break_blocks")
             .unwrap_or(true);
         let mut blocked_arrow_pos: Option<ferrite_math::Vec3> = None;
+        self.return_tridents();
         let (arrow_hits, block_hits) = arrow::tick_arrows_with_parts_blocks_and_anger(
             &mut self.entities,
             &blocks,
@@ -21488,12 +21521,13 @@ impl Region {
             self.universal_anger,
         );
         for hit in arrow_hits {
-            let message = self.projectile_death_message(
-                hit.uuid,
-                "minecraft:arrow",
-                "minecraft:arrow",
-                hit.owner,
-            );
+            let (damage_type, projectile) = match hit.kind {
+                arrow::Kind::Trident => ("minecraft:trident", "minecraft:trident"),
+                arrow::Kind::SpectralArrow => ("minecraft:arrow", "minecraft:spectral_arrow"),
+                _ => ("minecraft:arrow", "minecraft:arrow"),
+            };
+            let message =
+                self.projectile_death_message(hit.uuid, damage_type, projectile, hit.owner);
             let owner = hit.owner.and_then(|owner| self.entity_id_of(owner));
             if let Some(p) = self.players.get_mut(&hit.uuid) {
                 if p.blocking && p.shield_disabled == 0 {
@@ -21516,7 +21550,9 @@ impl Region {
                         ..Default::default()
                     });
                     if p.hurt_with_message(DamageKind::Arrow, hit.damage, message) {
-                        p.look.arrows += 1;
+                        if hit.kind != arrow::Kind::Trident {
+                            p.look.arrows += 1;
+                        }
                         if hit.flame {
                             p.survival.fire_ticks = p.survival.fire_ticks.max(100);
                         }
@@ -22022,12 +22058,15 @@ impl Region {
                 ) else {
                     return false;
                 };
-                let record = arrow::new_trident(
+                let mut record = arrow::new_trident(
                     pos,
                     Vec3::new(velocity[0], velocity[1], velocity[2]),
                     Some(owner),
                 );
-                self.thrown_tridents.insert(uuid, (owner, stack));
+                if let Some(state) = &mut record.data.arrow {
+                    state.pickup = arrow::Pickup::Allowed;
+                }
+                arrow::set_trident_item(&mut record, &stack);
                 record
             }
             "minecraft:spectral_arrow" => ferrite_entity::arrow::new_spectral_arrow(
@@ -22041,7 +22080,7 @@ impl Region {
                 pos,
                 Vec3::new(velocity[0], velocity[1], velocity[2]),
                 2.0,
-                None,
+                owner,
                 &mut self.rng,
             ),
             other => {
@@ -22052,6 +22091,12 @@ impl Region {
             }
         };
         let mut record = record;
+        // `AbstractArrow.setOwner`: a player's arrow can be picked up.
+        if owner.is_some_and(|owner| self.players.contains_key(&owner))
+            && let Some(state) = &mut record.data.arrow
+        {
+            state.pickup = arrow::Pickup::Allowed;
+        }
         record.data.uuid = uuid;
         self.entities.insert(record);
         true
@@ -28509,9 +28554,6 @@ impl Region {
                 }
                 if has_villager {
                     self.sync_trades();
-                }
-                if has_arrow {
-                    self.land_tridents();
                 }
                 self.tick_potion_clouds();
                 if has_mob_effects {
@@ -35222,9 +35264,63 @@ mod tests {
         assert_eq!(state.damage, arrow::TRIDENT_DAMAGE);
         let vel = region.entities.vel(key).unwrap();
         assert_eq!((vel.x, vel.y, vel.z), (0.0, 0.5, 2.5));
-        let (kept_owner, stack) = region.thrown_tridents.get(&uuid).expect("tracked");
-        assert_eq!(*kept_owner, owner);
+        assert_eq!(state.pickup, arrow::Pickup::Allowed);
+        let stack = arrow::pickup_stack(data).expect("item");
         assert_eq!(stack.name(), Some("minecraft:trident"));
+    }
+
+    #[test]
+    fn a_loyal_trident_flies_back_and_is_dropped_for_a_dead_owner() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        region.hold_chunk(ChunkPos(0, 0));
+        let owner = Uuid::from_u128(0x7122);
+        let mut player = test_player(owner, 3300, [2.5, 70.0, 2.5], 0, &ctx);
+        let slot = player.hand_slot(0);
+        let mut trident = ferrite_item::ItemStack::from_name("minecraft:trident").unwrap();
+        let mut levels = ferrite_item::Enchantments::new();
+        levels.set("minecraft:loyalty", 3);
+        trident.components.insert(
+            ferrite_item::component_ids::ENCHANTMENTS,
+            ferrite_item::Component::Enchantments(levels),
+        );
+        player.inventory.set(slot, trident);
+        region.players.insert(owner, player);
+        region.throw_trident(owner, 0.0, 0.0, false);
+        assert!(region.players[&owner].inventory.get(slot).is_empty());
+        let key = *region.entities.keys().first().unwrap();
+        let state = |region: &Region| region.entities.data(key).unwrap().arrow.unwrap();
+        assert_eq!(state(&region).pickup, arrow::Pickup::Allowed);
+        assert_eq!(state(&region).trident.loyalty, 3);
+        // In flight it goes its own way; once it has hit something it turns round.
+        region.return_tridents();
+        assert!(!state(&region).trident.returning);
+        region
+            .entities
+            .set_pos(key, ferrite_math::Vec3::new(2.5, 70.0, 12.5));
+        region.entities.set_vel(key, ferrite_math::Vec3::ZERO);
+        let data = region.entities.data_mut(key).unwrap();
+        data.arrow.as_mut().unwrap().trident.dealt_damage = true;
+        region.return_tridents();
+        assert!(state(&region).trident.returning);
+        assert!(region.entities.vel(key).unwrap().z < -0.1);
+        region
+            .entities
+            .set_pos(key, ferrite_math::Vec3::new(2.5, 70.5, 2.5));
+        region.pick_up_items(&ctx);
+        let back = region.players[&owner].inventory.get(slot).clone();
+        assert_eq!(back.name(), Some("minecraft:trident"));
+        assert_eq!(back.damage(), 1, "worn by the throw");
+
+        // Nobody can take it back: it falls to the ground.
+        region.throw_trident(owner, 0.0, 0.0, false);
+        let key = *region.entities.keys().last().unwrap();
+        let data = region.entities.data_mut(key).unwrap();
+        data.arrow.as_mut().unwrap().trident.dealt_damage = true;
+        region.players.get_mut(&owner).unwrap().survival.dead = true;
+        region.return_tridents();
+        assert!((region.entities.flags(key)).is_some_and(|f| f.has(Flags::REMOVED)));
+        assert_eq!(dropped_items(&region), vec!["minecraft:trident"]);
     }
 
     #[test]

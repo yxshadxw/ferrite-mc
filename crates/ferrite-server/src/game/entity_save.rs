@@ -812,6 +812,12 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
         );
         if abstract_arrow {
             c.insert("pickup".into(), Tag::Byte(arrow.pickup.ordinal()));
+            if ferrite_entity::arrow::kind_of(data) == Some(ferrite_entity::arrow::Kind::Trident) {
+                c.insert(
+                    "DealtDamage".into(),
+                    Tag::Byte(i8::from(arrow.trident.dealt_damage)),
+                );
+            }
         }
         if let Some(item) = ferrite_entity::arrow::pickup_stack(data).and_then(|s| s.to_nbt().ok())
         {
@@ -1515,6 +1521,11 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                     )
                 ),
             pickup: ferrite_entity::arrow::Pickup::from_ordinal(int(c, "pickup").unwrap_or(0)),
+            in_ground: 0,
+            trident: ferrite_entity::arrow::TridentState {
+                dealt_damage: boolean(c, "DealtDamage"),
+                ..Default::default()
+            },
         });
         if let Some(Tag::Compound(item)) = c.get("item").or_else(|| c.get("Item")) {
             arrow_item = ferrite_item::ItemStack::from_nbt(item)
@@ -2089,7 +2100,13 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         data,
     };
     if let Some(item) = arrow_item {
-        ferrite_entity::arrow::set_pickup_item(&mut record, &item);
+        if ferrite_entity::arrow::kind_of(&record.data)
+            == Some(ferrite_entity::arrow::Kind::Trident)
+        {
+            ferrite_entity::arrow::set_trident_item(&mut record, &item);
+        } else {
+            ferrite_entity::arrow::set_pickup_item(&mut record, &item);
+        }
     }
     record.data.metadata.clear_dirty();
     Some(record)
