@@ -454,7 +454,7 @@ fn is_fence_like(state: u16) -> bool {
     path_entry(state) & FENCE_LIKE != 0
 }
 
-fn hazard_in(state: u16, tagged: &dyn Fn(&str, &str) -> bool) -> Hazard {
+fn hazard_in(state: u16, tagged: ferrite_data::tags::BlockTagged<'_>) -> Hazard {
     let Some((name, props)) = blocks::state(state) else {
         return Hazard::None;
     };
@@ -478,7 +478,7 @@ fn hazard_in(state: u16, tagged: &dyn Fn(&str, &str) -> bool) -> Hazard {
     }
 }
 
-fn is_fence_like_in(state: u16, tagged: &dyn Fn(&str, &str) -> bool) -> bool {
+fn is_fence_like_in(state: u16, tagged: ferrite_data::tags::BlockTagged<'_>) -> bool {
     let Some((name, props)) = blocks::state(state) else {
         return false;
     };

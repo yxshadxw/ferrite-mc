@@ -701,6 +701,9 @@ pub mod tags {
     /// One byte for each block state, worked out from block tags on first use.
     pub type BlockTable = std::sync::OnceLock<Box<[u8]>>;
 
+    /// Whether a block tag, the first name, contains a block, the second.
+    pub type BlockTagged<'a> = &'a dyn Fn(&str, &str) -> bool;
+
     impl Live {
         /// Puts the tag `name` of `registry` in, with full ids for members.
         pub fn insert(&mut self, registry: &str, name: &str, members: Members) {
@@ -763,7 +766,7 @@ pub mod tags {
     pub fn path_entry(
         built_in: &BlockTable,
         state: u16,
-        build: fn(&dyn Fn(&str, &str) -> bool) -> Box<[u8]>,
+        build: fn(BlockTagged<'_>) -> Box<[u8]>,
     ) -> u8 {
         let read = |table: &[u8]| table.get(usize::from(state)).copied().unwrap_or(0);
         if HAS_LIVE.load(std::sync::atomic::Ordering::Acquire)
