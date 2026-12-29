@@ -1,20 +1,16 @@
 package dev.ferrite.api.world;
 
+import dev.ferrite.api.block.FerriteBlockData;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Material;
+import org.bukkit.block.data.BlockData;
 
-/**
- * Standalone block storage for the facade tests and for the first vertical slice.
- *
- * <p>Key packing follows the vanilla chunk-section layout: 12 bits of Y, 26 bits of X and
- * 26 bits of Z. Only material identity is stored; block data/components are not part of
- * this slice.
- */
+/** Blocks without a server, for tests of the API. */
 public final class InMemoryBlockStore implements BlockStore {
 
-    private final Map<Long, Material> blocks = new ConcurrentHashMap<>();
+    private final Map<Long, Object> blocks = new ConcurrentHashMap<>();
     private final Material defaultBlock;
 
     public InMemoryBlockStore(Material defaultBlock) {
@@ -23,14 +19,19 @@ public final class InMemoryBlockStore implements BlockStore {
 
     @Override
     public Material getType(int x, int y, int z) {
-        return this.blocks.getOrDefault(key(x, y, z), this.defaultBlock);
+        Object block = this.blocks.getOrDefault(key(x, y, z), this.defaultBlock);
+        return block instanceof BlockData data ? data.getMaterial() : (Material) block;
+    }
+
+    @Override
+    public BlockData getData(int x, int y, int z) {
+        Object block = this.blocks.getOrDefault(key(x, y, z), this.defaultBlock);
+        return block instanceof BlockData data ? data.clone() : FerriteBlockData.of((Material) block);
     }
 
     @Override
     public void setType(int x, int y, int z, Material material) {
         Objects.requireNonNull(material, "material");
-        // Material#isBlock needs the Paper block registry, which the host/world layer owns;
-        // this store intentionally accepts any material for the facade slice.
         if (material == this.defaultBlock) {
             this.blocks.remove(key(x, y, z));
         } else {
@@ -38,11 +39,18 @@ public final class InMemoryBlockStore implements BlockStore {
         }
     }
 
-    public int storedCount() {
-        return this.blocks.size();
+    @Override
+    public void setData(int x, int y, int z, BlockData data, boolean updates) {
+        this.blocks.put(key(x, y, z), data.clone());
     }
 
-    private static long key(int x, int y, int z) {
+    @Override
+    public AutoCloseable show(int x, int y, int z, BlockData data) {
+        setData(x, y, z, data, false);
+        return () -> {};
+    }
+
+    static long key(int x, int y, int z) {
         return ((long) (x & 0x3FFFFFF) << 38) | ((long) (z & 0x3FFFFFF) << 12) | (y & 0xFFF);
     }
 }

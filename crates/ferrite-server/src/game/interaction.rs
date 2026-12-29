@@ -76,7 +76,10 @@ pub fn may_break(gamemode: i32, permission: u8, state: u32) -> bool {
         super::command_block::Mode::of_block(name).is_some()
             || matches!(
                 name,
-                "minecraft:structure_block" | "minecraft:jigsaw" | "minecraft:test_block"
+                "minecraft:structure_block"
+                    | "minecraft:jigsaw"
+                    | "minecraft:test_block"
+                    | "minecraft:test_instance_block"
             )
     });
     !game_master || permission >= 2

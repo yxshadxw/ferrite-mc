@@ -577,6 +577,17 @@ struct Aim {
 }
 
 impl Player {
+    /// Whether the player looks at a block within reach.
+    pub(super) fn faces_block(&self) -> bool {
+        self.aim(self.yaw, self.pitch, Fluids::None).is_some()
+    }
+
+    /// Whether an empty bucket takes something out of the block.
+    fn fills_bucket(&self, state: u16) -> bool {
+        ferrite_fluid::fluid_state(u32::from(state)).kind != FluidKind::Empty
+            || block_name(state) == Some("minecraft:powder_snow")
+    }
+
     fn aim(&self, yaw: f32, pitch: f32, fluids: Fluids) -> Option<Aim> {
         // The click on the block behind the same button press says exactly what was hit.
         if let Some(click) = self.look.clicked
@@ -741,6 +752,9 @@ impl Player {
                 );
             }
             false
+        } else if self.fills_bucket(state) && !self.may_use_bucket(true, aim.pos, aim.face, slot) {
+            self.sync_containers();
+            false
         } else {
             use_fluid_block(self, aim.pos, state, slot)
         };
@@ -799,7 +813,8 @@ impl Player {
         let Some(fluid) = fluid else {
             return false;
         };
-        if !self.block_place_allowed(at, face, fluid, old) {
+        if !self.may_use_bucket(false, at, face, slot) {
+            self.sync_containers();
             return false;
         }
         if water && self.dimension.shape() == super::Dimension::Nether {

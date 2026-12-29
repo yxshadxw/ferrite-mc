@@ -234,6 +234,11 @@ public final class FerriteArguments implements VanillaArgumentProvider {
 
     private static List<Entity> select(FerriteSelector selector, CommandSourceStack source, String none)
             throws CommandSyntaxException {
+        if (selector.searches()
+                && !source.getSender().isOp()
+                && !source.getSender().hasPermission("minecraft.command.selector")) {
+            throw new SimpleCommandExceptionType(new LiteralMessage("Selector not allowed")).create();
+        }
         Entity self = source.getExecutor() != null
                 ? source.getExecutor()
                 : source.getSender() instanceof Entity sender ? sender : null;

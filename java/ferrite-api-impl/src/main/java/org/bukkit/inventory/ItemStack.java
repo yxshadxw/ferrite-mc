@@ -1,5 +1,8 @@
 package org.bukkit.inventory;
 
+import net.kyori.adventure.text.serializer.gson.GsonDataComponentValue;
+import net.kyori.adventure.text.event.DataComponentValue;
+import dev.ferrite.api.item.FerriteItemTree;
 import dev.ferrite.api.item.FerriteCustomModelDataComponent;
 import dev.ferrite.api.item.FerriteDataComponents;
 import dev.ferrite.api.item.FerriteEquippableComponent;
@@ -118,6 +121,9 @@ public class ItemStack
     private static final String KEY_CAN_PLACE_ON = "minecraft:can_place_on";
 
     private Material type;
+    /** The form of {@link #serializeItemsAsBytes}. */
+    private static final byte ITEMS_VERSION = 1;
+
     private int amount;
     private FerriteItemMeta meta;
     private final Map<String, DataComponentType> knownComponentTypes = new LinkedHashMap<>();
@@ -1187,13 +1193,15 @@ public class ItemStack
     }
 
     public org.bukkit.material.MaterialData getData() {
-        // Legacy numeric material data has no 26.3 item representation.
-        throw unsupported("getData");
+        return this.type.getNewData((byte) 0);
     }
 
-    public void setData(org.bukkit.material.MaterialData p0) {
-        // Legacy numeric material data has no 26.3 item representation.
-        throw unsupported("setData");
+    public void setData(org.bukkit.material.MaterialData data) {
+        // It says nothing about an item that its type does not.
+        if (data != null && data.getItemType() != this.type) {
+            throw new IllegalArgumentException(
+                    "Provided data is not of type " + this.type + ", found " + data.getItemType());
+        }
     }
 
     public org.bukkit.inventory.ItemStack enchantWithLevels(int p0, boolean p1, java.util.Random p2) {
@@ -1209,10 +1217,20 @@ public class ItemStack
         throw unsupported("enchantWithLevels");
     }
 
-    public net.kyori.adventure.text.event.HoverEvent<net.kyori.adventure.text.event.HoverEvent.ShowItem> asHoverEvent(
-            java.util.function.UnaryOperator<net.kyori.adventure.text.event.HoverEvent.ShowItem> p0) {
-        // ShowItem data needs rendered data-component SNBT, which the facade does not produce.
-        throw unsupported("asHoverEvent");
+    public HoverEvent<HoverEvent.ShowItem> asHoverEvent(
+            java.util.function.UnaryOperator<HoverEvent.ShowItem> change) {
+        Map<net.kyori.adventure.key.Key, DataComponentValue> data = new LinkedHashMap<>();
+        FerriteItemTree.map(FerriteItemNbt.itemTree(this).get("components")).forEach((id, value) -> {
+            if (id.startsWith("!")) {
+                data.put(NamespacedKey.fromString(id.substring(1)), DataComponentValue.removed());
+            } else {
+                data.put(
+                        NamespacedKey.fromString(id),
+                        GsonDataComponentValue.gsonDataComponentValue(FerriteItemTree.toJson(value)));
+            }
+        });
+        return HoverEvent.showItem(change.apply(
+                HoverEvent.ShowItem.showItem(this.type.getKey(), Math.max(1, this.amount), data)));
     }
 
     public net.kyori.adventure.text.Component effectiveName() {
@@ -1235,22 +1253,83 @@ public class ItemStack
     }
 
     public byte[] serializeAsBytes() {
+        if (isEmpty()) {
+            throw new IllegalArgumentException("Empty itemstack cannot be serialised");
+        }
         return FerriteItemNbt.encodeItemBytes(this);
     }
 
+    public static ItemStack deserializeBytes(byte[] bytes) {
+        return FerriteItemNbt.decodeItemBytes(bytes, null, -1);
+    }
+
+    /** The items one after the other, each behind its length, as other servers write them. */
+    public static byte[] serializeItemsAsBytes(java.util.Collection<ItemStack> items) {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        try (java.io.DataOutputStream out = new java.io.DataOutputStream(bytes)) {
+            out.writeByte(ITEMS_VERSION);
+            out.writeInt(items.size());
+            for (ItemStack item : items) {
+                byte[] one = item == null || item.isEmpty() ? new byte[0] : item.serializeAsBytes();
+                out.writeInt(one.length);
+                out.write(one);
+            }
+        } catch (java.io.IOException impossible) {
+            throw new java.io.UncheckedIOException(impossible);
+        }
+        return bytes.toByteArray();
+    }
+
+    public static byte[] serializeItemsAsBytes(ItemStack[] items) {
+        return serializeItemsAsBytes(java.util.Arrays.asList(items));
+    }
+
+    public static ItemStack[] deserializeItemsFromBytes(byte[] bytes) {
+        try (java.io.DataInputStream in =
+                new java.io.DataInputStream(new java.io.ByteArrayInputStream(bytes))) {
+            byte version = in.readByte();
+            if (version != ITEMS_VERSION) {
+                throw new IllegalArgumentException("Unsupported version or bad data: " + version);
+            }
+            int count = in.readInt();
+            // Each item takes at least its length.
+            if (count < 0 || count > bytes.length / Integer.BYTES) {
+                throw new IllegalArgumentException("bad number of items: " + count);
+            }
+            ItemStack[] items = new ItemStack[count];
+            for (int index = 0; index < items.length; index++) {
+                int length = in.readInt();
+                if (length < 0 || length > in.available()) {
+                    throw new IllegalArgumentException("bad length of an item: " + length);
+                }
+                items[index] = length == 0 ? empty() : deserializeBytes(in.readNBytes(length));
+            }
+            return items;
+        } catch (java.io.IOException error) {
+            throw new IllegalArgumentException("Error while reading items", error);
+        }
+    }
+
     public java.lang.String getI18NDisplayName() {
-        // Locale translations are client resources; the facade only has en_us keys.
-        throw unsupported("getI18NDisplayName");
+        return net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText()
+                .serialize(Component.translatable(getTranslationKey()));
     }
 
     public int getMaxItemUseDuration() {
-        // Consume duration comes from the consumable component, which item meta does not model.
-        throw unsupported("getMaxItemUseDuration");
+        return getMaxItemUseDuration(null);
     }
 
-    public int getMaxItemUseDuration(org.bukkit.entity.LivingEntity p0) {
-        // Consume duration comes from the consumable component, which item meta does not model.
-        throw unsupported("getMaxItemUseDuration");
+    public int getMaxItemUseDuration(org.bukkit.entity.LivingEntity entity) {
+        var consumable = getData(io.papermc.paper.datacomponent.DataComponentTypes.CONSUMABLE);
+        if (consumable != null) {
+            return (int) (consumable.consumeSeconds() * 20);
+        }
+        return switch (this.type) {
+            case BOW, CROSSBOW, TRIDENT, SHIELD -> 72000;
+            case SPYGLASS -> 1200;
+            case BRUSH -> 200;
+            default -> 0;
+        };
     }
 
     public void addItemFlags(ItemFlag... itemFlags) {
@@ -1285,23 +1364,48 @@ public class ItemStack
     }
 
     public io.papermc.paper.inventory.ItemRarity getRarity() {
-        // Item rarity is not exported by the 26.3 generated reports.
-        throw unsupported("getRarity");
+        var rarity = getData(io.papermc.paper.datacomponent.DataComponentTypes.RARITY);
+        return rarity == null
+                ? io.papermc.paper.inventory.ItemRarity.COMMON
+                : io.papermc.paper.inventory.ItemRarity.valueOf(rarity.name());
     }
 
-    public boolean isRepairableBy(org.bukkit.inventory.ItemStack p0) {
-        // Anvil repair rules need durability/repair tables the facade does not model.
-        throw unsupported("isRepairableBy");
+    public boolean isRepairableBy(org.bukkit.inventory.ItemStack material) {
+        var repairable = getData(io.papermc.paper.datacomponent.DataComponentTypes.REPAIRABLE);
+        return repairable != null
+                && repairable.types().contains(io.papermc.paper.registry.TypedKey.create(
+                        RegistryKey.ITEM, material.getType().getKey()));
     }
 
-    public boolean canRepair(org.bukkit.inventory.ItemStack p0) {
-        // Anvil repair rules need durability/repair tables the facade does not model.
-        throw unsupported("canRepair");
+    public boolean canRepair(org.bukkit.inventory.ItemStack toBeRepaired) {
+        return toBeRepaired.isRepairableBy(this);
     }
 
-    public org.bukkit.inventory.ItemStack damage(int p0, org.bukkit.entity.LivingEntity p1) {
-        // Breaking needs per-item max-durability values, which the facade does not model.
-        throw unsupported("damage");
+    public org.bukkit.inventory.ItemStack damage(int amount, org.bukkit.entity.LivingEntity entity) {
+        Integer most = getData(io.papermc.paper.datacomponent.DataComponentTypes.MAX_DAMAGE);
+        boolean creative = entity instanceof org.bukkit.entity.HumanEntity human
+                && human.getGameMode() == org.bukkit.GameMode.CREATIVE;
+        if (most == null || creative || hasData(io.papermc.paper.datacomponent.DataComponentTypes.UNBREAKABLE)) {
+            return this;
+        }
+        int unbreaking = getEnchantmentLevel(Enchantment.UNBREAKING);
+        int taken = 0;
+        for (int point = 0; point < amount; point++) {
+            // Armor keeps some of the wear in any case.
+            boolean wears = unbreaking == 0
+                    || org.bukkit.Tag.ITEMS_ENCHANTABLE_ARMOR.isTagged(this.type)
+                            && java.util.concurrent.ThreadLocalRandom.current().nextFloat() < 0.6F
+                    || java.util.concurrent.ThreadLocalRandom.current().nextInt(unbreaking + 1) == 0;
+            taken += wears ? 1 : 0;
+        }
+        int damage = ((Damageable) getItemMeta()).getDamage() + taken;
+        if (damage >= most) {
+            setAmount(this.amount - 1);
+            damage = 0;
+        }
+        int left = damage;
+        editMeta(m -> ((Damageable) m).setDamage(left));
+        return this;
     }
 
     public java.util.List<net.kyori.adventure.text.Component> computeTooltipLines(

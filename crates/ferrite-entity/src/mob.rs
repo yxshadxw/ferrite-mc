@@ -6,6 +6,7 @@
 //! reports instead of being restated here. Active mob behaviour (goals, spawning) lives in
 //! [`crate::ai`] and [`crate::spawn`].
 
+use crate::guard::Blame;
 use crate::id::{EntityKey, allocate_id, random_uuid};
 use crate::rng::Rng;
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
@@ -2627,6 +2628,7 @@ pub fn hurt_with(
     source: Option<Vec3>,
     bypass_armor: bool,
 ) -> Option<Hurt> {
+    let blame = store.take_blame();
     if !amount.is_finite() || amount <= 0.0 {
         return None;
     }
@@ -2681,6 +2683,17 @@ pub fn hurt_with(
     } else {
         (amount, true)
     };
+    let amount = if store.guarded() {
+        let blow = crate::guard::Blow {
+            key,
+            blame,
+            amount,
+            softened: softened(store, key, &state, amount, bypass_armor),
+        };
+        store.judge(&blow)?
+    } else {
+        amount
+    };
     let raw_amount = amount + if full_hit { 0.0 } else { state.last_hurt };
     // `Wolf.actuallyHurt` -> `canArmorAbsorb`: worn `minecraft:wolf_armor` absorbs non-bypassing
     // damage in full, taking `ceil(amount)` durability until it breaks at max damage (64).
@@ -2725,6 +2738,66 @@ pub fn hurt_with(
             });
         }
     }
+    let amount = softened(store, key, &state, amount, bypass_armor);
+    let health = (state.health - amount).max(0.0);
+    {
+        let mob = state_mut(store, key)?;
+        mob.health = health;
+        mob.last_damage = None;
+        mob.last_hurt = raw_amount;
+        if full_hit {
+            mob.hurt_time = HURT_COOLDOWN;
+        }
+        if mob.kind == MobKind::Silverfish && health > 0.0 {
+            // `SilverfishWakeUpFriendsGoal.notifyHurt`.
+            mob.friend_timer = crate::silverfish::WAKE_DELAY_TICKS;
+        }
+    }
+    // Vanilla `LivingEntity.hurtServer`: follow-up hits during the invulnerability window
+    // (`!full_hit`) apply the damage difference without re-triggering knockback or hurt sounds.
+    if full_hit && let Some(source) = source {
+        knockback(store, key, source);
+    }
+    // Passive mobs panic on danger damage (vanilla `PanicGoal` / `#minecraft:panic_causes`);
+    // monsters, wolves, iron golems, unstung bees, and adult polar bears retaliate instead.
+    if health > 0.0
+        && let Some(mob) = state_mut(store, key)
+        && !mob.kind.is_hostile()
+        && !matches!(mob.kind, MobKind::Wolf | MobKind::IronGolem)
+        && !(mob.kind == MobKind::Bee && !mob.has_stung)
+        && !(mob.kind == MobKind::PolarBear && mob.age >= 0)
+    {
+        mob.panic = PANIC_TICKS;
+        if source.is_some() {
+            mob.panic_from = source;
+        }
+        mob.panic_target = None;
+    }
+    // `LivingEntity.hurtServer`: a lethal hit plays the death sound, a full hit the hurt sound.
+    if full_hit {
+        store.push_hurt(key);
+    }
+    if full_hit || health <= 0.0 {
+        push_cry(store, key, &state, health <= 0.0);
+    }
+    if health <= 0.0 {
+        // Vanilla `LivingEntity.die`: the mob stays in the world so the client can play its
+        // death animation; [`tick_death`] removes it once the countdown reaches
+        // [`DEATH_TICKS`]. `kill` is still the immediate path for `/kill` and despawns.
+        Some(Hurt::Died)
+    } else {
+        Some(Hurt::Survived { health })
+    }
+}
+
+/// What is left of a hit after armor, enchantments and Resistance.
+fn softened(
+    store: &EntityStore,
+    key: EntityKey,
+    state: &MobState,
+    amount: f32,
+    bypass_armor: bool,
+) -> f32 {
     // `CombatRules.getDamageAfterAbsorb` + `getDamageAfterMagicAbsorb`: combine body armor
     // (`state.armor_points`, e.g. horse/wolf armor) with worn humanoid armor defense, toughness,
     // and generic Protection EPF.
@@ -2790,56 +2863,7 @@ pub fn hurt_with(
     let resistance = store
         .data(key)
         .map_or(0.0, |data| data.effects.attributes().damage_reduction);
-    let amount = amount * (1.0 - resistance) as f32;
-    let health = (state.health - amount).max(0.0);
-    {
-        let mob = state_mut(store, key)?;
-        mob.health = health;
-        mob.last_damage = None;
-        mob.last_hurt = raw_amount;
-        if full_hit {
-            mob.hurt_time = HURT_COOLDOWN;
-        }
-        if mob.kind == MobKind::Silverfish && health > 0.0 {
-            // `SilverfishWakeUpFriendsGoal.notifyHurt`.
-            mob.friend_timer = crate::silverfish::WAKE_DELAY_TICKS;
-        }
-    }
-    // Vanilla `LivingEntity.hurtServer`: follow-up hits during the invulnerability window
-    // (`!full_hit`) apply the damage difference without re-triggering knockback or hurt sounds.
-    if full_hit && let Some(source) = source {
-        knockback(store, key, source);
-    }
-    // Passive mobs panic on danger damage (vanilla `PanicGoal` / `#minecraft:panic_causes`);
-    // monsters, wolves, iron golems, unstung bees, and adult polar bears retaliate instead.
-    if health > 0.0
-        && let Some(mob) = state_mut(store, key)
-        && !mob.kind.is_hostile()
-        && !matches!(mob.kind, MobKind::Wolf | MobKind::IronGolem)
-        && !(mob.kind == MobKind::Bee && !mob.has_stung)
-        && !(mob.kind == MobKind::PolarBear && mob.age >= 0)
-    {
-        mob.panic = PANIC_TICKS;
-        if source.is_some() {
-            mob.panic_from = source;
-        }
-        mob.panic_target = None;
-    }
-    // `LivingEntity.hurtServer`: a lethal hit plays the death sound, a full hit the hurt sound.
-    if full_hit {
-        store.push_hurt(key);
-    }
-    if full_hit || health <= 0.0 {
-        push_cry(store, key, &state, health <= 0.0);
-    }
-    if health <= 0.0 {
-        // Vanilla `LivingEntity.die`: the mob stays in the world so the client can play its
-        // death animation; [`tick_death`] removes it once the countdown reaches
-        // [`DEATH_TICKS`]. `kill` is still the immediate path for `/kill` and despawns.
-        Some(Hurt::Died)
-    } else {
-        Some(Hurt::Survived { health })
-    }
+    amount * (1.0 - resistance) as f32
 }
 
 /// Queues `getHurtSound` or `getDeathSound` unless the mob is silent.
@@ -2868,6 +2892,8 @@ pub fn bite(
     amount: f32,
     from: Vec3,
 ) -> Option<Hurt> {
+    let by = store.data(attacker).map(|data| data.uuid);
+    store.blame(Blame::by("ENTITY_ATTACK", by));
     let hurt = hurt(store, victim, amount, Some(from));
     if hurt.is_some() {
         store.push_bite(attacker, victim);
@@ -2924,6 +2950,8 @@ fn apply_effect_events(
                 } else {
                     amount.min(health - 1.0)
                 };
+                let cause = if wither { "WITHER" } else { "POISON" };
+                store.blame(Blame::of(cause));
                 hurt_with(store, key, amount, None, true);
             }
             _ => {}
@@ -3522,6 +3550,7 @@ pub fn apply_fall_damage_scaled(
     if damage <= 0.0 {
         return None;
     }
+    store.blame(Blame::of("FALL"));
     hurt(store, key, damage, None)
 }
 
@@ -3575,6 +3604,7 @@ pub fn tick_clock(store: &mut EntityStore, key: EntityKey) {
                 mob.last_damage_fire = true;
             }
             // Vanilla `DamageTypes.ON_FIRE` is in `DamageTypeTags.BYPASSES_ARMOR`.
+            store.blame(Blame::of("FIRE_TICK"));
             hurt_with(store, key, 1.0, None, true);
         }
     }

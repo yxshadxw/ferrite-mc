@@ -14,22 +14,13 @@ import io.papermc.paper.datacomponent.DataComponentType;
 import io.papermc.paper.entity.poi.PoiType;
 import io.papermc.paper.registry.RegistryAccess;
 import io.papermc.paper.registry.RegistryKey;
-import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
-import java.util.Spliterators;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
-import java.util.stream.Stream;
 import org.bukkit.JukeboxSong;
 import org.bukkit.Keyed;
 import org.bukkit.Material;
@@ -54,9 +45,8 @@ import org.bukkit.inventory.MenuType;
  * biomes, damage types, point-of-interest types, data component types, entity types and
  * materials. Registries without a facade representation stay empty.
  *
- * <p>{@code minecraft:block} and {@code minecraft:item} are additionally backed by
- * {@link Material} proxies so {@link Material#isBlock()} and {@link Material#isItem()} behave
- * consistently while the generated data is loaded lazily.
+ * <p>{@code minecraft:block} and {@code minecraft:item} are in {@code BlockTypes} and
+ * {@code ItemTypes}, which many methods of {@link Material} ask in turn.
  *
  * <p>Lookups are lazy and cached per registry. Laziness is required, not an optimization:
  * the value types subclass API types whose initializers are still running when they ask for
@@ -66,28 +56,6 @@ import org.bukkit.inventory.MenuType;
  * did before (absent data rather than a class-init crash).
  */
 public final class FerriteRegistryAccess implements RegistryAccess {
-
-    private static final Set<Material> NON_ITEMS =
-            EnumSet.of(Material.WATER, Material.LAVA, Material.FIRE);
-    private static final Set<Material> NON_BLOCKS =
-            EnumSet.of(
-                    Material.DIAMOND,
-                    Material.APPLE,
-                    Material.STICK,
-                    Material.IRON_INGOT,
-                    Material.DIAMOND_SWORD);
-
-    private static final class BlockRegistryHolder {
-        static final Registry<?> INSTANCE = createTypedRegistry(BlockType.class);
-    }
-
-    private static final class ItemRegistryHolder {
-        static final Registry<?> INSTANCE = createTypedRegistry(ItemType.class);
-    }
-
-    private static final class MenuRegistryHolder {
-        static final Registry<?> INSTANCE = createTypedRegistry(MenuType.Typed.class);
-    }
 
     // Registries are process-wide: Bukkit's static constants cache the first value a registry
     // returns, so every access instance must hand out the same entry objects.
@@ -108,13 +76,13 @@ public final class FerriteRegistryAccess implements RegistryAccess {
     @SuppressWarnings("unchecked")
     public <T extends Keyed> Registry<T> getRegistry(Class<T> type) {
         if (type == BlockType.class) {
-            return (Registry<T>) BlockRegistryHolder.INSTANCE;
+            return (Registry<T>) dev.ferrite.api.block.BlockTypes.registry();
         }
         if (type == ItemType.class) {
-            return (Registry<T>) ItemRegistryHolder.INSTANCE;
+            return (Registry<T>) dev.ferrite.api.item.ItemTypes.registry();
         }
         if (type == MenuType.class || type == MenuType.Typed.class) {
-            return (Registry<T>) MenuRegistryHolder.INSTANCE;
+            return (Registry<T>) dev.ferrite.api.inventory.MenuTypes.registry();
         }
         if (type == Enchantment.class) {
             return as(getRegistry(RegistryKey.ENCHANTMENT));
@@ -160,13 +128,13 @@ public final class FerriteRegistryAccess implements RegistryAccess {
         }
         String id = key.key().asString();
         if ("minecraft:block".equals(id)) {
-            return (Registry<T>) BlockRegistryHolder.INSTANCE;
+            return (Registry<T>) dev.ferrite.api.block.BlockTypes.registry();
         }
         if ("minecraft:item".equals(id)) {
-            return (Registry<T>) ItemRegistryHolder.INSTANCE;
+            return (Registry<T>) dev.ferrite.api.item.ItemTypes.registry();
         }
         if ("minecraft:menu".equals(id)) {
-            return (Registry<T>) MenuRegistryHolder.INSTANCE;
+            return (Registry<T>) dev.ferrite.api.inventory.MenuTypes.registry();
         }
         String registryId = key.toString();
         Registry<?> existing = SHARED_REGISTRIES.get(registryId);
@@ -384,143 +352,6 @@ public final class FerriteRegistryAccess implements RegistryAccess {
             suppliers.put(key, () -> material);
         }
         return new FerriteRegistry<>("material", suppliers);
-    }
-
-    private static Registry<?> createTypedRegistry(Class<?> elementType) {
-        return (Registry<?>) Proxy.newProxyInstance(
-                FerriteRegistryAccess.class.getClassLoader(),
-                new Class<?>[] {Registry.class},
-                new TypedRegistryHandler(elementType));
-    }
-
-    private static final class TypedRegistryHandler extends EmptyRegistryHandler {
-        private final Class<?> elementType;
-
-        private TypedRegistryHandler(Class<?> elementType) {
-            this.elementType = elementType;
-        }
-
-        @Override
-        public Object invoke(Object proxy, Method method, Object[] args) {
-            if ("get".equals(method.getName()) && args != null && args.length == 1
-                    && args[0] instanceof NamespacedKey key) {
-                return resolveElement(elementType, key);
-            }
-            if ("toString".equals(method.getName())) {
-                return "FerriteRegistry<" + elementType.getSimpleName() + ">";
-            }
-            return super.invoke(proxy, method, args);
-        }
-    }
-
-    private static Object resolveElement(Class<?> elementType, NamespacedKey key) {
-        if (!"minecraft".equals(key.getNamespace())) {
-            return null;
-        }
-        Material material;
-        try {
-            material = Material.valueOf(key.getKey().toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException unknown) {
-            return null;
-        }
-        if (material.isLegacy()) {
-            return null;
-        }
-        Set<String> knownBlocks = VanillaData.get().blocks();
-        if (elementType == BlockType.class
-                && (!knownBlocks.isEmpty()
-                        ? !knownBlocks.contains(key.toString())
-                        : NON_BLOCKS.contains(material))) {
-            return null;
-        }
-        if (elementType == ItemType.class && NON_ITEMS.contains(material)) {
-            return null;
-        }
-        String translationKey = translationKey(elementType, material, key, knownBlocks);
-        return Proxy.newProxyInstance(
-                FerriteRegistryAccess.class.getClassLoader(),
-                new Class<?>[] {elementType},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "getKey" -> key;
-                    case "getMaxStackSize" -> 64;
-                    case "getTranslationKey", "translationKey" -> translationKey;
-                    case "hasItemType" -> resolveElement(ItemType.class, key) != null;
-                    case "getBlockType" -> resolveElement(BlockType.class, key);
-                    case "isAir" -> material == Material.AIR
-                            || material == Material.CAVE_AIR
-                            || material == Material.VOID_AIR;
-                    case "isSolid", "hasCollision" ->
-                            dev.ferrite.api.block.FerriteBlock.isSolidMaterial(material);
-                    case "isOccluding" ->
-                            dev.ferrite.api.block.FerriteBlock.isOccludingMaterial(material);
-                    case "asMaterial" -> material;
-                    case "getItemType" -> resolveElement(ItemType.class, key);
-                    case "createBlockDataStates" -> Collections.emptyList();
-                    case "toString" -> elementType.getSimpleName() + "{" + key + "}";
-                    case "hashCode" -> key.hashCode();
-                    case "equals" -> proxy == (args == null ? null : args[0]);
-                    default -> defaultReturn(method);
-                });
-    }
-
-    /**
-     * The 26.3 translation key for a registry element: block items use the
-     * {@code block.minecraft.*} key, everything else {@code item.minecraft.*}.
-     */
-    private static String translationKey(
-            Class<?> elementType, Material material, NamespacedKey key, Set<String> knownBlocks) {
-        boolean block = elementType == BlockType.class
-                || (!knownBlocks.isEmpty()
-                        ? knownBlocks.contains(key.toString())
-                        : material == Material.AIR || material.isBlock());
-        return (block ? "block." : "item.") + key.getNamespace() + "." + key.getKey();
-    }
-
-    private static Object defaultReturn(Method method) {
-        Class<?> returnType = method.getReturnType();
-        if (returnType == boolean.class) {
-            return false;
-        }
-        if (returnType == int.class) {
-            return 0;
-        }
-        if (returnType == long.class) {
-            return 0L;
-        }
-        if (returnType == double.class) {
-            return 0.0D;
-        }
-        if (returnType == float.class) {
-            return 0.0F;
-        }
-        if (returnType == short.class) {
-            return (short) 0;
-        }
-        if (returnType == byte.class) {
-            return (byte) 0;
-        }
-        if (returnType == char.class) {
-            return (char) 0;
-        }
-        return null;
-    }
-
-    private static class EmptyRegistryHandler implements InvocationHandler {
-
-        @Override
-        public Object invoke(Object proxy, Method method, Object[] args) {
-            return switch (method.getName()) {
-                case "toString" -> "FerriteEmptyRegistry";
-                case "hashCode" -> System.identityHashCode(proxy);
-                case "equals" -> proxy == (args == null ? null : args[0]);
-                case "iterator" -> Collections.emptyIterator();
-                case "spliterator" -> Spliterators.emptySpliterator();
-                case "stream", "streamTags" -> Stream.empty();
-                case "hasTag" -> false;
-                case "get", "getKey", "getTag" -> null;
-                default -> defaultReturn(method);
-            };
-        }
     }
 
     @SuppressWarnings("unchecked")

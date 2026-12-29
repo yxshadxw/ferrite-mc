@@ -2,21 +2,22 @@ package dev.ferrite.api.plugin;
 
 import dev.ferrite.api.FerriteRuntime;
 import dev.ferrite.api.internal.FerriteContext;
+import dev.ferrite.api.event.FerriteEvents;
 import dev.ferrite.api.internal.Unsupported;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.logging.Level;
-import org.bukkit.command.CommandMap;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.command.SimpleCommandMap;
 import org.bukkit.event.Event;
 import org.bukkit.event.EventException;
 import org.bukkit.event.EventPriority;
@@ -29,7 +30,9 @@ import org.bukkit.plugin.InvalidDescriptionException;
 import org.bukkit.plugin.InvalidPluginException;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
+import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.RegisteredListener;
+import org.bukkit.plugin.SimplePluginManager;
 import org.bukkit.plugin.UnknownDependencyException;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -43,21 +46,23 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class FerritePluginManager extends UnsupportedPluginManagerBase {
 
     private final FerriteRuntime runtime;
-    // Exposed as `commandMap` so legacy Spigot reflection (e.g. WorldEdit CommandRegistration)
-    // finds the same live CommandMap as Server#getCommandMap().
-    @SuppressWarnings("unused")
-    private final CommandMap commandMap;
+    /**
+     * What plugins see as the plugin manager. It passes every call on to this object, and its
+     * public maps hold the permissions: permission plugins replace those maps with their own.
+     */
+    private final SimplePluginManager shared;
     private final Map<String, JavaPlugin> plugins = new LinkedHashMap<>();
-    private final Map<String, Permission> permissions = new LinkedHashMap<>();
-    private final Map<String, Set<Permissible>> permissionSubscriptions = new LinkedHashMap<>();
-    private final Set<Permissible> defaultTrueSubscriptions =
-            Collections.newSetFromMap(new java.util.WeakHashMap<>());
-    private final Set<Permissible> defaultFalseSubscriptions =
-            Collections.newSetFromMap(new java.util.WeakHashMap<>());
 
     public FerritePluginManager(FerriteRuntime runtime) {
         this.runtime = runtime;
-        this.commandMap = runtime.commandDispatcher().commandMap();
+        this.shared = new SimplePluginManager(runtime.server(),
+                (SimpleCommandMap) runtime.commandDispatcher().commandMap());
+        this.shared.paperPluginManager = this;
+    }
+
+    /** The object plugins get from the server. */
+    public PluginManager shared() {
+        return shared;
     }
 
     /** Register a plugin already initialized by the host. */
@@ -71,7 +76,13 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
                     "Plugin " + plugin.getName() + " is already registered");
         }
         for (Permission permission : description.getPermissions()) {
-            addPermission(permission);
+            try {
+                addPermission(permission);
+            } catch (IllegalArgumentException defined) {
+                runtime.logger().log(Level.WARNING, "Plugin " + plugin.getName()
+                        + " tried to register permission '" + permission.getName()
+                        + "' but it's already registered");
+            }
         }
         for (Map.Entry<String, Map<String, Object>> entry : description.getCommands().entrySet()) {
             registerCommand(plugin, entry.getKey(), entry.getValue());
@@ -168,138 +179,17 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
     public void clearPlugins() {
         disablePlugins();
         plugins.clear();
-        permissions.clear();
+        clearPermissions();
         syncEventMaskToHost();
     }
 
-    /**
-     * Publishes a bitmask of contract events with at least one active Bukkit listener so Rust
-     * short-circuits unheard events before JSON serialization or JNI crossing.
-     */
-    @SuppressWarnings("deprecation")
+    /** Tells the server which events have a listener, so that it sends no others. */
     public void syncEventMaskToHost() {
-        // Bits 0 (player_join), 1 (player_quit), 10 (plugin_message) stay enabled for roster/channels.
-        java.util.BitSet mask = new java.util.BitSet();
-        mask.set(0);
-        mask.set(1);
-        mask.set(10);
-        if (hasListeners(org.bukkit.event.block.BlockBreakEvent.getHandlerList())) {
-            mask.set(2);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockPlaceEvent.getHandlerList())) {
-            mask.set(3);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerInteractEvent.getHandlerList())) {
-            mask.set(4);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerMoveEvent.getHandlerList())) {
-            mask.set(5);
-        }
-        if (hasListeners(org.bukkit.event.player.AsyncPlayerChatEvent.getHandlerList())) {
-            mask.set(6);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerCommandPreprocessEvent.getHandlerList())) {
-            mask.set(7);
-        }
-        if (hasListeners(org.bukkit.event.entity.EntityDamageEvent.getHandlerList())) {
-            mask.set(8);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerRespawnEvent.getHandlerList())) {
-            mask.set(9);
-        }
-        if (hasListeners(org.bukkit.event.inventory.InventoryClickEvent.getHandlerList())) {
-            mask.set(11);
-        }
-        if (hasListeners(org.bukkit.event.inventory.InventoryCloseEvent.getHandlerList())) {
-            mask.set(12);
-        }
-        if (hasListeners(org.bukkit.event.entity.PlayerDeathEvent.getHandlerList())) {
-            mask.set(13);
-        }
-        if (hasListeners(org.bukkit.event.world.ChunkLoadEvent.getHandlerList())) {
-            mask.set(14);
-        }
-        if (hasListeners(org.bukkit.event.world.ChunkUnloadEvent.getHandlerList())) {
-            mask.set(15);
-        }
-        if (hasListeners(org.bukkit.event.world.WorldLoadEvent.getHandlerList())) {
-            mask.set(16);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockExplodeEvent.getHandlerList())) {
-            mask.set(17);
-        }
-        if (hasListeners(org.bukkit.event.weather.WeatherChangeEvent.getHandlerList())) {
-            mask.set(18);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerLevelChangeEvent.getHandlerList())) {
-            mask.set(19);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerExpChangeEvent.getHandlerList())) {
-            mask.set(20);
-        }
-        if (hasListeners(org.bukkit.event.entity.EntityDeathEvent.getHandlerList())) {
-            mask.set(21);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerResourcePackStatusEvent.getHandlerList())) {
-            mask.set(22);
-        }
-        if (hasListeners(org.bukkit.event.inventory.InventoryDragEvent.getHandlerList())) {
-            mask.set(23);
-        }
-        if (hasListeners(org.bukkit.event.entity.CreatureSpawnEvent.getHandlerList())) {
-            mask.set(24);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockSpreadEvent.getHandlerList())) {
-            mask.set(25);
-        }
-        if (hasListeners(org.bukkit.event.entity.EntityChangeBlockEvent.getHandlerList())) {
-            mask.set(26);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerTeleportEvent.getHandlerList())) {
-            mask.set(27);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerDropItemEvent.getHandlerList())) {
-            mask.set(28);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerSwapHandItemsEvent.getHandlerList())) {
-            mask.set(29);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerItemHeldEvent.getHandlerList())) {
-            mask.set(30);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerToggleSneakEvent.getHandlerList())) {
-            mask.set(31);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerToggleSprintEvent.getHandlerList())) {
-            mask.set(32);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerGameModeChangeEvent.getHandlerList())) {
-            mask.set(33);
-        }
-        if (hasListeners(org.bukkit.event.entity.FoodLevelChangeEvent.getHandlerList())) {
-            mask.set(34);
-        }
-        if (hasListeners(org.bukkit.event.block.SignChangeEvent.getHandlerList())) {
-            mask.set(35);
-        }
-        if (hasListeners(org.bukkit.event.block.BlockRedstoneEvent.getHandlerList())) {
-            mask.set(36);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerBedEnterEvent.getHandlerList())) {
-            mask.set(37);
-        }
-        if (hasListeners(org.bukkit.event.player.PlayerBedLeaveEvent.getHandlerList())) {
-            mask.set(38);
-        }
         try {
-            dev.ferrite.host.Bootstrap.eventMaskSync(mask.toLongArray());
-        } catch (Throwable ignored) {
-            // Pure-Java unit tests have no native Rust HostBridge attached.
+            dev.ferrite.host.Bootstrap.eventMaskSync(FerriteEvents.wanted().toLongArray());
+        } catch (UnsatisfiedLinkError ignored) {
+            // Tests run without a server.
         }
-    }
-
-    private static boolean hasListeners(HandlerList list) {
-        return list != null && list.getRegisteredListeners().length > 0;
     }
 
     @Override
@@ -323,9 +213,10 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
                 Throwable cause = throwable instanceof EventException && throwable.getCause() != null
                         ? throwable.getCause()
                         : throwable;
-                throw new IllegalStateException(
-                        "Could not pass event " + event.getEventName() + " to plugin "
-                                + listener.getPlugin().getName(),
+                runtime.logger().log(
+                        java.util.logging.Level.SEVERE,
+                        "Could not pass event " + event.getEventName() + " to "
+                                + listener.getPlugin().getPluginMeta().getDisplayName(),
                         cause);
             }
         }
@@ -400,6 +291,9 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
             return;
         }
         FerriteContext.withPlugin(javaPlugin.getName(), () -> javaPlugin.setEnabled(true));
+        if (javaPlugin.isEnabled()) {
+            new org.bukkit.event.server.PluginEnableEvent(javaPlugin).callEvent();
+        }
     }
 
     @Override
@@ -409,6 +303,7 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
             return;
         }
         try {
+            new org.bukkit.event.server.PluginDisableEvent(javaPlugin).callEvent();
             FerriteContext.withPlugin(javaPlugin.getName(), () -> javaPlugin.setEnabled(false));
         } finally {
             HandlerList.unregisterAll(javaPlugin);
@@ -424,70 +319,131 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
 
     @Override
     public Permission getPermission(String name) {
-        return name == null ? null : permissions.get(name.toLowerCase(Locale.ROOT));
+        return name == null ? null : shared.permissions.get(name.toLowerCase(Locale.ROOT));
     }
 
     @Override
     public void addPermission(Permission permission) {
         Objects.requireNonNull(permission, "permission");
-        permissions.putIfAbsent(permission.getName().toLowerCase(Locale.ROOT), permission);
+        if (shared.permissions.putIfAbsent(permission.getName().toLowerCase(Locale.ROOT), permission) != null) {
+            throw new IllegalArgumentException(
+                    "The permission " + permission.getName() + " is already defined!");
+        }
+        addDefault(permission);
     }
 
     @Override
     public void addPermissions(List<Permission> permissions) {
-        for (Permission permission : permissions) {
-            addPermission(permission);
-        }
+        permissions.forEach(this::addPermission);
     }
 
     @Override
     public void removePermission(Permission permission) {
-        if (permission != null) {
-            removePermission(permission.getName());
-        }
+        removePermission(permission.getName());
     }
 
     @Override
     public void removePermission(String name) {
-        if (name != null) {
-            permissions.remove(name.toLowerCase(Locale.ROOT));
-        }
+        shared.permissions.remove(name.toLowerCase(Locale.ROOT));
     }
 
     @Override
     public void clearPermissions() {
-        permissions.clear();
+        shared.permissions.clear();
+        shared.defaultPerms.get(true).clear();
+        shared.defaultPerms.get(false).clear();
     }
 
     @Override
     public Set<Permission> getDefaultPermissions(boolean op) {
-        Set<Permission> result = new LinkedHashSet<>();
-        for (Permission permission : permissions.values()) {
-            if (permission.getDefault().getValue(op)) {
-                result.add(permission);
-            }
+        synchronized (shared.defaultPerms) {
+            return Set.copyOf(shared.defaultPerms.get(op));
         }
-        return result;
     }
 
     @Override
     public void recalculatePermissionDefaults(Permission permission) {
-        // The facade has no permission attachments yet; defaults are evaluated on demand.
+        if (permission != null
+                && shared.permissions.containsKey(permission.getName().toLowerCase(Locale.ROOT))) {
+            synchronized (shared.defaultPerms) {
+                shared.defaultPerms.get(true).remove(permission);
+                shared.defaultPerms.get(false).remove(permission);
+            }
+            addDefault(permission);
+        }
+    }
+
+    /** Notes who has a permission by default, and lets those players look again. */
+    private void addDefault(Permission permission) {
+        for (boolean op : new boolean[] {true, false}) {
+            if (permission.getDefault().getValue(op)) {
+                synchronized (shared.defaultPerms) {
+                    shared.defaultPerms.get(op).add(permission);
+                }
+                getDefaultPermSubscriptions(op).forEach(Permissible::recalculatePermissions);
+            }
+        }
     }
 
     @Override
     public void subscribeToPermission(String permission, Permissible permissible) {
-        permissionSubscriptions
-                .computeIfAbsent(permission.toLowerCase(Locale.ROOT), ignored -> new LinkedHashSet<>())
-                .add(permissible);
+        synchronized (shared.permSubs) {
+            shared.permSubs
+                    .computeIfAbsent(permission.toLowerCase(Locale.ROOT), ignored -> new WeakHashMap<>())
+                    .put(permissible, true);
+        }
     }
 
     @Override
     public void unsubscribeFromPermission(String permission, Permissible permissible) {
-        Set<Permissible> subscribers = permissionSubscriptions.get(permission.toLowerCase(Locale.ROOT));
-        if (subscribers != null) {
-            subscribers.remove(permissible);
+        String name = permission.toLowerCase(Locale.ROOT);
+        synchronized (shared.permSubs) {
+            Map<Permissible, Boolean> subscribers = shared.permSubs.get(name);
+            if (subscribers != null) {
+                subscribers.remove(permissible);
+                if (subscribers.isEmpty()) {
+                    shared.permSubs.remove(name);
+                }
+            }
         }
+    }
+
+    @Override
+    public Set<Permissible> getPermissionSubscriptions(String permission) {
+        synchronized (shared.permSubs) {
+            Map<Permissible, Boolean> subscribers = shared.permSubs.get(permission.toLowerCase(Locale.ROOT));
+            return subscribers == null ? Set.of() : Set.copyOf(subscribers.keySet());
+        }
+    }
+
+    @Override
+    public void subscribeToDefaultPerms(boolean op, Permissible permissible) {
+        synchronized (shared.defSubs) {
+            shared.defSubs.computeIfAbsent(op, ignored -> new WeakHashMap<>()).put(permissible, true);
+        }
+    }
+
+    @Override
+    public void unsubscribeFromDefaultPerms(boolean op, Permissible permissible) {
+        synchronized (shared.defSubs) {
+            Map<Permissible, Boolean> subscribers = shared.defSubs.get(op);
+            if (subscribers != null) {
+                subscribers.remove(permissible);
+            }
+        }
+    }
+
+    @Override
+    public Set<Permissible> getDefaultPermSubscriptions(boolean op) {
+        synchronized (shared.defSubs) {
+            Map<Permissible, Boolean> subscribers = shared.defSubs.get(op);
+            return subscribers == null ? Set.of() : Set.copyOf(subscribers.keySet());
+        }
+    }
+
+    @Override
+    public Set<Permission> getPermissions() {
+        return Set.copyOf(shared.permissions.values());
     }
 
     @Override
@@ -512,32 +468,6 @@ public final class FerritePluginManager extends UnsupportedPluginManagerBase {
             Plugin plugin, io.papermc.paper.plugin.PermissionManager permissionManager) {
         Objects.requireNonNull(plugin, "plugin");
         Objects.requireNonNull(permissionManager, "permissionManager");
-    }
-
-    @Override
-    public Set<Permissible> getPermissionSubscriptions(String permission) {
-        Set<Permissible> subscribers = permissionSubscriptions.get(permission.toLowerCase(Locale.ROOT));
-        return subscribers == null ? Set.of() : Set.copyOf(subscribers);
-    }
-
-    @Override
-    public void subscribeToDefaultPerms(boolean op, Permissible permissible) {
-        (op ? defaultTrueSubscriptions : defaultFalseSubscriptions).add(permissible);
-    }
-
-    @Override
-    public void unsubscribeFromDefaultPerms(boolean op, Permissible permissible) {
-        (op ? defaultTrueSubscriptions : defaultFalseSubscriptions).remove(permissible);
-    }
-
-    @Override
-    public Set<Permissible> getDefaultPermSubscriptions(boolean op) {
-        return Set.copyOf(op ? defaultTrueSubscriptions : defaultFalseSubscriptions);
-    }
-
-    @Override
-    public Set<Permission> getPermissions() {
-        return Set.copyOf(permissions.values());
     }
 
     @Override

@@ -1,6 +1,8 @@
 package dev.ferrite.api.entity;
 
 import dev.ferrite.api.world.FerriteWorld;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -156,6 +158,12 @@ public final class PlayerState {
     private net.kyori.adventure.util.TriState frictionState = net.kyori.adventure.util.TriState.NOT_SET;
     private int remainingAir = 300;
     private String locale = "en_us";
+    private final java.util.Set<String> channels = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private java.net.InetSocketAddress address =
+            new java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0);
+    private java.net.InetSocketAddress virtualHost;
+    private net.kyori.adventure.text.Component leaveMessage;
+    private boolean leaveMessageChosen;
     private org.bukkit.inventory.MainHand mainHand = org.bukkit.inventory.MainHand.RIGHT;
     private org.bukkit.WorldBorder worldBorder;
     private org.bukkit.entity.Pose fixedPose;
@@ -164,7 +172,7 @@ public final class PlayerState {
     private Long playerTimeOffset;
     private boolean playerTimeRelative = true;
     private org.bukkit.WeatherType playerWeather;
-    private org.bukkit.inventory.ItemStack cursorItem;
+    private dev.ferrite.api.inventory.Windows windows;
     private org.bukkit.inventory.EquipmentSlot activeItemHand;
     private int activeItemRemainingTime;
     private int activeItemUseTicks;
@@ -212,6 +220,216 @@ public final class PlayerState {
         this.z = z;
     }
 
+    /** Ticks a value a plugin wrote stands before the server's word on it counts again. */
+    static final int HOLD = 3;
+
+    private final java.util.Map<String, Integer> held = new java.util.HashMap<>();
+    private int readAt = -1;
+    private boolean reading;
+    private boolean onGround;
+    private boolean blocking;
+    private double maxHealth = 20.0;
+    private org.bukkit.Location bed;
+    private org.bukkit.Location respawn;
+
+    /** Reads what the server says about the player, once in every moment. */
+    synchronized void live() {
+        if (reading || !online || !world.hosted()) {
+            return;
+        }
+        int moment = world.runtime().moment();
+        if (moment == readAt) {
+            return;
+        }
+        readAt = moment;
+        reading = true;
+        try {
+            inventory.flush();
+            windows.flush();
+            JsonObject request = new JsonObject();
+            request.addProperty("uuid", uniqueId.toString());
+            request.addProperty("inventory", inventory.revision());
+            JsonElement view = FerriteEntity.ask("player.view", request);
+            if (view != null && view.isJsonObject()) {
+                take(view.getAsJsonObject(), world.runtime().currentTick());
+            }
+        } finally {
+            reading = false;
+        }
+    }
+
+    private void take(JsonObject view, int now) {
+        windows.take(view);
+        held.values().removeIf(until -> now >= until);
+        held.keySet().forEach(view::remove);
+        if (view.has("at")) {
+            FerriteWorld in = view.get("world").isJsonNull()
+                    ? null
+                    : world.runtime().world(view.get("world").getAsString());
+            if (in != null) {
+                world = in;
+            }
+            var at = view.getAsJsonArray("at");
+            var turn = view.getAsJsonArray("turn");
+            x = at.get(0).getAsDouble();
+            y = at.get(1).getAsDouble();
+            z = at.get(2).getAsDouble();
+            yaw = turn.get(0).getAsFloat();
+            bodyYaw = yaw;
+            pitch = turn.get(1).getAsFloat();
+        }
+        if (view.has("velocity")) {
+            var speed = view.getAsJsonArray("velocity");
+            vx = speed.get(0).getAsDouble();
+            vy = speed.get(1).getAsDouble();
+            vz = speed.get(2).getAsDouble();
+        }
+        if (view.has("gamemode")) {
+            GameMode mode = GameMode.getByValue(view.get("gamemode").getAsInt());
+            if (mode != null && mode != gameMode) {
+                previousGameMode = gameMode;
+                gameMode = mode;
+            }
+        }
+        health = number(view, "health", health);
+        maxHealth = number(view, "max_health", maxHealth);
+        absorptionAmount = number(view, "absorption", absorptionAmount);
+        foodLevel = (int) number(view, "food", foodLevel);
+        saturation = (float) number(view, "saturation", saturation);
+        exhaustion = (float) number(view, "exhaustion", exhaustion);
+        level = (int) number(view, "level", level);
+        exp = (float) number(view, "progress", exp);
+        totalExperience = (int) number(view, "total", totalExperience);
+        fireTicks = (int) number(view, "fire", fireTicks);
+        remainingAir = (int) number(view, "air", remainingAir);
+        freezeTicks = (int) number(view, "freeze", freezeTicks);
+        fallDistance = (float) number(view, "fall", fallDistance);
+        sneaking = flag(view, "sneaking", sneaking);
+        sprinting = flag(view, "sprinting", sprinting);
+        swimming = flag(view, "swimming", swimming);
+        gliding = flag(view, "gliding", gliding);
+        flying = flag(view, "flying", flying);
+        allowFlight = flag(view, "may_fly", allowFlight);
+        onGround = flag(view, "ground", onGround);
+        blocking = flag(view, "blocking", blocking);
+        if (view.has("sleeping")) {
+            bed = place(world, view.get("sleeping"));
+        }
+        if (view.has("spawn")) {
+            JsonElement spawn = view.get("spawn");
+            respawn = !spawn.isJsonObject()
+                    ? null
+                    : place(
+                            world.runtime().world(spawn.getAsJsonObject().get("world").getAsString()),
+                            spawn.getAsJsonObject().get("at"));
+        }
+        if (view.has("effects")) {
+            potionEffects.clear();
+            for (JsonElement one : view.getAsJsonArray("effects")) {
+                JsonObject effect = one.getAsJsonObject();
+                @SuppressWarnings("deprecation")
+                var type = org.bukkit.potion.PotionEffectType.getById(effect.get("effect").getAsInt() + 1);
+                if (type != null) {
+                    potionEffects.put(type, new org.bukkit.potion.PotionEffect(
+                            type,
+                            effect.get("duration").getAsInt(),
+                            effect.get("amplifier").getAsInt(),
+                            effect.get("ambient").getAsBoolean(),
+                            effect.get("particles").getAsBoolean(),
+                            effect.get("icon").getAsBoolean()));
+                }
+            }
+        }
+        if (view.has("slot")) {
+            inventory.receiveHeld(view.get("slot").getAsInt());
+        }
+        if (view.has("inventory") && view.get("inventory").isJsonObject()) {
+            inventory.receive(view.getAsJsonObject("inventory"), windows.applied());
+        }
+    }
+
+    private static double number(JsonObject view, String name, double otherwise) {
+        return view.has(name) ? view.get(name).getAsDouble() : otherwise;
+    }
+
+    private static boolean flag(JsonObject view, String name, boolean otherwise) {
+        return view.has(name) ? view.get(name).getAsBoolean() : otherwise;
+    }
+
+    private static org.bukkit.Location place(FerriteWorld in, JsonElement at) {
+        if (in == null || at == null || !at.isJsonArray()) {
+            return null;
+        }
+        var block = at.getAsJsonArray();
+        return new org.bukkit.Location(in, block.get(0).getAsInt(), block.get(1).getAsInt(), block.get(2).getAsInt());
+    }
+
+    /** A plugin wrote a value the server will have a little later. */
+    synchronized void hold(String name) {
+        if (world != null && world.hosted()) {
+            live();
+            held.put(name, world.runtime().currentTick() + HOLD);
+        }
+    }
+
+    /** Has the server change the player, by the names it uses in what it says of them. */
+    void tell(JsonObject change) {
+        if (world.hosted()) {
+            change.addProperty("uuid", uniqueId.toString());
+            FerriteEntity.ask("player.change", change);
+        }
+    }
+
+    /** The same before anything else happens to the player. Returns the number of the change. */
+    long tellItems(JsonObject change) {
+        if (!world.hosted()) {
+            return 0;
+        }
+        change.addProperty("uuid", uniqueId.toString());
+        return dev.ferrite.api.inventory.Windows.number(FerriteEntity.ask("player.items", change));
+    }
+
+    void tell(String name, Object value) {
+        JsonObject change = new JsonObject();
+        if (value instanceof Boolean flag) {
+            change.addProperty(name, flag);
+        } else {
+            change.addProperty(name, (Number) value);
+        }
+        tell(change);
+    }
+
+    boolean onGround() {
+        live();
+        return onGround;
+    }
+
+    boolean blocking() {
+        live();
+        return blocking;
+    }
+
+    double maxHealth() {
+        live();
+        return maxHealth;
+    }
+
+    /** Where the player sleeps. */
+    org.bukkit.Location bed() {
+        live();
+        return bed;
+    }
+
+    org.bukkit.Location respawn() {
+        live();
+        return respawn;
+    }
+
+    void setRespawn(org.bukkit.Location respawn) {
+        hold("spawn");
+        this.respawn = respawn;
+    }
+
     public int entityId() {
         return entityId;
     }
@@ -233,6 +451,7 @@ public final class PlayerState {
     }
 
     public GameMode gameMode() {
+        live();
         return gameMode;
     }
 
@@ -241,6 +460,7 @@ public final class PlayerState {
     }
 
     public void setGameMode(GameMode gameMode) {
+        hold("gamemode");
         Objects.requireNonNull(gameMode, "gameMode");
         if (this.gameMode != gameMode) {
             this.previousGameMode = this.gameMode;
@@ -249,42 +469,52 @@ public final class PlayerState {
     }
 
     public double health() {
+        live();
         return health;
     }
 
     public void setHealth(double health) {
+        hold("health");
         this.health = health;
     }
 
     public int foodLevel() {
+        live();
         return foodLevel;
     }
 
     public void setFoodLevel(int foodLevel) {
+        hold("food");
         this.foodLevel = foodLevel;
     }
 
     public FerriteWorld world() {
+        live();
         return world;
     }
 
     public void setWorld(FerriteWorld world) {
+        hold("at");
         this.world = Objects.requireNonNull(world, "world");
     }
 
     public double x() {
+        live();
         return x;
     }
 
     public double y() {
+        live();
         return y;
     }
 
     public double z() {
+        live();
         return z;
     }
 
     public void setPosition(double x, double y, double z, float yaw, float pitch) {
+        hold("at");
         this.x = x;
         this.y = y;
         this.z = z;
@@ -294,16 +524,19 @@ public final class PlayerState {
     }
 
     public void setRotation(float yaw, float pitch) {
+        hold("at");
         this.yaw = yaw;
         this.bodyYaw = yaw;
         this.pitch = Math.max(-90.0f, Math.min(90.0f, pitch));
     }
 
     public float yaw() {
+        live();
         return yaw;
     }
 
     public float bodyYaw() {
+        live();
         return bodyYaw;
     }
 
@@ -312,6 +545,7 @@ public final class PlayerState {
     }
 
     public float pitch() {
+        live();
         return pitch;
     }
 
@@ -488,18 +722,22 @@ public final class PlayerState {
     }
 
     public boolean allowFlight() {
+        live();
         return allowFlight;
     }
 
     public void setAllowFlight(boolean allowFlight) {
+        hold("may_fly");
         this.allowFlight = allowFlight;
     }
 
     public boolean flying() {
+        live();
         return flying;
     }
 
     public void setFlying(boolean flying) {
+        hold("flying");
         this.flying = flying;
     }
 
@@ -536,26 +774,32 @@ public final class PlayerState {
     }
 
     public int level() {
+        live();
         return level;
     }
 
     public void setLevel(int level) {
+        hold("level");
         this.level = Math.max(0, level);
     }
 
     public float exp() {
+        live();
         return exp;
     }
 
     public void setExp(float exp) {
+        hold("progress");
         this.exp = Math.max(0.0f, Math.min(1.0f, exp));
     }
 
     public int totalExperience() {
+        live();
         return totalExperience;
     }
 
     public void setTotalExperience(int totalExperience) {
+        hold("total");
         this.totalExperience = Math.max(0, totalExperience);
     }
 
@@ -568,14 +812,17 @@ public final class PlayerState {
     }
 
     public java.util.Map<org.bukkit.potion.PotionEffectType, org.bukkit.potion.PotionEffect> potionEffects() {
+        live();
         return potionEffects;
     }
 
     public org.bukkit.util.Vector velocity() {
+        live();
         return new org.bukkit.util.Vector(vx, vy, vz);
     }
 
     public void setVelocity(double vx, double vy, double vz) {
+        hold("velocity");
         this.vx = vx;
         this.vy = vy;
         this.vz = vz;
@@ -590,18 +837,22 @@ public final class PlayerState {
     }
 
     public boolean sneaking() {
+        live();
         return sneaking;
     }
 
     public void setSneaking(boolean sneaking) {
+        hold("sneaking");
         this.sneaking = sneaking;
     }
 
     public boolean sprinting() {
+        live();
         return sprinting;
     }
 
     public void setSprinting(boolean sprinting) {
+        hold("sprinting");
         this.sprinting = sprinting;
     }
 
@@ -634,35 +885,75 @@ public final class PlayerState {
     }
 
     public float saturation() {
+        live();
         return saturation;
     }
 
     public void setSaturation(float saturation) {
+        hold("saturation");
         this.saturation = Math.max(0.0f, saturation);
     }
 
     public float exhaustion() {
+        live();
         return exhaustion;
     }
 
     public void setExhaustion(float exhaustion) {
+        hold("exhaustion");
         this.exhaustion = Math.max(0.0f, exhaustion);
     }
 
     public int fireTicks() {
+        live();
         return fireTicks;
     }
 
     public void setFireTicks(int fireTicks) {
+        hold("fire");
         this.fireTicks = fireTicks;
     }
 
     public int remainingAir() {
+        live();
         return remainingAir;
     }
 
     public void setRemainingAir(int remainingAir) {
+        hold("air");
         this.remainingAir = remainingAir;
+    }
+
+    /** The channels the client says it listens to. */
+    public java.util.Set<String> channels() {
+        return channels;
+    }
+
+    public java.net.InetSocketAddress address() {
+        return address;
+    }
+
+    public void setAddress(java.net.InetSocketAddress address) {
+        this.address = address;
+    }
+
+    /** What the player typed to get here, or {@code null} when that is not known. */
+    public java.net.InetSocketAddress virtualHost() {
+        return virtualHost;
+    }
+
+    public void setVirtualHost(java.net.InetSocketAddress virtualHost) {
+        this.virtualHost = virtualHost;
+    }
+
+    /** What everyone reads when the player leaves: {@code usual} unless a plugin chose otherwise. */
+    public net.kyori.adventure.text.Component leaveMessage(net.kyori.adventure.text.Component usual) {
+        return leaveMessageChosen ? leaveMessage : usual;
+    }
+
+    public void setLeaveMessage(net.kyori.adventure.text.Component message) {
+        this.leaveMessage = message;
+        this.leaveMessageChosen = true;
     }
 
     public String locale() {
@@ -690,10 +981,12 @@ public final class PlayerState {
     }
 
     public double absorptionAmount() {
+        live();
         return absorptionAmount;
     }
 
     public void setAbsorptionAmount(double absorptionAmount) {
+        hold("absorption");
         this.absorptionAmount = absorptionAmount;
     }
 
@@ -722,18 +1015,22 @@ public final class PlayerState {
     }
 
     public boolean gliding() {
+        live();
         return gliding;
     }
 
     public void setGliding(boolean gliding) {
+        hold("gliding");
         this.gliding = gliding;
     }
 
     public boolean swimming() {
+        live();
         return swimming;
     }
 
     public void setSwimming(boolean swimming) {
+        hold("swimming");
         this.swimming = swimming;
     }
 
@@ -894,10 +1191,12 @@ public final class PlayerState {
     }
 
     public float fallDistance() {
+        live();
         return fallDistance;
     }
 
     public void setFallDistance(float fallDistance) {
+        hold("fall");
         this.fallDistance = fallDistance;
     }
 
@@ -918,10 +1217,12 @@ public final class PlayerState {
     }
 
     public int freezeTicks() {
+        live();
         return freezeTicks;
     }
 
     public void setFreezeTicks(int freezeTicks) {
+        hold("freeze");
         this.freezeTicks = freezeTicks;
     }
 
@@ -1208,14 +1509,18 @@ public final class PlayerState {
         this.playerWeather = playerWeather;
     }
 
-    public org.bukkit.inventory.ItemStack cursorItem() {
-        return cursorItem == null ? null : cursorItem.clone();
+    /** Whether there is a server that knows the player. */
+    boolean hosted() {
+        return online && world.hosted();
     }
 
-    public void setCursorItem(org.bukkit.inventory.ItemStack cursorItem) {
-        this.cursorItem = (cursorItem == null || cursorItem.getType().isAir() || cursorItem.getAmount() <= 0)
-                ? null
-                : cursorItem.clone();
+    /** What the player looks into. */
+    public dev.ferrite.api.inventory.Windows windows() {
+        return windows;
+    }
+
+    void setWindows(dev.ferrite.api.inventory.Windows windows) {
+        this.windows = windows;
     }
 
     public org.bukkit.inventory.EquipmentSlot activeItemHand() {

@@ -1,0 +1,8 @@
+name: WorldFixture
+version: 1.0.0
+main: dev.ferrite.fixtures.world.WorldPlugin
+api-version: "26.3"
+folia-supported: true
+commands:
+  check:
+    description: Runs one check by name

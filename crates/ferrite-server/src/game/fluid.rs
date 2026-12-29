@@ -268,6 +268,8 @@ pub(super) struct RegionFluidWorld<'a, H = std::collections::hash_map::RandomSta
     /// The block-ticking chunks when some held chunk is frozen (outside the simulation
     /// distance); `None` means every held chunk ticks.
     block_ticking: Option<&'a FxSet<ChunkPos>>,
+    /// Plugins that decide about what blocks do by themselves.
+    natural: Option<&'a super::plugin_blocks::BlockGuard>,
 }
 impl<H> RegionFluidWorld<'_, H> {
     pub(super) fn recycle_cache(&mut self) {
@@ -320,12 +322,37 @@ impl<'a, H: std::hash::BuildHasher> RegionFluidWorld<'a, H> {
             write_gen: 0,
             last_owned: Cell::new((i32::MIN, i32::MIN, false)),
             block_ticking: None,
+            natural: None,
         }
     }
     /// Restricts schedulers that ask [`Self::ticking`] to the block-ticking chunks.
     pub fn with_ticking(mut self, ticking: &'a super::chunk_level::TickingChunks) -> Self {
         self.block_ticking = ticking.block_set();
         self
+    }
+    /// Lets plugins decide about what blocks do by themselves.
+    pub fn with_plugins(mut self, natural: Option<&'a super::plugin_blocks::BlockGuard>) -> Self {
+        self.natural = natural;
+        self
+    }
+    #[inline]
+    pub(super) fn asks_plugins(&self) -> bool {
+        self.natural.is_some()
+    }
+    /// What the plugins say to `question`. They may have changed blocks, so nothing read
+    /// before counts any more.
+    pub(super) fn decide<T>(
+        &mut self,
+        otherwise: T,
+        question: impl FnOnce(&super::plugin_blocks::BlockGuard) -> T,
+    ) -> T {
+        let Some(natural) = self.natural else {
+            return otherwise;
+        };
+        let answer = question(natural);
+        self.chunks.get_mut().clear();
+        self.write_gen = self.write_gen.wrapping_add(1);
+        answer
     }
     /// Whether the column at `(x, z)` is block ticking (inside the simulation distance + 1).
     #[inline]
@@ -682,6 +709,17 @@ impl<H: std::hash::BuildHasher> FluidWorld for RegionFluidWorld<'_, H> {
     }
     fn water_conversion(&self) -> bool {
         self.water_conversion
+    }
+    fn flows(&mut self, from: ferrite_fluid::Position, to: ferrite_fluid::Position) -> bool {
+        self.decide(true, |plugins| {
+            plugins.flows([from.0, from.1, from.2], [to.0, to.1, to.2])
+        })
+    }
+    fn forms(&mut self, at: ferrite_fluid::Position, state: u32) -> Option<u32> {
+        let at = [at.0, at.1, at.2];
+        self.decide(Some(state), |plugins| {
+            plugins.turns("block_form", at, at, state)
+        })
     }
     fn owns(&self, x: i32, z: i32) -> bool {
         RegionFluidWorld::owns(self, x, z)

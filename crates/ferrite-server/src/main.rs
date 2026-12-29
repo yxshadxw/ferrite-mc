@@ -1302,6 +1302,20 @@ async fn run_server(
         tracing::info!("server startup cancelled");
         return Ok(());
     }
+    let properties = ferrite_config::FerriteConfig::load(&startup_dirs.config);
+    let server_properties = properties.as_ref().ok().map(|cfg| cfg.server_properties());
+    let accepts_transfers = server_properties.is_some_and(|p| p.accepts_transfers);
+    let code_of_conduct = if server_properties.is_some_and(|p| p.enable_code_of_conduct) {
+        resource_pack::conduct(std::path::Path::new("codeofconduct"))?
+    } else {
+        Default::default()
+    };
+    let level_type = server_properties
+        .filter(|_| launch.generator.is_none())
+        .map_or("normal", |p| p.level_type.as_str());
+    let generator_settings = server_properties.map_or("{}", |p| p.generator_settings.as_str());
+    let flat_preset = matches!(level_type, "flat" | "minecraft:flat")
+        && effective_generator == WorldGenerator::Rust;
     let need_registry = effective_generator == WorldGenerator::Rust
         || effective_storage == StorageMode::Fworld
         || startup_dirs.world.is_some();
@@ -1326,18 +1340,20 @@ async fn run_server(
                 simd = ferrite_worldgen::noise::simd_capability_summary(),
                 "using pure-Rust parallel world generator"
             );
-            Some(std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
+            Some(game::level_preset::overworld(
                 seed,
                 registry,
                 &vanilla_data,
-            )))
+                level_type,
+                generator_settings,
+            )?)
         }
         WorldGenerator::Superflat => None,
     };
     // The nether and the end of a superflat world are generated like any other.
     let other_terrain: Option<std::sync::Arc<dyn game::ChunkGenerator>> = shared_registry
         .as_ref()
-        .filter(|_| terrain.is_none())
+        .filter(|_| terrain.is_none() || flat_preset)
         .map(|registry| {
             std::sync::Arc::new(game::RustGenerator::with_vanilla_data(
                 game::parse_seed(&config.worldgen.seed) as u64,
@@ -1394,7 +1410,9 @@ async fn run_server(
     let saved_spawn = level_root
         .as_deref()
         .and_then(|root| game::load_spawn(root).ok());
-    let spawn = if source.is_flat() || has_saved_spawn {
+    let spawn = if flat_preset && !has_saved_spawn && saved_spawn.is_none() {
+        [0, source.spawn_height(0, 0).unwrap_or(spawn[1]), 0]
+    } else if source.is_flat() || has_saved_spawn {
         spawn
     } else {
         saved_spawn.unwrap_or_else(|| source.initial_spawn().unwrap_or(spawn))
@@ -1431,7 +1449,7 @@ async fn run_server(
         spawn_protection,
         simulation_distance,
         resource_pack,
-    ) = match ferrite_config::FerriteConfig::load(&startup_dirs.config) {
+    ) = match properties {
         Ok(config) => {
             let unsupported = &config.paper_global().unsupported_settings;
             game::piston::ALLOW_HEADLESS_PISTONS.store(
@@ -1543,6 +1561,7 @@ async fn run_server(
             let provider =
                 std::sync::Arc::new(plugin_host::WorldStateProvider::new(host_dimensions));
             provider.set_command_sender(plugin_cmd_tx);
+            provider.expect_world(settings.seed, spawn);
             settings.state_provider = Some(std::sync::Arc::clone(&provider));
             if let Err(error) = host.install_state_provider(provider) {
                 tracing::warn!(%error, "installing the plugin state provider failed");
@@ -1617,6 +1636,12 @@ async fn run_server(
         }
     }
     let world = game::World::start_configured(Some(source), spawn, settings);
+    if let Some(host) = running_host.host()
+        && host.has_event_listener("server_loaded")
+        && let Err(error) = host.fire_event("server_loaded", &serde_json::json!({}))
+    {
+        tracing::warn!(%error, "telling plugins that the server is ready failed");
+    }
     let mut server = tokio::spawn(ferrite_net::serve(
         listener,
         ferrite_net::ServerConfig {
@@ -1641,6 +1666,8 @@ async fn run_server(
             read_timeout: ferrite_net::DEFAULT_READ_TIMEOUT,
             rate_limits,
             perform_username_validation,
+            accepts_transfers,
+            code_of_conduct: std::sync::Arc::new(code_of_conduct),
             resource_pack: resource_pack.map(std::sync::Arc::new),
             game: Some(world.sender.clone()),
             ..Default::default()

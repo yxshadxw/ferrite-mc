@@ -129,6 +129,12 @@ const OPTIONAL: &[&str] = &[
     "block_pos",
     "VillagerData",
     "PlayerCreated",
+    "Invisible",
+    "FireworksItem",
+    "start_interpolation",
+    // What plugins save on an entity, and what Paper does.
+    "BukkitValues",
+    "Paper",
 ];
 
 /// What a kind of entity always saves, besides the fields every entity has.

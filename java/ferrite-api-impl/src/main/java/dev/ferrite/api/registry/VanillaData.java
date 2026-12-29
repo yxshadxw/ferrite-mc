@@ -3,6 +3,7 @@ package dev.ferrite.api.registry;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.io.Reader;
@@ -188,6 +189,28 @@ public final class VanillaData {
         return this.root == null
                 ? Map.of()
                 : readDirectory(this.root.resolve(DATA).resolve(registry));
+    }
+
+    /** One file of a registry whose files can be mere numbers; {@code null} if there is none. */
+    public JsonElement value(String registry, String id) {
+        if (this.root == null) {
+            return null;
+        }
+        String name = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
+        return readAny(this.root.resolve(DATA).resolve(registry).resolve(name + ".json"));
+    }
+
+    /** One of the generator's reports; {@code null} if there is none. */
+    public JsonElement report(String name) {
+        return this.root == null ? null : readAny(this.root.resolve("reports").resolve(name + ".json"));
+    }
+
+    private static JsonElement readAny(Path file) {
+        try {
+            return JsonParser.parseString(Files.readString(file));
+        } catch (IOException | JsonParseException unreadable) {
+            return null;
+        }
     }
 
     /** A component an item has from the start, such as {@code max_stack_size}; {@code null} if none. */

@@ -438,7 +438,16 @@ impl PluginHost {
             native.tick_provider();
         }
         if let Some(jvm) = self.inner.jvm {
-            self.inner.scheduler.tick(Some(jvm));
+            // Tasks share the thread of the events and commands: plugins count on one main thread.
+            let scheduler = Arc::clone(&self.inner.scheduler);
+            if scheduler.has_due() {
+                self.host_call("tick", self.inner.config.call_timeout, move || {
+                    scheduler.tick(Some(jvm));
+                    Ok(())
+                })?;
+            } else {
+                scheduler.tick(None);
+            }
         }
         Ok(())
     }
@@ -549,7 +558,7 @@ impl PluginHost {
         if let Some(native) = &self.inner.native {
             native.register_plugin(&name);
         }
-        match self.load_one(&plugin, PluginPhase::PostWorld) {
+        match self.load_one(&plugin, PluginPhase::PostWorld, true) {
             Ok(info) => {
                 tracing::info!(
                     plugin = %info.name,
@@ -608,18 +617,7 @@ impl PluginHost {
         if let Some(native) = &self.inner.native {
             native.unregister_plugin(&canonical);
         }
-        let mut loaded = self
-            .inner
-            .loaded
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loaded
-            .loaded
-            .retain(|p| !p.name.eq_ignore_ascii_case(&canonical));
-        loaded.loaded_names.remove(&canonical.to_ascii_lowercase());
-        for alias in &info.provides {
-            loaded.loaded_names.remove(&alias.to_ascii_lowercase());
-        }
+        self.forget_loaded(&info);
         tracing::info!(plugin = %canonical, "JVM plugin hot-unloaded at runtime");
         Ok(true)
     }
@@ -654,10 +652,6 @@ impl PluginHost {
         if self.inner.stopped.swap(true, Ordering::SeqCst) {
             return ShutdownReport::default();
         }
-        if let Some(native) = &self.inner.native {
-            native.mark_stopped();
-            native.shutdown_provider();
-        }
         let mut report = ShutdownReport::default();
         if let (Some(jvm), Some(thread)) = (self.inner.jvm, self.inner.host_thread.as_ref()) {
             let response = thread.call(
@@ -682,6 +676,13 @@ impl PluginHost {
                 },
                 Err(error) => report.errors.push(error.to_string()),
             }
+        }
+        // Plugins still read and change the worlds while they are being disabled, so calls are
+        // refused only now, after what they changed was handed on.
+        if let Some(native) = &self.inner.native {
+            native.mark_stopped();
+            native.tick_provider();
+            native.shutdown_provider();
         }
         self.inner.scheduler.stop();
         if let Some(thread) = &self.inner.host_thread {
@@ -738,6 +739,7 @@ impl PluginHost {
             PluginPhase::Discovery => Vec::new(),
         };
         let mut report = LoadReport::default();
+        let mut created = Vec::new();
         for plugin in &plugins {
             let name = plugin.name().to_owned();
             if let Some(dependency) = self.missing_dependency(plugin) {
@@ -761,39 +763,93 @@ impl PluginHost {
             if let Some(native) = &self.inner.native {
                 native.register_plugin(&name);
             }
-            match self.load_one(plugin, phase) {
+            match self.load_one(plugin, phase, false) {
                 Ok(info) => {
+                    self.record_loaded(&info);
+                    created.push((plugin, info));
+                }
+                Err(error) => report.failed.push(self.load_failed(plugin, phase, &error)),
+            }
+        }
+        // A plugin may look for any other one as soon as it is enabled, so all of them exist first.
+        for (plugin, info) in created {
+            let enabled = match self.missing_dependency(plugin) {
+                Some(dependency) => {
+                    let _ = self.unload_plugin(&info.name);
+                    Err(HostError::PluginFailed {
+                        plugin: info.name.clone(),
+                        phase: "enable".into(),
+                        message: format!("required dependency '{dependency}' is not enabled"),
+                    })
+                }
+                None => self.enable_one(&info.name),
+            };
+            match enabled {
+                Ok(()) => {
                     tracing::info!(
                         plugin = %info.name,
                         version = %info.version,
                         phase = phase.as_str(),
                         "plugin enabled"
                     );
-                    self.record_loaded(&info);
                     report.loaded.push(info);
                 }
                 Err(error) => {
-                    // A plugin may have scheduled tasks before onEnable failed.
-                    self.inner.scheduler.cancel_plugin(&name);
-                    let failure = PluginFailure {
-                        plugin: Some(name.clone()),
-                        jar: plugin.source.clone(),
-                        phase,
-                        code: error.code().to_owned(),
-                        error: error.to_string(),
-                    };
-                    tracing::warn!(
-                        plugin = %name,
-                        phase = phase.as_str(),
-                        error = %failure.error,
-                        "plugin failed to load"
-                    );
-                    self.record_failure(&failure);
-                    report.failed.push(failure);
+                    self.forget_loaded(&info);
+                    report.failed.push(self.load_failed(plugin, phase, &error));
                 }
             }
         }
         report
+    }
+
+    fn load_failed(
+        &self,
+        plugin: &LoadedPlugin,
+        phase: PluginPhase,
+        error: &HostError,
+    ) -> PluginFailure {
+        let name = plugin.name().to_owned();
+        // A plugin may have scheduled tasks before onEnable failed.
+        self.inner.scheduler.cancel_plugin(&name);
+        let failure = PluginFailure {
+            plugin: Some(name.clone()),
+            jar: plugin.source.clone(),
+            phase,
+            code: error.code().to_owned(),
+            error: error.to_string(),
+        };
+        tracing::warn!(
+            plugin = %name,
+            phase = phase.as_str(),
+            error = %failure.error,
+            "plugin failed to load"
+        );
+        self.record_failure(&failure);
+        failure
+    }
+
+    fn enable_one(&self, name: &str) -> Result<()> {
+        let jvm = self.inner.jvm.ok_or(HostError::NotRunning)?;
+        let timeout = self.inner.config.call_timeout;
+        let java_name = name.to_owned();
+        let response = self.host_call("Bootstrap.enablePlugin", timeout, move || {
+            protocol::call_java_string(
+                jvm,
+                "dev/ferrite/host/Bootstrap",
+                "enablePlugin",
+                &java_name,
+            )
+        })?;
+        let parsed = protocol::parse_plugin_load(&response)?;
+        if parsed.ok {
+            return Ok(());
+        }
+        Err(HostError::PluginFailed {
+            plugin: name.to_owned(),
+            phase: parsed.phase,
+            message: parsed.message,
+        })
     }
 
     fn missing_dependency(&self, plugin: &LoadedPlugin) -> Option<String> {
@@ -817,9 +873,14 @@ impl PluginHost {
         })
     }
 
-    fn load_one(&self, plugin: &LoadedPlugin, phase: PluginPhase) -> Result<LoadedPluginInfo> {
+    fn load_one(
+        &self,
+        plugin: &LoadedPlugin,
+        phase: PluginPhase,
+        enable: bool,
+    ) -> Result<LoadedPluginInfo> {
         let data_folder = self.data_folder(plugin.name())?;
-        let payload = protocol::plugin_json(plugin, &data_folder)?;
+        let payload = protocol::plugin_json(plugin, &data_folder, enable)?;
         let jvm = self.inner.jvm.ok_or(HostError::NotRunning)?;
         let timeout = self.inner.config.call_timeout;
         let name = plugin.name().to_owned();
@@ -884,6 +945,18 @@ impl PluginHost {
             loaded.loaded_names.insert(name.to_ascii_lowercase());
         }
         loaded.loaded.push(info.clone());
+    }
+
+    fn forget_loaded(&self, info: &LoadedPluginInfo) {
+        let mut loaded = self
+            .inner
+            .loaded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loaded.loaded.retain(|other| other.name != info.name);
+        for name in std::iter::once(&info.name).chain(info.provides.iter()) {
+            loaded.loaded_names.remove(&name.to_ascii_lowercase());
+        }
     }
 
     fn record_failure(&self, failure: &PluginFailure) {
@@ -965,16 +1038,18 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 struct HostThread {
     jobs: Mutex<Option<Sender<Job>>>,
+    id: std::thread::ThreadId,
 }
 
 impl HostThread {
     fn start(name: &str) -> Result<Self> {
         let (sender, receiver) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || run_jobs(receiver))?;
         Ok(Self {
             jobs: Mutex::new(Some(sender)),
+            id: thread.thread().id(),
         })
     }
 
@@ -984,6 +1059,9 @@ impl HostThread {
         timeout: Duration,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        if std::thread::current().id() == self.id {
+            return work();
+        }
         let (result_tx, result_rx) = mpsc::sync_channel(1);
         let sender = self
             .jobs

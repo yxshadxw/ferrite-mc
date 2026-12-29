@@ -232,6 +232,12 @@ impl Scheduler {
         }
     }
 
+    /// Whether the next [`Self::tick`] has a task to run.
+    pub(crate) fn has_due(&self) -> bool {
+        let next = self.tick.load(Ordering::SeqCst) + 1;
+        self.lock().tasks.values().any(|task| task.due <= next)
+    }
+
     fn is_pending(&self, id: u64) -> bool {
         self.lock().tasks.contains_key(&id)
     }

@@ -97,9 +97,14 @@ fn permission(source: &Source, player: Uuid, level: u8) -> Answer {
     send(source, Action::SetPermission { player, level })
 }
 
-fn disconnect(source: &Source, player: Uuid, reason: PlainText) -> Answer {
+fn disconnect(source: &Source, player: Uuid, reason: PlainText, cause: &'static str) -> Answer {
     let reason = reason.0;
-    send(source, Action::Disconnect { player, reason })
+    let leave = Action::Disconnect {
+        player,
+        reason,
+        cause,
+    };
+    send(source, leave)
 }
 
 fn translated(key: &str, english: &str) -> PlainText {
@@ -173,7 +178,7 @@ fn kick_unlisted(source: &Source) -> Result<(), CommandError> {
             "multiplayer.disconnect.not_whitelisted",
             "You are not white-listed on this server!",
         );
-        disconnect(source, player, reason)?;
+        disconnect(source, player, reason, "WHITELIST")?;
     }
     Ok(())
 }
@@ -265,7 +270,7 @@ fn ban(ctx: &CommandContext<Source>) -> Answer {
                         "multiplayer.disconnect.banned",
                         "You are banned from this server",
                     );
-                    disconnect(source, *uuid, reason)?;
+                    disconnect(source, *uuid, reason, "BANNED")?;
                 }
             }
             Ok(new)
@@ -326,7 +331,7 @@ fn ban_ip(ctx: &CommandContext<Source>) -> Answer {
             "multiplayer.disconnect.ip_banned",
             "You have been IP banned from this server",
         );
-        disconnect(source, *player, reason)?;
+        disconnect(source, *player, reason, "IP_BANNED")?;
     }
     Ok(i32::try_from(players.len()).unwrap_or(i32::MAX))
 }
@@ -378,7 +383,7 @@ fn kick(ctx: &CommandContext<Source>) -> Answer {
     let default = ("multiplayer.disconnect.kicked", "Kicked by an operator");
     let (shown, _) = reason(ctx, default)?;
     for (player, name) in targets.iter().zip(names::players(source, &targets)) {
-        disconnect(source, *player, PlainText(shown.clone()))?;
+        disconnect(source, *player, PlainText(shown.clone()), "KICKED")?;
         told(
             source,
             "commands.kick.success",

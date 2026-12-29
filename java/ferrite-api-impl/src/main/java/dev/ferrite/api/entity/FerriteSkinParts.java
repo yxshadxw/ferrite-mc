@@ -7,6 +7,10 @@ public final class FerriteSkinParts implements SkinParts.Mutable {
 
     private int raw;
 
+    public void setRaw(int raw) {
+        this.raw = raw & 0x7F;
+    }
+
     public FerriteSkinParts(int raw) {
         this.raw = raw & 0x7F;
     }

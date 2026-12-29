@@ -45,7 +45,8 @@ public final class FerriteHelpMap implements HelpMap {
 
     @Override
     public synchronized Collection<HelpTopic> getHelpTopics() {
-        return List.copyOf(helpTopics.values());
+        // Plugins take their old topics out of this very collection.
+        return helpTopics.values();
     }
 
     @Override

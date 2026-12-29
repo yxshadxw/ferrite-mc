@@ -114,6 +114,49 @@ fn crop_boost(rng: &mut ferrite_entity::Rng) -> u8 {
 /// `performBonemeal`. `Some` means the target was valid, so the item is used up even when the
 /// success roll failed (saplings) or the crop did not change (a beetroot's `nextInt(2..5) / 3`).
 /// Grass blocks run [`grass_spread`].
+pub fn fertilize(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    state: u16,
+    rng: &mut ferrite_entity::Rng,
+    may: Option<impl FnOnce(&mut Vec<([i32; 3], u16)>) -> bool>,
+) -> Option<BoneMeal> {
+    let Some(may) = may else {
+        return apply_bone_meal(source, pos, state, rng);
+    };
+    // Plugins hear of the change before it happens, so what grew is taken back for the question.
+    // Grass and moss reach eight blocks far; kelp and bamboo only grow in their own column.
+    let mut before = std::collections::HashMap::new();
+    for dx in -9..=9 {
+        for dz in -9..=9 {
+            let up = if (dx, dz) == (0, 0) { 40 } else { 9 };
+            for dy in -up..=up {
+                let at = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+                if let Some(state) = source.block(at[0], at[1], at[2]) {
+                    before.insert(at, state);
+                }
+            }
+        }
+    }
+    let mut grown = apply_bone_meal(source, pos, state, rng)?;
+    if grown.changes.is_empty() {
+        return Some(grown);
+    }
+    for (at, _) in &grown.changes {
+        if let Some(&state) = before.get(at) {
+            let _ = source.set_block(at[0], at[1], at[2], state);
+        }
+    }
+    if !may(&mut grown.changes) {
+        return None;
+    }
+    for (at, state) in &grown.changes {
+        let _ = source.set_block(at[0], at[1], at[2], u32::from(*state));
+    }
+    Some(grown)
+}
+
+/// What bone meal does when nobody has a say in it.
 pub fn apply_bone_meal(
     source: &AnvilChunkSource,
     pos: [i32; 3],

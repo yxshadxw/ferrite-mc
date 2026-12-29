@@ -1,0 +1,127 @@
+{
+  "DataVersion": {
+    "official": 5023,
+    "ferrite": 5023,
+    "equal": true
+  },
+  "minecraft:broken/minecraft:iron_sword": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:crafted/minecraft:oak_planks": {
+    "official": 4,
+    "ferrite": 4,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:crouch_one_cm": {
+    "official": 100,
+    "ferrite": 100,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:damage_dealt": {
+    "official": 40,
+    "ferrite": 40,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:damage_taken": {
+    "official": 500,
+    "ferrite": 500,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:deaths": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:drop": {
+    "official": 2,
+    "ferrite": 2,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:jump": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:leave_game": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:mob_kills": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:play_time": {
+    "official": 338,
+    "ferrite": 328,
+    "equal": false
+  },
+  "minecraft:custom/minecraft:sneak_time": {
+    "official": 15,
+    "ferrite": 15,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:sprint_one_cm": {
+    "official": 100,
+    "ferrite": 100,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:time_since_death": {
+    "official": 0,
+    "ferrite": 0,
+    "equal": true
+  },
+  "minecraft:custom/minecraft:time_since_rest": {
+    "official": 21,
+    "ferrite": 25,
+    "equal": false
+  },
+  "minecraft:custom/minecraft:total_world_time": {
+    "official": 338,
+    "ferrite": 328,
+    "equal": false
+  },
+  "minecraft:custom/minecraft:walk_one_cm": {
+    "official": 200,
+    "ferrite": 200,
+    "equal": true
+  },
+  "minecraft:dropped/minecraft:stick": {
+    "official": 4,
+    "ferrite": 4,
+    "equal": true
+  },
+  "minecraft:killed/minecraft:chicken": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:killed_by/minecraft:cow": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:mined/minecraft:torch": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:picked_up/minecraft:torch": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:used/minecraft:iron_sword": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  },
+  "minecraft:used/minecraft:snowball": {
+    "official": 1,
+    "ferrite": 1,
+    "equal": true
+  }
+}

@@ -13,6 +13,7 @@ plugin downloads by itself (LuckPerms: `plugins/LuckPerms/libs`) can be put ther
 import hashlib
 import json
 import pathlib
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -60,28 +61,73 @@ def libraries(jar):
     return found
 
 
+SPACE = "{http://maven.apache.org/POM/4.0.0}"
+
+
+def maven_file(group, name, version, kind, repository):
+    """One file of an artifact, downloaded into `repository` unless it is there already."""
+    path = f"{group.replace('.', '/')}/{name}/{version}/{name}-{version}.{kind}"
+    file = repository / path
+    if not file.exists():
+        data = get(f"{MAVEN}/{path}")
+        if hashlib.sha1(data).hexdigest() != get(f"{MAVEN}/{path}.sha1").decode().split()[0]:
+            raise ValueError(f"wrong hash of {path}")
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(data)
+    return file
+
+
+def description(group, name, version, repository):
+    """The properties, managed versions and dependencies of a pom, with those of its parents."""
+    root = xml.etree.ElementTree.parse(maven_file(group, name, version, "pom", repository)).getroot()
+    parent = root.find(SPACE + "parent")
+    properties, managed, needs = {}, {}, []
+    if parent is not None:
+        above = [parent.findtext(SPACE + key) for key in ("groupId", "artifactId", "version")]
+        properties, managed, needs = description(*above, repository)
+    for entry in root.findall(f"{SPACE}properties/*"):
+        if isinstance(entry.tag, str):
+            properties[entry.tag.removeprefix(SPACE)] = (entry.text or "").strip()
+    properties.update({"project.groupId": group, "project.artifactId": name, "project.version": version})
+
+    def text(entry, key):
+        value = (entry.findtext(SPACE + key) or "").strip()
+        for _ in range(8):
+            value = re.sub(r"\$\{([^}]+)\}", lambda m: properties.get(m[1], m[0]), value)
+        return value
+
+    def entries(path):
+        for entry in root.findall("/".join(SPACE + part for part in path.split("/"))):
+            keys = ("groupId", "artifactId", "version", "scope", "optional", "type")
+            yield {key: text(entry, key) for key in keys}
+
+    for entry in entries("dependencyManagement/dependencies/dependency"):
+        if entry["scope"] == "import":
+            boms = description(entry["groupId"], entry["artifactId"], entry["version"], repository)
+            managed = {**boms[1], **managed}
+        else:
+            managed[entry["groupId"], entry["artifactId"]] = entry
+    return properties, managed, needs + list(entries("dependencies/dependency"))
+
+
 def fetch_library(coordinates, repository):
-    """Lays a library and the descriptions it builds on out as a local Maven repository."""
-    group, name, version = coordinates.split(":")[:3]
-    kinds = ["jar", "pom"]
-    while group:
-        pom = None
-        for kind in kinds:
-            path = f"{group.replace('.', '/')}/{name}/{version}/{name}-{version}.{kind}"
-            file = repository / path
-            if not file.exists():
-                data = get(f"{MAVEN}/{path}")
-                if hashlib.sha1(data).hexdigest() != get(f"{MAVEN}/{path}.sha1").decode().split()[0]:
-                    raise ValueError(f"wrong hash of {path}")
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(data)
-            pom = file
-        space = "{http://maven.apache.org/POM/4.0.0}"
-        parent = xml.etree.ElementTree.parse(pom).getroot().find(space + "parent")
-        if parent is None:
-            return
-        group, name, version = (parent.findtext(space + key) for key in ("groupId", "artifactId", "version"))
-        kinds = ["pom"]
+    """Lays a library and everything it needs to run out as a local Maven repository."""
+    waiting = [tuple(coordinates.split(":")[:3])]
+    done = set()
+    while waiting:
+        group, name, version = waiting.pop(0)
+        # The first version found is the nearest one, which wins.
+        if (group, name) in done:
+            continue
+        done.add((group, name))
+        maven_file(group, name, version, "jar", repository)
+        _, managed, needs = description(group, name, version, repository)
+        for need in needs:
+            known = managed.get((need["groupId"], need["artifactId"]), {})
+            scope = need["scope"] or known.get("scope") or "compile"
+            if scope in ("compile", "runtime") and need["optional"] != "true":
+                wanted = need["version"] or known.get("version", "")
+                waiting.append((need["groupId"], need["artifactId"], wanted))
 
 
 def listed():

@@ -1,75 +1,39 @@
 package dev.ferrite.api.entity;
 
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
-import dev.ferrite.api.internal.Unsupported;
 import dev.ferrite.api.item.FerriteItemNbt;
-import dev.ferrite.host.Bootstrap;
-import java.util.EnumMap;
+import dev.ferrite.api.item.FerriteItemTree;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
 import org.bukkit.Material;
 import org.bukkit.entity.Entity;
 import org.bukkit.inventory.EntityEquipment;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 
-/**
- * Six-slot {@link EntityEquipment} facade for non-player living entities.
- *
- * <p>Reads return defensive copies of the snapshot slots; writes update the snapshot and route
- * asynchronously to the entity's owning region via {@code entity.equipment_set_async} when the
- * embedded host is attached.
- */
+/** What a living entity that is not a player wears and holds, in its saved data. */
 public final class FerriteEntityEquipment implements EntityEquipment {
 
     public static final float DEFAULT_DROP_CHANCE = 0.085f;
 
-    private final Entity holder;
-    private final UUID entityUuid;
-    private final EnumMap<EquipmentSlot, ItemStack> slots = new EnumMap<>(EquipmentSlot.class);
-    private final EnumMap<EquipmentSlot, Float> dropChances = new EnumMap<>(EquipmentSlot.class);
+    private final FerriteEntity holder;
 
-    public FerriteEntityEquipment(
-            Entity holder, UUID entityUuid, Map<EquipmentSlot, ItemStack> initial) {
-        this(holder, entityUuid, initial, Map.of());
+    FerriteEntityEquipment(FerriteEntity holder) {
+        this.holder = holder;
     }
 
-    public FerriteEntityEquipment(
-            Entity holder,
-            UUID entityUuid,
-            Map<EquipmentSlot, ItemStack> initial,
-            Map<EquipmentSlot, Float> initialDropChances) {
-        this.holder = Objects.requireNonNull(holder, "holder");
-        this.entityUuid = Objects.requireNonNull(entityUuid, "entityUuid");
-        for (EquipmentSlot slot : EquipmentSlot.values()) {
-            if (isSupportedSlot(slot)) {
-                dropChances.put(slot, DEFAULT_DROP_CHANCE);
-            }
-        }
-        if (initial != null) {
-            for (var entry : initial.entrySet()) {
-                if (isSupportedSlot(entry.getKey()) && entry.getValue() != null && !entry.getValue().getType().isAir()) {
-                    slots.put(entry.getKey(), entry.getValue().clone());
-                }
-            }
-        }
-        if (initialDropChances != null) {
-            for (var entry : initialDropChances.entrySet()) {
-                if (isSupportedSlot(entry.getKey())
-                        && entry.getValue() != null
-                        && Float.isFinite(entry.getValue())) {
-                    dropChances.put(entry.getKey(), entry.getValue());
-                }
-            }
-        }
-    }
-
-    private static boolean isSupportedSlot(EquipmentSlot slot) {
-        return switch (slot) {
-            case HAND, OFF_HAND, FEET, LEGS, CHEST, HEAD, BODY, SADDLE -> true;
-            default -> false;
+    /** The name of a slot in the saved data; {@code null} for one entities do not have. */
+    private static String name(EquipmentSlot slot) {
+        return switch (Objects.requireNonNull(slot, "slot")) {
+            case HAND -> "mainhand";
+            case OFF_HAND -> "offhand";
+            case FEET -> "feet";
+            case LEGS -> "legs";
+            case CHEST -> "chest";
+            case HEAD -> "head";
+            case BODY -> "body";
+            case SADDLE -> "saddle";
+            default -> null;
         };
     }
 
@@ -80,25 +44,24 @@ public final class FerriteEntityEquipment implements EntityEquipment {
 
     @Override
     public void setItem(EquipmentSlot slot, ItemStack item, boolean silent) {
-        Objects.requireNonNull(slot, "slot");
-        ItemStack normalized = (item == null || item.getType().isAir() || item.getAmount() <= 0)
-                ? null
-                : item.clone();
-        if (isSupportedSlot(slot)) {
-            routeHostEquipmentWrite(slot, normalized);
+        String name = name(slot);
+        if (name == null) {
+            return;
         }
-        if (normalized == null) {
-            slots.remove(slot);
+        Map<String, Object> worn = new LinkedHashMap<>(FerriteItemTree.map(this.holder.get("equipment")));
+        if (item == null || item.getType().isAir() || item.getAmount() <= 0) {
+            worn.remove(name);
         } else {
-            slots.put(slot, normalized);
+            worn.put(name, FerriteItemNbt.itemTree(item));
         }
+        this.holder.put("equipment", worn.isEmpty() ? null : worn);
     }
 
     @Override
     public ItemStack getItem(EquipmentSlot slot) {
-        Objects.requireNonNull(slot, "slot");
-        ItemStack stored = slots.get(slot);
-        return stored == null ? null : stored.clone();
+        String name = name(slot);
+        Object tree = name == null ? null : FerriteItemTree.map(this.holder.get("equipment")).get(name);
+        return tree == null ? null : FerriteItemNbt.treeItem(tree);
     }
 
     @Override
@@ -235,75 +198,6 @@ public final class FerriteEntityEquipment implements EntityEquipment {
         setItem(EquipmentSlot.HEAD, null);
     }
 
-    private void routeHostEquipmentWrite(EquipmentSlot slot, ItemStack item) {
-        JsonObject req = new JsonObject();
-        req.addProperty("uuid", entityUuid.toString());
-        req.addProperty("slot", slot.name());
-        if (item == null || item.getType() == Material.AIR) {
-            req.add("item", com.google.gson.JsonNull.INSTANCE);
-        } else {
-            JsonObject patch = new JsonObject();
-            patch.addProperty("id", item.getType().getKey().asString());
-            patch.addProperty("count", Math.max(1, Math.min(99, item.getAmount())));
-            String nbtBase64 = FerriteItemNbt.encodeItemBase64(item);
-            if (nbtBase64 != null) {
-                patch.addProperty("nbt_base64", nbtBase64);
-            }
-            req.add("item", patch);
-        }
-        try {
-            String raw = Bootstrap.entityEquipmentSetAsync(req.toString());
-            JsonObject envelope = JsonParser.parseString(raw).getAsJsonObject();
-            if (envelope.has("ok") && envelope.get("ok").getAsBoolean()) {
-                return;
-            }
-            var errElem = envelope.get("error");
-            String code = envelope.has("code") && envelope.get("code").isJsonPrimitive()
-                    ? envelope.get("code").getAsString()
-                    : errElem != null && errElem.isJsonObject() && errElem.getAsJsonObject().has("code")
-                            ? errElem.getAsJsonObject().get("code").getAsString()
-                            : "host_error";
-            if ("state_unavailable".equals(code)
-                    || "unsupported".equals(code)
-                    || "java_exception".equals(code)) {
-                return;
-            }
-            throw new IllegalStateException(
-                    "entity.equipment_set_async failed (" + code + "): " + raw);
-        } catch (UnsatisfiedLinkError | NoClassDefFoundError ignored) {
-            // Pure-Java unit tests without JNI update the in-memory snapshot only.
-        }
-    }
-
-    private void routeHostDropChanceWrite(EquipmentSlot slot, float chance) {
-        JsonObject req = new JsonObject();
-        req.addProperty("uuid", entityUuid.toString());
-        req.addProperty("slot", slot.name());
-        req.addProperty("chance", chance);
-        try {
-            String raw = Bootstrap.entityDropChanceSetAsync(req.toString());
-            JsonObject envelope = JsonParser.parseString(raw).getAsJsonObject();
-            if (envelope.has("ok") && envelope.get("ok").getAsBoolean()) {
-                return;
-            }
-            var errElem = envelope.get("error");
-            String code = envelope.has("code") && envelope.get("code").isJsonPrimitive()
-                    ? envelope.get("code").getAsString()
-                    : errElem != null && errElem.isJsonObject() && errElem.getAsJsonObject().has("code")
-                            ? errElem.getAsJsonObject().get("code").getAsString()
-                            : "host_error";
-            if ("state_unavailable".equals(code)
-                    || "unsupported".equals(code)
-                    || "java_exception".equals(code)) {
-                return;
-            }
-            throw new IllegalStateException(
-                    "entity.drop_chance_set_async failed (" + code + "): " + raw);
-        } catch (UnsatisfiedLinkError | NoClassDefFoundError ignored) {
-            // Pure-Java unit tests without JNI update the in-memory snapshot only.
-        }
-    }
-
     @Override
     @Deprecated
     public float getItemInHandDropChance() {
@@ -378,24 +272,26 @@ public final class FerriteEntityEquipment implements EntityEquipment {
 
     @Override
     public Entity getHolder() {
-        return holder;
+        return this.holder.self();
     }
 
     @Override
     public float getDropChance(EquipmentSlot slot) {
-        Objects.requireNonNull(slot, "slot");
-        return dropChances.getOrDefault(slot, DEFAULT_DROP_CHANCE);
+        String name = name(slot);
+        Object chance = name == null ? null : FerriteItemTree.map(this.holder.get("drop_chances")).get(name);
+        return chance instanceof Number number ? number.floatValue() : DEFAULT_DROP_CHANCE;
     }
 
     @Override
     public void setDropChance(EquipmentSlot slot, float chance) {
-        Objects.requireNonNull(slot, "slot");
+        String name = name(slot);
         if (!Float.isFinite(chance)) {
             throw new IllegalArgumentException("drop chance must be finite");
         }
-        if (isSupportedSlot(slot)) {
-            routeHostDropChanceWrite(slot, chance);
+        if (name != null) {
+            Map<String, Object> chances = new LinkedHashMap<>(FerriteItemTree.map(this.holder.get("drop_chances")));
+            chances.put(name, chance);
+            this.holder.put("drop_chances", chances);
         }
-        dropChances.put(slot, chance);
     }
 }

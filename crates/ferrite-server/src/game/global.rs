@@ -187,6 +187,9 @@ pub struct GlobalPlayer {
     pub outbound: OutboundSender,
     /// What a player who starts to see this one is told after the entity itself.
     pub look: super::region::look::SharedLook,
+    /// What everyone reads when the player comes in, if a plugin changed it; `Some(None)` is
+    /// nothing.
+    pub join_message: Option<Option<PlainText>>,
     pub pos: [f64; 3],
     pub yaw: f32,
     pub pitch: f32,
@@ -224,6 +227,7 @@ impl GlobalPlayer {
             game_mode: 0,
             outbound,
             look: Default::default(),
+            join_message: None,
             pos: [0.5, 65.0, 0.5],
             yaw: 0.0,
             pitch: 0.0,
@@ -1488,13 +1492,17 @@ impl GlobalRegion {
         all_entries.push(p.info());
         let _ = p.outbound.send(packet(&PlayerInfoBatch(all_entries)));
         let join_fallback = format!("{} joined the game", p.name);
-        let join_msg = PlainText::translatable(
-            "multiplayer.player.joined",
-            &[self.shown_name(p.uuid, &p.name)],
-            Some("yellow"),
-            Some(&join_fallback),
-        );
-        self.broadcast(&join_msg.0);
+        let join_msg = p.join_message.take().unwrap_or_else(|| {
+            Some(PlainText::translatable(
+                "multiplayer.player.joined",
+                &[self.shown_name(p.uuid, &p.name)],
+                Some("yellow"),
+                Some(&join_fallback),
+            ))
+        });
+        if let Some(message) = join_msg {
+            self.broadcast(&message.0);
+        }
         let slot = *self.player_slots.entry(p.uuid).or_insert_with(|| {
             if let Some(reused) = self.free_slots.pop() {
                 reused
@@ -1699,7 +1707,18 @@ impl GlobalRegion {
         }
     }
     /// Validates a `serverbound_chat` message and broadcasts it as `player_chat`.
+    #[cfg(test)]
     pub fn chat(&mut self, id: Uuid, packet: &ServerboundChat) {
+        self.chat_as(id, packet, None);
+    }
+
+    /// Chat that plugins may have given another look or other readers.
+    pub(super) fn chat_as(
+        &mut self,
+        id: Uuid,
+        packet: &ServerboundChat,
+        spoken: Option<super::plugin_events::Spoken>,
+    ) {
         let Some(player) = self.players.get_mut(&id) else {
             return;
         };
@@ -1727,6 +1746,21 @@ impl GlobalRegion {
                 return;
             }
         };
+        if let Some(spoken) = spoken {
+            // What a plugin wrote carries no signature of the player.
+            let line = SystemChat {
+                content: spoken.line,
+                overlay: false,
+            };
+            for reader in self.players.values() {
+                let reads =
+                    (spoken.readers.as_ref()).is_none_or(|readers| readers.contains(&reader.uuid));
+                if reads && reader.chat_visibility == 0 {
+                    send(reader, &line);
+                }
+            }
+            return;
+        }
         let chat_type = player.chat_type;
         let name = match (&player.display_name, player.name.clone()) {
             (Some(name), _) => name.clone(),
@@ -1780,7 +1814,13 @@ impl GlobalRegion {
             let _ = p.outbound.send(message.clone());
         }
     }
+    #[cfg(test)]
     pub fn leave(&mut self, id: Uuid) {
+        self.leave_saying(id, None);
+    }
+
+    /// Takes a player out. Everyone reads `message` if it is given, `Some(None)` being nothing.
+    pub fn leave_saying(&mut self, id: Uuid, message: Option<Option<PlainText>>) {
         if let Some(p) = self.players.remove(&id) {
             let removed_slot = self.player_slots.remove(&id);
             if let Some(last) = removed_slot.and_then(|s| self.last_poses.get_mut(s as usize))
@@ -1826,13 +1866,17 @@ impl GlobalRegion {
             }
             self.hidden.retain(|(v, t)| *v != id && *t != id);
             let leave_fallback = format!("{} left the game", p.name);
-            let leave_msg = PlainText::translatable(
-                "multiplayer.player.left",
-                &[self.shown_name(id, &p.name)],
-                Some("yellow"),
-                Some(&leave_fallback),
-            );
-            self.broadcast(&leave_msg.0);
+            let leave_msg = message.unwrap_or_else(|| {
+                Some(PlainText::translatable(
+                    "multiplayer.player.left",
+                    &[self.shown_name(id, &p.name)],
+                    Some("yellow"),
+                    Some(&leave_fallback),
+                ))
+            });
+            if let Some(message) = leave_msg {
+                self.broadcast(&message.0);
+            }
         }
     }
     /// `World#strikeLightning`: a lightning bolt entity and its thunder for the overworld players

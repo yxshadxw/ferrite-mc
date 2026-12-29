@@ -1,3 +1,5 @@
+mod editors;
+pub use editors::*;
 mod stats;
 mod tag_query;
 use super::login::Property;
@@ -1281,6 +1283,13 @@ packet!(ServerLinks,140,Clientbound,{links:Vec<ServerLinkEntry>});
 packet!(CustomPayload,24,Clientbound,{channel:String,data:crate::codec::RestBytes});
 packet!(ServerboundCustomPayload,22,Serverbound,{channel:String,data:crate::codec::RestBytes});
 packet!(Transfer,132,Clientbound,{host:String,port:VarInt});
+packet!(SelectAdvancementsTab,87,Clientbound,{tab:Option<String>});
+fields!(TestSize {
+    x: VarInt,
+    y: VarInt,
+    z: VarInt
+});
+packet!(TestInstanceBlockStatus,129,Clientbound,{message:PlainText,size:Option<TestSize>});
 packet!(SetCamera,95,Clientbound,{entity:VarInt});
 packet!(PostEffects,83,Clientbound,{effects:Vec<String>});
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1341,6 +1350,7 @@ packet!(ClientboundContainerClose,17,Clientbound,{window:VarInt});
 // height, a chest lid). Two event bytes precede `block` (the block registry id).
 packet!(BlockEvent,7,Clientbound,{pos:crate::types::BlockPos,param_a:u8,param_b:u8,block:VarInt});
 packet!(SetHeldSlot,107,Clientbound,{slot:VarInt});
+packet!(OpenTitledScreen,60,Clientbound,{window:VarInt,menu:VarInt,title:crate::types::PlainText});
 packet!(OpenScreen,60,Clientbound,{window:VarInt,menu:VarInt,title:crate::types::Translatable});
 // `mount_screen_open`: the horse inventory screen for entity `entity` with `columns` chest columns.
 packet!(MountScreenOpen,42,Clientbound,{window:VarInt,columns:VarInt,entity:i32});
@@ -2212,6 +2222,17 @@ mod interaction_tests {
             ),
             (95, 83, 142, 143)
         );
+        roundtrip(SelectAdvancementsTab {
+            tab: Some("minecraft:story/root".into()),
+        });
+        roundtrip(TestInstanceBlockStatus {
+            message: PlainText("ok".into()),
+            size: Some(TestSize {
+                x: VarInt(1),
+                y: VarInt(2),
+                z: VarInt(3),
+            }),
+        });
         roundtrip(SetCamera {
             entity: VarInt(300),
         });

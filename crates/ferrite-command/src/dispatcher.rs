@@ -75,6 +75,15 @@ impl<S> CommandDispatcher<S> {
         self.nodes.len()
     }
 
+    /// The names of the commands `source` can use.
+    pub fn root_names(&self, source: &S) -> Vec<&str> {
+        self.root_literals()
+            .into_iter()
+            .filter(|&(_, id)| self.node(id).can_use(source))
+            .map(|(name, _)| name)
+            .collect()
+    }
+
     /// The root's literal children, in registration order (`/help` lists these).
     pub fn root_literals(&self) -> Vec<(&str, NodeId)> {
         self.node(ROOT)

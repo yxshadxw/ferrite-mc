@@ -44,6 +44,7 @@ pub mod fox;
 pub mod frog;
 pub mod goat;
 pub mod golem;
+pub mod guard;
 pub mod horse;
 mod id;
 mod index;

@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use arc_swap::ArcSwap;
 use ferrite_datapack::{Entry, Folder, Pack, Resources, Source};
@@ -17,6 +17,7 @@ use ferrite_loot::LootTables;
 use super::advancement_packets::Entry as Advancement;
 use super::commands_progress::Known;
 use super::crafting::RecipeCrafter;
+use super::plugin_recipes::{Changed, Overlay};
 use super::recipe_packets::Shown;
 use super::recipe_unlock::Rules;
 
@@ -34,6 +35,39 @@ pub struct Generation {
     tags: Option<Arc<ferrite_data::tags::Live>>,
     /// The same tags as clients are sent them.
     sent_tags: Option<BTreeMap<String, ferrite_datapack::Tags>>,
+    /// What the recipes are read from again when plugins change some.
+    recipe_files: OnceLock<Arc<RecipeFiles>>,
+}
+
+/// The files that make up the recipes.
+struct RecipeFiles {
+    recipes: Vec<Entry>,
+    item_tags: Vec<Entry>,
+    numbers: Vec<Entry>,
+    /// The recipes that are not the game's own.
+    changed: Vec<String>,
+}
+
+impl RecipeFiles {
+    fn of(source: &dyn Source, changed: Vec<String>) -> Self {
+        Self {
+            recipes: source.entries("recipe"),
+            item_tags: source.entries("tags/item"),
+            numbers: source.entries("context_int_provider"),
+            changed,
+        }
+    }
+}
+
+impl Source for RecipeFiles {
+    fn entries(&self, kind: &str) -> Vec<Entry> {
+        match kind {
+            "recipe" => self.recipes.clone(),
+            "tags/item" => self.item_tags.clone(),
+            "context_int_provider" => self.numbers.clone(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 static CURRENT: LazyLock<ArcSwap<Generation>> =
@@ -44,11 +78,37 @@ pub fn current() -> Arc<Generation> {
     CURRENT.load_full()
 }
 
-/// Makes `next` the generation in use.
+/// Held while the generation in use is replaced.
+static INSTALL: Mutex<()> = Mutex::new(());
+
+/// Makes `next` the generation in use, with the recipes of plugins.
 pub fn install(next: Generation) {
+    let _turn = INSTALL.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = match Overlay::current() {
+        Some(overlay) => next.with_plugins(&overlay),
+        None => next,
+    };
     ferrite_data::tags::set_live(next.tags.clone());
     ferrite_net::registry::set_tags(next.sent_tags.as_ref());
     CURRENT.store(Arc::new(next));
+}
+
+/// Works out the recipes again after plugins changed some.
+pub fn refresh() {
+    let _turn = INSTALL.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(overlay) = Overlay::current() {
+        CURRENT.store(Arc::new(current().with_plugins(&overlay)));
+    }
+}
+
+/// Waits for a change that is being worked out.
+pub fn settle() {
+    drop(INSTALL.lock());
+}
+
+fn next_number() -> u64 {
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    NUMBER.fetch_add(1, Ordering::Relaxed)
 }
 
 pub fn vanilla_data() -> Folder {
@@ -61,9 +121,8 @@ pub fn vanilla_data() -> Folder {
 impl Generation {
     /// The game's own data, read when it is needed.
     fn vanilla() -> Self {
-        static NUMBER: AtomicU64 = AtomicU64::new(0);
         Self {
-            number: NUMBER.fetch_add(1, Ordering::Relaxed),
+            number: next_number(),
             loot: OnceLock::new(),
             recipes: OnceLock::new(),
             rules: OnceLock::new(),
@@ -72,6 +131,48 @@ impl Generation {
             shown: OnceLock::new(),
             tags: None,
             sent_tags: None,
+            recipe_files: OnceLock::new(),
+        }
+    }
+
+    fn files(&self) -> &Arc<RecipeFiles> {
+        (self.recipe_files).get_or_init(|| Arc::new(RecipeFiles::of(&vanilla_data(), Vec::new())))
+    }
+
+    /// The recipes of the data packs, without those of plugins.
+    pub fn recipe_files(&self) -> &[Entry] {
+        &self.files().recipes
+    }
+
+    /// The same data packs with what plugins changed.
+    fn with_plugins(&self, overlay: &Overlay) -> Self {
+        let files = self.files();
+        let source = Changed {
+            recipes: overlay.apply(&files.recipes),
+            rest: &**files,
+        };
+        let (recipes, failures) = super::crafting::load(&source);
+        for failure in failures {
+            tracing::warn!(%failure, "a recipe cannot be used");
+        }
+        let changed = (source.recipes.iter())
+            .filter(|(id, _)| overlay.added.contains_key(id) || files.changed.contains(id))
+            .map(|(id, file)| (id.as_str(), Arc::clone(file)))
+            .collect();
+        let shown = recipes
+            .as_ref()
+            .map(|recipes| Arc::new(Shown::with_packs(recipes, &changed)));
+        Self {
+            number: next_number(),
+            loot: self.loot.clone(),
+            recipes: recipes.into(),
+            rules: self.rules.clone(),
+            advancements: self.advancements.clone(),
+            known: Arc::new(self.known().with_recipes(&source)).into(),
+            shown: shown.map_or_else(OnceLock::new, OnceLock::from),
+            tags: self.tags.clone(),
+            sent_tags: self.sent_tags.clone(),
+            recipe_files: Arc::clone(files).into(),
         }
     }
 
@@ -252,6 +353,11 @@ fn read(vanilla: &Path, packs: &[Arc<Pack>]) -> (Generation, Vec<String>) {
                 .map(|(registry, tags)| ((*registry).to_owned(), tags.clone()))
                 .collect()
         }),
+        recipe_files: Arc::new(RecipeFiles::of(
+            &source,
+            resources.changed("recipe").map(str::to_owned).collect(),
+        ))
+        .into(),
     };
     (next, failures)
 }

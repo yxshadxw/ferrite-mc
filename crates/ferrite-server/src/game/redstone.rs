@@ -84,9 +84,18 @@ pub trait RedstoneWorld {
     fn ticking(&self, _pos: [i32; 3]) -> bool {
         true
     }
+
+    /// Whether plugins let `who` press the plate.
+    fn may_press(&mut self, _plate: [i32; 3], _who: uuid::Uuid) -> bool {
+        true
+    }
 }
 
 impl<H: std::hash::BuildHasher> RedstoneWorld for RegionFluidWorld<'_, H> {
+    fn may_press(&mut self, plate: [i32; 3], who: uuid::Uuid) -> bool {
+        self.decide(true, |plugins| plugins.presses(plate, who))
+    }
+
     fn ticking(&self, pos: [i32; 3]) -> bool {
         RegionFluidWorld::ticking(self, pos[0], pos[2])
     }
@@ -727,6 +736,7 @@ fn is_signal_source_by_name(name: &str) -> bool {
             | "redstone_torch"
             | "redstone_wall_torch"
             | "redstone_block"
+            | "test_block"
             | "repeater"
             | "comparator"
             | "observer"
@@ -776,6 +786,7 @@ fn signal_toward(state: u16, output: u8, toward: Direction, wires: bool) -> u8 {
     let lit = |on: bool| if on { 15 } else { 0 };
     match block {
         "redstone_block" => 15,
+        "test_block" if property(state, "mode") == Some("start") => output.min(15),
         "redstone_torch" => lit(property_bool(state, "lit") && toward != Direction::Up),
         "redstone_wall_torch" => lit(property_bool(state, "lit") && facing(state) != Some(toward)),
         "lever" | "detector_rail" | "tripwire_hook" | "lectern" => {
@@ -1507,6 +1518,8 @@ pub struct Occupant {
     /// A minecart (detector rails ignore everything else) with what a comparator reads from it:
     /// a command block's success count or how full its container is.
     pub cart: Option<u8>,
+    /// Who it is, for plugins that decide whether a plate moves.
+    pub id: Option<uuid::Uuid>,
 }
 
 impl Occupant {
@@ -1518,6 +1531,7 @@ impl Occupant {
             height: 1.8,
             living: true,
             cart: None,
+            id: None,
         }
     }
 
@@ -1534,6 +1548,7 @@ impl Occupant {
             height,
             living: true,
             cart: None,
+            id: None,
         }
     }
 
@@ -1780,6 +1795,15 @@ impl Redstone {
     /// outputs this region computed. Dispensers use it for their rising edge.
     pub fn power_at(&self, world: &impl RedstoneWorld, pos: [i32; 3]) -> u8 {
         input_power(world, pos, &self.analog)
+    }
+
+    pub(super) fn test_pulse(&mut self, world: &mut impl RedstoneWorld, pos: [i32; 3], high: bool) {
+        if high {
+            self.analog.insert(pos, 15);
+        } else {
+            self.analog.remove(&pos);
+        }
+        self.after_change(world, pos, true);
     }
 
     pub fn tick(&mut self, world: &mut impl RedstoneWorld, players: &[[f64; 3]]) {
@@ -2631,10 +2655,14 @@ impl Redstone {
             // Stone and blackstone plates sense living entities only.
             let living_only =
                 plate.starts_with("stone_") || plate.starts_with("polished_blackstone_");
-            let count = occupants
+            let mut touching = occupants
                 .iter()
                 .filter(|o| (!living_only || o.living) && o.touches(pos))
-                .count();
+                .filter(|o| current > 0 || o.id.is_none_or(|who| world.may_press(pos, who)));
+            let count = match weighted_max {
+                Some(_) => touching.count(),
+                None => usize::from(touching.next().is_some()),
+            };
             let signal = match weighted_max {
                 Some(max) if count > 0 => {
                     let held = count.min(max) as f32;
@@ -4115,6 +4143,7 @@ mod tests {
             height: 0.7,
             living: true,
             cart: None,
+            id: None,
         };
         let cart = Occupant {
             living: false,
@@ -4148,6 +4177,7 @@ mod tests {
             height: 0.25,
             living: false,
             cart: None,
+            id: None,
         };
         let mut grid = Grid::new();
         grid.add(
@@ -4234,6 +4264,23 @@ mod tests {
         tick(&mut redstone, &mut grid, 1);
         assert_eq!(property(grid.state([1, 65, 0]), "power"), Some("15"));
         assert!(property_bool(grid.state([2, 64, 0]), "lit"));
+    }
+
+    #[test]
+    fn only_start_blocks_emit_a_test_pulse() {
+        let mut grid = Grid::new();
+        let mut redstone = Redstone::default();
+        for mode in ["start", "fail", "accept", "log"] {
+            let at = [0, 64, 0];
+            grid.add(at, make("test_block", &[("mode", mode)]));
+            redstone.test_pulse(&mut grid, at, true);
+            assert_eq!(
+                redstone.power_at(&grid, [1, 64, 0]),
+                if mode == "start" { 15 } else { 0 }
+            );
+            redstone.test_pulse(&mut grid, at, false);
+            assert_eq!(redstone.power_at(&grid, [1, 64, 0]), 0);
+        }
     }
 
     #[test]

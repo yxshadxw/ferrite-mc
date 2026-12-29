@@ -122,7 +122,7 @@ class RealWorldPluginCompatTest {
             // 7. Player address & world time/weather/broadcast.
             assertNotNull(player.getAddress());
             world.setTime(1000L);
-            assertEquals(1000L, world.getFullTime());
+            assertEquals(1000L, world.getTime());
             assertEquals(1, server.runtime().server().broadcastMessage("Hello Ferrite!"));
 
             // 8. Folia-style GlobalRegionScheduler / RegionScheduler / EntityScheduler & BossBar.

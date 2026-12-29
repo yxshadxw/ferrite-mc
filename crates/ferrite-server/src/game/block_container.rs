@@ -126,6 +126,31 @@ pub fn load_command_slots(source: &AnvilChunkSource, pos: [i32; 3], name: &str) 
     load_slots(source, pos, size)
 }
 
+/// The stacks of a block of [`command_slots`] in its saved data.
+pub(super) fn slots_of(data: &Compound, name: &str) -> Vec<ItemStack> {
+    let size = command_slots(name).unwrap_or(0);
+    match single_key(name) {
+        Some(key) => vec![match data.get(key) {
+            Some(Tag::Compound(stack)) => ItemStack::from_nbt(stack).unwrap_or_default(),
+            _ => ItemStack::empty(),
+        }],
+        None => items_of(data, size),
+    }
+}
+
+/// Puts what [`slots_of`] read back.
+pub(super) fn save_slots(data: &mut Compound, name: &str, items: &[ItemStack]) {
+    let Some(key) = single_key(name) else {
+        data.insert("Items".into(), save_items(items));
+        return;
+    };
+    let stack = items.first().filter(|stack| !stack.is_empty());
+    match stack.and_then(|stack| stack.to_nbt().ok()) {
+        Some(stack) => drop(data.insert(key.into(), Tag::Compound(stack))),
+        None => drop(data.shift_remove(key)),
+    }
+}
+
 /// `Container.setItem` on each slot of a block of [`command_slots`] that changed: what the
 /// block looks like and plays follows.
 pub fn store_command_slots(

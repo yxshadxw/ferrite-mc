@@ -5,10 +5,11 @@ use std::sync::{Arc, OnceLock};
 use std::collections::{HashMap, HashSet};
 
 use super::brew_recipes::BrewRecipes;
+use super::plugin_recipes::Precise;
 use ferrite_inventory::{CookingOutput, Crafter, EnchantRules, FurnaceKind, NoCrafting};
 use ferrite_item::{Component, ItemStack, Trim, component_ids};
 use ferrite_nbt::{Compound, List, Tag};
-use ferrite_recipe::{CookingKind, RecipeBook, RecipeKind};
+use ferrite_recipe::{CookingKind, Recipe, RecipeBook, RecipeKind};
 use serde_json::Value;
 
 /// Vanilla `CraftingMenu.slotChangedCraftingGrid`: the grid's result from the recipe book.
@@ -17,7 +18,7 @@ use serde_json::Value;
 /// are assembled by [`special_craft`]. A transmute recipe (dyeing a shulker box or bundle,
 /// cloning a map) keeps the components of its input stack, as `TransmuteRecipe.assemble` does
 /// with `transmuteCopy`; every other ordinary result is its item and count.
-pub(super) struct RecipeCrafter(RecipeBook, BrewRecipes);
+pub(super) struct RecipeCrafter(RecipeBook, BrewRecipes, HashMap<String, Precise>);
 
 /// The stack a recipe's `result` describes.
 fn result_stack(result: &ferrite_recipe::ItemStack) -> Option<ItemStack> {
@@ -61,7 +62,15 @@ impl RecipeCrafter {
             .iter()
             .map(|stack| if stack.is_empty() { None } else { stack.name() })
             .collect();
-        let Some(recipe) = self.0.match_crafting(&names, width, height) else {
+        let found = self.exact_first(
+            |allow| {
+                (self.0.match_crafting_where(&names, width, height, allow))
+                    .into_iter()
+                    .collect()
+            },
+            |precise, recipe| precise.fits(recipe, grid, width, self.0.tags()),
+        );
+        let Some(recipe) = found.first() else {
             return self.special(grid);
         };
         if let RecipeKind::CraftingTransmute(transmute) = &recipe.kind {
@@ -84,10 +93,32 @@ impl RecipeCrafter {
             id: recipe.id.clone(),
             item: result.item.clone(),
             count: result.count,
-            result: result_stack(result),
+            result: self.result_of(recipe),
             transmute: None,
             assembled: None,
         })
+    }
+
+    /// What `find` comes up with among the recipes with exact ingredients that `fits` agrees to,
+    /// else among the others.
+    fn exact_first<'a>(
+        &self,
+        find: impl Fn(&dyn Fn(&Recipe) -> bool) -> Vec<&'a Recipe>,
+        fits: impl Fn(&Precise, &Recipe) -> bool,
+    ) -> Vec<&'a Recipe> {
+        if self.2.is_empty() {
+            return find(&|_| true);
+        }
+        let exact = |recipe: &Recipe| self.2.get(&recipe.id).filter(|all| all.is_exact());
+        let mut found = find(&|recipe| exact(recipe).is_some_and(|all| fits(all, recipe)));
+        found.extend(find(&|recipe| exact(recipe).is_none()));
+        found
+    }
+
+    /// The stack an ordinary recipe makes.
+    fn result_of(&self, recipe: &Recipe) -> Option<ItemStack> {
+        let precise = self.2.get(&recipe.id).and_then(|all| all.result.clone());
+        precise.or_else(|| result_stack(recipe.result()?))
     }
 
     /// Tries every loaded `crafting_special_*` recipe. Only one can match a grid, so the first
@@ -177,11 +208,19 @@ impl RecipeCrafter {
     /// The cooking recipe of any kind (campfires included) for `input`.
     fn cooking_of(&self, kind: CookingKind, input: &ItemStack) -> Option<CookingOutput> {
         let name = input.name()?;
-        let recipe = self.0.match_cooking(kind, name)?;
+        let found = self.exact_first(
+            |allow| {
+                (self.0.match_cooking_where(kind, name, allow))
+                    .into_iter()
+                    .collect()
+            },
+            |precise, _| precise.accepts("ingredient", input),
+        );
+        let recipe = *found.first()?;
         let RecipeKind::Cooking(cooking) = &recipe.kind else {
             return None;
         };
-        let result = result_stack(&cooking.result)?;
+        let result = self.result_of(recipe)?;
         Some(CookingOutput {
             result,
             cook_time: i32::try_from(cooking.cooking_time).ok()?,
@@ -889,10 +928,14 @@ impl Crafter for RecipeCrafter {
         let Some(name) = input.name() else {
             return Vec::new();
         };
-        self.0
-            .stonecutting_options(name)
-            .into_iter()
-            .filter_map(|recipe| result_stack(recipe.result()?))
+        let mut found = self.exact_first(
+            |allow| self.0.stonecutting_options_where(name, allow),
+            |precise, _| precise.accepts("ingredient", input),
+        );
+        // Clients name an option by its place in the list they were sent.
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        (found.into_iter())
+            .filter_map(|recipe| self.result_of(recipe))
             .collect()
     }
 
@@ -955,11 +998,28 @@ impl RecipeCrafter {
         addition: &ItemStack,
     ) -> Option<(String, ItemStack)> {
         let base_stack = base;
+        let given = [
+            ("template", template),
+            ("base", base),
+            ("addition", addition),
+        ];
         let name_of = |stack: &ItemStack| if stack.is_empty() { None } else { stack.name() };
         let base = name_of(base)?;
         let (template, addition) = (name_of(template), name_of(addition));
         let tags = self.0.tags();
-        for recipe in self.0.recipes() {
+        let smithing = |allow: &dyn Fn(&Recipe) -> bool| {
+            let all = self.0.recipes().iter().filter(|recipe| {
+                matches!(
+                    recipe.kind,
+                    RecipeKind::SmithingTrim(_) | RecipeKind::SmithingTransform(_)
+                )
+            });
+            all.filter(|recipe| allow(recipe)).collect()
+        };
+        let accepts = |precise: &Precise, _: &Recipe| {
+            (given.iter()).all(|(name, stack)| precise.accepts(name, stack))
+        };
+        for recipe in self.exact_first(smithing, accepts) {
             if let RecipeKind::SmithingTrim(trim) = &recipe.kind {
                 if !slot_matches(&trim.template, template, tags)
                     || !trim.base.matches(base, tags)
@@ -997,6 +1057,10 @@ impl RecipeCrafter {
             {
                 continue;
             }
+            let precise = self.2.get(&recipe.id);
+            if precise.is_some_and(|precise| precise.fresh) {
+                return Some((recipe.id.clone(), self.result_of(recipe)?));
+            }
             let count = i32::try_from(transform.result.count).ok()?;
             // Vanilla `TransmuteRecipe.createWithOriginalComponents`: the result item keeps the
             // base item's components (enchantments, name, damage), so an enchanted diamond
@@ -1004,6 +1068,11 @@ impl RecipeCrafter {
             let mut out = base_stack.copy_with_count(count);
             out.item = ItemStack::from_name(&transform.result.item)?.item;
             add_components(&mut out, &transform.result);
+            if let Some(result) = precise.and_then(|precise| precise.result.as_ref()) {
+                for (id, component) in result.components.added() {
+                    out.components.insert(id, component.clone());
+                }
+            }
             return Some((recipe.id.clone(), out));
         }
         None
@@ -1067,7 +1136,14 @@ pub(super) fn load(
     let (brewing, bad) = BrewRecipes::read(source, &files);
     failures.extend(bad);
     tracing::info!(recipes = book.len(), "loaded crafting recipes");
-    (Some(Arc::new(RecipeCrafter(book, brewing))), failures)
+    (
+        Some(Arc::new(RecipeCrafter(
+            book,
+            brewing,
+            Precise::read(&files),
+        ))),
+        failures,
+    )
 }
 
 /// Loads the recipe book on a background thread so cold boot is not blocked and the first
@@ -1112,7 +1188,7 @@ impl RecipeCrafter {
         group: Option<i32>,
     ) -> Option<super::recipe_wire::Encoded> {
         let result = match recipe.result() {
-            Some(result) => result_stack(result)?,
+            Some(_) => self.result_of(recipe)?,
             None => ItemStack::empty(),
         };
         super::recipe_wire::encode_entry(recipe, self.0.tags(), index, group, &result)
@@ -1120,7 +1196,7 @@ impl RecipeCrafter {
 
     /// The body of `update_recipes` for these recipes; `base` is the game's own.
     pub(super) fn update_body(&self, base: &[u8]) -> Option<Vec<u8>> {
-        let result_of = |recipe: &ferrite_recipe::Recipe| result_stack(recipe.result()?);
+        let result_of = |recipe: &Recipe| self.result_of(recipe);
         super::recipe_wire::update_body(base, &self.0, &|_| true, &[], &result_of)
     }
 }

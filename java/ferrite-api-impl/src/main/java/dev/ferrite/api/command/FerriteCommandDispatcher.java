@@ -93,7 +93,8 @@ public final class FerriteCommandDispatcher {
             return false;
         }
 
-        if (sender instanceof FerritePlayer player) {
+        // The server has already asked the listeners about what it passes on.
+        if (askServer && sender instanceof FerritePlayer player) {
             PlayerCommandPreprocessEvent event =
                     new PlayerCommandPreprocessEvent(player, "/" + message);
             runtime.plugins().callEvent(event);
@@ -118,7 +119,10 @@ public final class FerriteCommandDispatcher {
             if (askServer && askServer(sender, message)) {
                 return true;
             }
-            sender.sendMessage(UNKNOWN_COMMAND);
+            // The server has commands of its own, and answers itself when there is none.
+            if (askServer) {
+                sender.sendMessage(UNKNOWN_COMMAND);
+            }
             return false;
         }
         if (command instanceof PluginIdentifiableCommand identifiable

@@ -16,17 +16,36 @@ import org.bukkit.plugin.java.JavaPlugin;
  * still owns jar discovery and supplies the URLs, while this class supplies the small Paper
  * contract (identity, metadata, plugin registration) and keeps plugin resources child-first
  * so a plugin's own {@code config.yml} wins over the server classpath.
+ *
+ * <p>A class that a plugin does not have itself is looked for in the other loaded plugins, because
+ * plugins use each other's classes directly.
  */
 public final class FerritePluginClassLoader extends URLClassLoader
         implements ConfiguredPluginClassLoader {
 
+    static {
+        ClassLoader.registerAsParallelCapable();
+    }
+
     private final PluginMeta configuration;
-    private JavaPlugin plugin;
+    private final java.util.Collection<FerritePluginClassLoader> others;
+    private volatile JavaPlugin plugin;
     private java.util.function.Consumer<JavaPlugin> initializer = created -> {};
 
     public FerritePluginClassLoader(URL[] urls, ClassLoader parent, PluginMeta configuration) {
+        this(urls, parent, configuration, new java.util.concurrent.CopyOnWriteArraySet<>());
+    }
+
+    /** {@code group} holds the class loaders of all loaded plugins; this one adds itself. */
+    public FerritePluginClassLoader(
+            URL[] urls,
+            ClassLoader parent,
+            PluginMeta configuration,
+            java.util.Collection<FerritePluginClassLoader> group) {
         super(urls, parent);
         this.configuration = configuration;
+        this.others = group;
+        group.add(this);
     }
 
     /**
@@ -54,9 +73,29 @@ public final class FerritePluginClassLoader extends URLClassLoader
     public Class<?> loadClass(
             String name, boolean resolve, boolean checkGlobal, boolean checkLibraries)
             throws ClassNotFoundException {
-        // Ferrite has no Paper plugin groups (shared libraries between plugins). Resolve
-        // through this loader's normal parent-first delegation.
-        return super.loadClass(name, resolve);
+        try {
+            return super.loadClass(name, resolve);
+        } catch (ClassNotFoundException missing) {
+            // This loader's lock is free again here, so two plugins that look into each other at
+            // the same time do not wait for each other.
+            if (checkGlobal) {
+                for (FerritePluginClassLoader other : others) {
+                    if (other != this) {
+                        try {
+                            return other.loadClass(name, resolve, false, checkLibraries);
+                        } catch (ClassNotFoundException next) {
+                            // Not in that plugin either.
+                        }
+                    }
+                }
+            }
+            throw missing;
+        }
+    }
+
+    @Override
+    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+        return loadClass(name, resolve, true, true);
     }
 
     @Override
@@ -86,6 +125,7 @@ public final class FerritePluginClassLoader extends URLClassLoader
 
     @Override
     public void close() throws IOException {
+        others.remove(this);
         super.close();
     }
 }

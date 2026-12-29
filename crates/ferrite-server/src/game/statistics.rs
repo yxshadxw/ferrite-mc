@@ -1,4 +1,5 @@
 //! Region-owned counters. Only the existing player snapshot worker touches files.
+use super::automatic_scores::{Change, criterion};
 use ferrite_protocol::packets::play::{AwardStats, StatEntry};
 use std::{
     collections::BTreeMap,
@@ -35,19 +36,30 @@ pub(super) struct Counters {
     values: [Option<i32>; TYPES.len()],
     other: BTreeMap<String, BTreeMap<String, i32>>,
     read_failed: bool,
+    pub(super) changes: Option<Vec<Change>>,
 }
 
-fn path(player: &Path) -> PathBuf {
+fn stats_root(player: &Path) -> &Path {
     let dir = player.parent().unwrap();
-    let base = if dir.ends_with("playerdata") {
+    if dir.ends_with("playerdata") {
         dir.parent().unwrap_or(dir)
     } else {
         dir
-    };
-    base.join("stats").join(player.file_name().unwrap())
+    }
+}
+fn path(player: &Path) -> PathBuf {
+    stats_root(player)
+        .join("players/stats")
+        .join(player.file_name().unwrap())
 }
 impl Counters {
     fn add(&mut self, index: usize) {
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Add(
+                criterion("minecraft:custom", TYPES[index].1),
+                1,
+            ));
+        }
         let value = &mut self.values[index];
         *value = Some(value.unwrap_or_default().saturating_add(1));
     }
@@ -68,11 +80,18 @@ impl Counters {
         self.add(0)
     }
     pub(super) fn death(&mut self) {
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Add("deathCount".into(), 1));
+            events.push(Change::Reset(criterion("minecraft:custom", TYPES[3].1)));
+        }
         self.values[3] = Some(0);
         self.add(5);
         self.rest();
     }
     pub(super) fn rest(&mut self) {
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Reset(criterion("minecraft:custom", TYPES[6].1)));
+        }
         self.values[6] = Some(0);
     }
     pub(super) fn mined(&mut self, block: &str) {
@@ -88,11 +107,30 @@ impl Counters {
         self.award("minecraft:dropped", item, count);
         self.award("minecraft:custom", "minecraft:drop", 1);
     }
-    fn award(&mut self, category: &str, name: &str, count: i32) {
+    pub(super) fn custom_value(&self, key: &str) -> i32 {
+        self.other
+            .get("minecraft:custom")
+            .and_then(|values| values.get(key))
+            .copied()
+            .unwrap_or(0)
+    }
+    pub(super) fn award(&mut self, category: &str, name: &str, count: i32) {
         if count <= 0 {
             return;
         }
-        let values = self.other.entry(category.to_owned()).or_default();
+        if let Some(events) = &mut self.changes {
+            events.push(Change::Add(criterion(category, name), count));
+            if category == "minecraft:killed" {
+                events.push(Change::Add("totalKillCount".into(), count));
+                if name == "minecraft:player" {
+                    events.push(Change::Add("playerKillCount".into(), count));
+                }
+            }
+        }
+        if !self.other.contains_key(category) {
+            self.other.insert(category.to_owned(), BTreeMap::new());
+        }
+        let values = self.other.get_mut(category).unwrap();
         if let Some(value) = values.get_mut(name) {
             *value = value.saturating_add(count);
         } else {
@@ -143,7 +181,16 @@ impl Counters {
         struct Document {
             stats: BTreeMap<String, BTreeMap<String, i32>>,
         }
-        let doc: Document = serde_json::from_slice(&fs::read(path(player))?)?;
+        // Existing Ferrite worlds kept this directly under the world root.
+        let bytes = match fs::read(path(player)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::read(
+                stats_root(player)
+                    .join("stats")
+                    .join(player.file_name().unwrap()),
+            )?,
+            result => result?,
+        };
+        let doc: Document = serde_json::from_slice(&bytes)?;
         let mut result = Self {
             other: doc.stats,
             ..Self::default()
@@ -302,4 +349,22 @@ fn gameplay_counters_use_registry_ids_and_survive_restart() {
             value,
         }));
     }
+}
+
+#[test]
+fn use_legacy_statistics_only_until_the_first_vanilla_save() {
+    let root = tempfile::tempdir().unwrap();
+    let player = root.path().join("playerdata/test.json");
+    let old = root.path().join("stats/test.json");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(
+        &old,
+        r#"{"stats":{"minecraft:custom":{"minecraft:leave_game":7}}}"#,
+    )
+    .unwrap();
+    let mut stats = Counters::load(&player);
+    stats.leave();
+    stats.write(&player).unwrap();
+    assert!(root.path().join("players/stats/test.json").is_file());
+    assert_eq!(Counters::load(&player).values[0], Some(8));
 }

@@ -657,16 +657,34 @@ class ItemStackTest {
     }
 
     @Test
+    void itemsGoThroughBytesAndHoverTexts() {
+        ItemStack named = new ItemStack(Material.DIAMOND_SWORD);
+        named.editMeta(meta -> meta.setDisplayName("Blade"));
+        ItemStack[] items = {named, null, new ItemStack(Material.STONE, 5)};
+        ItemStack[] read = ItemStack.deserializeItemsFromBytes(ItemStack.serializeItemsAsBytes(items));
+        assertEquals(3, read.length);
+        assertEquals(named, read[0]);
+        assertTrue(read[1].isEmpty());
+        assertEquals(items[2], read[2]);
+        assertThrows(IllegalArgumentException.class,
+                () -> ItemStack.deserializeItemsFromBytes(new byte[] {1, 127, 0, 0, 0}));
+        // Other servers write the same compressed form.
+        assertEquals(0x1f, named.serializeAsBytes()[0]);
+
+        var hover = named.asHoverEvent().value();
+        assertEquals("minecraft:diamond_sword", hover.item().asString());
+        assertTrue(hover.dataComponents().containsKey(net.kyori.adventure.key.Key.key("custom_name")));
+        assertEquals(32, new ItemStack(Material.BREAD).getMaxItemUseDuration(null));
+        assertEquals(io.papermc.paper.inventory.ItemRarity.COMMON, new ItemStack(Material.STONE).getRarity());
+    }
+
+    @Test
     void unsupportedItemMethodsFailExplicitly() {
         ItemStack stack = new ItemStack(Material.DIAMOND, 1);
-        UnsupportedOperationException data =
-                assertThrows(UnsupportedOperationException.class, stack::getData);
-        assertTrue(data.getMessage().contains("ItemStack#getData"));
-        assertEquals(0, new ItemStack(Material.AIR).serializeAsBytes().length);
+        assertThrows(IllegalArgumentException.class, () -> new ItemStack(Material.AIR).serializeAsBytes());
         assertEquals(Material.DIAMOND, dev.ferrite.api.item.FerriteItemNbt
                 .decodeItemBytes(stack.serializeAsBytes(), Material.AIR, 1)
                 .getType());
-        assertThrows(UnsupportedOperationException.class, stack::getRarity);
         assertFalse(stack.getItemMeta().isHideTooltip());
         assertNotNull(stack.getItemMeta().getTool());
         assertNotNull(stack.getItemMeta().getEquippable());

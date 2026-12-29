@@ -439,6 +439,7 @@ pub fn tick_breath(
     }
     let low_air = state.air < BREATH_BELOW;
     if hurt > 0.0 {
+        store.blame(crate::guard::Blame::of("DRYOUT"));
         mob::hurt(store, key, hurt, None);
     }
     if low_air && in_water {

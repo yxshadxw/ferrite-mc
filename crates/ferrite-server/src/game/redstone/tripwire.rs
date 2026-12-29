@@ -319,7 +319,10 @@ impl Redstone {
         {
             return;
         }
-        let pressed = occupants.iter().any(|o| touches(o, pos, attached));
+        let pressed = occupants
+            .iter()
+            .filter(|o| touches(o, pos, attached))
+            .any(|o| was_pressed || o.id.is_none_or(|who| world.may_press(pos, who)));
         if pressed != was_pressed {
             let state = with_flag(state, "powered", pressed);
             self.write(world, pos, state);

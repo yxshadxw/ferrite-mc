@@ -162,7 +162,7 @@ class PaperApiRemainingMethodsTest {
         assertEquals(Material.DIAMOND_SWORD, decoded.getType());
         assertEquals(1, decoded.getAmount());
         assertEquals("Excalibur", decoded.getItemMeta().getDisplayName());
-        assertEquals(0, new ItemStack(Material.AIR).serializeAsBytes().length);
+        assertThrows(IllegalArgumentException.class, () -> new ItemStack(Material.AIR).serializeAsBytes());
 
         // Facade stacks are already server-side, so conversion is a no-op.
         assertSame(stone, stone.ensureServerConversions());

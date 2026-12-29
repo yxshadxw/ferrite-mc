@@ -19,5 +19,8 @@ public interface FerriteMainThread {
 
     void execute(Runnable task);
 
+    /** Runs what other threads sent, on this thread, once a tick. */
+    default void runWaiting() {}
+
     void shutdown();
 }

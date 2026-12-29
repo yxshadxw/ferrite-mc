@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use crate::config::PluginHostConfig;
 use crate::error::{HostError, Result};
 
-/// Event names supported by the host contract.
-pub const EVENTS: [&str; 39] = [
+/// Event names supported by the host contract. `HostEvents.java` is the same list.
+pub const EVENTS: [&str; 105] = [
     "player_join",
     "player_quit",
     "block_break",
@@ -43,7 +43,7 @@ pub const EVENTS: [&str; 39] = [
     "resource_pack_status",
     "inventory_drag",
     "mob_spawn",
-    "fire_spread",
+    "block_ignite",
     "entity_change_block",
     "player_teleport",
     "player_drop_item",
@@ -57,6 +57,72 @@ pub const EVENTS: [&str; 39] = [
     "block_redstone",
     "player_bed_enter",
     "player_bed_leave",
+    "server_loaded",
+    "entity_toggle_glide",
+    "player_toggle_flight",
+    "player_item_consume",
+    "player_interact_entity",
+    "player_item_damage",
+    "player_item_break",
+    "block_drop_item",
+    "player_bucket",
+    "block_damage",
+    "player_animation",
+    "block_spread",
+    "block_grow",
+    "block_form",
+    "block_fade",
+    "leaves_decay",
+    "block_burn",
+    "block_from_to",
+    "piston_extend",
+    "piston_retract",
+    "structure_grow",
+    "block_dispense",
+    "item_spawn",
+    "projectile_launch",
+    "entity_spawn",
+    "projectile_hit",
+    "entity_pickup_item",
+    "entity_target",
+    "potion_splash",
+    "player_changed_world",
+    "player_login",
+    "player_commands",
+    "tab_complete",
+    "player_channels",
+    "player_kick",
+    "inventory_open",
+    "inventory_creative",
+    "inventory_prepare",
+    "player_fish",
+    "block_pressed",
+    "item_moves",
+    "item_sucked",
+    "player_portal",
+    "portal_create",
+    "hanging_place",
+    "hanging_break",
+    "entities_loaded",
+    "entities_unloaded",
+    "block_fertilize",
+    "entity_block_form",
+    "entity_transform",
+    "player_shear",
+    "player_settings",
+    "server_command",
+    "vehicle_damage",
+    "vehicle_destroy",
+    "entity_mount",
+    "entity_dismount",
+    "entity_resurrect",
+    "item_despawn",
+    "lingering_splash",
+    "pickup_arrow",
+    "edit_book",
+    "take_lectern_book",
+    "advancement_done",
+    "entity_place",
 ];
 
 /// Whether `name` is one of the v1 events.
@@ -74,6 +140,14 @@ pub fn event_bit(name: &str) -> Option<(usize, u64)> {
 
 fn listener_bit(index: usize) -> (usize, u64) {
     (index / 64, 1u64 << (index % 64))
+}
+
+#[test]
+fn java_has_the_same_events() {
+    let java =
+        include_str!("../../../java/ferrite-host/src/main/java/dev/ferrite/host/HostEvents.java");
+    let names: Vec<&str> = java.split('"').skip(1).step_by(2).collect();
+    assert_eq!(names, EVENTS);
 }
 
 #[test]
@@ -147,7 +221,7 @@ pub struct CommandOutcome {
 }
 
 /// Result of firing one event.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EventOutcome {
     /// Whether a listener cancelled the event.
     pub cancelled: bool,
@@ -157,6 +231,8 @@ pub struct EventOutcome {
     pub dropped_exp: Option<i32>,
     /// Optional `PlayerRespawnEvent#setRespawnLocation` override.
     pub respawn_pos: Option<[f64; 3]>,
+    /// Everything listeners changed, by the names the event uses.
+    pub changes: serde_json::Map<String, Value>,
 }
 
 /// Request of `scheduler.schedule`.
@@ -247,7 +323,11 @@ pub(crate) fn config_json(config: &PluginHostConfig) -> Value {
 }
 
 /// The `Bootstrap.loadPlugin` metadata JSON for one plugin.
-pub(crate) fn plugin_json(plugin: &LoadedPlugin, data_folder: &Path) -> Result<String> {
+pub(crate) fn plugin_json(
+    plugin: &LoadedPlugin,
+    data_folder: &Path,
+    enable: bool,
+) -> Result<String> {
     let meta = &plugin.meta;
     let mut commands = Map::new();
     for (name, command) in &meta.commands {
@@ -273,6 +353,7 @@ pub(crate) fn plugin_json(plugin: &LoadedPlugin, data_folder: &Path) -> Result<S
         );
     }
     let value = json!({
+        "enable": enable,
         "name": meta.name.as_str(),
         "version": meta.version.as_str(),
         "main": meta.main.as_str(),
@@ -373,6 +454,7 @@ pub(crate) fn parse_event_result(response: &str) -> Result<EventOutcome> {
         keep_inventory,
         dropped_exp,
         respawn_pos,
+        changes: mutations.cloned().unwrap_or_default(),
     })
 }
 

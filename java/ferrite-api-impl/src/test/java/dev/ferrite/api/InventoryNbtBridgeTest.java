@@ -122,7 +122,7 @@ class InventoryNbtBridgeTest {
     void applyHostSnapshotDoesNotEchoBackToTheHost() {
         FerritePlayerInventory inventory = new FerritePlayerInventory(null);
         int[] pushed = {0};
-        inventory.setSnapshotSink(snapshot -> pushed[0]++);
+        inventory.setSink(change -> pushed[0]++);
         ItemStack[] contents = new ItemStack[PlayerInventorySnapshot.SIZE];
         ItemStack stack = new ItemStack(Material.EMERALD, 2);
         contents[0] = stack;
@@ -131,6 +131,7 @@ class InventoryNbtBridgeTest {
         assertEquals(Material.EMERALD, inventory.getItem(0).getType());
         assertEquals(2, inventory.getItem(0).getAmount());
         assertEquals(3, inventory.getHeldItemSlot());
+        inventory.flush();
         assertEquals(0, pushed[0]);
     }
 

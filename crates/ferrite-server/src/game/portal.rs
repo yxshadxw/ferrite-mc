@@ -433,6 +433,7 @@ pub fn create_portal(
     origin: [i32; 3],
     axis: Axis,
     border: &WorldBorderState,
+    may: impl FnOnce(&[([i32; 3], u16)]) -> bool,
 ) -> Option<[i32; 3]> {
     for (x, z) in create_chunks(origin) {
         source.with_loaded_chunk(x, z, |_| ())?;
@@ -557,6 +558,13 @@ pub fn create_portal(
             let state = if edge { obsidian } else { portal };
             blocks.insert(offset(base, along, up, 0), u32::from(state));
         }
+    }
+    let stands: Vec<_> = blocks
+        .iter()
+        .filter_map(|(at, state)| Some((*at, u16::try_from(*state).ok()?)))
+        .collect();
+    if !may(&stands) {
+        return None;
     }
     // One batch, so that a concurrent edit or a failed write leaves no half of a frame.
     let changes: Option<Vec<_>> = blocks
@@ -724,7 +732,7 @@ mod tests {
 
             let border = WorldBorderState::default();
             assert_eq!(
-                create_portal(&source, [x, 64, 0], Axis::X, &border),
+                create_portal(&source, [x, 64, 0], Axis::X, &border, |_| true),
                 None,
                 "a missing footprint chunk must defer portal creation"
             );
@@ -747,8 +755,8 @@ mod tests {
                 load_chunk(&source, chunk_x, chunk_z).await;
             }
 
-            let [bx, by, bz] =
-                create_portal(&source, [x, 64, 0], Axis::X, &border).expect("a portal is built");
+            let [bx, by, bz] = create_portal(&source, [x, 64, 0], Axis::X, &border, |_| true)
+                .expect("a portal is built");
             for dx in -1..=2 {
                 for dy in -1..=3 {
                     let expected = if dx == -1 || dx == 2 || dy == -1 || dy == 3 {

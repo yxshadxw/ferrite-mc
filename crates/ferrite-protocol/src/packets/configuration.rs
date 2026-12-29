@@ -106,7 +106,7 @@ impl Packet for RegistryData {
     const BOUND: Bound = Bound::Clientbound;
 }
 macro_rules! empty {
-    ($name:ident, $bound:ident) => {
+    ($name:ident, $id:literal, $bound:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct $name;
         impl Encode for $name {
@@ -118,14 +118,21 @@ macro_rules! empty {
             }
         }
         impl Packet for $name {
-            const ID: i32 = 3;
+            const ID: i32 = $id;
             const STATE: State = State::Configuration;
             const BOUND: Bound = Bound::$bound;
         }
     };
 }
-empty!(FinishConfiguration, Clientbound);
-empty!(AcknowledgeFinishConfiguration, Serverbound);
+empty!(FinishConfiguration, 3, Clientbound);
+empty!(AcknowledgeFinishConfiguration, 3, Serverbound);
+empty!(AcceptCodeOfConduct, 9, Serverbound);
+packet!(CodeOfConduct,20,Clientbound,{text:String});
+packet!(ConfigCookieRequest,0,Clientbound,{key:String});
+packet!(ConfigStoreCookie,11,Clientbound,{key:String,payload:Vec<u8>});
+packet!(ConfigTransfer,12,Clientbound,{host:String,port:VarInt});
+packet!(ConfigCookieResponse,1,Serverbound,{key:String,payload:Option<Vec<u8>>});
+packet!(ConfigCustomClick,8,Serverbound,{action:super::play::CustomClickAction});
 packet!(ClientInformation, 0, Serverbound, {locale:String,view_distance:i8,chat_mode:VarInt,chat_colors:bool,skin_parts:u8,main_hand:VarInt,text_filtering:bool,server_listing:bool,particle_status:VarInt});
 packet!(ConfigurationDisconnect, 2, Clientbound, {reason:crate::types::PlainText});
 
@@ -164,4 +171,41 @@ fn configuration_resource_pack_roundtrip() {
         answer
     );
     assert!(ResourcePackResponse::decode(&mut &body[..16]).is_err());
+}
+
+#[test]
+fn configuration_actions_roundtrip() {
+    fn rt<T: Packet + Decode + PartialEq + std::fmt::Debug>(value: T) {
+        let mut b = Vec::new();
+        value.encode(&mut b);
+        assert_eq!(T::decode(&mut b.as_slice()).unwrap(), value);
+        if !b.is_empty() {
+            assert!(T::decode(&mut &b[..b.len() - 1]).is_err());
+        }
+    }
+    rt(CodeOfConduct {
+        text: "rules".into(),
+    });
+    rt(AcceptCodeOfConduct);
+    rt(ConfigCookieRequest {
+        key: "test:id".into(),
+    });
+    rt(ConfigCookieResponse {
+        key: "test:id".into(),
+        payload: None,
+    });
+    rt(ConfigStoreCookie {
+        key: "test:id".into(),
+        payload: vec![7],
+    });
+    rt(ConfigTransfer {
+        host: "localhost".into(),
+        port: VarInt(25565),
+    });
+    rt(ConfigCustomClick {
+        action: super::play::CustomClickAction {
+            id: "test:x".into(),
+            payload: super::play::ClickPayload(None),
+        },
+    });
 }

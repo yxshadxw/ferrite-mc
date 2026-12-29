@@ -109,6 +109,9 @@ impl FlatGenerator {
 }
 
 impl ChunkGenerator for FlatGenerator {
+    fn is_flat_preset(&self) -> bool {
+        true
+    }
     fn generate(&self, _: Dimension, _: i32, _: i32) -> anyhow::Result<Generated> {
         let made = (self.chunk).get_or_init(|| self.build().map_err(|error| format!("{error:#}")));
         let (chunk, light) = made.clone().map_err(anyhow::Error::msg)?;
