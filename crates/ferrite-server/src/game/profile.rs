@@ -286,6 +286,17 @@ impl Profiler {
             .is_some_and(|last| last.elapsed() <= REGION_STALE)
     }
 
+    /// The last 10 s of tick times and the 5 s tick rate of every region still ticking.
+    pub fn current_regions(&self) -> Vec<(ferrite_profiler::MsptStats, f64)> {
+        (0..self.monitor.regions() as u32)
+            .filter(|&slot| self.region_is_current(slot))
+            .filter_map(|slot| {
+                let tps = self.region_tps(slot)?;
+                Some((self.monitor.mspt_of(slot)?.last_10s, tps.last_5s))
+            })
+            .collect()
+    }
+
     fn region_tps(&self, slot: u32) -> Option<Tps> {
         if self.monitor.region_ticks(slot)? == 0 {
             return None;

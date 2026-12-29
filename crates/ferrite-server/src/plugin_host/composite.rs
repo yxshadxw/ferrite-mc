@@ -59,6 +59,50 @@ impl ServerHooks for CompositeHooks {
         }
     }
 
+    fn has_inbound_packet_listeners(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.has_inbound_packet_listeners())
+    }
+
+    fn packet_inbound(
+        &self,
+        id: uuid::Uuid,
+        packet_id: i32,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        for layer in &self.layers {
+            if layer.has_inbound_packet_listeners()
+                && !layer.packet_inbound(id, packet_id, payload)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn has_outbound_packet_listeners(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| layer.has_outbound_packet_listeners())
+    }
+
+    fn packet_outbound(
+        &self,
+        id: uuid::Uuid,
+        packet_id: i32,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        for layer in &self.layers {
+            if layer.has_outbound_packet_listeners()
+                && !layer.packet_outbound(id, packet_id, payload)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn player_joined(&self, id: uuid::Uuid, name: &str) -> Result<(), Error> {
         for layer in &self.layers {
             layer.player_joined(id, name)?;
@@ -623,5 +667,53 @@ mod tests {
             .unwrap();
         assert!(res.handled);
         assert_eq!(res.messages.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod packet_tests {
+    use super::super::ProfiledHooks;
+    use super::*;
+    use uuid::Uuid;
+
+    struct Quiet;
+    impl ServerHooks for Quiet {
+        fn has_inbound_packet_listeners(&self) -> bool {
+            false
+        }
+        fn has_outbound_packet_listeners(&self) -> bool {
+            false
+        }
+        fn packet_outbound(&self, _: Uuid, _: i32, _: &[u8]) -> Result<bool, Error> {
+            panic!("asked although it has no hook");
+        }
+    }
+
+    /// Drops packet 7 in both directions.
+    struct Drops;
+    impl ServerHooks for Drops {
+        fn packet_inbound(&self, _: Uuid, id: i32, _: &[u8]) -> Result<bool, Error> {
+            Ok(id != 7)
+        }
+        fn packet_outbound(&self, _: Uuid, id: i32, _: &[u8]) -> Result<bool, Error> {
+            Ok(id != 7)
+        }
+    }
+
+    /// The running server always wraps its plugins this way.
+    #[test]
+    fn packet_hooks_reach_the_plugin_through_the_wrappers() {
+        let wrap = |layers| ProfiledHooks::wrap(CompositeHooks::combine(layers).unwrap());
+        let hooks = wrap(vec![Arc::new(Quiet) as _, Arc::new(Drops) as _]);
+        assert!(hooks.has_inbound_packet_listeners() && hooks.has_outbound_packet_listeners());
+        for (id, allowed) in [(6, true), (7, false)] {
+            assert_eq!(hooks.packet_inbound(Uuid::nil(), id, &[]).unwrap(), allowed);
+            assert_eq!(
+                hooks.packet_outbound(Uuid::nil(), id, &[]).unwrap(),
+                allowed
+            );
+        }
+        let quiet = wrap(vec![Arc::new(Quiet) as _, Arc::new(Quiet) as _]);
+        assert!(!quiet.has_inbound_packet_listeners() && !quiet.has_outbound_packet_listeners());
     }
 }

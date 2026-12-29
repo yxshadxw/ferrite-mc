@@ -357,6 +357,8 @@ pub struct AnvilChunkSource {
     fworld: Option<Arc<FworldStore>>,
     /// Opt-in parallel `ferrite-light` pool toggle (default off).
     lighting_pool: AtomicBool,
+    /// Chunks of regions that panicked: they keep their last save.
+    unsaved: RwLock<Vec<ferrite_region::Lost>>,
     /// Guards overlapping background batch relight tasks.
     relight_in_flight: AtomicBool,
     /// Shared per-dimension `LightPool` instance keyed by worker count.
@@ -476,6 +478,7 @@ impl AnvilChunkSource {
             region_compression,
             fworld: None,
             lighting_pool: AtomicBool::new(false),
+            unsaved: Default::default(),
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
@@ -532,6 +535,7 @@ impl AnvilChunkSource {
                 has_chunks: AtomicBool::new(has_chunks),
             })),
             lighting_pool: AtomicBool::new(false),
+            unsaved: Default::default(),
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
@@ -588,6 +592,7 @@ impl AnvilChunkSource {
             region_compression: RegionCompression::Zlib,
             fworld: None,
             lighting_pool: AtomicBool::new(false),
+            unsaved: Default::default(),
             relight_in_flight: AtomicBool::new(false),
             light_pool: Mutex::new(None),
             shared_encoder: RwLock::new(Arc::new(FrameEncoder::new_compressed(Some(256), 6, true))),
@@ -2426,8 +2431,21 @@ impl AnvilChunkSource {
         let _guard = self.flush_lock.lock().await;
         self.flush_chunk_locked(x, z).await
     }
+    /// Never saves the chunks of `lost` again: their region panicked and may have left them, and
+    /// what stood in them, half changed.
+    pub fn leave_unsaved(&self, lost: ferrite_region::Lost) {
+        let mut unsaved = self.unsaved.write().unwrap_or_else(|e| e.into_inner());
+        unsaved.push(lost);
+    }
+    fn left_unsaved(&self, x: i32, z: i32) -> bool {
+        let unsaved = self.unsaved.read().unwrap_or_else(|e| e.into_inner());
+        (unsaved.iter()).any(|lost| lost.owned(ferrite_region::ChunkPos(x, z)))
+    }
     /// [`Self::flush_chunk`] for a caller that already holds `flush_lock`.
     async fn flush_chunk_locked(self: &Arc<Self>, x: i32, z: i32) -> anyhow::Result<()> {
+        if self.left_unsaved(x, z) {
+            return Ok(());
+        }
         // A generated column has no dirty entry: it is still cached and has to reach disk like
         // a modified one. `dirty_version` distinguishes the two cases for the cleanup below.
         let item = {
@@ -2517,6 +2535,9 @@ impl AnvilChunkSource {
                     for shard_lock in &self.shards {
                         let shard = shard_lock.read();
                         for (&(x, z), d) in &shard.dirty {
+                            if self.left_unsaved(x, z) {
+                                continue;
+                            }
                             seen.insert((x, z));
                             items.push((
                                 x,
@@ -2529,6 +2550,7 @@ impl AnvilChunkSource {
                         for (&(x, z), entry) in &shard.entries {
                             if let Entry::Ready(Ok(column), _) = entry
                                 && column.generated
+                                && !self.left_unsaved(x, z)
                                 && seen.insert((x, z))
                             {
                                 items.push((
@@ -2652,12 +2674,16 @@ impl AnvilChunkSource {
                 for shard_lock in &self.shards {
                     let shard = shard_lock.read();
                     for (&(x, z), d) in &shard.dirty {
+                        if self.left_unsaved(x, z) {
+                            continue;
+                        }
                         seen.insert((x, z));
                         items.push((x, z, Arc::clone(&d.chunk), d.light.clone(), Some(d.version)));
                     }
                     for (&(x, z), entry) in &shard.entries {
                         if let Entry::Ready(Ok(column), _) = entry
                             && column.generated
+                            && !self.left_unsaved(x, z)
                             && seen.insert((x, z))
                         {
                             items.push((

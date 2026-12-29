@@ -636,6 +636,9 @@ fn decode_container_ref(
     if global_bits <= kind.max_bits() || global_bits > 32 {
         return Err(ChunkNbtError::Palette(crate::PaletteError::InvalidBits));
     }
+    if ids.is_empty() {
+        return Err(ChunkNbtError::Invalid("empty palette"));
+    }
     if ids.len() == 1 {
         return Ok(PalettedContainer::new(kind, ids[0], global_bits)?);
     }

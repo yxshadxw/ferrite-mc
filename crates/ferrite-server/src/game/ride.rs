@@ -1246,7 +1246,7 @@ mod tests {
                 leasher: None,
                 target: None,
             });
-        let steps = plan(&state);
+        let steps = steps_for(&state, rider, vehicle);
         assert_eq!(
             steps,
             [Step::Move {

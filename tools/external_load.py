@@ -7,6 +7,7 @@ import shutil
 import socket
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -31,6 +32,23 @@ def usage(process):
     return (int(ticks[13]) + int(ticks[14])) / os.sysconf("SC_CLK_TCK"), int(peak.split()[1])
 
 
+def resident_kib(process):
+    status = (Path("/proc") / str(process.pid) / "status").read_text().splitlines()
+    return int(next(line for line in status if line.startswith("VmRSS:")).split()[1])
+
+
+def write_stages(path, first, last):
+    """Self time of each tick stage while the bots were active, in ms per wall second."""
+    seconds = last[0] - first[0]
+    rows = [(key.split('"')[1], (value - first[1].get(key, 0.0)) / seconds)
+            for key, value in last[1].items()]
+    with path.open("w") as output:
+        writer = csv.writer(output)
+        writer.writerow(["stage", "self_ms_per_s"])
+        writer.writerows((name, round(value, 2)) for name, value in
+                         sorted(rows, key=lambda row: -row[1]) if value >= 0.01)
+
+
 def stop(process):
     if process.poll() is None:
         process.terminate()
@@ -41,14 +59,15 @@ def stop(process):
             process.wait()
 
 
-def run(folder, n, scenario, seconds, settle, server_bin, bots_bin):
+def run(folder, n, scenario, seconds, settle, server_bin, bots_bin, extra_config="",
+        bots_nice=0, hostile=0):
     folder.mkdir(parents=True)
     port, metrics = free_port(), free_port()
     while metrics == port:
         metrics = free_port()
     env = dict(os.environ, FERRITE_VANILLA_ROOT=str(ROOT / "vanilla/26.3/generated"))
     for key in list(env):
-        if key.startswith("BOTS_"):
+        if key.startswith("BOTS_") and key != "BOTS_PACKETS":
             del env[key]
     env.update(BOTS_ADDR=f"127.0.0.1:{port}", BOTS_VIEW="10", BOTS_WALK_SECS=str(seconds), BOTS_SETTLE_SECS=str(settle))
     if scenario == "explore":
@@ -66,6 +85,7 @@ enforce-secure-profile = false
 view-distance = 10
 max-players = {max(n, 2000)}
 metrics-bind = "127.0.0.1:{metrics}"
+{extra_config}
 """)
         redstone = scenario == "redstone"
         combat = scenario == "combat"
@@ -85,15 +105,19 @@ metrics-bind = "127.0.0.1:{metrics}"
                 raise TimeoutError("server startup")
             if redstone:
                 external_redstone_load.prepare(server.stdin, folder / "server.log")
-            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output:
+            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output, (folder / "hostile.log").open("w") as attack_log:
                 writer = csv.writer(output)
                 writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
-                                 "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking"])
-                bots = subprocess.Popen([bots_bin, "--cli", str(n)], env=env, stdout=client,
+                                 "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking",
+                                 "region_avg_10s_ms", "region_p99_10s_ms", "region_tps_5s",
+                                 "server_rss_kib"])
+                bots = subprocess.Popen(["nice", "-n", str(bots_nice), bots_bin, "--cli", str(n)], env=env, stdout=client,
                                         stderr=subprocess.STDOUT)
                 start = time.monotonic()
                 powered = False
+                attack = None
                 combat_started = False
+                first_stages = last_stages = None
                 try:
                     while bots.poll() is None:
                         elapsed = time.monotonic() - start
@@ -101,17 +125,24 @@ metrics-bind = "127.0.0.1:{metrics}"
                             raise TimeoutError("bot run")
                         try:
                             data = (*usage(server), *usage(bots))
+                            resident = resident_kib(server)
                         except (OSError, StopIteration):
                             if bots.poll() is not None:
                                 break
                             raise
                         try:
                             with urllib.request.urlopen(f"http://127.0.0.1:{metrics}/metrics", timeout=1) as response:
-                                values = dict(line.split()[:2] for line in response.read().decode().splitlines()
-                                              if line.startswith("ferrite_mspt_10s{"))
+                                values = dict(line.rsplit(" ", 1) for line in response.read().decode().splitlines()
+                                              if line and not line.startswith("#"))
                         except OSError:
                             values = {}
                         walking = "WALKING" in (folder / "bots.log").read_text(errors="replace")
+                        if hostile and walking and attack is None:
+                            attack = subprocess.Popen(
+                                ["nice", "-n", str(bots_nice), sys.executable,
+                                 ROOT / "tools/hostile_load.py", str(port), "--clients",
+                                 str(hostile), "--seconds", str(max(1, seconds - 15))],
+                                stdout=attack_log, stderr=subprocess.STDOUT)
                         if combat and walking and not combat_started:
                             server.stdin.write("fill -4 249 -4 4 249 4 minecraft:stone\n")
                             server.stdin.write("tp @a 0.5 250 0.5 0 0\n")
@@ -123,13 +154,25 @@ metrics-bind = "127.0.0.1:{metrics}"
                         writer.writerow([round(elapsed, 2), *data,
                                          values.get('ferrite_mspt_10s{stat="avg"}'),
                                          values.get('ferrite_mspt_10s{stat="p99"}'),
-                                         int(walking)])
+                                         int(walking),
+                                         values.get('ferrite_region_mspt_10s{stat="avg"}'),
+                                         values.get('ferrite_region_mspt_10s{stat="p99"}'),
+                                         values.get("ferrite_region_tps_5s"), resident])
+                        stages = {key: float(value) for key, value in values.items()
+                                  if key.startswith("ferrite_stage_self_ms_total")}
+                        if walking and stages:
+                            first_stages = first_stages or (elapsed, stages)
+                            last_stages = (elapsed, stages)
                         output.flush()
                         time.sleep(1)
                     if bots.returncode or f"DONE: bots={n}," not in (folder / "bots.log").read_text(errors="replace"):
                         raise RuntimeError("incomplete bot run")
+                    if first_stages and last_stages[0] > first_stages[0]:
+                        write_stages(folder / "stages.csv", first_stages, last_stages)
                 finally:
                     stop(bots)
+                    if attack:
+                        stop(attack)
         finally:
             stop(server)
             if server.stdin:
@@ -147,6 +190,12 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-server", type=Path)
     parser.add_argument("--reps", type=int)
     parser.add_argument("--settle", type=int, default=10)
+    parser.add_argument("--config", default="", help="extra ferrite.toml text")
+    parser.add_argument("--bots-nice", type=int, default=0,
+                        help="niceness of the bots, so that on one machine the server gets the "
+                             "processor first, as if the players were elsewhere")
+    parser.add_argument("--hostile", type=int, default=0,
+                        help="that many clients of tools/hostile_load.py beside the bots")
     args = parser.parse_args()
     reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
     if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
@@ -172,7 +221,8 @@ if __name__ == "__main__":
                     directory /= f"{name}-{rep}"
                 try:
                     run(directory, count, args.scenario, args.seconds, args.settle,
-                        binary.resolve(), args.bots.resolve())
+                        binary.resolve(), args.bots.resolve(), args.config, args.bots_nice,
+                        args.hostile)
                     with (directory / "samples.csv").open() as stream:
                         rows = list(csv.DictReader(stream))
                     walking = [row for row in rows if row["walking"] == "1"]
@@ -190,11 +240,19 @@ if __name__ == "__main__":
                             statistics.median(float(row["avg_10s_ms"]) for row in active),
                             max(float(row["p99_10s_ms"]) for row in active),
                             max(int(row["server_peak_kib"]) for row in rows),
+                            (float(active[-1]["server_cpu_s"]) - float(active[0]["server_cpu_s"]))
+                            / max(1e-9, float(active[-1]["s"]) - float(active[0]["s"])),
+                            *((statistics.median(float(row["region_avg_10s_ms"]) for row in active),
+                               max(float(row["region_p99_10s_ms"]) for row in active),
+                               statistics.median(float(row["region_tps_5s"]) for row in active))
+                              if all(row["region_tps_5s"] for row in active) else ()),
                         ))
                 except (TimeoutError, RuntimeError, OSError) as error:
                     failures.append((count, name, rep, str(error)))
         for name, trials in measurements.items():
-            for metric, values in zip(("median avg_10s_ms", "max p99_10s_ms", "peak KiB"), zip(*trials)):
+            for metric, values in zip(("global avg_10s_ms", "global max p99_10s_ms", "peak KiB",
+                                       "server cpu cores",
+                                       "region avg_10s_ms", "region max p99_10s_ms", "region tps_5s"), zip(*trials)):
                 print(f"{args.scenario} {count} {name} {metric}: "
                       f"n={len(values)} median={statistics.median(values):.2f} "
                       f"range={min(values):.2f}..{max(values):.2f}", flush=True)

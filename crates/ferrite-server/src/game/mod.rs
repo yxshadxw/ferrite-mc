@@ -14,6 +14,7 @@ mod enchant_table;
 pub(crate) mod fx;
 #[allow(dead_code)]
 pub mod level_dat;
+mod offline_progress;
 mod offload;
 mod op_feed;
 pub(crate) mod player_view;
@@ -1396,6 +1397,7 @@ mod rails;
 mod random_tick;
 mod redstone;
 mod region;
+pub mod region_panic;
 mod selectors;
 mod survival;
 mod trades;
@@ -1835,6 +1837,8 @@ pub struct WorldSettings {
     /// `server.properties` `spawn-protection`: the radius around the world spawn that
     /// non-operators may not modify (default 16; 0 disables it).
     pub spawn_protection: i32,
+    /// Where a report goes when the tick of a region panics (default: none is written).
+    pub crash_reports: Option<std::path::PathBuf>,
 }
 impl WorldSettings {
     fn permission(&self, uuid: Uuid) -> u8 {
@@ -1871,6 +1875,7 @@ impl Default for WorldSettings {
             moved_too_quickly_multiplier: movement::DEFAULT_MULTIPLIER,
             moved_wrongly_threshold: movement::DEFAULT_MOVED_WRONGLY_THRESHOLD,
             spawn_protection: 16,
+            crash_reports: None,
         }
     }
 }
@@ -3029,6 +3034,10 @@ async fn run(
             tree: Some(Arc::clone(tree)),
             hooks: Some(Arc::clone(&shared_hooks)),
         };
+    let losses = Arc::new(region_panic::Losses::new(
+        stop_tx.clone(),
+        settings.crash_reports.clone(),
+    ));
     let command_speed = Arc::clone(&random_tick_speed);
     let tick_control = command_state
         .lock()
@@ -3044,8 +3053,10 @@ async fn run(
         let samples = Arc::clone(&tick_samples);
         let threads = settings.threads;
         let shared_compression = settings.shared_compression;
-        Arc::new(move |ctx, owns_global_region| {
-            create_world_scheduler(
+        let losses = Arc::clone(&losses);
+        Arc::new(move |ctx: TickContext, owns_global_region| {
+            let watcher = losses.watcher(&ctx);
+            let scheduler = create_world_scheduler(
                 ctx,
                 Arc::clone(&profiler),
                 Arc::clone(&speed),
@@ -3054,7 +3065,9 @@ async fn run(
                 owns_global_region,
                 threads,
                 shared_compression,
-            )
+            );
+            scheduler.on_panic(watcher);
+            scheduler
         })
     };
     let lighting_pool_enabled = settings.lighting_pool;
@@ -3177,6 +3190,7 @@ async fn run(
     // 10 Hz to keep CPU flat; outside that band it stays at 20 Hz (see waypoints::update_interval).
     let mut locator_ticks: u64 = 0;
     let mut last_adv_state: Option<(u64, u64)> = None;
+    let mut leavers = offline_progress::Leavers::default();
     let mut last_rec_state: Option<(u64, u64, u64)> = None;
     let mut player_worlds: HashMap<Uuid, WorldId> = HashMap::new();
     let (inv_sync_tx, mut inv_sync_rx) =
@@ -3207,6 +3221,15 @@ async fn run(
     // The locator bar is O(players²); it runs on its own thread from a snapshot each tick.
     let locator = {
         let mut locator = waypoints::Locator::default();
+        let encoder = settings
+            .shared_compression
+            .map(|(threshold, level, skip_incompressible)| {
+                Arc::new(ferrite_protocol::FrameEncoder::new_compressed(
+                    threshold,
+                    level,
+                    skip_incompressible,
+                ))
+            });
         offload::Latest::spawn(
             "ferrite-locator",
             move |(online, styles, spectators, ranges, extra, disabled): (
@@ -3219,25 +3242,18 @@ async fn run(
             )| {
                 locator.ranges = ranges;
                 locator.disabled = disabled;
-                let packets = locator.sync(&online, &styles, &spectators, &extra);
-                if online.len() >= 512 {
-                    // At this size the per-viewer batches are large enough that writers fall
-                    // behind and the 16 MiB outbound queues fill; keep individual sends so the
-                    // writer drains continuously instead of in 100k-packet bursts.
-                    for (receiver, bytes) in packets {
+                locator.sync_with(
+                    &online,
+                    &styles,
+                    &spectators,
+                    &extra,
+                    encoder.as_deref(),
+                    &mut |receiver, message| {
                         if let Some(player) = online.get(&receiver) {
-                            let _ = player.outbound.send(Outbound::Packet(bytes));
+                            let _ = player.outbound.send(message);
                         }
-                    }
-                } else {
-                    // The locator emits packets in sender order; collect them per receiver so a
-                    // crowded sync sends one channel message per viewer instead of ~85.
-                    for (receiver, batch) in waypoints::group_by_receiver(packets) {
-                        if let Some(player) = online.get(&receiver) {
-                            let _ = player.outbound.send(Outbound::Batch(batch));
-                        }
-                    }
-                }
+                    },
+                );
             },
         )
     };
@@ -3604,6 +3620,7 @@ async fn run(
                     }
                     player_worlds.remove(&uuid);
                     mailboxes.remove(&uuid);
+                    leavers.left(uuid, std::time::Instant::now());
                     entity_slots::forget(uuid);
                     active_players.remove(&uuid);
                     let preheld=!held.contains(&chunk)&&!holds.contains_key(&(world,chunk));
@@ -4069,7 +4086,7 @@ async fn run(
 
                    let mode = start_mode; let look = look_shared; worlds.schedule_global(move |g|{let mut player = GlobalPlayer::new(uuid,entity,name,properties,outbound,secure_chat,chat_type,chat_visibility); player.pos = start_pos; player.game_mode = mode; player.dimension = start_dimension; player.world_id = start_world; player.look = look; player.join_message = join_message; g.join(player)});tracing::info!(%uuid,"player joined");
                   },
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::Chat(chat)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) && chat.message.chars().count()<=256 {
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::Chat(chat),..}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) && chat.message.chars().count()<=256 {
                       let mut chat = chat;
                       let mut deliver = true;
                       if let Some(plugins) = &settings.plugins {
@@ -4093,10 +4110,10 @@ async fn run(
                   }},
                   // Vanilla `ServerPlaceRecipe`: only recipes in the player's recipe book can be placed.
                   GameMessage::Input{uuid,packet:ServerboundPlay::PlaceRecipe(ref place),..} if !command_state.lock().unwrap_or_else(|e| e.into_inner()).more.recipes.get(&uuid).is_some_and(|owned| recipe_packets::display_is_unlocked(owned, place.display_id.0)) => {}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::RecipeSeen{display}}=>{
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::RecipeSeen{display},..}=>{
                       if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) { recipe_packets::mark_seen(uuid, display, settings.playerdata.as_deref()); }
                   }
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::RecipeBookSettings{book,open,filtering}}=>{
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::RecipeBookSettings{book,open,filtering},..}=>{
                       if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {
                           let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
                           let flags = game.more.recipe_settings.entry(uuid).or_default();
@@ -4105,14 +4122,14 @@ async fn run(
                           game.more.recipes_rev = game.more.recipes_rev.wrapping_add(1);
                       }
                   }
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatAck(ack)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {worlds.schedule_global(move |g|g.chat_ack(uuid,ack.offset.0));}},
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatSessionUpdate(update)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {worlds.schedule_global(move |g|g.chat_session(uuid,update.chat_session));}},
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommandSigned(signed)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatAck(ack),..}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {worlds.schedule_global(move |g|g.chat_ack(uuid,ack.offset.0));}},
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatSessionUpdate(update),..}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {worlds.schedule_global(move |g|g.chat_session(uuid,update.chat_session));}},
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommandSigned(signed),..}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) {
                       let ServerboundChatCommandSigned { command, last_seen, .. } = signed;
                       worlds.schedule_global(move |g|g.apply_chat_update(uuid,&last_seen));
-                      let _ = event_tx.send(GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommand(ServerboundChatCommand{command})});
+                      let _ = event_tx.send(GameMessage::Input{session,uuid,place:Default::default(),packet:ServerboundPlay::ChatCommand(ServerboundChatCommand{command})});
                   }},
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommand(command)}=>{let mut command = command.command; if let Some((_, mailbox, outbound)) = mailboxes.get(&uuid).filter(|m| m.0 == session) {
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChatCommand(command),..}=>{let mut command = command.command; if let Some((_, mailbox, outbound)) = mailboxes.get(&uuid).filter(|m| m.0 == session) {
                       let mut message = format!("/{}", command.trim_start_matches('/'));
                       if let (Some(plugins), Some(name)) = (&settings.plugins, names.get(&uuid)) {
                           match plugins.player_command(uuid, name, &message) {
@@ -4350,8 +4367,8 @@ async fn run(
                           for content in localize::failure(&error) { emit(outbound, &SystemChat { content, overlay:false }); }
                       }
                   }},
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientTickEnd | ServerboundPlay::Pong(_)}=>{let _ = (session, uuid);}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::SetGameRule(pkt)}=>{
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientTickEnd | ServerboundPlay::Pong(_),..}=>{let _ = (session, uuid);}
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::SetGameRule(pkt),..}=>{
                       if mailboxes.get(&uuid).is_some_and(|m| m.0 == session)
                           && permissions.get(&uuid).copied().unwrap_or(0) >= 2
                       {
@@ -4367,19 +4384,19 @@ async fn run(
                           broadcast_game_rule_updates(&online, updated);
                       }
                   }
-                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::SetJigsawBlock(_) | ServerboundPlay::JigsawGenerate(_) | ServerboundPlay::SetStructureBlock(_) | ServerboundPlay::SetTestBlock(_) | ServerboundPlay::TestInstanceBlockAction(_)) } => {
+                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::SetJigsawBlock(_) | ServerboundPlay::JigsawGenerate(_) | ServerboundPlay::SetStructureBlock(_) | ServerboundPlay::SetTestBlock(_) | ServerboundPlay::TestInstanceBlockAction(_)),..} => {
                     if permissions.get(&uuid).copied().unwrap_or(0)>=2 && mailboxes.get(&uuid).is_some_and(|m|m.0==session)
                        && let Some(&world)=player_worlds.get(&uuid) {
                         region::editors::schedule(&worlds,world,uuid,session,action);
                     }
                   },
-                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::EntityTagQuery(_) | ServerboundPlay::SetCommandMinecart(_) | ServerboundPlay::SpectatorAction(_) | ServerboundPlay::TeleportToEntity(_)) } => {
+                  GameMessage::Input { session, uuid, packet: action @ (ServerboundPlay::EntityTagQuery(_) | ServerboundPlay::SetCommandMinecart(_) | ServerboundPlay::SpectatorAction(_) | ServerboundPlay::TeleportToEntity(_)),..} => {
                     if let Some((_,mailbox,_))=mailboxes.get(&uuid).filter(|m|m.0==session) {
                         play_actions::Actions{worlds:&worlds,dimensions:&dimensions,catalog:&runtime_world_catalog,online:&online,locations:&player_worlds,state:&command_state,index:&command_entities}
                             .handle(uuid,permissions.get(&uuid).copied().unwrap_or(0),mailbox,action);
                     }
                   },
-                  GameMessage::Input { session, uuid, packet: ServerboundPlay::BlockEntityTagQuery(query) } => {
+                  GameMessage::Input { session, uuid, packet: ServerboundPlay::BlockEntityTagQuery(query),..} => {
                     if permissions.get(&uuid).copied().unwrap_or(0) >= 2
                       && let Some(&world) = player_worlds.get(&uuid)
                       && let Some((_, _, outbound)) = mailboxes.get(&uuid).filter(|m| m.0 == session)
@@ -4399,10 +4416,10 @@ async fn run(
                       }
                     }
                   },
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::Punch}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Animate{action:0});}}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){if let Some(hooks) = settings.plugins.as_deref() { plugin_sessions::settings_changed(hooks, uuid); } let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "GAMEMODE_SWITCHER")); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChunkBatchReceived(rate)}=>{
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::Punch,..}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Animate{action:0});}}
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info),..}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){if let Some(hooks) = settings.plugins.as_deref() { plugin_sessions::settings_changed(hooks, uuid); } let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt),..}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "GAMEMODE_SWITCHER")); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChunkBatchReceived(rate),..}=>{
                       if let Some((_, mailbox, _)) = mailboxes.get(&uuid).filter(|m| m.0 == session) && rate.is_finite() {
                           let world = player_worlds.get(&uuid).copied().unwrap_or(WorldId::Vanilla(Dimension::Overworld));
                           let chunk = online.get(&uuid).map(|op| ferrite_region::ChunkPos((op.pos[0].floor() as i32).div_euclid(16), (op.pos[2].floor() as i32).div_euclid(16)));
@@ -4414,7 +4431,7 @@ async fn run(
                           }
                       }
                   },
-                  GameMessage::Input{session,uuid,packet}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Input(packet));}},
+                  GameMessage::Input{session,uuid,packet,..}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Input(packet));}},
                   GameMessage::Left{session,uuid}=>{if in_flight_preloads.contains(&(uuid, session)) { aborted_preloads.insert((uuid, session)); admissions.remove(&(uuid, session)); continue; } preloaded_joins.remove(&(uuid, session)); admissions.remove(&(uuid, session)); if matches!(pending.get(&uuid), Some(GameMessage::Joined { session: id, .. }) if *id == session) { pending.remove(&uuid); }
                     // The region forgets the rides after saving the player; with no region to ask, do it now.
                     if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Leave);} else { ride::forget(uuid); }},
@@ -4746,7 +4763,7 @@ async fn run(
                   GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); }
                          if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(|| { playerdata::finish_saves(); map::flush_stores(); }).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_and_compact().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
                     if let Some(lists) = &admin { flush_admin(lists); }
-                    let _=complete.send(result);break;}
+                    let _=complete.send(losses.result(result));break;}
                  }},
                  _tick = clock.tick() => {
                      locator_ticks = locator_ticks.wrapping_add(1);
@@ -4845,10 +4862,7 @@ async fn run(
                                  (
                                      game.more.waypoints.clone(),
                                      game.more.spectators.clone(),
-                                     online
-                                         .keys()
-                                         .map(|uuid| (*uuid, waypoints::player_ranges(&game.more.attributes, *uuid, hidden.contains(uuid))))
-                                         .collect::<HashMap<_, _>>(),
+                                     waypoints::all_player_ranges(&game.more.attributes, online.keys(), &hidden),
                                      waypoints::non_player_transmitters(&game.more.attributes, &index, |uuid| online.contains_key(uuid)),
                                  )
                              };
@@ -4876,11 +4890,31 @@ async fn run(
                          }
                      }
         laps.lap("locator");
+                     if let Some(dir) = &settings.playerdata {
+                         let due = leavers.due(std::time::Instant::now(), |player| {
+                             mailboxes.contains_key(&player)
+                                 || pending.contains_key(&player)
+                                 || in_flight_preloads.iter().any(|(who, _)| *who == player)
+                                 || preloaded_joins.keys().any(|(who, _)| *who == player)
+                         });
+                         if !due.is_empty() {
+                             let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
+                             for player in due {
+                                 offline_progress::forget(&mut game.more, player, dir);
+                                 last_held.remove(&player);
+                                 entered_nether.remove(&player);
+                             }
+                         }
+                     }
                      {
                          let _t = CoordinatorTimer::new(5);
                          let adv_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.advancements_rev;
                          if last_adv_state != Some((online_membership_rev, adv_rev)) && (!online.is_empty() || last_adv_state.is_some()) {
-                             let owned = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.advancements.clone();
+                             let owned = {
+                                 let game = command_state.lock().unwrap_or_else(|e| e.into_inner());
+                                 let done = |player: &Uuid| Some((*player, game.more.advancements.get(player)?.clone()));
+                                 online.keys().filter_map(done).collect()
+                             };
                              advancement_worker.submit((online.clone(), owned));
                              last_adv_state = Some((online_membership_rev, adv_rev));
                          }
@@ -5076,16 +5110,8 @@ async fn run(
                              {
                                  last_rec_state = Some(rec_state);
                                  Some((
-                                     if game.more.recipes.is_empty() {
-                                         Default::default()
-                                     } else {
-                                         game.more.recipes.clone()
-                                     },
-                                     if game.more.recipe_settings.is_empty() {
-                                         Default::default()
-                                     } else {
-                                         game.more.recipe_settings.clone()
-                                     },
+                                     online.keys().filter_map(|player| Some((*player, game.more.recipes.get(player)?.clone()))).collect(),
+                                     online.keys().filter_map(|player| Some((*player, *game.more.recipe_settings.get(player)?))).collect(),
                                  ))
                              } else {
                                  None
@@ -5238,7 +5264,7 @@ async fn run(
                          // typed in the chat box, so it runs with the permission that player has.
                          Some(crate::game::plugin_types::PlayerCommand::Chat { player, message }) => {
                             if let Some((session, _, _)) = mailboxes.get(&player) {
-                                let _ = event_tx.send(GameMessage::Input { session: *session, uuid: player, packet: ServerboundPlay::ChatCommand(ServerboundChatCommand { command: message }) });
+                                let _ = event_tx.send(GameMessage::Input { session: *session, uuid: player, place:Default::default(),packet: ServerboundPlay::ChatCommand(ServerboundChatCommand { command: message }) });
                             }
                         }
                          Some(crate::game::plugin_types::PlayerCommand::UpdateCommands { player }) => {

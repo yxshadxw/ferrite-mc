@@ -4,8 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const V2_SIG: [u8; 12] = [
     0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
@@ -14,7 +13,7 @@ const V2_SIG: [u8; 12] = [
 /// Reads a PROXY Protocol v1 or v2 header from `stream` and returns the real client address,
 /// or falls back to `fallback_peer` for `LOCAL` / `UNKNOWN` health-check connections.
 pub async fn read_proxy_header(
-    stream: &mut TcpStream,
+    stream: &mut (impl AsyncRead + Unpin),
     fallback_peer: SocketAddr,
 ) -> std::io::Result<SocketAddr> {
     let mut head = [0u8; 16];

@@ -70,9 +70,6 @@ pub struct Containers {
     /// the drop is rolled (or, in creative mode, dropped) this tick.
     pub broken_entities:
         std::collections::HashMap<[i32; 3], std::collections::BTreeMap<String, ferrite_nbt::Tag>>,
-    /// State from the start of a drag, kept only long enough to give a listener the chance to
-    /// cancel the finished drag.
-    drag: Option<DragStart>,
     /// Which window is open, for plugins; see [`super::plugin_menus`].
     pub(super) token: i64,
     /// Its title: the key of a translation, or a component.
@@ -96,10 +93,10 @@ pub struct Containers {
     pub tied: Vec<[i32; 3]>,
 }
 
-/// The menu and inventory as they were when a client started a QuickCraft drag. A cancelled
+/// The menu and inventory as they were before a QuickCraft drag was applied. A cancelled
 /// `InventoryDragEvent` restores this, so the client is sent the whole menu again.
 #[derive(Debug)]
-struct DragStart {
+struct BeforeDrag {
     container_id: i32,
     menu: Menu,
     inventory: PlayerInventory,
@@ -197,7 +194,6 @@ impl Default for Containers {
             placed_entities: Vec::new(),
             tree_growth: Vec::new(),
             broken_entities: Default::default(),
-            drag: None,
             token: 0,
             title: String::new(),
             prepared: Default::default(),
@@ -663,29 +659,22 @@ impl Player {
             .filter(|&slot| slot < menu.len())
             .map(|slot| menu.slot(&self.inventory, slot).clone());
         let carried_before = menu.carried().clone();
-        // Bukkit's `InventoryDragEvent`: a QuickCraft drag starts with status 0, adds slots
-        // with status 1 and applies with status 2. Remember the menu before the drag applies
-        // so a listener that cancels gets the pre-drag state back; the drag math itself stays
-        // in `ferrite-inventory`.
-        let drag_status = (input == ClickInput::QuickCraft).then(|| i32::from(p.button) & 3);
-        if drag_status == Some(0) {
-            let snapshot = self.drags_matter().then(|| {
-                let menu = self.menus.open.as_ref().unwrap_or(&self.menus.inventory);
-                DragStart {
-                    container_id: menu.container_id(),
-                    menu: menu.clone(),
-                    inventory: self.inventory.clone(),
-                }
-            });
-            self.menus.drag = snapshot;
-        } else if !matches!(drag_status, Some(1) | Some(2)) {
-            self.menus.drag = None;
-        }
-        // Take the start state before the mutable menu borrow; it is only used after the
-        // existing drag math has run, to describe and possibly undo the drag.
-        let finished_drag = (drag_status == Some(2))
-            .then(|| self.menus.drag.take())
-            .flatten();
+        // Bukkit's `InventoryDragEvent`: a QuickCraft drag starts with status 0, adds slots with
+        // status 1 and applies with status 2. A listener that cancels it gets back what was
+        // there right before it applies: since the drag started the player may have dropped
+        // something, which must not come back.
+        let finished_drag = (input == ClickInput::QuickCraft
+            && i32::from(p.button) & 3 == 2
+            && self.drags_matter())
+        .then(|| {
+            let mut menu = self.menus.current().clone();
+            menu.reset_quick_craft();
+            BeforeDrag {
+                container_id: menu.container_id(),
+                menu,
+                inventory: self.inventory.clone(),
+            }
+        });
         // Vanilla `AnvilMenu.stillValid` cost check: a player without enough levels cannot take
         // the result (creative may).
         if p.slot == 2
@@ -821,7 +810,7 @@ impl Player {
             self.survival.bundle_selected = -1;
         }
         // One `InventoryDragEvent` for the slots whose contents the drag changed. Cancelling
-        // restores the menu from the start of the drag and resends its whole state.
+        // restores the menu from before the drag and resends its whole state.
         if let Some(start) = finished_drag
             && start.container_id == menu.container_id()
         {
@@ -1532,7 +1521,6 @@ impl Player {
 
     /// `reason` is Bukkit's.
     pub fn close_container(&mut self, reason: &'static str) {
-        self.menus.drag = None;
         self.menus.prepared = Default::default();
         self.tell_closing(reason);
         self.save_station();

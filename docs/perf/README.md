@@ -1,3 +1,5 @@
+> **2,000 bots: [`2026-12-30-2000-bots`](2026-12-30-2000-bots/README.md).** Region ticks measured for the first time; earlier 2,000-player figures cover only the global tick.
+>
 > **Latest full report: [`v1.2.22/README.md`](v1.2.22/README.md) (2026-12-26).** Bot matrix and external comparison for 1.2.21 and 1.2.22 in alternating runs, and worldgen with an empty generator per repetition.
 > Worldgen figures in earlier reports mostly measured cached chunks and are not comparable.
 >

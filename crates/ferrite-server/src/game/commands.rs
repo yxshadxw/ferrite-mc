@@ -484,7 +484,11 @@ impl GameState {
             .or_else(|| self.players.iter().position(|player| player.uuid == uuid));
         if let Some(i) = index {
             let player = self.players.remove(i);
-            self.more.player_tags.insert(uuid, player.tags);
+            if player.tags.is_empty() {
+                self.more.player_tags.remove(&uuid);
+            } else {
+                self.more.player_tags.insert(uuid, player.tags);
+            }
             self.reindex_players();
         }
         self.more.last_active.remove(&uuid);

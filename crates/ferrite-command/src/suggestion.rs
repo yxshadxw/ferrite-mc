@@ -140,7 +140,7 @@ fn compare_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
 #[derive(Debug, Clone)]
 pub struct SuggestionsBuilder {
     input: String,
-    input_lower: String,
+    remaining_lower: String,
     start: usize,
     result: Vec<Suggestion>,
 }
@@ -149,10 +149,10 @@ impl SuggestionsBuilder {
     /// `start` must be a char boundary of `input`.
     pub fn new(input: impl Into<String>, start: usize) -> Self {
         let input = input.into();
-        let input_lower = input.to_lowercase();
+        let remaining_lower = input[start..].to_lowercase();
         Self {
             input,
-            input_lower,
+            remaining_lower,
             start,
             result: Vec::new(),
         }
@@ -172,12 +172,7 @@ impl SuggestionsBuilder {
     }
 
     pub fn remaining_lowercase(&self) -> &str {
-        // Lowercasing can change byte lengths; fall back to lowercasing the slice.
-        if self.input_lower.len() == self.input.len() {
-            &self.input_lower[self.start..]
-        } else {
-            &self.input_lower[self.input_lower.len() - self.remaining().to_lowercase().len()..]
-        }
+        &self.remaining_lower
     }
 
     /// Adds `text` (skipped if it equals what is already typed, like Brigadier).
@@ -216,12 +211,7 @@ impl SuggestionsBuilder {
 
     /// A fresh builder over the same input starting at `start`.
     pub fn create_offset(&self, start: usize) -> Self {
-        Self {
-            input: self.input.clone(),
-            input_lower: self.input_lower.clone(),
-            start,
-            result: Vec::new(),
-        }
+        Self::new(self.input.clone(), start)
     }
 
     /// Appends another builder's results.
@@ -238,6 +228,21 @@ impl SuggestionsBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Some letters take more bytes in lower case and some fewer.
+    #[test]
+    fn the_rest_is_lowercased_whatever_comes_before() {
+        for before in ["\u{130}", "\u{1e9e}", "\u{23a}", "\u{130}\u{212a}"] {
+            let builder = SuggestionsBuilder::new(format!("{before} ABC"), before.len() + 1);
+            assert_eq!(builder.remaining_lowercase(), "abc");
+            assert_eq!(
+                builder
+                    .create_offset(before.len() + 2)
+                    .remaining_lowercase(),
+                "bc"
+            );
+        }
+    }
 
     #[test]
     fn merge_expands_to_common_range() {

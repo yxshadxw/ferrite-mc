@@ -726,7 +726,22 @@ const SOUND_SOURCES: [(&str, i32); 11] = [
 /// The random seed of a sound packet. The client picks the sound's variation and pitch from it,
 /// so a constant seed would replay the same recording every time.
 pub(crate) fn sound_seed() -> i64 {
-    uuid::Uuid::new_v4().as_u128() as i64
+    random_u64() as i64
+}
+
+/// 64 random bits for effects, from a SplitMix64 generator per thread. The operating system is
+/// asked for a seed once: a system call for every sound was a fifth of a crowded fight's tick.
+/// Not for anything a player must not be able to predict.
+pub(crate) fn random_u64() -> u64 {
+    thread_local! {
+        static STATE: std::cell::Cell<u64> =
+            std::cell::Cell::new(uuid::Uuid::new_v4().as_u64_pair().0);
+    }
+    let state = STATE.get().wrapping_add(0x9E37_79B9_7F4A_7C15);
+    STATE.set(state);
+    let mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^ (mixed >> 31)
 }
 
 /// Vanilla writes a sound as `Holder<SoundEvent>` (`ByteBufCodecs.holder`): a registry entry is
