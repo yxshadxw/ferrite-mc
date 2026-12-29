@@ -1421,6 +1421,11 @@ pub trait ServerHooks: Send + Sync {
     ) -> Result<bool, Error> {
         Ok(true)
     }
+    /// Whether any loaded plugin registered an outbound packet hook. Asked for every packet
+    /// sent, so it must be cheap.
+    fn has_outbound_packet_listeners(&self) -> bool {
+        true
+    }
     /// Lightweight PacketEvents/ProtocolLib-style outbound packet intercept hook (`false` drops).
     fn packet_outbound(
         &self,

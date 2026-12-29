@@ -53,7 +53,8 @@ def stop(process):
             process.wait()
 
 
-def run(folder, n, scenario, seconds, settle, server_bin, bots_bin, extra_config=""):
+def run(folder, n, scenario, seconds, settle, server_bin, bots_bin, extra_config="",
+        bots_nice=0):
     folder.mkdir(parents=True)
     port, metrics = free_port(), free_port()
     while metrics == port:
@@ -103,7 +104,7 @@ metrics-bind = "127.0.0.1:{metrics}"
                 writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
                                  "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking",
                                  "region_avg_10s_ms", "region_p99_10s_ms", "region_tps_5s"])
-                bots = subprocess.Popen([bots_bin, "--cli", str(n)], env=env, stdout=client,
+                bots = subprocess.Popen(["nice", "-n", str(bots_nice), bots_bin, "--cli", str(n)], env=env, stdout=client,
                                         stderr=subprocess.STDOUT)
                 start = time.monotonic()
                 powered = False
@@ -173,6 +174,9 @@ if __name__ == "__main__":
     parser.add_argument("--reps", type=int)
     parser.add_argument("--settle", type=int, default=10)
     parser.add_argument("--config", default="", help="extra ferrite.toml text")
+    parser.add_argument("--bots-nice", type=int, default=0,
+                        help="niceness of the bots, so that on one machine the server gets the "
+                             "processor first, as if the players were elsewhere")
     args = parser.parse_args()
     reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
     if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
@@ -198,7 +202,7 @@ if __name__ == "__main__":
                     directory /= f"{name}-{rep}"
                 try:
                     run(directory, count, args.scenario, args.seconds, args.settle,
-                        binary.resolve(), args.bots.resolve(), args.config)
+                        binary.resolve(), args.bots.resolve(), args.config, args.bots_nice)
                     with (directory / "samples.csv").open() as stream:
                         rows = list(csv.DictReader(stream))
                     walking = [row for row in rows if row["walking"] == "1"]

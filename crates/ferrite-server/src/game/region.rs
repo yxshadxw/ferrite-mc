@@ -3,6 +3,7 @@ mod crowd;
 mod ears;
 pub(super) mod editors;
 mod events;
+mod fight_fanout;
 #[cfg(test)]
 mod parity_tests;
 mod pistons;
@@ -2721,8 +2722,12 @@ fn chunk_window<S: std::hash::BuildHasher>(
     (forget, new)
 }
 pub(super) fn send<P: ferrite_protocol::Packet>(p: &Player, msg: &P) {
-    let raw = packet(msg);
+    send_encoded::<P>(p, packet(msg));
+}
+/// [`send`] for a packet that several players get, encoded once.
+fn send_encoded<P: ferrite_protocol::Packet>(p: &Player, raw: Outbound) {
     if let Some(plugins) = p.plugins.as_deref()
+        && plugins.has_outbound_packet_listeners()
         && let Some(bytes) = raw.raw_bytes()
         && matches!(plugins.packet_outbound(p.uuid, P::ID, bytes), Ok(false))
     {
@@ -5246,8 +5251,14 @@ impl Player {
 
     pub(super) fn broadcast_chunk_others(&self, pkt: Outbound) {
         let chunk = (self.chunk.0, self.chunk.1);
-        for (viewer, (world, loaded, outbound)) in self.tracking.lock().unwrap().iter() {
-            if *viewer != self.uuid && *world == self.world_id && loaded.contains(&chunk) {
+        if fight_fanout::hold_sight(self.uuid, self.world_id, Some(chunk), &pkt) {
+            return;
+        }
+        let tracking = self.tracking.lock().unwrap();
+        for viewer in tracking.viewers_of(self.world_id, chunk) {
+            if *viewer != self.uuid
+                && let Some((_, _, outbound)) = tracking.get(viewer)
+            {
                 let _ = outbound.send(pkt.clone());
             }
         }
@@ -9526,6 +9537,9 @@ fn broadcast_shoulder_bytes(
 ) {
     let dimension = dimension.into();
     let packet = Outbound::Packet(bytes.to_vec().into());
+    if fight_fanout::hold_sight(source, dimension, None, &packet) {
+        return;
+    }
     for (uuid, (viewer_dimension, _, outbound)) in tracking.lock().unwrap().iter() {
         if should_broadcast_player_metadata(source, *uuid, dimension, *viewer_dimension) {
             let _ = outbound.send(packet.clone());
@@ -9533,10 +9547,9 @@ fn broadcast_shoulder_bytes(
     }
 }
 
-/// A uniform value in `[0, 1)` for player code that has no region generator at hand: the top 48
-/// bits of a version 4 UUID are all random.
+/// A uniform value in `[0, 1)` for player code that has no region generator at hand.
 fn random_unit() -> f64 {
-    (Uuid::new_v4().as_u128() >> 80) as f64 / (1u64 << 48) as f64
+    (super::commands_extras::random_u64() >> 16) as f64 / (1u64 << 48) as f64
 }
 
 /// `LivingEntity.randomTeleport` as chorus fruit uses it: up to 16 tries for a dry, open spot on
@@ -9610,6 +9623,9 @@ fn broadcast_player_metadata(
 ) {
     let dimension = dimension.into();
     let bytes = packet(&spin_metadata(entity, spin));
+    if fight_fanout::hold_sight(source, dimension, None, &bytes) {
+        return;
+    }
     for (uuid, (viewer_dimension, _, outbound)) in tracking.lock().unwrap().iter() {
         if should_broadcast_player_metadata(source, *uuid, dimension, *viewer_dimension) {
             let _ = outbound.send(bytes.clone());
@@ -16880,7 +16896,8 @@ impl Region {
             };
             let uses = std::mem::take(&mut p.uses);
             for (id, hand) in uses {
-                if !self.target_inside(id, &border) {
+                let player = || self.players.values().find(|p| p.entity == id);
+                if !self.target_inside(id, &border, player) {
                     continue;
                 }
                 let before = self.interaction_mark(uuid, id);
@@ -16908,18 +16925,18 @@ impl Region {
     }
 
     /// `handleAttack` and `handleInteract`: an entity outside the world border is out of reach.
-    fn target_inside(&self, id: i32, border: &super::world_border::WorldBorderState) -> bool {
+    fn target_inside<'a>(
+        &'a self,
+        id: i32,
+        border: &super::world_border::WorldBorderState,
+        player: impl FnOnce() -> Option<&'a Player>,
+    ) -> bool {
         let at = self
             .entities
             .key_of(id)
             .and_then(|key| self.entities.pos(key))
             .map(|pos| [pos.x, pos.z])
-            .or_else(|| {
-                self.players
-                    .values()
-                    .find(|p| p.entity == id)
-                    .map(|p| [p.pos[0], p.pos[2]])
-            });
+            .or_else(|| player().map(|p| [p.pos[0], p.pos[2]]));
         at.is_none_or(|[x, z]| border.holds_block(x.floor() as i32, z.floor() as i32))
     }
 
@@ -18903,26 +18920,26 @@ impl Region {
         let Some(sound) = ferrite_data::registries::id("minecraft:sound_event", name) else {
             return;
         };
+        // One packet for all: like vanilla, everyone hears the same variation of the sound.
+        let update = packet(&SoundEffect {
+            sound: super::commands_extras::sound_holder(sound),
+            source: VarInt(source),
+            x: (pos.x * 8.0) as i32,
+            y: (pos.y * 8.0) as i32,
+            z: (pos.z * 8.0) as i32,
+            volume,
+            pitch,
+            seed: super::commands_extras::sound_seed(),
+        });
+        // `SoundEvent.getRange`: 16 blocks, further for louder sounds.
+        let range = f64::from(volume.max(1.0)) * 16.0;
+        if fight_fanout::hold_sound(pos, range, &update) {
+            return;
+        }
         for p in self.players.values() {
-            // `SoundEvent.getRange`: 16 blocks, further for louder sounds.
-            let range = f64::from(volume.max(1.0)) * 16.0;
-            let (dx, dy, dz) = (p.pos[0] - pos.x, p.pos[1] - pos.y, p.pos[2] - pos.z);
-            if dx * dx + dy * dy + dz * dz >= range * range {
-                continue;
+            if fight_fanout::hears(p.pos, pos, range) {
+                send_encoded::<SoundEffect>(p, update.clone());
             }
-            send(
-                p,
-                &SoundEffect {
-                    sound: super::commands_extras::sound_holder(sound),
-                    source: VarInt(source),
-                    x: (pos.x * 8.0) as i32,
-                    y: (pos.y * 8.0) as i32,
-                    z: (pos.z * 8.0) as i32,
-                    volume,
-                    pitch,
-                    seed: super::commands_extras::sound_seed(),
-                },
-            );
         }
     }
 
@@ -20352,6 +20369,13 @@ impl Region {
     }
 
     fn resolve_attacks(&mut self, ctx: &TickContext) -> Vec<(Uuid, ferrite_entity::EntityKey)> {
+        let holding = fight_fanout::Holding::fight();
+        let owner_attacks = self.resolve_attacks_now(ctx);
+        holding.release(self, ctx);
+        owner_attacks
+    }
+
+    fn resolve_attacks_now(&mut self, ctx: &TickContext) -> Vec<(Uuid, ferrite_entity::EntityKey)> {
         let mut owner_attacks = Vec::new();
         for uuid in std::mem::take(&mut self.pending_hurts) {
             let key = self.entities.keys().iter().copied().find(|key| {
@@ -20465,6 +20489,12 @@ impl Region {
             .borders
             .of(ctx.dimension)
             .clone();
+        // Network ids of the players, so that an attack does not search them all.
+        let player_ids: FxMap<i32, Uuid> = if pending.iter().any(|p| !p.attacks.is_empty()) {
+            self.players.iter().map(|(u, p)| (p.entity, *u)).collect()
+        } else {
+            FxMap::default()
+        };
         for Pending {
             uuid,
             mut attacks,
@@ -20473,7 +20503,9 @@ impl Region {
             trident,
         } in pending
         {
-            attacks.retain(|&id| self.target_inside(id, &border));
+            attacks.retain(|&id| {
+                self.target_inside(id, &border, || self.players.get(player_ids.get(&id)?))
+            });
             if let Some((charge, yaw, pitch)) = bow {
                 if trident {
                     if charge * 20.0 >= arrow::TRIDENT_MIN_DRAW as f32 {
@@ -20604,13 +20636,11 @@ impl Region {
             for id in attacks {
                 let Some(key) = self.entities.key_of(id) else {
                     if pvp_enabled
-                        && let Some((&victim_uuid, victim)) =
-                            self.players.iter().find(|(u, other)| {
-                                **u != uuid
-                                    && other.entity == id
-                                    && !other.survival.dead
-                                    && other.gamemode != 3
-                            })
+                        && let Some(&victim_uuid) = player_ids.get(&id)
+                        && victim_uuid != uuid
+                        && let Some(victim) = self.players.get(&victim_uuid)
+                        && !victim.survival.dead
+                        && victim.gamemode != 3
                     {
                         let vpos =
                             ferrite_math::Vec3::new(victim.pos[0], victim.pos[1], victim.pos[2]);
@@ -28712,6 +28742,7 @@ impl Region {
             .borders
             .of(ctx.dimension)
             .clone();
+        let shown = fight_fanout::Holding::players();
         for (&id, p) in players.iter_mut() {
             // The first tick of a login reads the parrot save, then announces it to viewers.
             // Shoulder state is keyed by player UUID, so it survives region and dimension
@@ -28901,6 +28932,7 @@ impl Region {
                 .append(&mut p.survival.command_destroyed);
         }
         self.players = players;
+        shown.release(self, ctx);
         for (pos, name, volume, pitch, source) in std::mem::take(&mut self.late_sounds) {
             self.play_sound_near_with_source(pos, &name, volume, pitch, source);
         }
