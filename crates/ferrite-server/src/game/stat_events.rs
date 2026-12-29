@@ -95,6 +95,9 @@ impl Player {
         let total = ((horizontal * horizontal + dy * dy).sqrt() * 100.0).round() as i32;
         if self.ground && !ground && dy > 0.0 {
             self.stats.custom("minecraft:jump", 1);
+            // `Player.jumpFromGround`
+            let tiring = if self.survival.sprinting { 0.2 } else { 0.05 };
+            self.tire(tiring);
         }
         let block = |height: f64| {
             self.source
@@ -138,6 +141,21 @@ impl Player {
             return;
         };
         self.stats.custom(key, cm);
+        // `ServerPlayer.checkMovementStatistics`: food for each metre.
+        self.tire(match key {
+            "minecraft:swim_one_cm"
+            | "minecraft:walk_under_water_one_cm"
+            | "minecraft:walk_on_water_one_cm" => 0.01 * cm as f32 * 0.01,
+            "minecraft:sprint_one_cm" => 0.1 * cm as f32 * 0.01,
+            _ => 0.0,
+        });
+    }
+
+    /// `Player.causeFoodExhaustion`
+    fn tire(&mut self, exhaustion: f32) {
+        if self.abilities().flags & 1 == 0 {
+            self.survival.food.add_exhaustion(exhaustion);
+        }
     }
 }
 

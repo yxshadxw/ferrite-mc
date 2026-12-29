@@ -916,3 +916,22 @@ fn random_non_compound_leaf(rng: &mut Rng) -> Tag {
     }
     tag
 }
+
+/// `Double.toString`: an exponent from ten million up and below a thousandth.
+#[test]
+fn decimals_are_written_as_java_writes_them() {
+    use ferrite_nbt::{Tag, snbt};
+    for (value, text) in [
+        (60_000_000.0, "6.0E7d"),
+        (12_345_678.9, "1.23456789E7d"),
+        (9_999_999.0, "9999999.0d"),
+        (0.001, "0.001d"),
+        (-0.000_5, "-5.0E-4d"),
+        (0.0, "0.0d"),
+    ] {
+        assert_eq!(snbt::format(&Tag::Double(value)), text);
+        assert_eq!(snbt::parse(text).unwrap(), Tag::Double(value));
+    }
+    assert_eq!(snbt::format(&Tag::Float(1.0e8)), "1.0E8f");
+    assert_eq!(snbt::format(&Tag::Float(0.1)), "0.1f");
+}

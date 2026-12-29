@@ -9,7 +9,6 @@ use super::nbt_path::NbtPath;
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, argument, literal,
 };
-use ferrite_entity::effect::Effect;
 use ferrite_nbt::{Compound, List, Tag, snbt};
 
 /// What to do to a block entity's NBT.
@@ -72,6 +71,16 @@ enum Target {
     Storage,
 }
 
+/// [`player_tag`] with the recipe book.
+fn player_data(state: &super::commands::GameState, player: &PlayerEntry) -> Tag {
+    let mut tag = player_tag(player);
+    if let Tag::Compound(map) = &mut tag {
+        let book = super::player_nbt::recipe_book(&state.more, player.uuid);
+        map.insert("recipeBook".to_owned(), book);
+    }
+    tag
+}
+
 /// The NBT a player exposes to `/data`.
 pub fn player_tag(player: &PlayerEntry) -> Tag {
     let mut map = Compound::new();
@@ -85,7 +94,6 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
             id as i32,
         ]),
     );
-    map.insert("id".to_owned(), Tag::String(player.uuid.to_string()));
     map.insert(
         "Pos".to_owned(),
         Tag::List(List::Double(vec![
@@ -105,11 +113,16 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
     map.insert("Health".to_owned(), Tag::Float(player.health));
     map.insert("foodLevel".to_owned(), Tag::Int(player.food));
     map.insert("XpLevel".to_owned(), Tag::Int(player.xp_level));
-    map.insert("OnGround".to_owned(), Tag::Byte(1));
     map.insert(
-        "Tags".to_owned(),
-        Tag::List(List::String(player.tags.iter().cloned().collect())),
+        "OnGround".to_owned(),
+        Tag::Byte(i8::from(player.stance.on_ground)),
     );
+    if !player.tags.is_empty() {
+        map.insert(
+            "Tags".to_owned(),
+            Tag::List(List::String(player.tags.iter().cloned().collect())),
+        );
+    }
     map.insert("AbsorptionAmount".to_owned(), Tag::Float(player.absorption));
     map.insert(
         "foodSaturationLevel".to_owned(),
@@ -124,25 +137,47 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
     );
     map.insert(
         "Fire".to_owned(),
-        Tag::Short(player.fire.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16),
+        // `Entity.getFireImmuneTicks`: a player who does not burn is 20 ticks from it.
+        Tag::Short(match player.fire {
+            0 => -20,
+            fire => fire.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        }),
     );
     map.insert(
         "SelectedItemSlot".to_owned(),
         Tag::Int(player.selected_slot),
     );
-    if !player.effects.is_empty() {
-        let mut list = Vec::with_capacity(player.effects.len());
-        for (&id, &(amplifier, duration)) in &player.effects {
-            let mut effect = Compound::new();
-            effect.insert(
-                "id".to_owned(),
-                Tag::String(format!("minecraft:{}", Effect::from_id(id).name())),
-            );
-            effect.insert("amplifier".to_owned(), Tag::Byte(amplifier as i8));
-            effect.insert("duration".to_owned(), Tag::Int(duration));
-            list.push(effect);
-        }
-        map.insert("active_effects".to_owned(), Tag::List(List::Compound(list)));
+    player.numbers.write(&mut map, player.game_mode);
+    map.extend(player.kept.clone());
+    for (key, tag) in [
+        // `Player.travel` runs on the client; the server only knows the pull of the ground.
+        (
+            "Motion",
+            Tag::List(List::Double(vec![0.0, -0.078_400_001_525_878_9, 0.0])),
+        ),
+        (
+            "fall_distance",
+            Tag::Double(f64::from(player.stance.fall_distance)),
+        ),
+        ("Invulnerable", Tag::Byte(0)),
+        ("FallFlying", Tag::Byte(i8::from(player.stance.gliding))),
+        ("current_impulse_context_reset_grace_time", Tag::Int(0)),
+        ("spawn_extra_particles_on_fall", Tag::Byte(0)),
+        ("post_effects", Tag::List(List::Compound(Vec::new()))),
+        ("Score", Tag::Int(player.xp_total)),
+        ("playerGameType", Tag::Int(player.game_mode)),
+        ("DataVersion", Tag::Int(super::level_dat::DATA_VERSION)),
+    ] {
+        map.insert(key.to_owned(), tag);
+    }
+    if let Some(previous) = player.previous_game_mode {
+        map.insert("previousPlayerGameType".to_owned(), Tag::Int(previous));
+    }
+    let mut brain = Compound::new();
+    brain.insert("memories".to_owned(), Tag::Compound(Compound::new()));
+    map.insert("Brain".to_owned(), Tag::Compound(brain));
+    if let Tag::Compound(shoulders) = super::ride::shoulders_of(player.uuid).to_nbt() {
+        map.extend(shoulders);
     }
     let slot_of = |tag: &Tag| match tag {
         Tag::Compound(stack) => match stack.get("Slot") {
@@ -162,21 +197,37 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
         held.shift_remove("Slot");
         map.insert("SelectedItem".to_owned(), Tag::Compound(held));
     }
-    if !player.inventory.is_empty() {
-        map.insert(
-            "Inventory".to_owned(),
-            Tag::List(List::Compound(
-                player
-                    .inventory
-                    .iter()
-                    .filter_map(|tag| match tag {
-                        Tag::Compound(compound) => Some(compound.clone()),
-                        _ => None,
-                    })
-                    .collect(),
-            )),
-        );
+    // Vanilla keeps the armor and the offhand in `equipment`, which is also there, but without
+    // the item, when only the main hand holds something.
+    let mut items = Vec::new();
+    let mut equipment = Compound::new();
+    let mut holds = map.contains_key("SelectedItem");
+    for tag in &player.inventory {
+        let Tag::Compound(stack) = tag else {
+            continue;
+        };
+        let place = match slot_of(tag) {
+            Some(36) => "feet",
+            Some(37) => "legs",
+            Some(38) => "chest",
+            Some(39) => "head",
+            Some(40) => "offhand",
+            Some(41) => "body",
+            Some(42) => "saddle",
+            _ => {
+                items.push(stack.clone());
+                continue;
+            }
+        };
+        let mut stack = stack.clone();
+        stack.shift_remove("Slot");
+        equipment.insert(place.to_owned(), Tag::Compound(stack));
+        holds = true;
     }
+    if holds {
+        map.insert("equipment".to_owned(), Tag::Compound(equipment));
+    }
+    map.insert("Inventory".to_owned(), Tag::List(List::Compound(items)));
     Tag::Compound(map)
 }
 
@@ -694,7 +745,7 @@ fn get(ctx: &CommandContext<Source>, target: Target) -> Result<i32, CommandError
                 let Some(player) = state.players.iter().find(|p| p.uuid == uuid) else {
                     return Err(CommandError::failed("No player was found"));
                 };
-                let value = resolve_path(&player_tag(player), &path)?;
+                let value = resolve_path(&player_data(&state, player), &path)?;
                 let name = super::names::player(&state, player);
                 let (feedback, result) = get_feedback(
                     &value,
@@ -1002,7 +1053,7 @@ fn read_source(ctx: &CommandContext<Source>, kind: SourceKind) -> Result<Vec<Tag
 pub(super) fn entity_data(source: &Source, uuid: uuid::Uuid) -> Option<Tag> {
     let state = source.state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(player) = state.players.iter().find(|player| player.uuid == uuid) {
-        return Some(player_tag(player));
+        return Some(player_data(&state, player));
     }
     let entities = state.entities.lock().unwrap_or_else(|e| e.into_inner());
     let entity = entities.get(uuid)?;
@@ -1040,7 +1091,7 @@ pub(super) fn read_whole(
                     .players
                     .iter()
                     .find(|p| p.uuid == uuid)
-                    .map(player_tag)
+                    .map(|player| player_data(&state, player))
                     .ok_or_else(|| CommandError::failed("No player was found"))
             }
             DataEntityTarget::Entity(entity) => {
@@ -1388,7 +1439,9 @@ mod tests {
             player.air = 200;
             player.fire = 10;
             player.selected_slot = 3;
-            player.effects.insert(0, (1, 120));
+            let effect = ferrite_entity::effect::MobEffectInstance::new(0, 120, 1);
+            let list = vec![super::super::entity_layout::effect_tag(&effect)];
+            (player.kept).insert("active_effects".into(), Tag::List(List::Compound(list)));
             let mut stone = ferrite_item::ItemStack::from_name("minecraft:stone")
                 .unwrap()
                 .to_nbt()

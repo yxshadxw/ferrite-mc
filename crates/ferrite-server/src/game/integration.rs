@@ -187,6 +187,9 @@ impl Bot {
                     pitch: p.pitch,
                 })
                 .await;
+                // A client shows the world soon after; until then nothing hurts its player.
+                self.send(&ferrite_protocol::packets::play::PlayerLoaded)
+                    .await;
             }
             11 => {
                 self.send(&ChunkBatchReceived {

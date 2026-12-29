@@ -638,7 +638,7 @@ pub(super) fn give_effect(
     let effect = Effect::from_id(id);
     let mut instance = MobEffectInstance::new(id, duration, ctx.integer("amplifier").unwrap_or(0));
     instance.visible = !hidden;
-    instance.show_icon = true;
+    instance.show_icon = !hidden;
     let mut reached = Vec::new();
     for entity in found.iter().filter(|entity| living(entity)) {
         if !can_be_affected(entity, effect) {

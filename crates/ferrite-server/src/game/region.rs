@@ -1917,6 +1917,7 @@ pub(super) struct PublishedVitals {
     selected: i32,
     hurt_guard: Option<u32>,
     stance: super::predicates::Stance,
+    numbers: super::player_nbt::Numbers,
     inventory: u64,
 }
 
@@ -3430,7 +3431,8 @@ impl Player {
     }
 
     /// The abilities of the game mode, with those a plugin granted.
-    pub(super) fn send_abilities(&self) {
+    /// What the game mode and plugins let the player do.
+    pub(super) fn abilities(&self) -> PlayerAbilities {
         let mut abilities = abilities_for_mode(self.gamemode);
         if let Some(granted) = &self.look.granted {
             abilities.flags |= granted.flags;
@@ -3440,7 +3442,11 @@ impl Player {
         if self.flying {
             abilities.flags |= 0x02;
         }
-        send(self, &abilities);
+        abilities
+    }
+
+    pub(super) fn send_abilities(&self) {
+        send(self, &self.abilities());
     }
 
     pub(super) fn teleport(&mut self) {
@@ -5439,7 +5445,7 @@ impl Player {
     /// Applies damage through the vanilla `LivingEntity.hurt` rules, with the game-mode
     /// immunity checks of `Player.isInvulnerableTo`.
     pub(crate) fn hurt(&mut self, kind: DamageKind, amount: f32) -> bool {
-        self.hurt_with_exhaustion(kind, amount, 0.1)
+        self.hurt_with_exhaustion(kind, amount, kind.exhaustion())
     }
 
     /// [`hurt`](Self::hurt) with the death message the hit leaves when it kills: vanilla
@@ -5516,6 +5522,10 @@ impl Player {
         exhaustion: f32,
     ) -> bool {
         let hit = self.look.hit.take().unwrap_or_default();
+        // `ServerPlayer.isInvulnerableTo`: also for damage that hurts everyone else.
+        if self.look.loading > 0 {
+            return false;
+        }
         if self.gamemode == 3 || (self.gamemode == 1 && kind.ignores_creative()) {
             return false;
         }
@@ -5952,7 +5962,14 @@ impl Player {
         } else {
             0
         };
+        // `WardenSpawnTracker.tick`
         self.survival.shrieker_cooldown = self.survival.shrieker_cooldown.saturating_sub(1);
+        if self.survival.since_warning >= 12_000 {
+            self.survival.shrieker_warning = self.survival.shrieker_warning.saturating_sub(1);
+            self.survival.since_warning = 0;
+        } else {
+            self.survival.since_warning += 1;
+        }
         // `tick_effects()` below calls `self.refresh_attributes()` if effects expire/change;
         // call `refresh_attributes` once per tick only when inventory/effects/base changed.
         if !matches!(self.gamemode, 1 | 3) {
@@ -6090,7 +6107,6 @@ impl Player {
             feet_fluid == ferrite_fluid::FluidKind::Lava,
             fire,
             self.gamemode,
-            self.survival.sprinting,
         );
         // `Respiration`: slows underwater air drain by a factor of `1 / (level + 1)`.
         if eye_fluid == ferrite_fluid::FluidKind::Water && self.survival.air < air_before {
@@ -7515,6 +7531,7 @@ impl Player {
         self.swimming = false;
         self.look.delayed_break = None;
         self.look.death_ticks = 0;
+        self.look.loading = look::LOADING_TICKS;
         let _ = self.signals.send(Signal::Gone {
             uuid: self.uuid,
             gone: false,
@@ -7849,6 +7866,7 @@ impl Player {
         rules: &SurvivalRules,
         spawn: [f64; 3],
     ) -> bool {
+        self.look.loading = self.look.loading.saturating_sub(1);
         // `TIME_SINCE_REST` (`PhantomSpawner` insomnia): one tick per awake tick, reset while
         // the player sleeps in a bed.
         if self.sleeping.is_some() {
@@ -9190,6 +9208,7 @@ impl Player {
                     }
                 }
                 ServerboundPlay::ClientTickEnd => {}
+                ServerboundPlay::Loaded => self.look.loading = 0,
                 ServerboundPlay::SetHeldItem(p) => {
                     // Vanilla `handleSetCarriedItem` ignores slots outside the hotbar.
                     if (0..=8).contains(&p.slot) && self.may_hold(p.slot as usize) {
@@ -9746,9 +9765,11 @@ impl Region {
                 selected: player.inventory.selected_slot() as i32,
                 hurt_guard: player.survival.hurt_guard().map(f32::to_bits),
                 stance,
+                numbers: super::player_nbt::Numbers::of(player),
                 inventory: player.inventory.revision(),
             };
-            if player.published_vitals == Some(key) {
+            let kept = player.kept_data();
+            if player.published_vitals == Some(key) && kept.is_none() {
                 continue;
             }
             let inventory_changed = player
@@ -9770,6 +9791,8 @@ impl Region {
                 hurt_guard: player.survival.hurt_guard(),
                 stance,
                 inventory: inventory_changed.then(|| player.inventory_nbt()),
+                numbers: key.numbers,
+                kept,
             };
             updates.push((player.uuid, vitals));
         }
@@ -26713,6 +26736,14 @@ impl Region {
 
     /// Ticks every area effect cloud (lingering potions and dragon breath) and applies what it
     /// reaches to the players and mobs of this region.
+    /// An armor stand with `Marker` set, which has no size.
+    fn is_marker_stand(&self, key: ferrite_entity::EntityKey) -> bool {
+        self.entities.data(key).is_some_and(|data| {
+            ferrite_data::entity_props::get(data.kind).key == "minecraft:armor_stand"
+                && matches!(data.metadata.get(15), Some(MetaValue::Byte(flags)) if flags & 0x10 != 0)
+        })
+    }
+
     /// The boxes around a player in which no block can be placed (`Entity.blocksBuilding`): mobs,
     /// armor stands, vehicles, falling blocks, lit TNT and end crystals, and the `bodies` of the
     /// other players.
@@ -26736,6 +26767,7 @@ impl Region {
                 .flags(key)
                 .is_none_or(|flags| flags.has(Flags::REMOVED));
             if !removed
+                && !self.is_marker_stand(key)
                 && self.entities.data(key).is_some_and(|data| {
                     data.mob.is_some()
                         || data.boat.is_some()
@@ -30561,7 +30593,8 @@ impl Region {
                     rules.spawn_wardens,
                 );
                 if player.survival.shrieker_warning != warn_before || warden_pos.is_some() {
-                    player.survival.shrieker_cooldown = 90;
+                    player.survival.shrieker_cooldown = 200;
+                    player.survival.since_warning = 0;
                     if let Some(new_state) = source.block(pos[0], pos[1], pos[2]) {
                         let update = packet(&BlockUpdate {
                             location: ferrite_protocol::types::BlockPos::new(
@@ -36183,6 +36216,11 @@ mod tests {
         region.entities.insert(
             ferrite_entity::non_mob::new_non_mob("minecraft:armor_stand", at(6.5), 0.0).unwrap(),
         );
+        let marker = region.entities.insert(
+            ferrite_entity::non_mob::new_non_mob("minecraft:armor_stand", at(7.5), 0.0).unwrap(),
+        );
+        let data = region.entities.data_mut(marker).unwrap();
+        data.metadata.set(15, MetaValue::Byte(0x10));
         region.entities.insert(item::new_item_stack(
             at(1.5),
             ferrite_math::Vec3::ZERO,
@@ -36207,6 +36245,100 @@ mod tests {
             .collect();
         middles.sort_by(f64::total_cmp);
         assert_eq!(middles, [2.5, 3.5, 4.5, 6.5]);
+    }
+
+    /// `ServerPlayer.isInvulnerableTo`: after a respawn nothing hurts until the client has the
+    /// world on screen, or for three seconds.
+    #[test]
+    fn a_player_is_safe_until_the_client_shows_the_world() {
+        let ctx = tick_context();
+        let mut p = test_player(Uuid::from_u128(1), 1, [0.5, 65.0, 0.5], 0, &ctx);
+        p.respawn(crate::game::Dimension::Overworld, [0.5, 65.0, 0.5]);
+        assert_eq!(p.look.loading, look::LOADING_TICKS);
+        assert!(!p.hurt(DamageKind::GenericKill, 1000.0));
+        assert!(!p.survival.dead);
+        p.look.loading = 0;
+        assert!(p.hurt(DamageKind::GenericKill, 1000.0));
+        assert!(p.survival.dead);
+    }
+
+    /// `/data get entity` shows what vanilla's player save holds, armor apart from `Inventory`.
+    #[test]
+    fn player_data_has_the_parts_of_a_vanilla_save() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let uuid = Uuid::from_u128(0x90a);
+        ctx.state.lock().unwrap().join(uuid, "Tester".into(), 0, 20);
+        let mut p = test_player(uuid, 3010, [1.5, 64.0, 0.5], 0, &ctx);
+        let item = |name: &str| ferrite_item::ItemStack::from_name(name).unwrap();
+        p.inventory
+            .set(ferrite_inventory::HEAD, item("minecraft:iron_helmet"));
+        p.menus.ender_chest[4] = item("minecraft:stone");
+        p.last_death = Some(("minecraft:the_nether".into(), [1, 2, 3]));
+        p.spawn = Some((crate::game::Dimension::Overworld, [4, 5, 6]));
+        p.apply_effect(MobEffectInstance::new(0, 200, 1));
+        region.players.insert(uuid, p);
+        let view = |region: &mut Region| {
+            let mut state = ctx.state.lock().unwrap();
+            region.publish_player_data(&mut state);
+            let tag = super::super::commands_data::player_tag(&state.players[0]);
+            let ferrite_nbt::Tag::Compound(map) = tag else {
+                panic!("a compound")
+            };
+            map
+        };
+        let map = view(&mut region);
+        let text = |key: &str| {
+            map.get(key)
+                .map(ferrite_nbt::snbt::format)
+                .unwrap_or_default()
+        };
+        assert_eq!(text("Inventory"), "[]");
+        assert!(
+            text("equipment").contains("head:{"),
+            "{}",
+            text("equipment")
+        );
+        assert!(text("EnderItems").contains("Slot:4b"));
+        assert!(text("LastDeathLocation").contains("[I;1,2,3]"));
+        assert!(text("respawn").contains("[I;4,5,6]"));
+        assert!(text("active_effects").contains("minecraft:speed"));
+        assert!(text("attributes").contains("minecraft:effect.speed"));
+        // Armor gives its attribute back when it is put on, so its modifier is not saved.
+        assert!(!text("attributes").contains("minecraft:armor.helmet"));
+        assert_eq!(text("playerGameType"), "0");
+        assert!(!map.contains_key("id") && !map.contains_key("Tags"));
+        // An effect that ran out leaves the view too.
+        region.players.get_mut(&uuid).unwrap().clear_effects();
+        assert!(!view(&mut region).contains_key("active_effects"));
+    }
+
+    /// `ServerPlayer.checkMovementStatistics` and `Player.jumpFromGround`.
+    #[test]
+    fn sprinting_jumping_and_swimming_make_hungry_but_teleports_do_not() {
+        let ctx = tick_context();
+        let mut p = test_player(Uuid::from_u128(1), 1, [0.5, 65.0, 0.5], 0, &ctx);
+        let step = |p: &mut Player, to: [f64; 3], was: bool, ground: bool| {
+            let before = p.survival.food.exhaustion;
+            let from = std::mem::replace(&mut p.pos, to);
+            p.ground = was;
+            p.moved_stats(from, ground);
+            p.survival.food.exhaustion - before
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert_eq!(step(&mut p, [1.0, 65.0, 0.5], true, true), 0.0);
+        assert!(near(step(&mut p, [1.0, 65.4, 0.5], true, false), 0.05));
+        p.survival.sprinting = true;
+        assert!(near(step(&mut p, [1.5, 65.4, 0.5], true, true), 0.05));
+        assert!(near(step(&mut p, [1.5, 65.8, 0.5], true, false), 0.2));
+        p.swimming = true;
+        assert!(near(step(&mut p, [3.5, 65.8, 0.5], false, false), 0.02));
+        p.gamemode = 1;
+        assert_eq!(step(&mut p, [5.5, 66.0, 0.5], true, false), 0.0);
+        p.gamemode = 0;
+        let before = p.survival.food.exhaustion;
+        p.travel(p.dimension, [5.5, 90.0, 0.5], 0.0, 0.0, "COMMAND");
+        assert_eq!(p.survival.food.exhaustion, before);
     }
 
     #[test]

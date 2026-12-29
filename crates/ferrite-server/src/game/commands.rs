@@ -64,6 +64,9 @@ pub struct PlayerVitals {
     /// `Some` only when the region saw the inventory revision change; `None` keeps the
     /// command state's stored copy so a scalar-only change does not rebuild the NBT.
     pub inventory: Option<Vec<Tag>>,
+    pub numbers: super::player_nbt::Numbers,
+    /// Attributes, ender chest, places and effects, when they changed.
+    pub kept: Option<ferrite_nbt::Compound>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +120,10 @@ pub struct PlayerEntry {
     pub stance: super::predicates::Stance,
     /// Vanilla `Inventory`: `{Slot, id, count, components}` for each non-empty slot.
     pub inventory: Vec<Tag>,
+    pub numbers: super::player_nbt::Numbers,
+    pub kept: ferrite_nbt::Compound,
+    /// The game mode before the current one.
+    pub previous_game_mode: Option<i32>,
 }
 
 /// A `/scoreboard objectives` entry.
@@ -369,6 +376,9 @@ impl GameState {
             fire: 0,
             selected_slot: 0,
             inventory: Vec::new(),
+            numbers: Default::default(),
+            kept: Default::default(),
+            previous_game_mode: None,
         });
         self.player_index.insert(uuid, self.players.len() - 1);
         self.max_players = max_players;
@@ -439,6 +449,10 @@ impl GameState {
             player.selected_slot = vitals.selected_slot;
             player.hurt_guard = vitals.hurt_guard;
             player.stance = vitals.stance;
+            player.numbers = vitals.numbers;
+            if let Some(kept) = &vitals.kept {
+                player.kept.clone_from(kept);
+            }
             if let Some(inventory) = &vitals.inventory {
                 player.inventory.clone_from(inventory);
             }
@@ -1823,7 +1837,8 @@ fn gamemode(ctx: &CommandContext<Source>) -> Result<i32, CommandError> {
         if state.players[index].game_mode == mode_id {
             continue;
         }
-        state.players[index].game_mode = mode_id;
+        let before = std::mem::replace(&mut state.players[index].game_mode, mode_id);
+        state.players[index].previous_game_mode = Some(before);
         changed.push(uuid);
         if Some(uuid) == source.uuid {
             feedback.push(Action::Feedback(Feedback::new(

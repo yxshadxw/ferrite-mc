@@ -67,6 +67,7 @@ pub use rust_gen::RustGenerator;
 mod automatic_scores;
 mod names;
 mod play_actions;
+mod player_nbt;
 mod player_xp;
 pub mod playerdata;
 mod stat_events;
@@ -4062,6 +4063,7 @@ async fn run(
                    if let Some(max)=join_max_health{player.survival.base_max_health=max;player.survival.set_max_health(max);}
                    if let Some(s)=saved.as_ref(){player.restore_effects(s.active_effects());}
                    if let Some(vitals)=saved.as_ref().and_then(|s|s.vitals.clone()){player.apply_vitals(&vitals);}
+                   player.look.loading = region::look::LOADING_TICKS;
                    let look_shared = Arc::clone(&player.look.shared);
                    worlds.add_chunk_world(start_world,player.chunk);worlds.schedule_immediate_at_world_chunk(start_world,player.chunk,move |r|{r.hold_chunk(player.chunk);player.chunks_tick(&mut r.generator, r.moving_pistons.active());r.players.insert(uuid,player);});
                    names.insert(uuid, name.clone());
