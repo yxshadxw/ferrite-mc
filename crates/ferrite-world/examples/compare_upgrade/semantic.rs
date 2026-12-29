@@ -91,7 +91,7 @@ impl Semantic {
                 continue;
             };
             self.checked(field, 1);
-            if left != other {
+            if left != other && normalized(left) != normalized(other) {
                 self.difference(field, &loc, 1);
             }
             self.items(&loc, left, other);
@@ -144,6 +144,17 @@ fn entries(v: Option<&Tag>) -> &[Compound] {
         _ => &[],
     }
 }
+fn normalized(c: &Compound) -> Compound {
+    let mut c = c.clone();
+    // Attribute holders are a map by registry id. Never collapse duplicates.
+    if let Some(Tag::List(List::Compound(attrs))) = c.get_mut("attributes") {
+        attrs.sort_by_key(|a| match a.get("id") {
+            Some(Tag::String(id)) => id.clone(),
+            _ => String::new(),
+        });
+    }
+    c
+}
 fn records(v: Option<&Tag>) -> Result<BTreeMap<String, &Compound>> {
     if !matches!(v, None | Some(Tag::List(List::End | List::Compound(_)))) {
         return Err("bad entity list".into());
@@ -192,6 +203,13 @@ fn state(tag: &Tag, block: bool) -> State {
     let id = match tag {
         Tag::String(v) if !block => return State::Biome(v.clone()),
         Tag::String(v) => v,
+        // Java encodes strings inside mixed compound lists under the empty key.
+        Tag::Compound(c) if c.len() == 1 && matches!(c.get(""), Some(Tag::String(_))) => {
+            let Tag::String(v) = &c[""] else {
+                unreachable!()
+            };
+            return state(&Tag::String(v.clone()), block);
+        }
         Tag::Compound(c)
             if block && c.keys().all(|k| matches!(k.as_str(), "id" | "properties")) =>
         {
@@ -292,6 +310,20 @@ mod tests {
         let changed = record("1", r#"["minecraft:stone","minecraft:dirt"]"#, 16);
         s.chunk("region", "test", &l, &changed).unwrap();
         assert_eq!(s.differences["block_states"], 2);
+    }
+    #[test]
+    fn mixed_palette_strings_require_an_exact_wrapper() {
+        let mut c = Compound::new();
+        c.insert(String::new(), Tag::from("minecraft:stone"));
+        assert_eq!(
+            state(&Tag::Compound(c.clone()), true),
+            state(&Tag::from("minecraft:stone"), true)
+        );
+        c.insert("extra".into(), Tag::Int(1));
+        assert_ne!(
+            state(&Tag::Compound(c), true),
+            state(&Tag::from("minecraft:stone"), true)
+        );
     }
     #[test]
     fn reordered_biomes_still_compare_by_position() {
