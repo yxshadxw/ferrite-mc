@@ -1097,3 +1097,279 @@ pub(super) fn with_item_state(state: u16, item: &ferrite_item::ItemStack) -> u16
             _ => state,
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct Grid(HashMap<[i32; 3], u16>);
+
+    impl BlockWorld for Grid {
+        fn block(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+            Some(self.get([x, y, z]))
+        }
+    }
+
+    impl Grid {
+        /// A stone floor at y 0 around the origin.
+        fn floor() -> Self {
+            Self::floor_of("stone")
+        }
+
+        fn floor_of(block: &str) -> Self {
+            Self(
+                (-3..=3)
+                    .flat_map(|x| (-3..=3).map(move |z| [x, 0, z]))
+                    .map(|pos| (pos, state(block)))
+                    .collect(),
+            )
+        }
+
+        fn get(&self, pos: [i32; 3]) -> u16 {
+            *self.0.get(&pos).unwrap_or(&state("air"))
+        }
+
+        fn with(mut self, pos: [i32; 3], state: u16) -> Self {
+            self.0.insert(pos, state);
+            self
+        }
+    }
+
+    fn state(name: &str) -> u16 {
+        ferrite_data::blocks::default_state(name).unwrap()
+    }
+
+    fn click(pos: [i32; 3], face: Direction) -> Click {
+        let mut cursor = [0.5; 3];
+        match face {
+            Direction::Down => cursor[1] = 0.0,
+            Direction::Up => cursor[1] = 1.0,
+            Direction::North => cursor[2] = 0.0,
+            Direction::South => cursor[2] = 1.0,
+            Direction::West => cursor[0] = 0.0,
+            Direction::East => cursor[0] = 1.0,
+        }
+        Click {
+            pos,
+            face,
+            cursor,
+            inside: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            sneaking: false,
+            random: 0,
+        }
+    }
+
+    /// The properties of `state` that `props` names, checked one by one.
+    fn check(state: u16, block: &str, props: &[(&str, &str)]) {
+        assert_eq!(block_name(state), Some(block));
+        for (key, value) in props {
+            assert_eq!(property(state, key), Some(*value), "{block} {key}");
+        }
+    }
+
+    const TOP: Click = Click {
+        pos: [0, 0, 0],
+        face: Direction::Up,
+        cursor: [0.5, 1.0, 0.5],
+        inside: false,
+        yaw: 0.0,
+        pitch: 0.0,
+        sneaking: false,
+        random: 0,
+    };
+
+    #[test]
+    fn a_door_gets_its_upper_half() {
+        let world = Grid::floor();
+        let door = place(&world, "oak_door", TOP).unwrap();
+        assert_eq!(door.pos, [0, 1, 0]);
+        check(
+            door.state,
+            "oak_door",
+            &[("half", "lower"), ("facing", "south"), ("open", "false")],
+        );
+        let (above, upper) = door.other.unwrap();
+        assert_eq!(above, [0, 2, 0]);
+        assert_eq!(upper, set(door.state, "half", "upper"));
+        // No room above.
+        let low = Grid::floor().with([0, 2, 0], state("stone"));
+        assert_eq!(place(&low, "oak_door", TOP), None);
+    }
+
+    #[test]
+    fn a_door_hinge_follows_the_click_and_the_neighbours() {
+        // Looking south, east is on the left.
+        let at = |x: f32| Click {
+            cursor: [x, 1.0, 0.5],
+            ..TOP
+        };
+        let hinge = |world: &Grid, x| {
+            let door = place(world, "oak_door", at(x)).unwrap();
+            property(door.state, "hinge").unwrap().to_owned()
+        };
+        let world = Grid::floor();
+        assert_ne!(hinge(&world, 0.2), hinge(&world, 0.8));
+        // The second door of a pair takes the other hinge wherever it is clicked.
+        let first = place(&world, "oak_door", at(0.8)).unwrap();
+        let first_hinge = property(first.state, "hinge").unwrap().to_owned();
+        let side = if first_hinge == "left" { 1 } else { -1 };
+        let mut pair = Grid::floor().with([side, 1, 0], first.state);
+        pair = pair.with([side, 2, 0], first.other.unwrap().1);
+        assert_ne!(hinge(&pair, 0.2), first_hinge);
+        assert_ne!(hinge(&pair, 0.8), first_hinge);
+    }
+
+    #[test]
+    fn a_bed_gets_its_head_in_front() {
+        let bed = place(&Grid::floor(), "red_bed", TOP).unwrap();
+        check(
+            bed.state,
+            "red_bed",
+            &[("part", "foot"), ("facing", "south")],
+        );
+        let (head, state_) = bed.other.unwrap();
+        assert_eq!(head, [0, 1, 1]);
+        check(state_, "red_bed", &[("part", "head"), ("facing", "south")]);
+        let blocked = Grid::floor().with([0, 1, 1], state("stone"));
+        assert_eq!(place(&blocked, "red_bed", TOP), None);
+    }
+
+    #[test]
+    fn a_tall_plant_needs_soil_and_gets_its_upper_half() {
+        assert_eq!(place(&Grid::floor(), "sunflower", TOP), None);
+        let flower = place(&Grid::floor_of("grass_block"), "sunflower", TOP).unwrap();
+        check(flower.state, "sunflower", &[("half", "lower")]);
+        check(flower.other.unwrap().1, "sunflower", &[("half", "upper")]);
+    }
+
+    #[test]
+    fn slabs_join_into_a_double_one() {
+        let bottom = place(&Grid::floor(), "oak_slab", TOP).unwrap();
+        check(bottom.state, "oak_slab", &[("type", "bottom")]);
+        let world = Grid::floor().with([0, 1, 0], bottom.state);
+        let mut on_top = click([0, 1, 0], Direction::Up);
+        on_top.cursor[1] = 0.5;
+        let double = place(&world, "oak_slab", on_top).unwrap();
+        assert_eq!(double.pos, [0, 1, 0]);
+        check(double.state, "oak_slab", &[("type", "double")]);
+        // Another kind of slab goes above it.
+        assert_eq!(place(&world, "stone_slab", on_top).unwrap().pos, [0, 2, 0]);
+    }
+
+    #[test]
+    fn the_clicked_face_and_height_turn_logs_stairs_and_trapdoors() {
+        let world = Grid::floor().with([0, 1, 0], state("stone"));
+        for (face, axis) in [
+            (Direction::Up, "y"),
+            (Direction::East, "x"),
+            (Direction::South, "z"),
+        ] {
+            let log = place(&world, "oak_log", click([0, 1, 0], face)).unwrap();
+            check(log.state, "oak_log", &[("axis", axis)]);
+        }
+        let mut side = click([0, 1, 0], Direction::North);
+        for (height, half) in [(0.2, "bottom"), (0.8, "top")] {
+            side.cursor[1] = height;
+            let stairs = place(&world, "oak_stairs", side).unwrap();
+            check(
+                stairs.state,
+                "oak_stairs",
+                &[
+                    ("half", half),
+                    ("facing", "south"),
+                    ("waterlogged", "false"),
+                ],
+            );
+            let trapdoor = place(&world, "oak_trapdoor", side).unwrap();
+            check(
+                trapdoor.state,
+                "oak_trapdoor",
+                &[("half", half), ("facing", "north")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_placed_in_water_is_waterlogged() {
+        let world = Grid::floor().with([0, 1, 0], state("water"));
+        let stairs = place(&world, "oak_stairs", TOP).unwrap();
+        check(stairs.state, "oak_stairs", &[("waterlogged", "true")]);
+    }
+
+    #[test]
+    fn gates_follow_the_look_and_repeaters_turn_against_it() {
+        let world = Grid::floor();
+        let gate = place(&world, "oak_fence_gate", TOP).unwrap();
+        check(gate.state, "oak_fence_gate", &[("facing", "south")]);
+        let repeater = place(&world, "repeater", TOP).unwrap();
+        check(repeater.state, "repeater", &[("facing", "north")]);
+    }
+
+    #[test]
+    fn a_torch_on_a_wall_and_a_button_take_the_face() {
+        let world = Grid::floor().with([0, 1, 0], state("stone"));
+        let east = click([0, 1, 0], Direction::East);
+        let torch = place(&world, "soul_torch", east).unwrap();
+        assert_eq!(torch.pos, [1, 1, 0]);
+        // Looking south, the wall to the west is the only one.
+        check(torch.state, "soul_wall_torch", &[("facing", "east")]);
+        let button = place(&world, "stone_button", east).unwrap();
+        check(
+            button.state,
+            "stone_button",
+            &[("face", "wall"), ("facing", "east")],
+        );
+        let standing = place(&world, "soul_torch", TOP);
+        assert!(standing.is_none_or(|torch| block_name(torch.state) == Some("soul_torch")));
+    }
+
+    #[test]
+    fn a_wall_hanging_sign_straight_ahead_turns_like_vanilla() {
+        // Looking north along the axis: `Mth.sin` of half a turn is not quite zero, and its
+        // sign picks the side.
+        let world = Grid::floor()
+            .with([1, 1, 0], state("stone"))
+            .with([-1, 1, 0], state("stone"))
+            .with([0, 1, -1], state("stone"));
+        let mut face = click([0, 1, -1], Direction::South);
+        face.yaw = 180.0;
+        face.pitch = 10.0;
+        let sign = place(&world, "oak_hanging_sign", face).unwrap();
+        check(sign.state, "oak_wall_hanging_sign", &[("facing", "west")]);
+    }
+
+    #[test]
+    fn seeds_need_farmland_and_become_their_crop() {
+        assert_eq!(block_of("minecraft:wheat_seeds"), Some("wheat"));
+        assert_eq!(block_of("minecraft:wheat"), None);
+        assert_eq!(block_of("minecraft:diamond"), None);
+        assert_eq!(place(&Grid::floor(), "wheat", TOP), None);
+        let farm = Grid::floor_of("farmland");
+        let crop = place(&farm, "wheat", TOP).unwrap();
+        check(crop.state, "wheat", &[("age", "0")]);
+        assert!(has_light(crop.state, Some(8), state("farmland")));
+        assert!(!has_light(crop.state, Some(7), state("farmland")));
+    }
+
+    #[test]
+    fn candles_and_snow_pile_up() {
+        let mut world = Grid::floor();
+        for candles in ["1", "2", "3", "4"] {
+            let mut at = TOP;
+            if candles != "1" {
+                at.pos = [0, 1, 0];
+            }
+            let candle = place(&world, "candle", at).unwrap();
+            assert_eq!(candle.pos, [0, 1, 0]);
+            check(candle.state, "candle", &[("candles", candles)]);
+            world = world.with([0, 1, 0], candle.state);
+        }
+        let snow = Grid::floor().with([0, 1, 0], state("snow"));
+        let more = place(&snow, "snow", click([0, 1, 0], Direction::Up)).unwrap();
+        assert_eq!(more.pos, [0, 1, 0]);
+        check(more.state, "snow", &[("layers", "2")]);
+    }
+}

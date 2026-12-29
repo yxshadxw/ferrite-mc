@@ -2015,10 +2015,6 @@ pub struct Player {
     pub open_animal_chest: bool,
     /// Whether the player holds sneak (input bit 5).
     pub sneaking: bool,
-    /// `Entity.boardingCooldown`: ticks until the player may get into a vehicle again.
-    pub boarding_cooldown: u8,
-    /// The vehicle of the last tick.
-    pub rode: Option<Uuid>,
     /// Ticks left of a riptide spin (`LivingEntity.autoSpinAttackTicks`).
     pub spin_ticks: u8,
     /// What the running spin hurts each mob it touches for (`autoSpinAttackDmg`); 0 for a plain
@@ -18742,14 +18738,10 @@ impl Region {
         true
     }
 
-    /// `Entity.startRiding` of a player who clicked the vehicle: not while sneaking, not within
-    /// three seconds of getting off one, and only into a free seat.
+    /// `Entity.startRiding` of a player who clicked the vehicle: not while sneaking, and only into
+    /// a free seat. Unlike other riders, a player who got off may get on again right away.
     fn board(&mut self, uuid: Uuid, key: ferrite_entity::EntityKey) -> bool {
-        if self
-            .players
-            .get(&uuid)
-            .is_some_and(|p| p.sneaking || p.boarding_cooldown > 0)
-        {
+        if self.players.get(&uuid).is_some_and(|p| p.sneaking) {
             return false;
         }
         let Some((vehicle, kind)) = self
@@ -27775,14 +27767,6 @@ impl Region {
                 ) {
                     deferred_trample_sounds.push(sound);
                 }
-                // `Entity.boardingCooldown`: set by getting off, counted down every tick.
-                let riding = super::ride::vehicle_of(p.uuid);
-                if p.rode.is_some() && p.rode != riding {
-                    p.boarding_cooldown = 60;
-                } else {
-                    p.boarding_cooldown = p.boarding_cooldown.saturating_sub(1);
-                }
-                p.rode = riding;
                 self.tick_riding_advancements(p, &blocks);
                 p.survival_tick_with_feet_and_eye(
                     &blocks,
@@ -32969,8 +32953,6 @@ mod tests {
             boost_ride: None,
             open_animal_chest: false,
             sneaking: false,
-            boarding_cooldown: 0,
-            rode: None,
             spin_ticks: 0,
             spin_damage: 0.0,
             spin_hit: Vec::new(),
@@ -34118,6 +34100,104 @@ mod tests {
         // A wolf without armour leaves the click unused.
         assert!(!region.use_shears_on_wolf(uuid, wolf, "minecraft:shears", slot, 0));
         assert_eq!(region.players[&uuid].inventory.get(slot).damage(), 1);
+    }
+
+    #[test]
+    fn a_player_gets_into_boats_and_minecarts() {
+        let ctx = tick_context();
+        let mut region = Region::default();
+        let at = ferrite_math::Vec3::new(1.5, 65.0, 0.5);
+        let riders: Vec<_> = (0..3)
+            .map(|n| {
+                let uuid = Uuid::from_u128(0xb0a7_0000 + n);
+                let player = test_player(uuid, 3100 + n as i32, [0.5, 65.0, 0.5], 0, &ctx);
+                region.players.insert(uuid, player);
+                uuid
+            })
+            .collect();
+        let spawn = |region: &mut Region, kind: &str| {
+            let record = ferrite_entity::vehicle::new_vehicle(kind, at, 0.0).unwrap();
+            let uuid = record.data.uuid;
+            (region.entities.insert(record), uuid)
+        };
+        // A boat seats two.
+        let (boat, boat_id) = spawn(&mut region, "minecraft:oak_boat");
+        assert!(region.enter_vehicle(&ctx, riders[0], boat));
+        assert!(region.enter_vehicle(&ctx, riders[1], boat));
+        assert!(!region.enter_vehicle(&ctx, riders[2], boat));
+        assert_eq!(super::super::ride::passengers_of(boat_id), riders[..2]);
+        // A minecart seats one; getting on again right after getting off works.
+        let (cart, cart_id) = spawn(&mut region, "minecraft:minecart");
+        assert!(region.enter_vehicle(&ctx, riders[2], cart));
+        super::super::ride::dismount(riders[2]);
+        assert!(region.enter_vehicle(&ctx, riders[2], cart));
+        assert!(!region.enter_vehicle(&ctx, riders[1], cart));
+        assert_eq!(super::super::ride::passengers_of(cart_id), riders[2..]);
+        super::super::ride::dismount(riders[2]);
+        // Nobody sits in a chest minecart, gets in while sneaking, or enters a sunken boat.
+        let (chest, _) = spawn(&mut region, "minecraft:chest_minecart");
+        assert!(!region.enter_vehicle(&ctx, riders[2], chest));
+        region.players.get_mut(&riders[2]).unwrap().sneaking = true;
+        assert!(!region.enter_vehicle(&ctx, riders[2], cart));
+        region.players.get_mut(&riders[2]).unwrap().sneaking = false;
+        let (sunken, _) = spawn(&mut region, "minecraft:birch_boat");
+        region
+            .entities
+            .data_mut(sunken)
+            .unwrap()
+            .boat
+            .get_or_insert_default()
+            .out_of_control = 1;
+        assert!(!region.enter_vehicle(&ctx, riders[2], sunken));
+        for rider in riders {
+            super::super::ride::dismount(rider);
+        }
+    }
+
+    #[test]
+    fn a_totem_only_works_from_a_hand() {
+        let ctx = tick_context();
+        let totem = || ferrite_item::ItemStack::from_name("minecraft:totem_of_undying").unwrap();
+        let mut player = test_player(Uuid::from_u128(0x7073), 3200, [0.5, 65.0, 0.5], 0, &ctx);
+        player.inventory.set(20, totem());
+        assert!(!player.try_totem(DamageKind::Generic));
+        let offhand = player.hand_slot(1);
+        player.inventory.set(offhand, totem());
+        // Nothing saves from the void.
+        assert!(!player.try_totem(DamageKind::Void));
+        assert!(player.try_totem(DamageKind::Generic));
+        assert_eq!(player.survival.health, 1.0);
+        assert!(player.inventory.get(offhand).is_empty());
+        assert_eq!(player.inventory.get(20).count, 1);
+        for effect in [
+            Effect::Regeneration,
+            Effect::Absorption,
+            Effect::FireResistance,
+        ] {
+            assert!(player.effects.has(effect), "{effect:?}");
+        }
+    }
+
+    #[test]
+    fn a_used_item_looks_where_the_packet_says() {
+        let ctx = tick_context();
+        let mut player = test_player(Uuid::from_u128(0x7074), 3201, [0.5, 65.0, 0.5], 0, &ctx);
+        let use_at = |yaw, pitch| ferrite_protocol::packets::play::ServerboundUseItem {
+            hand: VarInt(0),
+            sequence: VarInt(1),
+            yaw,
+            pitch,
+        };
+        // An empty hand uses nothing.
+        player.use_item(&use_at(90.0, -30.0));
+        assert_eq!((player.yaw, player.pitch), (0.0, 0.0));
+        let slot = player.hand_slot(0);
+        player.inventory.set(
+            slot,
+            ferrite_item::ItemStack::from_name("minecraft:snowball").unwrap(),
+        );
+        player.use_item(&use_at(450.0, -30.0));
+        assert_eq!((player.yaw, player.pitch), (90.0, -30.0));
     }
 
     #[test]
@@ -38494,8 +38574,6 @@ mod tests {
             boost_ride: None,
             open_animal_chest: false,
             sneaking: false,
-            boarding_cooldown: 0,
-            rode: None,
             spin_ticks: 0,
             spin_damage: 0.0,
             spin_hit: Vec::new(),

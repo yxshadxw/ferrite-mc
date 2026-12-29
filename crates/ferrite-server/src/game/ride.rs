@@ -28,6 +28,10 @@ const FALLBACK_LIFT: f64 = 0.6;
 /// One named single-point attachment (`passenger`, `vehicle`, ...) of an entity type from the
 /// generated vanilla data, `[0, 0, 0]` when the type has none.
 fn attachment(kind: &str, name: &str) -> Option<[f64; 3]> {
+    // `Avatar.DEFAULT_VEHICLE_ATTACHMENT` is a double; the generated data holds floats.
+    if kind == "minecraft:player" && name == "vehicle" {
+        return Some([0.0, 0.6, 0.0]);
+    }
     let props = ferrite_data::entity_props::by_name(kind)?;
     props
         .attachments
