@@ -4,6 +4,7 @@ pub mod forwarding;
 pub mod proxy_protocol;
 pub mod rate_limit;
 mod raw;
+pub mod rcon;
 pub mod settings;
 pub mod stats;
 mod wire;
@@ -394,10 +395,13 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> Result<()> {
     }
 }
 
+/// The largest frame before the login is over: a proxy's answer with a skin fits many times.
+const MAX_LOGIN_FRAME: usize = 256 * 1024;
+
 async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
     stream: &mut R,
     decoder: &mut FrameDecoder,
-) -> Result<(Option<i64>, Option<game::ServerboundPlay>)> {
+) -> Result<(usize, Option<i64>, Option<game::ServerboundPlay>)> {
     loop {
         if let Some(frame) = decoder.next_frame_ref()? {
             // Read the packet id once: keepalive answers are handled here and the decoder
@@ -417,7 +421,7 @@ async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
             if packet_id == 28 {
                 let id = i64::decode(&mut body)
                     .map_err(|error| anyhow::anyhow!("malformed keepalive: {error}"))?;
-                return Ok((Some(id), None));
+                return Ok((frame.len(), Some(id), None));
             }
             let pkt = match game::decode_play_after_id(packet_id, body) {
                 Ok(pkt) => pkt,
@@ -433,7 +437,7 @@ async fn read_play_packet<R: tokio::io::AsyncRead + Unpin>(
                     ));
                 }
             };
-            return Ok((None, pkt));
+            return Ok((frame.len(), None, pkt));
         }
         let n = stream.read_buf(decoder.read_buf_mut()).await?;
         if n == 0 {
@@ -548,6 +552,7 @@ async fn handle_connection(
     peer: std::net::IpAddr,
 ) -> Result<()> {
     let mut decoder = FrameDecoder::default();
+    decoder.set_max_frame(Some(MAX_LOGIN_FRAME));
     let (s, e) =
         read_uncompressed_range_timeout(&mut stream, &mut decoder, config.read_timeout).await?;
     let mut body = &decoder.raw_buf()[s..e];
@@ -946,6 +951,8 @@ async fn configure(
     if VarInt::decode(&mut body)?.0 != LoginAcknowledged::ID {
         bail!("expected login acknowledgement");
     }
+    decoder.set_max_frame(None);
+    let mut flood = rate_limit::FloodGuard::new(&config.rate_limits, std::time::Instant::now());
     loop {
         let pack = KnownPack {
             namespace: "minecraft".into(),
@@ -970,6 +977,7 @@ async fn configure(
                 &mut read_deadline,
                 Some(&mut profile),
                 config.read_timeout,
+                &mut flood,
             )
             .await?;
             let mut body = packet.as_slice();
@@ -1009,6 +1017,7 @@ async fn configure(
                         &mut read_deadline,
                         Some(&mut profile),
                         config.read_timeout,
+                        &mut flood,
                     )
                     .await?;
                     let mut body = packet.as_slice();
@@ -1086,6 +1095,7 @@ async fn configure(
                         &mut read_deadline,
                         Some(&mut profile),
                         config.read_timeout,
+                        &mut flood,
                     )
                     .await?;
                     let mut body = packet.as_slice();
@@ -1117,6 +1127,7 @@ async fn configure(
                         &mut read_deadline,
                         Some(&mut profile),
                         config.read_timeout,
+                        &mut flood,
                     )
                     .await?;
                     let mut body = packet.as_slice();
@@ -1162,6 +1173,7 @@ async fn configure(
                 &mut read_deadline,
                 Some(&mut profile),
                 config.read_timeout,
+                &mut flood,
             )
             .await?;
             let mut body = packet.as_slice();
@@ -1228,6 +1240,7 @@ fn resource_pack_progress_is_not_completion() {
     assert_eq!(resource_pack_complete(1), Some(false));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_config_packet(
     stream: &mut Wire,
     decoder: &mut FrameDecoder,
@@ -1236,6 +1249,7 @@ async fn read_config_packet(
     read_deadline: &mut std::pin::Pin<Box<tokio::time::Sleep>>,
     mut profile: Option<&mut Profile>,
     read_timeout: Duration,
+    flood: &mut rate_limit::FloodGuard,
 ) -> Result<Vec<u8>> {
     use ferrite_protocol::packets::configuration::{
         ClientInformation, ClientboundKeepAlive, ServerboundCustomPayload, ServerboundKeepAlive,
@@ -1251,6 +1265,9 @@ async fn read_config_packet(
             }
             packet=read_packet(stream,decoder)=>{
                 let frame=packet?;
+                if !flood.admit(frame.len(), std::time::Instant::now()) {
+                    bail!("too many packets during configuration");
+                }
                 {
                     let packet = RawPacket::parse(&frame)?;
                     let mut body = packet.body.as_slice();
@@ -1348,6 +1365,7 @@ async fn play(
     let uuid = profile.uuid;
     let status = config.status.clone();
     let status_name = profile.name.clone();
+    let player_name = profile.name.clone();
     let (outbound, queue) = game::OutboundSender::channel(config.send_queue_bytes);
     outbound.set_tags_version(tags_version);
     game.send(GameMessage::Joined {
@@ -1389,6 +1407,7 @@ async fn play(
     ));
     let mut limiter =
         rate_limit::PlayerLimiter::new(&config.rate_limits, std::time::Instant::now());
+    let mut flood = rate_limit::FloodGuard::new(&config.rate_limits, std::time::Instant::now());
     // Set once the spam kick is queued: the writer delivers it and ends the connection, so stop
     // forwarding input meanwhile.
     let mut kicked = false;
@@ -1411,7 +1430,14 @@ async fn play(
                     return res;
                 }
                 frame = read_play_packet(&mut reader, &mut decoder) => {
-                    let (keepalive, decoded) = frame?;
+                    let (len, keepalive, decoded) = frame?;
+                    if !kicked && !flood.admit(len, std::time::Instant::now()) {
+                        tracing::warn!(name = %player_name, "disconnecting a player for flooding");
+                        kicked = true;
+                        let _ = outbound.send(game::Outbound::Disconnect(
+                            rate_limit::FLOOD_KICK_REASON.to_string(),
+                        ));
+                    }
                     if let Some(id) = keepalive
                         && !probe.answered(id)
                         && !kicked
@@ -3400,17 +3426,12 @@ mod rate_limit_tests {
             chat: bucket(chat),
             command: bucket(command),
             action,
+            ..Default::default()
         }
     }
 
-    #[tokio::test]
-    async fn spamming_chat_is_kicked_and_the_excess_never_reaches_the_game() {
-        let (mut client, mut seen) = start(limits(2, 100, LimitAction::Kick)).await;
-        for _ in 0..4 {
-            chat(&mut client).await;
-        }
-        let mut reason = None;
-        while reason.is_none() {
+    async fn kick_reason(client: &mut Client) -> String {
+        loop {
             let bytes = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 read_packet(&mut client.stream, &mut client.decoder),
@@ -3420,10 +3441,48 @@ mod rate_limit_tests {
             .expect("connection closed before the disconnect");
             let mut body = bytes.as_slice();
             if VarInt::decode(&mut body).unwrap().0 == PlayDisconnect::ID {
-                reason = Some(PlayDisconnect::decode(&mut body).unwrap().reason.0);
+                return PlayDisconnect::decode(&mut body).unwrap().reason.0;
             }
         }
-        assert_eq!(reason.as_deref(), Some(rate_limit::SPAM_KICK_REASON));
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_any_packets_is_kicked_and_the_excess_never_reaches_the_game() {
+        let bucket = |burst| {
+            Some(BucketConfig {
+                burst,
+                per_second: 0.0,
+            })
+        };
+        for limits in [
+            RateLimits {
+                packets: bucket(20),
+                ..RateLimits::disabled()
+            },
+            RateLimits {
+                bytes: bucket(100),
+                ..RateLimits::disabled()
+            },
+        ] {
+            let (mut client, mut seen) = start(limits).await;
+            for _ in 0..200 {
+                command(&mut client).await;
+            }
+            assert_eq!(
+                kick_reason(&mut client).await,
+                rate_limit::FLOOD_KICK_REASON
+            );
+            assert!(drain(&mut seen).await.1 <= 20);
+        }
+    }
+
+    #[tokio::test]
+    async fn spamming_chat_is_kicked_and_the_excess_never_reaches_the_game() {
+        let (mut client, mut seen) = start(limits(2, 100, LimitAction::Kick)).await;
+        for _ in 0..4 {
+            chat(&mut client).await;
+        }
+        assert_eq!(kick_reason(&mut client).await, rate_limit::SPAM_KICK_REASON);
         assert_eq!(drain(&mut seen).await, (2, 0));
     }
 
@@ -3665,6 +3724,7 @@ mod keepalive_tests {
                 &mut read_deadline,
                 None,
                 Duration::from_secs(5),
+                &mut rate_limit::FloodGuard::new(&Default::default(), std::time::Instant::now()),
             )
             .await
             .unwrap()

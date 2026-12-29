@@ -17,7 +17,34 @@ fields!(KnownPack {
 fields!(Tag {name: String, entries: Vec<VarInt>});
 fields!(RegistryTags {registry: String, tags: Vec<Tag>});
 packet!(ClientboundKnownPacks, 15, Clientbound, {packs: Vec<KnownPack>});
-packet!(ServerboundKnownPacks, 7, Serverbound, {packs: Vec<KnownPack>});
+/// The packs the client already has; vanilla's codec takes at most 64.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerboundKnownPacks {
+    pub packs: Vec<KnownPack>,
+}
+impl Encode for ServerboundKnownPacks {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.packs.encode(out);
+    }
+}
+impl Decode for ServerboundKnownPacks {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        let count = VarInt::decode(buf)?.0;
+        if !(0..=64).contains(&count) {
+            return Err(DecodeError::Invalid("known pack count"));
+        }
+        Ok(Self {
+            packs: (0..count)
+                .map(|_| KnownPack::decode(buf))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+}
+impl Packet for ServerboundKnownPacks {
+    const ID: i32 = 7;
+    const STATE: State = State::Configuration;
+    const BOUND: Bound = Bound::Serverbound;
+}
 packet!(UpdateTags, 14, Clientbound, {registries: Vec<RegistryTags>});
 /// [`UpdateTags`] for a client that is playing.
 #[derive(Debug, Clone, PartialEq)]

@@ -1177,3 +1177,22 @@ fn a_component_without_a_network_form_is_left_out() {
     odd.encode(&mut wire);
     assert_eq!(wire, plain.encode_network().unwrap());
 }
+
+/// List elements without a type take no bytes, so their count is not bounded by the input.
+#[test]
+fn a_list_of_nothing_is_refused_at_once() {
+    let custom_data = crate::component_ids::CUSTOM_DATA;
+    let slot = |count: [u8; 4]| {
+        let mut bytes = vec![1, 1, 1, 0];
+        write_varint(i32::from(custom_data), &mut bytes);
+        bytes.extend([10, 9, 0, 1, b'x', 0]);
+        bytes.extend(count);
+        bytes.push(0);
+        ItemStack::decode_network_prefix(&bytes)
+    };
+    assert!(slot([0; 4]).is_ok());
+    assert!(matches!(
+        slot([0x7f, 0xff, 0xff, 0xff]),
+        Err(WireError::NbtTag(0))
+    ));
+}

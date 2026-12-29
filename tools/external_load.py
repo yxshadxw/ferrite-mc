@@ -7,6 +7,7 @@ import shutil
 import socket
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -29,6 +30,11 @@ def usage(process):
     peak = next(line for line in (proc / "status").read_text().splitlines()
                 if line.startswith("VmHWM:"))
     return (int(ticks[13]) + int(ticks[14])) / os.sysconf("SC_CLK_TCK"), int(peak.split()[1])
+
+
+def resident_kib(process):
+    status = (Path("/proc") / str(process.pid) / "status").read_text().splitlines()
+    return int(next(line for line in status if line.startswith("VmRSS:")).split()[1])
 
 
 def write_stages(path, first, last):
@@ -54,7 +60,7 @@ def stop(process):
 
 
 def run(folder, n, scenario, seconds, settle, server_bin, bots_bin, extra_config="",
-        bots_nice=0):
+        bots_nice=0, hostile=0):
     folder.mkdir(parents=True)
     port, metrics = free_port(), free_port()
     while metrics == port:
@@ -99,15 +105,17 @@ metrics-bind = "127.0.0.1:{metrics}"
                 raise TimeoutError("server startup")
             if redstone:
                 external_redstone_load.prepare(server.stdin, folder / "server.log")
-            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output:
+            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output, (folder / "hostile.log").open("w") as attack_log:
                 writer = csv.writer(output)
                 writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
                                  "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking",
-                                 "region_avg_10s_ms", "region_p99_10s_ms", "region_tps_5s"])
+                                 "region_avg_10s_ms", "region_p99_10s_ms", "region_tps_5s",
+                                 "server_rss_kib"])
                 bots = subprocess.Popen(["nice", "-n", str(bots_nice), bots_bin, "--cli", str(n)], env=env, stdout=client,
                                         stderr=subprocess.STDOUT)
                 start = time.monotonic()
                 powered = False
+                attack = None
                 combat_started = False
                 first_stages = last_stages = None
                 try:
@@ -117,6 +125,7 @@ metrics-bind = "127.0.0.1:{metrics}"
                             raise TimeoutError("bot run")
                         try:
                             data = (*usage(server), *usage(bots))
+                            resident = resident_kib(server)
                         except (OSError, StopIteration):
                             if bots.poll() is not None:
                                 break
@@ -128,6 +137,12 @@ metrics-bind = "127.0.0.1:{metrics}"
                         except OSError:
                             values = {}
                         walking = "WALKING" in (folder / "bots.log").read_text(errors="replace")
+                        if hostile and walking and attack is None:
+                            attack = subprocess.Popen(
+                                ["nice", "-n", str(bots_nice), sys.executable,
+                                 ROOT / "tools/hostile_load.py", str(port), "--clients",
+                                 str(hostile), "--seconds", str(max(1, seconds - 15))],
+                                stdout=attack_log, stderr=subprocess.STDOUT)
                         if combat and walking and not combat_started:
                             server.stdin.write("fill -4 249 -4 4 249 4 minecraft:stone\n")
                             server.stdin.write("tp @a 0.5 250 0.5 0 0\n")
@@ -142,7 +157,7 @@ metrics-bind = "127.0.0.1:{metrics}"
                                          int(walking),
                                          values.get('ferrite_region_mspt_10s{stat="avg"}'),
                                          values.get('ferrite_region_mspt_10s{stat="p99"}'),
-                                         values.get("ferrite_region_tps_5s")])
+                                         values.get("ferrite_region_tps_5s"), resident])
                         stages = {key: float(value) for key, value in values.items()
                                   if key.startswith("ferrite_stage_self_ms_total")}
                         if walking and stages:
@@ -156,6 +171,8 @@ metrics-bind = "127.0.0.1:{metrics}"
                         write_stages(folder / "stages.csv", first_stages, last_stages)
                 finally:
                     stop(bots)
+                    if attack:
+                        stop(attack)
         finally:
             stop(server)
             if server.stdin:
@@ -177,6 +194,8 @@ if __name__ == "__main__":
     parser.add_argument("--bots-nice", type=int, default=0,
                         help="niceness of the bots, so that on one machine the server gets the "
                              "processor first, as if the players were elsewhere")
+    parser.add_argument("--hostile", type=int, default=0,
+                        help="that many clients of tools/hostile_load.py beside the bots")
     args = parser.parse_args()
     reps = args.reps if args.reps is not None else (5 if args.baseline_server else 1)
     if reps < 1 or args.seconds < 1 or args.settle < 0 or any(n < 1 for n in args.loads):
@@ -202,7 +221,8 @@ if __name__ == "__main__":
                     directory /= f"{name}-{rep}"
                 try:
                     run(directory, count, args.scenario, args.seconds, args.settle,
-                        binary.resolve(), args.bots.resolve(), args.config, args.bots_nice)
+                        binary.resolve(), args.bots.resolve(), args.config, args.bots_nice,
+                        args.hostile)
                     with (directory / "samples.csv").open() as stream:
                         rows = list(csv.DictReader(stream))
                     walking = [row for row in rows if row["walking"] == "1"]

@@ -817,7 +817,7 @@ impl<S: Clone> CommandDispatcher<S> {
     /// cursor is in, with its input truncated at the cursor.
     pub fn completion_suggestions(&self, parse: &ParseResults<S>, cursor: usize) -> Suggestions {
         let full = parse.reader.string();
-        let cursor = cursor.min(full.len());
+        let cursor = full.floor_char_boundary(cursor);
         let (parent, start, level) = find_suggestion_context(&parse.context, cursor);
         let start = start.min(cursor);
         let truncated = &full[..cursor];

@@ -159,7 +159,8 @@ enum RateLimitAction {
 /// The `[rate-limits]` table: a token bucket per connection for chat and another for commands.
 /// A bucket holds `*-burst` messages and refills `*-per-second` of them each second. The
 /// defaults are vanilla's spam threshold (10 messages, one more per second). A burst of 0
-/// switches that bucket off, and `enabled = false` switches both off.
+/// switches that bucket off, and `enabled = false` switches all of them off. `packet-*` counts
+/// packets of any kind and `byte-*` their size; going above those always disconnects.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 struct RateLimitSettings {
@@ -168,17 +169,30 @@ struct RateLimitSettings {
     chat_per_second: f64,
     command_burst: u32,
     command_per_second: f64,
+    packet_burst: u32,
+    packet_per_second: f64,
+    byte_burst: u32,
+    byte_per_second: f64,
     action: RateLimitAction,
 }
 impl Default for RateLimitSettings {
     fn default() -> Self {
-        let vanilla = ferrite_net::rate_limit::BucketConfig::VANILLA;
+        use ferrite_net::rate_limit::BucketConfig;
+        let (vanilla, packets, bytes) = (
+            BucketConfig::VANILLA,
+            BucketConfig::PACKETS,
+            BucketConfig::BYTES,
+        );
         Self {
             enabled: true,
             chat_burst: vanilla.burst,
             chat_per_second: vanilla.per_second,
             command_burst: vanilla.burst,
             command_per_second: vanilla.per_second,
+            packet_burst: packets.burst,
+            packet_per_second: packets.per_second,
+            byte_burst: bytes.burst,
+            byte_per_second: bytes.per_second,
             action: RateLimitAction::Kick,
         }
     }
@@ -206,6 +220,12 @@ impl RateLimitSettings {
                 self.command_burst,
                 self.command_per_second,
             )?,
+            packets: bucket(
+                "packet-per-second",
+                self.packet_burst,
+                self.packet_per_second,
+            )?,
+            bytes: bucket("byte-per-second", self.byte_burst, self.byte_per_second)?,
             action: match self.action {
                 RateLimitAction::Kick => LimitAction::Kick,
                 RateLimitAction::Drop => LimitAction::Drop,
@@ -468,6 +488,11 @@ chat-per-second = 1.0
 command-burst = 10
 command-per-second = 1.0
 action = "kick"
+# Packets of any kind and their size in bytes; a connection above either is always closed.
+packet-burst = 3500
+packet-per-second = 500.0
+byte-burst = 16777216
+byte-per-second = 4194304.0
 
 # Plugin host (Plugin B). Off by default: no embedded JVM starts and the plugins directory is
 # not read. Build the jars with `cd java && ./gradlew :ferrite-api-impl:jar :ferrite-nms:jar :ferrite-host:jar` before enabling.

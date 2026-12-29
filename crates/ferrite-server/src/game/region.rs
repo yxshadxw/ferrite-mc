@@ -5,6 +5,8 @@ pub(super) mod editors;
 mod events;
 mod fight_fanout;
 #[cfg(test)]
+mod hostile_tests;
+#[cfg(test)]
 mod parity_tests;
 mod pistons;
 use super::{
@@ -3694,7 +3696,8 @@ impl Player {
     /// `ServerboundSetCommandBlockPacket`: an operator's editor writes the block entity
     /// (vanilla `CommandBlockEntity` setters), including a mode change of the block itself.
     fn edit_command_block(&mut self, packet: &SetCommandBlock) {
-        if self.permission < 2 || self.gamemode == 3 {
+        // `Player.canUseGameMasterBlocks`.
+        if self.permission < 2 || !self.infinite_materials() {
             return;
         }
         let Some(source) = &self.source else {

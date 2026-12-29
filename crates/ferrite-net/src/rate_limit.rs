@@ -28,6 +28,18 @@ impl BucketConfig {
         burst: 10,
         per_second: 1.0,
     };
+    /// A client sends about 45 packets a second while it walks and fights; what piled up during
+    /// a freeze of some seconds arrives at once.
+    pub const PACKETS: Self = Self {
+        burst: 3500,
+        per_second: 500.0,
+    };
+    /// Room for two of the largest packets there are; hardly any packet of a normal client is
+    /// above 100 bytes.
+    pub const BYTES: Self = Self {
+        burst: 16 << 20,
+        per_second: 4.0 * 1024.0 * 1024.0,
+    };
 }
 
 /// What to do with a message that finds its bucket empty.
@@ -45,6 +57,10 @@ pub enum LimitAction {
 pub struct RateLimits {
     pub chat: Option<BucketConfig>,
     pub command: Option<BucketConfig>,
+    /// Packets of any kind; a connection above it is always closed.
+    pub packets: Option<BucketConfig>,
+    /// Bytes of any packets after decompression; a connection above it is always closed.
+    pub bytes: Option<BucketConfig>,
     pub action: LimitAction,
 }
 impl RateLimits {
@@ -52,6 +68,8 @@ impl RateLimits {
         Self {
             chat: None,
             command: None,
+            packets: None,
+            bytes: None,
             action: LimitAction::Kick,
         }
     }
@@ -61,6 +79,8 @@ impl Default for RateLimits {
         Self {
             chat: Some(BucketConfig::VANILLA),
             command: Some(BucketConfig::VANILLA),
+            packets: Some(BucketConfig::PACKETS),
+            bytes: Some(BucketConfig::BYTES),
             action: LimitAction::Kick,
         }
     }
@@ -90,15 +110,45 @@ impl TokenBucket {
         }
     }
     fn try_take(&mut self, now: Instant) -> bool {
+        self.try_take_many(1.0, now)
+    }
+    fn try_take_many(&mut self, amount: f64, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         self.last = self.last.max(now);
         self.tokens = (self.tokens + elapsed * self.per_second).min(self.capacity);
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= amount {
+            self.tokens -= amount;
             true
         } else {
             false
         }
+    }
+}
+
+/// Shown to a player whose connection sends more than [`RateLimits::packets`] or
+/// [`RateLimits::bytes`] allow (vanilla's `disconnect.exceeded_packet_rate`).
+pub const FLOOD_KICK_REASON: &str = "Kicked for exceeding packet rate limit";
+
+/// One connection's allowance of packets and bytes. Everything a client sends is queued for the
+/// region it plays in, so without one a single client decides how much memory and time that takes.
+#[derive(Debug, Clone)]
+pub struct FloodGuard {
+    packets: Option<TokenBucket>,
+    bytes: Option<TokenBucket>,
+}
+impl FloodGuard {
+    pub fn new(limits: &RateLimits, now: Instant) -> Self {
+        Self {
+            packets: limits.packets.map(|c| TokenBucket::new(c, now)),
+            bytes: limits.bytes.map(|c| TokenBucket::new(c, now)),
+        }
+    }
+    /// Counts a packet of `len` bytes; `false` when it is one too many.
+    pub fn admit(&mut self, len: usize, now: Instant) -> bool {
+        let packets = &mut self.packets;
+        let bytes = &mut self.bytes;
+        packets.as_mut().is_none_or(|bucket| bucket.try_take(now))
+            && (bytes.as_mut()).is_none_or(|bucket| bucket.try_take_many(len as f64, now))
     }
 }
 
@@ -266,7 +316,31 @@ mod tests {
             chat: bucket,
             command: bucket,
             action,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_flood_of_packets_or_bytes_is_refused_and_a_client_after_a_freeze_is_not() {
+        let t0 = Instant::now();
+        let mut guard = FloodGuard::new(&RateLimits::default(), t0);
+        // A minute of play that arrives at once after a freeze.
+        assert!((0..60 * 45).all(|_| guard.admit(50, t0)));
+        let mut now = t0;
+        for _ in 0..60 * 45 {
+            now += Duration::from_millis(22);
+            assert!(guard.admit(50, now));
+        }
+        assert!(!(0..3501).all(|_| guard.admit(1, now)));
+
+        let mut guard = FloodGuard::new(&RateLimits::default(), t0);
+        assert!(guard.admit(8 << 20, t0));
+        assert!(guard.admit(8 << 20, t0));
+        assert!(!guard.admit(1, t0));
+        assert!(guard.admit(1, t0 + Duration::from_secs(1)));
+
+        let mut guard = FloodGuard::new(&RateLimits::disabled(), t0);
+        assert!((0..10_000).all(|_| guard.admit(1 << 20, t0)));
     }
 
     #[test]

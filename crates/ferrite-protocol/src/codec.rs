@@ -369,8 +369,11 @@ impl<T: Decode> Decode for Vec<T> {
         let len = VarInt::decode(buf)?.0;
         let len =
             usize::try_from(len).map_err(|_| DecodeError::Invalid("negative array length"))?;
-        // Every element is at least one byte, so cap preallocation by remaining input.
-        let mut v = Vec::with_capacity(len.min(buf.len()));
+        // Every element is at least one byte, so a length above the remaining input is false. The
+        // elements may be far larger in memory than on the wire, so room for them is only made as
+        // they arrive once the first 4 KiB are used up.
+        let room = 4096 / size_of::<T>().max(1);
+        let mut v = Vec::with_capacity(len.min(buf.len()).min(room.max(1)));
         for _ in 0..len {
             v.push(T::decode(buf)?);
         }

@@ -3719,10 +3719,10 @@ impl Decode for SignUpdate {
     fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
         let location = i64::decode(buf)?;
         let lines = [
-            String::decode(buf)?,
-            String::decode(buf)?,
-            String::decode(buf)?,
-            String::decode(buf)?,
+            crate::codec::decode_string(buf, 384)?,
+            crate::codec::decode_string(buf, 384)?,
+            crate::codec::decode_string(buf, 384)?,
+            crate::codec::decode_string(buf, 384)?,
         ];
         Ok(Self {
             location,
@@ -4182,7 +4182,7 @@ fn decode_string_pairs(buf: &mut &[u8]) -> Result<Vec<(String, String)>, DecodeE
     if count > 4096 {
         return Err(DecodeError::Invalid("gamerule list too long"));
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(64));
     for _ in 0..count {
         out.push((String::decode(buf)?, String::decode(buf)?));
     }
@@ -4215,7 +4215,45 @@ packet!(ServerboundClientInfoPlay,14,Serverbound,{
     allow_listing:bool,
     particle_status:VarInt
 });
-packet!(ServerboundEditBook,24,Serverbound,{slot:VarInt,pages:Vec<String>,title:Option<String>});
+/// Vanilla `ServerboundEditBookPacket`: the pages of a book and quill, and the title when the
+/// player signs it. Its limits are part of the codec: 100 pages of 1,024 characters, 32 for the
+/// title.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerboundEditBook {
+    pub slot: VarInt,
+    pub pages: Vec<String>,
+    pub title: Option<String>,
+}
+impl Encode for ServerboundEditBook {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.slot.encode(out);
+        self.pages.encode(out);
+        self.title.encode(out);
+    }
+}
+impl Decode for ServerboundEditBook {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        let slot = VarInt::decode(buf)?;
+        let count = VarInt::decode(buf)?.0;
+        if !(0..=100).contains(&count) {
+            return Err(DecodeError::Invalid("book page count"));
+        }
+        let pages = (0..count)
+            .map(|_| crate::codec::decode_string(buf, 1024))
+            .collect::<Result<_, _>>()?;
+        let title = if bool::decode(buf)? {
+            Some(crate::codec::decode_string(buf, 32)?)
+        } else {
+            None
+        };
+        Ok(Self { slot, pages, title })
+    }
+}
+impl Packet for ServerboundEditBook {
+    const ID: i32 = 24;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Serverbound;
+}
 packet!(ServerboundPickItemFromBlock,36,Serverbound,{pos:crate::types::BlockPos,include_data:bool});
 packet!(ServerboundPickItemFromEntity,37,Serverbound,{id:VarInt,include_data:bool});
 packet!(ServerboundPlayerAbilities,40,Serverbound,{flags:u8});

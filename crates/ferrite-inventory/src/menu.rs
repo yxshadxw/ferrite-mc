@@ -2730,7 +2730,8 @@ impl Menu {
         existing.is_same_item_same_components(stack) && existing.count <= stack.max_stack_size()
     }
 
-    fn reset_quick_craft(&mut self) {
+    /// Forgets a drag that was started and not applied.
+    pub fn reset_quick_craft(&mut self) {
         self.quickcraft_status = 0;
         self.quickcraft_slots.clear();
     }

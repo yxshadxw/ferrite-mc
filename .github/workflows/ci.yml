@@ -109,3 +109,60 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: java
         run: ./gradlew test --no-daemon
+
+  # A short search with every fuzz target (fuzz/README.md); it finds what a change broke, not what
+  # has been hiding for long.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (nightly)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Cache vanilla data
+        uses: actions/cache@v4
+        with:
+          path: vanilla
+          key: vanilla-${{ runner.os }}-${{ hashFiles('crates/ferrite-fetch/**', 'tools/make_fixture_world.py', 'tools/extractor/**') }}
+
+      - name: Fetch vanilla data
+        run: cargo run -p ferrite-fetch
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Replay kept inputs
+        working-directory: fuzz
+        run: cargo test --release
+
+      - name: Fuzz every target for 20 seconds
+        run: |
+          cargo fuzz build -s none
+          for target in $(cargo fuzz list); do
+            cargo fuzz run -s none "$target" -- -max_total_time=20 -timeout=10 -max_len=65536
+          done
+
+      - name: Keep failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore
