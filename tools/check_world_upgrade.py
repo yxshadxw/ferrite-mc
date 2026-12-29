@@ -66,7 +66,18 @@ def run_console(folder, command, ready, commands):
                 time.sleep(0.5)
             process.stdin.write("forceload add 0 0\n")
             process.stdin.flush()
-            time.sleep(3)
+            # A loaded block can precede entity activation by several ticks.
+            # Probe only the copied worlds, never repeat fixture creation.
+            if commands.startswith("data get block"):
+                deadline = time.monotonic() + 30
+                while "Armor Stand has" not in log.read_text(errors="replace"):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError("armor stand unavailable after loading spawn")
+                    process.stdin.write("data get entity @e[type=armor_stand,limit=1]\n")
+                    process.stdin.flush()
+                    time.sleep(1)
+            else:
+                time.sleep(3)
             process.communicate(commands + "\nstop\n", timeout=120)
             if process.returncode:
                 raise RuntimeError(log.read_text(errors="replace")[-3000:])
