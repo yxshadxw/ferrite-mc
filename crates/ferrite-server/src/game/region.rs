@@ -22850,6 +22850,11 @@ impl Region {
             else {
                 continue;
             };
+            // `BaseFireBlock.onPlace`, whatever put the fire there.
+            if super::fire::is_fire(state) {
+                let delay = super::fire::tick_delay(&mut self.rng);
+                self.fire.schedule(target, delay);
+            }
             if !super::gravity::is_gravity(state) {
                 continue;
             }
@@ -27122,24 +27127,9 @@ impl Region {
 
     /// Puts fire at `pos` where fire may be placed; says whether it did.
     fn ignite_block_by(&mut self, pos: [i32; 3], cause: &'static str, ctx: &TickContext) -> bool {
-        let fire_radius = ctx
-            .rules
-            .lock()
-            .map(|r| SurvivalRules::from(&r).fire_spread_radius_around_player)
-            .unwrap_or(128);
-        if fire_radius == 0 {
+        // `LightningBolt.spawnFire` asks for a player around; fire charges do not.
+        if cause == "LIGHTNING" && !self.fire.reach.covers(pos) {
             return false;
-        }
-        if fire_radius > 0 && !self.players.is_empty() {
-            let r_sq = f64::from(fire_radius) * f64::from(fire_radius);
-            let near = self.players.values().any(|p| {
-                let dx = p.pos[0] - f64::from(pos[0]);
-                let dz = p.pos[2] - f64::from(pos[2]);
-                dx * dx + dz * dz <= r_sq
-            });
-            if !near {
-                return false;
-            }
         }
         if let Some((hooks, _)) = ctx.hooks.as_deref().and_then(SharedPluginHooks::load)
             && !hooks
@@ -29258,7 +29248,15 @@ impl Region {
         stage!("fire");
         // Vanilla `FireBlock.tick` runs on scheduled ticks and changes blocks through the same
         // neighbor-update path as any other block change.
-        let mut fire_changed = Vec::new();
+        self.fire.reach = super::fire::Reach {
+            radius: (ctx.rules.lock())
+                .map(|rules| SurvivalRules::from(&rules).fire_spread_radius_around_player)
+                .unwrap_or(128),
+            players: (self.players.values().filter(|p| p.gamemode != 3))
+                .map(|p| ferrite_math::Vec3::new(p.pos[0], p.pos[1], p.pos[2]))
+                .collect(),
+        };
+        let mut burned = super::fire::FireOutcome::default();
         if self.fire.is_empty() {
             self.fire.advance_clock();
         } else if let Some(source) = ctx.source.as_deref() {
@@ -29267,13 +29265,18 @@ impl Region {
                     .with_signals(&ctx.signals)
                     .with_plugins(self.natural.as_ref())
                     .with_ticking(&self.ticking);
-            self.fire.tick(
-                &mut world,
-                ctx.dimension,
-                is_raining,
-                &mut self.rng,
-                &mut fire_changed,
-            );
+            let env = super::fire::FireEnv {
+                dimension: ctx.dimension,
+                raining: is_raining,
+                difficulty,
+            };
+            self.fire.tick(&mut world, &env, &mut self.rng, &mut burned);
+        }
+        let fire_changed = burned.changed;
+        if !burned.primed.is_empty() && Self::tnt_explodes(ctx) {
+            for pos in burned.primed {
+                self.spawn_tnt(pos, 80);
+            }
         }
         if !fire_changed.is_empty() {
             for pos in &fire_changed {

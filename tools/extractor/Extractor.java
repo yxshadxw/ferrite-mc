@@ -53,6 +53,8 @@ import net.minecraft.world.entity.ai.attributes.DefaultAttributes;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.FireBlock;
 import net.minecraft.world.level.block.SoundType;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
@@ -185,6 +187,17 @@ public final class Extractor {
         BuiltInRegistries.BLOCK.prepareTagReload(new TagLoader.LoadResult<>(Registries.BLOCK, loaded)).apply();
     }
 
+    /** One of the two private `FireBlock` tables, which also know that wet blocks do not burn. */
+    private static int fireOdds(String name, BlockState state) {
+        try {
+            var method = FireBlock.class.getDeclaredMethod(name, BlockState.class);
+            method.setAccessible(true);
+            return (int) method.invoke(Blocks.FIRE, state);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     // `isSolid()` (the blocks-motion predicate) is deprecated in 26.3 in favour of the
     // heightmap tags, but it is still the only API that reports motion blocking.
     @SuppressWarnings("deprecation")
@@ -215,6 +228,10 @@ public final class Extractor {
         out.append(",\"isSolidRender\":").append(state.isSolidRender());
         out.append(",\"isRedstoneConductor\":")
             .append(state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, pos));
+        out.append(",\"ignitedByLava\":").append(state.ignitedByLava());
+        // `FireBlock`: how readily fire next to the block spreads, and how readily it burns away.
+        out.append(",\"igniteOdds\":").append(fireOdds("getIgniteOdds", state));
+        out.append(",\"burnOdds\":").append(fireOdds("getBurnOdds", state));
         // `BlockState.instrument()`: the note block sound of the block (`NoteBlock.setInstrument`).
         out.append(",\"instrument\":");
         quote(out, state.instrument().getSerializedName());
