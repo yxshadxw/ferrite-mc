@@ -14,6 +14,7 @@ mod enchant_table;
 pub(crate) mod fx;
 #[allow(dead_code)]
 pub mod level_dat;
+mod offline_progress;
 mod offload;
 mod op_feed;
 pub(crate) mod player_view;
@@ -3189,6 +3190,7 @@ async fn run(
     // 10 Hz to keep CPU flat; outside that band it stays at 20 Hz (see waypoints::update_interval).
     let mut locator_ticks: u64 = 0;
     let mut last_adv_state: Option<(u64, u64)> = None;
+    let mut leavers = offline_progress::Leavers::default();
     let mut last_rec_state: Option<(u64, u64, u64)> = None;
     let mut player_worlds: HashMap<Uuid, WorldId> = HashMap::new();
     let (inv_sync_tx, mut inv_sync_rx) =
@@ -3618,6 +3620,7 @@ async fn run(
                     }
                     player_worlds.remove(&uuid);
                     mailboxes.remove(&uuid);
+                    leavers.left(uuid, std::time::Instant::now());
                     entity_slots::forget(uuid);
                     active_players.remove(&uuid);
                     let preheld=!held.contains(&chunk)&&!holds.contains_key(&(world,chunk));
@@ -4887,11 +4890,31 @@ async fn run(
                          }
                      }
         laps.lap("locator");
+                     if let Some(dir) = &settings.playerdata {
+                         let due = leavers.due(std::time::Instant::now(), |player| {
+                             mailboxes.contains_key(&player)
+                                 || pending.contains_key(&player)
+                                 || in_flight_preloads.iter().any(|(who, _)| *who == player)
+                                 || preloaded_joins.keys().any(|(who, _)| *who == player)
+                         });
+                         if !due.is_empty() {
+                             let mut game = command_state.lock().unwrap_or_else(|e| e.into_inner());
+                             for player in due {
+                                 offline_progress::forget(&mut game.more, player, dir);
+                                 last_held.remove(&player);
+                                 entered_nether.remove(&player);
+                             }
+                         }
+                     }
                      {
                          let _t = CoordinatorTimer::new(5);
                          let adv_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.advancements_rev;
                          if last_adv_state != Some((online_membership_rev, adv_rev)) && (!online.is_empty() || last_adv_state.is_some()) {
-                             let owned = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.advancements.clone();
+                             let owned = {
+                                 let game = command_state.lock().unwrap_or_else(|e| e.into_inner());
+                                 let done = |player: &Uuid| Some((*player, game.more.advancements.get(player)?.clone()));
+                                 online.keys().filter_map(done).collect()
+                             };
                              advancement_worker.submit((online.clone(), owned));
                              last_adv_state = Some((online_membership_rev, adv_rev));
                          }
@@ -5087,16 +5110,8 @@ async fn run(
                              {
                                  last_rec_state = Some(rec_state);
                                  Some((
-                                     if game.more.recipes.is_empty() {
-                                         Default::default()
-                                     } else {
-                                         game.more.recipes.clone()
-                                     },
-                                     if game.more.recipe_settings.is_empty() {
-                                         Default::default()
-                                     } else {
-                                         game.more.recipe_settings.clone()
-                                     },
+                                     online.keys().filter_map(|player| Some((*player, game.more.recipes.get(player)?.clone()))).collect(),
+                                     online.keys().filter_map(|player| Some((*player, *game.more.recipe_settings.get(player)?))).collect(),
                                  ))
                              } else {
                                  None

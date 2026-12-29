@@ -14,6 +14,18 @@ use super::commands_more::MoreState;
 /// Item names each player holds, refreshed by the region threads on `Command::ScanInventory`.
 pub static HELD: Mutex<BTreeMap<Uuid, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
 
+/// Drops what the regions last reported of a player who is gone.
+pub fn forget(player: Uuid) {
+    fn drop_from<T>(table: &Mutex<BTreeMap<Uuid, T>>, player: Uuid) {
+        (table.lock().unwrap_or_else(|e| e.into_inner())).remove(&player);
+    }
+    drop_from(&HELD, player);
+    drop_from(&LAST_BLOCK, player);
+    drop_from(&EFFECTS, player);
+    drop_from(&LEVITATION_START, player);
+    drop_from(&CROSSBOW_KILL_TYPES, player);
+}
+
 #[derive(Debug, Clone)]
 pub enum Criterion {
     /// Every entry must match a held item; an entry is `(names, is_tag)` alternatives.
