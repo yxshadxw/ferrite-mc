@@ -9,9 +9,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "compare_upgrade/semantic.rs"]
+mod semantic;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Default, serde::Serialize)]
 struct Report {
+    semantic: semantic::Semantic,
     paired: usize,
     equal: usize,
     differences: BTreeMap<String, usize>,
@@ -60,7 +64,7 @@ impl Report {
             self.compare(key, &a, &b);
         }
     }
-    fn region(&mut self, a: &Path, b: &Path) -> Result<()> {
+    fn region(&mut self, path: &Path, a: &Path, b: &Path) -> Result<()> {
         let parts: Vec<_> = a
             .file_name()
             .unwrap()
@@ -75,12 +79,25 @@ impl Report {
         let mut coords = BTreeSet::from_iter(left.present_chunks()?);
         coords.extend(right.present_chunks()?);
         for (x, z) in coords {
+            let pos = format!("{} ({x},{z})", path.display());
             match (left.read_chunk(x, z)?, right.read_chunk(x, z)?) {
                 (Some(l), Some(r)) => {
-                    self.pair(&name, binary::read_named(&l)?.1, binary::read_named(&r)?.1)
+                    let (a, b) = (binary::read_named(&l)?.1, binary::read_named(&r)?.1);
+                    self.semantic
+                        .chunk(&name, &pos, &a, &b)
+                        .map_err(|e| format!("{pos}: {e}"))?;
+                    self.pair(&name, a, b)
                 }
-                (None, Some(_)) => self.add(format!("extra {name} chunk")),
-                _ => self.add(format!("missing {name} chunk")),
+                (None, Some(_)) => {
+                    self.semantic
+                        .difference(&format!("extra {name} chunk"), &pos, 1);
+                    self.add(format!("extra {name} chunk"));
+                }
+                _ => {
+                    self.semantic
+                        .difference(&format!("missing {name} chunk"), &pos, 1);
+                    self.add(format!("missing {name} chunk"));
+                }
             }
         }
         Ok(())
@@ -121,7 +138,7 @@ fn main() -> Result<()> {
             continue;
         }
         if path.extension().is_some_and(|s| s == "mca") {
-            report.region(&a, &b)?;
+            report.region(&path, &a, &b)?;
         } else {
             let load = |p| -> Result<Tag> {
                 let bytes = fs::read(p)?;
@@ -132,7 +149,11 @@ fn main() -> Result<()> {
                 };
                 Ok(binary::read_compressed(&bytes, compression)?.1)
             };
-            report.pair(&path.to_string_lossy(), load(a)?, load(b)?);
+            let (l, r) = (load(a)?, load(b)?);
+            if let (Tag::Compound(x), Tag::Compound(y)) = (&l, &r) {
+                report.semantic.items(&path.to_string_lossy(), x, y);
+            }
+            report.pair(&path.to_string_lossy(), l, r);
         }
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
