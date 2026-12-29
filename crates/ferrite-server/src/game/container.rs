@@ -60,6 +60,8 @@ pub struct Containers {
     pub placed_entities: Vec<(&'static str, [f64; 3], i32, f32, ItemStack)>,
     /// Diameter of a random teleport a consumed item asked for (chorus fruit).
     pub random_teleport: Option<f64>,
+    /// String this player cut with shears this tick.
+    pub sheared_string: Vec<[i32; 3]>,
     /// Stage-1 saplings bone meal grew: the region asks the worldgen host for the tree.
     pub tree_growth: Vec<[i32; 3]>,
     /// What the shulker boxes this player just broke wrote onto their items, by position, until
@@ -189,6 +191,7 @@ impl Default for Containers {
             songs: Vec::new(),
             bone_meal_used: Vec::new(),
             random_teleport: None,
+            sheared_string: Vec::new(),
             placed_entities: Vec::new(),
             tree_growth: Vec::new(),
             broken_entities: Default::default(),

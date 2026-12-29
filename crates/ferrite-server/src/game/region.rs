@@ -1455,6 +1455,21 @@ fn sync_viewer_order<V>(order: &mut Vec<Uuid>, present: &HashMap<Uuid, V>) {
     }
 }
 
+/// `Entity.isIgnoringBlockTriggers`: what does not press plates or string.
+fn ignores_block_triggers(data: &ferrite_entity::EntityData) -> bool {
+    match ferrite_data::entity_props::get(data.kind).key {
+        "minecraft:bat"
+        | "minecraft:marker"
+        | "minecraft:interaction"
+        | "minecraft:item_display"
+        | "minecraft:block_display"
+        | "minecraft:text_display"
+        | "minecraft:ominous_item_spawner" => true,
+        "minecraft:armor_stand" => data.width == 0.0,
+        _ => false,
+    }
+}
+
 /// Vanilla `ChunkMap.anyPlayerCloseEnoughForSpawning`: the chunk centre lies within 128 blocks
 /// (horizontally) of some player.
 fn player_within_spawn_range(chunk: ChunkPos, positions: &[ferrite_math::Vec3]) -> bool {
@@ -3826,6 +3841,16 @@ impl Player {
     fn break_block(&mut self, location: i64, state: u32) -> bool {
         if !self.change_block(location, Some(state), 0) {
             return false;
+        }
+        // `TripWireBlock.playerWillDestroy`.
+        if u16::try_from(state)
+            .ok()
+            .and_then(ferrite_data::blocks::state)
+            .is_some_and(|(name, _)| name == "minecraft:tripwire")
+            && self.inventory.selected_item().name() == Some("minecraft:shears")
+        {
+            let pos = ferrite_protocol::types::BlockPos::unpack(location);
+            self.menus.sheared_string.push([pos.x, pos.y, pos.z]);
         }
         if self.gamemode != 1
             && let Ok(state) = u16::try_from(state)
@@ -24799,17 +24824,26 @@ impl Region {
             }
         }
         self.moving_pistons.advance();
+        for p in self.players.values_mut() {
+            for pos in p.menus.sheared_string.drain(..) {
+                self.redstone.cut_with_shears(pos);
+            }
+        }
         self.redstone.blocks_changed(&mut world, changed);
         if self.redstone.has_plates() || !self.entities.keys().is_empty() {
             // A player's box follows the pose: 1.5 tall sneaking, 0.2 sleeping (a vanilla box
             // never rotates, so the facing does not matter).
-            let players = self.players.values().map(|p| {
+            // `EntitySelector.NO_SPECTATORS` and `Entity.isIgnoringBlockTriggers`.
+            let players = self.players.values().filter(|p| p.gamemode != 3).map(|p| {
                 super::redstone::Occupant::player_in_pose(p.pos, p.sleeping.is_some(), p.sneaking)
             });
             let occupants = players
                 .chain(self.entities.keys().iter().filter_map(|&key| {
                     let at = self.entities.pos(key)?;
                     let data = self.entities.data(key)?;
+                    if ignores_block_triggers(data) {
+                        return None;
+                    }
                     Some(super::redstone::Occupant {
                         pos: [at.x, at.y, at.z],
                         half: data.width / 2.0,
@@ -25108,6 +25142,12 @@ impl Region {
                 pitch,
                 4,
             );
+        }
+        for cue in self.redstone.take_line_sounds() {
+            let pitch = cue
+                .pitch
+                .unwrap_or_else(|| 1.2 / (self.rng.next_f32() * 0.2 + 0.9));
+            self.play_sound_near_with_source(block_sound_center(cue.pos), cue.sound, 0.4, pitch, 4);
         }
         for (at, state, above_air) in notes {
             self.play_note_block(ctx, at, state, above_air);

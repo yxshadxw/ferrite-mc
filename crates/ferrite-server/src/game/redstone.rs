@@ -315,6 +315,8 @@ fn offset(pos: [i32; 3], direction: Direction) -> [i32; 3] {
     [pos[0] + dx, pos[1] + dy, pos[2] + dz]
 }
 
+mod tripwire;
+
 /// What the hot redstone loops ask about a block state, as bits of one byte per state, so they
 /// do not compare block names.
 mod class {
@@ -433,9 +435,9 @@ fn is_detector_rail(state: u16) -> bool {
     name(state) == Some("detector_rail")
 }
 
-/// What an entity standing in it can press: a pressure plate or a detector rail.
+/// What an entity standing in it can press: a pressure plate, a detector rail or string.
 fn is_pressed_by_entities(state: u16) -> bool {
-    is_pressure_plate(state) || is_detector_rail(state)
+    is_pressure_plate(state) || is_detector_rail(state) || tripwire::is_wire(state)
 }
 
 fn is_pressure_plate(state: u16) -> bool {
@@ -1480,6 +1482,8 @@ enum Kind {
     ObserverOff,
     Daylight,
     LampOff,
+    /// `TripWireHookBlock.tick`.
+    Hook,
 }
 
 /// Vanilla `TickPriority`: lower runs first among ticks due together.
@@ -1608,6 +1612,10 @@ pub struct Redstone {
     notes: Vec<([i32; 3], u16)>,
     /// Doors that moved and plates or buttons that clicked this tick.
     sounds: Vec<BlockCue>,
+    /// What the hooks of tripwires sounded like this tick.
+    line_sounds: Vec<tripwire::LineSound>,
+    /// String players cut with shears since the last pass.
+    sheared: FxSet<[i32; 3]>,
     piston_candidates: FxSet<[i32; 3]>,
 }
 
@@ -1652,7 +1660,7 @@ impl Redstone {
 
     /// Schedules a tick that [`Self::delays`] listed.
     pub fn restore(&mut self, pos: [i32; 3], kind: u8, delay: u64, priority: i8) {
-        const KINDS: [Kind; 7] = [
+        const KINDS: [Kind; 8] = [
             Kind::Diode,
             Kind::Torch,
             Kind::Button,
@@ -1660,6 +1668,7 @@ impl Redstone {
             Kind::ObserverOff,
             Kind::Daylight,
             Kind::LampOff,
+            Kind::Hook,
         ];
         if let Some(&kind) = KINDS.get(usize::from(kind)) {
             self.schedule_with(pos, kind, delay, priority);
@@ -1690,6 +1699,7 @@ impl Redstone {
     pub fn blocks_changed(&mut self, world: &mut impl RedstoneWorld, positions: &[[i32; 3]]) {
         for &pos in positions {
             self.after_change(world, pos, true);
+            self.line_changed(world, pos);
             // `ShelfBlock.onPlace`: a shelf placed with power joins the row beside it.
             if let Some(state) = world.block(pos)
                 && is_shelf(state)
@@ -1702,6 +1712,7 @@ impl Redstone {
             }
         }
         self.set_by_command.clear();
+        self.sheared.clear();
     }
 
     /// `/setblock` tells the neighbours of a block, not the block: a gate, lamp, bell or note
@@ -1861,6 +1872,7 @@ impl Redstone {
                 Kind::ObserverOff => self.unpulse_observer(world, pos),
                 Kind::Daylight => self.update_daylight(world, pos),
                 Kind::LampOff => self.lamp_off(world, pos),
+                Kind::Hook => self.tick_hook(world, pos),
             }
         }
         due.clear();
@@ -2584,6 +2596,10 @@ impl Redstone {
                 self.tick_detector_rail(world, pos, state, &occupants);
                 continue;
             }
+            if tripwire::is_wire(state) {
+                self.tick_string(world, pos, state, &occupants);
+                continue;
+            }
             if !is_pressure_plate(state) {
                 self.plates.remove(&pos);
                 self.plate_due.remove(&pos);
@@ -3126,14 +3142,14 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    struct Grid {
+    pub(super) struct Grid {
         blocks: HashMap<[i32; 3], u16>,
         brightness: u8,
         frozen: bool,
     }
 
     impl Grid {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self {
                 blocks: HashMap::new(),
                 brightness: 15,
@@ -3141,11 +3157,11 @@ mod tests {
             }
         }
 
-        fn add(&mut self, pos: [i32; 3], state: u16) {
+        pub(super) fn add(&mut self, pos: [i32; 3], state: u16) {
             self.blocks.insert(pos, state);
         }
 
-        fn state(&self, pos: [i32; 3]) -> u16 {
+        pub(super) fn state(&self, pos: [i32; 3]) -> u16 {
             self.block(pos).unwrap()
         }
     }
@@ -3460,13 +3476,13 @@ mod tests {
         );
     }
 
-    fn make(name: &str, changes: &[(&str, &str)]) -> u16 {
+    pub(super) fn make(name: &str, changes: &[(&str, &str)]) -> u16 {
         let full = format!("minecraft:{name}");
         let base = blocks::default_state(&full).unwrap_or_else(|| panic!("vanilla {name}"));
         with_properties(base, changes).unwrap_or_else(|| panic!("properties for {name}"))
     }
 
-    fn tick(redstone: &mut Redstone, grid: &mut Grid, ticks: usize) {
+    pub(super) fn tick(redstone: &mut Redstone, grid: &mut Grid, ticks: usize) {
         for _ in 0..ticks {
             redstone.tick(grid, &[]);
         }

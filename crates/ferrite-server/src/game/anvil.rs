@@ -51,7 +51,8 @@ fn is_pressure_plate_state(state: u32) -> bool {
         let mut t = vec![false; ferrite_data::blocks::STATE_COUNT];
         for (id, slot) in t.iter_mut().enumerate() {
             if let Some((name, _)) = ferrite_data::blocks::state(id as u16)
-                && (name.ends_with("_pressure_plate") || name == "minecraft:detector_rail")
+                && (name.ends_with("_pressure_plate")
+                    || matches!(name, "minecraft:detector_rail" | "minecraft:tripwire"))
             {
                 *slot = true;
             }
