@@ -233,7 +233,7 @@ impl Gravity {
         tracking: &Tracking,
         entities: &mut EntityStore,
         ticking: &super::chunk_level::TickingChunks,
-    ) -> Vec<[i32; 3]> {
+    ) -> Vec<([i32; 3], u16)> {
         self.clock = self.clock.wrapping_add(1);
         let generation = ticking.generation();
         let ticking_changed = self.frozen_generation != generation;
@@ -312,7 +312,7 @@ impl Gravity {
                 ),
                 state,
             ));
-            removed.push(pos);
+            removed.push((pos, state));
         }
         if let Some(mut world) = world {
             world.flush_updates();
@@ -361,7 +361,11 @@ mod tests {
         assert_eq!(entities.len(), 0);
         let near = crate::game::chunk_level::TickingChunks::around(&held, &[(0, 0)]);
         let removed = gravity.tick(&source, &held, &tracking, &mut entities, &near);
-        assert_eq!(removed, vec![[0, 70, 0]], "it falls once a player is close");
+        assert_eq!(
+            removed,
+            vec![([0, 70, 0], state("sand"))],
+            "it falls once a player is close"
+        );
     }
 
     /// Converted blocks are written at once and the viewers of the chunk get them as one batch
@@ -571,7 +575,7 @@ mod tests {
             &mut entities,
             &crate::game::chunk_level::TickingChunks::default(),
         );
-        assert_eq!(removed, vec![[0, 70, 0]]);
+        assert_eq!(removed, vec![([0, 70, 0], state("sand"))]);
         assert_eq!(source.block(0, 70, 0), Some(air));
         assert_eq!(entities.len(), 1);
         let key = entities.keys()[0];

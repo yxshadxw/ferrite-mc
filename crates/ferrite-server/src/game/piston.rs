@@ -569,7 +569,8 @@ impl MovingBlock {
                 self.state,
                 self.facing,
                 self.extending,
-                self.progress,
+                // The official server saves and sends the progress before the last tick.
+                self.before,
                 self.source,
             )?,
         })

@@ -309,7 +309,11 @@ impl Region {
         seen: &[Pos],
     ) {
         for &at in seen {
-            self.updates.block_changed(at);
+            // A body drawing its head back has the shape of an extended piston until it is done.
+            let body = (self.moving.at(at)).is_some_and(|block| block.source && !block.extending);
+            if !body {
+                self.updates.block_changed(at);
+            }
         }
         let mut broken = Vec::new();
         self.apply_neighbor_updates(source, ctx, &mut broken);

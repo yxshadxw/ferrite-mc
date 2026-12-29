@@ -459,11 +459,17 @@ impl Job {
     }
 }
 fn log(out: &mut File, path: &Path, chunk: Option<[i32; 2]>, issues: Issues) -> io::Result<()> {
+    // The same world gives the same report on every system.
+    let name = path
+        .iter()
+        .map(|part| part.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
     for ((kind, detail), count) in issues.0 {
         writeln!(
             out,
             "{}",
-            serde_json::json!({"file":path.to_string_lossy(),"chunk":chunk,"kind":kind,"detail":detail,"count":count})
+            serde_json::json!({"file":name,"chunk":chunk,"kind":kind,"detail":detail,"count":count})
         )?;
     }
     Ok(())
@@ -601,9 +607,11 @@ mod tests {
     #[test]
     fn resume_verified_checkpoint() {
         let (_temp, mut args) = setup();
-        let source = PathBuf::from(&args[0]);
-        let out = Path::new(&args[1]);
-        let stage = out.with_file_name(format!(".{}.upgrade", key(out)));
+        // `run` names the checkpoint after the resolved paths, which differ from the
+        // given ones on Windows and wherever the temporary folder is a link.
+        let source = PathBuf::from(&args[0]).canonicalize().unwrap();
+        let out = prepare(&source, Path::new(&args[1])).unwrap();
+        let stage = out.with_file_name(format!(".{}.upgrade", key(&out)));
         fs::create_dir(&stage).unwrap();
         fs::write(
             stage.join("source"),
@@ -623,7 +631,8 @@ mod tests {
         args.push("--resume".into());
         let extra = job.source.join("changed");
         fs::write(&extra, b"new").unwrap();
-        assert!(run(&args).is_err());
+        let refused = run(&args).unwrap_err().to_string();
+        assert!(refused.contains("resume source changed"), "{refused}");
         fs::remove_file(extra).unwrap();
         run(&args).unwrap();
         check_world(Path::new(&args[1])).unwrap();
