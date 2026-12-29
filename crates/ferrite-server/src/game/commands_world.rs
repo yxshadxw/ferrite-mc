@@ -313,6 +313,7 @@ fn plain_block_entity_id(block: &str) -> Option<String> {
         | "vault" => name,
         "spawner" => "mob_spawner",
         "suspicious_sand" | "suspicious_gravel" => "brushable_block",
+        _ if name.ends_with("copper_chest") => "chest",
         _ if name.ends_with("shulker_box") => "shulker_box",
         _ if name.ends_with("_banner") => "banner",
         _ if name.ends_with("_shelf") => "shelf",
@@ -327,6 +328,21 @@ fn plain_block_entity_id(block: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!("minecraft:{id}"))
+}
+
+/// Whether a block entity of type `type_id` belongs to `block` (`BlockEntityType.isValid`).
+pub(super) fn may_hold(block: &str, type_id: u32) -> bool {
+    let id = if super::command_block::Mode::of_block(block).is_some() {
+        "minecraft:command_block".to_owned()
+    } else if block == "minecraft:moving_piston" {
+        "minecraft:piston".to_owned()
+    } else if let Some(id) = plain_block_entity_id(block) {
+        id
+    } else {
+        return false;
+    };
+    ferrite_data::registries::id("minecraft:block_entity_type", &id)
+        .is_some_and(|id| u32::try_from(id) == Ok(type_id))
 }
 
 /// Whether placing `block` creates a block entity that `/setblock ... {nbt}` can fill.
@@ -2652,6 +2668,8 @@ mod tests {
                     "short_dry_grass\"",
                     "tall_dry_grass\"",
                     "snow\"",
+                    // `DirtPathBlock.updateShape` turns a covered path to dirt a tick later.
+                    "dirt_path\"",
                 ]
                 .iter()
                 .any(|name| key.split(" in ").next().unwrap_or("").ends_with(name))

@@ -82,6 +82,43 @@ pub fn weapon_stats(stack: &ferrite_item::ItemStack) -> WeaponStats {
     }
 }
 
+/// `Attributes.ATTACK_DAMAGE` of a mob with `base` and an effect `bonus` that holds `stack`, and
+/// the enchantments of a weapon that count against every target.
+pub fn armed_damage(stack: &ferrite_item::ItemStack, base: f64, bonus: f64) -> f64 {
+    let mut damage = base + bonus;
+    if let Some(Component::AttributeModifiers(modifiers)) =
+        stack.effective_component(component_ids::ATTRIBUTE_MODIFIERS)
+    {
+        let mut modifiers: Vec<_> = modifiers
+            .iter()
+            .filter(|modifier| {
+                matches!(modifier.slot.name(), "mainhand" | "hand" | "any")
+                    && modifier.attribute.trim_start_matches("minecraft:") == "attack_damage"
+            })
+            .collect();
+        // `AttributeInstance.calculateValue`: sums first, then what multiplies them.
+        modifiers.sort_by_key(|modifier| match modifier.operation {
+            AttributeOperation::AddValue => 0,
+            AttributeOperation::AddMultipliedBase => 1,
+            AttributeOperation::AddMultipliedTotal => 2,
+        });
+        let sums = modifiers
+            .iter()
+            .filter(|modifier| matches!(modifier.operation, AttributeOperation::AddValue))
+            .map(|modifier| modifier.amount)
+            .sum::<f64>();
+        let whole = damage + sums;
+        for modifier in modifiers {
+            apply(whole, &mut damage, modifier.operation, modifier.amount);
+        }
+    }
+    let sharp = enchantment_level(stack, "minecraft:sharpness");
+    if sharp > 0 {
+        damage += 0.5 * f64::from(sharp) + 0.5;
+    }
+    damage.max(0.0)
+}
+
 /// Vanilla `Player.getAttackStrengthScale(0.5)`: `(ticks + 0.5) / (20 / attackSpeed)`, clamped.
 pub fn attack_strength(ticks_since_attack: i32, attack_speed: f64) -> f64 {
     let delay = 20.0 / attack_speed.max(0.1);
@@ -745,6 +782,17 @@ mod tests {
 
     fn stack(name: &str) -> ferrite_item::ItemStack {
         ferrite_item::ItemStack::from_name(name).expect("a vanilla item")
+    }
+
+    /// Mobs used to hit as if their hands were empty.
+    #[test]
+    fn a_mob_hits_with_what_it_holds() {
+        let axe = ferrite_item::ItemStack::from_name("minecraft:iron_axe").unwrap();
+        assert_eq!(armed_damage(&axe, 3.0, 0.0), 11.0);
+        assert_eq!(armed_damage(&axe, 3.0, -4.0), 7.0);
+        let stick = ferrite_item::ItemStack::from_name("minecraft:stick").unwrap();
+        assert_eq!(armed_damage(&stick, 3.0, 0.0), 3.0);
+        assert_eq!(armed_damage(&stick, 3.0, -4.0), 0.0);
     }
 
     #[test]

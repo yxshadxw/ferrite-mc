@@ -801,16 +801,28 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
         if !arrow.by_speed {
             c.insert("FlatDamage".into(), Tag::Byte(1));
         }
-        if let Some(item) = data.thrown_potion.as_ref().and_then(|s| s.to_nbt().ok()) {
-            // `AbstractArrow` saves the arrow it gives back, `ThrowableItemProjectile` its item.
-            let arrow = matches!(
-                ferrite_entity::arrow::kind_of(data),
-                Some(
-                    ferrite_entity::arrow::Kind::Arrow | ferrite_entity::arrow::Kind::SpectralArrow
-                )
-            );
+        // `AbstractArrow` saves the arrow it gives back, `ThrowableItemProjectile` its item.
+        let abstract_arrow = matches!(
+            ferrite_entity::arrow::kind_of(data),
+            Some(
+                ferrite_entity::arrow::Kind::Arrow
+                    | ferrite_entity::arrow::Kind::SpectralArrow
+                    | ferrite_entity::arrow::Kind::Trident
+            )
+        );
+        if abstract_arrow {
+            c.insert("pickup".into(), Tag::Byte(arrow.pickup.ordinal()));
+            if ferrite_entity::arrow::kind_of(data) == Some(ferrite_entity::arrow::Kind::Trident) {
+                c.insert(
+                    "DealtDamage".into(),
+                    Tag::Byte(i8::from(arrow.trident.dealt_damage)),
+                );
+            }
+        }
+        if let Some(item) = ferrite_entity::arrow::pickup_stack(data).and_then(|s| s.to_nbt().ok())
+        {
             c.insert(
-                if arrow { "item" } else { "Item" }.into(),
+                if abstract_arrow { "item" } else { "Item" }.into(),
                 Tag::Compound(item),
             );
         }
@@ -1508,6 +1520,12 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                             | ferrite_entity::arrow::Kind::SpectralArrow
                     )
                 ),
+            pickup: ferrite_entity::arrow::Pickup::from_ordinal(int(c, "pickup").unwrap_or(0)),
+            in_ground: 0,
+            trident: ferrite_entity::arrow::TridentState {
+                dealt_damage: boolean(c, "DealtDamage"),
+                ..Default::default()
+            },
         });
         if let Some(Tag::Compound(item)) = c.get("item").or_else(|| c.get("Item")) {
             arrow_item = ferrite_item::ItemStack::from_nbt(item)
@@ -1639,7 +1657,7 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         {
             super::equine_chest::from_nbt(data.uuid, items);
         }
-        mob.armor_points = float(c, "ArmorPoints").unwrap_or(0.0);
+        mob.armor_points = float(c, "ArmorPoints").unwrap_or(mob.kind.base_armor());
         mob.speed = float(c, "HorseSpeed").unwrap_or(0.0);
         mob.jump = float(c, "HorseJump").unwrap_or(0.0);
         mob.armor = int(c, "Armor").unwrap_or(0).clamp(0, i32::from(u16::MAX)) as u16;
@@ -2019,6 +2037,22 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         let fw = ferrite_entity::firework::new_firework(pos, 1, 0, None, &mut rng);
         data.metadata = fw.data.metadata;
         data.firework = fw.data.firework;
+        let stack = match c.get("FireworksItem") {
+            Some(Tag::Compound(item)) => ferrite_item::ItemStack::from_nbt(item).ok(),
+            _ => None,
+        };
+        if let Some(stack) = stack {
+            if let Some(rocket) = &mut data.firework {
+                (rocket.flight, rocket.explosions) = super::region::firework_facts(&stack);
+            }
+            ferrite_entity::firework::carry(&mut data, &stack);
+        }
+        data.metadata.set(
+            ferrite_entity::metadata::firework::SHOT_AT_ANGLE,
+            MetaValue::Boolean(
+                matches!(c.get("ShotAtAngle"), Some(Tag::Byte(angled)) if *angled != 0),
+            ),
+        );
     }
     if props.key == "minecraft:eye_of_ender" && data.eye.is_none() {
         let mut rng = ferrite_entity::Rng::new(data.uuid.as_u128() as u64);
@@ -2082,7 +2116,13 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
         data,
     };
     if let Some(item) = arrow_item {
-        ferrite_entity::arrow::set_pickup_item(&mut record, &item);
+        if ferrite_entity::arrow::kind_of(&record.data)
+            == Some(ferrite_entity::arrow::Kind::Trident)
+        {
+            ferrite_entity::arrow::set_trident_item(&mut record, &item);
+        } else {
+            ferrite_entity::arrow::set_pickup_item(&mut record, &item);
+        }
     }
     record.data.metadata.clear_dirty();
     Some(record)

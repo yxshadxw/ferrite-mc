@@ -938,7 +938,25 @@ fn format_float(out: &mut String, value: f32) {
     } else if value == f32::NEG_INFINITY {
         out.push_str("-Infinityf");
     } else {
-        let _ = write!(out, "{value:?}f");
+        out.push_str(&java_decimal(
+            f64::from(value.abs()),
+            format!("{value:?}"),
+            format!("{value:e}"),
+        ));
+        out.push('f');
+    }
+}
+
+/// `Double.toString` and `Float.toString`: the shortest digits, with an exponent from ten million
+/// up and below a thousandth.
+fn java_decimal(size: f64, plain: String, scientific: String) -> String {
+    if size == 0.0 || (1e-3..1e7).contains(&size) {
+        return plain;
+    }
+    match scientific.split_once('e') {
+        Some((digits, exponent)) if digits.contains('.') => format!("{digits}E{exponent}"),
+        Some((digits, exponent)) => format!("{digits}.0E{exponent}"),
+        None => plain,
     }
 }
 
@@ -950,7 +968,12 @@ fn format_double(out: &mut String, value: f64) {
     } else if value == f64::NEG_INFINITY {
         out.push_str("-Infinityd");
     } else {
-        let _ = write!(out, "{value:?}d");
+        out.push_str(&java_decimal(
+            value.abs(),
+            format!("{value:?}"),
+            format!("{value:e}"),
+        ));
+        out.push('d');
     }
 }
 

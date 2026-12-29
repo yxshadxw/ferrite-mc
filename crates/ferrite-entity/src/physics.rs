@@ -1,5 +1,6 @@
 //! Entity movement against block collision shapes (vanilla `Entity.move` for simple entities).
 
+use crate::game_event;
 use crate::store::{EntityStore, Flags};
 use crate::{EntityKey, rng::Rng};
 use ferrite_data::block_props::{self, FluidKind};
@@ -415,6 +416,15 @@ pub fn move_entity_with_step(
         flags.set(Flags::VERTICAL_COLLISION, vertical);
         flags.set(Flags::ON_GROUND, vertical && delta.y < 0.0);
     }
+    // `Entity.checkFallDamage`; mobs count how far they fell themselves.
+    flags.set(
+        Flags::FALLING,
+        flags.has(Flags::FALLING) || movement.y < 0.0,
+    );
+    if flags.has(Flags::ON_GROUND) && flags.has(Flags::FALLING) {
+        flags.set(Flags::FALLING, false);
+        post_landing(store, key, dense, blocks);
+    }
     let mut vel = store.velocities()[dense];
     if moved_vertically && vertical || horizontal {
         if x_collision {
@@ -453,6 +463,18 @@ pub fn move_entity_with_step(
 }
 
 /// Moves an entity by `delta` with zero step-up.
+/// `Entity.checkFallDamage` of what is no mob: things that drop are heard when they land.
+fn post_landing(store: &EntityStore, key: EntityKey, dense: usize, blocks: &impl BlockGetter) {
+    let data = &store.data_slice()[dense];
+    let silent = data.mob.is_some() || data.arrow.is_some() || data.boat.is_some();
+    if !game_event::heard() || silent || fluid_height(blocks, store.boxes()[dense], false) > 0.0 {
+        return;
+    }
+    let (x, y, z) = on_pos(store.positions()[dense], 0.2);
+    let ground = blocks.block_state(x, y, z);
+    game_event::post_from(game_event::Event::HitGround, store, key, ground);
+}
+
 pub fn move_entity(
     store: &mut EntityStore,
     key: EntityKey,

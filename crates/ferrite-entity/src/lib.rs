@@ -42,6 +42,7 @@ pub mod fangs;
 pub mod firework;
 pub mod fox;
 pub mod frog;
+pub mod game_event;
 pub mod goat;
 pub mod golem;
 pub mod guard;
