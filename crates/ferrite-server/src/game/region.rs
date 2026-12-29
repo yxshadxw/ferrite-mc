@@ -29414,6 +29414,7 @@ impl Region {
         }
         if entities_run {
             self.tick_weather_lightning(ctx);
+            self.tick_skeleton_traps();
             {
                 let _scope = timings.as_ref().map(|t| t.scope("entities/maps"));
                 for player in self.players.values_mut() {
