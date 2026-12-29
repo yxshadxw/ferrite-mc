@@ -25,7 +25,7 @@ schema and fix classes, and inspection of fixture-world. See also the
 [26.1 storage notes](https://feedback.minecraft.net/hc/en-us/articles/44551668333837-Minecraft-Java-Edition-26-1)
 and [1.20.5 component notes](https://www.minecraft.net/en-us/article/minecraft-java-edition-1-20-5).
 These are migration requirements. Actual release coverage requires the
-per-release comparisons below.
+[per-release comparisons](world-upgrade-results.md).
 
 ## Running the importer
 
@@ -96,13 +96,18 @@ remain only in the source.
   both sources from a last-writer overwrite. No automatic conflict resolution
   or resource-pack/datapack conversion is attempted.
 
+Game rules removed from the registry and unrecognized rule keys are reported
+and kept under `Data.ferrite:legacy_game_rules` in the converted level.dat.
+The official server can discard that field on save. Old fire tick settings
+are combined into `minecraft:fire_spread_radius_around_player`.
+
 ## Repeating the comparison
 
 Use local, version-named official jars in an isolated test environment with
 an already accepted EULA for those versions. The harness starts servers on
 loopback only, creates disposable superflat worlds, places a chest and an
 armor stand and creates a score. It compares the untouched converted output
-to a separate 26.3 force-upgraded copy before opening it with 26.3. Each run
+to a separate 26.3 force-upgraded copy before opening separate copies on both servers. Each run
 also checks the source independently using sorted relative paths and file
 digests and decodes the fixture through Ferrite's runtime registry.
 
