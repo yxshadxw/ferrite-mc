@@ -975,9 +975,9 @@ async fn plugins_decide_about_what_entities_do() {
     );
     says!("kill @e[type=!player]", "Killed");
 
-    // Targets. The husk never gets to the player.
+    // Targets. The husk stands beside the player and leaves them alone.
     says!(
-        "summon husk 8.5 101 11.5",
+        "summon husk 8.5 101 9.5",
         "heard EntityTargetLivingEntityEvent HUSK PLAYER CLOSEST_PLAYER."
     );
     bot.during(tokio::time::sleep(Duration::from_secs(3))).await;

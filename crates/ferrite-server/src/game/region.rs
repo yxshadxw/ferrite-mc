@@ -12436,6 +12436,9 @@ impl Region {
                     self.drop_lead(key);
                 }
                 ai::MobEvent::Melee {
+                    player, attacker, ..
+                } if self.plugin_targets.refuses(attacker, player) => {}
+                ai::MobEvent::Melee {
                     player,
                     damage,
                     from,
