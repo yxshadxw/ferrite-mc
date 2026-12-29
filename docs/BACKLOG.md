@@ -342,6 +342,11 @@ Real-client plugin UI checks remain manual.
 - Chat and command rate limits are in (`ferrite-net/src/rate_limit.rs`, `ServerConfig::rate_limits`,
   vanilla spam-threshold defaults), configured by the `[rate-limits]` table of `ferrite.toml`.
   The 30 s read timeout is in (`ferrite-net/src/lib.rs`, `DEFAULT_READ_TIMEOUT`).
+- One connection is also bounded in packets and bytes of any kind (`FloodGuard`, same `[rate-limits]` table)
+  and in frame size before login. The parsers have fuzz targets in `fuzz/` (`fuzz/README.md`; CI runs each for
+  20 s) and `tools/external_load.py --hostile N` runs misbehaving clients beside the bots.
+- A panic in a region is written to `crash-reports/`, the chunks and players of that region keep their last save,
+  and the server saves the rest and stops (`game/region_panic.rs`).
 - Inbound packet coverage is audited against the 26.3 report: 56 of 69 serverbound play packets
   are decoded, and the 13 that are not (F3+I queries, structure/test/jigsaw block editors, seen
   advancements, spectator actions, dialogs) are listed in `docs/PACKETS-STATUS.md`. Re-run
@@ -365,6 +370,9 @@ Real-client plugin UI checks remain manual.
 
 ## 6. Performance and operations
 
+- 2,000 players: the slowest region has p99 105 to 138 ms on 4 cores shared with the bots, 50 ms is the aim.
+  `docs/perf/2026-12-30-2000-bots/README.md`. `ferrite_mspt_10s` is the global tick only; use
+  `ferrite_region_mspt_10s` for gameplay.
 - Player chunk stream and `/forceload` holder changes are batched into one scheduler topology
   lock/wake per packet or command batch. The 2026-11-19 40-cycle `/forceload` run measured 5,078
   vs 5,112 changes/s (0.99x, i.e. no throughput gain) but 50.9 vs 426.8 ms total holder-signal
