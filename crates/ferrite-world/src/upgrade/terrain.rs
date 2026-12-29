@@ -37,7 +37,7 @@ fn padded(old: &[i64], bits: usize, count: usize, offset: u64) -> io::Result<Vec
     Ok(pack(values, bits))
 }
 
-fn biome(id: i32, issues: &mut Issues) -> &'static str {
+pub(super) fn biome(id: i32, issues: &mut Issues) -> &'static str {
     match id {
         0 => "ocean",
         1 => "plains",

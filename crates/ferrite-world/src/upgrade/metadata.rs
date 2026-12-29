@@ -146,6 +146,118 @@ fn rule(key: &str, value: Tag) -> (String, Tag) {
     (format!("minecraft:{name}"), value)
 }
 
+// Older level.dat may carry structured layers or a semicolon-separated
+// flattened block list. Never treat a custom block identifier as vanilla.
+fn flat_options(raw: Option<&Tag>, issues: &mut Issues) -> Compound {
+    let mut opt = Compound::new();
+    for name in ["lakes", "features"] {
+        opt.insert(name.into(), false.into());
+    }
+    opt.insert("biome".into(), "minecraft:plains".into());
+    let standard = vec![
+        layer("bedrock", 1),
+        layer("dirt", 2),
+        layer("grass_block", 1),
+    ];
+    opt.insert("layers".into(), Tag::List(List::Compound(standard)));
+    let definition = match raw {
+        Some(Tag::Compound(c)) if c.contains_key("layers") => {
+            for key in ["layers", "biome", "lakes", "features"] {
+                if let Some(v) = c.get(key) {
+                    opt.insert(key.into(), v.clone());
+                }
+            }
+            if let Some(Tag::Compound(structures)) = c.get("structures") {
+                for (key, out) in [
+                    ("decoration", "features"),
+                    ("lake", "lakes"),
+                    ("lava_lake", "lakes"),
+                ] {
+                    if structures.contains_key(key) {
+                        opt.insert(out.into(), true.into());
+                    }
+                }
+                if !structures.is_empty() {
+                    issues.add("legacy flat structures retained", "generatorOptions");
+                }
+            }
+            return opt;
+        }
+        Some(Tag::Compound(c)) => text(c, "flat_world_options"),
+        Some(Tag::String(s)) => s.as_str(),
+        None => return opt,
+        _ => {
+            issues.add("legacy flat options retained", "unrecognized format");
+            return opt;
+        }
+    };
+    if definition.is_empty() {
+        return opt;
+    }
+    let mut fields = definition.split(';');
+    let layers = fields
+        .next()
+        .unwrap_or_default()
+        .split(',')
+        .map(|entry| {
+            let (height, id) = entry.split_once('*').unwrap_or(("1", entry));
+            let height = height
+                .parse::<i32>()
+                .ok()
+                .filter(|n| (1..=256).contains(n))?;
+            if id.is_empty() || id.contains('[') || id.parse::<u32>().is_ok() {
+                return None;
+            }
+            let mut l = layer(id, height);
+            if id.contains(':') {
+                l.insert("block".into(), id.into());
+            }
+            Some(l)
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(layers) = layers
+        && layers
+            .iter()
+            .map(|l| match l["height"] {
+                Tag::Int(i) => i as i64,
+                _ => 0,
+            })
+            .sum::<i64>()
+            <= 256
+    {
+        opt.insert("layers".into(), Tag::List(List::Compound(layers)));
+    } else {
+        issues.add("legacy flat options retained", "invalid layers");
+    }
+    if let Some(name) = fields.next()
+        && !name.is_empty()
+    {
+        let id = if let Ok(id) = name.parse::<i32>() {
+            format!("minecraft:{}", super::terrain::biome(id, issues))
+        } else if name.contains(':') {
+            name.to_string()
+        } else {
+            format!("minecraft:{name}")
+        };
+        opt.insert("biome".into(), id.into());
+    }
+    if let Some(options) = fields.next() {
+        for setting in options.split(',') {
+            match setting {
+                "lake" | "lava_lake" => {
+                    opt.insert("lakes".into(), true.into());
+                }
+                "decoration" => {
+                    opt.insert("features".into(), true.into());
+                }
+                "" => {}
+                other => issues.add("legacy flat structures retained", other),
+            }
+        }
+    }
+    opt
+}
+
 fn generator(d: &mut Compound, v: i32, issues: &mut Issues) -> Compound {
     let mut settings = if let Some(Tag::Compound(c)) = d.shift_remove("WorldGenSettings") {
         c
@@ -171,20 +283,10 @@ fn generator(d: &mut Compound, v: i32, issues: &mut Issues) -> Compound {
             let mut g = Compound::new();
             if flat && dim == "overworld" {
                 g.insert("type".into(), "minecraft:flat".into());
-                let mut opt = Compound::new();
-                opt.insert("biome".into(), "minecraft:plains".into());
-                opt.insert(
-                    "layers".into(),
-                    Tag::List(List::Compound(vec![
-                        layer("bedrock", 1),
-                        layer("dirt", 2),
-                        layer("grass_block", 1),
-                    ])),
+                g.insert(
+                    "settings".into(),
+                    flat_options(d.get("generatorOptions"), issues).into(),
                 );
-                g.insert("settings".into(), opt.into());
-                if d.contains_key("generatorOptions") {
-                    issues.add("legacy flat options retained", "using standard flat layers");
-                }
             } else {
                 g.insert("type".into(), "minecraft:noise".into());
                 g.insert("settings".into(), format!("minecraft:{preset}").into());
@@ -204,7 +306,9 @@ fn generator(d: &mut Compound, v: i32, issues: &mut Issues) -> Compound {
         c.insert("dimensions".into(), dims.into());
         c
     };
+    settings.entry("bonus_chest".into()).or_insert(false.into());
     rename(&mut settings, "generate_features", "generate_structures");
+    let settings_seed = settings.get("seed").cloned();
     if let Some(Tag::Compound(dims)) = settings.get_mut("dimensions") {
         for (name, dim) in dims {
             let Tag::Compound(dim) = dim else { continue };
@@ -214,6 +318,17 @@ fn generator(d: &mut Compound, v: i32, issues: &mut Issues) -> Compound {
             if !name.starts_with("minecraft:") {
                 issues.add("custom dimension", name);
                 continue;
+            }
+            if matches!(text(g, "type"), "minecraft:noise" | "minecraft:flat") {
+                if g.get("seed") == settings_seed.as_ref() {
+                    g.shift_remove("seed");
+                }
+                if let Some(Tag::Compound(source)) = g.get_mut("biome_source")
+                    && text(source, "type").starts_with("minecraft:")
+                    && source.get("seed") == settings_seed.as_ref()
+                {
+                    source.shift_remove("seed");
+                }
             }
             if let Some(Tag::Compound(source)) = g.get_mut("biome_source")
                 && text(source, "type") == "minecraft:vanilla_layered"
@@ -509,6 +624,27 @@ mod tests {
         ] {
             assert_eq!(destination(Path::new(a)), Path::new(b));
         }
+    }
+    #[test]
+    fn flat_layers_are_preserved_above_the_height_extension() {
+        let Tag::Compound(mut d)=ferrite_nbt::snbt::parse(r#"{RandomSeed:1L,generatorName:flat,generatorOptions:{flat_world_options:"minecraft:bedrock,4*minecraft:sand;2;decoration"}}"#).unwrap() else{panic!()};
+        let c = generator(&mut d, 1519, &mut Issues::default());
+        let mut parent = &c;
+        for key in ["dimensions", "minecraft:overworld", "generator", "settings"] {
+            let Tag::Compound(child) = &parent[key] else {
+                panic!()
+            };
+            parent = child;
+        }
+        let Tag::List(List::Compound(layers)) = &parent["layers"] else {
+            panic!()
+        };
+        assert_eq!(
+            layers,
+            [layer("air", 64), layer("bedrock", 1), layer("sand", 4)].as_slice()
+        );
+        assert_eq!(parent["biome"], Tag::from("minecraft:desert"));
+        assert_eq!(parent["features"], Tag::Byte(1));
     }
     #[test]
     fn renamed_rules() {
