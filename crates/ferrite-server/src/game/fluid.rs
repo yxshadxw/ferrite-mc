@@ -1012,6 +1012,8 @@ mod tests {
         assert_eq!(source.block(16, 65, 0), Some(state));
         let (signals, _unused) = tokio::sync::mpsc::unbounded_channel();
         for _ in 0..30 {
+            east.settle_fluids(&source, &tracking, &signals);
+            east.fluid_ticks.begin_tick();
             east.tick_fluids(&source, &tracking, &signals, true, false);
         }
         let further = ferrite_fluid::fluid_state(source.block(17, 65, 0).unwrap());

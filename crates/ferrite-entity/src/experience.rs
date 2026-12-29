@@ -26,7 +26,7 @@ const HEIGHT: f64 = 0.5;
 /// `ExperienceOrb.getDefaultGravity`.
 const GRAVITY: f64 = 0.03;
 /// `ExperienceOrb.getAirDrag`; friction multiplies it on the ground.
-const AIR_DRAG: f64 = 0.98;
+const AIR_DRAG: f64 = 0.98_f32 as f64;
 /// `ExperienceOrb.MAX_FOLLOW_DIST`.
 const FOLLOW_DIST: f64 = 8.0;
 
@@ -250,14 +250,14 @@ fn tick_orb(
     let bbox = store.bbox(key).unwrap();
     let blocked = !physics::no_collision(blocks, bbox.deflate_all(1.0E-7));
     let mut vel = store.vel(key).unwrap();
-    if physics::fluid_height(blocks, bbox, false) > 0.1 {
-        // `setUnderwaterMovement`: slow drag, a little buoyancy, and flowing-water push.
-        let push = physics::fluid_push(blocks, bbox, false);
-        vel = Vec3::new(
-            vel.x * 0.99 + push.x * 0.014,
-            vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.99 + push.z * 0.014,
-        );
+    let (water_depth, lava_depth) = physics::fluid_heights(blocks, bbox);
+    vel = physics::drift_at(blocks, bbox, vel, water_depth, lava_depth);
+    // `isEyeInFluid`: the eyes are at 0.85 of the height.
+    if water_depth > (bbox.max.y - bbox.min.y) * 0.85 {
+        // `setUnderwaterMovement`: slow drag and a little buoyancy.
+        let drag = f64::from(0.99_f32);
+        let rise = (vel.y + f64::from(5.0E-4_f32)).min(f64::from(0.06_f32));
+        vel = Vec3::new(vel.x * drag, rise, vel.z * drag);
     } else if !blocked {
         vel.y -= store.gravity(key, GRAVITY);
     }

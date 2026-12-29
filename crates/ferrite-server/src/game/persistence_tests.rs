@@ -303,11 +303,10 @@ impl super::piston::PistonWorld for SourceWorld<'_> {
     }
 }
 
-/// The move is committed atomically before the two-tick `moving_piston` overlay starts, and the
-/// overlay is never written to the chunk. A restart inside that window must therefore reload
-/// the final blocks, not a half-moved world or a leftover moving block.
+/// Blocks on the move are `moving_piston` blocks with a block entity that says what they are and
+/// how far they got, so a restart in the middle of a move takes it up again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restart_during_the_piston_overlay_keeps_the_committed_final_state() {
+async fn a_restart_in_the_middle_of_a_piston_move_keeps_the_moving_blocks() {
     let Some(root) = vanilla_root() else {
         eprintln!("SKIP persistence test: vanilla/26.3/generated is absent");
         return;
@@ -328,49 +327,34 @@ async fn a_restart_during_the_piston_overlay_keeps_the_committed_final_state() {
     source.set_block(1, 64, 0, state("stone")).unwrap();
     source.set_block(2, 64, 0, state("air")).unwrap();
 
-    let operation = super::piston::operation(
-        &SourceWorld(&source),
-        base,
-        ferrite_math::Direction::East,
-        true,
-    )
-    .expect("a piston with one stone in front extends");
+    let operation = super::piston::extension(&SourceWorld(&source), base)
+        .expect("a piston with one stone in front extends");
     source.compare_set_blocks(&operation.edits).unwrap();
-    // The animation would now run for two ticks in the region; the server stops inside it.
-    let committed: Vec<_> = operation
-        .edits
-        .iter()
-        .map(|&([x, y, z], _, state)| ([x, y, z], state))
-        .collect();
-    assert_eq!(committed.len(), 3, "base, head cell and the pushed stone");
+    for block in &operation.moving {
+        let [x, y, z] = block.pos;
+        source
+            .update_block_entity_data(x, y, z, |slot| {
+                *slot = block.entity();
+                (true, ())
+            })
+            .unwrap();
+    }
     source.flush_chunk(0, 0).await.unwrap();
     drop(source);
 
     let registry = ferrite_world::RuntimeRegistry::load(&root).unwrap();
     let source = AnvilChunkSource::new(world.clone(), registry);
     await_chunk(&source, 0, 0).await;
-    for ([x, y, z], expected) in &committed {
-        assert_eq!(
-            source.block(*x, *y, *z),
-            Some(*expected),
-            "committed state at {:?} after the restart",
-            [x, y, z]
-        );
-    }
     assert_eq!(source.block(0, 64, 0), Some(piston("true")));
-    assert_eq!(source.block(2, 64, 0), Some(state("stone")));
-    let moving = state("moving_piston");
-    for x in 0..=3 {
-        assert_ne!(
-            source.block(x, 64, 0),
-            Some(moving),
-            "the transient overlay block must not be persisted"
-        );
-        assert!(
-            source.block_entity(x, 64, 0).is_none(),
-            "the transient piston block entity must not be persisted"
-        );
+    assert_eq!(operation.moving.len(), 2, "the head and the stone");
+    let mut region = super::region::Region::default();
+    region.resume_pistons(&source, (0, 0));
+    for block in &operation.moving {
+        let [x, y, z] = block.pos;
+        assert_eq!(source.block(x, y, z), block.block().map(u32::from));
+        assert_eq!(region.moving.at(block.pos), Some(block));
     }
+    let _ = std::fs::remove_dir_all(world);
 }
 
 /// A gateway opened by the dragon starts at `Age` 0, ages on the server and keeps the age it

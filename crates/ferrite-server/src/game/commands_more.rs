@@ -127,13 +127,15 @@ pub struct WaypointStyle {
 }
 
 /// What `/tick` changes: the target rate, the frozen flag and the pending steps. The game loop
-/// applies the rate to the schedulers and consumes steps; region ticks read `simulating`.
+/// applies the rate to the schedulers and consumes steps; every region runs as many ticks of a
+/// frozen game as steps were taken (`region_runs`).
 #[derive(Debug)]
 pub struct TickControl {
     rate_milli: std::sync::atomic::AtomicU32,
     frozen: std::sync::atomic::AtomicBool,
     steps: std::sync::atomic::AtomicU32,
-    stepping: std::sync::atomic::AtomicBool,
+    /// The steps the frozen game has taken since the server started.
+    taken: std::sync::atomic::AtomicU64,
     mspt_micro: std::sync::atomic::AtomicU64,
     samples: std::sync::Mutex<VecDeque<u32>>,
     sprint: std::sync::Mutex<Sprint>,
@@ -165,7 +167,7 @@ impl Default for TickControl {
             rate_milli: AtomicU32::new(20_000),
             frozen: AtomicBool::new(false),
             steps: AtomicU32::new(0),
-            stepping: AtomicBool::new(false),
+            taken: AtomicU64::new(0),
             mspt_micro: AtomicU64::new(0),
             samples: std::sync::Mutex::new(VecDeque::with_capacity(100)),
             sprint: std::sync::Mutex::new(Sprint::default()),
@@ -277,26 +279,44 @@ impl TickControl {
     }
 
     /// Called once per game tick: whether the game advances this tick (not frozen, or a step is
-    /// due). Marks the tick as a stepping tick so region ticks run it.
+    /// due). A step is also owed by every region.
     pub fn begin_game_tick(&self) -> bool {
         self.finish_sprint();
         let run = if !self.frozen() {
             true
         } else {
-            self.steps
+            let step = self
+                .steps
                 .try_update(Self::RELAXED, Self::RELAXED, |n| n.checked_sub(1))
-                .is_ok()
+                .is_ok();
+            if step {
+                self.taken.fetch_add(1, Self::RELAXED);
+            }
+            step
         };
-        self.stepping.store(run, Self::RELAXED);
         if run {
             self.count_sprint_tick();
         }
         run
     }
 
-    /// Whether world simulation runs: always unless frozen, and during a step.
-    pub fn simulating(&self) -> bool {
-        !self.frozen() || self.stepping.load(Self::RELAXED)
+    /// Called once per region tick: whether the region's world advances in it. Regions tick on
+    /// their own, so each keeps in `seen` how many of the steps it has run and makes up for
+    /// exactly the ones it has not.
+    pub fn region_runs(&self, seen: &mut Option<u64>) -> bool {
+        let taken = self.taken.load(Self::RELAXED);
+        let run = !self.frozen();
+        match seen {
+            Some(seen) if !run => {
+                let owed = *seen < taken;
+                *seen += u64::from(owed);
+                owed
+            }
+            _ => {
+                *seen = Some(taken);
+                run
+            }
+        }
     }
 
     /// Folds one region tick duration into the running average.
@@ -3687,13 +3707,21 @@ mod tests {
         assert!(result.is_err(), "stepping needs a frozen game");
         assert!(actions.is_empty());
         run("tick freeze", 2, state.clone(), None).0.unwrap();
-        assert!(control.frozen() && !control.simulating());
+        let mut seen = None;
+        assert!(control.frozen() && !control.region_runs(&mut seen));
         assert!(!control.begin_game_tick(), "a frozen game does not tick");
         let (_, actions) = run("tick step 2", 2, state.clone(), None);
         assert_eq!(keys(&actions), ["commands.tick.step.success"]);
-        assert!(control.begin_game_tick() && control.simulating());
+        assert!(control.begin_game_tick() && control.region_runs(&mut seen));
+        assert!(!control.region_runs(&mut seen), "one step, one tick");
         assert!(control.begin_game_tick());
-        assert!(!control.begin_game_tick() && !control.simulating());
+        assert!(!control.begin_game_tick());
+        assert!(control.region_runs(&mut seen), "a late region catches up");
+        assert!(!control.region_runs(&mut seen));
+        assert!(
+            !control.region_runs(&mut None),
+            "a new region owes no old steps"
+        );
         run("tick step 5", 2, state.clone(), None).0.unwrap();
         run("tick step stop", 2, state.clone(), None).0.unwrap();
         assert!(run("tick step stop", 2, state.clone(), None).0.is_err());

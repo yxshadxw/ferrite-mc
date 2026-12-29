@@ -28,6 +28,14 @@ pub trait BlockGetter {
     fn rain_at(&self, _x: i32, _y: i32, _z: i32) -> Option<bool> {
         None
     }
+
+    /// Adds the world-space boxes of the block a piston is moving through a cell.
+    fn moving_boxes(&self, _x: i32, _y: i32, _z: i32, _out: &mut Vec<AABB>) {}
+
+    /// Whether lava flows as fast as in the Nether (`EnvironmentAttributes.FAST_LAVA`).
+    fn fast_lava(&self) -> bool {
+        false
+    }
 }
 
 fn state_props(state: Option<u16>) -> Option<&'static block_props::BlockProps> {
@@ -43,6 +51,28 @@ pub(crate) fn shape(state: Option<u16>) -> &'static [[f64; 6]] {
         Some(state) => block_props::collision_shape(state),
         None => &FULL,
     }
+}
+
+/// Whether a block is on its way with a piston (`minecraft:moving_piston`); what is in the way
+/// then comes from [`BlockGetter::moving_boxes`].
+pub fn is_moving(state: Option<u16>) -> bool {
+    static STATES: std::sync::LazyLock<std::ops::RangeInclusive<u16>> =
+        std::sync::LazyLock::new(|| {
+            let of = |id: u16| {
+                ferrite_data::blocks::state(id)
+                    .is_some_and(|(name, _)| name == "minecraft:moving_piston")
+            };
+            let mut ids = (0..ferrite_data::blocks::STATE_COUNT as u16).filter(|&id| of(id));
+            let first = ids.next().expect("vanilla has a moving piston");
+            first..=ids.next_back().unwrap_or(first)
+        });
+    state.is_some_and(|state| STATES.contains(&state))
+}
+
+/// How far a box gets towards `delta` (`Entity.collide` without a step up).
+pub fn collide(blocks: &impl BlockGetter, bounds: AABB, delta: Vec3) -> Vec3 {
+    let shapes = collision_boxes(blocks, bounds.expand_towards(delta));
+    collide_with_step(bounds, delta, &shapes, 0.0)
 }
 
 /// The top of a block's collision shape, `None` for a block without one.
@@ -71,6 +101,18 @@ fn collision_boxes_into(blocks: &impl BlockGetter, area: AABB, out: &mut Vec<AAB
                 }
                 let boxes = shape(state);
                 if boxes.is_empty() {
+                    if is_moving(state) {
+                        let before = out.len();
+                        blocks.moving_boxes(x, y, z, out);
+                        let mut index = before;
+                        while index < out.len() {
+                            if out[index].intersects(area) {
+                                index += 1;
+                            } else {
+                                out.remove(index);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
@@ -99,6 +141,13 @@ pub fn no_collision(blocks: &impl BlockGetter, area: AABB) -> bool {
                 }
                 let boxes = shape(state);
                 if boxes.is_empty() {
+                    if is_moving(state) {
+                        let mut moving = Vec::new();
+                        blocks.moving_boxes(x, y, z, &mut moving);
+                        if moving.iter().any(|b| b.intersects(area)) {
+                            return false;
+                        }
+                    }
                     continue;
                 }
                 let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
@@ -150,7 +199,7 @@ fn speed_factor(blocks: &impl BlockGetter, at: (i32, i32, i32)) -> f64 {
 ///
 /// Both heights come from one pass over the area: each block state is read and classified once
 /// instead of repeating the scan for water and lava separately.
-pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
+pub fn fluid_heights(blocks: &impl BlockGetter, bounds: AABB) -> (f64, f64) {
     enum Fluid {
         Water(u8),
         Lava(u8),
@@ -169,8 +218,11 @@ pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
     };
     let mut water_height: f64 = 0.0;
     let mut lava_height: f64 = 0.0;
+    // `Entity.getFluidInteractionBox`: touching a side is not being inside.
+    let area = bounds.deflate_all(0.001);
     let (x0, y0, z0) = block_pos(area.min);
-    let (x1, y1, z1) = block_pos(area.max);
+    let hi = |v: f64| v.ceil() as i32 - 1;
+    let (x1, y1, z1) = (hi(area.max.x), hi(area.max.y), hi(area.max.z));
     for x in x0..=x1 {
         for z in z0..=z1 {
             let mut water_top: Option<(i32, u8, bool)> = None;
@@ -208,15 +260,25 @@ pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
                 }
             }
             if let Some((y, amount, full)) = water_top {
-                let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
+                let top = f64::from(y)
+                    + if full {
+                        1.0
+                    } else {
+                        f64::from(f32::from(amount) / 9.0)
+                    };
                 if top >= area.min.y {
-                    water_height = water_height.max(top - area.min.y);
+                    water_height = water_height.max(top - bounds.min.y);
                 }
             }
             if let Some((y, amount, full)) = lava_top {
-                let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
+                let top = f64::from(y)
+                    + if full {
+                        1.0
+                    } else {
+                        f64::from(f32::from(amount) / 9.0)
+                    };
                 if top >= area.min.y {
-                    lava_height = lava_height.max(top - area.min.y);
+                    lava_height = lava_height.max(top - bounds.min.y);
                 }
             }
         }
@@ -230,75 +292,180 @@ pub fn fluid_height(blocks: &impl BlockGetter, area: AABB, lava: bool) -> f64 {
     if lava { lava_height } else { water }
 }
 
-/// Horizontal flow direction pushed onto an entity intersecting flowing water (or lava),
-/// matching vanilla `FlowingFluid.getFlow` averaged across overlapping fluid cells.
-pub fn fluid_push(blocks: &impl BlockGetter, area: AABB, lava: bool) -> Vec3 {
-    let fluid_level = |x: i32, y: i32, z: i32| -> Option<f64> {
-        let state = blocks.block_state(x, y, z)?;
-        if state == 0 {
-            return None;
-        }
-        let (kind, amount, _) = state_props(Some(state))?.fluid?;
-        let matches = match kind {
-            FluidKind::Water | FluidKind::FlowingWater => !lava,
-            FluidKind::Lava | FluidKind::FlowingLava => lava,
-            FluidKind::Other(_) => false,
-        };
-        if !matches {
-            return None;
-        }
-        let above_same = blocks
-            .block_state(x, y + 1, z)
-            .and_then(|s| state_props(Some(s)))
-            .and_then(|p| p.fluid)
-            .is_some_and(|(k, _, _)| match k {
-                FluidKind::Water | FluidKind::FlowingWater => !lava,
-                FluidKind::Lava | FluidKind::FlowingLava => lava,
-                FluidKind::Other(_) => false,
-            });
-        Some(if above_same {
-            1.0
-        } else {
-            f64::from(amount) / 9.0
-        })
+/// `Fluid.getOwnHeight` of the matching fluid at a block, 0 without any and `None` for the other
+/// fluid, with whether it is falling.
+fn own_height(state: Option<u16>, lava: bool) -> Option<(f32, bool)> {
+    if state == Some(0) {
+        return Some((0.0, false));
+    }
+    let Some((kind, amount, falling)) = state_props(state).and_then(|p| p.fluid) else {
+        return Some((0.0, false));
     };
-    let mut sum_x = 0.0;
-    let mut sum_z = 0.0;
+    let matches = match kind {
+        FluidKind::Water | FluidKind::FlowingWater => !lava,
+        FluidKind::Lava | FluidKind::FlowingLava => lava,
+        FluidKind::Other(_) => false,
+    };
+    matches.then(|| (f32::from(amount) / 9.0, falling))
+}
+
+/// Whether the horizontal face of a block towards (`dx`, `dz`) is closed, so water falling along
+/// it pulls down (`FlowingFluid.isSolidFace`).
+fn closed_face(state: Option<u16>, dx: i32, dz: i32) -> bool {
+    let Some(props) = state_props(state) else {
+        return false;
+    };
+    let name = state
+        .and_then(ferrite_data::blocks::state)
+        .map_or("", |(name, _)| name);
+    if matches!(name, "minecraft:ice" | "minecraft:frosted_ice") {
+        return false;
+    }
+    if props.full_collision {
+        return true;
+    }
+    let boxes = shape(state);
+    let touches = |b: &[f64; 6]| match (dx, dz) {
+        (1, _) => b[3] >= 1.0,
+        (-1, _) => b[0] <= 0.0,
+        (_, 1) => b[5] >= 1.0,
+        _ => b[2] <= 0.0,
+    };
+    let (low, high) = if dx == 0 { (0, 3) } else { (2, 5) };
+    boxes.iter().any(touches)
+        && (0..256).all(|cell| {
+            let u = (f64::from(cell % 16) + 0.5) / 16.0;
+            let v = (f64::from(cell / 16) + 0.5) / 16.0;
+            boxes
+                .iter()
+                .any(|b| touches(b) && b[low] <= u && u <= b[high] && b[1] <= v && v <= b[4])
+        })
+}
+
+/// `FlowingFluid.getFlow` of the fluid with height `own` at a block.
+fn flow(blocks: &impl BlockGetter, at: (i32, i32, i32), own: (f32, bool), lava: bool) -> Vec3 {
+    const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+    let (x, y, z) = at;
+    let (own, falling) = own;
+    let (mut flow_x, mut flow_z) = (0.0_f64, 0.0_f64);
+    for (dx, dz) in SIDES {
+        let state = blocks.block_state(x + dx, y, z + dz);
+        let Some((height, _)) = own_height(state, lava) else {
+            continue;
+        };
+        let mut drop = 0.0_f32;
+        if height == 0.0 {
+            let closed = state != Some(0)
+                && (state_props(state).is_none_or(|p| p.blocks_motion)
+                    || state
+                        .and_then(ferrite_data::blocks::state)
+                        .is_some_and(|(name, _)| name.ends_with("_sign")));
+            if !closed
+                && let Some((below, _)) =
+                    own_height(blocks.block_state(x + dx, y - 1, z + dz), lava)
+                && below > 0.0
+            {
+                drop = own - (below - 0.888_888_9_f32);
+            }
+        } else {
+            drop = own - height;
+        }
+        if drop != 0.0 {
+            flow_x += f64::from(dx as f32 * drop);
+            flow_z += f64::from(dz as f32 * drop);
+        }
+    }
+    let mut flow = Vec3::new(flow_x, 0.0, flow_z);
+    if falling {
+        let same = |state| own_height(state, lava).is_some_and(|(height, _)| height > 0.0);
+        let closed = |y: i32, dx: i32, dz: i32| {
+            let state = blocks.block_state(x + dx, y, z + dz);
+            !same(state) && closed_face(state, dx, dz)
+        };
+        if SIDES
+            .iter()
+            .any(|&(dx, dz)| closed(y, dx, dz) || closed(y + 1, dx, dz))
+        {
+            flow = flow.normalize();
+            flow.y -= 6.0;
+        }
+    }
+    flow.normalize()
+}
+
+/// The mean current of the fluid an entity stands in (`EntityFluidInteraction`): every cell of
+/// the fluid counts, weaker while the entity is less than 0.4 deep.
+fn mean_current(blocks: &impl BlockGetter, bounds: AABB, lava: bool) -> Vec3 {
+    let area = bounds.deflate_all(0.001);
+    let mut depth = 0.0_f64;
+    let mut sum = Vec3::ZERO;
+    let mut cells = 0;
     let (x0, y0, z0) = block_pos(area.min);
-    let (x1, y1, z1) = block_pos(area.max);
+    let hi = |v: f64| v.ceil() as i32 - 1;
+    let (x1, y1, z1) = (hi(area.max.x), hi(area.max.y), hi(area.max.z));
     for x in x0..=x1 {
-        for z in z0..=z1 {
-            for y in y0..=y1 {
-                let Some(my_h) = fluid_level(x, y, z) else {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let Some(own) = own_height(blocks.block_state(x, y, z), lava) else {
                     continue;
                 };
-                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let (nx, nz) = (x + dx, z + dz);
-                    if let Some(nb_h) = fluid_level(nx, y, nz) {
-                        let diff = my_h - nb_h;
-                        if diff != 0.0 {
-                            sum_x += f64::from(dx) * diff;
-                            sum_z += f64::from(dz) * diff;
-                        }
-                    } else if blocks
-                        .block_state(nx, y, nz)
-                        .is_none_or(|s| !ferrite_data::block_props::get(s).blocks_motion)
-                        && let Some(below_h) = fluid_level(nx, y - 1, nz)
-                    {
-                        let diff = my_h - (below_h - 1.0);
-                        sum_x += f64::from(dx) * diff;
-                        sum_z += f64::from(dz) * diff;
-                    }
+                if own.0 == 0.0 {
+                    continue;
                 }
+                let above = own_height(blocks.block_state(x, y + 1, z), lava);
+                let height = if above.is_some_and(|(height, _)| height > 0.0) {
+                    1.0
+                } else {
+                    f64::from(own.0)
+                };
+                let top = f64::from(y) + height;
+                if top < area.min.y {
+                    continue;
+                }
+                depth = depth.max(top - bounds.min.y);
+                let mut current = flow(blocks, (x, y, z), own, lava);
+                if depth < 0.4 {
+                    current = current * depth;
+                }
+                sum += current;
+                cells += 1;
             }
         }
     }
-    let len = sum_x.hypot(sum_z);
-    if len > 1e-6 {
-        Vec3::new(sum_x / len, 0.0, sum_z / len)
-    } else {
-        Vec3::ZERO
+    if cells == 0 || sum.length_sqr() < f64::from(1.0E-5_f32) {
+        return Vec3::ZERO;
     }
+    sum * (1.0 / f64::from(cells))
+}
+
+/// The speed of an entity after the current of the water, or without any the lava, it stands in
+/// (`Entity.updateFluidInteraction`).
+pub fn drift(blocks: &impl BlockGetter, bounds: AABB, vel: Vec3) -> Vec3 {
+    let (water, lava) = fluid_heights(blocks, bounds);
+    drift_at(blocks, bounds, vel, water, lava)
+}
+
+/// [`drift`] with the depths already known.
+pub fn drift_at(blocks: &impl BlockGetter, bounds: AABB, vel: Vec3, water: f64, lava: f64) -> Vec3 {
+    const LEAST: f64 = 0.004_500_000_000_000_000_5;
+    let strength = if water > 0.0 {
+        0.014
+    } else if lava <= 0.0 {
+        return vel;
+    } else if blocks.fast_lava() {
+        0.007
+    } else {
+        0.002_333_333_333_333_333_5
+    };
+    let current = mean_current(blocks, bounds, water <= 0.0);
+    if current == Vec3::ZERO {
+        return vel;
+    }
+    let mut push = current * strength;
+    if vel.x.abs() < 0.003 && vel.z.abs() < 0.003 && push.length() < LEAST {
+        push = push.normalize() * LEAST;
+    }
+    vel + push
 }
 
 /// How much of its fall speed an entity keeps when it lands at `pos`
@@ -588,7 +755,7 @@ pub(crate) mod tests {
         both.blocks.insert((0, 65, 0), water);
         let (water_depth, lava_depth) = fluid_heights(&both, mixed);
         assert!((water_depth - 2.0).abs() < 1e-12, "{water_depth}");
-        assert!((lava_depth - 8.0 / 9.0).abs() < 1e-12, "{lava_depth}");
+        assert!((lava_depth - 8.0 / 9.0).abs() < 1e-7, "{lava_depth}");
         assert!((friction(&world, (0, 63, 0)) - 0.6).abs() < 1e-6);
     }
 

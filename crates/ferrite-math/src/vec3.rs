@@ -34,13 +34,13 @@ impl Vec3 {
     }
 
     /// Returns the unit vector, or [`Vec3::ZERO`] for vectors shorter than
-    /// `1e-4`, like vanilla's `Vec3.normalize`.
+    /// `1e-5`, like vanilla's `Vec3.normalize`.
     pub fn normalize(self) -> Self {
         let length = self.length();
-        if length < 1.0e-4 {
+        if length < f64::from(1.0e-5_f32) {
             Self::ZERO
         } else {
-            self * (1.0 / length)
+            Self::new(self.x / length, self.y / length, self.z / length)
         }
     }
 
@@ -146,7 +146,8 @@ mod tests {
 
         let unit = vector.normalize();
         assert!((unit.length() - 1.0).abs() < 1e-12);
-        assert_eq!(Vec3::new(1e-5, 0.0, 0.0).normalize(), Vec3::ZERO);
+        assert_eq!(Vec3::new(9e-6, 0.0, 0.0).normalize(), Vec3::ZERO);
+        assert_eq!(Vec3::new(2e-5, 0.0, 0.0).normalize().x, 1.0);
     }
 
     #[test]

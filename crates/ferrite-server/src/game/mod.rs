@@ -2511,8 +2511,7 @@ fn create_world_scheduler(
         region
             .timings
             .get_or_insert_with(|| Arc::clone(region_profiler.timings()));
-        region.tick(&ctx);
-        if tick_control.simulating() {
+        region.tick_with(&ctx, |region| {
             let rules = ctx.rules.lock().unwrap_or_else(|error| error.into_inner());
             let water_conversion = rules.get_bool("water_source_conversion").unwrap_or(true);
             let lava_conversion = rules.get_bool("lava_source_conversion").unwrap_or(false);
@@ -2554,7 +2553,7 @@ fn create_world_scheduler(
                     max_snow_height,
                 },
             );
-        }
+        });
         let elapsed = now.elapsed();
         tick_control.record_mspt(elapsed.as_secs_f64() * 1000.0);
         region_profiler.record_region(slot, elapsed);
@@ -3409,7 +3408,7 @@ async fn run(
                     for (dx,dy,dz) in [(0,0,0),(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)] {
                       let (Some(x),Some(y),Some(z))=(x.checked_add(dx),y.checked_add(dy),z.checked_add(dz)) else {continue;};
                       let chunk=ChunkPos(x.div_euclid(16),z.div_euclid(16));
-                      if worlds.owner(dimension,chunk).is_some(){worlds.schedule_at_chunk(dimension,chunk,move |r|r.schedule_fluid((x,y,z)));}
+                      if worlds.owner(dimension,chunk).is_some(){worlds.schedule_at_chunk(dimension,chunk,move |r|r.wake_fluid_at((x,y,z)));}
                     }
                   },
                   Signal::NeighborUpdate{dimension,origin,target}=>{
@@ -3702,7 +3701,7 @@ async fn run(
                          let chunk = ferrite_region::ChunkPos((op.pos[0].floor() as i32).div_euclid(16), (op.pos[2].floor() as i32).div_euclid(16));
                          worlds.schedule_immediate_at_world_chunk(world, chunk, move |r| {
                              if let Some(p) = r.players.get_mut(&uuid) && !p.awaiting_batch && !p.queue.is_empty() {
-                                 p.chunks_tick(&mut r.generator, r.moving_pistons.active());
+                                 p.chunks_tick(&mut r.generator);
                              }
                          });
                      }
@@ -4035,7 +4034,7 @@ async fn run(
                    if let Some(vitals)=saved.as_ref().and_then(|s|s.vitals.clone()){player.apply_vitals(&vitals);}
                    player.look.loading = region::look::LOADING_TICKS;
                    let look_shared = Arc::clone(&player.look.shared);
-                   worlds.add_chunk_world(start_world,player.chunk);worlds.schedule_immediate_at_world_chunk(start_world,player.chunk,move |r|{r.hold_chunk(player.chunk);player.chunks_tick(&mut r.generator, r.moving_pistons.active());r.players.insert(uuid,player);});
+                   worlds.add_chunk_world(start_world,player.chunk);worlds.schedule_immediate_at_world_chunk(start_world,player.chunk,move |r|{r.hold_chunk(player.chunk);player.chunks_tick(&mut r.generator);r.players.insert(uuid,player);});
                    names.insert(uuid, name.clone());
                    if let Some(plugins) = &settings.plugins {
                        let snapshot = crate::game::plugin_types::PlayerSnapshot {
@@ -6930,12 +6929,11 @@ impl CommandRuntime<'_> {
                                             let at = ferrite_protocol::types::BlockPos::unpack(
                                                 change.location,
                                             );
-                                            let _ = signals.send(Signal::FluidChange {
+                                            region.wake_fluids(
+                                                &signals,
                                                 dimension,
-                                                x: at.x,
-                                                y: at.y,
-                                                z: at.z,
-                                            });
+                                                [at.x, at.y, at.z],
+                                            );
                                         }
                                         if !strict {
                                             region.queue_command_updates(&outcome.changes);

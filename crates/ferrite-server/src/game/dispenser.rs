@@ -1332,8 +1332,57 @@ impl Dispensers {
         self.known.is_empty()
     }
 
-    /// `DispenserBlock.neighborChanged` and `CrafterBlock.neighborChanged` for every watched
-    /// block, then the dispenses that are due. A dispenser and a dropper also answer to the space
+    /// `DispenserBlock.neighborChanged` and `CrafterBlock.neighborChanged` for every watched block:
+    /// what the signals do to them, without a tick going by. Returns the states to write.
+    pub fn notice(
+        &mut self,
+        source: &AnvilChunkSource,
+        redstone: &Redstone,
+        world: &impl RedstoneWorld,
+    ) -> Vec<([i32; 3], u16)> {
+        let mut positions: Vec<[i32; 3]> = self.known.keys().copied().collect();
+        positions.sort_unstable();
+        positions
+            .into_iter()
+            .filter_map(|pos| {
+                let state = state_at(source, pos)?;
+                let kind = kind(blocks::state(state)?.0)?;
+                let next = self.signal(source, redstone, world, pos, kind, state);
+                (next != state).then_some((pos, next))
+            })
+            .collect()
+    }
+
+    fn signal(
+        &mut self,
+        source: &AnvilChunkSource,
+        redstone: &Redstone,
+        world: &impl RedstoneWorld,
+        pos: [i32; 3],
+        kind: Kind,
+        state: u16,
+    ) -> u16 {
+        let powered = redstone.power_at(world, pos) > 0
+            || (kind != Kind::Crafter
+                && redstone.power_at(world, [pos[0], pos[1] + 1, pos[2]]) > 0);
+        let triggered = property_at(source, pos, "triggered") == Some("true");
+        let waiting = self.known.get_mut(&pos);
+        if !powered {
+            if let Some(waiting) = waiting {
+                *waiting = false;
+            }
+            if triggered {
+                return with(with(state, "triggered", false), "crafting", false);
+            }
+        } else if !triggered && !waiting.is_some_and(|waiting| *waiting) {
+            self.due.entry(pos).or_insert(DELAY);
+            return with(state, "triggered", true);
+        }
+        state
+    }
+
+    /// The signals of this tick ([`Self::notice`]) for every watched
+    /// block, after the dispenses that are due. A dispenser and a dropper also answer to the space
     /// above them. The scheduled dispense waits while its chunk is not block ticking.
     #[allow(clippy::too_many_arguments)]
     pub fn tick_in(
@@ -1388,22 +1437,7 @@ impl Dispensers {
                     fired.actions.push((pos, action));
                 }
             }
-            let powered = redstone.power_at(world, pos) > 0
-                || (kind != Kind::Crafter
-                    && redstone.power_at(world, [pos[0], pos[1] + 1, pos[2]]) > 0);
-            let triggered = property_at(source, pos, "triggered") == Some("true");
-            let waiting = self.known.get_mut(&pos);
-            if !powered {
-                if let Some(waiting) = waiting {
-                    *waiting = false;
-                }
-                if triggered {
-                    next = with(with(next, "triggered", false), "crafting", false);
-                }
-            } else if !triggered && !waiting.is_some_and(|waiting| *waiting) {
-                self.due.entry(pos).or_insert(DELAY);
-                next = with(next, "triggered", true);
-            }
+            let next = self.signal(source, redstone, world, pos, kind, next);
             if next != state {
                 fired.states.push((pos, next));
             }

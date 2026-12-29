@@ -99,7 +99,7 @@ pub(super) fn tagged(tag: &str, name: &str) -> bool {
 
 /// Rebuilds a state with one property replaced, keeping every other property (including
 /// `waterlogged` and the other connection sides).
-fn with_property(state: u16, key: &str, value: &'static str) -> Option<u16> {
+pub(super) fn with_property(state: u16, key: &str, value: &'static str) -> Option<u16> {
     let (base_name, props) = ferrite_data::blocks::state(state)?;
     let mut properties = props.to_vec();
     let mut found = false;
@@ -854,6 +854,17 @@ pub(super) fn scaffolding_distance(pos: [i32; 3], world: &impl BlockWorld) -> u8
         }
     }
     distance
+}
+
+/// `Block.updateFromNeighbourShapes`: what a block becomes where it is put, air when it breaks.
+pub(super) fn settled_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> u16 {
+    let mut state = state;
+    for toward in SHAPE_ORDER {
+        if let Some(beside) = neighbor(world, pos, toward) {
+            state = live_shape(state, toward, beside, pos, world);
+        }
+    }
+    state
 }
 
 /// `BlockState.updateShape` in a running world: [`generated_shape`] plus the blocks that only
@@ -2135,12 +2146,7 @@ impl Updates {
             else {
                 continue;
             };
-            let mut state = before;
-            for toward in SHAPE_ORDER {
-                if let Some(beside) = neighbor(world, pos, toward) {
-                    state = live_shape(state, toward, beside, pos, world);
-                }
-            }
+            let state = settled_shape(before, pos, world);
             // One that would break stays as it was set.
             if state != air && state != before {
                 world.set_block(pos[0], pos[1], pos[2], state);

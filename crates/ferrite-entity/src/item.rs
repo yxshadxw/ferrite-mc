@@ -24,7 +24,7 @@ pub const INFINITE_LIFETIME: i32 = -32768;
 /// Pickup delay of dropped and popped items (`setDefaultPickUpDelay`).
 pub const DEFAULT_PICKUP_DELAY: i32 = 10;
 const GRAVITY: f64 = 0.04;
-const AIR_DRAG: f64 = 0.98;
+const AIR_DRAG: f64 = 0.98_f32 as f64;
 const WIDTH: f64 = 0.25;
 const HEIGHT: f64 = 0.25;
 
@@ -439,21 +439,16 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
         store.flags_mut(key).unwrap().set(Flags::REMOVED, true);
         return;
     }
-    let in_water = water_depth > 0.1;
-    if in_water {
-        let push = physics::fluid_push(blocks, bbox, false);
-        vel = Vec3::new(
-            vel.x * 0.99 + push.x * 0.014,
-            vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.99 + push.z * 0.014,
-        );
-    } else if in_lava {
-        let push = physics::fluid_push(blocks, bbox, true);
-        vel = Vec3::new(
-            vel.x * 0.95 + push.x * 0.002_333_333_333_333_333_5,
-            vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.95 + push.z * 0.002_333_333_333_333_333_5,
-        );
+    let deep = f64::from(0.1_f32);
+    let in_water = water_depth > deep;
+    let in_lava = lava_depth > deep;
+    vel = physics::drift_at(blocks, bbox, vel, water_depth, lava_depth);
+    if in_water || in_lava {
+        // `setUnderwaterMovement` and `setUnderLavaMovement`.
+        let drag = f64::from(if in_water { 0.99_f32 } else { 0.95_f32 });
+        let slow = vel.y < f64::from(0.06_f32);
+        let lift = if slow { f64::from(5.0E-4_f32) } else { 0.0 };
+        vel = Vec3::new(vel.x * drag, vel.y + lift, vel.z * drag);
     } else if !no_gravity {
         vel.y -= GRAVITY;
     }
@@ -467,8 +462,6 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     let on_ground = store.flags(key).unwrap().has(Flags::ON_GROUND);
     let vel = store.vel(key).unwrap();
     let resting = on_ground
-        && !in_water
-        && !in_lava
         && vel.horizontal_distance_sqr() <= f64::from(1.0E-5_f32)
         && (tick_count as i64 + i64::from(id)) % 4 != 0;
     if !resting {
@@ -509,7 +502,8 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
             item.age = 0;
         }
     }
-    let vel = store.vel(key).unwrap();
+    let vel = physics::drift(blocks, store.bbox(key).unwrap(), store.vel(key).unwrap());
+    store.set_vel(key, vel);
     let flags = store.flags_mut(key).unwrap();
     if (vel - old_vel).length_sqr() > 0.01 {
         flags.set(Flags::NEEDS_SYNC, true);
@@ -701,9 +695,9 @@ mod tests {
             &mut rng,
         ));
         tick_items(&mut store, &world, &mut rng);
-        // v = (0 - 0.04) * 0.98 after moving by -0.04.
+        // v = (0 - 0.04) * 0.98f after moving by -0.04.
         assert!((store.pos(key).unwrap().y - 99.96).abs() < 1e-12);
-        assert!((store.vel(key).unwrap().y + 0.0392).abs() < 1e-12);
+        assert!((store.vel(key).unwrap().y + 0.0392).abs() < 1e-7);
     }
 
     #[test]

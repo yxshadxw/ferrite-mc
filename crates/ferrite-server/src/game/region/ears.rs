@@ -657,15 +657,6 @@ impl Region {
         self.play_sound_near_with_source(block_sound_center(pos), sound, 1.0, pitch, BLOCKS);
     }
 
-    /// Lets gates and wires follow a change made after their part of the tick.
-    fn settle_redstone(&mut self, ctx: &TickContext, source: &AnvilChunkSource, changed: &[Pos]) {
-        let mut world = RegionFluidWorld::new(source, &self.held_chunks, &ctx.tracking)
-            .with_signals(&ctx.signals)
-            .with_ticking(&self.ticking)
-            .with_plugins(self.natural.as_ref());
-        self.redstone.settle(&mut world, changed);
-    }
-
     /// `Block.tick` of the sculk blocks: what follows after the ticks they waited.
     pub(super) fn sculk_tick(
         &mut self,

@@ -111,6 +111,8 @@ pub struct EntityData {
     pub effects: ActiveEffects,
     /// Block state carried by a falling block (vanilla `FallingBlockEntity.blockState`).
     pub block_state: Option<u16>,
+    /// How that falling block falls and what becomes of it.
+    pub falling: Option<Box<crate::falling::Falling>>,
     /// Remaining fuse ticks of a primed TNT entity (vanilla `PrimedTnt.fuse`).
     pub fuse: Option<i32>,
     /// Creator/owner UUID for traceable non-mob entities (`PrimedTnt.owner`, `AreaEffectCloud.owner`).
@@ -209,6 +211,7 @@ impl EntityData {
             spawn_data: 0,
             effects: ActiveEffects::default(),
             block_state: None,
+            falling: None,
             fuse: None,
             origin_owner: None,
             firework: None,
@@ -255,6 +258,7 @@ impl EntityData {
             spawn_data: self.spawn_data,
             effects: self.effects.clone(),
             block_state: self.block_state,
+            falling: self.falling.clone(),
             fuse: self.fuse,
             origin_owner: self.origin_owner,
             firework: self.firework.clone(),

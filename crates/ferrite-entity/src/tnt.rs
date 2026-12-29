@@ -8,7 +8,7 @@ use ferrite_math::Vec3;
 use std::sync::OnceLock;
 
 const GRAVITY: f64 = 0.04;
-const AIR_DRAG: f64 = 0.98;
+const AIR_DRAG: f64 = 0.98_f32 as f64;
 /// Vanilla `PrimedTnt` dimensions.
 pub const WIDTH: f64 = 0.98;
 pub const HEIGHT: f64 = 0.98;
@@ -123,6 +123,9 @@ fn tick_primed_tnt(
         ferrite_protocol::packets::play::MetaValue::Int(fuse),
     );
     if fuse > 0 {
+        if let Some(bounds) = store.bbox(key) {
+            store.set_vel(key, physics::drift(blocks, bounds, vel));
+        }
         return None;
     }
     let pos = store.pos(key).unwrap_or_default();

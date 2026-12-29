@@ -73,6 +73,8 @@ fn block(w: &impl FluidWorld, p: Position) -> u32 {
 /// cleanly into `queue`.
 pub struct FluidTicks {
     now: u64,
+    /// Every tick before this one has run.
+    ran: u64,
     seq: u64,
     wheel: [Vec<(u64, u64, Position)>; 64],
     wheel_mask: u64,
@@ -93,6 +95,7 @@ impl Default for FluidTicks {
     fn default() -> Self {
         Self {
             now: 0,
+            ran: 0,
             seq: 0,
             wheel: std::array::from_fn(|_| Vec::new()),
             wheel_mask: 0,
@@ -200,6 +203,26 @@ impl FluidTicks {
     pub fn advance(&mut self, world: &mut impl FluidWorld) {
         self.run_until(world, self.now.saturating_add(1));
     }
+    /// Begins a game tick whose fluids [`Self::run_due`] runs later: what is scheduled from here
+    /// on counts from this tick.
+    pub fn begin_tick(&mut self) {
+        self.now = self.now.saturating_add(1);
+    }
+    /// Whether nothing is due by now. `parked_handled` is as in [`Self::advance_if_idle`].
+    pub fn idle(&mut self, parked_handled: bool) -> bool {
+        let idle = (self.parked.is_empty() || parked_handled)
+            && self.now.saturating_sub(self.ran) < 64
+            && (self.ran..=self.now).all(|tick| self.wheel_mask & (1u64 << (tick & 63)) == 0)
+            && !(self.queue.peek()).is_some_and(|&Reverse((due, _, _))| due <= self.now);
+        if idle {
+            self.ran = self.now;
+        }
+        idle
+    }
+    /// Runs what is due by now, after [`Self::begin_tick`].
+    pub fn run_due(&mut self, world: &mut impl FluidWorld) {
+        self.run_until(world, self.now);
+    }
     /// Advances `now` by one tick without touching `world` if no ticks are due in
     /// `now..=now+1`. `parked_handled` is true when the caller has already re-queued any
     /// parked ticks that became tickable, so remaining parked entries add no work this tick.
@@ -222,13 +245,14 @@ impl FluidTicks {
             return false;
         }
         self.now = t1;
+        self.ran = t1;
         true
     }
     /// Processes due work in due-time then insertion order; later work remains queued.
     pub fn run_until(&mut self, world: &mut impl FluidWorld, tick: u64) {
         assert!(tick >= self.now, "cannot rewind fluid ticks");
         // Drain timing wheel slots & overflow heap in exact due-tick then insertion order.
-        let mut cursor = self.now;
+        let mut cursor = self.ran.min(self.now);
         while cursor <= tick {
             // Fast-skip empty ticks when wheel is empty and heap head is further ahead.
             if self.wheel_mask == 0 {
@@ -285,11 +309,24 @@ impl FluidTicks {
             };
         }
         self.now = tick;
+        self.ran = tick;
     }
     /// Notify the scheduler after a block placement, removal or neighbor change.
     pub fn on_block_change(&mut self, world: &mut impl FluidWorld, pos: Position) {
         let kind = fluid_state(block(world, pos)).kind;
         self.changed(world, pos, kind);
+    }
+    /// `LiquidBlock.neighborChanged`: a fluid beside a change ticks after its delay, and lava that
+    /// touches water hardens at once.
+    pub fn wake(&mut self, world: &mut impl FluidWorld, pos: Position) {
+        let fluid = fluid_state(block(world, pos));
+        if fluid.kind == FluidKind::Empty || !world.owns(pos.0, pos.2) {
+            return;
+        }
+        if fluid.kind == FluidKind::Lava && self.lava_reaction(world, pos, fluid) {
+            return;
+        }
+        self.schedule(pos, u64::from(tick_delay(fluid.kind, world.ultrawarm())));
     }
     fn changed(&mut self, world: &mut impl FluidWorld, pos: Position, kind: FluidKind) {
         // Waterlogged blocks also schedule fluid ticks (SimpleWaterloggedBlock.placeLiquid).

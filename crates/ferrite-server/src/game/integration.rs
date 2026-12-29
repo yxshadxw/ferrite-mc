@@ -4707,9 +4707,29 @@ async fn redstone_lever_extends_piston_and_moves_stone() {
     drop(temp);
 }
 
+/// Where the server has the entities that `target` selects, once they are where `there` wants
+/// them; where they were last when they never get there.
+async fn wait_for_pos(world: &World, target: &str, there: impl Fn([f64; 3]) -> bool) -> [f64; 3] {
+    let mut last = [f64::NAN; 3];
+    for _ in 0..600 {
+        let command = format!("data get entity {target} Pos");
+        if let Ok((_, answer)) = world.console_command_output(command).await
+            && let Some((_, list)) = answer.split_once(": [")
+        {
+            let mut parts = (list.trim_end().trim_end_matches(']').split(','))
+                .map(|part| part.trim().trim_end_matches('d').parse().unwrap());
+            last = std::array::from_fn(|_| parts.next().unwrap());
+            if there(last) {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    last
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_extending_piston_carries_the_mob_in_the_way() {
-    use ferrite_protocol::packets::play::{AddEntity, TeleportEntity};
     let lever = block_state(
         "minecraft:lever",
         &[("face", "floor"), ("facing", "north"), ("powered", "false")],
@@ -4730,29 +4750,15 @@ async fn an_extending_piston_carries_the_mob_in_the_way() {
     bot.until(46).await;
     // A cow stands where the stone is about to be pushed.
     world
-        .console_command("/summon minecraft:cow 3.5 64 0.5 {NoAI:1b}".into())
+        .console_command("/summon minecraft:cow 3.5 64 0.5 {NoAI:1b,Tags:[here]}".into())
         .await
         .unwrap();
-    let cow = ferrite_entity::mob::MobKind::Cow.entity_type() as i32;
-    let id = loop {
-        let body = bot.until(AddEntity::ID).await;
-        let add = AddEntity::decode(&mut body.as_slice()).unwrap();
-        if add.entity_type.0 == cow {
-            break add.id.0;
-        }
-    };
+    let cow = "@e[tag=here,limit=1]";
+    assert_eq!(wait_for_pos(&world, cow, |_| true).await[0], 3.5);
     click_block(&mut bot, [0, 64, 0]).await;
-    tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let body = bot.until(TeleportEntity::ID).await;
-            let teleport = TeleportEntity::decode(&mut body.as_slice()).unwrap();
-            if teleport.id.0 == id && teleport.x > 4.0 {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("the piston should push the cow to x 4.5");
+    // Its side ends a hundredth of a block past the stone, whose front is at x 4.
+    let [x, ..] = wait_for_pos(&world, cow, |[x, ..]| x > 4.4).await;
+    assert!((x - 4.46).abs() < 1.0e-6, "the cow is at x {x}");
     drop(bot);
     world.shutdown().await.unwrap();
     server.abort();
@@ -4789,36 +4795,27 @@ async fn an_extending_piston_pushes_a_player_in_the_way() {
         flags: 0,
     })
     .await;
+    wait_for_pos(&world, "RedstoneBot", |[x, ..]| x == 3.5).await;
     let mut trigger = Bot::join(addr, "TriggerBot").await;
     trigger.until(46).await;
     click_block(&mut trigger, [0, 64, 0]).await;
-    let mut pushed_to = None;
-    let mut stone_arrived = false;
-    let mut block_updates = Vec::new();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while pushed_to.is_none() || !stone_arrived {
-            let (id, body) = bot.next_play().await;
-            if id == PositionSync::ID {
-                let sync = PositionSync::decode(&mut body.as_slice()).unwrap();
-                if sync.x > 4.0 {
-                    pushed_to = Some(sync.x);
-                }
-            } else if id == BlockUpdate::ID {
-                let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
-                let pos = BlockPos::unpack(update.location);
-                block_updates.push(((pos.x, pos.y, pos.z), update.block_state.0));
-                stone_arrived |= (pos.x, pos.y, pos.z) == (3, 64, 0)
-                    && update.block_state.0
-                        == i32::try_from(block_state("minecraft:stone", &[])).unwrap();
+    let [x, ..] = wait_for_pos(&world, "RedstoneBot", |[x, ..]| x > 4.3).await;
+    assert!((x - 4.31).abs() < 1.0e-6, "the player is at x {x}");
+    // The client pushes its own player: the server never tells it where it is.
+    let stone = i32::try_from(block_state("minecraft:stone", &[])).unwrap();
+    loop {
+        let (id, body) = bot.next_play().await;
+        if id == PositionSync::ID {
+            let sync = PositionSync::decode(&mut body.as_slice()).unwrap();
+            assert!(sync.x < 4.0, "the push was sent to the player");
+        } else if id == BlockUpdate::ID {
+            let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
+            let pos = BlockPos::unpack(update.location);
+            if (pos.x, pos.y, pos.z) == (3, 64, 0) && update.block_state.0 == stone {
+                break;
             }
         }
-    })
-    .await;
-    assert!(
-        result.is_ok(),
-        "the piston should move the stone and push the player; block updates: {block_updates:?}, pushed_to: {pushed_to:?}"
-    );
-    assert!((pushed_to.unwrap() - 4.5).abs() < 0.01);
+    }
     drop(trigger);
     drop(bot);
     world.shutdown().await.unwrap();
@@ -4857,8 +4854,7 @@ async fn sticky_piston_pulls_stone_after_power_is_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retracting_sticky_piston_carries_the_mob_standing_on_the_block() {
-    use ferrite_protocol::packets::play::{AddEntity, TeleportEntity};
+async fn a_retracting_sticky_piston_leaves_what_stands_on_the_block_behind() {
     let lever = block_state(
         "minecraft:lever",
         &[("face", "floor"), ("facing", "north"), ("powered", "false")],
@@ -4879,114 +4875,17 @@ async fn a_retracting_sticky_piston_carries_the_mob_standing_on_the_block() {
     bot.until(46).await;
     click_block(&mut bot, [0, 64, 0]).await;
     wait_for_lamp(&mut bot, [3, 64, 0], block_state("minecraft:stone", &[])).await;
-    // The cow stands on the pushed stone; pulling the stone back must take it along.
+    // Only honey carries what stands on it: the stone goes away under the minecart.
     world
-        .console_command("/summon minecraft:cow 3.5 65 0.5 {NoAI:1b}".into())
+        .console_command("/summon minecraft:minecart 3.5 65 0.5 {Tags:[here]}".into())
         .await
         .unwrap();
-    let cow = ferrite_entity::mob::MobKind::Cow.entity_type() as i32;
-    let id = loop {
-        let body = bot.until(AddEntity::ID).await;
-        let add = AddEntity::decode(&mut body.as_slice()).unwrap();
-        if add.entity_type.0 == cow {
-            break add.id.0;
-        }
-    };
+    let cart = "@e[tag=here,limit=1]";
+    assert_eq!(wait_for_pos(&world, cart, |_| true).await, [3.5, 65.0, 0.5]);
     click_block(&mut bot, [0, 64, 0]).await;
-    // Keep what the cow did, so a timeout on a runner says where it went instead of only "elapsed".
-    let mut seen: Vec<(f64, f64, f64)> = Vec::new();
-    let carried = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let body = bot.until(TeleportEntity::ID).await;
-            let teleport = TeleportEntity::decode(&mut body.as_slice()).unwrap();
-            if teleport.id.0 == id {
-                seen.push((teleport.x, teleport.y, teleport.z));
-                if teleport.x < 3.0 {
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-    assert!(
-        carried.is_ok(),
-        "the sticky piston should carry the cow to x 2.5; teleports seen for the cow: {seen:?}"
-    );
-    drop(bot);
-    world.shutdown().await.unwrap();
-    server.abort();
-    drop(temp);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retracting_sticky_piston_pulls_a_player_standing_on_the_block() {
-    use ferrite_protocol::packets::play::{BlockUpdate, PositionSync};
-    use ferrite_protocol::types::BlockPos;
-    let lever = block_state(
-        "minecraft:lever",
-        &[("face", "floor"), ("facing", "north"), ("powered", "false")],
-    );
-    let (world, temp, addr, server) = redstone_fixture(&[
-        ([0, 64, 0], lever),
-        (
-            [1, 64, 0],
-            block_state(
-                "minecraft:sticky_piston",
-                &[("facing", "east"), ("extended", "false")],
-            ),
-        ),
-        ([2, 64, 0], block_state("minecraft:stone", &[])),
-    ])
-    .await;
-    let mut bot = Bot::join(addr, "RedstoneBot").await;
-    bot.until(46).await;
-    let mut trigger = Bot::join(addr, "TriggerBot").await;
-    trigger.until(46).await;
-    click_block(&mut trigger, [0, 64, 0]).await;
-    let stone = i32::try_from(block_state("minecraft:stone", &[])).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let (id, body) = bot.next_play().await;
-            if id == BlockUpdate::ID {
-                let update = BlockUpdate::decode(&mut body.as_slice()).unwrap();
-                let pos = BlockPos::unpack(update.location);
-                if (pos.x, pos.y, pos.z) == (3, 64, 0) && update.block_state.0 == stone {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .expect("the piston should extend the stone to x 3");
-    // Stand on the extended stone; the retraction pulls that block and its rider back.
-    bot.send(&MovePosition {
-        x: 3.5,
-        y: 65.0,
-        z: 0.5,
-        flags: 0,
-    })
-    .await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    click_block(&mut trigger, [0, 64, 0]).await;
-    let mut seen = Vec::new();
-    let pulled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let (id, body) = bot.next_play().await;
-            if id == PositionSync::ID {
-                let sync = PositionSync::decode(&mut body.as_slice()).unwrap();
-                seen.push(sync.x);
-                if sync.x < 3.0 {
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-    assert!(
-        pulled.is_ok(),
-        "the sticky piston should pull the player to x 2.5; positions seen: {seen:?}"
-    );
-    drop(trigger);
+    wait_for_lamp(&mut bot, [2, 64, 0], block_state("minecraft:stone", &[])).await;
+    let at = wait_for_pos(&world, cart, |[_, y, _]| y == 64.0).await;
+    assert_eq!(at, [3.5, 64.0, 0.5]);
     drop(bot);
     world.shutdown().await.unwrap();
     server.abort();
@@ -5021,7 +4920,7 @@ async fn observer_pulses_when_piston_moves_a_block_in_front_of_it() {
     let mut bot = Bot::join(addr, "RedstoneBot").await;
     bot.until(46).await;
     click_block(&mut bot, [0, 64, 0]).await;
-    wait_for_lamp(&mut bot, [3, 64, 0], block_state("minecraft:stone", &[])).await;
+    // It sees the stone leave for its place, two ticks before it gets there.
     wait_for_lamp(
         &mut bot,
         [3, 64, 1],
@@ -5031,6 +4930,7 @@ async fn observer_pulses_when_piston_moves_a_block_in_front_of_it() {
         ),
     )
     .await;
+    wait_for_lamp(&mut bot, [3, 64, 0], block_state("minecraft:stone", &[])).await;
     drop(bot);
     world.shutdown().await.unwrap();
     server.abort();
