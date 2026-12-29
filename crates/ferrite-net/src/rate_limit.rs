@@ -138,9 +138,19 @@ pub struct FloodGuard {
 }
 impl FloodGuard {
     pub fn new(limits: &RateLimits, now: Instant) -> Self {
+        // The burst is for what piled up during a freeze. A connection that was just made has no
+        // such backlog, so it starts with a second's worth and new ones cannot each send a burst.
+        let start = |config: BucketConfig| {
+            let mut bucket = TokenBucket::new(config, now);
+            // Without a refill the burst is all a connection ever gets.
+            if bucket.per_second > 0.0 {
+                bucket.tokens = bucket.capacity.min(bucket.per_second.max(1.0));
+            }
+            bucket
+        };
         Self {
-            packets: limits.packets.map(|c| TokenBucket::new(c, now)),
-            bytes: limits.bytes.map(|c| TokenBucket::new(c, now)),
+            packets: limits.packets.map(start),
+            bytes: limits.bytes.map(start),
         }
     }
     /// Counts a packet of `len` bytes; `false` when it is one too many.
@@ -325,8 +335,8 @@ mod tests {
         let t0 = Instant::now();
         let mut guard = FloodGuard::new(&RateLimits::default(), t0);
         // A minute of play that arrives at once after a freeze.
-        assert!((0..60 * 45).all(|_| guard.admit(50, t0)));
-        let mut now = t0;
+        let mut now = t0 + Duration::from_secs(10);
+        assert!((0..60 * 45).all(|_| guard.admit(50, now)));
         for _ in 0..60 * 45 {
             now += Duration::from_millis(22);
             assert!(guard.admit(50, now));
@@ -334,10 +344,16 @@ mod tests {
         assert!(!(0..3501).all(|_| guard.admit(1, now)));
 
         let mut guard = FloodGuard::new(&RateLimits::default(), t0);
-        assert!(guard.admit(8 << 20, t0));
-        assert!(guard.admit(8 << 20, t0));
-        assert!(!guard.admit(1, t0));
-        assert!(guard.admit(1, t0 + Duration::from_secs(1)));
+        let later = t0 + Duration::from_secs(10);
+        assert!(guard.admit(8 << 20, later));
+        assert!(guard.admit(8 << 20, later));
+        assert!(!guard.admit(1, later));
+        assert!(guard.admit(1, later + Duration::from_secs(1)));
+
+        // Right after joining there is no backlog to allow for.
+        let mut guard = FloodGuard::new(&RateLimits::default(), t0);
+        assert!((0..500).all(|_| guard.admit(50, t0)));
+        assert!(!guard.admit(50, t0));
 
         let mut guard = FloodGuard::new(&RateLimits::disabled(), t0);
         assert!((0..10_000).all(|_| guard.admit(1 << 20, t0)));

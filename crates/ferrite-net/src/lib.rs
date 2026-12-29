@@ -1413,6 +1413,9 @@ async fn play(
     let mut kicked = false;
     let mut graceful_close = false;
     let mut resumed = None;
+    let places = Arc::new(tokio::sync::Semaphore::new(game::MAX_WAITING_INPUT));
+    // Read, but without a place in the queue yet. Nothing more is read meanwhile.
+    let mut waiting = None;
     let result = async {
         loop {
             tokio::select! {
@@ -1429,7 +1432,14 @@ async fn play(
                     }
                     return res;
                 }
-                frame = read_play_packet(&mut reader, &mut decoder) => {
+                place = places.clone().acquire_owned(), if waiting.is_some() => {
+                    if let Some(packet) = waiting.take() {
+                        let place = place?.into();
+                        game.send(GameMessage::Input { session, uuid, packet, place })
+                            .map_err(|_| anyhow::anyhow!("game loop stopped"))?;
+                    }
+                }
+                frame = read_play_packet(&mut reader, &mut decoder), if waiting.is_none() => {
                     let (len, keepalive, decoded) = frame?;
                     if !kicked && !flood.admit(len, std::time::Instant::now()) {
                         tracing::warn!(name = %player_name, "disconnecting a player for flooding");
@@ -1498,8 +1508,13 @@ async fn play(
                             ));
                             continue;
                         }
-                        game.send(GameMessage::Input { session, uuid, packet })
-                            .map_err(|_| anyhow::anyhow!("game loop stopped"))?;
+                        if let Ok(place) = places.clone().try_acquire_owned() {
+                            let place = place.into();
+                            game.send(GameMessage::Input { session, uuid, packet, place })
+                                .map_err(|_| anyhow::anyhow!("game loop stopped"))?;
+                        } else {
+                            waiting = Some(packet);
+                        }
                     }
                 }
             }
@@ -3278,8 +3293,20 @@ mod rate_limit_tests {
         encoder: FrameEncoder,
         decoder: FrameDecoder,
     }
+    type Stalled = (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<usize>,
+    );
     /// A server whose game loop only reports the chat and command packets it is handed.
     async fn start(limits: RateLimits) -> (Client, UnboundedReceiver<ServerboundPlay>) {
+        start_stalled(limits, None).await
+    }
+    /// The same, but once the player has joined the game loop does nothing until `stalled` is
+    /// told to report how many messages wait for it.
+    async fn start_stalled(
+        limits: RateLimits,
+        mut stalled: Option<Stalled>,
+    ) -> (Client, UnboundedReceiver<ServerboundPlay>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (game_tx, mut game_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3289,7 +3316,13 @@ mod rate_limit_tests {
             let mut _outbound = None;
             while let Some(message) = game_rx.recv().await {
                 match message {
-                    GameMessage::Joined { outbound, .. } => _outbound = Some(outbound),
+                    GameMessage::Joined { outbound, .. } => {
+                        _outbound = Some(outbound);
+                        if let Some((go_on, report)) = stalled.take() {
+                            let _ = go_on.await;
+                            let _ = report.send(game_rx.len());
+                        }
+                    }
                     GameMessage::Input { packet, .. } => {
                         let _ = seen_tx.send(packet);
                     }
@@ -3474,6 +3507,22 @@ mod rate_limit_tests {
             );
             assert!(drain(&mut seen).await.1 <= 20);
         }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_world_loop_stops_the_reading_and_loses_nothing() {
+        let (go_on, stalled) = tokio::sync::oneshot::channel();
+        let (report, waiting) = tokio::sync::oneshot::channel();
+        let (mut client, mut seen) =
+            start_stalled(RateLimits::disabled(), Some((stalled, report))).await;
+        for _ in 0..2000 {
+            command(&mut client).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        go_on.send(()).unwrap();
+        // Two more for messages that are no input, such as the join itself.
+        assert!(waiting.await.unwrap() <= game::MAX_WAITING_INPUT + 2);
+        assert_eq!(drain(&mut seen).await, (0, 2000));
     }
 
     #[tokio::test]

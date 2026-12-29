@@ -98,6 +98,7 @@ command-burst = 10
 command-per-second = 1.0
 action = "kick"
 # 종류를 가리지 않은 패킷 수와 그 크기(바이트)의 한도입니다. 넘으면 action과 관계없이 연결을 끊습니다.
+# 막 접속한 연결은 1초 분량만 갖고 시작해서 burst까지 차오릅니다.
 packet-burst = 3500
 packet-per-second = 500.0
 byte-burst = 16777216
