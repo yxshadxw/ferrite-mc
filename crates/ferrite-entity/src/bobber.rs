@@ -78,6 +78,13 @@ pub struct BobberState {
     pub luck: i32,
 }
 
+impl BobberState {
+    /// Whether a fish is on the hook right now.
+    pub fn bites(&self) -> bool {
+        self.nibble > 0 && self.phase == Phase::Bobbing
+    }
+}
+
 /// Entity type id of `minecraft:fishing_bobber`.
 pub fn bobber_type() -> u16 {
     static KIND: OnceLock<u16> = OnceLock::new();
@@ -516,7 +523,7 @@ pub fn reel(store: &mut EntityStore, key: EntityKey, owner_pos: Vec3) -> Option<
             }
             _ => Reel::Empty { damage: 0 },
         },
-        _ if state.nibble > 0 && state.phase == Phase::Bobbing => Reel::Caught {
+        _ if state.bites() => Reel::Caught {
             damage: DAMAGE_CATCH,
         },
         _ if store

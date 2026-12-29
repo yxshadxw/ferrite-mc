@@ -502,7 +502,13 @@ fn tick_item(store: &mut EntityStore, key: EntityKey, blocks: &impl BlockGetter,
     if item.age != INFINITE_LIFETIME && item.will_age {
         item.age += 1;
     }
-    let expired = item.age >= LIFETIME && !item.unlimited_lifetime;
+    let mut expired = item.age >= LIFETIME && !item.unlimited_lifetime;
+    if expired && !store.allows(crate::guard::Question::Expires { item: key }) {
+        expired = false;
+        if let Some(item) = store.data_mut(key).and_then(|data| data.item.as_mut()) {
+            item.age = 0;
+        }
+    }
     let vel = store.vel(key).unwrap();
     let flags = store.flags_mut(key).unwrap();
     if (vel - old_vel).length_sqr() > 0.01 {
@@ -595,6 +601,20 @@ pub fn pick_up_items(
         let mut full = full_stack(data);
         if full.is_empty() {
             continue;
+        }
+        if store.questioned() {
+            let mut rest = full.clone();
+            if !(picker.inventory.clone()).add(&mut rest, picker.infinite) {
+                continue;
+            }
+            let left = if rest.is_empty() { 0 } else { rest.count };
+            if !store.allows(crate::guard::Question::Picks {
+                item: key,
+                by: picker.uuid,
+                left,
+            }) {
+                continue;
+            }
         }
         if !picker.inventory.add(&mut full, picker.infinite) {
             continue;

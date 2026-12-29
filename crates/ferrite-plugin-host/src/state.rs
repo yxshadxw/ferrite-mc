@@ -189,6 +189,9 @@ pub struct BlockSetRequest {
     /// Optional compare-and-set guard against the current state.
     #[serde(default)]
     pub expected_state_id: Option<u32>,
+    /// Leave the neighbours alone, like Bukkit's `applyPhysics = false`.
+    #[serde(default)]
+    pub no_updates: bool,
 }
 
 /// Acceptance result of `world.block_set_async`.
@@ -358,21 +361,6 @@ pub struct EntityEquipmentSetAccepted {
     pub request_id: u64,
 }
 
-/// One simplified item slot sent by `player.open_inventory`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct OpenInventoryItem {
-    /// Namespaced Minecraft item id (e.g. `"minecraft:diamond"`).
-    pub material: String,
-    /// Stack count (`1..=99`).
-    #[serde(default = "default_item_amount")]
-    pub amount: u8,
-}
-
-fn default_item_amount() -> u8 {
-    1
-}
-
 /// Request of `entity.drop_chance_set_async`.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -393,6 +381,27 @@ pub struct EntityDropChanceSetRequest {
 pub trait HostStateProvider: Send + Sync {
     /// Point-in-time block read. Return `chunk_not_loaded`, never invented air.
     fn block_get(&self, request: &BlockGetRequest) -> Result<BlockSnapshot, StateError>;
+
+    /// The state id of a block, without the rest of [`Self::block_get`]. With `load` a chunk that is
+    /// not in memory is read or generated first, which only the plugin host's own thread may wait for.
+    fn block_state(&self, world: &str, [x, y, z]: [i32; 3], load: bool) -> Result<u32, StateError> {
+        let _ = load;
+        let world = world.to_owned();
+        self.block_get(&BlockGetRequest { world, x, y, z })
+            .map(|block| block.state_id)
+    }
+
+    /// The states of a whole chunk, from the bottom up, then by z and x.
+    fn chunk_states(&self, world: &str, at: [i32; 2], load: bool) -> Result<Vec<u32>, StateError> {
+        let _ = (world, at, load);
+        Err(StateError::unsupported("world.chunk_states"))
+    }
+
+    /// Any operation that has no method of its own here.
+    fn call(&self, op: &str, request: &Value) -> Result<Value, StateError> {
+        let _ = request;
+        Err(StateError::unsupported(op))
+    }
 
     /// Validate and enqueue a write. Acceptance is not application.
     fn block_set_async(&self, request: &BlockSetRequest) -> Result<BlockSetAccepted, StateError>;
@@ -749,24 +758,6 @@ pub trait HostStateProvider: Send + Sync {
         Err(StateError::unavailable())
     }
 
-    /// Opens a chest-style or shulker GUI menu for a player.
-    #[allow(clippy::too_many_arguments)]
-    fn open_player_inventory(
-        &self,
-        _player_uuid: &str,
-        _title: &str,
-        _rows: u8,
-        _shulker: bool,
-        _items: Vec<Option<OpenInventoryItem>>,
-    ) -> Result<(), StateError> {
-        Err(StateError::unavailable())
-    }
-
-    /// Closes the player's currently open inventory menu.
-    fn close_player_inventory(&self, _player_uuid: &str) -> Result<(), StateError> {
-        Err(StateError::unavailable())
-    }
-
     /// Deals generic damage to a player.
     fn damage_player(&self, _player_uuid: &str, _amount: f32) -> Result<(), StateError> {
         Err(StateError::unavailable())
@@ -869,6 +860,11 @@ pub trait HostStateProvider: Send + Sync {
 
     /// Broadcasts a message to all online players (`Server#broadcastMessage`).
     fn broadcast_message(&self, _message: &str) -> Result<(), StateError> {
+        Err(StateError::unavailable())
+    }
+
+    /// Runs a command as the server's console (`Bukkit#dispatchCommand` with the console sender).
+    fn run_console_command(&self, _command: &str) -> Result<(), StateError> {
         Err(StateError::unavailable())
     }
 

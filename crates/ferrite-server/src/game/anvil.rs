@@ -602,10 +602,8 @@ impl AnvilChunkSource {
             .map(|store| (store.blob_path.as_path(), store.compression))
     }
     pub fn fworld_dimension_path(base: &std::path::Path, dimension: Dimension) -> PathBuf {
-        let suffix = match dimension {
-            Dimension::Overworld => return base.to_path_buf(),
-            Dimension::Nether => "nether",
-            Dimension::End => "end",
+        let Some(suffix) = fworld_suffix(dimension) else {
+            return base.to_path_buf();
         };
         let raw = base.to_string_lossy();
         if let Some(stem) = raw.strip_suffix(".fworld") {
@@ -721,9 +719,8 @@ impl AnvilChunkSource {
             return Some(sidecar);
         }
         let name = sidecar.file_name()?.to_str()?;
-        let shared = name
-            .replace(".end-data", "-data")
-            .replace(".nether-data", "-data");
+        let suffix = fworld_suffix(self.dimension)?;
+        let shared = name.replace(&format!(".{suffix}-data"), "-data");
         Some(sidecar.with_file_name(shared))
     }
     /// The first free block above the generated surface, when vanilla generation is enabled.
@@ -3908,10 +3905,21 @@ pub fn read_spawn(world: &Path) -> anyhow::Result<[i32; 3]> {
     Ok([pos[0], pos[1], pos[2]])
 }
 
+/// What tells the `.fworld` file of a dimension from the one of the overworld.
+fn fworld_suffix(dimension: Dimension) -> Option<String> {
+    match dimension {
+        Dimension::Overworld => None,
+        Dimension::Nether => Some("nether".to_owned()),
+        Dimension::End => Some("end".to_owned()),
+        // '%' is in no id, so two dimensions never share a file.
+        Dimension::Custom(_) => Some(dimension.key().replace([':', '/'], "%")),
+    }
+}
+
 /// What the client is told a flat column is lit like. Sky sections above the last shaded one are
 /// left out, as vanilla does: the client reads them as open sky, and sending them would add
 /// 2 KiB per section to every chunk.
-fn flat_light(dimension: Dimension, chunk: &Chunk) -> LightData {
+pub(super) fn flat_light(dimension: Dimension, chunk: &Chunk) -> LightData {
     let mut light = super::lighting::compute_initial_light(dimension, 0, 0, chunk);
     let full = LightSection::full_sky();
     if let Some(shaded) = light.sky.iter().rposition(|section| *section != full) {
@@ -3962,7 +3970,7 @@ pub(super) fn flat_chunk(
         registry.block_bits(),
         registry.biome_bits(),
     )?;
-    if dimension == Dimension::Overworld {
+    if dimension.shape() == Dimension::Overworld {
         let dirt = state("minecraft:dirt")?;
         let grass = state("minecraft:grass_block")?;
         for (section, layer, state) in [
@@ -3978,7 +3986,7 @@ pub(super) fn flat_chunk(
     } else {
         // A small solid platform for the nether/end fallback, one block of bedrock at the
         // bottom. Real generation replaces it whenever the vanilla data is available.
-        let top = state(match dimension {
+        let top = state(match dimension.shape() {
             Dimension::Nether => "minecraft:netherrack",
             _ => "minecraft:end_stone",
         })?;

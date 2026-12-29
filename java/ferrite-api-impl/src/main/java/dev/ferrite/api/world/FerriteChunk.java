@@ -204,19 +204,7 @@ public final class FerriteChunk implements Chunk {
     @Override
     public boolean contains(BlockData block) {
         Objects.requireNonNull(block, "block");
-        org.bukkit.Material target = block.getMaterial();
-        int baseX = x << 4;
-        int baseZ = z << 4;
-        for (int dy = world.getMinHeight(); dy < world.getMaxHeight(); dy++) {
-            for (int dz = 0; dz < 16; dz++) {
-                for (int dx = 0; dx < 16; dx++) {
-                    if (world.getBlockAt(baseX + dx, dy, baseZ + dz).getType() == target) {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
+        return getChunkSnapshot(false, false, false).contains(block);
     }
 
     @Override

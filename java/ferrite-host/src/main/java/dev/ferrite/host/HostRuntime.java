@@ -14,46 +14,7 @@ import java.util.Set;
 
 /** The one host instance in this JVM. */
 public final class HostRuntime {
-    private static final Set<String> EVENTS = Set.of(
-            "player_join",
-            "player_quit",
-            "block_break",
-            "block_place",
-            "player_interact",
-            "player_move",
-            "player_chat",
-            "player_command",
-            "entity_damage",
-            "player_respawn",
-            "plugin_message",
-            "inventory_click",
-            "inventory_close",
-            "player_death",
-            "chunk_loaded",
-            "chunk_unloaded",
-            "world_loaded",
-            "blocks_exploded",
-            "weather_changing",
-            "player_level_changed",
-            "player_exp_changed",
-            "entity_died",
-            "resource_pack_status",
-            "inventory_drag",
-            "mob_spawn",
-            "fire_spread",
-            "entity_change_block",
-            "player_teleport",
-            "player_drop_item",
-            "player_swap_hand",
-            "player_item_held",
-            "player_toggle_sneak",
-            "player_toggle_sprint",
-            "player_gamemode_change",
-            "food_level_change",
-            "sign_change",
-            "block_redstone",
-            "player_bed_enter",
-            "player_bed_leave");
+    private static final Set<String> EVENTS = Set.copyOf(HostEvents.NAMES);
 
     private static HostRuntime instance;
 
@@ -123,10 +84,18 @@ public final class HostRuntime {
         return instance;
     }
 
+    /**
+     * Creates a plugin and enables it at once, unless the request says {@code "enable": false}. The
+     * server start asks for that, because a plugin may look for any other one as soon as it is
+     * enabled; {@link #enablePlugin} follows for each of them.
+     */
     synchronized String loadPlugin(String pluginJson) {
         PluginSpec spec;
+        boolean enable;
         try {
-            spec = PluginSpec.fromJson(Json.asObject(Json.parse(pluginJson)));
+            Map<String, Object> request = Json.asObject(Json.parse(pluginJson));
+            spec = PluginSpec.fromJson(request);
+            enable = !Boolean.FALSE.equals(request.get("enable"));
         } catch (Throwable error) {
             return loadFailure(null, "load", error);
         }
@@ -149,12 +118,10 @@ public final class HostRuntime {
         }
 
         AutoCloseable loader = null;
-        HostPlugin plugin = null;
-        LoadedHostPlugin adapter = null;
-        String phase = "load";
         try {
             Files.createDirectories(dataFolder);
-            adapter = api.loadPlugin(context, spec);
+            HostPlugin plugin;
+            LoadedHostPlugin adapter = api.loadPlugin(context, spec);
             if (adapter != null) {
                 plugin = adapter.plugin();
                 loader = adapter.classLoader();
@@ -174,11 +141,32 @@ public final class HostRuntime {
                 hostPlugin.onLoad();
                 plugin = hostPlugin;
             }
+            LoadedPlugin loaded = new LoadedPlugin(plugin, loader, adapter);
+            plugins.put(spec.name(), loaded);
+            loadOrder.add(loaded);
+        } catch (Throwable error) {
+            tasks.cancelPlugin(spec.name());
+            closeQuietly(loader, spec.name());
+            return loadFailure(spec, "load", error);
+        }
+        return enable
+                ? enablePlugin(spec.name())
+                : Json.stringify(Json.object("ok", true, "name", spec.name()));
+    }
 
-            phase = "enable";
+    /** Enables a plugin that {@link #loadPlugin} only created. */
+    synchronized String enablePlugin(String name) {
+        LoadedPlugin loaded = plugins.get(name);
+        if (loaded == null) {
+            return errorResponse("invalid_request", "no plugin named '" + name + "' is loaded", null);
+        }
+        HostPlugin plugin = loaded.plugin;
+        PluginSpec spec = plugin.pluginSpec();
+        String phase = "enable";
+        try {
             plugin.setPluginEnabled(true);
-            if (adapter != null) {
-                adapter.enable();
+            if (loaded.adapter != null) {
+                loaded.adapter.enable();
             } else {
                 plugin.onEnable();
             }
@@ -186,33 +174,26 @@ public final class HostRuntime {
             phase = "api";
             api.onPluginEnabled(plugin);
             plugin.setPluginEnabled(true);
-
-            LoadedPlugin loaded = new LoadedPlugin(plugin, loader, adapter);
-            plugins.put(spec.name(), loaded);
-            loadOrder.add(loaded);
-            logSafely(2, spec.name(), "enabled " + spec.version() + " (" + spec.main() + ")");
-            return Json.stringify(Json.object("ok", true, "name", spec.name()));
+            logSafely(2, name, "enabled " + spec.version() + " (" + spec.main() + ")");
+            return Json.stringify(Json.object("ok", true, "name", name));
         } catch (Throwable error) {
-            if (plugin != null) {
-                if (plugin.isPluginEnabled()) {
-                    try {
-                        if (adapter != null) {
-                            adapter.disable();
-                        } else {
-                            plugin.onDisable();
-                        }
-                    } catch (Throwable disableError) {
-                        logSafely(
-                                4,
-                                spec.name(),
-                                "onDisable after a failed enable failed\n"
-                                        + stackTrace(disableError));
-                    }
+            try {
+                if (loaded.adapter != null) {
+                    loaded.adapter.disable();
+                } else {
+                    plugin.onDisable();
                 }
-                plugin.setPluginEnabled(false);
+            } catch (Throwable disableError) {
+                logSafely(
+                        4,
+                        name,
+                        "onDisable after a failed enable failed\n" + stackTrace(disableError));
             }
-            tasks.cancelPlugin(spec.name());
-            closeQuietly(loader, spec.name());
+            plugin.setPluginEnabled(false);
+            plugins.remove(name);
+            loadOrder.remove(loaded);
+            tasks.cancelPlugin(name);
+            closeQuietly(loaded.loader, name);
             return loadFailure(spec, phase, error);
         }
     }

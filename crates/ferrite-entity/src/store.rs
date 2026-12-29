@@ -18,6 +18,7 @@
 use crate::arrow::ArrowState;
 use crate::effect::ActiveEffects;
 use crate::experience::OrbState;
+use crate::guard::{Blame, Blow, DamageGuard, EntityGuard, Question};
 use crate::id::EntityKey;
 use crate::index::{Cell, SectionIndex};
 use crate::item::ItemState;
@@ -426,6 +427,15 @@ pub struct EntityStore {
     bites: Vec<EntityKey>,
     /// Hits a player is to blame for, in order.
     credits: Vec<(EntityKey, Uuid)>,
+    /// Asked before a hit lands, while somebody wants to know.
+    guard: Option<DamageGuard>,
+    questions: Option<EntityGuard>,
+    /// The entities inserted since somebody last asked, while anybody wants to know.
+    newcomers: Option<Vec<EntityKey>>,
+    /// What deals the next hit.
+    blame: Blame,
+    /// What hurt each mob last; only kept while there is a guard.
+    blames: HashMap<EntityKey, Blame>,
     categories: CategoryCounts,
 }
 
@@ -479,6 +489,11 @@ impl EntityStore {
             hurts: Vec::new(),
             bites: Vec::new(),
             credits: Vec::new(),
+            guard: None,
+            questions: None,
+            newcomers: None,
+            blame: Blame::default(),
+            blames: HashMap::new(),
             categories: CategoryCounts::default(),
         }
     }
@@ -594,6 +609,68 @@ impl EntityStore {
         std::mem::take(&mut self.credits)
     }
 
+    /// Sets who decides whether entities may hit and pick up things.
+    pub fn set_questions(&mut self, guard: Option<EntityGuard>) {
+        self.questions = guard;
+    }
+
+    /// Whether anybody decides about what entities do.
+    pub fn questioned(&self) -> bool {
+        self.questions.is_some()
+    }
+
+    pub fn allows(&self, question: Question) -> bool {
+        (self.questions.as_ref()).is_none_or(|guard| guard.0(self, &question))
+    }
+
+    /// Remembers the entities that are inserted from now on, or stops doing so.
+    pub fn watch_newcomers(&mut self, watch: bool) {
+        self.newcomers = watch.then(Vec::new);
+    }
+
+    /// The entities inserted since the last call.
+    pub fn take_newcomers(&mut self) -> Vec<EntityKey> {
+        self.newcomers
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    pub fn set_guard(&mut self, guard: Option<DamageGuard>) {
+        if guard.is_none() && !self.blames.is_empty() {
+            self.blames = HashMap::new();
+        }
+        self.guard = guard;
+    }
+
+    pub fn guarded(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Says what deals the next hit.
+    pub fn blame(&mut self, blame: Blame) {
+        self.blame = blame;
+    }
+
+    pub(crate) fn take_blame(&mut self) -> Blame {
+        std::mem::take(&mut self.blame)
+    }
+
+    /// The damage a hit does now that the guard heard of it; `None` when it does not land.
+    pub(crate) fn judge(&mut self, blow: &Blow) -> Option<f32> {
+        let Some(guard) = self.guard.clone() else {
+            return Some(blow.amount);
+        };
+        let amount = guard.judge(self, blow)?;
+        self.blames.insert(blow.key, blow.blame);
+        Some(amount)
+    }
+
+    /// What hurt this mob last, if that was while there was a guard.
+    pub fn last_blame(&self, key: EntityKey) -> Option<Blame> {
+        self.blames.get(&key).copied()
+    }
+
     pub fn len(&self) -> usize {
         self.keys.len()
     }
@@ -650,6 +727,9 @@ impl EntityStore {
             self.falling_keys.push(key);
         }
         self.data.push(data);
+        if let Some(newcomers) = &mut self.newcomers {
+            newcomers.push(key);
+        }
         key
     }
 
@@ -690,6 +770,9 @@ impl EntityStore {
         }
         self.index.remove(data.cell, key);
         self.by_id.remove(&data.id);
+        if !self.blames.is_empty() {
+            self.blames.remove(&key);
+        }
         Some(EntityRecord {
             pos: self.pos.swap_remove(dense),
             vel: self.vel.swap_remove(dense),

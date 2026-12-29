@@ -79,6 +79,8 @@ impl Vitals {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Saved {
+    #[serde(skip)]
+    pub(super) stats: super::statistics::Counters,
     /// Health, hunger and experience; absent in older saves, which keep the defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vitals: Option<Vitals>,
@@ -199,6 +201,7 @@ impl Saved {
             })
             .collect();
         Self {
+            stats: Default::default(),
             pos,
             yaw,
             pitch,
@@ -363,6 +366,21 @@ fn path_in(dir: &Path, uuid: &Uuid) -> PathBuf {
     dir.join(format!("{uuid}.json"))
 }
 
+/// Import a 26.3 statistics file even when no Ferrite player JSON exists.
+pub(super) fn join_statistics(
+    saved: Option<&Saved>,
+    dir: Option<&Path>,
+    uuid: &Uuid,
+) -> super::statistics::Counters {
+    let mut counters = saved
+        .map(|s| s.stats.clone())
+        .or_else(|| dir.map(|dir| super::statistics::Counters::load(&path_in(dir, uuid))))
+        .unwrap_or_default();
+    // Pending changes belong to the session that produced the snapshot.
+    counters.changes = None;
+    counters
+}
+
 /// When the player's data file was first created, which is when they first joined.
 pub fn first_played(dir: &Path, uuid: &Uuid) -> Option<std::time::SystemTime> {
     let meta = std::fs::metadata(path_in(dir, uuid)).ok()?;
@@ -375,8 +393,11 @@ pub fn load_from(dir: &Path, uuid: &Uuid) -> Option<Saved> {
         return Some(Saved::clone(saved));
     }
     let bytes = std::fs::read(path_in(dir, uuid)).ok()?;
-    match serde_json::from_slice(&bytes) {
-        Ok(saved) => Some(saved),
+    match serde_json::from_slice::<Saved>(&bytes) {
+        Ok(mut saved) => {
+            saved.stats = super::statistics::Counters::load(&path_in(dir, uuid));
+            Some(saved)
+        }
         Err(error) => {
             tracing::warn!(%uuid, %error, "ignoring unreadable player data");
             None
@@ -479,7 +500,8 @@ fn write_file(target: &Path, saved: &Saved) -> std::io::Result<()> {
         &temp,
         serde_json::to_vec_pretty(saved).map_err(std::io::Error::other)?,
     )?;
-    std::fs::rename(temp, target)
+    std::fs::rename(temp, target)?;
+    saved.stats.write(target)
 }
 
 #[cfg(test)]

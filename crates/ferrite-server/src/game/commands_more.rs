@@ -409,33 +409,9 @@ static DIALOGS: OnceLock<Vec<String>> = OnceLock::new();
 /// Installs the dialog registry order (the sorted file names under `data/minecraft/dialog`),
 /// which is the order the configuration phase syncs the registry in, so an entry's position is
 /// its protocol id.
-pub fn load_dialogs(data: &std::path::Path) {
-    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
-        let Ok(items) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for item in items.flatten() {
-            let path = item.path();
-            if path.is_dir() {
-                walk(root, &path, out);
-            } else if path.extension().is_some_and(|ext| ext == "json")
-                && let Ok(relative) = path.strip_prefix(root)
-            {
-                out.push(format!(
-                    "minecraft:{}",
-                    relative
-                        .with_extension("")
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                ));
-            }
-        }
-    }
-    let root = data.join("minecraft/dialog");
-    let mut found = Vec::new();
-    walk(&root, &root, &mut found);
-    found.sort();
-    let _ = DIALOGS.set(found);
+pub fn load_dialogs() {
+    let known = ferrite_data::registries::data_entries("dialog").unwrap_or_default();
+    let _ = DIALOGS.set(known.iter().map(|id| (*id).to_owned()).collect());
 }
 
 /// Installs `reports/version.json` (copied from the user's jar by `tools/fetch_vanilla.py`).
@@ -2288,30 +2264,9 @@ fn test_tree() -> NodeBuilder<Source> {
 
 /// The vanilla test instances (`data/minecraft/test_instance`, extracted locally) by id.
 fn vanilla_test_instances() -> std::collections::BTreeMap<String, serde_json::Value> {
-    let dir = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-        "CARGO_MANIFEST_DIR"
-    ))))
-    .join("data/minecraft/test_instance");
-    let mut found = std::collections::BTreeMap::new();
-    for dir in [dir] {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "json")
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && let Ok(text) = std::fs::read_to_string(&path)
-                && let Ok(value) = serde_json::from_str(&text)
-            {
-                found.insert(format!("minecraft:{stem}"), value);
-            }
-        }
-        if !found.is_empty() {
-            break;
-        }
-    }
-    found
+    super::pack_startup::files("test_instance")
+        .into_iter()
+        .collect()
 }
 
 /// Vanilla instances overlaid with the datapack ones (a datapack wins on the same id).

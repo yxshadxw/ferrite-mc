@@ -1,10 +1,10 @@
 package dev.ferrite.api.server;
 
 import dev.ferrite.api.FerriteRuntime;
-import dev.ferrite.api.block.FerriteBlockState;
+import dev.ferrite.api.block.FerriteBlockData;
 import dev.ferrite.api.boss.FerriteBossBar;
 import dev.ferrite.api.boss.FerriteKeyedBossBar;
-import dev.ferrite.api.inventory.FerriteCustomInventory;
+import dev.ferrite.api.inventory.FerriteInventory;
 import dev.ferrite.api.scoreboard.FerriteCriteria;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -52,12 +52,12 @@ import org.bukkit.scoreboard.ScoreboardManager;
  * <p>Every other Server method inherits {@link UnsupportedServerBase} and fails with an
  * {@code UnsupportedOperationException} naming the method and plugin.
  */
-public final class FerriteServer extends UnsupportedServerBase {
+public class FerriteServer extends UnsupportedServerBase {
 
     private final FerriteRuntime runtime;
     private final Map<NamespacedKey, KeyedBossBar> keyedBossBars = new LinkedHashMap<>();
-    private final Map<NamespacedKey, org.bukkit.inventory.Recipe> recipes =
-            java.util.Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Recipes recipes;
+    private final Advancements advancements = new Advancements();
     private final dev.ferrite.api.item.FerriteItemFactory itemFactory =
             new dev.ferrite.api.item.FerriteItemFactory();
     private final FerriteServerTickManager tickManager = new FerriteServerTickManager();
@@ -74,6 +74,7 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     public FerriteServer(FerriteRuntime runtime) {
         this.runtime = runtime;
+        this.recipes = new Recipes(runtime);
     }
 
     @Override
@@ -101,9 +102,13 @@ public final class FerriteServer extends UnsupportedServerBase {
         return runtime.logger();
     }
 
+    public FerriteRuntime runtime() {
+        return runtime;
+    }
+
     @Override
     public PluginManager getPluginManager() {
-        return runtime.plugins();
+        return runtime.plugins().shared();
     }
 
     @Override
@@ -242,37 +247,17 @@ public final class FerriteServer extends UnsupportedServerBase {
         if (!material.isBlock()) {
             throw new IllegalArgumentException("Material " + material + " is not a block");
         }
-        String key = material.getKey().asString();
-        return (BlockData) Proxy.newProxyInstance(
-                BlockData.class.getClassLoader(),
-                new Class<?>[] {BlockData.class},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "getMaterial" -> material;
-                    case "getAsString" -> key;
-                    case "matches" -> args != null
-                            && args.length == 1
-                            && args[0] instanceof BlockData other
-                            && other.getMaterial() == material;
-                    case "clone" -> proxy;
-                    case "createBlockState" -> new FerriteBlockState(material, (BlockData) proxy);
-                    case "equals" -> args != null
-                            && args.length == 1
-                            && args[0] instanceof BlockData other
-                            && other.getMaterial() == material
-                            && key.equals(other.getAsString());
-                    case "hashCode" -> material.hashCode();
-                    case "toString" -> "FerriteBlockData{" + key + "}";
-                    // Only material/asString/equality are modelled; block state properties are not.
-                    default -> throw new UnsupportedOperationException(
-                            "Ferrite BlockData does not support " + method.getName());
-                });
+        return FerriteBlockData.of(material);
     }
 
     @Override
     public World getWorld(Key key) {
-        String value = key.value();
-        int colon = value.indexOf(':');
-        return runtime.world(colon >= 0 ? value.substring(colon + 1) : value);
+        for (World world : runtime.worlds()) {
+            if (world.getKey().asString().equals(key.asString())) {
+                return world;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -406,12 +391,12 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public Inventory createInventory(InventoryHolder owner, InventoryType type) {
-        return FerriteCustomInventory.createTyped(runtime, owner, type, null);
+        return FerriteInventory.createTyped(runtime, owner, type, null);
     }
 
     @Override
     public Inventory createInventory(InventoryHolder owner, InventoryType type, Component title) {
-        return FerriteCustomInventory.createTyped(runtime, owner, type, title);
+        return FerriteInventory.createTyped(runtime, owner, type, title);
     }
 
     @Override
@@ -419,17 +404,17 @@ public final class FerriteServer extends UnsupportedServerBase {
         Component comp = title == null
                 ? null
                 : LegacyComponentSerializer.legacySection().deserialize(title);
-        return FerriteCustomInventory.createTyped(runtime, owner, type, comp);
+        return FerriteInventory.createTyped(runtime, owner, type, comp);
     }
 
     @Override
     public Inventory createInventory(InventoryHolder owner, int size) {
-        return FerriteCustomInventory.createChest(runtime, owner, size, null);
+        return FerriteInventory.createChest(runtime, owner, size, null);
     }
 
     @Override
     public Inventory createInventory(InventoryHolder owner, int size, Component title) {
-        return FerriteCustomInventory.createChest(runtime, owner, size, title);
+        return FerriteInventory.createChest(runtime, owner, size, title);
     }
 
     @Override
@@ -437,7 +422,7 @@ public final class FerriteServer extends UnsupportedServerBase {
         Component comp = title == null
                 ? null
                 : LegacyComponentSerializer.legacySection().deserialize(title);
-        return FerriteCustomInventory.createChest(runtime, owner, size, comp);
+        return FerriteInventory.createChest(runtime, owner, size, comp);
     }
 
     @Override
@@ -987,20 +972,13 @@ public final class FerriteServer extends UnsupportedServerBase {
         if (data == null || data.isBlank()) {
             throw new IllegalArgumentException("BlockData string cannot be null or blank");
         }
-        String trimmed = data.trim();
-        int bracket = trimmed.indexOf('[');
-        String matPart = bracket >= 0 ? trimmed.substring(0, bracket).trim() : trimmed;
-        Material material = Material.matchMaterial(matPart);
-        if (material == null || !material.isBlock()) {
-            throw new IllegalArgumentException("Unknown block material in '" + data + "'");
-        }
-        return createBlockData(material);
+        return FerriteBlockData.parse(null, data);
     }
 
     @Override
     public BlockData createBlockData(Material material, String data) throws IllegalArgumentException {
         Objects.requireNonNull(material, "material");
-        return createBlockData(material);
+        return data == null ? createBlockData(material) : FerriteBlockData.parse(material, data);
     }
 
     @Override
@@ -1067,13 +1045,7 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public boolean addRecipe(org.bukkit.inventory.Recipe recipe) {
-        if (recipe == null) {
-            return false;
-        }
-        if (recipe instanceof org.bukkit.Keyed keyed) {
-            return recipes.putIfAbsent(keyed.getKey(), recipe) == null;
-        }
-        return false;
+        return recipes.add(recipe);
     }
 
     @Override
@@ -1090,11 +1062,9 @@ public final class FerriteServer extends UnsupportedServerBase {
     public List<org.bukkit.inventory.Recipe> getRecipesFor(org.bukkit.inventory.ItemStack result) {
         Objects.requireNonNull(result, "result");
         List<org.bukkit.inventory.Recipe> matching = new ArrayList<>();
-        synchronized (recipes) {
-            for (org.bukkit.inventory.Recipe recipe : recipes.values()) {
-                if (recipe.getResult().isSimilar(result)) {
-                    matching.add(recipe);
-                }
+        for (org.bukkit.inventory.Recipe recipe : recipes.list()) {
+            if (recipe.getResult().isSimilar(result)) {
+                matching.add(recipe);
             }
         }
         return matching;
@@ -1102,17 +1072,17 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public org.bukkit.inventory.Recipe getRecipe(NamespacedKey recipeKey) {
-        return recipeKey == null ? null : recipes.get(recipeKey);
+        return recipes.get(recipeKey);
     }
 
     @Override
     public boolean hasRecipe(NamespacedKey recipeKey) {
-        return recipeKey != null && recipes.containsKey(recipeKey);
+        return recipes.has(recipeKey);
     }
 
     @Override
     public boolean removeRecipe(NamespacedKey recipeKey) {
-        return recipeKey != null && recipes.remove(recipeKey) != null;
+        return recipes.remove(recipeKey);
     }
 
     @Override
@@ -1127,9 +1097,7 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public Iterator<org.bukkit.inventory.Recipe> recipeIterator() {
-        synchronized (recipes) {
-            return List.copyOf(recipes.values()).iterator();
-        }
+        return recipes.iterator();
     }
 
     @Override
@@ -1139,8 +1107,7 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public void resetRecipes() {
-        // Facade stores runtime-added recipes only; reset clears custom recipes cleanly.
-        recipes.clear();
+        recipes.reset();
     }
 
     @Override
@@ -1314,7 +1281,9 @@ public final class FerriteServer extends UnsupportedServerBase {
         if (existing != null) {
             return existing;
         }
-        return getWorlds().isEmpty() ? null : getWorlds().get(0);
+        // Another world in its place would have plugins build in the wrong one.
+        runtime.logger().warning("Plugins cannot make worlds yet, so there is no world '" + creator.name() + "'.");
+        return null;
     }
 
     @Override
@@ -1394,13 +1363,20 @@ public final class FerriteServer extends UnsupportedServerBase {
     public void updateRecipes() {}
 
     @Override
-    public void savePlayers() {}
+    public void savePlayers() {
+        FerriteConsole.run("save-all");
+    }
 
     @Override
-    public void shutdown() {}
+    public void shutdown() {
+        FerriteConsole.run("stop");
+    }
 
     @Override
-    public void restart() {}
+    public void restart() {
+        // Whoever started the server starts it again.
+        shutdown();
+    }
 
     @Override
     public void reloadPermissions() {}
@@ -1408,7 +1384,7 @@ public final class FerriteServer extends UnsupportedServerBase {
     @Override
     public org.bukkit.inventory.Recipe getCraftingRecipe(
             org.bukkit.inventory.ItemStack[] craftingMatrix, org.bukkit.World world) {
-        return null;
+        return recipes.crafted(craftingMatrix);
     }
 
     @Override
@@ -1416,7 +1392,7 @@ public final class FerriteServer extends UnsupportedServerBase {
             org.bukkit.inventory.ItemStack[] craftingMatrix,
             org.bukkit.World world,
             org.bukkit.entity.Player player) {
-        return noopProxy(org.bukkit.inventory.ItemCraftResult.class);
+        return recipes.craft(craftingMatrix);
     }
 
     @Override
@@ -1523,13 +1499,12 @@ public final class FerriteServer extends UnsupportedServerBase {
 
     @Override
     public org.bukkit.advancement.Advancement getAdvancement(NamespacedKey key) {
-        Objects.requireNonNull(key, "key");
-        return null;
+        return advancements.get(Objects.requireNonNull(key, "key"));
     }
 
     @Override
     public java.util.Iterator<org.bukkit.advancement.Advancement> advancementIterator() {
-        return java.util.Collections.emptyIterator();
+        return advancements.all().iterator();
     }
 
     @Override
@@ -1544,18 +1519,7 @@ public final class FerriteServer extends UnsupportedServerBase {
             throws IllegalArgumentException {
         Objects.requireNonNull(sender, "sender");
         Objects.requireNonNull(selector, "selector");
-        String s = selector.trim();
-        if (s.equals("@a") || s.equals("@e")) {
-            return new ArrayList<>(getOnlinePlayers());
-        }
-        if (s.equals("@s") && sender instanceof org.bukkit.entity.Entity e) {
-            return List.of(e);
-        }
-        if ((s.equals("@p") || s.equals("@r")) && !getOnlinePlayers().isEmpty()) {
-            return List.of(getOnlinePlayers().iterator().next());
-        }
-        org.bukkit.entity.Player byName = getPlayerExact(s);
-        return byName != null ? List.of(byName) : List.of();
+        return FerriteSelector.parse(selector).entities(sender);
     }
 
     @Override
@@ -1563,10 +1527,12 @@ public final class FerriteServer extends UnsupportedServerBase {
         return noopProxy(org.bukkit.structure.StructureManager.class);
     }
 
+    private final org.bukkit.UnsafeValues unsafe = new FerriteUnsafe(dev.ferrite.api.item.FerriteItemNbt.DATA_VERSION, 777);
+
     @Override
     @SuppressWarnings("deprecation")
     public org.bukkit.UnsafeValues getUnsafe() {
-        return noopProxy(org.bukkit.UnsafeValues.class);
+        return unsafe;
     }
 
     @Override

@@ -3,17 +3,20 @@
 //! Tracks call counts, total time, and max latency per hook category using relaxed `AtomicU64`
 //! counters (zero locks and zero heap allocations on hot paths).
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use uuid::Uuid;
 
 use crate::game::plugin_types::{
-    BlockBreak, BlockInteract, BlockPosition, CommandSender, EntityTask, Error, InteractAction,
-    ItemSnapshot, PlayerDeath, PlayerDeathOutcome, PlayerLocation, PlayerMove, PlayerSnapshot,
-    PluginCommand, PluginCommandResult, PluginMessage, RegionTask, ServerHooks, WorldSnapshot,
+    BlockBreak, BlockInteract, BlockPosition, CommandSender, EntityTask, Error, EventAnswer,
+    InteractAction, ItemSnapshot, PlayerDeath, PlayerDeathOutcome, PlayerLocation, PlayerMove,
+    PlayerSnapshot, PluginCommand, PluginCommandResult, PluginMessage, RegionTask, ServerHooks,
+    WorldSnapshot,
 };
 
 #[derive(Default)]
@@ -58,12 +61,15 @@ pub struct PluginProfiler {
     command: HookMetric,
     mob_spawn: HookMetric,
     fire_spread: HookMetric,
+    /// Every other event a plugin was asked about.
+    asked: Mutex<BTreeMap<&'static str, HookMetric>>,
 }
 
 impl PluginProfiler {
     /// Formats a human-readable Timings/Spark-style summary report.
     pub fn format_report(&self) -> String {
-        let rows: [(&str, &HookMetric); 9] = [
+        let asked = self.asked.lock();
+        let rows = [
             ("player_move", &self.player_move),
             ("block_break", &self.block_break),
             ("block_place", &self.block_place),
@@ -74,6 +80,9 @@ impl PluginProfiler {
             ("mob_spawn", &self.mob_spawn),
             ("fire_spread", &self.fire_spread),
         ];
+        let rows = rows
+            .into_iter()
+            .chain(asked.iter().map(|(name, metric)| (*name, metric)));
         let mut out = String::from("Ferrite Plugin Profiler (lock-free):\n");
         for (name, metric) in rows {
             let (calls, total_ns, max_ns) = metric.snapshot();
@@ -105,6 +114,12 @@ impl PluginProfiler {
         self.command.reset();
         self.mob_spawn.reset();
         self.fire_spread.reset();
+        self.asked.lock().clear();
+    }
+
+    fn note(&self, event: &'static str, took: std::time::Duration) {
+        let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        self.asked.lock().entry(event).or_default().record(took);
     }
 }
 
@@ -140,6 +155,21 @@ impl ProfiledHooks {
 }
 
 impl ServerHooks for ProfiledHooks {
+    fn listens(&self, event: &str) -> bool {
+        self.inner.listens(event)
+    }
+
+    fn ask(&self, event: &'static str, data: serde_json::Value) -> Result<EventAnswer, Error> {
+        let start = Instant::now();
+        let answer = self.inner.ask(event, data);
+        self.profiler.note(event, start.elapsed());
+        answer
+    }
+
+    fn tell(&self, event: &'static str, data: serde_json::Value) {
+        self.inner.tell(event, data);
+    }
+
     fn player_joined(&self, id: Uuid, name: &str) -> Result<(), Error> {
         self.inner.player_joined(id, name)
     }
@@ -308,22 +338,6 @@ impl ServerHooks for ProfiledHooks {
         action: &str,
     ) -> Result<bool, Error> {
         self.inner.inventory_clicked(id, name, slot, click, action)
-    }
-
-    fn inventory_dragged(
-        &self,
-        id: Uuid,
-        name: &str,
-        old_cursor: &ItemSnapshot,
-        new_cursor: &ItemSnapshot,
-        items: &[(i32, ItemSnapshot)],
-    ) -> Result<bool, Error> {
-        self.inner
-            .inventory_dragged(id, name, old_cursor, new_cursor, items)
-    }
-
-    fn inventory_closed(&self, id: Uuid, name: &str) -> Result<(), Error> {
-        self.inner.inventory_closed(id, name)
     }
 
     fn resource_pack_status(

@@ -129,8 +129,8 @@ public final class FerriteInternalApiBridge implements InternalAPIBridge {
             Function<LEGACY, MODERN> toModern,
             Function<MODERN, LEGACY> toLegacy,
             Class<LEGACY> legacyType) {
-        // GameRule constants cannot exist while the facade's game-rule registry is empty.
-        throw unsupported("legacyGameRuleBridge");
+        return new dev.ferrite.api.registry.FerriteGameRule.Legacy<>(
+                rule, toModern, toLegacy, legacyType);
     }
 
     @Override
@@ -290,7 +290,7 @@ public final class FerriteInternalApiBridge implements InternalAPIBridge {
     @Override
     public ItemStack deserializeItem(byte[] data) {
         java.util.Objects.requireNonNull(data, "data");
-        return dev.ferrite.api.item.FerriteItemNbt.decodeItemBytes(data, Material.AIR, 1);
+        return dev.ferrite.api.item.FerriteItemNbt.decodeItemBytes(data, null, -1);
     }
 
     @Override

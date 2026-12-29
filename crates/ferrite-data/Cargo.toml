@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+arc-swap.workspace = true
+
 [build-dependencies]
 serde_json.workspace = true
 

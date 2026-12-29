@@ -5,37 +5,15 @@
 //! toast) and saved per player; unlocked recipes go through [`super::recipe_packets`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ferrite_command::{
     ArgumentType, ArgumentValue, CommandContext, CommandDispatcher, CommandError, NodeBuilder,
     argument, arguments::RegistryParser, literal,
 };
 
-use super::commands::{Action, Feedback, Source, failure, resolved_targets, send};
+use super::commands::{Action, Feedback, GameState, Source, failure, resolved_targets, send};
 use super::commands_meta::Tracker;
-
-fn data_dir() -> Option<PathBuf> {
-    let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft");
-    dir.join("advancement").is_dir().then_some(dir)
-}
-
-fn json_ids(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            json_ids(&path, &format!("{prefix}{name}/"), out);
-        } else if let Some(stem) = name.strip_suffix(".json") {
-            out.push((format!("minecraft:{prefix}{stem}"), path));
-        }
-    }
-}
 
 /// One advancement: its parent and criterion names.
 #[derive(Debug, Clone, Default)]
@@ -44,6 +22,8 @@ pub struct Advancement {
     pub criteria: Vec<String>,
     /// Groups of criteria: one of each group finishes the advancement.
     pub requirements: Vec<Vec<String>>,
+    /// How the client shows it, as the file has it.
+    pub display: Option<serde_json::Value>,
 }
 
 impl Advancement {
@@ -54,67 +34,88 @@ impl Advancement {
     }
 }
 
-fn advancements() -> &'static BTreeMap<String, Advancement> {
-    static ALL: OnceLock<BTreeMap<String, Advancement>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        let mut files = Vec::new();
-        if let Some(dir) = data_dir() {
-            json_ids(&dir.join("advancement"), "", &mut files);
+/// What `/advancement` and `/recipe` can name.
+#[derive(Debug, Default)]
+pub struct Known {
+    advancements: BTreeMap<String, Advancement>,
+    recipes: BTreeSet<String>,
+}
+
+impl Known {
+    pub fn read(source: &dyn ferrite_datapack::Source) -> Self {
+        let advancement = |json: &serde_json::Value| {
+            let criteria: Vec<String> = json["criteria"]
+                .as_object()
+                .map(|c| c.keys().cloned().collect())
+                .unwrap_or_default();
+            let requirements = serde_json::from_value(json["requirements"].clone())
+                .unwrap_or_else(|_| criteria.iter().map(|name| vec![name.clone()]).collect());
+            Advancement {
+                parent: json["parent"].as_str().map(ferrite_datapack::full_id),
+                criteria,
+                requirements,
+                display: json.get("display").cloned(),
+            }
+        };
+        Self {
+            advancements: (source.entries("advancement").into_iter())
+                .map(|(id, json)| (id, advancement(&json)))
+                .collect(),
+            recipes: Self::recipes_of(source),
         }
-        files
-            .into_iter()
-            .filter_map(|(id, path)| {
-                let json: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-                let criteria: Vec<String> = json["criteria"]
-                    .as_object()
-                    .map(|c| c.keys().cloned().collect())
-                    .unwrap_or_default();
-                let requirements = serde_json::from_value(json["requirements"].clone())
-                    .unwrap_or_else(|_| criteria.iter().map(|name| vec![name.clone()]).collect());
-                let parent = json["parent"].as_str().map(str::to_owned);
-                Some((
-                    id,
-                    Advancement {
-                        parent,
-                        criteria,
-                        requirements,
-                    },
-                ))
+    }
+
+    fn recipes_of(source: &dyn ferrite_datapack::Source) -> BTreeSet<String> {
+        // `Recipe.isSpecial`: players do not learn what the server works out itself.
+        let special = |json: &serde_json::Value| {
+            json["type"].as_str().is_none_or(|kind| {
+                kind.contains("crafting_special_")
+                    || kind.ends_with("crafting_decorated_pot")
+                    || kind.ends_with("brewing")
             })
+        };
+        (source.entries("recipe").into_iter())
+            .filter(|(_, json)| !special(json))
+            .map(|(id, _)| id)
             .collect()
-    })
+    }
+
+    /// Every advancement, for plugins.
+    pub fn described(&self) -> serde_json::Value {
+        let all = self.advancements.iter().map(|(id, it)| {
+            let it = serde_json::json!({
+                "parent": it.parent,
+                "criteria": it.criteria,
+                "requirements": it.requirements,
+                "display": it.display,
+            });
+            (id.clone(), it)
+        });
+        serde_json::Value::Object(all.collect())
+    }
+
+    /// The same with other recipes.
+    pub fn with_recipes(&self, source: &dyn ferrite_datapack::Source) -> Self {
+        Self {
+            advancements: self.advancements.clone(),
+            recipes: Self::recipes_of(source),
+        }
+    }
+}
+
+fn known() -> Arc<Known> {
+    super::packs::current().known()
+}
+
+/// Every advancement, for plugins.
+pub fn described() -> serde_json::Value {
+    known().described()
 }
 
 /// Whether the extracted vanilla data is on this machine.
 #[cfg(test)]
 pub(super) fn has_data() -> bool {
-    !advancements().is_empty()
-}
-
-fn recipes() -> &'static BTreeSet<String> {
-    static ALL: OnceLock<BTreeSet<String>> = OnceLock::new();
-    ALL.get_or_init(|| {
-        let mut files = Vec::new();
-        if let Some(dir) = data_dir() {
-            json_ids(&dir.join("recipe"), "", &mut files);
-        }
-        // `Recipe.isSpecial`: players do not learn what the server works out itself.
-        let special = |path: &Path| {
-            let json = std::fs::read_to_string(path).unwrap_or_default();
-            let json: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-            json["type"].as_str().is_none_or(|kind| {
-                kind.contains("crafting_special_")
-                    || kind.ends_with(":crafting_decorated_pot")
-                    || kind.ends_with(":brewing")
-            })
-        };
-        files
-            .into_iter()
-            .filter(|(_, path)| !special(path))
-            .map(|(id, _)| id)
-            .collect()
-    })
+    !known().advancements.is_empty()
 }
 
 fn namespaced(raw: &str) -> String {
@@ -138,6 +139,43 @@ fn player_names(ctx: &CommandContext<Source>, uuids: &[uuid::Uuid]) -> Vec<Strin
     super::names::players(ctx.source(), uuids)
 }
 
+/// The criteria of an advancement that a player has met.
+pub fn criteria_met(state: &Mutex<GameState>, who: uuid::Uuid, id: &str) -> Vec<String> {
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let owned = state.more.advancements.get(&who).into_iter().flatten();
+    owned
+        .filter_map(|key| key.strip_prefix(id)?.strip_prefix('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Gives a player a criterion or takes it away; tells whether that changed anything.
+pub fn set_criterion(
+    state: &Mutex<GameState>,
+    who: uuid::Uuid,
+    (id, criterion): (&str, &str),
+    take: bool,
+) -> bool {
+    let known = known();
+    if !(known.advancements.get(id)).is_some_and(|it| it.criteria.iter().any(|c| c == criterion)) {
+        return false;
+    }
+    let key = format!("{id}#{criterion}");
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let more = &mut state.more;
+    let owned = more.advancements.entry(who).or_default();
+    if owned.contains(&key) != take {
+        return false;
+    }
+    if take {
+        owned.remove(&key);
+        more.advancements_rev = more.advancements_rev.wrapping_add(1);
+    } else {
+        super::recipe_unlock::earn(more, who, [key]);
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------------------------
 // /advancement
 // ---------------------------------------------------------------------------------------------
@@ -151,37 +189,37 @@ enum Span {
     Everything,
 }
 
-fn descendants(root: &str, out: &mut BTreeSet<String>) {
+fn descendants(all: &Known, root: &str, out: &mut BTreeSet<String>) {
     out.insert(root.to_owned());
-    for (id, adv) in advancements() {
+    for (id, adv) in &all.advancements {
         if adv.parent.as_deref() == Some(root) && !out.contains(id) {
-            descendants(id, out);
+            descendants(all, id, out);
         }
     }
 }
 
-fn ancestors(id: &str, out: &mut BTreeSet<String>) {
+fn ancestors(all: &Known, id: &str, out: &mut BTreeSet<String>) {
     let mut current = Some(id.to_owned());
     while let Some(id) = current {
         if !out.insert(id.clone()) {
             break;
         }
-        current = advancements().get(&id).and_then(|a| a.parent.clone());
+        current = all.advancements.get(&id).and_then(|a| a.parent.clone());
     }
 }
 
-fn selected(span: Span, id: Option<&str>) -> BTreeSet<String> {
+fn selected(all: &Known, span: Span, id: Option<&str>) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
     match (span, id) {
-        (Span::Everything, _) => set.extend(advancements().keys().cloned()),
+        (Span::Everything, _) => set.extend(all.advancements.keys().cloned()),
         (Span::Only, Some(id)) => {
             set.insert(id.to_owned());
         }
-        (Span::From, Some(id)) => descendants(id, &mut set),
-        (Span::Until, Some(id)) => ancestors(id, &mut set),
+        (Span::From, Some(id)) => descendants(all, id, &mut set),
+        (Span::Until, Some(id)) => ancestors(all, id, &mut set),
         (Span::Through, Some(id)) => {
-            descendants(id, &mut set);
-            ancestors(id, &mut set);
+            descendants(all, id, &mut set);
+            ancestors(all, id, &mut set);
         }
         _ => {}
     }
@@ -194,11 +232,12 @@ fn advancement_run(
     span: Span,
     criterion: bool,
 ) -> Result<i32, CommandError> {
+    let all = known();
     let id = if span == Span::Everything {
         None
     } else {
         let id = id_argument(ctx, "advancement")?;
-        if !advancements().contains_key(&id) {
+        if !all.advancements.contains_key(&id) {
             return Err(failure("advancement.advancementNotFound", vec![id]));
         }
         Some(id)
@@ -210,7 +249,8 @@ fn advancement_run(
             return Err(CommandError::failed("missing criterion"));
         };
         let id = id.clone().unwrap_or_default();
-        if !advancements()
+        if !all
+            .advancements
             .get(&id)
             .is_some_and(|a| a.criteria.contains(name))
         {
@@ -223,7 +263,7 @@ fn advancement_run(
     } else {
         None
     };
-    let set = selected(span, id.as_deref());
+    let set = selected(&all, span, id.as_deref());
     let mut tracker = Tracker::default();
     let mut rewards = Vec::new();
     {
@@ -232,7 +272,7 @@ fn advancement_run(
             let owned = game.more.advancements.entry(*uuid).or_default();
             let mut changed = 0;
             for adv in &set {
-                let known = &advancements()[adv];
+                let known = &all.advancements[adv];
                 let criteria = match &criterion {
                     Some(name) => std::slice::from_ref(name),
                     None => &known.criteria[..],
@@ -260,7 +300,7 @@ fn advancement_run(
         // recipes are known at once, for the commands that ask next.
         for (uuid, adv) in rewards {
             let recipes = super::recipe_unlock::reward_recipes(adv);
-            super::recipe_unlock::learn(&mut game.more, uuid, recipes);
+            super::recipe_unlock::learn(&mut game.more, uuid, &recipes);
         }
         if tracker.total() != 0 {
             game.more.advancements_rev = game.more.advancements_rev.wrapping_add(1);
@@ -361,10 +401,10 @@ fn advancement_tree() -> NodeBuilder<Source> {
 
 fn recipe_run(ctx: &CommandContext<Source>, give: bool, all: bool) -> Result<i32, CommandError> {
     let wanted: BTreeSet<String> = if all {
-        recipes().clone()
+        known().recipes.clone()
     } else {
         let id = id_argument(ctx, "recipe")?;
-        if !recipes().contains(&id) {
+        if !known().recipes.contains(&id) {
             return Err(failure("recipe.notFound", vec![id]));
         }
         BTreeSet::from([id])
@@ -448,13 +488,13 @@ mod tests {
 
     #[test]
     fn advancement_spans_follow_the_parent_chain() {
-        let all = advancements();
-        if all.is_empty() {
+        let all = known();
+        if all.advancements.is_empty() {
             return; // no extracted vanilla data on this machine
         }
-        let from = selected(Span::From, Some("minecraft:story/root"));
+        let from = selected(&all, Span::From, Some("minecraft:story/root"));
         assert!(from.contains("minecraft:story/mine_stone"));
-        let until = selected(Span::Until, Some("minecraft:story/mine_stone"));
+        let until = selected(&all, Span::Until, Some("minecraft:story/mine_stone"));
         assert_eq!(
             until,
             BTreeSet::from([
@@ -462,7 +502,7 @@ mod tests {
                 "minecraft:story/root".to_owned()
             ])
         );
-        assert!(selected(Span::Everything, None).len() > 100);
+        assert!(selected(&all, Span::Everything, None).len() > 100);
     }
 
     #[test]

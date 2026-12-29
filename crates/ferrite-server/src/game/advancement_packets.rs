@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ferrite_protocol::{Encode, VarInt};
 use uuid::Uuid;
@@ -28,6 +28,11 @@ pub struct Entry {
     pub hidden: bool,
     pub frame: String,
     pub announce: bool,
+    /// The title and description of a data pack's advancement; the game's own have language keys.
+    pub title: Option<serde_json::Value>,
+    pub description: Option<serde_json::Value>,
+    /// Whether it has a display. Without one only its rewards matter.
+    pub displayed: bool,
     pub requirements: Vec<Vec<String>>,
     pub wire: Vec<u8>,
 }
@@ -56,6 +61,9 @@ pub fn parse(json: &str) -> Vec<Entry> {
                 hidden: item["hidden"].as_bool().unwrap_or(false),
                 frame: item["frame"].as_str().unwrap_or("task").to_owned(),
                 announce: item["announce"].as_bool().unwrap_or(false),
+                title: None,
+                description: None,
+                displayed: true,
                 requirements: item["requirements"]
                     .as_array()?
                     .iter()
@@ -76,21 +84,21 @@ pub fn parse(json: &str) -> Vec<Entry> {
         .collect()
 }
 
-fn entries() -> &'static BTreeMap<String, Entry> {
-    static ALL: OnceLock<BTreeMap<String, Entry>> = OnceLock::new();
+/// The advancements in use, data packs included.
+fn entries() -> Arc<BTreeMap<String, Entry>> {
+    super::packs::current().advancements()
+}
+
+/// The game's own advancements that are shown.
+pub fn vanilla() -> &'static Arc<BTreeMap<String, Entry>> {
+    static ALL: OnceLock<Arc<BTreeMap<String, Entry>>> = OnceLock::new();
     ALL.get_or_init(|| {
         let path =
             ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
                 .join("ferrite/advancements.json");
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|text| {
-                parse(&text)
-                    .into_iter()
-                    .map(|e| (e.id.clone(), e))
-                    .collect()
-            })
-            .unwrap_or_default()
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let all = parse(&text).into_iter().map(|e| (e.id.clone(), e));
+        Arc::new(all.collect())
     })
 }
 
@@ -110,7 +118,7 @@ pub fn is_done(entry: &Entry, owned: &BTreeSet<String>) -> bool {
 /// generations of descendants; a hidden one stays out until it or a descendant is finished.
 fn visible_set(all: &BTreeMap<String, Entry>, owned: &BTreeSet<String>) -> BTreeSet<String> {
     let mut visible = BTreeSet::new();
-    for entry in all.values().filter(|entry| is_done(entry, owned)) {
+    for entry in (all.values()).filter(|entry| entry.displayed && is_done(entry, owned)) {
         let mut current = Some(entry);
         // An ancestor that is already in has its own ancestors in too.
         while let Some(node) = current
@@ -119,7 +127,7 @@ fn visible_set(all: &BTreeMap<String, Entry>, owned: &BTreeSet<String>) -> BTree
             current = node.parent.as_deref().and_then(|parent| all.get(parent));
         }
     }
-    for entry in all.values() {
+    for entry in all.values().filter(|entry| entry.displayed) {
         let mut current = Some(entry);
         for _ in 0..=VISIBILITY_DEPTH {
             let Some(node) = current else { break };
@@ -127,7 +135,7 @@ fn visible_set(all: &BTreeMap<String, Entry>, owned: &BTreeSet<String>) -> BTree
                 visible.insert(entry.id.clone());
                 break;
             }
-            if node.hidden {
+            if node.hidden || !node.displayed {
                 break;
             }
             current = node.parent.as_deref().and_then(|parent| all.get(parent));
@@ -202,6 +210,8 @@ pub fn save(dir: &Path, uuid: &Uuid, owned: &BTreeSet<String>) {
 pub struct AdvancementSync {
     /// Advancements players finished since the last drain, for announcements and rewards.
     pub completed: Vec<(Uuid, String)>,
+    /// The generation of data packs `sent` is from.
+    generation: u64,
     sent: HashMap<Uuid, (BTreeSet<String>, BTreeSet<String>)>,
 }
 
@@ -214,7 +224,13 @@ impl AdvancementSync {
         persist: Option<&Path>,
     ) -> Vec<(Uuid, Vec<u8>)> {
         self.sent.retain(|uuid, _| online.contains_key(uuid));
-        let all = entries();
+        let packs = super::packs::current();
+        if self.generation != packs.number {
+            // Everyone is sent the whole tree again (`PlayerAdvancements.reload`).
+            self.generation = packs.number;
+            self.sent.clear();
+        }
+        let all = &*packs.advancements();
         if all.is_empty() {
             return Vec::new();
         }
@@ -268,28 +284,37 @@ impl AdvancementSync {
 }
 
 /// `Advancement.name`: the title in brackets, which shows the description when pointed at.
-/// Everything is translatable so that each client sees its own language. `None` for advancements
-/// that are never shown, as those for recipes.
+/// The game's own are translatable so that each client sees its own language. `None` for
+/// advancements that are never shown, as those for recipes.
 pub fn name_component(id: &str) -> Option<ferrite_protocol::types::PlainText> {
-    let entry = entries().get(id)?;
+    let entries = entries();
+    let entry = entries.get(id)?;
     let path = id
         .strip_prefix("minecraft:")
         .unwrap_or(id)
         .replace('/', ".");
-    super::commands::translate(&format!("advancements.{path}.title"))?;
     let color = match entry.frame.as_str() {
         "challenge" => "dark_purple",
         _ => "green",
     };
-    let text = |suffix: &str| {
-        let key = format!("advancements.{path}.{suffix}");
-        let english = super::feedback::render(&key, &[]);
-        serde_json::json!({ "translate": key, "fallback": english })
+    let (title, description) = match (&entry.title, &entry.description) {
+        (Some(title), Some(description)) => (title.clone(), description.clone()),
+        _ => {
+            super::commands::translate(&format!("advancements.{path}.title"))?;
+            let text = |suffix: &str| {
+                let key = format!("advancements.{path}.{suffix}");
+                let english = super::feedback::render(&key, &[]);
+                serde_json::json!({ "translate": key, "fallback": english })
+            };
+            (text("title"), text("description"))
+        }
     };
-    let mut tooltip = text("title");
+    let mut tooltip = as_object(&title);
     tooltip["color"] = color.into();
-    tooltip["extra"] = serde_json::json!([{ "text": "\n" }, text("description")]);
-    let mut name = text("title");
+    let mut extra = (tooltip["extra"].as_array().cloned()).unwrap_or_default();
+    extra.extend([serde_json::json!({ "text": "\n" }), description]);
+    tooltip["extra"] = extra.into();
+    let mut name = as_object(&title);
     name["hover_event"] = serde_json::json!({ "action": "show_text", "value": tooltip });
     let whole = serde_json::json!({
         "translate": "chat.square_brackets",
@@ -300,12 +325,22 @@ pub fn name_component(id: &str) -> Option<ferrite_protocol::types::PlainText> {
     Some(whole)
 }
 
+/// A text component in its long form, which more can be added to.
+fn as_object(text: &serde_json::Value) -> serde_json::Value {
+    match text {
+        serde_json::Value::Object(_) => text.clone(),
+        serde_json::Value::Array(parts) => serde_json::json!({ "text": "", "extra": parts }),
+        other => serde_json::json!({ "text": other }),
+    }
+}
+
 /// Translatable chat component for a finished advancement (`chat.type.advancement.*`).
 pub fn announcement_component(
     player: &str,
     id: &str,
 ) -> Option<ferrite_protocol::types::PlainText> {
-    let entry = entries().get(id)?;
+    let entries = entries();
+    let entry = entries.get(id)?;
     if !entry.announce {
         return None;
     }
@@ -341,6 +376,9 @@ mod tests {
             hidden,
             frame: "task".into(),
             announce: false,
+            title: None,
+            description: None,
+            displayed: true,
             requirements: groups
                 .iter()
                 .map(|g| g.iter().map(|c| (*c).to_owned()).collect())

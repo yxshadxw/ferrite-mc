@@ -32,12 +32,17 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public void setType(Material type) {
-        world.blockStore().setType(x, y, z, type);
+        setType(type, true);
     }
 
     @Override
     public void setType(Material type, boolean applyPhysics) {
-        setType(type);
+        Objects.requireNonNull(type, "type");
+        world.blockStore().setData(x, y, z, FerriteBlockData.of(type), applyPhysics);
+    }
+
+    private BlockStates.Physics physics() {
+        return BlockStates.physics(FerriteBlockData.state(getBlockData()));
     }
 
     @Override
@@ -82,11 +87,16 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public byte getLightFromSky() {
-        return isEmpty() ? (byte) 15 : (byte) 0;
+        int light = world.light("sky", x, y, z);
+        return light >= 0 ? (byte) light : isEmpty() ? (byte) 15 : (byte) 0;
     }
 
     @Override
     public byte getLightFromBlocks() {
+        int light = world.light("block", x, y, z);
+        if (light >= 0) {
+            return (byte) light;
+        }
         Material m = getType();
         if (m == Material.TORCH || m == Material.WALL_TORCH || m == Material.GLOWSTONE
                 || m == Material.SEA_LANTERN || m == Material.LANTERN || m == Material.LAVA
@@ -188,12 +198,13 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public boolean isPassable() {
-        return isPassableMaterial(getType());
+        return FerriteBlockData.boxes(physics(), getType()).isEmpty();
     }
 
     @Override
     public boolean isSolid() {
-        return isSolidMaterial(getType());
+        BlockStates.Physics physics = physics();
+        return physics == null ? isSolidMaterial(getType()) : physics.solid();
     }
 
     @Override
@@ -213,8 +224,8 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public boolean isReplaceable() {
-        Material m = getType();
-        return m.isAir() || m == Material.WATER || m == Material.LAVA;
+        BlockStates.Physics physics = physics();
+        return physics == null ? getType().isAir() || isLiquid() : physics.replaceable();
     }
 
     @Override
@@ -279,7 +290,7 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public BlockData getBlockData() {
-        return org.bukkit.Bukkit.createBlockData(getType());
+        return world.blockStore().getData(x, y, z);
     }
 
     @Override
@@ -290,7 +301,7 @@ public final class FerriteBlock extends UnsupportedBlockBase {
     @Override
     public void setBlockData(BlockData data, boolean applyPhysics) {
         Objects.requireNonNull(data, "data");
-        setType(data.getMaterial());
+        world.blockStore().setData(x, y, z, data, applyPhysics);
     }
 
     @Override
@@ -327,7 +338,7 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public BlockState getState(boolean useSnapshot) {
-        return new FerriteBlockState(this);
+        return FerriteBlockState.of(this, useSnapshot);
     }
 
     @Override
@@ -370,11 +381,14 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public boolean isValidTool(org.bukkit.inventory.ItemStack itemStack) {
-        Material mat = getType();
+        return isValidTool(getType(), itemStack);
+    }
+
+    static boolean isValidTool(Material mat, org.bukkit.inventory.ItemStack itemStack) {
         if (mat.isAir() || mat == Material.BEDROCK || mat == Material.BARRIER) {
             return false;
         }
-        if (isPreferredTool(itemStack)) {
+        if (isPreferredTool(mat, itemStack)) {
             return true;
         }
         String name = mat.name();
@@ -390,10 +404,14 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public boolean isPreferredTool(org.bukkit.inventory.ItemStack tool) {
+        return isPreferredTool(getType(), tool);
+    }
+
+    private static boolean isPreferredTool(Material block, org.bukkit.inventory.ItemStack tool) {
         if (tool == null || tool.isEmpty()) {
             return false;
         }
-        String blockName = getType().name();
+        String blockName = block.name();
         String toolName = tool.getType().name();
         if (toolName.endsWith("_PICKAXE")) {
             return blockName.contains("STONE")
@@ -439,8 +457,14 @@ public final class FerriteBlock extends UnsupportedBlockBase {
             return 0.0f;
         }
         org.bukkit.inventory.ItemStack hand = player.getInventory().getItemInMainHand();
+        float divisor = isValidTool(hand) ? 30.0f : 100.0f;
+        return toolSpeed(mat, hand) / divisor;
+    }
+
+    /** How much faster than a hand the tool digs the block. */
+    static float toolSpeed(Material block, org.bukkit.inventory.ItemStack hand) {
         float speed = 1.0f;
-        if (hand != null && !hand.isEmpty() && isPreferredTool(hand)) {
+        if (hand != null && !hand.isEmpty() && isPreferredTool(block, hand)) {
             String tn = hand.getType().name();
             if (tn.startsWith("NETHERITE_")) speed = 9.0f;
             else if (tn.startsWith("DIAMOND_")) speed = 8.0f;
@@ -449,8 +473,7 @@ public final class FerriteBlock extends UnsupportedBlockBase {
             else if (tn.startsWith("STONE_")) speed = 4.0f;
             else if (tn.startsWith("WOODEN_")) speed = 2.0f;
         }
-        float divisor = isValidTool(hand) ? 30.0f : 100.0f;
-        return speed / divisor;
+        return speed;
     }
 
     @Override
@@ -471,7 +494,10 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public org.bukkit.block.PistonMoveReaction getPistonMoveReaction() {
-        Material m = getType();
+        return FerriteBlockData.pistonReaction(physics(), getType());
+    }
+
+    static org.bukkit.block.PistonMoveReaction pistonReaction(Material m) {
         if (m == Material.BEDROCK
                 || m == Material.OBSIDIAN
                 || m == Material.CRYING_OBSIDIAN
@@ -515,33 +541,18 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public org.bukkit.util.BoundingBox getBoundingBox() {
-        if (isEmpty()) {
+        java.util.List<org.bukkit.util.BoundingBox> boxes = FerriteBlockData.boxes(physics(), getType());
+        if (boxes.isEmpty()) {
             return new org.bukkit.util.BoundingBox(x, y, z, x, y, z);
         }
-        return new org.bukkit.util.BoundingBox(x, y, z, x + 1.0, y + 1.0, z + 1.0);
+        org.bukkit.util.BoundingBox all = boxes.get(0).clone();
+        boxes.forEach(all::union);
+        return all.shift(x, y, z);
     }
 
     @Override
     public org.bukkit.util.VoxelShape getCollisionShape() {
-        final java.util.Collection<org.bukkit.util.BoundingBox> boxes =
-                isPassable() ? java.util.List.of() : java.util.List.of(getBoundingBox());
-        return new org.bukkit.util.VoxelShape() {
-            @Override
-            public java.util.Collection<org.bukkit.util.BoundingBox> getBoundingBoxes() {
-                return boxes;
-            }
-
-            @Override
-            public boolean overlaps(org.bukkit.util.BoundingBox other) {
-                Objects.requireNonNull(other, "other");
-                for (org.bukkit.util.BoundingBox box : boxes) {
-                    if (box.overlaps(other)) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-        };
+        return FerriteBlockData.shape(FerriteBlockData.boxes(physics(), getType()));
     }
 
     @Override
@@ -607,7 +618,11 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public org.bukkit.SoundGroup getBlockSoundGroup() {
-        String name = getType().name();
+        return soundGroup(getType());
+    }
+
+    static org.bukkit.SoundGroup soundGroup(Material material) {
+        String name = material.name();
         final org.bukkit.Sound b, s, p, h, f;
         if (name.contains("WOOD") || name.contains("LOG") || name.contains("PLANKS")) {
             b = org.bukkit.Sound.BLOCK_WOOD_BREAK;
@@ -697,7 +712,7 @@ public final class FerriteBlock extends UnsupportedBlockBase {
 
     @Override
     public boolean isSuffocating() {
-        return isOccludingMaterial(getType());
+        return getBlockData().isOccluding();
     }
 
     @Override

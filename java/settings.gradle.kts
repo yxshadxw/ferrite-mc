@@ -39,3 +39,6 @@ if (fixturesDir.resolve("typical-plugin").isDirectory) {
 if (fixturesDir.resolve("nms-plugin").isDirectory) {
     include(":fixtures:nms-plugin")
 }
+if (fixturesDir.resolve("world-plugin").isDirectory) {
+    include(":fixtures:world-plugin")
+}

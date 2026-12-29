@@ -61,16 +61,16 @@ pub fn new_primed_tnt_owned(pos: Vec3, fuse: i32, owner: Option<uuid::Uuid>) -> 
 pub fn tick_tnt(store: &mut EntityStore, blocks: &impl BlockGetter) -> Vec<Vec3> {
     tick_tnt_with_owners(store, blocks)
         .into_iter()
-        .map(|(pos, _)| pos)
+        .map(|(pos, ..)| pos)
         .collect()
 }
 
-/// Ticks every primed TNT in the store; returns `(position, igniter_owner)` for each TNT whose
+/// Ticks every primed TNT in the store; returns `(position, igniter_owner, uuid)` for each TNT whose
 /// fuse ended so the explosion attributes mob/player kills to the igniter (vanilla `PrimedTnt.owner`).
 pub fn tick_tnt_with_owners(
     store: &mut EntityStore,
     blocks: &impl BlockGetter,
-) -> Vec<(Vec3, Option<uuid::Uuid>)> {
+) -> Vec<(Vec3, Option<uuid::Uuid>, uuid::Uuid)> {
     if !store.has_tnt() {
         return Vec::new();
     }
@@ -84,12 +84,12 @@ pub fn tick_tnt_with_owners(
         if data.kind != kind || data.fuse.is_none() {
             continue;
         }
-        let owner = data.origin_owner;
+        let (owner, uuid) = (data.origin_owner, data.uuid);
         if store.flags(key).unwrap().has(Flags::REMOVED) {
             continue;
         }
         if let Some(pos) = tick_primed_tnt(store, key, blocks) {
-            explosions.push((pos, owner));
+            explosions.push((pos, owner, uuid));
         }
     }
     explosions

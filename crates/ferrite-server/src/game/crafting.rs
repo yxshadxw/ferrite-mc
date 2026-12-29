@@ -1,14 +1,15 @@
 //! Crafting recipes for container menus, matched with `ferrite-recipe`.
 
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use std::collections::{HashMap, HashSet};
 
+use super::brew_recipes::BrewRecipes;
+use super::plugin_recipes::Precise;
 use ferrite_inventory::{CookingOutput, Crafter, EnchantRules, FurnaceKind, NoCrafting};
-use ferrite_item::{Component, ItemStack, PotionContents, Trim, component_ids};
+use ferrite_item::{Component, ItemStack, Trim, component_ids};
 use ferrite_nbt::{Compound, List, Tag};
-use ferrite_recipe::{CookingKind, RecipeBook, RecipeKind};
+use ferrite_recipe::{CookingKind, Recipe, RecipeBook, RecipeKind};
 use serde_json::Value;
 
 /// Vanilla `CraftingMenu.slotChangedCraftingGrid`: the grid's result from the recipe book.
@@ -17,13 +18,35 @@ use serde_json::Value;
 /// are assembled by [`special_craft`]. A transmute recipe (dyeing a shulker box or bundle,
 /// cloning a map) keeps the components of its input stack, as `TransmuteRecipe.assemble` does
 /// with `transmuteCopy`; every other ordinary result is its item and count.
-struct RecipeCrafter(RecipeBook);
+pub(super) struct RecipeCrafter(RecipeBook, BrewRecipes, HashMap<String, Precise>);
+
+/// The stack a recipe's `result` describes.
+fn result_stack(result: &ferrite_recipe::ItemStack) -> Option<ItemStack> {
+    let count = i32::try_from(result.count).ok()?;
+    let mut stack = ItemStack::from_name(&result.item)?.copy_with_count(count);
+    add_components(&mut stack, result);
+    Some(stack)
+}
+
+/// Puts the components a recipe's `result` lists on `stack`.
+fn add_components(stack: &mut ItemStack, result: &ferrite_recipe::ItemStack) {
+    let listed = result.components.as_ref().and_then(Value::as_object);
+    for (name, value) in listed.into_iter().flatten() {
+        if let Some(id) = ferrite_item::component_id(name)
+            && let Some(tag) = ferrite_loot::json_to_tag(value)
+        {
+            stack.components.insert(id, Component::from_nbt(id, &tag));
+        }
+    }
+}
 
 /// A matched crafting recipe: its id and its result.
 struct Crafted {
     id: String,
     item: String,
     count: u32,
+    /// What an ordinary recipe makes.
+    result: Option<ItemStack>,
     /// The matched recipe when it is a transmute recipe.
     transmute: Option<ferrite_recipe::CraftingTransmute>,
     /// A special recipe's fully assembled stack.
@@ -39,7 +62,15 @@ impl RecipeCrafter {
             .iter()
             .map(|stack| if stack.is_empty() { None } else { stack.name() })
             .collect();
-        let Some(recipe) = self.0.match_crafting(&names, width, height) else {
+        let found = self.exact_first(
+            |allow| {
+                (self.0.match_crafting_where(&names, width, height, allow))
+                    .into_iter()
+                    .collect()
+            },
+            |precise, recipe| precise.fits(recipe, grid, width, self.0.tags()),
+        );
+        let Some(recipe) = found.first() else {
             return self.special(grid);
         };
         if let RecipeKind::CraftingTransmute(transmute) = &recipe.kind {
@@ -52,6 +83,7 @@ impl RecipeCrafter {
                     .map(|result| result.item.clone())
                     .unwrap_or_default(),
                 count: transmute.result.as_ref().map_or(1, |result| result.count),
+                result: None,
                 transmute: Some(transmute.clone()),
                 assembled: None,
             });
@@ -61,9 +93,32 @@ impl RecipeCrafter {
             id: recipe.id.clone(),
             item: result.item.clone(),
             count: result.count,
+            result: self.result_of(recipe),
             transmute: None,
             assembled: None,
         })
+    }
+
+    /// What `find` comes up with among the recipes with exact ingredients that `fits` agrees to,
+    /// else among the others.
+    fn exact_first<'a>(
+        &self,
+        find: impl Fn(&dyn Fn(&Recipe) -> bool) -> Vec<&'a Recipe>,
+        fits: impl Fn(&Precise, &Recipe) -> bool,
+    ) -> Vec<&'a Recipe> {
+        if self.2.is_empty() {
+            return find(&|_| true);
+        }
+        let exact = |recipe: &Recipe| self.2.get(&recipe.id).filter(|all| all.is_exact());
+        let mut found = find(&|recipe| exact(recipe).is_some_and(|all| fits(all, recipe)));
+        found.extend(find(&|recipe| exact(recipe).is_none()));
+        found
+    }
+
+    /// The stack an ordinary recipe makes.
+    fn result_of(&self, recipe: &Recipe) -> Option<ItemStack> {
+        let precise = self.2.get(&recipe.id).and_then(|all| all.result.clone());
+        precise.or_else(|| result_stack(recipe.result()?))
     }
 
     /// Tries every loaded `crafting_special_*` recipe. Only one can match a grid, so the first
@@ -82,6 +137,7 @@ impl RecipeCrafter {
                 id: recipe.id.clone(),
                 item: String::new(),
                 count: 0,
+                result: None,
                 transmute: None,
                 assembled: Some(assembled),
             });
@@ -152,12 +208,19 @@ impl RecipeCrafter {
     /// The cooking recipe of any kind (campfires included) for `input`.
     fn cooking_of(&self, kind: CookingKind, input: &ItemStack) -> Option<CookingOutput> {
         let name = input.name()?;
-        let recipe = self.0.match_cooking(kind, name)?;
+        let found = self.exact_first(
+            |allow| {
+                (self.0.match_cooking_where(kind, name, allow))
+                    .into_iter()
+                    .collect()
+            },
+            |precise, _| precise.accepts("ingredient", input),
+        );
+        let recipe = *found.first()?;
         let RecipeKind::Cooking(cooking) = &recipe.kind else {
             return None;
         };
-        let result = ItemStack::from_name(&cooking.result.item)?
-            .copy_with_count(i32::try_from(cooking.result.count).ok()?);
+        let result = self.result_of(recipe)?;
         Some(CookingOutput {
             result,
             cook_time: i32::try_from(cooking.cooking_time).ok()?,
@@ -677,25 +740,12 @@ static ENCHANTMENTS: OnceLock<HashMap<String, EnchantEntry>> = OnceLock::new();
 /// Loads every enchantment's maximum level, anvil weight, supported items and exclusive set.
 fn enchantments() -> &'static HashMap<String, EnchantEntry> {
     ENCHANTMENTS.get_or_init(|| {
-        let Some(dir) = data_dir() else {
-            return HashMap::new();
-        };
         let mut map = HashMap::new();
-        let curses = enchantment_tag(&dir, "#minecraft:curse");
-        let Ok(files) = std::fs::read_dir(dir.join("enchantment")) else {
-            return map;
+        let members = |reference: &str| -> HashSet<String> {
+            (super::pack_startup::members("enchantment", reference).into_iter()).collect()
         };
-        for file in files.flatten() {
-            let path = file.path();
-            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
-                continue;
-            };
+        let curses = members("#minecraft:curse");
+        for (id, json) in super::pack_startup::files("enchantment") {
             let int = |key: &str| json.get(key).and_then(serde_json::Value::as_i64);
             let (Some(max_level), Some(anvil_cost), Some(supported)) = (
                 int("max_level"),
@@ -708,7 +758,7 @@ fn enchantments() -> &'static HashMap<String, EnchantEntry> {
             let exclusive = json
                 .get("exclusive_set")
                 .and_then(serde_json::Value::as_str)
-                .map(|reference| enchantment_tag(&dir, reference))
+                .map(members)
                 .unwrap_or_default();
             let min_cost = {
                 let field = |name: &str| {
@@ -720,11 +770,12 @@ fn enchantments() -> &'static HashMap<String, EnchantEntry> {
                 };
                 (field("base"), field("per_level_above_first"))
             };
+            let curse = curses.contains(&id);
             map.insert(
-                format!("minecraft:{stem}"),
+                id,
                 EnchantEntry {
                     min_cost,
-                    curse: curses.contains(&format!("minecraft:{stem}")),
+                    curse,
                     max_level: i32::try_from(max_level).unwrap_or(1),
                     anvil_cost: i32::try_from(anvil_cost).unwrap_or(1),
                     supported: supported.to_owned(),
@@ -734,30 +785,6 @@ fn enchantments() -> &'static HashMap<String, EnchantEntry> {
         }
         map
     })
-}
-
-/// The enchantments in an enchantment tag reference such as `#minecraft:exclusive_set/damage`.
-fn enchantment_tag(dir: &Path, reference: &str) -> HashSet<String> {
-    let Some(tag) = reference.strip_prefix('#') else {
-        return HashSet::from([reference.to_owned()]);
-    };
-    let path = dir.join("tags/enchantment").join(format!(
-        "{}.json",
-        tag.strip_prefix("minecraft:").unwrap_or(tag)
-    ));
-    let Some(json) = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    else {
-        return HashSet::new();
-    };
-    json.get("values")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .flat_map(|value| enchantment_tag(dir, value))
-        .collect()
 }
 
 impl Crafter for RecipeCrafter {
@@ -808,9 +835,13 @@ impl Crafter for RecipeCrafter {
                 }
                 let count = i32::try_from(crafted.count).ok()?;
                 if let Some(transmute) = &crafted.transmute {
-                    return self.transmute(grid, transmute, &crafted.item, count);
+                    let mut out = self.transmute(grid, transmute, &crafted.item, count)?;
+                    if let Some(result) = &transmute.result {
+                        add_components(&mut out, result);
+                    }
+                    return Some(out);
                 }
-                Some(ItemStack::from_name(&crafted.item)?.copy_with_count(count))
+                crafted.result
             })
             .unwrap_or_default()
     }
@@ -869,57 +900,42 @@ impl Crafter for RecipeCrafter {
     }
 
     fn brew(&self, ingredient: &ItemStack, bottle: &ItemStack) -> Option<ItemStack> {
-        if ingredient.is_empty() || bottle.is_empty() {
-            return None;
-        }
-        let contents = match bottle.effective_component(component_ids::POTION_CONTENTS) {
-            Some(Component::PotionContents(contents)) => contents,
-            _ => return None,
-        };
-        let brewed = ferrite_recipe::brewing::mix(
-            ingredient.name()?,
-            bottle.name()?,
-            contents.potion.as_deref(),
-        )?;
-        let mut out = bottle.clone();
-        if let Some(item) = brewed.item {
-            out.item = ItemStack::from_name(item)?.item;
-        }
-        let potion = brewed
-            .potion
-            .map_or_else(|| contents.potion.clone(), |potion| Some(potion.to_owned()));
-        out.components.insert(
-            component_ids::POTION_CONTENTS,
-            Component::PotionContents(PotionContents { potion, ..contents }),
-        );
-        Some(out)
+        self.1.brew(ingredient, bottle)
     }
 
     fn is_brewing_ingredient(&self, item: &ItemStack) -> bool {
-        item.name()
-            .is_some_and(ferrite_recipe::brewing::is_ingredient)
+        self.1.is_reagent(item)
     }
 
     fn burn_time(&self, item: &ItemStack) -> i32 {
-        fuel_burn_time(FurnaceKind::Furnace, item)
+        self.furnace_burn_time(FurnaceKind::Furnace, item)
     }
 
+    /// `FuelValues.burnDuration`: an item's `minecraft:cooking_fuel` component names the number
+    /// provider with the ticks. Blast furnaces and smokers are `#fast_cooking` blocks.
     fn furnace_burn_time(&self, kind: FurnaceKind, item: &ItemStack) -> i32 {
-        fuel_burn_time(kind, item)
+        let Some(Component::Opaque(Tag::Compound(fuel))) =
+            item.effective_component(component_ids::COOKING_FUEL)
+        else {
+            return 0;
+        };
+        let fast = kind != FurnaceKind::Furnace;
+        fuel.get("burn_time")
+            .map_or(0, |provider| self.1.burn_time(provider, fast))
     }
 
     fn stonecutting(&self, input: &ItemStack) -> Vec<ItemStack> {
         let Some(name) = input.name() else {
             return Vec::new();
         };
-        self.0
-            .stonecutting_options(name)
-            .into_iter()
-            .filter_map(|recipe| {
-                let result = recipe.result()?;
-                let count = i32::try_from(result.count).ok()?;
-                Some(ItemStack::from_name(&result.item)?.copy_with_count(count))
-            })
+        let mut found = self.exact_first(
+            |allow| self.0.stonecutting_options_where(name, allow),
+            |precise, _| precise.accepts("ingredient", input),
+        );
+        // Clients name an option by its place in the list they were sent.
+        found.sort_by(|a, b| a.id.cmp(&b.id));
+        (found.into_iter())
+            .filter_map(|recipe| self.result_of(recipe))
             .collect()
     }
 
@@ -982,11 +998,28 @@ impl RecipeCrafter {
         addition: &ItemStack,
     ) -> Option<(String, ItemStack)> {
         let base_stack = base;
+        let given = [
+            ("template", template),
+            ("base", base),
+            ("addition", addition),
+        ];
         let name_of = |stack: &ItemStack| if stack.is_empty() { None } else { stack.name() };
         let base = name_of(base)?;
         let (template, addition) = (name_of(template), name_of(addition));
         let tags = self.0.tags();
-        for recipe in self.0.recipes() {
+        let smithing = |allow: &dyn Fn(&Recipe) -> bool| {
+            let all = self.0.recipes().iter().filter(|recipe| {
+                matches!(
+                    recipe.kind,
+                    RecipeKind::SmithingTrim(_) | RecipeKind::SmithingTransform(_)
+                )
+            });
+            all.filter(|recipe| allow(recipe)).collect()
+        };
+        let accepts = |precise: &Precise, _: &Recipe| {
+            (given.iter()).all(|(name, stack)| precise.accepts(name, stack))
+        };
+        for recipe in self.exact_first(smithing, accepts) {
             if let RecipeKind::SmithingTrim(trim) = &recipe.kind {
                 if !slot_matches(&trim.template, template, tags)
                     || !trim.base.matches(base, tags)
@@ -1024,12 +1057,22 @@ impl RecipeCrafter {
             {
                 continue;
             }
+            let precise = self.2.get(&recipe.id);
+            if precise.is_some_and(|precise| precise.fresh) {
+                return Some((recipe.id.clone(), self.result_of(recipe)?));
+            }
             let count = i32::try_from(transform.result.count).ok()?;
             // Vanilla `TransmuteRecipe.createWithOriginalComponents`: the result item keeps the
             // base item's components (enchantments, name, damage), so an enchanted diamond
             // sword upgrades to an enchanted netherite sword.
             let mut out = base_stack.copy_with_count(count);
             out.item = ItemStack::from_name(&transform.result.item)?.item;
+            add_components(&mut out, &transform.result);
+            if let Some(result) = precise.and_then(|precise| precise.result.as_ref()) {
+                for (id, component) in result.components.added() {
+                    out.components.insert(id, component.clone());
+                }
+            }
             return Some((recipe.id.clone(), out));
         }
         None
@@ -1068,93 +1111,40 @@ fn trim_material_of(item: &str) -> Option<&'static str> {
     })
 }
 
-/// Burn ticks of a fuel in a furnace of `kind` (vanilla `FuelValues.burnDuration`), or 0 when the
-/// item is no fuel.
-///
-/// 26.3 moved the table into data: an item's `minecraft:cooking_fuel` component names a
-/// `context_int_provider/cooking/time_*` provider, which divides a base time by the
-/// `fast_burn_time_reduction_factor` (2) in a `block/fast_cooking` block (blast furnace and
-/// smoker) and by `normal_burn_time_reduction_factor` (1) otherwise.
-fn fuel_burn_time(kind: FurnaceKind, item: &ItemStack) -> i32 {
-    let Some(Component::Opaque(Tag::Compound(fuel))) =
-        item.effective_component(component_ids::COOKING_FUEL)
-    else {
-        return 0;
-    };
-    let Some(Tag::String(provider)) = fuel.get("burn_time") else {
-        return 0;
-    };
-    let provider = provider.strip_prefix("minecraft:").unwrap_or(provider);
-    let provider = provider.strip_prefix("cooking/").unwrap_or(provider);
-    let Some(&base) = fuel_times().get(provider) else {
-        return 0;
-    };
-    match kind {
-        FurnaceKind::Furnace => base,
-        FurnaceKind::BlastFurnace | FurnaceKind::Smoker => base / 2,
-    }
-}
-
-/// The base burn ticks of every `context_int_provider/cooking/time_*` provider.
-fn fuel_times() -> &'static HashMap<String, i32> {
-    static TIMES: OnceLock<HashMap<String, i32>> = OnceLock::new();
-    TIMES.get_or_init(|| {
-        let mut times = HashMap::new();
-        let Some(dir) = data_dir() else {
-            return times;
-        };
-        let Ok(entries) = std::fs::read_dir(dir.join("context_int_provider/cooking")) else {
-            return times;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            let base = value
-                .get("left")
-                .and_then(Value::as_i64)
-                .and_then(|base| i32::try_from(base).ok());
-            if let (true, Some(base)) = (name.starts_with("time_"), base) {
-                times.insert(name.to_owned(), base);
-            }
-        }
-        times
-    })
-}
-
-/// The generated vanilla data pack: `vanilla/26.3/generated` under the working directory, or
-/// the repository checkout this binary was built from.
-fn data_dir() -> Option<PathBuf> {
-    let dir = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft");
-    dir.join("recipe").is_dir().then_some(dir)
-}
-
-fn load() -> Option<RecipeCrafter> {
-    let Some(dir) = data_dir() else {
+/// The recipes of `source` that can be used, with what is wrong with the others.
+pub(super) fn load(
+    source: &dyn ferrite_datapack::Source,
+) -> (Option<Arc<RecipeCrafter>>, Vec<String>) {
+    let files = source.entries("recipe");
+    if files.is_empty() {
         tracing::warn!("no vanilla recipe data found; crafting is disabled");
-        return None;
-    };
-    match RecipeBook::load(&dir) {
-        Ok(book) => {
-            tracing::info!(recipes = book.len(), "loaded crafting recipes");
-            Some(RecipeCrafter(book))
-        }
-        Err(error) => {
-            tracing::error!(%error, "failed to load recipes; crafting is disabled");
-            None
+        return (None, Vec::new());
+    }
+    let (tags, _) = ferrite_datapack::resolve_tags(&source.entries("tags/item"), &|_| true);
+    let tags = ferrite_recipe::ItemTags::from_resolved(&tags);
+    let (book, failures) = RecipeBook::from_entries(&files, tags);
+    let mut failures: Vec<String> = (failures.into_iter())
+        .map(|(_, error)| error.to_string())
+        .collect();
+    for recipe in book.recipes() {
+        if let Some(result) = recipe.result()
+            && ItemStack::from_name(&result.item).is_none()
+        {
+            failures.push(format!("recipe {}: no item {}", recipe.id, result.item));
         }
     }
+    let (brewing, bad) = BrewRecipes::read(source, &files);
+    failures.extend(bad);
+    tracing::info!(recipes = book.len(), "loaded crafting recipes");
+    (
+        Some(Arc::new(RecipeCrafter(
+            book,
+            brewing,
+            Precise::read(&files),
+        ))),
+        failures,
+    )
 }
-
-static BOOK: OnceLock<Option<RecipeCrafter>> = OnceLock::new();
 
 /// Loads the recipe book on a background thread so cold boot is not blocked and the first
 /// crafting click does not stall a region tick.
@@ -1162,7 +1152,7 @@ pub fn preload() {
     let _ = std::thread::Builder::new()
         .name("ferrite-crafting-recipes".into())
         .spawn(|| {
-            BOOK.get_or_init(load);
+            super::packs::current().recipes();
         });
 }
 
@@ -1171,60 +1161,146 @@ pub fn crafter_recipe(grid: &[ItemStack], width: usize) -> Option<String> {
     if width == 0 || !grid.len().is_multiple_of(width) {
         return None;
     }
-    BOOK.get_or_init(load)
-        .as_ref()?
+    super::packs::current()
+        .recipes()?
         .find(grid, width, grid.len() / width)
         .map(|crafted| crafted.id)
 }
 
 /// Campfire cooking for `input`: the vanilla `campfire_cooking` recipe.
 pub fn campfire_recipe(input: &ItemStack) -> Option<CookingOutput> {
-    BOOK.get_or_init(load)
-        .as_ref()?
+    super::packs::current()
+        .recipes()?
         .cooking_of(CookingKind::CampfireCooking, input)
 }
 
-/// Encodes the vanilla smithing trim recipe book entries at runtime (they have no fixed result
-/// item, so their preview is generated from the pattern). `index_of` assigns each recipe id a
-/// display id.
-pub(super) fn smithing_trim_book_entries(
-    index_of: &mut dyn FnMut(&str) -> i32,
-) -> Vec<(String, super::recipe_wire::Encoded)> {
-    let Some(book) = BOOK.get_or_init(load).as_ref() else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for recipe in book.0.recipes() {
-        if matches!(recipe.kind, RecipeKind::SmithingTrim(_)) {
-            let index = index_of(&recipe.id);
-            if let Some(encoded) = super::recipe_wire::encode_entry(
-                recipe,
-                book.0.tags(),
-                index,
-                None,
-                &ItemStack::empty(),
-            ) {
-                entries.push((recipe.id.clone(), encoded));
-            }
-        }
+impl RecipeCrafter {
+    pub(super) fn recipes(&self) -> &[ferrite_recipe::Recipe] {
+        self.0.recipes()
     }
-    entries
+
+    /// The recipe book entry of one recipe. A smithing trim has no fixed result; its preview comes
+    /// from the pattern.
+    pub(super) fn encode(
+        &self,
+        recipe: &ferrite_recipe::Recipe,
+        index: i32,
+        group: Option<i32>,
+    ) -> Option<super::recipe_wire::Encoded> {
+        let result = match recipe.result() {
+            Some(_) => self.result_of(recipe)?,
+            None => ItemStack::empty(),
+        };
+        super::recipe_wire::encode_entry(recipe, self.0.tags(), index, group, &result)
+    }
+
+    /// The body of `update_recipes` for these recipes; `base` is the game's own.
+    pub(super) fn update_body(&self, base: &[u8]) -> Option<Vec<u8>> {
+        let result_of = |recipe: &Recipe| self.result_of(recipe);
+        super::recipe_wire::update_body(base, &self.0, &|_| true, &[], &result_of)
+    }
+}
+
+/// The recipes in use when each question is asked, so a menu that is open during `/reload` goes
+/// on with the new ones.
+struct LiveCrafter;
+
+fn with_live<T>(ask: impl FnOnce(&dyn Crafter) -> T) -> T {
+    match super::packs::current().recipes() {
+        Some(book) => ask(&*book),
+        None => ask(&NoCrafting),
+    }
+}
+
+impl Crafter for LiveCrafter {
+    fn craft(&self, grid: &[ItemStack], width: usize) -> ItemStack {
+        with_live(|crafter| crafter.craft(grid, width))
+    }
+
+    fn enchantment_rules(&self, enchantment: &str, item: &ItemStack) -> Option<EnchantRules> {
+        with_live(|crafter| crafter.enchantment_rules(enchantment, item))
+    }
+
+    fn enchantments_exclusive(&self, a: &str, b: &str) -> bool {
+        with_live(|crafter| crafter.enchantments_exclusive(a, b))
+    }
+
+    fn grindstone_enchantment(&self, enchantment: &str, level: i32) -> Option<(i32, bool)> {
+        with_live(|crafter| crafter.grindstone_enchantment(enchantment, level))
+    }
+
+    fn random_below(&self, bound: i32) -> i32 {
+        with_live(|crafter| crafter.random_below(bound))
+    }
+
+    fn recipe_id(&self, grid: &[ItemStack], width: usize) -> Option<String> {
+        with_live(|crafter| crafter.recipe_id(grid, width))
+    }
+
+    fn remainder(&self, grid: &[ItemStack], width: usize) -> Option<usize> {
+        with_live(|crafter| crafter.remainder(grid, width))
+    }
+
+    fn recipe_layout(&self, id: &str, width: usize) -> Option<Vec<Option<Vec<String>>>> {
+        with_live(|crafter| crafter.recipe_layout(id, width))
+    }
+
+    fn cook(&self, kind: FurnaceKind, input: &ItemStack) -> Option<CookingOutput> {
+        with_live(|crafter| crafter.cook(kind, input))
+    }
+
+    fn burn_time(&self, item: &ItemStack) -> i32 {
+        with_live(|crafter| crafter.burn_time(item))
+    }
+
+    fn furnace_burn_time(&self, kind: FurnaceKind, item: &ItemStack) -> i32 {
+        with_live(|crafter| crafter.furnace_burn_time(kind, item))
+    }
+
+    fn brew(&self, ingredient: &ItemStack, bottle: &ItemStack) -> Option<ItemStack> {
+        with_live(|crafter| crafter.brew(ingredient, bottle))
+    }
+
+    fn is_brewing_ingredient(&self, item: &ItemStack) -> bool {
+        with_live(|crafter| crafter.is_brewing_ingredient(item))
+    }
+
+    fn stonecutting(&self, input: &ItemStack) -> Vec<ItemStack> {
+        with_live(|crafter| crafter.stonecutting(input))
+    }
+
+    fn smithing(
+        &self,
+        template: &ItemStack,
+        base: &ItemStack,
+        addition: &ItemStack,
+    ) -> Option<ItemStack> {
+        with_live(|crafter| crafter.smithing(template, base, addition))
+    }
+
+    fn smithing_recipe_id(
+        &self,
+        template: &ItemStack,
+        base: &ItemStack,
+        addition: &ItemStack,
+    ) -> Option<String> {
+        with_live(|crafter| crafter.smithing_recipe_id(template, base, addition))
+    }
 }
 
 /// The crafter every menu uses.
 pub fn crafter() -> &'static dyn Crafter {
-    match BOOK.get_or_init(load) {
-        Some(book) => book,
-        None => &NoCrafting,
-    }
+    &LiveCrafter
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrite_item::PotionContents;
+    use std::path::Path;
 
     fn fuel(name: &str, kind: FurnaceKind) -> i32 {
-        fuel_burn_time(kind, &ItemStack::from_name(name).expect("vanilla item"))
+        crafter().furnace_burn_time(kind, &ItemStack::from_name(name).expect("vanilla item"))
     }
 
     #[test]
@@ -1277,8 +1353,9 @@ mod tests {
 
     #[test]
     fn blast_furnaces_and_smokers_cook_twice_as_fast() {
-        let crafter =
-            RecipeCrafter(RecipeBook::load(data_dir().expect("vanilla data")).expect("recipes"));
+        let crafter = load(&super::super::packs::vanilla_data())
+            .0
+            .expect("recipes");
         let raw_iron = ItemStack::from_name("minecraft:raw_iron").unwrap();
         let beef = ItemStack::from_name("minecraft:beef").unwrap();
         // The 26.3 recipes say 200 ticks for all three; `cooking/speed_default` is 2 in a
@@ -1556,15 +1633,13 @@ mod tests {
 
     #[test]
     fn smithing_trims_get_a_runtime_recipe_book_entry() {
-        let mut next = 10_000;
-        let entries = smithing_trim_book_entries(&mut |_| {
-            next += 1;
-            next
-        });
+        let recipes = super::super::packs::current().recipes().expect("recipes");
         assert!(
-            entries
-                .iter()
-                .any(|(id, encoded)| id.ends_with("_smithing_trim") && !encoded.display.is_empty()),
+            recipes.recipes().iter().any(|recipe| {
+                recipe.id.ends_with("_smithing_trim")
+                    && (recipes.encode(recipe, 10_001, None))
+                        .is_some_and(|encoded| !encoded.display.is_empty())
+            }),
             "vanilla trims are encoded at runtime"
         );
     }

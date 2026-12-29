@@ -1,0 +1,18 @@
+# slug on Modrinth | plugins it needs | commands to type as an operator, separated by ;
+# None of these uses server internals (net.minecraft or CraftBukkit) as far as `api_status.py` sees.
+chunky | | chunky radius 2 ; chunky start ; chunky progress ; chunky cancel
+essentialsx | | sethome a ; home a ; spawn ; heal ; fly ; god ; bal ; warp ; kit
+essentialsx-spawn | essentialsx | setspawn ; spawn
+griefprevention | | claimslist ; trapped ; claim ; abandonallclaims
+coreprotect | | co inspect ; co lookup t:1h ; co status
+luckperms | | lp info ; lp user Tester info ; lp group default permission set a.b true
+placeholderapi | | papi list ; papi version ; papi parse me %player_name%
+multiverse-core | | mv list ; mv info ; mv who
+sethome | | sethome ; home
+just-tpa | | tpa Tester ; tpaccept
+minimotd | | minimotd about ; minimotd reload
+skript | | sk info ; sk reload config
+clearlag-plus-plus | | clearlag ; lagg check
+smartspawner | | ss help
+vaultunlocked | | vault-info
+tabtps | | tps ; tabtps toggle tab

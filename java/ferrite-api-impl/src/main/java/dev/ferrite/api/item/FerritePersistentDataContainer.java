@@ -105,6 +105,16 @@ public final class FerritePersistentDataContainer extends UnsupportedPersistentD
     }
 
     private final Map<NamespacedKey, Entry> values = new LinkedHashMap<>();
+    private final Runnable changed;
+
+    public FerritePersistentDataContainer() {
+        this(() -> {});
+    }
+
+    /** A container that says when something in it changed, so that its holder can save it. */
+    public FerritePersistentDataContainer(Runnable changed) {
+        this.changed = Objects.requireNonNull(changed, "changed");
+    }
 
     @Override
     public PersistentDataAdapterContext getAdapterContext() {
@@ -116,10 +126,11 @@ public final class FerritePersistentDataContainer extends UnsupportedPersistentD
         Objects.requireNonNull(key, "key");
         SupportedType kind = SupportedType.requireSupported(type, "set");
         if (value == null) {
-            values.remove(key);
+            remove(key);
             return;
         }
         values.put(key, new Entry(kind, type, copyValue(kind, type, value)));
+        changed.run();
     }
 
     @Override
@@ -187,7 +198,9 @@ public final class FerritePersistentDataContainer extends UnsupportedPersistentD
     @Override
     public void remove(NamespacedKey key) {
         Objects.requireNonNull(key, "key");
-        values.remove(key);
+        if (values.remove(key) != null) {
+            changed.run();
+        }
     }
 
     @Override
@@ -240,8 +253,9 @@ public final class FerritePersistentDataContainer extends UnsupportedPersistentD
     @SuppressWarnings("unchecked")
     public void readFromBytes(byte[] bytes, boolean clear) throws java.io.IOException {
         Objects.requireNonNull(bytes, "bytes");
-        if (clear) {
+        if (clear && !values.isEmpty()) {
             values.clear();
+            changed.run();
         }
         if (bytes.length == 0) {
             return;

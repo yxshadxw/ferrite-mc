@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use parking_lot::{Mutex as PlMutex, RwLock as PlRwLock};
 
+use crate::game::commands::{GameState, Weather};
 use crate::game::entity_index::EntityIndex;
 use crate::game::fx::{FxMap, FxSet};
+use crate::game::plugin_types::PlayerCommand;
+use crate::game::plugin_world::{BlockWrite, DataWrite, PendingBlocks};
 use crate::game::{AnvilChunkSource, Dimension, DimensionRegistry, ride};
 use base64::Engine as _;
 use ferrite_plugin_host::{
@@ -26,7 +29,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Maximum accepted-but-not-yet-applied block writes. Overflow is a hard `queue_full` error.
-pub const MAX_PENDING_BLOCK_WRITES: usize = 4096;
+pub const MAX_PENDING_BLOCK_WRITES: usize = 1 << 20;
+
+/// How long a plugin waits for a chunk it reads a block of. Shorter than the host's default call
+/// timeout, so that a slow chunk is an error the plugin can see.
+const CHUNK_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Maximum accepted-but-not-yet-applied inventory writes. Overflow is a hard `queue_full` error.
 pub const MAX_PENDING_INVENTORY_WRITES: usize = 4096;
@@ -47,12 +54,8 @@ const DEFAULT_CHUNK_VIEW_DISTANCE: i32 = 10;
 pub type PlayerInventoryRegistry = Arc<RwLock<HashMap<Uuid, ferrite_inventory::PlayerInventory>>>;
 
 struct QueuedWrite {
-    source: Arc<AnvilChunkSource>,
-    x: i32,
-    y: i32,
-    z: i32,
-    state_id: u32,
-    expected_state_id: Option<u32>,
+    dimension: Dimension,
+    block: BlockWrite,
 }
 
 struct QueuedInventoryWrite {
@@ -142,11 +145,58 @@ pub struct WorldStateProvider {
         Option<tokio::sync::mpsc::UnboundedSender<crate::game::plugin_types::PlayerCommand>>,
     >,
     pending: PlMutex<VecDeque<QueuedWrite>>,
+    pending_blocks: Arc<PendingBlocks>,
+    game_state: PlRwLock<Option<Arc<Mutex<GameState>>>>,
+    clock: PlRwLock<Option<WorldClock>>,
     pending_inventory: PlMutex<VecDeque<QueuedInventoryWrite>>,
     pending_equipment: PlMutex<VecDeque<QueuedEntityEquipmentWrite>>,
     pending_drop_chances: PlMutex<VecDeque<QueuedEntityDropChanceWrite>>,
     next_request: AtomicU64,
 }
+
+/// The world a plugin names by its key or its id; the overworld when it is neither.
+fn world_id(world: &str) -> Uuid {
+    Dimension::from_key(world)
+        .map(crate::game::plugin_types::vanilla_world_id)
+        .or_else(|| Uuid::parse_str(world).ok())
+        .unwrap_or_else(crate::game::plugin_types::default_world_id)
+}
+
+/// Clocks, weather and spawn of the worlds, as the last tick left them.
+#[derive(Clone)]
+pub(super) struct WorldClock {
+    pub seed: i64,
+    pub time: i64,
+    pub game_time: i64,
+    pub storm: bool,
+    pub thunder: bool,
+    pub rain_duration: i32,
+    pub thunder_duration: i32,
+    pub difficulty: i32,
+    pub spawn: [i32; 3],
+    pub spawn_angle: [f32; 2],
+}
+
+impl WorldClock {
+    fn read(state: &GameState) -> Self {
+        Self {
+            seed: state.seed,
+            time: state.clock_time,
+            game_time: state.game_time,
+            storm: state.weather != Weather::Clear,
+            thunder: state.weather == Weather::Thunder,
+            rain_duration: state.rain_duration,
+            thunder_duration: state.thunder_duration,
+            difficulty: state.difficulty,
+            spawn: state.world_spawn,
+            spawn_angle: [state.world_spawn_yaw, state.world_spawn_pitch],
+        }
+    }
+}
+
+/// How long a stopping server waits for the last changes of its plugins.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+const TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl WorldStateProvider {
     /// Wraps the world's real dimension registry.
@@ -171,6 +221,9 @@ impl WorldStateProvider {
             on_entity_drop_chance_applied: PlMutex::new(None),
             command_tx: PlRwLock::new(None),
             pending: PlMutex::new(VecDeque::new()),
+            pending_blocks: Arc::default(),
+            game_state: PlRwLock::new(None),
+            clock: PlRwLock::new(None),
             pending_inventory: PlMutex::new(VecDeque::new()),
             pending_equipment: PlMutex::new(VecDeque::new()),
             pending_drop_chances: PlMutex::new(VecDeque::new()),
@@ -181,6 +234,40 @@ impl WorldStateProvider {
     /// Attaches the region-published entity snapshot index for `entity.state_get`.
     pub fn set_entity_index(&self, index: Arc<Mutex<EntityIndex>>) {
         *self.entity_index.lock() = Some(index);
+    }
+
+    /// Attaches the state that the commands work on: clocks, weather, rules, scoreboards.
+    pub fn set_game_state(&self, state: Arc<Mutex<GameState>>) {
+        *self.game_state.write() = Some(state);
+    }
+
+    /// The state that the commands work on, once the game runs.
+    pub(super) fn game_state(&self) -> Option<Arc<Mutex<GameState>>> {
+        self.game_state.read().clone()
+    }
+
+    /// Copies what plugins ask about the worlds, so that asking never waits for the game loop.
+    fn read_clock(&self) {
+        let state = self.game_state.read().clone();
+        if let Some(state) = state
+            && let Ok(state) = state.try_lock()
+        {
+            *self.clock.write() = Some(WorldClock::read(&state));
+        }
+    }
+
+    /// What is known about the overworld before the game runs; plugins are enabled earlier.
+    pub fn expect_world(&self, seed: i64, spawn: [i32; 3]) {
+        let mut state = GameState::new(0, seed, 20);
+        state.world_spawn = spawn;
+        *self.clock.write() = Some(WorldClock::read(&state));
+    }
+
+    pub(super) fn clock(&self) -> Option<WorldClock> {
+        if self.clock.read().is_none() {
+            self.read_clock();
+        }
+        self.clock.read().clone()
     }
 
     /// Attaches the game-loop `PlayerCommand` sender for outbound plugin packets.
@@ -341,14 +428,124 @@ impl WorldStateProvider {
         &self.inventories
     }
 
-    fn source(&self, world: &str) -> Result<Arc<AnvilChunkSource>, StateError> {
-        let dimension = match world {
-            "minecraft:overworld" => Dimension::Overworld,
-            "minecraft:the_nether" => Dimension::Nether,
-            "minecraft:the_end" => Dimension::End,
-            _ => return Err(StateError::unknown_world(world)),
+    /// The block writes that no region has made yet.
+    pub fn pending_blocks(&self) -> &Arc<PendingBlocks> {
+        &self.pending_blocks
+    }
+
+    pub(super) fn dimension(world: &str) -> Result<Dimension, StateError> {
+        Dimension::from_key(world)
+            .filter(|dimension| dimension.key() == world)
+            .ok_or_else(|| StateError::unknown_world(world))
+    }
+
+    pub(super) fn source(&self, world: &str) -> Result<Arc<AnvilChunkSource>, StateError> {
+        Ok(Arc::clone(self.dimensions.source(Self::dimension(world)?)))
+    }
+
+    /// Queues new data for the block entity at a position; the block itself stays.
+    /// Reads or writes what is known of the entities of the game.
+    pub(super) fn with_entities<T>(
+        &self,
+        run: impl FnOnce(&mut EntityIndex) -> T,
+    ) -> Result<T, StateError> {
+        let index = self.entity_index.lock().clone();
+        let index = index.ok_or_else(StateError::unavailable)?;
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(run(&mut index))
+    }
+
+    /// Has the game loop do something.
+    pub(super) fn send(
+        &self,
+        command: crate::game::plugin_types::PlayerCommand,
+    ) -> Result<(), StateError> {
+        let sender = self.command_tx.read().clone();
+        sender
+            .and_then(|sender| sender.send(command).ok())
+            .ok_or_else(StateError::unavailable)
+    }
+
+    /// Waits until the worlds have what plugins changed last. They are saved right after.
+    fn settle(&self) {
+        let Some(sender) = self.command_tx.read().clone() else {
+            return;
         };
-        Ok(Arc::clone(self.dimensions.source(dimension)))
+        let (done, reached) = std::sync::mpsc::channel();
+        let deadline = std::time::Instant::now() + SETTLE;
+        if sender
+            .send(PlayerCommand::Settled(crate::game::plugin_types::Settled(
+                done,
+            )))
+            .is_err()
+            || reached.recv_timeout(SETTLE).is_err()
+        {
+            return;
+        }
+        while !self.pending_blocks.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(TICK);
+        }
+        // Players and entities take their changes from their mailboxes on the next tick.
+        std::thread::sleep(TICK * 2);
+    }
+
+    pub(super) fn queue_block_data(
+        &self,
+        world: &str,
+        position: [i32; 3],
+        write: DataWrite,
+    ) -> Result<(), StateError> {
+        let dimension = Self::dimension(world)?;
+        self.block_state(world, position, false)?;
+        let ticket = self
+            .pending_blocks
+            .add_data(dimension, position, write.clone());
+        self.pending.lock().push_back(QueuedWrite {
+            dimension,
+            block: BlockWrite {
+                position,
+                state: None,
+                expected: None,
+                updates: false,
+                ticket,
+                data: Some(write),
+            },
+        });
+        Ok(())
+    }
+
+    /// Hands the block writes to the regions that own the blocks. Without a game loop, as in tests,
+    /// they go straight into the world.
+    fn drain_blocks(&self) {
+        let writes: Vec<QueuedWrite> = self.pending.lock().drain(..).collect();
+        let sender = self.command_tx.read().clone();
+        let mut runs: Vec<(Dimension, Vec<BlockWrite>)> = Vec::new();
+        for QueuedWrite { dimension, block } in writes {
+            if sender.is_none() {
+                let [x, y, z] = block.position;
+                let source = self.dimensions.source(dimension);
+                let written = block
+                    .state
+                    .map(|state| source.compare_set_block(x, y, z, block.expected, state));
+                match written {
+                    Some(Err(error)) => {
+                        tracing::warn!(?block, %error, "a queued plugin block write failed");
+                    }
+                    _ => tracing::debug!(?block, "applied a plugin block write"),
+                }
+                self.pending_blocks.done(dimension, &[block]);
+                continue;
+            }
+            match runs.last_mut() {
+                Some((last, run)) if *last == dimension => run.push(block),
+                _ => runs.push((dimension, vec![block])),
+            }
+        }
+        if let Some(sender) = sender {
+            for (dimension, writes) in runs {
+                let _ = sender.send(PlayerCommand::Blocks { dimension, writes });
+            }
+        }
     }
 
     fn snapshot(
@@ -379,35 +576,8 @@ impl WorldStateProvider {
     /// Applies the queue on the game-loop thread. Every failure is logged; it never panics the
     /// tick loop. A failed write is not silently retried.
     pub fn drain(&self) {
-        let writes: Vec<QueuedWrite> = {
-            let mut pending = self.pending.lock();
-            pending.drain(..).collect()
-        };
-        for write in writes {
-            match write.source.compare_set_block(
-                write.x,
-                write.y,
-                write.z,
-                write.expected_state_id,
-                write.state_id,
-            ) {
-                Ok(()) => tracing::debug!(
-                    x = write.x,
-                    y = write.y,
-                    z = write.z,
-                    state = write.state_id,
-                    "applied a plugin block write"
-                ),
-                Err(error) => tracing::warn!(
-                    x = write.x,
-                    y = write.y,
-                    z = write.z,
-                    state = write.state_id,
-                    %error,
-                    "a queued plugin block write failed"
-                ),
-            }
-        }
+        self.read_clock();
+        self.drain_blocks();
         let inv_writes: Vec<QueuedInventoryWrite> = {
             let mut pending = self.pending_inventory.lock();
             pending.drain(..).collect()
@@ -466,7 +636,9 @@ impl WorldStateProvider {
     }
 }
 
-fn encode_slot_patch(stack: &ferrite_item::ItemStack) -> Result<InventorySlotPatch, StateError> {
+pub(crate) fn encode_slot_patch(
+    stack: &ferrite_item::ItemStack,
+) -> Result<InventorySlotPatch, StateError> {
     let id = stack
         .name()
         .ok_or_else(|| StateError::invalid(format!("unregistered item id {}", stack.item)))?
@@ -488,7 +660,9 @@ fn encode_slot_patch(stack: &ferrite_item::ItemStack) -> Result<InventorySlotPat
     })
 }
 
-fn decode_slot_patch(patch: &InventorySlotPatch) -> Result<ferrite_item::ItemStack, StateError> {
+pub(crate) fn decode_slot_patch(
+    patch: &InventorySlotPatch,
+) -> Result<ferrite_item::ItemStack, StateError> {
     if patch.count <= 0 || patch.count > 99 {
         return Err(StateError::invalid(format!(
             "slot count {} out of range 1..=99",
@@ -533,48 +707,90 @@ fn decode_slot_patch(patch: &InventorySlotPatch) -> Result<ferrite_item::ItemSta
 
 impl HostStateProvider for WorldStateProvider {
     fn block_get(&self, request: &BlockGetRequest) -> Result<BlockSnapshot, StateError> {
-        let source = self.source(&request.world)?;
-        let state = source
-            .block(request.x, request.y, request.z)
-            .ok_or_else(|| {
-                StateError::chunk_not_loaded(request.x.div_euclid(16), request.z.div_euclid(16))
-            })?;
+        let at = [request.x, request.y, request.z];
+        let state = self.block_state(&request.world, at, false)?;
         let id = u16::try_from(state).map_err(|_| StateError::unknown_block_state(state))?;
         self.snapshot(&request.world, id, request.x, request.y, request.z)
     }
 
+    fn block_state(&self, world: &str, at: [i32; 3], load: bool) -> Result<u32, StateError> {
+        let dimension = Self::dimension(world)?;
+        if let Some(state) = self.pending_blocks.get(dimension, at) {
+            return Ok(state);
+        }
+        let source = self.dimensions.source(dimension);
+        let [x, y, z] = at;
+        if let Some(state) = source.block(x, y, z) {
+            return Ok(state);
+        }
+        let (chunk_x, chunk_z) = (x.div_euclid(16), z.div_euclid(16));
+        if load && source.ensure_chunk_loaded(chunk_x, chunk_z, CHUNK_LOAD_TIMEOUT) {
+            return Ok(source.block(x, y, z).unwrap_or(0));
+        }
+        Err(StateError::chunk_not_loaded(chunk_x, chunk_z))
+    }
+
+    fn chunk_states(&self, world: &str, at: [i32; 2], load: bool) -> Result<Vec<u32>, StateError> {
+        let dimension = Self::dimension(world)?;
+        let source = self.dimensions.source(dimension);
+        let [x, z] = at;
+        if !source.chunk_resident(x, z)
+            && !(load && source.ensure_chunk_loaded(x, z, CHUNK_LOAD_TIMEOUT))
+        {
+            return Err(StateError::chunk_not_loaded(x, z));
+        }
+        let from = dimension.min_y();
+        let mut states = Vec::with_capacity(dimension.height() as usize * 256);
+        for y in from..from + dimension.height() {
+            for dz in 0..16 {
+                for dx in 0..16 {
+                    let at = [x * 16 + dx, y, z * 16 + dz];
+                    let state = self
+                        .pending_blocks
+                        .get(dimension, at)
+                        .or_else(|| source.block(at[0], y, at[2]));
+                    states.push(state.unwrap_or(0));
+                }
+            }
+        }
+        Ok(states)
+    }
+
+    fn call(&self, op: &str, request: &Value) -> Result<Value, StateError> {
+        super::ops::call(self, op, request)
+    }
+
     fn block_set_async(&self, request: &BlockSetRequest) -> Result<BlockSetAccepted, StateError> {
-        let source = self.source(&request.world)?;
+        let dimension = Self::dimension(&request.world)?;
         let state = u16::try_from(request.state_id)
             .map_err(|_| StateError::unknown_block_state(request.state_id))?;
         if ferrite_data::blocks::state(state).is_none() {
             return Err(StateError::unknown_block_state(request.state_id));
         }
-        if !source.chunk_resident(request.x.div_euclid(16), request.z.div_euclid(16)) {
-            return Err(StateError::chunk_not_loaded(
-                request.x.div_euclid(16),
-                request.z.div_euclid(16),
-            ));
-        }
+        let position = [request.x, request.y, request.z];
+        let current = self.block_state(&request.world, position, false)?;
         if let Some(expected) = request.expected_state_id
-            && source.block(request.x, request.y, request.z) != Some(expected)
+            && current != expected
         {
-            return Err(StateError::stale_request(
-                expected,
-                source.block(request.x, request.y, request.z).unwrap_or(0),
-            ));
+            return Err(StateError::stale_request(expected, current));
         }
         let mut pending = self.pending.lock();
         if pending.len() >= MAX_PENDING_BLOCK_WRITES {
             return Err(StateError::queue_full());
         }
+        let ticket = self
+            .pending_blocks
+            .add(dimension, position, request.state_id);
         pending.push_back(QueuedWrite {
-            source,
-            x: request.x,
-            y: request.y,
-            z: request.z,
-            state_id: request.state_id,
-            expected_state_id: request.expected_state_id,
+            dimension,
+            block: BlockWrite {
+                position,
+                state: Some(request.state_id),
+                expected: request.expected_state_id,
+                updates: !request.no_updates,
+                ticket,
+                data: None,
+            },
         });
         Ok(BlockSetAccepted {
             queued: true,
@@ -1503,10 +1719,7 @@ impl HostStateProvider for WorldStateProvider {
             .ok_or_else(StateError::unavailable)?;
         let player = Uuid::parse_str(player_uuid)
             .map_err(|_| StateError::invalid(format!("invalid player uuid: {player_uuid}")))?;
-        let world_uuid = Dimension::from_key(world)
-            .map(|dim| crate::game::plugin_world_id(crate::game::WorldId::Vanilla(dim)))
-            .or_else(|| Uuid::parse_str(world).ok())
-            .unwrap_or_else(crate::game::plugin_types::default_world_id);
+        let world_uuid = world_id(world);
         tx.send(crate::game::plugin_types::PlayerCommand::Teleport {
             player,
             location: crate::game::plugin_types::PlayerLocation {
@@ -1745,10 +1958,7 @@ impl HostStateProvider for WorldStateProvider {
             .read()
             .clone()
             .ok_or_else(StateError::unavailable)?;
-        let world_uuid = Dimension::from_key(world)
-            .map(|dim| crate::game::plugin_world_id(crate::game::WorldId::Vanilla(dim)))
-            .or_else(|| Uuid::parse_str(world).ok())
-            .unwrap_or_else(crate::game::plugin_types::default_world_id);
+        let world_uuid = world_id(world);
         tx.send(crate::game::plugin_types::PlayerCommand::Explosion {
             world: world_uuid,
             center: [x, y, z],
@@ -1757,52 +1967,6 @@ impl HostStateProvider for WorldStateProvider {
             breaks,
         })
         .map_err(|_| StateError::unavailable())
-    }
-
-    fn open_player_inventory(
-        &self,
-        player_uuid: &str,
-        title: &str,
-        rows: u8,
-        shulker: bool,
-        items: Vec<Option<ferrite_plugin_host::OpenInventoryItem>>,
-    ) -> Result<(), StateError> {
-        let tx = self
-            .command_tx
-            .read()
-            .clone()
-            .ok_or_else(StateError::unavailable)?;
-        let player = Uuid::parse_str(player_uuid)
-            .map_err(|_| StateError::invalid(format!("invalid player uuid: {player_uuid}")))?;
-        let snapshots = items
-            .into_iter()
-            .map(|opt| {
-                opt.map(|item| crate::game::plugin_types::ItemSnapshot {
-                    material: item.material,
-                    amount: item.amount.max(1),
-                })
-            })
-            .collect();
-        tx.send(crate::game::plugin_types::PlayerCommand::OpenInventory {
-            player,
-            title: title.to_owned(),
-            rows: rows.clamp(1, 6),
-            shulker,
-            items: snapshots,
-        })
-        .map_err(|_| StateError::unavailable())
-    }
-
-    fn close_player_inventory(&self, player_uuid: &str) -> Result<(), StateError> {
-        let tx = self
-            .command_tx
-            .read()
-            .clone()
-            .ok_or_else(StateError::unavailable)?;
-        let player = Uuid::parse_str(player_uuid)
-            .map_err(|_| StateError::invalid(format!("invalid player uuid: {player_uuid}")))?;
-        tx.send(crate::game::plugin_types::PlayerCommand::CloseInventory { player })
-            .map_err(|_| StateError::unavailable())
     }
 
     fn damage_player(&self, player_uuid: &str, amount: f32) -> Result<(), StateError> {
@@ -1937,10 +2101,7 @@ impl HostStateProvider for WorldStateProvider {
             .ok_or_else(StateError::unavailable)?;
         let entity_uuid = Uuid::parse_str(uuid)
             .map_err(|_| StateError::invalid(format!("invalid entity uuid: {uuid}")))?;
-        let world_uuid = Dimension::from_key(world)
-            .map(|dim| crate::game::plugin_world_id(crate::game::WorldId::Vanilla(dim)))
-            .or_else(|| Uuid::parse_str(world).ok())
-            .unwrap_or_else(crate::game::plugin_types::default_world_id);
+        let world_uuid = world_id(world);
         let key = if kind.contains(':') {
             kind.to_ascii_lowercase()
         } else {
@@ -1960,7 +2121,7 @@ impl HostStateProvider for WorldStateProvider {
 
     fn drop_world_item(
         &self,
-        _world: &str,
+        world: &str,
         item: &str,
         amount: u8,
         x: f64,
@@ -1982,6 +2143,7 @@ impl HostStateProvider for WorldStateProvider {
             format!("minecraft:{}", item.to_ascii_lowercase())
         };
         tx.send(crate::game::plugin_types::PlayerCommand::DropItem {
+            world: world_id(world),
             center: [x, y, z],
             item: key,
             amount: amount.max(1),
@@ -1992,6 +2154,9 @@ impl HostStateProvider for WorldStateProvider {
     }
 
     fn set_world_time(&self, _world: &str, time: i64) -> Result<(), StateError> {
+        if let Some(clock) = self.clock.write().as_mut() {
+            clock.time = time;
+        }
         let tx = self
             .command_tx
             .read()
@@ -2013,6 +2178,10 @@ impl HostStateProvider for WorldStateProvider {
             .read()
             .clone()
             .ok_or_else(StateError::unavailable)?;
+        if let Some(clock) = self.clock.write().as_mut() {
+            clock.storm = storm || thunder;
+            clock.thunder = thunder;
+        }
         tx.send(crate::game::plugin_types::PlayerCommand::SetWorldWeather {
             rain: storm,
             thunder,
@@ -2029,6 +2198,18 @@ impl HostStateProvider for WorldStateProvider {
             .ok_or_else(StateError::unavailable)?;
         tx.send(crate::game::plugin_types::PlayerCommand::Broadcast {
             message: message.to_owned(),
+        })
+        .map_err(|_| StateError::unavailable())
+    }
+
+    fn run_console_command(&self, command: &str) -> Result<(), StateError> {
+        let tx = self
+            .command_tx
+            .read()
+            .clone()
+            .ok_or_else(StateError::unavailable)?;
+        tx.send(crate::game::plugin_types::PlayerCommand::Console {
+            command: command.to_owned(),
         })
         .map_err(|_| StateError::unavailable())
     }
@@ -2083,8 +2264,6 @@ impl HostStateProvider for WorldStateProvider {
             "player.potion_effect_update",
             "world.lightning_strike",
             "world.explosion_create",
-            "player.open_inventory",
-            "player.close_inventory",
             "player.damage",
             "player.respawn",
             "player.display_name_set",
@@ -2101,6 +2280,7 @@ impl HostStateProvider for WorldStateProvider {
     }
 
     fn shutdown(&self) {
+        self.settle();
         self.pending.lock().clear();
         self.pending_inventory.lock().clear();
         self.pending_equipment.lock().clear();
@@ -2143,6 +2323,7 @@ mod tests {
                 z: 0,
                 state_id: stone,
                 expected_state_id: Some(before.state_id),
+                no_updates: false,
             })
             .expect("write accepted");
         assert!(accepted.queued);
@@ -2181,6 +2362,7 @@ mod tests {
                     z: 0,
                     state_id: 65535,
                     expected_state_id: None,
+                    no_updates: false,
                 })
                 .unwrap_err()
                 .code,
@@ -2195,6 +2377,7 @@ mod tests {
                     z: 0,
                     state_id: 1,
                     expected_state_id: Some(0),
+                    no_updates: false,
                 })
                 .unwrap_err()
                 .code,
@@ -2620,8 +2803,6 @@ mod tests {
                 "player.potion_effect_update",
                 "world.lightning_strike",
                 "world.explosion_create",
-                "player.open_inventory",
-                "player.close_inventory",
                 "player.damage",
                 "player.respawn",
                 "player.display_name_set",

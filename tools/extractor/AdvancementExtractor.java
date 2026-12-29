@@ -86,7 +86,8 @@ public final class AdvancementExtractor {
             Optional<Identifier> parent = json.has("parent")
                     ? Optional.of(Identifier.parse(json.get("parent").getAsString())) : Optional.empty();
             Advancement adv = new Advancement(parent, Optional.of(display), AdvancementRewards.EMPTY,
-                    Map.of(), requirements, false);
+                    Map.of(), requirements,
+                    json.has("sends_telemetry_event") && json.get("sends_telemetry_event").getAsBoolean());
             holders.add(new AdvancementHolder(Identifier.parse(e.getKey()), adv));
             reqs.put(e.getKey(), requirements.requirements());
         }

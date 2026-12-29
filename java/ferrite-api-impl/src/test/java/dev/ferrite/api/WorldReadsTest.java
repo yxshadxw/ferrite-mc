@@ -8,8 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.ferrite.api.entity.FerriteEntitySnapshot;
 import dev.ferrite.api.entity.FerritePlayer;
+import dev.ferrite.api.test.TestEntities;
 import dev.ferrite.api.test.TestServer;
 import dev.ferrite.api.world.FerriteWorld;
 import dev.ferrite.api.world.WorldSpec;
@@ -137,14 +137,11 @@ class WorldReadsTest {
                 FerritePlayer player = runtime.playerJoined(runtime.createPlayer(
                         "Explorer", UUID.randomUUID(), false, GameMode.SURVIVAL, overworld, 5.0, 64.0, 5.0));
                 UUID pigId = UUID.randomUUID();
-                Entity pig = FerriteEntitySnapshot.create(
-                        overworld, pigId, EntityType.PIG, "Pig", "Wilbur", 6.0, 64.0, 5.0, 0.0f, 0.0f, 0.0, 0.0, 0.0, 10.0, 101);
+                Entity pig = TestEntities.create(overworld, pigId, EntityType.PIG, 6.0, 64.0, 5.0, 101);
                 UUID arrowId = UUID.randomUUID();
-                Entity arrow = FerriteEntitySnapshot.create(
-                        overworld, arrowId, EntityType.ARROW, "Arrow", null, 50.0, 70.0, 50.0, 0.0f, 0.0f, 0.0, 0.0, 0.0, null, 102);
+                Entity arrow = TestEntities.create(overworld, arrowId, EntityType.ARROW, 50.0, 70.0, 50.0, 102);
                 UUID netherCowId = UUID.randomUUID();
-                Entity netherCow = FerriteEntitySnapshot.create(
-                        nether, netherCowId, EntityType.COW, "Cow", null, 5.0, 64.0, 5.0, 0.0f, 0.0f, 0.0, 0.0, 0.0, 10.0, 103);
+                Entity netherCow = TestEntities.create(nether, netherCowId, EntityType.COW, 5.0, 64.0, 5.0, 103);
 
                 overworld.registerEntity(pig);
                 overworld.registerEntity(arrow);

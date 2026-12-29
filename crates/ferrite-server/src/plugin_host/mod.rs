@@ -2,13 +2,17 @@
 
 mod composite;
 mod dynamic;
+mod entities;
 mod hooks;
 mod interpreted;
+mod ops;
 mod profiler;
+mod recipes;
 mod state;
 
 pub use composite::CompositeHooks;
 pub use dynamic::DynamicPluginHooks;
+pub(crate) use entities::{item_json, item_of, read_nbt, write_nbt};
 pub use hooks::HostHooks;
 pub use interpreted::interpreted_from_plan;
 pub use profiler::{PluginProfiler, ProfiledHooks};
@@ -88,7 +92,7 @@ impl PluginsSettings {
             data_dir: self.data_dir.clone(),
             java_home: self.java_home.clone(),
             max_heap_mb: (self.heap_mb > 0).then_some(self.heap_mb),
-            jvm_args: self.jvm_args.clone(),
+            jvm_args: self.jvm_args_with_data(),
             api_version: self.api_version.clone(),
             host_jar: self.host_jar.clone(),
             runtime_classpath: self.runtime_classpath.clone(),
@@ -101,6 +105,20 @@ impl PluginsSettings {
             server,
             skip_jars: Vec::new(),
         }
+    }
+
+    /// The configured JVM options, and where the generated data the server itself reads is, so
+    /// that plugins see the same registries (data packs included).
+    fn jvm_args_with_data(&self) -> Vec<String> {
+        const DATA: &str = "-Dferrite.vanilla.generated=";
+        let mut args = self.jvm_args.clone();
+        if !args.iter().any(|arg| arg.starts_with(DATA)) {
+            let data = ferrite_protocol::vanilla_generated_dir(None);
+            if data.is_dir() {
+                args.push(format!("{DATA}{}", data.display()));
+            }
+        }
+        args
     }
 }
 

@@ -19,6 +19,7 @@ use ferrite_world::BlockEntity;
 
 use super::anvil::AnvilChunkSource;
 use super::block_container;
+use super::plugin_blocks::{BlockGuard, Holder};
 use ferrite_region::ChunkPos;
 
 /// Slots of one hopper.
@@ -217,9 +218,7 @@ pub(super) fn may_place(name: &str, slot: usize, stack: &ItemStack, current: &It
                     )
                 )
         }
-        ("brewing_stand", 3) => stack
-            .name()
-            .is_some_and(ferrite_recipe::brewing::is_ingredient),
+        ("brewing_stand", 3) => super::container::crafter().is_brewing_ingredient(stack),
         ("brewing_stand", 4) => stack.name() == Some("minecraft:blaze_powder"),
         _ => true,
     }
@@ -288,8 +287,173 @@ fn parts(source: &AnvilChunkSource, pos: [i32; 3]) -> Vec<[i32; 3]> {
     block_container::at(source, pos).map_or_else(|| vec![pos], |opened| opened.parts)
 }
 
-/// Vanilla `HopperBlockEntity.tryTakeInItemFromSlot`: one item from the container above.
-pub fn pull(source: &AnvilChunkSource, [x, y, z]: [i32; 3], items: &mut [ItemStack]) -> bool {
+/// Asks plugins before an item goes from one container into another.
+///
+/// A listener may change both containers, so a move only happens when they still hold what they
+/// held before the question.
+pub struct Mover<'a> {
+    plugins: Option<&'a BlockGuard>,
+    /// The block that moves the items, or the one a hopper cart is in.
+    at: [i32; 3],
+    /// The container that moves the items, unless its items are not the stored ones.
+    own: Option<Holder>,
+    /// Plugins kept an item from moving.
+    refused: bool,
+}
+
+impl<'a> Mover<'a> {
+    pub(super) fn new(plugins: Option<&'a BlockGuard>, at: [i32; 3], own: Option<Holder>) -> Self {
+        let plugins = plugins.filter(|all| all.hears("item_moves") || all.hears("item_sucked"));
+        Self {
+            plugins,
+            at,
+            own,
+            refused: false,
+        }
+    }
+
+    fn moves(&self) -> bool {
+        self.plugins.is_some_and(|all| all.hears("item_moves"))
+    }
+
+    /// Whether `items` are still those of the container that moves them. If not, they become
+    /// what a plugin put there.
+    fn kept(&self, source: Option<&AnvilChunkSource>, items: &mut [ItemStack]) -> bool {
+        let mut stored = match (self.own, source) {
+            (Some(Holder::Block(pos)), Some(source)) => {
+                block_container::load_slots(source, pos, items.len())
+            }
+            (Some(Holder::Entity(id)), _) => super::entity_chest::load(id, items.len()),
+            _ => return true,
+        };
+        if stored == items {
+            return true;
+        }
+        stored.resize(items.len(), ItemStack::empty());
+        items.clone_from_slice(&stored);
+        false
+    }
+
+    /// What moves in place of `item`; `None` when plugins refuse it.
+    fn asks(&mut self, from: Holder, to: Holder, item: &ItemStack) -> Option<ItemStack> {
+        let own = self.own.unwrap_or(Holder::Block(self.at));
+        let moves = self
+            .plugins
+            .and_then(|all| all.moves(self.at, from, to, item, from == own));
+        self.refused = moves.is_none();
+        moves
+    }
+
+    /// Ends a move that no longer fits what is in the containers.
+    fn refuse(&mut self) -> bool {
+        self.refused = true;
+        true
+    }
+
+    /// One item out of the container entity `id` into `items`; whether the search is over.
+    fn pull_out(
+        &mut self,
+        source: Option<&AnvilChunkSource>,
+        (id, size): (uuid::Uuid, usize),
+        items: &mut [ItemStack],
+    ) -> bool {
+        use super::entity_chest;
+        if !self.moves() {
+            return entity_chest::with(id, size, |from| move_one(from, items));
+        }
+        let before = entity_chest::load(id, size);
+        let Some((slot, one)) = first_that_fits(&before, items) else {
+            return false;
+        };
+        let own = self.own.unwrap_or(Holder::Block(self.at));
+        let Some(one) = self.asks(Holder::Entity(id), own, &one) else {
+            self.kept(source, items);
+            return true;
+        };
+        if !self.kept(source, items) || !fits(items, &one) {
+            return self.refuse();
+        }
+        let taken = entity_chest::with(id, size, |from| {
+            let same = *from == *before;
+            if same {
+                shrink(&mut from[slot]);
+            }
+            same
+        });
+        if !taken {
+            return self.refuse();
+        }
+        insert(items, one);
+        true
+    }
+
+    /// One of `items` into the container entity `id`; whether the search is over.
+    fn push_into(
+        &mut self,
+        source: &AnvilChunkSource,
+        items: &mut [ItemStack],
+        (id, size): (uuid::Uuid, usize),
+    ) -> bool {
+        use super::entity_chest;
+        if !self.moves() {
+            return entity_chest::with(id, size, |into| move_one(items, into));
+        }
+        let Some((slot, one)) = first_that_fits(items, &entity_chest::load(id, size)) else {
+            return false;
+        };
+        let own = self.own.unwrap_or(Holder::Block(self.at));
+        let Some(one) = self.asks(own, Holder::Entity(id), &one) else {
+            self.kept(Some(source), items);
+            return true;
+        };
+        if !self.kept(Some(source), items) {
+            return self.refuse();
+        }
+        let given = entity_chest::with(id, size, |into| {
+            let room = fits(into, &one);
+            if room {
+                insert(into, one);
+            }
+            room
+        });
+        if !given {
+            return self.refuse();
+        }
+        shrink(&mut items[slot]);
+        true
+    }
+}
+
+/// Whether all of `stack` fits into `items`.
+fn fits(items: &[ItemStack], stack: &ItemStack) -> bool {
+    insert(&mut items.to_vec(), stack.clone()).is_none()
+}
+
+/// The slot of the first item in `from` that `into` has room for, and one of that item.
+fn first_that_fits(from: &[ItemStack], into: &[ItemStack]) -> Option<(usize, ItemStack)> {
+    from.iter()
+        .enumerate()
+        .filter(|(_, stack)| !stack.is_empty())
+        .map(|(slot, stack)| (slot, stack.copy_with_count(1)))
+        .find(|(_, one)| fits(into, one))
+}
+
+/// Takes one item off a stack.
+fn shrink(stack: &mut ItemStack) {
+    stack.count -= 1;
+    if stack.count <= 0 {
+        *stack = ItemStack::empty();
+    }
+}
+
+/// Vanilla `HopperBlockEntity.tryTakeInItemFromSlot`: one item from the container above. Also
+/// `true` when plugins refused the item, which ends the search.
+pub fn pull(
+    source: &AnvilChunkSource,
+    [x, y, z]: [i32; 3],
+    items: &mut [ItemStack],
+    mover: &mut Mover<'_>,
+) -> bool {
     let above = [x, y + 1, z];
     let Some(name) = name_at(source, above) else {
         return false;
@@ -305,13 +469,21 @@ pub fn pull(source: &AnvilChunkSource, [x, y, z]: [i32; 3], items: &mut [ItemSta
         else {
             continue;
         };
-        if take_one(source, part, name, first, stack, items) {
+        if take_one(source, part, (name, size), first, stack, items, mover) {
             return true;
         }
         let stored = block_container::load_slots(source, part, size);
         for slot in allowed.iter().skip_while(|&slot| slot != first).skip(1) {
             if !stored[slot].is_empty()
-                && take_one(source, part, name, slot, stored[slot].clone(), items)
+                && take_one(
+                    source,
+                    part,
+                    (name, size),
+                    slot,
+                    stored[slot].clone(),
+                    items,
+                    mover,
+                )
             {
                 return true;
             }
@@ -323,11 +495,33 @@ pub fn pull(source: &AnvilChunkSource, [x, y, z]: [i32; 3], items: &mut [ItemSta
 fn take_one(
     source: &AnvilChunkSource,
     from: [i32; 3],
-    name: &str,
+    (name, size): (&str, usize),
     slot: usize,
     mut stack: ItemStack,
     items: &mut [ItemStack],
+    mover: &mut Mover<'_>,
 ) -> bool {
+    if mover.moves() {
+        let one = stack.copy_with_count(1);
+        if !may_take(name, slot, &stack) || !fits(items, &one) {
+            return false;
+        }
+        let own = mover.own.unwrap_or(Holder::Block(mover.at));
+        let Some(one) = mover.asks(Holder::Block(from), own, &one) else {
+            mover.kept(Some(source), items);
+            return true;
+        };
+        if !mover.kept(Some(source), items)
+            || block_container::load_slots(source, from, size)[slot] != stack
+            || !fits(items, &one)
+        {
+            return mover.refuse();
+        }
+        insert(items, one);
+        shrink(&mut stack);
+        block_container::set_slot(source, from, slot, &stack);
+        return true;
+    }
     if !may_take(name, slot, &stack) || insert(items, stack.copy_with_count(1)).is_some() {
         return false;
     }
@@ -340,17 +534,19 @@ fn take_one(
 }
 
 /// Vanilla `HopperBlockEntity.ejectItems`: one item into the facing container. Without a
-/// container there the hopper keeps its items. Returns the block entity the item went into.
+/// container there the hopper keeps its items. Returns the block entity the item went into, or
+/// would have gone into if plugins had not refused it.
 pub fn push(
     source: &AnvilChunkSource,
     [x, y, z]: [i32; 3],
     items: &mut [ItemStack],
+    mover: &mut Mover<'_>,
 ) -> Option<[i32; 3]> {
     let offset = facing(source, [x, y, z])?;
     if items.iter().all(ItemStack::is_empty) {
         return None;
     }
-    push_towards(source, [x, y, z], offset, items)
+    push_towards(source, [x, y, z], offset, items, mover)
 }
 
 /// `HopperBlockEntity.addItem` for a dropper or crafter at `pos`: one item of the first stack goes
@@ -363,7 +559,9 @@ pub fn give(
     offset: [i32; 3],
     items: &mut [ItemStack],
     rng: &mut Rng,
+    plugins: Option<&BlockGuard>,
 ) -> Option<bool> {
+    let mut mover = Mover::new(plugins, pos, None);
     let target = std::array::from_fn(|axis| pos[axis] + offset[axis]);
     let name = name_at(source, target)?;
     if name == "minecraft:composter" {
@@ -372,12 +570,11 @@ pub fn give(
         return Some(false);
     }
     if block_container::inventory_slots(name).is_some() {
-        return Some(push_towards(source, pos, offset, items).is_some());
+        let taken = push_towards(source, pos, offset, items, &mut mover).is_some();
+        return Some(taken && !mover.refused);
     }
-    let (id, size) = pick_entity_container(entities, centre(pos, offset), rng)?;
-    Some(super::entity_chest::with(id, size, |into| {
-        move_one(items, into)
-    }))
+    let into = pick_entity_container(entities, centre(pos, offset), rng)?;
+    Some(mover.push_into(source, items, into) && !mover.refused)
 }
 
 /// [`push`] towards `offset`.
@@ -386,6 +583,7 @@ fn push_towards(
     [x, y, z]: [i32; 3],
     offset: [i32; 3],
     items: &mut [ItemStack],
+    mover: &mut Mover<'_>,
 ) -> Option<[i32; 3]> {
     let target = [x + offset[0], y + offset[1], z + offset[2]];
     let name = name_at(source, target)?;
@@ -406,19 +604,36 @@ fn push_towards(
         .into_iter()
         .map(|part| (part, block_container::load_slots(source, part, size)))
         .collect();
-    for item in items.iter_mut().filter(|item| !item.is_empty()) {
-        let one = item.copy_with_count(1);
-        if !block_container::accepts(name, &one) {
+    for slot in 0..items.len() {
+        let one = items[slot].copy_with_count(1);
+        if items[slot].is_empty() || !block_container::accepts(name, &one) {
             continue;
         }
         for (part, stored) in &mut halves {
+            let before = mover.moves().then(|| stored.clone());
             if insert_into_slots(stored, allowed, name, one.clone()).is_some() {
                 continue;
             }
-            item.count -= 1;
-            if item.count <= 0 {
-                *item = ItemStack::empty();
+            if let Some(before) = before {
+                let own = mover.own.unwrap_or(Holder::Block(mover.at));
+                let Some(sent) = mover.asks(own, Holder::Block(*part), &one) else {
+                    mover.kept(Some(source), items);
+                    return Some(*part);
+                };
+                let same = block_container::load_slots(source, *part, size) == before;
+                if !mover.kept(Some(source), items) || !same {
+                    mover.refuse();
+                    return Some(*part);
+                }
+                if sent != one {
+                    *stored = before;
+                    if insert_into_slots(stored, allowed, name, sent).is_some() {
+                        mover.refuse();
+                        return Some(*part);
+                    }
+                }
             }
+            shrink(&mut items[slot]);
             block_container::store_slots(source, *part, name, stored);
             return Some(*part);
         }
@@ -523,11 +738,24 @@ pub struct Sucked {
 
 /// Vanilla `HopperBlockEntity.suckInItems` for item entities: the first stack that fits whole
 /// ends the search; one that fits in part leaves the rest on the ground.
-pub fn suck_up(store: &mut EntityStore, pos: [i32; 3], items: &mut [ItemStack]) -> Sucked {
-    suck_from(store, pickup_box(pos), items)
+pub fn suck_up(
+    source: Option<&AnvilChunkSource>,
+    store: &mut EntityStore,
+    pos: [i32; 3],
+    items: &mut [ItemStack],
+    mover: &Mover<'_>,
+) -> Sucked {
+    suck_from(source, store, pickup_box(pos), items, mover)
 }
 
-fn suck_from(store: &mut EntityStore, area: AABB, items: &mut [ItemStack]) -> Sucked {
+fn suck_from(
+    source: Option<&AnvilChunkSource>,
+    store: &mut EntityStore,
+    area: AABB,
+    items: &mut [ItemStack],
+    mover: &Mover<'_>,
+) -> Sucked {
+    let plugins = mover.plugins.filter(|all| all.hears("item_sucked"));
     let mut result = Sucked::default();
     for key in store.query_vec(area) {
         if store
@@ -545,6 +773,17 @@ fn suck_from(store: &mut EntityStore, area: AABB, items: &mut [ItemStack]) -> Su
             continue;
         };
         let count = stack.count;
+        if let Some(plugins) = plugins {
+            let left = insert(&mut items.to_vec(), stack.clone());
+            if left.is_some_and(|left| left.count == count) {
+                continue;
+            }
+            let own = mover.own.unwrap_or(Holder::Block(mover.at));
+            let may = plugins.sucks(store, key, own);
+            if !mover.kept(source, items) || !may {
+                continue;
+            }
+        }
         let Some(left) = insert(items, stack) else {
             if let Some(flags) = store.flags_mut(key) {
                 flags.set(Flags::REMOVED, true);
@@ -649,10 +888,7 @@ fn pick_entity_container(
 fn move_one(from: &mut [ItemStack], into: &mut [ItemStack]) -> bool {
     for stack in from.iter_mut().filter(|stack| !stack.is_empty()) {
         if insert(into, stack.copy_with_count(1)).is_none() {
-            stack.count -= 1;
-            if stack.count <= 0 {
-                *stack = ItemStack::empty();
-            }
+            shrink(stack);
             return true;
         }
     }
@@ -667,6 +903,7 @@ pub fn cart_suck(
     store: &mut EntityStore,
     cart: ferrite_entity::EntityKey,
     rng: &mut Rng,
+    plugins: Option<&BlockGuard>,
 ) {
     let (Some(data), Some(pos), Some(bbox)) = (store.data(cart), store.pos(cart), store.bbox(cart))
     else {
@@ -680,17 +917,17 @@ pub fn cart_suck(
         pos.z.floor() as i32,
     ];
     let mut items = super::entity_chest::load(id, SIZE);
+    let mut mover = Mover::new(plugins, above, Some(Holder::Entity(id)));
     let block = source.filter(|source| {
         name_at(source, above).is_some_and(|name| block_container::inventory_slots(name).is_some())
     });
     let taken = if let Some(source) = block {
-        Some(pull(source, [above[0], above[1] - 1, above[2]], &mut items))
+        let below = [above[0], above[1] - 1, above[2]];
+        Some(pull(source, below, &mut items, &mut mover))
     } else {
         pick_entity_container(store, [pos.x, pos.y + 1.5, pos.z], rng)
             .filter(|(other, _)| *other != id)
-            .map(|(other, size)| {
-                super::entity_chest::with(other, size, |from| move_one(from, &mut items))
-            })
+            .map(|from| mover.pull_out(source, from, &mut items))
     };
     let changed = match taken {
         Some(moved) => moved,
@@ -704,8 +941,9 @@ pub fn cart_suck(
                 pos.y + 2.0,
                 pos.z + 0.5,
             );
-            let sucked = suck_from(store, over, &mut items);
-            sucked.changed || suck_from(store, bbox.inflate(0.25, 0.0, 0.25), &mut items).changed
+            let sucked = suck_from(source, store, over, &mut items, &mover);
+            let around = bbox.inflate(0.25, 0.0, 0.25);
+            sucked.changed || suck_from(source, store, around, &mut items, &mover).changed
         }
     };
     if changed {
@@ -811,6 +1049,7 @@ impl Hoppers {
             entities,
             rng,
             &super::chunk_level::TickingChunks::default(),
+            None,
         );
     }
 
@@ -821,6 +1060,7 @@ impl Hoppers {
         entities: &mut EntityStore,
         rng: &mut Rng,
         ticking: &super::chunk_level::TickingChunks,
+        plugins: Option<&BlockGuard>,
     ) -> Vec<Composted> {
         let mut composted = Vec::new();
         if self.known.is_empty() {
@@ -892,9 +1132,10 @@ impl Hoppers {
             // `tryMoveItems`: push first, then take from above unless the hopper is full.
             let mut moved = false;
             let mut changed = false;
-            if let Some(target) = push(source, pos, &mut data.items) {
+            let mut mover = Mover::new(plugins, pos, Some(Holder::Block(pos)));
+            if let Some(target) = push(source, pos, &mut data.items, &mut mover) {
                 moved = true;
-                if self.known.contains_key(&target) {
+                if !mover.refused && self.known.contains_key(&target) {
                     self.delay_receiver(source, target, target < pos);
                 }
             } else if let Some(done) = push_composter(source, pos, &mut data.items, rng) {
@@ -904,10 +1145,13 @@ impl Hoppers {
                 && let Some(offset) = facing(source, pos)
                 && name_at(source, std::array::from_fn(|i| pos[i] + offset[i]))
                     .is_some_and(|name| block_container::inventory_slots(name).is_none())
-                && let Some((id, size)) = pick_entity_container(entities, centre(pos, offset), rng)
+                && let Some(into) = pick_entity_container(entities, centre(pos, offset), rng)
             {
-                moved |=
-                    super::entity_chest::with(id, size, |into| move_one(&mut data.items, into));
+                moved |= mover.push_into(source, &mut data.items, into);
+            }
+            if moved && mover.plugins.is_some() {
+                // The next question shows plugins what is in the hopper now.
+                block_container::store_slots(source, pos, "minecraft:hopper", &data.items);
             }
             let full = data
                 .items
@@ -921,14 +1165,13 @@ impl Hoppers {
                 } else if name_at(source, above)
                     .is_some_and(|name| block_container::inventory_slots(name).is_some())
                 {
-                    moved |= pull(source, pos, &mut data.items);
-                } else if let Some((id, size)) =
+                    moved |= pull(source, pos, &mut data.items, &mut mover);
+                } else if let Some(from) =
                     pick_entity_container(entities, centre(pos, [0, 1, 0]), rng)
                 {
-                    moved |=
-                        super::entity_chest::with(id, size, |from| move_one(from, &mut data.items));
+                    moved |= mover.pull_out(Some(source), from, &mut data.items);
                 } else if !covered(source, pos) {
-                    let sucked = suck_up(entities, pos, &mut data.items);
+                    let sucked = suck_up(Some(source), entities, pos, &mut data.items, &mover);
                     moved |= sucked.finished;
                     changed |= sucked.changed;
                 }
@@ -1037,7 +1280,8 @@ mod tests {
             &mut rng,
         ));
         let mut items = vec![ItemStack::empty(); SIZE];
-        assert!(suck_up(&mut store, [0, 64, 0], &mut items).finished);
+        let mover = Mover::new(None, [0, 64, 0], None);
+        assert!(suck_up(None, &mut store, [0, 64, 0], &mut items, &mover).finished);
         assert_eq!(items[0], named);
         assert!(store.flags(key).unwrap().has(Flags::REMOVED));
     }
@@ -1157,7 +1401,7 @@ mod tests {
         chest(&source, [8, 71, 8]);
         fill_chest(&source, [8, 71, 8], stones.clone());
         let (key, id) = cart(&mut entities, "minecraft:hopper_minecart", 70.0);
-        cart_suck(Some(&source), &mut entities, key, &mut rng);
+        cart_suck(Some(&source), &mut entities, key, &mut rng, None);
         assert_eq!(super::super::entity_chest::load(id, SIZE)[0].count, 1);
         assert_eq!(
             block_container::load_slots(&source, [8, 71, 8], 27)[0].count,
@@ -1201,7 +1445,7 @@ mod tests {
         let held = std::collections::HashMap::from([(ferrite_region::ChunkPos(0, 0), 1)]);
         let far = crate::game::chunk_level::TickingChunks::around(&held, &[(40, 40)]);
         for _ in 0..20 {
-            hoppers.tick_in(&source, &mut entities, &mut rng, &far);
+            hoppers.tick_in(&source, &mut entities, &mut rng, &far, None);
         }
         assert_eq!(
             block_container::load_slots(&source, [6, 64, 6], 27)[0].count,
@@ -1210,7 +1454,7 @@ mod tests {
         );
         let near = crate::game::chunk_level::TickingChunks::around(&held, &[(0, 0)]);
         for _ in 0..20 {
-            hoppers.tick_in(&source, &mut entities, &mut rng, &near);
+            hoppers.tick_in(&source, &mut entities, &mut rng, &near, None);
         }
         assert!(
             block_container::load_slots(&source, [6, 64, 6], 27)[0].count > 0,
@@ -1472,12 +1716,13 @@ mod tests {
         hopper.items[1] = ItemStack::from_name("coal").unwrap();
         store(&source, [5, 80, 4], &hopper);
         let mut items = hopper.items.clone();
-        assert!(push(&source, [5, 80, 4], &mut items).is_some());
+        let mut mover = Mover::new(None, [5, 80, 4], None);
+        assert!(push(&source, [5, 80, 4], &mut items, &mut mover).is_some());
         assert_eq!(items[0].count, 1, "stone does not burn");
         assert!(items[1].is_empty());
         let stored = block_container::load_slots(&source, [4, 80, 4], 3);
         assert_eq!(stored[1].name(), Some("minecraft:coal"));
-        assert!(push(&source, [5, 80, 4], &mut items).is_none());
+        assert!(push(&source, [5, 80, 4], &mut items, &mut mover).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

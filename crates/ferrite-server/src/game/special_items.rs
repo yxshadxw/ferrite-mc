@@ -19,7 +19,7 @@ pub fn handle_sponge(
     block_name: &str,
     dimension: Dimension,
 ) -> Vec<([i32; 3], u16)> {
-    if block_name == "minecraft:wet_sponge" && dimension == Dimension::Nether {
+    if block_name == "minecraft:wet_sponge" && dimension.shape() == Dimension::Nether {
         if let Some(dry) = ferrite_data::blocks::default_state("sponge")
             && source
                 .set_block(pos[0], pos[1], pos[2], u32::from(dry))
@@ -114,6 +114,49 @@ fn crop_boost(rng: &mut ferrite_entity::Rng) -> u8 {
 /// `performBonemeal`. `Some` means the target was valid, so the item is used up even when the
 /// success roll failed (saplings) or the crop did not change (a beetroot's `nextInt(2..5) / 3`).
 /// Grass blocks run [`grass_spread`].
+pub fn fertilize(
+    source: &AnvilChunkSource,
+    pos: [i32; 3],
+    state: u16,
+    rng: &mut ferrite_entity::Rng,
+    may: Option<impl FnOnce(&mut Vec<([i32; 3], u16)>) -> bool>,
+) -> Option<BoneMeal> {
+    let Some(may) = may else {
+        return apply_bone_meal(source, pos, state, rng);
+    };
+    // Plugins hear of the change before it happens, so what grew is taken back for the question.
+    // Grass and moss reach eight blocks far; kelp and bamboo only grow in their own column.
+    let mut before = std::collections::HashMap::new();
+    for dx in -9..=9 {
+        for dz in -9..=9 {
+            let up = if (dx, dz) == (0, 0) { 40 } else { 9 };
+            for dy in -up..=up {
+                let at = [pos[0] + dx, pos[1] + dy, pos[2] + dz];
+                if let Some(state) = source.block(at[0], at[1], at[2]) {
+                    before.insert(at, state);
+                }
+            }
+        }
+    }
+    let mut grown = apply_bone_meal(source, pos, state, rng)?;
+    if grown.changes.is_empty() {
+        return Some(grown);
+    }
+    for (at, _) in &grown.changes {
+        if let Some(&state) = before.get(at) {
+            let _ = source.set_block(at[0], at[1], at[2], state);
+        }
+    }
+    if !may(&mut grown.changes) {
+        return None;
+    }
+    for (at, state) in &grown.changes {
+        let _ = source.set_block(at[0], at[1], at[2], u32::from(*state));
+    }
+    Some(grown)
+}
+
+/// What bone meal does when nobody has a say in it.
 pub fn apply_bone_meal(
     source: &AnvilChunkSource,
     pos: [i32; 3],
@@ -885,7 +928,7 @@ pub fn interact_respawn_anchor(
     if charges == 0 {
         return None;
     }
-    if dimension == Dimension::Nether {
+    if dimension.shape() == Dimension::Nether {
         Some(RespawnAnchorOutcome::SetRespawn)
     } else {
         let air = ferrite_data::blocks::default_state("air")?;

@@ -1557,7 +1557,7 @@ fn broadcast_changes(changes: &[Change], world: &dyn WorldBlocks, tracking: &Tra
     send_changes(changes, world, tracking);
 }
 
-fn send_changes(changes: &[Change], world: &dyn WorldBlocks, tracking: &Tracking) {
+pub(super) fn send_changes(changes: &[Change], world: &dyn WorldBlocks, tracking: &Tracking) {
     let changes: Vec<_> = changes
         .iter()
         .map(|change| {

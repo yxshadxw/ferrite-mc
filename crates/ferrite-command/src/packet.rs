@@ -130,6 +130,16 @@ impl<S> CommandDispatcher<S> {
         source: &S,
         registry: &ParserRegistry,
     ) -> Result<SerializedCommands, SerializeError> {
+        self.serialize_commands_without(source, registry, &[])
+    }
+
+    /// [`Self::serialize_commands`] without the commands of these names.
+    pub fn serialize_commands_without(
+        &self,
+        source: &S,
+        registry: &ParserRegistry,
+        hidden: &[&str],
+    ) -> Result<SerializedCommands, SerializeError> {
         let mut order = vec![self.root()];
         let mut index = HashMap::from([(self.root(), 0usize)]);
         let mut visible_children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
@@ -141,6 +151,7 @@ impl<S> CommandDispatcher<S> {
                 .iter()
                 .copied()
                 .filter(|&c| self.node(c).can_use(source))
+                .filter(|&c| id != self.root() || !hidden.contains(&self.node(c).name()))
                 .collect();
             for &child in &children {
                 if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(child) {

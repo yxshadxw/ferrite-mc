@@ -323,18 +323,18 @@ class ItemStackTest {
         copy.copyDataFrom(stack, t -> t.equals(customNameType) || t.equals(loreType) || t.equals(unbreakableType));
         assertTrue(copy.hasData(customNameType));
         assertTrue(copy.hasData(unbreakableType));
-        assertFalse(copy.hasData(damageType));
+        assertFalse(copy.isDataOverridden(damageType));
         assertTrue(stack.matchesWithoutData(copy, Set.of(damageType)));
 
         stack.unsetData(unbreakableType);
         assertFalse(stack.hasData(unbreakableType));
         assertFalse(stack.getItemMeta().isUnbreakable());
 
-        DataComponentType.Valued<Object> potionContentsType = valued("minecraft:potion_contents");
-        UnsupportedOperationException potionEx =
-                assertThrows(UnsupportedOperationException.class, () -> stack.getData(potionContentsType));
-        assertTrue(potionEx.getMessage().contains("DIAMOND_SWORD"), potionEx.getMessage());
-        assertTrue(potionEx.getMessage().contains("minecraft:potion_contents"), potionEx.getMessage());
+        DataComponentType.Valued<Object> mapColorType = valued("minecraft:map_color");
+        UnsupportedOperationException mapColorEx =
+                assertThrows(UnsupportedOperationException.class, () -> stack.getData(mapColorType));
+        assertTrue(mapColorEx.getMessage().contains("DIAMOND_SWORD"), mapColorEx.getMessage());
+        assertTrue(mapColorEx.getMessage().contains("minecraft:map_color"), mapColorEx.getMessage());
 
         UnsupportedOperationException lockEx =
                 assertThrows(UnsupportedOperationException.class, () -> stack.setData(slotLockType));
@@ -393,11 +393,11 @@ class ItemStackTest {
         assertTrue(restored.getItemFlags().isEmpty());
 
         // Unsupported data component interaction still fails explicitly even with flags/unbreakable set.
-        DataComponentType.Valued<Object> fireworks = valued("minecraft:fireworks");
-        UnsupportedOperationException fireworksEx =
-                assertThrows(UnsupportedOperationException.class, () -> stack.getData(fireworks));
-        assertTrue(fireworksEx.getMessage().contains("NETHERITE_PICKAXE"));
-        assertTrue(fireworksEx.getMessage().contains("minecraft:fireworks"));
+        DataComponentType.Valued<Object> mapColor = valued("minecraft:map_color");
+        UnsupportedOperationException mapColorEx =
+                assertThrows(UnsupportedOperationException.class, () -> stack.getData(mapColor));
+        assertTrue(mapColorEx.getMessage().contains("NETHERITE_PICKAXE"));
+        assertTrue(mapColorEx.getMessage().contains("minecraft:map_color"));
     }
 
     @Test
@@ -535,7 +535,7 @@ class ItemStackTest {
         assertThrows(IllegalArgumentException.class,
                 () -> apple.getItemMeta().getFood().setSaturation(Float.NaN));
 
-        restored.unsetData(foodType);
+        restored.resetData(foodType);
         assertFalse(restored.hasItemMeta());
     }
 
@@ -578,10 +578,10 @@ class ItemStackTest {
         assertThrows(IllegalArgumentException.class, () -> stack.editMeta(m -> m.setMaxStackSize(0)));
         assertThrows(IllegalArgumentException.class, () -> stack.editMeta(m -> m.setMaxStackSize(100)));
 
-        restored.unsetData(modelComp);
-        restored.unsetData(styleComp);
-        restored.unsetData(enchComp);
-        restored.unsetData(maxStackComp);
+        restored.resetData(modelComp);
+        restored.resetData(styleComp);
+        restored.resetData(enchComp);
+        restored.resetData(maxStackComp);
         assertFalse(restored.hasItemMeta());
         assertEquals(16, restored.getMaxStackSize());
     }
@@ -657,16 +657,34 @@ class ItemStackTest {
     }
 
     @Test
+    void itemsGoThroughBytesAndHoverTexts() {
+        ItemStack named = new ItemStack(Material.DIAMOND_SWORD);
+        named.editMeta(meta -> meta.setDisplayName("Blade"));
+        ItemStack[] items = {named, null, new ItemStack(Material.STONE, 5)};
+        ItemStack[] read = ItemStack.deserializeItemsFromBytes(ItemStack.serializeItemsAsBytes(items));
+        assertEquals(3, read.length);
+        assertEquals(named, read[0]);
+        assertTrue(read[1].isEmpty());
+        assertEquals(items[2], read[2]);
+        assertThrows(IllegalArgumentException.class,
+                () -> ItemStack.deserializeItemsFromBytes(new byte[] {1, 127, 0, 0, 0}));
+        // Other servers write the same compressed form.
+        assertEquals(0x1f, named.serializeAsBytes()[0]);
+
+        var hover = named.asHoverEvent().value();
+        assertEquals("minecraft:diamond_sword", hover.item().asString());
+        assertTrue(hover.dataComponents().containsKey(net.kyori.adventure.key.Key.key("custom_name")));
+        assertEquals(32, new ItemStack(Material.BREAD).getMaxItemUseDuration(null));
+        assertEquals(io.papermc.paper.inventory.ItemRarity.COMMON, new ItemStack(Material.STONE).getRarity());
+    }
+
+    @Test
     void unsupportedItemMethodsFailExplicitly() {
         ItemStack stack = new ItemStack(Material.DIAMOND, 1);
-        UnsupportedOperationException data =
-                assertThrows(UnsupportedOperationException.class, stack::getData);
-        assertTrue(data.getMessage().contains("ItemStack#getData"));
-        assertEquals(0, new ItemStack(Material.AIR).serializeAsBytes().length);
+        assertThrows(IllegalArgumentException.class, () -> new ItemStack(Material.AIR).serializeAsBytes());
         assertEquals(Material.DIAMOND, dev.ferrite.api.item.FerriteItemNbt
                 .decodeItemBytes(stack.serializeAsBytes(), Material.AIR, 1)
                 .getType());
-        assertThrows(UnsupportedOperationException.class, stack::getRarity);
         assertFalse(stack.getItemMeta().isHideTooltip());
         assertNotNull(stack.getItemMeta().getTool());
         assertNotNull(stack.getItemMeta().getEquippable());
@@ -841,11 +859,7 @@ class ItemStackTest {
                 () -> restored.editMeta(m -> m.getTool().setDamagePerBlock(-1)));
 
         // Unsupported complex components fail explicitly with component key and item type.
-        for (String key : List.of(
-                "minecraft:potion_contents",
-                "minecraft:fireworks",
-                "minecraft:written_book_content",
-                "minecraft:bundle_contents")) {
+        for (String key : List.of("minecraft:map_color", "minecraft:lock", "minecraft:entity_data")) {
             DataComponentType.Valued<Object> unsupported = valued(key);
             UnsupportedOperationException ex =
                     assertThrows(UnsupportedOperationException.class, () -> restored.getData(unsupported));

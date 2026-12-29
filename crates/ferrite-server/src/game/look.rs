@@ -181,8 +181,19 @@ pub struct Look {
     pub(super) arrow_ticks: i32,
     /// Where the damage dealt next comes from; [`Player::hurt`] takes it.
     pub(super) hit: Option<Hit>,
+    /// What hurt the player last, while there are plugins.
+    pub(in super::super) blame: ferrite_entity::guard::Blame,
     /// `LivingEntity.deathTime`.
     pub(super) death_ticks: u32,
+    /// What plugins read of the player.
+    pub(in super::super) shown: super::super::player_view::Shown,
+    /// The hand of the last click on a block, and whether plugins let its item be used.
+    pub(super) used_on: Option<(i32, bool)>,
+    /// What plugins made of the blocks the player broke in this tick.
+    pub(in super::super) broken:
+        std::collections::HashMap<[i32; 3], super::super::plugin_events::Broken>,
+    /// The abilities a plugin gave the player on top of those of the game mode.
+    pub(in super::super) granted: Option<ferrite_protocol::packets::play::PlayerAbilities>,
 }
 
 impl Look {
@@ -219,6 +230,9 @@ pub struct Hit {
     /// Entity ids of the attacker and of what touched the victim.
     pub causing: Option<i32>,
     pub direct: Option<i32>,
+    /// The attacker and what touched the victim, for plugins.
+    pub by: Option<uuid::Uuid>,
+    pub touched: Option<uuid::Uuid>,
     /// From the victim towards the attacker; zero pushes in a random direction.
     pub towards: [f64; 2],
     /// Knockback on top of the 0.4 every hit has: its strength, and the upward launch.

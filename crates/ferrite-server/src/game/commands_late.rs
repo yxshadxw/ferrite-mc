@@ -26,14 +26,16 @@ fn namespaced(raw: &str) -> String {
 }
 
 pub(super) fn data_file(kind: &str, id: &str) -> Option<Value> {
-    let id = id.strip_prefix("minecraft:").unwrap_or(id);
     if id.contains("..") {
         return None;
     }
+    let id = namespaced(id);
+    let (namespace, name) = id.split_once(':')?;
     let path = ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-        .join("data/minecraft")
+        .join("data")
+        .join(namespace)
         .join(kind)
-        .join(format!("{id}.json"));
+        .join(format!("{name}.json"));
     std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())

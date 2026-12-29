@@ -12,6 +12,17 @@ use uuid::Uuid;
 /// Messages decoded from a play connection, with no world state in the transport.
 #[derive(Debug, Clone)]
 pub enum ServerboundPlay {
+    ConfigurationAcknowledged(ConfigurationAcknowledged),
+    DebugSubscriptionRequest(DebugSubscriptionRequest),
+    EntityTagQuery(EntityTagQuery),
+    JigsawGenerate(JigsawGenerate),
+    SeenAdvancements(SeenAdvancements),
+    SetCommandMinecart(SetCommandMinecart),
+    SetStructureBlock(Box<SetStructureBlock>),
+    SetTestBlock(SetTestBlock),
+    SpectatorAction(SpectatorAction),
+    TestInstanceBlockAction(Box<TestInstanceBlockAction>),
+    CustomClickAction(Box<CustomClickAction>),
     PlayerAction(PlayerAction),
     UseItemOn(UseItemOn),
     PlayerCommand(ServerboundPlayerCommand),
@@ -60,6 +71,7 @@ pub enum ServerboundPlay {
     UseItem(Box<ferrite_protocol::packets::play::ServerboundUseItem>),
     /// Vanilla `ServerboundAttackPacket`: left-click on an entity.
     Attack(ferrite_protocol::packets::play::ServerboundAttack),
+    BlockEntityTagQuery(BlockEntityTagQuery),
     /// Vanilla `ServerboundInteractPacket`: use or attack an entity at a point in its box.
     Interact(ferrite_protocol::packets::play::ServerboundInteract),
     /// Vanilla `ServerboundSetCommandBlockPacket`: a command block editor's changes.
@@ -154,6 +166,8 @@ pub enum GameMessage {
     Unattended,
     Console {
         command: String,
+        /// Whether someone typed it at the console or sent it over the remote console.
+        typed: bool,
         complete: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
     CreateRuntimeWorld {
@@ -310,6 +324,8 @@ struct Inner {
     wait: u8,
 }
 
+type CookieWaiter = tokio::sync::oneshot::Sender<Option<Vec<u8>>>;
+
 /// Queue shared by every [`OutboundSender`] clone of one connection and its receiver.
 /// The producer hot fields (`limit`, mutex, flags) share one cache line, separate from
 /// `notify` and `senders`, so a `send` touches as few remote cache lines as possible.
@@ -322,6 +338,10 @@ struct Chan {
     has_items: AtomicBool,
     notify: Notify,
     senders: AtomicUsize,
+    /// Number of the tags the client has, see [`crate::registry::set_tags`].
+    tags: std::sync::atomic::AtomicU64,
+    reconfigure: AtomicBool,
+    cookies: Mutex<std::collections::BTreeMap<String, CookieWaiter>>,
 }
 impl Chan {
     #[inline]
@@ -392,10 +412,52 @@ fn outbound_size(msg: &Outbound) -> usize {
     }
 }
 impl OutboundSender {
+    /// End this play session and negotiate the current registries on the same socket.
+    pub fn reconfigure(&self) -> Result<(), SendError> {
+        self.chan.reconfigure.store(true, Ordering::Release);
+        self.send(Outbound::Batch(Vec::new()))
+    }
+    /// Waiters belong to this connection, including across a reconnect with the same UUID.
+    pub fn request_cookie(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<Option<Vec<u8>>>> {
+        anyhow::ensure!(valid_key(key) && key.len() <= 32767, "invalid cookie key");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut pending = self.chan.cookies.lock();
+        pending.retain(|_, tx| !tx.is_closed());
+        anyhow::ensure!(
+            pending.len() < 32 && !pending.contains_key(key),
+            "cookie request pending or limit reached"
+        );
+        self.send(packet(&CookieRequest { key: key.into() }))
+            .map_err(|_| anyhow::anyhow!("closed connection"))?;
+        pending.insert(key.to_owned(), tx);
+        Ok(rx)
+    }
+    pub fn store_cookie(&self, key: &str, payload: Vec<u8>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            valid_key(key) && key.len() <= 32767 && payload.len() <= 5120,
+            "invalid cookie"
+        );
+        self.send(packet(&StoreCookie {
+            key: key.into(),
+            payload,
+        }))
+        .map_err(|_| anyhow::anyhow!("closed connection"))
+    }
+    pub(crate) fn answer_cookie(&self, response: CookieResponse) {
+        if let Some(tx) = self.chan.cookies.lock().remove(&response.key) {
+            let _ = tx.send(response.payload);
+        }
+    }
+
     /// `limit` is the maximum number of still-uncompressed packet bytes queued for this
     /// connection.
     pub fn channel(limit: usize) -> (Self, OutboundReceiver) {
         let chan = Arc::new(Chan {
+            reconfigure: AtomicBool::new(false),
+            cookies: Default::default(),
             limit,
             inner: Mutex::new(Inner {
                 queue: Vec::new(),
@@ -404,6 +466,7 @@ impl OutboundSender {
                 wait: CONSUMER_RUNNING,
             }),
             senders: AtomicUsize::new(1),
+            tags: std::sync::atomic::AtomicU64::new(0),
             notify: Notify::new(),
             overflow: AtomicBool::new(false),
             has_items: AtomicBool::new(false),
@@ -418,6 +481,10 @@ impl OutboundSender {
                 local_head: 0,
             },
         )
+    }
+    /// Notes which tags the client was sent; the number before is returned.
+    pub fn set_tags_version(&self, version: u64) -> u64 {
+        self.chan.tags.swap(version, Ordering::Relaxed)
     }
     /// Queue a packet without blocking. A full queue latches the connection into the
     /// "Timed out" path and drops this packet.
@@ -481,6 +548,9 @@ enum Poll {
     Wait,
 }
 impl OutboundReceiver {
+    pub(crate) fn reconfiguring(&self) -> bool {
+        self.chan.reconfigure.load(Ordering::Acquire)
+    }
     /// Swaps everything producers queued into `local` in O(1), refunding the whole byte budget.
     /// With `park` set, an empty queue also registers the consumer for a wake-up under the same
     /// lock. Non-blocking `try_recv` (`park == CONSUMER_RUNNING`) skips the mutex completely when
@@ -586,6 +656,37 @@ pub fn decode_play(data: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> 
 /// Decodes a play packet body when the caller already read its packet id.
 pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundPlay>, DecodeError> {
     Ok(match id {
+        16 => Some(ServerboundPlay::ConfigurationAcknowledged(
+            ConfigurationAcknowledged::decode(&mut b)?,
+        )),
+        23 => Some(ServerboundPlay::DebugSubscriptionRequest(
+            DebugSubscriptionRequest::decode(&mut b)?,
+        )),
+        25 => Some(ServerboundPlay::EntityTagQuery(EntityTagQuery::decode(
+            &mut b,
+        )?)),
+        27 => Some(ServerboundPlay::JigsawGenerate(JigsawGenerate::decode(
+            &mut b,
+        )?)),
+        51 => Some(ServerboundPlay::SeenAdvancements(SeenAdvancements::decode(
+            &mut b,
+        )?)),
+        56 => Some(ServerboundPlay::SetCommandMinecart(
+            SetCommandMinecart::decode(&mut b)?,
+        )),
+        60 => Some(ServerboundPlay::SetStructureBlock(Box::new(
+            SetStructureBlock::decode(&mut b)?,
+        ))),
+        61 => Some(ServerboundPlay::SetTestBlock(SetTestBlock::decode(&mut b)?)),
+        63 => Some(ServerboundPlay::SpectatorAction(SpectatorAction::decode(
+            &mut b,
+        )?)),
+        65 => Some(ServerboundPlay::TestInstanceBlockAction(Box::new(
+            TestInstanceBlockAction::decode(&mut b)?,
+        ))),
+        68 => Some(ServerboundPlay::CustomClickAction(Box::new(
+            CustomClickAction::decode(&mut b)?,
+        ))),
         0 => Some(ServerboundPlay::Confirm(ConfirmTeleport::decode(&mut b)?)),
         6 => Some(ServerboundPlay::ChatAck(ServerboundChatAck::decode(
             &mut b,
@@ -631,6 +732,9 @@ pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundP
         1 => Some(ServerboundPlay::Attack(
             ferrite_protocol::packets::play::ServerboundAttack::decode(&mut b)?,
         )),
+        2 => Some(ServerboundPlay::BlockEntityTagQuery(
+            BlockEntityTagQuery::decode(&mut b)?,
+        )),
         26 => Some(ServerboundPlay::Interact(
             ferrite_protocol::packets::play::ServerboundInteract::decode(&mut b)?,
         )),
@@ -645,9 +749,16 @@ pub fn decode_play_after_id(id: i32, mut b: &[u8]) -> Result<Option<ServerboundP
         34 => Some(ServerboundPlay::MoveVehicle(
             ferrite_protocol::packets::play::ServerboundMoveVehicle::decode(&mut b)?,
         )),
-        21 => Some(ServerboundPlay::CookieResponse(CookieResponse::decode(
-            &mut b,
-        )?)),
+        21 => {
+            let response = CookieResponse::decode(&mut b)?;
+            if !b.is_empty()
+                || !valid_key(&response.key)
+                || response.payload.as_ref().is_some_and(|v| v.len() > 5120)
+            {
+                return Err(DecodeError::Invalid("cookie response"));
+            }
+            Some(ServerboundPlay::CookieResponse(response))
+        }
         22 => Some(ServerboundPlay::CustomPayload(
             ServerboundCustomPayload::decode(&mut b)?,
         )),
@@ -1179,4 +1290,31 @@ mod interaction_tests {
                 if entries == vec![("minecraft:keep_inventory".to_owned(), "true".to_owned())]
         ));
     }
+}
+
+#[test]
+fn cookie_requests_are_bounded_and_connection_local() {
+    let (tx, _rx) = OutboundSender::channel(32768);
+    let (other, _other_rx) = OutboundSender::channel(32768);
+    assert!(tx.store_cookie("test:key", vec![1; 5121]).is_err());
+    assert!(tx.request_cookie("bad key").is_err());
+    let mut wait = tx.request_cookie("test:key").unwrap();
+    assert!(tx.request_cookie("test:key").is_err());
+    let reply = CookieResponse {
+        key: "test:key".into(),
+        payload: Some(vec![1, 2, 3]),
+    };
+    other.answer_cookie(reply.clone());
+    assert!(wait.try_recv().is_err());
+    tx.answer_cookie(reply);
+    assert_eq!(wait.try_recv().unwrap(), Some(vec![1, 2, 3]));
+    let mut bytes = Vec::new();
+    encode_packet(
+        &CookieResponse {
+            key: "test:key".into(),
+            payload: Some(vec![0; 5121]),
+        },
+        &mut bytes,
+    );
+    assert!(decode_play(&bytes).is_err());
 }

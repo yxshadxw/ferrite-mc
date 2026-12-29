@@ -21,15 +21,23 @@ public final class HostBridge {
 
     /**
      * Zero-JSON JNI hot-path block read. Returns block state id ({@code >= 0}) or {@code -1} if
-     * the chunk is not loaded or state provider is unavailable.
+     * the chunk is not loaded or state provider is unavailable. With {@code load} the chunk is
+     * read or generated first.
      */
-    public static native int blockGetFast(String world, int x, int y, int z);
+    public static native int blockGetFast(String world, int x, int y, int z, boolean load);
 
     /**
      * Zero-JSON JNI hot-path async block write. Returns monotonic request id ({@code > 0}) or
      * {@code -1} on failure.
      */
-    public static native long blockSetFast(String world, int x, int y, int z, int stateId);
+    public static native long blockSetFast(
+            String world, int x, int y, int z, int stateId, boolean updates);
+
+    /**
+     * The block states of a whole chunk, from the bottom up, then by z and x; {@code null} when the
+     * chunk is not loaded.
+     */
+    public static native int[] chunkStatesFast(String world, int x, int z, boolean load);
 
     /** Calls an op and unwraps the {@code result} object, throwing on an error envelope. */
     static Map<String, Object> callJson(String op, Map<String, Object> request) {

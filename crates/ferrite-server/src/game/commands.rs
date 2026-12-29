@@ -547,6 +547,24 @@ impl GameState {
         }
     }
 
+    /// Goes back to other weather, for as long as the present one would have taken.
+    pub fn keep_weather(&mut self, rain: bool, thunder: bool) {
+        let ticks = [
+            self.weather_duration,
+            self.rain_duration,
+            self.thunder_duration,
+        ];
+        let ticks = ticks.into_iter().max().unwrap_or(0).max(1);
+        self.weather_duration = ticks;
+        self.rain_duration = if rain { ticks } else { 0 };
+        self.thunder_duration = if rain && thunder { ticks } else { 0 };
+        self.weather = match (rain, thunder) {
+            (true, true) => Weather::Thunder,
+            (true, false) => Weather::Rain,
+            (false, _) => Weather::Clear,
+        };
+    }
+
     /// `ServerLevel.resetWeatherCycle`: clear skies for a new random while.
     pub fn reset_weather(&mut self) {
         self.weather = Weather::Thunder;
@@ -1076,6 +1094,8 @@ pub enum Action {
     Disconnect {
         player: Uuid,
         reason: String,
+        /// The name in `PlayerKickEvent.Cause`.
+        cause: &'static str,
     },
     WhitelistReload,
     Stop,
@@ -1360,21 +1380,24 @@ fn plugin_command_node(literal_name: &str) -> ferrite_command::NodeBuilder<Sourc
             )
         })
         .then(
-            argument::<Source>("args", ArgumentType::greedy_string()).executes(move |ctx| {
-                let args = ctx
-                    .string("args")
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect();
-                send(
-                    ctx.source(),
-                    Action::Plugin {
-                        name: with_args.clone(),
-                        args,
-                    },
-                )
-            }),
+            argument::<Source>("args", ArgumentType::greedy_string())
+                // The plugin knows what may stand there.
+                .suggests(|_, _| {})
+                .executes(move |ctx| {
+                    let args = ctx
+                        .string("args")
+                        .unwrap_or_default()
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                    send(
+                        ctx.source(),
+                        Action::Plugin {
+                            name: with_args.clone(),
+                            args,
+                        },
+                    )
+                }),
         )
 }
 /// Reads an entity argument. Selector permissions are not checked here: the dispatcher

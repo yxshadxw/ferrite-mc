@@ -8,6 +8,7 @@ pub mod beardifier;
 pub mod biome;
 pub mod carver;
 pub mod chunk_gen;
+pub mod data_name;
 pub mod density;
 pub mod material;
 pub mod noise;

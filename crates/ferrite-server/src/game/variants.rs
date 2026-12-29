@@ -7,7 +7,6 @@
 //! all black) needs a structure lookup at the animal's position that is not available here, so
 //! that condition never holds.
 
-use std::path::Path;
 use std::sync::OnceLock;
 
 use ferrite_entity::mob::MobKind;
@@ -91,19 +90,14 @@ fn table(kind: MobKind) -> &'static Vec<Vec<Entry>> {
         _ => (&WOLVES, "wolf_variant"),
     };
     cell.get_or_init(|| {
-        let dir_path =
-            ferrite_protocol::vanilla_generated_dir(Some(Path::new(env!("CARGO_MANIFEST_DIR"))))
-                .join("data/minecraft")
-                .join(dir);
-        let dir = dir_path.is_dir().then_some(dir_path);
+        let mut files: std::collections::BTreeMap<String, serde_json::Value> =
+            super::pack_startup::files(dir).into_iter().collect();
         ferrite_entity::variant::names(kind)
             .unwrap_or_default()
             .iter()
             .map(|name| {
-                let file = name.strip_prefix("minecraft:").unwrap_or(name);
-                dir.as_ref()
-                    .and_then(|dir| std::fs::read_to_string(dir.join(format!("{file}.json"))).ok())
-                    .and_then(|text| serde_json::from_str(&text).ok())
+                files
+                    .remove(*name)
                     .map(|json| parse(&json))
                     .unwrap_or_default()
             })

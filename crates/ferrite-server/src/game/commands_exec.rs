@@ -403,17 +403,16 @@ fn anchored_branch(execute: NodeId) -> NodeBuilder<Source> {
     )
 }
 
-const DIMENSIONS: [&str; 3] = [
-    "minecraft:overworld",
-    "minecraft:the_nether",
-    "minecraft:the_end",
-];
+/// Whether there is a dimension `key`.
+fn is_dimension(key: &str) -> bool {
+    super::Dimension::from_key(key).is_some_and(|dimension| dimension.key() == key)
+}
 
 fn in_branch(execute: NodeId) -> NodeBuilder<Source> {
     literal::<Source>("in").then(
         argument::<Source>("dimension", ArgumentType::Dimension).redirect_with(execute, |ctx| {
             let dimension = ctx.string("dimension").unwrap_or_default();
-            if !DIMENSIONS.contains(&dimension) {
+            if !is_dimension(dimension) {
                 return Err(CommandError::failed(format!(
                     "Unknown dimension '{dimension}'"
                 )));
@@ -815,7 +814,7 @@ fn condition_score_matches(
 
 fn condition_dimension(ctx: &CommandContext<Source>, unless: bool) -> Result<Passed, CommandError> {
     let wanted = ctx.string("dimension").unwrap_or_default();
-    if !DIMENSIONS.contains(&wanted) {
+    if !is_dimension(wanted) {
         return Err(CommandError::failed(format!(
             "Unknown dimension '{wanted}'"
         )));

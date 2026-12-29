@@ -6,12 +6,16 @@
 //! ceiling, and how coordinates scale when a portal crosses it.
 
 use super::{anvil::AnvilChunkSource, generator::ChunkGenerator};
+pub(super) use custom::CustomDimension;
 use ferrite_world::RuntimeRegistry;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+#[path = "dimension_custom.rs"]
+pub(super) mod custom;
 
 /// Stable metadata for a non-vanilla world. This catalog is the identity/storage seam for
 /// runtime worlds; region scheduling still uses `Dimension` and must be migrated before these
@@ -279,14 +283,55 @@ pub enum Dimension {
     Overworld,
     Nether,
     End,
+    /// A dimension of a data pack, by its number.
+    Custom(u8),
 }
 
 impl Dimension {
+    /// The dimensions of the game itself. [`Self::installed`] has those of data packs too.
     pub const ALL: [Self; 3] = [Self::Overworld, Self::Nether, Self::End];
+
+    /// Every dimension there is: the game's, then those of data packs.
+    pub fn installed() -> impl DoubleEndedIterator<Item = Self> + Clone {
+        Self::ALL.into_iter().chain(custom::all())
+    }
+
+    /// The dimension of the game whose height, light and rules this one has. Rules of a kind of
+    /// world ask for the shape; what belongs to one certain world compares the dimension.
+    pub fn shape(self) -> Self {
+        match self {
+            Self::Custom(at) => custom::get(at).shape,
+            own => own,
+        }
+    }
+
+    /// What the data pack says, for a dimension of one.
+    pub fn custom(self) -> Option<&'static CustomDimension> {
+        match self {
+            Self::Custom(at) => Some(custom::get(at)),
+            _ => None,
+        }
+    }
+
+    /// The place in [`Self::installed`].
+    pub fn index(self) -> usize {
+        match self {
+            Self::Overworld => 0,
+            Self::Nether => 1,
+            Self::End => 2,
+            Self::Custom(at) => 3 + usize::from(at),
+        }
+    }
+
+    /// `DimensionType.canHaveWeather`: a sky and no ceiling, and not the End.
+    pub fn has_weather(self) -> bool {
+        self.shape() == Self::Overworld
+    }
 
     /// The dimension key as it appears in `dimension/*.json`, `/execute in` and the wire.
     pub fn key(self) -> &'static str {
         match self {
+            Self::Custom(at) => custom::get(at).key.as_str(),
             Self::Overworld => "minecraft:overworld",
             Self::Nether => "minecraft:the_nether",
             Self::End => "minecraft:the_end",
@@ -298,7 +343,7 @@ impl Dimension {
             "minecraft:overworld" | "NORMAL" => Some(Self::Overworld),
             "minecraft:the_nether" | "NETHER" => Some(Self::Nether),
             "minecraft:the_end" | "THE_END" => Some(Self::End),
-            _ => None,
+            _ => custom::by_key(key),
         }
     }
 
@@ -307,6 +352,7 @@ impl Dimension {
     /// `overworld`, `overworld_caves`, `the_end`, `the_nether`; a test below pins it.
     pub fn dimension_type_id(self) -> i32 {
         match self {
+            Self::Custom(at) => custom::get(at).type_id,
             Self::Overworld => 0,
             Self::End => 2,
             Self::Nether => 3,
@@ -316,6 +362,7 @@ impl Dimension {
     /// Directory holding this dimension's `r.<x>.<z>.mca` files, relative to the world root.
     pub fn region_dir(self) -> &'static str {
         match self {
+            Self::Custom(at) => custom::get(at).region_dir(),
             Self::Overworld => "dimensions/minecraft/overworld/region",
             Self::Nether => "DIM-1/region",
             Self::End => "DIM1/region",
@@ -326,6 +373,7 @@ impl Dimension {
     /// root.
     pub fn entity_dir(self) -> &'static str {
         match self {
+            Self::Custom(at) => custom::get(at).entity_dir(),
             Self::Overworld => "entities",
             Self::Nether => "DIM-1/entities",
             Self::End => "DIM1/entities",
@@ -336,6 +384,7 @@ impl Dimension {
     /// nether and end keep their own `DIM-1`/`DIM1` trees.
     pub fn storage_root(self, world: &Path) -> PathBuf {
         match self {
+            Self::Custom(at) => world.join(custom::get(at).dir()),
             Self::Overworld => world.to_path_buf(),
             Self::Nether => world.join("DIM-1"),
             Self::End => world.join("DIM1"),
@@ -345,32 +394,35 @@ impl Dimension {
     /// Vanilla `DimensionType.coordinate_scale`.
     pub fn coordinate_scale(self) -> f64 {
         match self {
+            Self::Custom(at) => custom::get(at).coordinate_scale,
             Self::Overworld | Self::End => 1.0,
             Self::Nether => 8.0,
         }
     }
 
     pub fn has_skylight(self) -> bool {
-        matches!(self, Self::Overworld)
+        matches!(self.shape(), Self::Overworld)
     }
 
     pub fn has_ceiling(self) -> bool {
-        matches!(self, Self::Nether)
+        matches!(self.shape(), Self::Nether)
     }
 
     /// Lowest generated block.
     pub fn min_y(self) -> i32 {
-        match self {
+        match self.shape() {
             Self::Overworld => -64,
             Self::Nether | Self::End => 0,
+            Self::Custom(_) => unreachable!("a shape is one of the game's dimensions"),
         }
     }
 
     /// Height of the generated column in blocks.
     pub fn height(self) -> i32 {
-        match self {
+        match self.shape() {
             Self::Overworld => 384,
             Self::Nether | Self::End => 256,
+            Self::Custom(_) => unreachable!("a shape is one of the game's dimensions"),
         }
     }
 
@@ -382,6 +434,7 @@ impl Dimension {
 
     pub fn sea_level(self) -> i32 {
         match self {
+            Self::Custom(at) => custom::get(at).sea_level,
             Self::Overworld | Self::End => 63,
             Self::Nether => 32,
         }
@@ -394,35 +447,50 @@ impl Dimension {
 
     /// The `worldgen/noise_settings` id used to generate new chunks.
     pub fn noise_settings(self) -> &'static str {
-        match self {
+        match self.shape() {
             Self::Overworld => "minecraft:overworld",
             Self::Nether => "minecraft:nether",
             Self::End => "minecraft:end",
+            Self::Custom(_) => unreachable!("a shape is one of the game's dimensions"),
         }
     }
 
     /// The `worldgen/multi_noise_biome_source_parameter_list` preset, where the dimension uses
     /// one. The end uses a dedicated biome source instead.
     pub fn biome_preset(self) -> Option<&'static str> {
-        match self {
+        match self.shape() {
             Self::Overworld => Some("minecraft:overworld"),
             Self::Nether => Some("minecraft:nether"),
             Self::End => None,
+            Self::Custom(_) => unreachable!("a shape is one of the game's dimensions"),
         }
     }
 
     /// Vanilla `DimensionType.bedWorks`: beds explode in the nether and the end.
     pub fn bed_works(self) -> bool {
-        matches!(self, Self::Overworld)
+        matches!(self.shape(), Self::Overworld)
     }
 
     /// Vanilla `DimensionType.infiniburn`.
     pub fn infiniburn_tag(self) -> &'static str {
-        match self {
+        match self.shape() {
             Self::Overworld => "infiniburn_overworld",
             Self::Nether => "infiniburn_nether",
             Self::End => "infiniburn_end",
+            Self::Custom(_) => unreachable!("a shape is one of the game's dimensions"),
         }
+    }
+}
+
+/// The generator for `dimension`, made from the one of the world: dimensions of data packs have one
+/// of their own.
+fn terrain_for(
+    terrain: Option<Arc<dyn ChunkGenerator>>,
+    dimension: Dimension,
+) -> Option<Arc<dyn ChunkGenerator>> {
+    match dimension {
+        Dimension::Custom(_) => terrain?.for_custom(dimension),
+        _ => terrain,
     }
 }
 
@@ -449,10 +517,10 @@ impl DimensionRegistry {
         spawn: [i32; 3],
     ) -> Arc<Self> {
         let mut sources = HashMap::new();
-        for dimension in Dimension::ALL {
+        for dimension in Dimension::installed() {
             // The worldgen host generates every dimension (the end is dimension id 2); without a
             // host there is no terrain and each dimension uses the flat fallback.
-            let dimension_terrain = terrain.clone();
+            let dimension_terrain = terrain_for(terrain.clone(), dimension);
             let source = match world {
                 Some(world) => AnvilChunkSource::with_dimension(
                     world.to_path_buf(),
@@ -467,7 +535,7 @@ impl DimensionRegistry {
         let nether_height = sources[&Dimension::Nether]
             .spawn_height(0, 0)
             .unwrap_or(Dimension::Nether.default_spawn()[1]);
-        let spawns = HashMap::from([
+        let mut spawns = HashMap::from([
             (Dimension::Overworld, spawn),
             (
                 Dimension::Nether,
@@ -475,6 +543,7 @@ impl DimensionRegistry {
             ),
             (Dimension::End, Dimension::End.default_spawn()),
         ]);
+        spawns.extend(custom::all().map(|other| (other, other.default_spawn())));
         Arc::new(Self {
             sources,
             spawns: std::sync::RwLock::new(spawns),
@@ -502,9 +571,10 @@ impl DimensionRegistry {
         spawn: [i32; 3],
         others: Option<Arc<dyn ChunkGenerator>>,
     ) -> Arc<Self> {
-        let terrain = || others.clone().or_else(|| source.terrain());
+        let others = others.or_else(|| source.terrain());
         let mut sources = HashMap::new();
-        for other in Dimension::ALL {
+        for other in Dimension::installed() {
+            let terrain = terrain_for(others.clone(), other);
             let other_source = if other == dimension {
                 Arc::clone(&source)
             } else if let Some((blob_path, compression)) = source.fworld_blob_and_compression() {
@@ -512,7 +582,7 @@ impl DimensionRegistry {
                 match AnvilChunkSource::with_fworld(
                     dim_blob,
                     source.registry(),
-                    terrain(),
+                    terrain.clone(),
                     other,
                     compression,
                     other.default_spawn(),
@@ -520,7 +590,7 @@ impl DimensionRegistry {
                     Ok(s) => s,
                     Err(error) => {
                         tracing::warn!(%error, dimension = ?other, "opening .fworld dimension failed; falling back to memory");
-                        AnvilChunkSource::new_memory_dimension(terrain(), other)
+                        AnvilChunkSource::new_memory_dimension(terrain, other)
                     }
                 }
             } else {
@@ -528,11 +598,11 @@ impl DimensionRegistry {
                     Some(path) => AnvilChunkSource::with_dimension_and_compression(
                         path.to_path_buf(),
                         source.registry(),
-                        terrain(),
+                        terrain,
                         other,
                         source.region_compression(),
                     ),
-                    None => AnvilChunkSource::new_memory_dimension(terrain(), other),
+                    None => AnvilChunkSource::new_memory_dimension(terrain, other),
                 }
             };
             sources.insert(other, other_source);
@@ -542,6 +612,7 @@ impl DimensionRegistry {
             (Dimension::Nether, Dimension::Nether.default_spawn()),
             (Dimension::End, Dimension::End.default_spawn()),
         ]);
+        spawns.extend(custom::all().map(|other| (other, other.default_spawn())));
         let nether_height = sources[&Dimension::Nether]
             .spawn_height(0, 0)
             .unwrap_or(Dimension::Nether.default_spawn()[1]);
@@ -558,7 +629,7 @@ impl DimensionRegistry {
     }
 
     pub fn source(&self, dimension: Dimension) -> &Arc<AnvilChunkSource> {
-        // Every constructor inserts all three dimensions.
+        // Every constructor inserts all dimensions.
         &self.sources[&dimension]
     }
 

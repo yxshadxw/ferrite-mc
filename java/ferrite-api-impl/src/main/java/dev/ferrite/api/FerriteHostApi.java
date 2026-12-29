@@ -3,11 +3,12 @@ package dev.ferrite.api;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import dev.ferrite.api.block.BlockStates;
 import dev.ferrite.api.entity.FerritePlayer;
-import dev.ferrite.api.inventory.FerriteHostInventoryBridge;
-import dev.ferrite.api.internal.FerriteMainThread;
+import dev.ferrite.api.event.FerriteEvents;
 import dev.ferrite.api.plugin.FerriteMessenger;
 import dev.ferrite.api.plugin.FerritePluginClassLoader;
+import dev.ferrite.api.plugin.FerritePluginPreparation;
 import dev.ferrite.api.world.FerriteWorld;
 import dev.ferrite.api.world.WorldSpec;
 import dev.ferrite.host.Bootstrap;
@@ -37,7 +38,6 @@ import dev.ferrite.nms.host.PlayerSnapshot;
 import dev.ferrite.nms.host.PlayerState;
 import dev.ferrite.nms.host.WorldSnapshot;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.URL;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -48,32 +48,15 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Future;
-import java.util.jar.JarEntry;
-import java.util.jar.JarFile;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
-import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
-import org.bukkit.block.BlockFace;
 import org.bukkit.entity.Player;
-import org.bukkit.event.Event;
-import org.bukkit.event.block.Action;
-import org.bukkit.event.block.BlockBreakEvent;
-import org.bukkit.event.block.BlockPlaceEvent;
-import org.bukkit.event.entity.EntityDamageEvent;
-import org.bukkit.event.player.AsyncPlayerChatEvent;
-import org.bukkit.event.player.PlayerCommandPreprocessEvent;
-import org.bukkit.event.player.PlayerInteractEvent;
-import org.bukkit.event.player.PlayerMoveEvent;
-import org.bukkit.event.player.PlayerRespawnEvent;
-import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.plugin.PluginDescriptionFile;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -88,6 +71,10 @@ public final class FerriteHostApi implements HostApi {
     private NmsHost nmsHost;
     private NmsHandleProvider nmsProvider;
     private boolean tickPumpScheduled;
+    private boolean packWorldsKnown;
+    /** Plugins see the classes of the others through this. */
+    private final java.util.Collection<FerritePluginClassLoader> classLoaders =
+            new java.util.concurrent.CopyOnWriteArraySet<>();
 
     @Override
     public void onHostStarted(HostContext context) {
@@ -96,16 +83,26 @@ public final class FerriteHostApi implements HostApi {
             return;
         }
         this.context = context;
-        FerriteRuntime created = FerriteRuntime.builder()
+        // Without a server behind it, as in tests, there is one world in memory.
+        boolean hosted = BlockStates.known();
+        List<WorldSpec> worlds = hosted
+                ? List.of(
+                        hosted("minecraft:overworld", 1, World.Environment.NORMAL, -64, 384),
+                        hosted("minecraft:the_nether", 2, World.Environment.NETHER, 0, 256),
+                        hosted("minecraft:the_end", 3, World.Environment.THE_END, 0, 256))
+                : List.of(WorldSpec.of("world", World.Environment.NORMAL));
+        FerriteRuntime.Builder builder = FerriteRuntime.builder()
                 .serverName(context.server().name())
                 .version(context.server().version())
                 .minecraftVersion(context.apiVersion())
                 .maxPlayers(context.server().maxPlayers())
-                .mainThread(new HostMainThread())
-                .world(WorldSpec.of("world", World.Environment.NORMAL))
-                .build();
+                .mainThread(new dev.ferrite.api.internal.HostedMainThread());
+        worlds.forEach(builder::world);
+        FerriteRuntime created = builder.build();
         FerriteApi.install(created);
-        created.world("world").blockStore().setType(0, 65, 0, Material.STONE);
+        if (!hosted) {
+            created.world("world").blockStore().setType(0, 65, 0, Material.STONE);
+        }
         created.messenger().setBridge(new HostMessengerBridge());
         this.runtime = created;
         try {
@@ -119,28 +116,65 @@ public final class FerriteHostApi implements HostApi {
         }
     }
 
+    private static WorldSpec hosted(
+            String key, long id, World.Environment environment, int minY, int height) {
+        String name = switch (key) {
+            case "minecraft:overworld" -> "world";
+            case "minecraft:the_nether" -> "world_nether";
+            case "minecraft:the_end" -> "world_the_end";
+            default -> "world_" + key.replace(':', '_').replace('/', '_');
+        };
+        return WorldSpec.hosted(name, new UUID(0, id), key, environment, minY, height);
+    }
+
+    /** Adds the worlds of data packs, which the server only knows once it has read the packs. */
+    private void addPackWorlds(FerriteRuntime activeRuntime) {
+        if (packWorldsKnown || !BlockStates.known()) {
+            return;
+        }
+        JsonObject answer = JsonParser.parseString(Bootstrap.hostCall("world.list", "{}")).getAsJsonObject();
+        if (!answer.has("result") || !answer.get("result").isJsonArray()) {
+            return;
+        }
+        packWorldsKnown = true;
+        for (var element : answer.getAsJsonArray("result")) {
+            JsonObject world = element.getAsJsonObject();
+            UUID id = UUID.fromString(world.get("id").getAsString());
+            if (activeRuntime.world(id) == null) {
+                activeRuntime.addWorld(hosted(
+                        world.get("key").getAsString(),
+                        id.getLeastSignificantBits(),
+                        World.Environment.valueOf(world.get("kind").getAsString()),
+                        world.get("min_y").getAsInt(),
+                        world.get("height").getAsInt()));
+            }
+        }
+    }
+
     @Override
     public LoadedHostPlugin loadPlugin(HostContext context, PluginSpec spec) throws Exception {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(spec, "spec");
         FerriteRuntime activeRuntime = requireRuntime();
-        PluginDescriptionFile description = readDescription(spec);
+        addPackWorlds(activeRuntime);
+        FerritePluginPreparation preparation = FerritePluginPreparation.read(
+                spec.jar(),
+                spec.dataFolder(),
+                new PluginDescriptionFile(spec.name(), spec.version(), spec.main()));
+        PluginDescriptionFile description = preparation.description();
         FerritePluginClassLoader classLoader = new FerritePluginClassLoader(
                 new URL[] {spec.jar().toUri().toURL()},
-                FerriteHostApi.class.getClassLoader(),
-                description);
+                preparation.libraries(FerriteHostApi.class.getClassLoader()),
+                description,
+                classLoaders);
+        classLoader.initializeWith(created -> activeRuntime.initializePlugin(
+                created,
+                description,
+                spec.jar().toFile(),
+                spec.dataFolder().toFile(),
+                classLoader));
         try {
-            Class<?> mainClass = Class.forName(spec.main(), true, classLoader);
-            if (!JavaPlugin.class.isAssignableFrom(mainClass)) {
-                throw new HostException(
-                        spec.main()
-                                + " does not extend "
-                                + JavaPlugin.class.getName()
-                                + " (or "
-                                + dev.ferrite.host.JavaPlugin.class.getName()
-                                + ")");
-            }
-            JavaPlugin bukkitPlugin = (JavaPlugin) mainClass.getDeclaredConstructor().newInstance();
+            JavaPlugin bukkitPlugin = preparation.create(classLoader, spec.main());
             activeRuntime.attachPlugin(
                     bukkitPlugin,
                     description,
@@ -177,73 +211,19 @@ public final class FerriteHostApi implements HostApi {
     @Override
     public EventResult fireEvent(String name, Map<String, Object> payload) {
         FerriteRuntime activeRuntime = requireRuntime();
+        activeRuntime.nextMoment();
+        try {
+            EventResult answer = FerriteEvents.fire(activeRuntime, name, payload);
+            return answer == null ? sessionEvent(activeRuntime, name, payload) : answer;
+        } finally {
+            activeRuntime.flush();
+        }
+    }
+
+    /** What players send, which the runtime follows itself. */
+    private static EventResult sessionEvent(
+            FerriteRuntime activeRuntime, String name, Map<String, Object> payload) {
         return switch (name) {
-            case "player_join" -> {
-                UUID uuid = UUID.fromString(String.valueOf(payload.get("player_uuid")));
-                String playerName = String.valueOf(payload.get("player_name"));
-                FerritePlayer player = activeRuntime.player(uuid);
-                if (player == null) {
-                    FerriteWorld world = activeRuntime.world("world");
-                    Location spawn = world.getSpawnLocation();
-                    player = activeRuntime.createPlayer(
-                            playerName,
-                            uuid,
-                            false,
-                            GameMode.SURVIVAL,
-                            world,
-                            spawn.getX(),
-                            spawn.getY(),
-                            spawn.getZ());
-                }
-                FerriteHostInventoryBridge.attach(player);
-                activeRuntime.playerJoined(player);
-                yield EventResult.pass();
-            }
-            case "player_quit" -> {
-                UUID uuid = UUID.fromString(String.valueOf(payload.get("player_uuid")));
-                activeRuntime.playerQuit(uuid);
-                yield EventResult.pass();
-            }
-            case "block_break" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                syncBlockMaterial(world, x, y, z, payload.get("material"));
-                BlockBreakEvent event = new BlockBreakEvent(world.getBlockAt(x, y, z), player);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_interact" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                syncBlockMaterial(world, x, y, z, payload.get("material"));
-                Action action = "left_click_block".equals(String.valueOf(payload.get("action")))
-                        ? Action.LEFT_CLICK_BLOCK
-                        : Action.RIGHT_CLICK_BLOCK;
-                BlockFace face = blockFace(intValue(payload.get("face")));
-                PlayerInteractEvent event = new PlayerInteractEvent(
-                        player,
-                        action,
-                        null,
-                        world.getBlockAt(x, y, z),
-                        face,
-                        EquipmentSlot.HAND);
-                event.callEvent();
-                boolean cancelled = event.useInteractedBlock() == Event.Result.DENY
-                        || event.useItemInHand() == Event.Result.DENY;
-                yield cancelled ? EventResult.cancel() : EventResult.pass();
-            }
             case "plugin_message" -> {
                 FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
                 if (player == null) {
@@ -256,584 +236,22 @@ public final class FerriteHostApi implements HostApi {
                 }
                 yield EventResult.pass();
             }
-            case "player_chat" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                String message = String.valueOf(payload.get("message"));
-                java.util.Set<Player> recipients = new java.util.HashSet<>(activeRuntime.onlinePlayers());
-                AsyncPlayerChatEvent event = new AsyncPlayerChatEvent(false, player, message, recipients);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_command" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                String message = String.valueOf(payload.get("message"));
-                PlayerCommandPreprocessEvent event = new PlayerCommandPreprocessEvent(player, message);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "block_place" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                syncBlockMaterial(world, x, y, z, payload.get("placed"));
-                org.bukkit.block.Block placedBlock = world.getBlockAt(x, y, z);
-                BlockFace face = blockFace(intValue(payload.get("face")));
-                org.bukkit.block.Block against = placedBlock.getRelative(face.getOppositeFace());
-                org.bukkit.block.BlockState replacedState = safeBlockState(placedBlock);
-                BlockPlaceEvent event = new BlockPlaceEvent(
-                        placedBlock,
-                        replacedState,
-                        against,
-                        player.getInventory().getItemInMainHand(),
-                        player,
-                        true,
-                        EquipmentSlot.HAND);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_move" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                float yaw = floatValue(payload.get("yaw"));
-                float pitch = floatValue(payload.get("pitch"));
-                Location from = new Location(
-                        world,
-                        doubleValue(payload.get("from_x")),
-                        doubleValue(payload.get("from_y")),
-                        doubleValue(payload.get("from_z")),
-                        yaw,
-                        pitch);
-                Location to = new Location(
-                        world,
-                        doubleValue(payload.get("to_x")),
-                        doubleValue(payload.get("to_y")),
-                        doubleValue(payload.get("to_z")),
-                        yaw,
-                        pitch);
-                player.state().setPosition(to.getX(), to.getY(), to.getZ(), yaw, pitch);
-                PlayerMoveEvent event = new PlayerMoveEvent(player, from, to);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "entity_damage" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("entity_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                EntityDamageEvent.DamageCause cause = parseDamageCause(payload.get("cause"));
-                double amount = doubleValue(payload.get("amount"));
-                EntityDamageEvent event = new EntityDamageEvent(player, cause, amount);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_respawn" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                Location spawn = new Location(
-                        world,
-                        doubleValue(payload.get("x")),
-                        doubleValue(payload.get("y")),
-                        doubleValue(payload.get("z")),
-                        floatValue(payload.get("yaw")),
-                        floatValue(payload.get("pitch")));
-                PlayerRespawnEvent event = new PlayerRespawnEvent(player, spawn, false);
-                event.callEvent();
-                Location loc = event.getRespawnLocation();
-                Map<String, Object> muts = new LinkedHashMap<>();
-                muts.put("respawn_x", loc.getX());
-                muts.put("respawn_y", loc.getY());
-                muts.put("respawn_z", loc.getZ());
-                yield EventResult.withMutations(false, muts);
-            }
-            case "inventory_click" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.inventory.InventoryView view = player.getOpenInventory();
-                if (!(view instanceof dev.ferrite.api.inventory.FerriteInventoryView ferriteView)) {
-                    yield EventResult.pass();
-                }
-                int slot = intValue(payload.get("slot"));
-                org.bukkit.event.inventory.ClickType clickType = parseClickType(payload.get("click"));
-                org.bukkit.event.inventory.InventoryClickEvent event =
-                        ferriteView.click(slot, clickType, -1);
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "inventory_close" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                player.closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.PLAYER);
-                yield EventResult.pass();
-            }
-            case "player_death" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                int droppedExp = payload.get("dropped_exp") != null ? intValue(payload.get("dropped_exp")) : 0;
-                org.bukkit.damage.DamageSource damageSource = syntheticDamageSource(player);
-                org.bukkit.event.entity.PlayerDeathEvent event =
-                        new org.bukkit.event.entity.PlayerDeathEvent(
-                                player,
-                                damageSource,
-                                new ArrayList<>(),
-                                droppedExp,
-                                net.kyori.adventure.text.Component.text(player.getName() + " died"),
-                                true);
-                if (Boolean.TRUE.equals(payload.get("keep_inventory"))) {
-                    event.setKeepInventory(true);
-                }
-                event.callEvent();
-                Map<String, Object> muts = new LinkedHashMap<>();
-                muts.put("keep_inventory", event.getKeepInventory());
-                muts.put("dropped_exp", event.getDroppedExp());
-                yield EventResult.withMutations(event.isCancelled(), muts);
-            }
-            case "chunk_loaded" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.Chunk chunk = world.getChunkAt(intValue(payload.get("x")), intValue(payload.get("z")), false);
-                new org.bukkit.event.world.ChunkLoadEvent(chunk, Boolean.TRUE.equals(payload.get("new"))).callEvent();
-                yield EventResult.pass();
-            }
-            case "chunk_unloaded" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.Chunk chunk = world.getChunkAt(intValue(payload.get("x")), intValue(payload.get("z")), false);
-                new org.bukkit.event.world.ChunkUnloadEvent(chunk, true).callEvent();
-                yield EventResult.pass();
-            }
-            case "world_loaded" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                new org.bukkit.event.world.WorldLoadEvent(world).callEvent();
-                yield EventResult.pass();
-            }
-            case "blocks_exploded" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.block.Block block = world.getBlockAt(
-                        intValue(payload.get("x")), intValue(payload.get("y")), intValue(payload.get("z")));
-                float yieldRate = payload.get("yield") != null ? floatValue(payload.get("yield")) : 1.0f;
-                org.bukkit.event.block.BlockExplodeEvent event = new org.bukkit.event.block.BlockExplodeEvent(
-                        block,
-                        safeBlockState(block),
-                        new ArrayList<>(),
-                        yieldRate,
-                        org.bukkit.ExplosionResult.DESTROY);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "weather_changing" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                boolean toStorm = Boolean.TRUE.equals(payload.get("to_weather_state"));
-                org.bukkit.event.weather.WeatherChangeEvent event =
-                        new org.bukkit.event.weather.WeatherChangeEvent(world, toStorm);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_level_changed" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                int oldLevel = intValue(payload.get("old_level"));
-                int newLevel = intValue(payload.get("new_level"));
-                player.state().setLevel(newLevel);
-                new org.bukkit.event.player.PlayerLevelChangeEvent(player, oldLevel, newLevel).callEvent();
-                yield EventResult.pass();
-            }
-            case "player_exp_changed" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                int amount = intValue(payload.get("amount"));
-                new org.bukkit.event.player.PlayerExpChangeEvent(player, amount).callEvent();
-                yield EventResult.pass();
-            }
-            case "resource_pack_status" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                UUID packId = payload.get("pack_uuid") != null
-                        ? UUID.fromString(String.valueOf(payload.get("pack_uuid")))
-                        : UUID.randomUUID();
-                int action = payload.get("action") != null ? intValue(payload.get("action")) : 0;
-                org.bukkit.event.player.PlayerResourcePackStatusEvent.Status[] values =
-                        org.bukkit.event.player.PlayerResourcePackStatusEvent.Status.values();
-                org.bukkit.event.player.PlayerResourcePackStatusEvent.Status status =
-                        (action >= 0 && action < values.length)
-                                ? values[action]
-                                : org.bukkit.event.player.PlayerResourcePackStatusEvent.Status.SUCCESSFULLY_LOADED;
-                new org.bukkit.event.player.PlayerResourcePackStatusEvent(player, packId, status).callEvent();
-                yield EventResult.pass();
-            }
-            case "entity_died" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("entity_uuid"));
-                if (player != null) {
-                    String msg = payload.get("message") != null
-                            ? String.valueOf(payload.get("message"))
-                            : player.getName() + " died";
-                    org.bukkit.event.entity.PlayerDeathEvent deathEvent =
-                            new org.bukkit.event.entity.PlayerDeathEvent(
-                                    player,
-                                    org.bukkit.damage.DamageSource.builder(org.bukkit.damage.DamageType.GENERIC).build(),
-                                    new java.util.ArrayList<>(),
-                                    intValue(payload.get("dropped_exp")),
-                                    msg);
-                    deathEvent.callEvent();
-                }
-                yield EventResult.pass();
-            }
-            case "weather_change" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                boolean toRain = Boolean.TRUE.equals(payload.get("to_rain"));
-                org.bukkit.event.weather.WeatherChangeEvent event =
-                        new org.bukkit.event.weather.WeatherChangeEvent(world, toRain);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "inventory_drag" -> {
-                FerritePlayer player = findPlayer(activeRuntime, payload.get("player_uuid"));
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.inventory.InventoryView view = player.getOpenInventory();
-                if (view == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.event.inventory.InventoryDragEvent event =
-                        new org.bukkit.event.inventory.InventoryDragEvent(
-                                view,
-                                null,
-                                new org.bukkit.inventory.ItemStack(Material.AIR),
-                                false,
-                                Map.of());
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "mob_spawn" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                org.bukkit.entity.Entity mob = dev.ferrite.api.entity.FerriteEntitySnapshot.create(
-                        world,
-                        UUID.randomUUID(),
-                        org.bukkit.entity.EntityType.ZOMBIE,
-                        "ZOMBIE",
-                        null,
-                        x + 0.5,
-                        y,
-                        z + 0.5,
-                        0.0f,
-                        0.0f,
-                        0.0,
-                        0.0,
-                        0.0,
-                        20.0,
-                        0);
-                if (mob instanceof org.bukkit.entity.LivingEntity living) {
-                    org.bukkit.event.entity.CreatureSpawnEvent event =
-                            new org.bukkit.event.entity.CreatureSpawnEvent(
-                                    living, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.NATURAL);
-                    event.callEvent();
-                    yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-                }
-                yield EventResult.pass();
-            }
-            case "fire_spread" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                org.bukkit.block.Block block = world.getBlockAt(x, y, z);
-                org.bukkit.event.block.BlockSpreadEvent event =
-                        new org.bukkit.event.block.BlockSpreadEvent(
-                                block, block, safeBlockState(block));
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "entity_change_block" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                int x = intValue(payload.get("x"));
-                int y = intValue(payload.get("y"));
-                int z = intValue(payload.get("z"));
-                org.bukkit.block.Block block = world.getBlockAt(x, y, z);
-                Material toMat = Material.matchMaterial(String.valueOf(payload.get("to_material")));
-                if (toMat == null || !toMat.isBlock()) {
-                    toMat = Material.AIR;
-                }
-                org.bukkit.entity.Entity ent = dev.ferrite.api.entity.FerriteEntitySnapshot.create(
-                        world,
-                        UUID.randomUUID(),
-                        org.bukkit.entity.EntityType.ENDERMAN,
-                        String.valueOf(payload.get("entity_kind")),
-                        null,
-                        x + 0.5,
-                        y,
-                        z + 0.5,
-                        0.0f,
-                        0.0f,
-                        0.0,
-                        0.0,
-                        0.0,
-                        20.0,
-                        0);
-                org.bukkit.event.entity.EntityChangeBlockEvent event =
-                        new org.bukkit.event.entity.EntityChangeBlockEvent(
-                                ent, block, activeRuntime.server().createBlockData(toMat));
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_teleport" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                Location from = new Location(
-                        world,
-                        doubleValue(payload.get("from_x")),
-                        doubleValue(payload.get("from_y")),
-                        doubleValue(payload.get("from_z")));
-                Location to = new Location(
-                        world,
-                        doubleValue(payload.get("to_x")),
-                        doubleValue(payload.get("to_y")),
-                        doubleValue(payload.get("to_z")));
-                org.bukkit.event.player.PlayerTeleportEvent event =
-                        new org.bukkit.event.player.PlayerTeleportEvent(
-                                player,
-                                from,
-                                to,
-                                org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_drop_item" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.entity.Entity dropEnt = dev.ferrite.api.entity.FerriteEntitySnapshot.create(
-                        resolveWorld(activeRuntime, payload.get("world")),
-                        UUID.randomUUID(),
-                        org.bukkit.entity.EntityType.ITEM,
-                        "ITEM",
-                        null,
-                        player.getLocation().getX(),
-                        player.getLocation().getY(),
-                        player.getLocation().getZ(),
-                        0.0f,
-                        0.0f,
-                        0.0,
-                        0.0,
-                        0.0,
-                        1.0,
-                        0);
-                if (dropEnt instanceof org.bukkit.entity.Item drop) {
-                    org.bukkit.event.player.PlayerDropItemEvent event =
-                            new org.bukkit.event.player.PlayerDropItemEvent(player, drop);
-                    event.callEvent();
-                    yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-                }
-                yield EventResult.pass();
-            }
-            case "player_swap_hand" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.event.player.PlayerSwapHandItemsEvent event =
-                        new org.bukkit.event.player.PlayerSwapHandItemsEvent(
-                                player,
-                                player.getInventory().getItemInMainHand(),
-                                player.getInventory().getItemInOffHand());
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_item_held" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.event.player.PlayerItemHeldEvent event =
-                        new org.bukkit.event.player.PlayerItemHeldEvent(
-                                player,
-                                intValue(payload.get("previous_slot")),
-                                intValue(payload.get("new_slot")));
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_toggle_sneak" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                boolean sneaking = Boolean.TRUE.equals(payload.get("sneaking"));
-                org.bukkit.event.player.PlayerToggleSneakEvent event =
-                        new org.bukkit.event.player.PlayerToggleSneakEvent(player, sneaking);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_toggle_sprint" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                boolean sprinting = Boolean.TRUE.equals(payload.get("sprinting"));
-                org.bukkit.event.player.PlayerToggleSprintEvent event =
-                        new org.bukkit.event.player.PlayerToggleSprintEvent(player, sprinting);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_gamemode_change" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.GameMode gm = org.bukkit.GameMode.SURVIVAL;
-                Object rawGm = payload.get("gamemode");
-                if (rawGm instanceof String s) {
-                    try {
-                        gm = org.bukkit.GameMode.valueOf(s.toUpperCase(java.util.Locale.ROOT));
-                    } catch (IllegalArgumentException ignored) {
-                    }
-                }
-                org.bukkit.event.player.PlayerGameModeChangeEvent event =
-                        new org.bukkit.event.player.PlayerGameModeChangeEvent(
-                                player,
-                                gm,
-                                org.bukkit.event.player.PlayerGameModeChangeEvent.Cause.PLUGIN,
-                                null);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "food_level_change" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                org.bukkit.event.entity.FoodLevelChangeEvent event =
-                        new org.bukkit.event.entity.FoodLevelChangeEvent(
-                                player, intValue(payload.get("food")));
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "sign_change" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.block.Block block = world.getBlockAt(
-                        intValue(payload.get("x")),
-                        intValue(payload.get("y")),
-                        intValue(payload.get("z")));
-                List<net.kyori.adventure.text.Component> lines = new java.util.ArrayList<>();
-                if (payload.get("lines") instanceof List<?> rawLines) {
-                    for (Object line : rawLines) {
-                        lines.add(net.kyori.adventure.text.Component.text(String.valueOf(line)));
-                    }
-                }
-                while (lines.size() < 4) {
-                    lines.add(net.kyori.adventure.text.Component.empty());
-                }
-                org.bukkit.event.block.SignChangeEvent event =
-                        new org.bukkit.event.block.SignChangeEvent(
-                                block, player, lines, org.bukkit.block.sign.Side.FRONT);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "block_redstone" -> {
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.block.Block block = world.getBlockAt(
-                        intValue(payload.get("x")),
-                        intValue(payload.get("y")),
-                        intValue(payload.get("z")));
-                org.bukkit.event.block.BlockRedstoneEvent event =
-                        new org.bukkit.event.block.BlockRedstoneEvent(
-                                block,
-                                intValue(payload.get("old_current")),
-                                intValue(payload.get("new_current")));
-                event.callEvent();
-                yield EventResult.pass();
-            }
-            case "player_bed_enter" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.block.Block bed = world.getBlockAt(
-                        intValue(payload.get("x")),
-                        intValue(payload.get("y")),
-                        intValue(payload.get("z")));
-                org.bukkit.event.player.PlayerBedEnterEvent event =
-                        new org.bukkit.event.player.PlayerBedEnterEvent(
-                                player,
-                                bed,
-                                org.bukkit.event.player.PlayerBedEnterEvent.BedEnterResult.OK,
-                                null);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
-            case "player_bed_leave" -> {
-                FerritePlayer player = resolvePlayer(activeRuntime, payload);
-                if (player == null) {
-                    yield EventResult.pass();
-                }
-                FerriteWorld world = resolveWorld(activeRuntime, payload.get("world"));
-                org.bukkit.block.Block bed = world.getBlockAt(
-                        intValue(payload.get("x")),
-                        intValue(payload.get("y")),
-                        intValue(payload.get("z")));
-                org.bukkit.event.player.PlayerBedLeaveEvent event =
-                        new org.bukkit.event.player.PlayerBedLeaveEvent(player, bed, true);
-                event.callEvent();
-                yield event.isCancelled() ? EventResult.cancel() : EventResult.pass();
-            }
             default -> EventResult.pass();
         };
-    }
-
-    private static FerritePlayer resolvePlayer(FerriteRuntime runtime, Map<String, Object> payload) {
-        Object raw = payload.get("player_uuid");
-        if (raw == null) {
-            return null;
-        }
-        try {
-            return runtime.player(UUID.fromString(String.valueOf(raw)));
-        } catch (IllegalArgumentException ignored) {
-            return null;
-        }
     }
 
     @Override
     public CommandResult runCommand(CommandOrigin origin, String line) {
         FerriteRuntime activeRuntime = requireRuntime();
         if ("console".equals(origin.type())) {
-            boolean handled = activeRuntime.commandDispatcher()
-                    .dispatch(activeRuntime.consoleSender(), line);
+            activeRuntime.nextMoment();
+            boolean handled;
+            try {
+                handled = activeRuntime.commandDispatcher()
+                        .dispatchFromServer(activeRuntime.consoleSender(), line);
+            } finally {
+                activeRuntime.flush();
+            }
             return handled ? CommandResult.handled(List.of()) : CommandResult.notHandled();
         }
         UUID uuid = UUID.fromString(origin.playerUuid());
@@ -854,7 +272,13 @@ public final class FerriteHostApi implements HostApi {
         } catch (RuntimeException ignored) {
         }
         int before = player.state().messages().size();
-        boolean handled = activeRuntime.commandDispatcher().dispatch(player, line);
+        activeRuntime.nextMoment();
+        boolean handled;
+        try {
+            handled = activeRuntime.commandDispatcher().dispatchFromServer(player, line);
+        } finally {
+            activeRuntime.flush();
+        }
         if (!handled) {
             return CommandResult.notHandled();
         }
@@ -871,98 +295,6 @@ public final class FerriteHostApi implements HostApi {
             return null;
         }
         return activeRuntime.player(UUID.fromString(String.valueOf(rawUuid)));
-    }
-
-    private static FerriteWorld resolveWorld(FerriteRuntime activeRuntime, Object rawWorld) {
-        if (rawWorld != null) {
-            FerriteWorld named = activeRuntime.world(String.valueOf(rawWorld));
-            if (named != null) {
-                return named;
-            }
-        }
-        return activeRuntime.world("world");
-    }
-
-    private static void syncBlockMaterial(
-            FerriteWorld world, int x, int y, int z, Object rawMaterial) {
-        if (rawMaterial == null) {
-            return;
-        }
-        Material material = Material.matchMaterial(String.valueOf(rawMaterial));
-        if (material != null) {
-            world.blockStore().setType(x, y, z, material);
-        }
-    }
-
-    private static int intValue(Object value) {
-        return value instanceof Number number ? number.intValue() : Integer.parseInt(String.valueOf(value));
-    }
-
-    private static double doubleValue(Object value) {
-        return value instanceof Number number ? number.doubleValue() : Double.parseDouble(String.valueOf(value));
-    }
-
-    private static float floatValue(Object value) {
-        return value instanceof Number number ? number.floatValue() : Float.parseFloat(String.valueOf(value));
-    }
-
-    private static org.bukkit.block.BlockState safeBlockState(org.bukkit.block.Block block) {
-        try {
-            return block.getState();
-        } catch (UnsupportedOperationException ignored) {
-            return null;
-        }
-    }
-
-    private static EntityDamageEvent.DamageCause parseDamageCause(Object rawCause) {
-        if (rawCause == null) {
-            return EntityDamageEvent.DamageCause.CUSTOM;
-        }
-        try {
-            return EntityDamageEvent.DamageCause.valueOf(String.valueOf(rawCause).toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException ignored) {
-            return EntityDamageEvent.DamageCause.CUSTOM;
-        }
-    }
-
-    private static org.bukkit.event.inventory.ClickType parseClickType(Object rawClick) {
-        if (rawClick == null) {
-            return org.bukkit.event.inventory.ClickType.LEFT;
-        }
-        try {
-            return org.bukkit.event.inventory.ClickType.valueOf(
-                    String.valueOf(rawClick).toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException ignored) {
-            return org.bukkit.event.inventory.ClickType.LEFT;
-        }
-    }
-
-    private static org.bukkit.damage.DamageSource syntheticDamageSource(FerritePlayer victim) {
-        return (org.bukkit.damage.DamageSource) java.lang.reflect.Proxy.newProxyInstance(
-                org.bukkit.damage.DamageSource.class.getClassLoader(),
-                new Class<?>[] {org.bukkit.damage.DamageSource.class},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "getDamageLocation", "getSourceLocation" -> victim.getLocation();
-                    case "getCausingEntity", "getDirectEntity" -> null;
-                    case "getFoodExhaustion" -> 0.0f;
-                    case "isIndirect", "scalesWithDifficulty" -> false;
-                    case "toString" -> "FerriteDamageSource{}";
-                    case "hashCode" -> System.identityHashCode(proxy);
-                    case "equals" -> args != null && args.length == 1 && args[0] == proxy;
-                    default -> null;
-                });
-    }
-
-    private static BlockFace blockFace(int face) {
-        return switch (face) {
-            case 0 -> BlockFace.DOWN;
-            case 1 -> BlockFace.UP;
-            case 2 -> BlockFace.NORTH;
-            case 3 -> BlockFace.SOUTH;
-            case 4 -> BlockFace.WEST;
-            case 5 -> BlockFace.EAST;
-            default -> BlockFace.UP;
-        };
     }
 
     @Override
@@ -1019,18 +351,6 @@ public final class FerriteHostApi implements HostApi {
             throw new IllegalStateException("FerriteHostApi has not started yet");
         }
         return runtime;
-    }
-
-    private static PluginDescriptionFile readDescription(PluginSpec spec) throws Exception {
-        try (JarFile jar = new JarFile(spec.jar().toFile())) {
-            JarEntry entry = jar.getJarEntry("plugin.yml");
-            if (entry != null) {
-                try (InputStream input = jar.getInputStream(entry)) {
-                    return new PluginDescriptionFile(input);
-                }
-            }
-        }
-        return new PluginDescriptionFile(spec.name(), spec.version(), spec.main());
     }
 
     private static final class HostMessengerBridge implements FerriteMessenger.ChannelBridge {
@@ -1094,33 +414,6 @@ public final class FerriteHostApi implements HostApi {
                 }
                 throw new IllegalStateException(op + " failed: " + errorText);
             }
-        }
-    }
-
-    private static final class HostMainThread implements FerriteMainThread {
-        @Override
-        public boolean isPrimaryThread() {
-            return true;
-        }
-
-        @Override
-        public <T> Future<T> submit(Callable<T> task) {
-            try {
-                return CompletableFuture.completedFuture(task.call());
-            } catch (Exception error) {
-                CompletableFuture<T> failed = new CompletableFuture<>();
-                failed.completeExceptionally(error);
-                return failed;
-            }
-        }
-
-        @Override
-        public void execute(Runnable task) {
-            task.run();
-        }
-
-        @Override
-        public void shutdown() {
         }
     }
 

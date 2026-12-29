@@ -19,6 +19,24 @@ fields!(RegistryTags {registry: String, tags: Vec<Tag>});
 packet!(ClientboundKnownPacks, 15, Clientbound, {packs: Vec<KnownPack>});
 packet!(ServerboundKnownPacks, 7, Serverbound, {packs: Vec<KnownPack>});
 packet!(UpdateTags, 14, Clientbound, {registries: Vec<RegistryTags>});
+/// [`UpdateTags`] for a client that is playing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayUpdateTags(pub std::sync::Arc<UpdateTags>);
+impl Encode for PlayUpdateTags {
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.0.encode(out);
+    }
+}
+impl Decode for PlayUpdateTags {
+    fn decode(buf: &mut &[u8]) -> Result<Self, DecodeError> {
+        Ok(Self(std::sync::Arc::new(UpdateTags::decode(buf)?)))
+    }
+}
+impl Packet for PlayUpdateTags {
+    const ID: i32 = 137;
+    const STATE: State = State::Play;
+    const BOUND: Bound = Bound::Clientbound;
+}
 packet!(ClientboundCustomPayload, 1, Clientbound, {channel: String, data: RestBytes});
 packet!(ServerboundCustomPayload, 2, Serverbound, {channel: String, data: RestBytes});
 packet!(ClientboundKeepAlive, 4, Clientbound, {id: i64});
@@ -88,7 +106,7 @@ impl Packet for RegistryData {
     const BOUND: Bound = Bound::Clientbound;
 }
 macro_rules! empty {
-    ($name:ident, $bound:ident) => {
+    ($name:ident, $id:literal, $bound:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq)]
         pub struct $name;
         impl Encode for $name {
@@ -100,13 +118,94 @@ macro_rules! empty {
             }
         }
         impl Packet for $name {
-            const ID: i32 = 3;
+            const ID: i32 = $id;
             const STATE: State = State::Configuration;
             const BOUND: Bound = Bound::$bound;
         }
     };
 }
-empty!(FinishConfiguration, Clientbound);
-empty!(AcknowledgeFinishConfiguration, Serverbound);
+empty!(FinishConfiguration, 3, Clientbound);
+empty!(AcknowledgeFinishConfiguration, 3, Serverbound);
+empty!(AcceptCodeOfConduct, 9, Serverbound);
+packet!(CodeOfConduct,20,Clientbound,{text:String});
+packet!(ConfigCookieRequest,0,Clientbound,{key:String});
+packet!(ConfigStoreCookie,11,Clientbound,{key:String,payload:Vec<u8>});
+packet!(ConfigTransfer,12,Clientbound,{host:String,port:VarInt});
+packet!(ConfigCookieResponse,1,Serverbound,{key:String,payload:Option<Vec<u8>>});
+packet!(ConfigCustomClick,8,Serverbound,{action:super::play::CustomClickAction});
 packet!(ClientInformation, 0, Serverbound, {locale:String,view_distance:i8,chat_mode:VarInt,chat_colors:bool,skin_parts:u8,main_hand:VarInt,text_filtering:bool,server_listing:bool,particle_status:VarInt});
 packet!(ConfigurationDisconnect, 2, Clientbound, {reason:crate::types::PlainText});
+
+packet!(ResourcePackPush, 9, Clientbound, {
+    id: uuid::Uuid,
+    url: String,
+    hash: String,
+    required: bool,
+    prompt: Option<crate::types::NetworkText>
+});
+packet!(ResourcePackResponse, 6, Serverbound, {id: uuid::Uuid, action: VarInt});
+
+#[test]
+fn configuration_resource_pack_roundtrip() {
+    let push = ResourcePackPush {
+        id: uuid::Uuid::nil(),
+        url: "https://example.com/pack.zip".into(),
+        hash: String::new(),
+        required: true,
+        prompt: Some(crate::types::NetworkText::Plain("Pack".into())),
+    };
+    let mut body = Vec::new();
+    push.encode(&mut body);
+    assert_eq!(
+        ResourcePackPush::decode(&mut body.as_slice()).unwrap(),
+        push
+    );
+    let answer = ResourcePackResponse {
+        id: push.id,
+        action: VarInt(1),
+    };
+    body.clear();
+    answer.encode(&mut body);
+    assert_eq!(
+        ResourcePackResponse::decode(&mut body.as_slice()).unwrap(),
+        answer
+    );
+    assert!(ResourcePackResponse::decode(&mut &body[..16]).is_err());
+}
+
+#[test]
+fn configuration_actions_roundtrip() {
+    fn rt<T: Packet + Decode + PartialEq + std::fmt::Debug>(value: T) {
+        let mut b = Vec::new();
+        value.encode(&mut b);
+        assert_eq!(T::decode(&mut b.as_slice()).unwrap(), value);
+        if !b.is_empty() {
+            assert!(T::decode(&mut &b[..b.len() - 1]).is_err());
+        }
+    }
+    rt(CodeOfConduct {
+        text: "rules".into(),
+    });
+    rt(AcceptCodeOfConduct);
+    rt(ConfigCookieRequest {
+        key: "test:id".into(),
+    });
+    rt(ConfigCookieResponse {
+        key: "test:id".into(),
+        payload: None,
+    });
+    rt(ConfigStoreCookie {
+        key: "test:id".into(),
+        payload: vec![7],
+    });
+    rt(ConfigTransfer {
+        host: "localhost".into(),
+        port: VarInt(25565),
+    });
+    rt(ConfigCustomClick {
+        action: super::play::CustomClickAction {
+            id: "test:x".into(),
+            payload: super::play::ClickPayload(None),
+        },
+    });
+}

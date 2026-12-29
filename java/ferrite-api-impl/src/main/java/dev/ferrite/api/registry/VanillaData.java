@@ -3,6 +3,7 @@ package dev.ferrite.api.registry;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.io.Reader;
@@ -61,6 +62,8 @@ public final class VanillaData {
     private final Map<String, Set<String>> itemTagValues = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> blockTagValues = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> entityTypeTagValues = new ConcurrentHashMap<>();
+
+    private final Map<String, JsonObject> itemComponents = new ConcurrentHashMap<>();
 
     private VanillaData(
             Path root,
@@ -179,6 +182,48 @@ public final class VanillaData {
     /** Entries of a {@code reports/registries.json} registry, keyed by namespaced id. */
     public Map<String, JsonObject> registry(String registry) {
         return this.registries.getOrDefault(registry, Map.of());
+    }
+
+    /** The files of a registry that data packs define, by their id without namespace. */
+    public Map<String, JsonObject> directory(String registry) {
+        return this.root == null
+                ? Map.of()
+                : readDirectory(this.root.resolve(DATA).resolve(registry));
+    }
+
+    /** One file of a registry whose files can be mere numbers; {@code null} if there is none. */
+    public JsonElement value(String registry, String id) {
+        if (this.root == null) {
+            return null;
+        }
+        String name = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
+        return readAny(this.root.resolve(DATA).resolve(registry).resolve(name + ".json"));
+    }
+
+    /** One of the generator's reports; {@code null} if there is none. */
+    public JsonElement report(String name) {
+        return this.root == null ? null : readAny(this.root.resolve("reports").resolve(name + ".json"));
+    }
+
+    private static JsonElement readAny(Path file) {
+        try {
+            return JsonParser.parseString(Files.readString(file));
+        } catch (IOException | JsonParseException unreadable) {
+            return null;
+        }
+    }
+
+    /** A component an item has from the start, such as {@code max_stack_size}; {@code null} if none. */
+    public JsonElement itemComponent(String item, String component) {
+        if (this.root == null) {
+            return null;
+        }
+        JsonObject components = this.itemComponents.computeIfAbsent(item, name -> {
+            Path file = this.root.resolve("reports/minecraft/components/item").resolve(name + ".json");
+            JsonObject read = Files.isRegularFile(file) ? readJson(file) : new JsonObject();
+            return read.has("components") ? read.getAsJsonObject("components") : read;
+        });
+        return components.get("minecraft:" + component);
     }
 
     /** Whether an enchantment (namespaced id) belongs to a datapack tag such as {@code treasure}. */

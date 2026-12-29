@@ -23,6 +23,11 @@ public final class Bootstrap {
         return guarded(() -> HostRuntime.instance().loadPlugin(pluginJson));
     }
 
+    /** Enables a plugin that was loaded with {@code "enable": false}. */
+    public static String enablePlugin(String pluginName) {
+        return guarded(() -> HostRuntime.instance().enablePlugin(pluginName));
+    }
+
     /** Runtime hot-unload of a single loaded JVM plugin by name. */
     public static String unloadPlugin(String pluginName) {
         return guarded(() -> HostRuntime.instance().unloadPlugin(pluginName));
@@ -251,16 +256,6 @@ public final class Bootstrap {
         return guarded(() -> HostBridge.call("world.explosion_create", requestJson));
     }
 
-    /** v3 transport helper: opens a GUI inventory menu for a player. */
-    public static String playerOpenInventory(String requestJson) {
-        return guarded(() -> HostBridge.call("player.open_inventory", requestJson));
-    }
-
-    /** v3 transport helper: closes a player's currently open inventory menu. */
-    public static String playerCloseInventory(String requestJson) {
-        return guarded(() -> HostBridge.call("player.close_inventory", requestJson));
-    }
-
     /** v3 transport helper: deals generic damage to a player. */
     public static String playerDamage(String requestJson) {
         return guarded(() -> HostBridge.call("player.damage", requestJson));
@@ -321,19 +316,35 @@ public final class Bootstrap {
         return guarded(() -> HostBridge.call("player.perform_command", requestJson));
     }
 
+    /** v3 transport helper: executes a command on the live server as its console. */
+    public static String consoleCommand(String requestJson) {
+        return guarded(() -> HostBridge.call("server.console_command", requestJson));
+    }
+
+    /** The block states of a whole chunk, or {@code null} when it is not loaded. */
+    public static int[] worldChunkStates(String world, int x, int z, boolean load) {
+        return HostBridge.chunkStatesFast(world, x, z, load);
+    }
+
+    /** Calls any operation of the server; the answer says whether it worked. */
+    public static String hostCall(String op, String requestJson) {
+        return guarded(() -> HostBridge.call(op, requestJson));
+    }
+
     /** Zero-JSON JNI hot-path block state read (`-1` when unavailable/unloaded). */
-    public static int worldBlockGetFast(String world, int x, int y, int z) {
+    public static int worldBlockGetFast(String world, int x, int y, int z, boolean load) {
         try {
-            return HostBridge.blockGetFast(world, x, y, z);
+            return HostBridge.blockGetFast(world, x, y, z, load);
         } catch (Throwable ignored) {
             return -1;
         }
     }
 
     /** Zero-JSON JNI hot-path async block state write (`-1` when unavailable/rejected). */
-    public static long worldBlockSetFast(String world, int x, int y, int z, int stateId) {
+    public static long worldBlockSetFast(
+            String world, int x, int y, int z, int stateId, boolean updates) {
         try {
-            return HostBridge.blockSetFast(world, x, y, z, stateId);
+            return HostBridge.blockSetFast(world, x, y, z, stateId, updates);
         } catch (Throwable ignored) {
             return -1L;
         }
@@ -341,7 +352,21 @@ public final class Bootstrap {
 
     /** v3 optimization helper: syncs the bitmask of events with active Java listeners to Rust. */
     public static String eventMaskSync(long mask) {
-        return guarded(() -> HostBridge.call("host.event_mask_sync", "{\"mask\":" + mask + "}"));
+        return eventMaskSync(new long[] {mask});
+    }
+
+    public static String eventMaskSync(long[] words) {
+        StringBuilder json = new StringBuilder("{\"mask\":");
+        json.append(words.length == 0 ? "0" : Long.toUnsignedString(words[0]));
+        if (words.length > 1) {
+            json.append(",\"extra\":[");
+            for (int i = 1; i < words.length; i++) {
+                if (i > 1) json.append(',');
+                json.append(Long.toUnsignedString(words[i]));
+            }
+            json.append(']');
+        }
+        return guarded(() -> HostBridge.call("host.event_mask_sync", json.append('}').toString()));
     }
 
     @FunctionalInterface

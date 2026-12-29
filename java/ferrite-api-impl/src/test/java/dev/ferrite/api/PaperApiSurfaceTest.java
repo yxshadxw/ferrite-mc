@@ -9,10 +9,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import dev.ferrite.api.entity.FerriteEntitySnapshot;
 import dev.ferrite.api.entity.FerritePlayer;
 import dev.ferrite.api.entity.PlayerState;
 import dev.ferrite.api.test.TestPlugin;
+import dev.ferrite.api.test.TestEntities;
 import dev.ferrite.api.test.TestServer;
 import dev.ferrite.api.world.FerriteWorld;
 import io.papermc.paper.scoreboard.numbers.NumberFormat;
@@ -277,8 +277,7 @@ class PaperApiSurfaceTest {
             FerritePlayer alice = server.onMain(() -> server.runtime().playerJoined(
                     server.runtime().createPlayer(
                             "Alice", UUID.randomUUID(), false, GameMode.SURVIVAL, world, 0, 64, 0)));
-            Entity pig = FerriteEntitySnapshot.create(
-                    world, UUID.randomUUID(), EntityType.PIG, "Pig", null, 1, 64, 1, 0, 0, 0, 0, 0, 10.0, 77);
+            Entity pig = TestEntities.create(world, UUID.randomUUID(), EntityType.PIG, 1, 64, 1, 77);
 
             Score aliceScore = kills.getScore(alice);
             assertFalse(aliceScore.isScoreSet());

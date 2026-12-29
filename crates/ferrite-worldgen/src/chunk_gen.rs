@@ -183,6 +183,9 @@ pub struct NoiseGeneratorSettings {
     pub final_density: DensityFunction,
     /// Vanilla's aquifer (overworld only); `None` fills below sea level with the default fluid.
     pub aquifer: Option<Arc<AquiferConfig>>,
+    /// What fills open space below y -54 in a world without aquifers, above which the palette's
+    /// lava (the fluid of the Nether) reaches up to the sea level.
+    pub deep_lava: u16,
     /// The carvers of the dimension's biomes, applied after the terrain fill.
     pub carvers: Vec<crate::carver::Carver>,
     /// The compiled `material_rule` (bedrock, surface layers); `None` keeps the approximate pass.
@@ -1214,6 +1217,7 @@ impl NoiseChunkGenerator {
                 final_density,
                 aquifer: None,
                 carvers: Vec::new(),
+                deep_lava: palette.lava,
                 material: None,
                 preliminary_surface: None,
                 ore_veins: Vec::new(),
@@ -1313,6 +1317,7 @@ impl NoiseChunkGenerator {
                 final_density,
                 aquifer: None,
                 carvers: Vec::new(),
+                deep_lava: palette.lava,
                 material: None,
                 preliminary_surface: None,
                 ore_veins: Vec::new(),
@@ -1368,6 +1373,7 @@ impl NoiseChunkGenerator {
                 final_density,
                 aquifer: None,
                 carvers: Vec::new(),
+                deep_lava: palette.lava,
                 material: None,
                 preliminary_surface: None,
                 ore_veins: Vec::new(),
@@ -1488,6 +1494,38 @@ impl NoiseChunkGenerator {
             );
             self.biome_from_sample(wx, wz, target)
         })
+    }
+
+    /// Calls `visit` with every biome [`Self::biome_id_at`] gives in the column of quarts at
+    /// `(wx, wz)`, some of them more than once.
+    pub fn visit_column_biomes(&self, wx: i32, wz: i32, mut visit: impl FnMut(u32)) {
+        let settings = &self.settings;
+        let heights = (settings.min_y..settings.min_y + settings.height).step_by(4);
+        // The climate of the column, and its biome where there is no depth.
+        visit(self.biome_id_at(wx, settings.min_y, wz));
+        let column = climate_column_lookup(self.column_cache_id, wx >> 2, wz >> 2);
+        let Some((base_2d, Some((surface, distance)))) = column else {
+            heights.for_each(|wy| visit(self.biome_id_at(wx, wy, wz)));
+            return;
+        };
+        let source = &settings.biome_source;
+        let edge = source.on_surface_edge(base_2d);
+        with_eval_cache(self.cache_count, |cache| {
+            for wy in heights {
+                let at = FunctionContext::new(wx, wy, wz);
+                let target =
+                    (settings.climate).sample_depth_with_2d(at, &self.noises, cache, base_2d);
+                if edge || source.may_tie(target, surface, distance) {
+                    visit(self.stored_tied_biome(wx, wy, wz, cache));
+                } else if settings.dimension == DimensionKind::Overworld && target[4] <= 0.0 {
+                    // The overworld's depth only falls with height.
+                    visit(surface);
+                    return;
+                } else {
+                    visit(source.find_biome_with_column_zero_depth(target, surface, distance));
+                }
+            }
+        });
     }
 
     /// Returns the biome registry IDs at 16 block positions sharing the same `wy`.
@@ -2611,6 +2649,8 @@ impl NoiseChunkGenerator {
                                             pal.bedrock
                                         } else if density > 0.0 {
                                             pal.netherrack
+                                        } else if wy < sea_level.min(-54) {
+                                            self.settings.deep_lava
                                         } else if wy < sea_level {
                                             pal.lava
                                         } else {
@@ -3291,6 +3331,9 @@ impl NoiseChunkGenerator {
                                         Fluid::Lava => pal.lava,
                                         Fluid::Air => carved_air,
                                     })
+                                }
+                                None if dim == DimensionKind::Nether && wy < sea_level.min(-54) => {
+                                    Some(self.settings.deep_lava)
                                 }
                                 None if dim == DimensionKind::Nether && wy < sea_level => {
                                     Some(pal.lava)

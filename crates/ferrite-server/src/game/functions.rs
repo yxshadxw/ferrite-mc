@@ -5,12 +5,15 @@
 //! function line runs through the server command tree on the calling thread and its actions
 //! join the caller's action channel, exactly like a command typed by that source.
 
+#[cfg(test)]
+mod pack_tests;
 use super::commands::Source;
 use super::commands_data::SourceKind;
 use ferrite_command::{
     ArgumentType, CommandContext, CommandDispatcher, CommandError, NodeBuilder, NodeId, argument,
     literal,
 };
+use ferrite_datapack::{Pack, files_in};
 use ferrite_nbt::{Compound, Tag, snbt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -194,9 +197,54 @@ struct TagEntry {
     required: bool,
 }
 
+/// The packs of `<world>/datapacks` that are not `disabled`, lowest priority first, and whether
+/// one of them cannot be opened.
+pub fn open_packs(world: Option<&Path>, disabled: &BTreeSet<String>) -> (Vec<Arc<Pack>>, bool) {
+    let (mut opened, mut failed) = (Vec::new(), false);
+    let entries = world.map(|world| std::fs::read_dir(world.join("datapacks")));
+    let Some(Ok(entries)) = entries else {
+        return (opened, failed);
+    };
+    let mut packs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| ferrite_datapack::is_pack(path))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| !disabled.contains(name))
+        })
+        .collect();
+    packs.sort();
+    // `/datapack enable ... first|last|before|after` persists a load order; packs it does not
+    // mention keep their alphabetical place after the ordered ones. Later packs override earlier
+    // ones.
+    let order = world.map(read_order).unwrap_or_default();
+    let rank = |path: &PathBuf| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| order.iter().position(|ordered| ordered == name))
+            .unwrap_or(usize::MAX)
+    };
+    packs.sort_by_key(rank);
+    for path in packs {
+        match Pack::open(&path) {
+            Ok(pack) => opened.push(Arc::new(pack)),
+            Err(error) => {
+                failed = true;
+                tracing::warn!(%error, path=%path.display(), "cannot load data pack");
+            }
+        }
+    }
+    (opened, failed)
+}
+
 /// Every function and function tag loaded from one world's `datapacks` folder.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionStore {
+    pack_failed: bool,
+    /// The packs this was read from, lowest priority first.
+    packs: Vec<Arc<Pack>>,
     functions: BTreeMap<String, Function>,
     tag_files: BTreeMap<String, Vec<TagEntry>>,
     /// The functions of every tag that loaded.
@@ -222,36 +270,11 @@ impl FunctionStore {
     /// `<world>/datapacks/.ferrite-disabled` and reloads through this function.
     pub fn load_with_disabled(world: Option<&Path>, disabled: &BTreeSet<String>) -> Self {
         let mut store = Self::default();
-        let Some(packs) = world.map(|world| world.join("datapacks")) else {
-            return store;
-        };
-        let Ok(entries) = std::fs::read_dir(&packs) else {
-            return store;
-        };
-        let mut packs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| !disabled.contains(name))
-            })
-            .collect();
-        packs.sort();
-        // `/datapack enable ... first|last|before|after` persists a load order; packs it does
-        // not mention keep their alphabetical place after the ordered ones. Later packs
-        // override earlier ones.
-        let order = world.map(read_order).unwrap_or_default();
-        let rank = |path: &PathBuf| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| order.iter().position(|ordered| ordered == name))
-                .unwrap_or(usize::MAX)
-        };
-        packs.sort_by_key(rank);
+        let (packs, failed) = open_packs(world, disabled);
+        store.pack_failed = failed;
         for pack in packs {
             store.load_pack(&pack);
+            store.packs.push(pack);
         }
         store.resolve_tags();
         store
@@ -259,14 +282,17 @@ impl FunctionStore {
 
     /// Drops the functions with a line `source` cannot run, and the tags that needed them.
     pub fn verify(&mut self, tree: &CommandDispatcher<Source>, source: &Source) {
+        let mut invalid = false;
         self.functions
             .retain(|id, function| match function.check(tree, source) {
                 Ok(()) => true,
                 Err(error) => {
                     tracing::error!(%error, function = %id, "Failed to load function");
+                    invalid = true;
                     false
                 }
             });
+        self.pack_failed |= invalid;
         self.resolve_tags();
     }
 
@@ -315,15 +341,35 @@ impl FunctionStore {
                 Ok(()) => {
                     tags.insert(id.clone(), out);
                 }
-                Err(missing) => tracing::error!(
-                    "Couldn't load tag {id} as it is missing following references: {missing}"
-                ),
+                Err(missing) => {
+                    self.pack_failed = true;
+                    tracing::error!("Couldn't load tag {id}: missing reference {missing}");
+                }
             }
         }
         self.tags = tags;
     }
 
-    fn load_pack(&mut self, pack: &Path) {
+    fn load_pack(&mut self, pack: &Pack) {
+        if !pack.filters().is_empty() {
+            let keep = |id: &str, kind: &str, extension: &str| !pack.hides(kind, id, extension);
+            self.functions
+                .retain(|id, _| keep(id, "function", "mcfunction"));
+            self.tag_files
+                .retain(|id, _| keep(id, "tags/function", "json"));
+            self.item_modifiers
+                .retain(|id, _| keep(id, "item_modifier", "json"));
+            self.predicates
+                .retain(|id, _| keep(id, "predicate", "json"));
+            self.test_instances
+                .retain(|id, _| keep(id, "test_instance", "json"));
+        }
+        for path in pack.layers() {
+            self.load_layer(path);
+        }
+    }
+
+    fn load_layer(&mut self, pack: &Path) {
         let data = pack.join("data");
         let Ok(namespaces) = std::fs::read_dir(&data) else {
             return;
@@ -354,6 +400,7 @@ impl FunctionStore {
                     Err(error) => {
                         tracing::error!(%error, function = %id, "Failed to load function");
                         self.functions.remove(&id);
+                        self.pack_failed = true;
                     }
                 }
             }
@@ -365,27 +412,26 @@ impl FunctionStore {
                     .map(std::sync::Arc::new);
                 if let Err(reason) = &loaded {
                     tracing::warn!(%reason, modifier = %id, "item modifier cannot be used");
+                    self.pack_failed = true;
                 }
                 self.item_modifiers.insert(id, loaded);
             }
-            for (relative, path) in files_in(&namespace.join("test_instance"), "json") {
-                if let Ok(text) = std::fs::read_to_string(&path)
-                    && let Ok(value) = serde_json::from_str(&text)
-                {
-                    self.test_instances
-                        .insert(format!("{name}:{relative}"), value);
-                }
-            }
-            for (relative, path) in files_in(&namespace.join("predicate"), "json") {
-                match std::fs::read_to_string(&path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
-                {
-                    Ok(value) => {
-                        self.predicates.insert(format!("{name}:{relative}"), value);
-                    }
-                    Err(reason) => {
-                        tracing::warn!(%reason, path = %path.display(), "predicate cannot be read");
+            for (kind, target) in [
+                ("test_instance", &mut self.test_instances),
+                ("predicate", &mut self.predicates),
+            ] {
+                for (relative, path) in files_in(&namespace.join(kind), "json") {
+                    match std::fs::read_to_string(&path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+                    {
+                        Ok(value) => {
+                            target.insert(format!("{name}:{relative}"), value);
+                        }
+                        Err(reason) => {
+                            self.pack_failed = true;
+                            tracing::warn!(%reason, resource = kind, path = %path.display(), "cannot read pack resource");
+                        }
                     }
                 }
             }
@@ -397,13 +443,18 @@ impl FunctionStore {
 
     fn load_tag(&mut self, id: &str, path: &Path) {
         let Ok(text) = std::fs::read_to_string(path) else {
+            self.pack_failed = true;
+            tracing::warn!(path = %path.display(), "cannot read function tag");
             return;
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            self.pack_failed = true;
             tracing::warn!(path = %path.display(), "invalid function tag");
             return;
         };
         let Some(values) = value.get("values").and_then(serde_json::Value::as_array) else {
+            self.pack_failed = true;
+            tracing::warn!(path = %path.display(), "function tag has no values array");
             return;
         };
         let replace = value
@@ -433,6 +484,9 @@ impl FunctionStore {
                     },
                     required,
                 });
+            } else {
+                self.pack_failed = true;
+                tracing::warn!(path = %path.display(), "invalid function tag entry");
             }
         }
     }
@@ -482,7 +536,7 @@ pub fn datapack_names(world: Option<&Path>) -> Vec<String> {
     };
     let mut names: Vec<String> = entries
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| ferrite_datapack::is_pack(&entry.path()))
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
         // `.ferrite-disabled` is this server's own marker file, not a pack.
         .filter(|name| !name.starts_with('.'))
@@ -739,38 +793,45 @@ pub fn load_verified(
     store
 }
 
-/// Reloads the function store from disk.
+/// Reads every data pack of `world` again: functions and what [`super::packs`] keeps. Everything
+/// is replaced at once, or nothing when a file cannot be used.
 pub fn reload(
     world: Option<&Path>,
     state: &Arc<std::sync::Mutex<super::commands::GameState>>,
     tree: &CommandDispatcher<Source>,
 ) {
     let store = load_verified(world, state, tree);
-    state.lock().unwrap().functions = Arc::new(store);
+    if store.pack_failed {
+        tracing::warn!("data pack validation failed; keeping the live function store");
+        return;
+    }
+    let next = match super::packs::prepare(&store.packs) {
+        Ok(next) => next,
+        Err(failures) => {
+            for failure in failures {
+                tracing::error!(%failure, "data pack validation failed; keeping what is in use");
+            }
+            return;
+        }
+    };
+    let mut state = state.lock().unwrap();
+    super::packs::install(next);
+    state.functions = Arc::new(store);
+    state.more.recipes_rev = state.more.recipes_rev.wrapping_add(1);
+    state.more.advancements_rev = state.more.advancements_rev.wrapping_add(1);
 }
 
-fn files_in(dir: &Path, extension: &str) -> Vec<(String, PathBuf)> {
-    fn visit(dir: &Path, prefix: &str, extension: &str, out: &mut Vec<(String, PathBuf)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if path.is_dir() {
-                visit(&path, &format!("{prefix}{name}/"), extension, out);
-            } else if path.extension().and_then(|value| value.to_str()) == Some(extension) {
-                let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                    continue;
-                };
-                out.push((format!("{prefix}{stem}"), path));
-            }
-        }
-    }
-    let mut out = Vec::new();
-    visit(dir, "", extension, &mut out);
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+/// Loads the data packs of `world` when the server starts: files that cannot be used are left out
+/// so that a broken pack does not keep the server from starting.
+pub fn start(
+    world: Option<&Path>,
+    state: &Arc<std::sync::Mutex<super::commands::GameState>>,
+    tree: &CommandDispatcher<Source>,
+) {
+    let mut store = load_verified(world, state, tree);
+    store.pack_failed = false;
+    super::packs::install(super::packs::prepare_usable(&store.packs));
+    state.lock().unwrap().functions = Arc::new(store);
 }
 
 fn namespaced(raw: &str) -> String {

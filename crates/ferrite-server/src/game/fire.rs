@@ -49,6 +49,18 @@ pub trait FireWorld {
     fn ticking(&self, _x: i32, _z: i32) -> bool {
         true
     }
+    /// Whether the block at `from` may light a fire at `at`: the state the fire gets.
+    fn kindles(&mut self, _at: [i32; 3], _from: [i32; 3], state: u16) -> Option<u16> {
+        Some(state)
+    }
+    /// Whether the fire at `from` may burn the block at `at` away.
+    fn burns(&mut self, _at: [i32; 3], _from: [i32; 3]) -> bool {
+        true
+    }
+    /// Whether the fire at `at` may go out.
+    fn dies(&mut self, _at: [i32; 3]) -> bool {
+        true
+    }
 }
 
 impl<H: std::hash::BuildHasher> FireWorld for RegionFluidWorld<'_, H> {
@@ -68,6 +80,31 @@ impl<H: std::hash::BuildHasher> FireWorld for RegionFluidWorld<'_, H> {
     }
     fn owns(&self, x: i32, z: i32) -> bool {
         RegionFluidWorld::owns(self, x, z)
+    }
+    fn kindles(&mut self, at: [i32; 3], from: [i32; 3], state: u16) -> Option<u16> {
+        let lava = FluidWorld::block(self, from[0], from[1], from[2]);
+        let lava = ferrite_fluid::fluid_state(lava).kind == ferrite_fluid::FluidKind::Lava;
+        self.decide(Some(state), |plugins| {
+            let cause = if lava { "LAVA" } else { "SPREAD" };
+            if !plugins.lights(at, cause, Some(from), serde_json::Value::Null) {
+                return None;
+            }
+            if lava {
+                return Some(state);
+            }
+            let state = plugins.turns("block_spread", at, from, u32::from(state))?;
+            u16::try_from(state).ok()
+        })
+    }
+    fn burns(&mut self, at: [i32; 3], from: [i32; 3]) -> bool {
+        self.decide(true, |plugins| plugins.burns(at, from))
+    }
+    fn dies(&mut self, at: [i32; 3]) -> bool {
+        self.decide(true, |plugins| {
+            plugins
+                .turns("block_fade", at, at, u32::from(air()))
+                .is_some()
+        })
     }
 }
 
@@ -315,24 +352,30 @@ fn fire_state(world: &impl FireWorld, pos: [i32; 3]) -> Option<u16> {
 
 /// Replaces a burning flammable block with fire (vanilla `FireBlock.checkBurn`), which does
 /// not need an air target.
-fn burn_block(world: &mut impl FireWorld, pos: [i32; 3]) -> bool {
+fn burn_block(world: &mut impl FireWorld, pos: [i32; 3], from: [i32; 3]) -> bool {
     let Some(state) = fire_state(world, pos) else {
         return false;
     };
     if world.block(pos[0], pos[1], pos[2]) == Some(state) {
         return false;
     }
+    if !world.burns(pos, from) {
+        return false;
+    }
     world.set_block(pos[0], pos[1], pos[2], state);
     true
 }
 
-fn set_fire(world: &mut impl FireWorld, pos: [i32; 3]) -> bool {
+fn set_fire(world: &mut impl FireWorld, pos: [i32; 3], from: [i32; 3]) -> bool {
     let Some(state) = placement_state(world, pos) else {
         return false;
     };
     if world.block(pos[0], pos[1], pos[2]) == Some(state) {
         return false;
     }
+    let Some(state) = world.kindles(pos, from, state) else {
+        return false;
+    };
     world.set_block(pos[0], pos[1], pos[2], state);
     true
 }
@@ -349,6 +392,9 @@ pub fn tick_one(
     spawned: &mut Vec<[i32; 3]>,
 ) -> bool {
     if !can_survive(world, pos, state) {
+        if !world.dies(pos) {
+            return false;
+        }
         world.set_block(pos[0], pos[1], pos[2], air());
         return true;
     }
@@ -360,7 +406,7 @@ pub fn tick_one(
         .and_then(|value| value.parse::<u8>().ok())
         .unwrap_or(0);
     // Vanilla rain extinguish odds: `0.2 + age * 0.03`.
-    if !infiniburn && raining && rng.next_f32() < 0.2 + f32::from(age) * 0.03 {
+    if !infiniburn && raining && rng.next_f32() < 0.2 + f32::from(age) * 0.03 && world.dies(pos) {
         world.set_block(pos[0], pos[1], pos[2], air());
         return true;
     }
@@ -373,7 +419,7 @@ pub fn tick_one(
             continue;
         };
         if let Some((burn, _)) = flammable(neighbour) {
-            if rng.next_int(burn.max(1)) == 0 && burn_block(world, target) {
+            if rng.next_int(burn.max(1)) == 0 && burn_block(world, target, pos) {
                 spawned.push(target);
             }
             continue;
@@ -395,7 +441,7 @@ pub fn tick_one(
         });
         if let Some(flame) = flame
             && rng.next_int(flame.max(1)) == 0
-            && set_fire(world, target)
+            && set_fire(world, target, pos)
         {
             spawned.push(target);
         }
@@ -418,6 +464,7 @@ pub fn tick_one(
         && next_age > 3
         && !neighbour_fire_or_fuel(world, pos)
         && !solid_below(world, pos)
+        && world.dies(pos)
     {
         world.set_block(pos[0], pos[1], pos[2], air());
         changed = true;
@@ -570,7 +617,7 @@ pub fn lava_ignites(
     }
     for offset in NEIGHBOURS {
         let target = [pos[0] + offset[0], pos[1] + offset[1], pos[2] + offset[2]];
-        if can_be_placed_at(world, target) && set_fire(world, target) {
+        if can_be_placed_at(world, target) && set_fire(world, target, pos) {
             return Some(target);
         }
     }

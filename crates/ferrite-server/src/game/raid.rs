@@ -294,7 +294,7 @@ impl RaidManager {
         dimension: Dimension,
         difficulty: i32,
     ) {
-        if dimension != Dimension::Overworld {
+        if dimension.shape() == Dimension::Nether {
             return;
         }
         let mut starts = Vec::new();
@@ -322,6 +322,7 @@ impl RaidManager {
                 continue;
             }
             // Vanilla consumes the effect when the raid starts (`Raids.startRaid`).
+            player.stats.custom("minecraft:raid_trigger", 1);
             player.remove_effect(omen);
             starts.push((center, amplifier));
         }
@@ -760,6 +761,7 @@ fn begin_victory(raid: &mut Raid, store: &mut EntityStore, players: &mut HashMap
         let dx = player.pos[0] - center_x;
         let dz = player.pos[2] - center_z;
         if player.gamemode != 3 && dx.hypot(dz) <= VILLAGE_RANGE {
+            player.stats.custom("minecraft:raid_win", 1);
             player.apply_effect(MobEffectInstance::new(
                 Effect::HeroOfTheVillage.id(),
                 HERO_DURATION,

@@ -335,7 +335,7 @@ pub(super) fn condition(value: &Value, context: &Context, depth: u8) -> bool {
                 return false;
             };
             // `Level.isRaining` and `Level.isThundering`; only the overworld has weather.
-            let has_weather = context.dimension == super::Dimension::Overworld;
+            let has_weather = context.dimension.has_weather();
             let raining = has_weather && rain > 0.2;
             let thundering = has_weather && rain * thunder > 0.9;
             let is = |key: &str, now: bool| value[key].as_bool().is_none_or(|wanted| wanted == now);

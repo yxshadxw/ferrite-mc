@@ -1,10 +1,10 @@
 package dev.ferrite.api.world;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dev.ferrite.api.FerriteRuntime;
 import dev.ferrite.api.block.FerriteBlock;
-import dev.ferrite.api.entity.FerriteEntitySnapshot;
 import dev.ferrite.api.internal.Unsupported;
 import dev.ferrite.api.item.FerriteItemNbt;
 import dev.ferrite.host.Bootstrap;
@@ -55,7 +55,8 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private final WorldSpec spec;
     private final BlockStore blocks;
     private final FerriteWorldBorder worldBorder;
-    private final Map<String, Object> gameRules = new HashMap<>();
+    private final Map<String, Object> gameRules = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Changed> changed = new java.util.concurrent.ConcurrentHashMap<>();
     private final Set<Long> loadedChunks = ConcurrentHashMap.newKeySet();
     private final Set<Long> generatedChunks = ConcurrentHashMap.newKeySet();
     private final Set<Long> forceLoadedChunks = ConcurrentHashMap.newKeySet();
@@ -63,7 +64,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private final Map<Long, Long> chunkInhabitedTime = new ConcurrentHashMap<>();
     private final Map<Long, dev.ferrite.api.item.FerritePersistentDataContainer> chunkPdcs =
             new ConcurrentHashMap<>();
-    private final Map<UUID, Entity> worldEntities = new LinkedHashMap<>();
+    private final WorldEntities entities;
     private final Map<Long, Map<String, List<org.bukkit.metadata.MetadataValue>>> blockMetadata =
             new ConcurrentHashMap<>();
     private final Map<String, List<org.bukkit.metadata.MetadataValue>> worldMetadata =
@@ -103,7 +104,10 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     public FerriteWorld(FerriteRuntime runtime, WorldSpec spec) {
         this.runtime = runtime;
         this.spec = spec;
-        this.blocks = new InMemoryBlockStore(spec.defaultBlock());
+        this.blocks = spec.hosted()
+                ? new HostBlockStore(hostWorldKey(), getMinHeight(), getMaxHeight())
+                : new InMemoryBlockStore(spec.defaultBlock());
+        this.entities = new WorldEntities(runtime, this);
         this.worldBorder = new FerriteWorldBorder(this);
         this.spawnX = spec.spawnX();
         this.spawnY = spec.spawnY();
@@ -119,21 +123,52 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.AMBIENT, 15);
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.AXOLOTL, 5);
         this.spawnLimits.put(org.bukkit.entity.SpawnCategory.MISC, 0);
-        // String keys on purpose: the Paper API GameRule constants initialize
-        // RegistryAccess, which only a CraftBukkit server installs. The facade must not
-        // trip that initializer while building its own worlds.
-        this.gameRules.put("doDaylightCycle", Boolean.TRUE);
-        this.gameRules.put("doWeatherCycle", Boolean.TRUE);
-        this.gameRules.put("doMobSpawning", Boolean.TRUE);
-        this.gameRules.put("keepInventory", Boolean.FALSE);
     }
 
-    /** The block backend; the host replaces it with an adapter over its region ops. */
+    /** What the server says about the world now; {@code null} for a world without a server. */
+    private JsonObject hostState() {
+        if (!spec.hosted()) {
+            return null;
+        }
+        JsonObject answer = JsonParser.parseString(
+                        Bootstrap.hostCall("world.state", "{\"world\":\"" + hostWorldKey() + "\"}"))
+                .getAsJsonObject();
+        return answer.has("ok") && answer.get("ok").getAsBoolean() ? answer.getAsJsonObject("result") : null;
+    }
+
+    /** Light at a block: {@code sky} or {@code block}; -1 without a server. */
+    public int light(String kind, int x, int y, int z) {
+        if (!spec.hosted()) {
+            return -1;
+        }
+        JsonObject answer = JsonParser.parseString(Bootstrap.hostCall(
+                        "block.light",
+                        "{\"world\":\"" + hostWorldKey() + "\",\"x\":" + x + ",\"y\":" + y + ",\"z\":" + z + "}"))
+                .getAsJsonObject();
+        return answer.has("result") && answer.get("result").isJsonObject()
+                ? answer.getAsJsonObject("result").get(kind).getAsInt()
+                : 0;
+    }
+
+    public FerriteRuntime runtime() {
+        return runtime;
+    }
+
+    /** Whether the server has this world, rather than a test. */
+    public boolean hosted() {
+        return spec.hosted();
+    }
+
+    /** The blocks of the world: the server's, or in memory for a world without one. */
     public BlockStore blockStore() {
         return blocks;
     }
 
     long worldSeed() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("seed").getAsLong();
+        }
         return spec.uniqueId().getMostSignificantBits() ^ spec.uniqueId().getLeastSignificantBits();
     }
 
@@ -201,6 +236,20 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public Location getSpawnLocation() {
+        if (recent("spawn") instanceof Location set) {
+            return set.clone();
+        }
+        JsonObject state = hostState();
+        if (state != null) {
+            var at = state.getAsJsonArray("spawn");
+            return new Location(
+                    this,
+                    at.get(0).getAsInt(),
+                    at.get(1).getAsInt(),
+                    at.get(2).getAsInt(),
+                    state.get("spawn_yaw").getAsFloat(),
+                    state.get("spawn_pitch").getAsFloat());
+        }
         return new Location(this, spawnX, spawnY, spawnZ, spawnYaw, spawnPitch);
     }
 
@@ -210,21 +259,40 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         if (location.getWorld() != null && !equals(location.getWorld())) {
             return false;
         }
+        Location before = getSpawnLocation();
         this.spawnX = location.getX();
         this.spawnY = location.getY();
         this.spawnZ = location.getZ();
         this.spawnYaw = location.getYaw();
         this.spawnPitch = location.getPitch();
+        if (spec.hosted()) {
+            Location now = new Location(
+                    this,
+                    location.getBlockX(),
+                    location.getBlockY(),
+                    location.getBlockZ(),
+                    location.getYaw(),
+                    location.getPitch());
+            changed("spawn", now);
+            dev.ferrite.api.server.FerriteConsole.run(String.format(
+                    java.util.Locale.ROOT,
+                    "execute in %s run setworldspawn %d %d %d %f %f",
+                    hostWorldKey(),
+                    now.getBlockX(),
+                    now.getBlockY(),
+                    now.getBlockZ(),
+                    now.getYaw(),
+                    now.getPitch()));
+        }
+        if (runtime.isPrimaryThread()) {
+            runtime.plugins().callEvent(new org.bukkit.event.world.SpawnChangeEvent(this, before));
+        }
         return true;
     }
 
     @Override
     public boolean setSpawnLocation(int x, int y, int z, float angle) {
-        this.spawnX = x;
-        this.spawnY = y;
-        this.spawnZ = z;
-        this.spawnYaw = angle;
-        return true;
+        return setSpawnLocation(new Location(this, x, y, z, angle, 0));
     }
 
     @Override
@@ -234,11 +302,17 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public int getMinHeight() {
+        if (spec.hosted()) {
+            return spec.host().minY();
+        }
         return spec.environment() == World.Environment.NORMAL ? -64 : 0;
     }
 
     @Override
     public int getMaxHeight() {
+        if (spec.hosted()) {
+            return spec.host().minY() + spec.host().height();
+        }
         return spec.environment() == World.Environment.NORMAL ? 320 : 256;
     }
 
@@ -447,8 +521,12 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             return true;
         }
         if (Boolean.FALSE.equals(hostLoaded)) {
-            // Loading a host-resident chunk is an owner-region op the facade cannot issue.
-            throw Unsupported.exception("World#loadChunk");
+            ChunkStatus status = generate ? null : queryHostChunkStatus(x, z);
+            if (status != null && !status.generated()) {
+                return false;
+            }
+            // Reading a block loads its chunk, and generates it when there is none.
+            return Bootstrap.worldBlockGetFast(hostWorldKey(), x << 4, getMinHeight(), z << 4, true) >= 0;
         }
         long key = Chunk.getChunkKey(x, z);
         if (!generate && !generatedChunks.contains(key) && !loadedChunks.contains(key)) {
@@ -493,7 +571,8 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     public boolean unloadChunk(int x, int z, boolean save) {
         runtime.requirePrimaryThread("World#unloadChunk");
         if (queryHostChunkLoaded(x, z) != null) {
-            throw Unsupported.exception("World#unloadChunk (host-owned chunk lifetime)");
+            // The server unloads chunks by itself as soon as nobody needs them.
+            return false;
         }
         return loadedChunks.remove(Chunk.getChunkKey(x, z));
     }
@@ -542,17 +621,13 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         if (!equals(entity.getWorld())) {
             throw new IllegalArgumentException("entity belongs to another world");
         }
-        synchronized (worldEntities) {
-            worldEntities.put(entity.getUniqueId(), entity);
-        }
+        entities.register(entity);
     }
 
     /** Removes a registered non-player entity snapshot from this world. */
     public boolean unregisterEntity(UUID uuid) {
         Objects.requireNonNull(uuid, "uuid");
-        synchronized (worldEntities) {
-            return worldEntities.remove(uuid) != null;
-        }
+        return entities.unregister(uuid);
     }
 
     @Override
@@ -566,18 +641,8 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         for (Player player : runtime.onlinePlayersIn(this)) {
             combined.put(player.getUniqueId(), player);
         }
-        if (supportsV3Op("world.entities_snapshot")) {
-            List<Entity> hostEntities = queryHostEntitiesSnapshot();
-            if (hostEntities != null) {
-                for (Entity entity : hostEntities) {
-                    combined.putIfAbsent(entity.getUniqueId(), entity);
-                }
-            }
-        }
-        synchronized (worldEntities) {
-            for (Entity entity : worldEntities.values()) {
-                combined.putIfAbsent(entity.getUniqueId(), entity);
-            }
+        for (Entity entity : entities.all(null)) {
+            combined.putIfAbsent(entity.getUniqueId(), entity);
         }
         return List.copyOf(combined.values());
     }
@@ -643,13 +708,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         if (player != null && equals(player.getWorld())) {
             return player;
         }
-        synchronized (worldEntities) {
-            Entity local = worldEntities.get(uuid);
-            if (local != null) {
-                return local;
-            }
-        }
-        return queryHostEntity(uuid);
+        return entities.get(uuid);
     }
 
     @Override
@@ -672,10 +731,13 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             BoundingBox boundingBox, Predicate<? super Entity> filter) {
         Objects.requireNonNull(boundingBox, "boundingBox");
         List<Entity> nearby = new ArrayList<>();
-        for (Entity entity : getEntities()) {
-            Location loc = entity.getLocation();
-            if (boundingBox.contains(loc.getX(), loc.getY(), loc.getZ())
-                    && (filter == null || filter.test(entity))) {
+        for (Player player : runtime.onlinePlayersIn(this)) {
+            if (player.getBoundingBox().overlaps(boundingBox) && (filter == null || filter.test(player))) {
+                nearby.add(player);
+            }
+        }
+        for (Entity entity : entities.all(boundingBox)) {
+            if (filter == null || filter.test(entity)) {
                 nearby.add(entity);
             }
         }
@@ -694,6 +756,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     }
 
     private String hostWorldKey() {
+        if (spec.hosted()) {
+            return spec.host().key();
+        }
         return switch (spec.environment()) {
             case NETHER -> "minecraft:the_nether";
             case THE_END -> "minecraft:the_end";
@@ -832,174 +897,24 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         }
     }
 
-    private List<Entity> queryHostEntitiesSnapshot() {
-        try {
-            String req = "{\"world\":\"" + hostWorldKey() + "\"}";
-            String raw = Bootstrap.worldEntitiesSnapshot(req);
-            JsonObject envelope = JsonParser.parseString(raw).getAsJsonObject();
-            if (!envelope.has("ok") || !envelope.get("ok").getAsBoolean()) {
-                return null;
-            }
-            JsonObject result = envelope.getAsJsonObject("result");
-            if (result == null || !result.has("entities") || !result.get("entities").isJsonArray()) {
-                return null;
-            }
-            var arr = result.getAsJsonArray("entities");
-            List<Entity> entities = new ArrayList<>(arr.size());
-            for (var elem : arr) {
-                Entity parsed = entityFromJson(elem.getAsJsonObject());
-                if (parsed != null) {
-                    entities.add(parsed);
-                }
-            }
-            return entities;
-        } catch (UnsatisfiedLinkError | NoClassDefFoundError | RuntimeException unavailable) {
-            return null;
-        }
-    }
-
-    private Entity entityFromJson(JsonObject result) {
-        if (result == null) {
-            return null;
-        }
-        String worldKey = result.get("world").getAsString();
-        if (!hostWorldKey().equals(worldKey)) {
-            return null;
-        }
-        UUID uuid = UUID.fromString(result.get("uuid").getAsString());
-        Player online = runtime.player(uuid);
-        if (online != null && equals(online.getWorld())) {
-            return online;
-        }
-        String typeKey = result.get("type").getAsString();
-        EntityType type = resolveEntityType(typeKey);
-        String name = result.has("name") && !result.get("name").isJsonNull()
-                ? result.get("name").getAsString()
-                : typeKey;
-        String customName = result.has("custom_name") && !result.get("custom_name").isJsonNull()
-                ? result.get("custom_name").getAsString()
-                : null;
-        double x = result.get("x").getAsDouble();
-        double y = result.get("y").getAsDouble();
-        double z = result.get("z").getAsDouble();
-        float yaw = result.get("yaw").getAsFloat();
-        float pitch = result.get("pitch").getAsFloat();
-        double vx = result.has("vx") ? result.get("vx").getAsDouble() : 0.0;
-        double vy = result.has("vy") ? result.get("vy").getAsDouble() : 0.0;
-        double vz = result.has("vz") ? result.get("vz").getAsDouble() : 0.0;
-        Double health = result.has("health") && !result.get("health").isJsonNull()
-                ? result.get("health").getAsDouble()
-                : null;
-        int networkId = result.has("network_id") && !result.get("network_id").isJsonNull()
-                ? result.get("network_id").getAsInt()
-                : (result.has("id") && !result.get("id").isJsonNull() ? result.get("id").getAsInt() : 0);
-        Map<EquipmentSlot, ItemStack> equipment = parseEquipment(result);
-        Map<EquipmentSlot, Float> dropChances = parseDropChances(result);
-        return FerriteEntitySnapshot.create(
-                this, uuid, type, name, customName, x, y, z, yaw, pitch, vx, vy, vz, health,
-                networkId, equipment, dropChances);
-    }
-
-    private static EquipmentSlot parseEquipmentSlot(String key) {
-        return switch (key.toUpperCase(java.util.Locale.ROOT)) {
-            case "HAND", "MAIN_HAND", "MAINHAND" -> EquipmentSlot.HAND;
-            case "OFF_HAND", "OFFHAND" -> EquipmentSlot.OFF_HAND;
-            case "FEET", "BOOTS" -> EquipmentSlot.FEET;
-            case "LEGS", "LEGGINGS" -> EquipmentSlot.LEGS;
-            case "CHEST", "CHESTPLATE" -> EquipmentSlot.CHEST;
-            case "HEAD", "HELMET" -> EquipmentSlot.HEAD;
-            case "BODY" -> EquipmentSlot.BODY;
-            case "SADDLE" -> EquipmentSlot.SADDLE;
-            default -> null;
-        };
-    }
-
-    private static Map<EquipmentSlot, ItemStack> parseEquipment(JsonObject result) {
-        if (!result.has("equipment") || !result.get("equipment").isJsonObject()) {
-            return Map.of();
-        }
-        JsonObject eqObj = result.getAsJsonObject("equipment");
-        EnumMap<EquipmentSlot, ItemStack> map = new EnumMap<>(EquipmentSlot.class);
-        for (String key : eqObj.keySet()) {
-            EquipmentSlot slot = parseEquipmentSlot(key);
-            if (slot == null || !eqObj.get(key).isJsonObject()) {
-                continue;
-            }
-            JsonObject itemObj = eqObj.getAsJsonObject(key);
-            if (!itemObj.has("id") || !itemObj.get("id").isJsonPrimitive()) {
-                continue;
-            }
-            String id = itemObj.get("id").getAsString();
-            Material mat = Material.matchMaterial(id);
-            if (mat == null || mat.isAir()) {
-                continue;
-            }
-            int count = itemObj.has("count") && itemObj.get("count").isJsonPrimitive()
-                    ? Math.max(1, itemObj.get("count").getAsInt())
-                    : 1;
-            if (itemObj.has("nbt_base64") && !itemObj.get("nbt_base64").isJsonNull()) {
-                String nbtBase64 = itemObj.get("nbt_base64").getAsString();
-                map.put(slot, FerriteItemNbt.decodeItemBase64(nbtBase64, mat, count));
-            } else {
-                map.put(slot, new ItemStack(mat, count));
-            }
-        }
-        return map.isEmpty() ? Map.of() : map;
-    }
-
-    private static Map<EquipmentSlot, Float> parseDropChances(JsonObject result) {
-        if (!result.has("drop_chances") || !result.get("drop_chances").isJsonObject()) {
-            return Map.of();
-        }
-        JsonObject dcObj = result.getAsJsonObject("drop_chances");
-        EnumMap<EquipmentSlot, Float> map = new EnumMap<>(EquipmentSlot.class);
-        for (String key : dcObj.keySet()) {
-            EquipmentSlot slot = parseEquipmentSlot(key);
-            if (slot != null && dcObj.get(key).isJsonPrimitive()) {
-                float chance = dcObj.get(key).getAsFloat();
-                if (Float.isFinite(chance)) {
-                    map.put(slot, chance);
-                }
-            }
-        }
-        return map.isEmpty() ? Map.of() : map;
-    }
-
-    private Entity queryHostEntity(UUID uuid) {
-        try {
-            String raw = Bootstrap.entityStateGet("{\"uuid\":\"" + uuid + "\"}");
-            JsonObject envelope = JsonParser.parseString(raw).getAsJsonObject();
-            if (!envelope.get("ok").getAsBoolean()) {
-                return null;
-            }
-            return entityFromJson(envelope.getAsJsonObject("result"));
-        } catch (UnsatisfiedLinkError | NoClassDefFoundError | RuntimeException unavailable) {
-            return null;
-        }
-    }
-
-    private static EntityType resolveEntityType(String typeKey) {
-        for (EntityType candidate : EntityType.values()) {
-            if (candidate != EntityType.UNKNOWN && candidate.getKey().asString().equals(typeKey)) {
-                return candidate;
-            }
-        }
-        return EntityType.UNKNOWN;
-    }
-
     @Override
     public long getTime() {
-        return time;
+        return Math.floorMod(getFullTime(), 24000L);
     }
 
     @Override
     public void setTime(long time) {
-        this.time = time;
-        forwardTimeToHost(time);
+        // Goes on to the next time the clock shows this, as on the vanilla server.
+        long now = getFullTime();
+        setFullTime(now + Math.floorMod(time - now, 24000L));
     }
 
     @Override
     public long getFullTime() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("time").getAsLong();
+        }
         return time;
     }
 
@@ -1011,12 +926,16 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public boolean hasStorm() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("storm").getAsBoolean();
+        }
         return storm;
     }
 
     @Override
     public void setStorm(boolean storm) {
-        if (this.storm != storm && runtime.isPrimaryThread()) {
+        if (hasStorm() != storm && runtime.isPrimaryThread()) {
             org.bukkit.event.weather.WeatherChangeEvent event =
                     new org.bukkit.event.weather.WeatherChangeEvent(this, storm);
             runtime.plugins().callEvent(event);
@@ -1025,18 +944,22 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             }
         }
         this.storm = storm;
-        forwardWeatherToHost(this.storm, this.thundering, this.weatherDuration);
+        forwardWeatherToHost(storm, storm && isThundering(), this.weatherDuration);
     }
 
     @Override
     public boolean isThundering() {
+        JsonObject state = hostState();
+        if (state != null) {
+            return state.get("thunder").getAsBoolean();
+        }
         return thundering;
     }
 
     @Override
     public void setThundering(boolean thundering) {
         this.thundering = thundering;
-        forwardWeatherToHost(this.storm, this.thundering, this.weatherDuration);
+        forwardWeatherToHost(hasStorm(), thundering, this.weatherDuration);
     }
 
     @Override
@@ -1067,72 +990,126 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public String[] getGameRules() {
-        return gameRules.keySet().toArray(String[]::new);
+        return java.util.Arrays.stream(GameRule.values()).map(GameRule::getName).toArray(String[]::new);
+    }
+
+    /** The rule of that name; {@code null} when there is none. */
+    private static GameRule<?> gameRule(String name) {
+        return name == null
+                ? null
+                : org.bukkit.Registry.GAME_RULE.get(org.bukkit.NamespacedKey.minecraft(
+                        dev.ferrite.api.registry.FerriteGameRule.canonical(name)));
     }
 
     @Override
     public String getGameRuleValue(String rule) {
-        Object value = gameRules.get(rule);
-        return value == null ? null : value.toString();
+        GameRule<?> found = gameRule(rule);
+        return found == null ? null : String.valueOf(getGameRuleValue(found));
     }
 
     @Override
     @SuppressWarnings("unchecked")
     public <T> T getGameRuleValue(GameRule<T> rule) {
+        if (rule instanceof dev.ferrite.api.registry.FerriteGameRule.Legacy<?, T> legacy) {
+            return legacyValue(legacy);
+        }
         Object value = gameRules.get(rule.getName());
+        if (spec.hosted() && recent(rule.getName()) == null) {
+            JsonObject request = new JsonObject();
+            request.addProperty("rule", rule.getName());
+            JsonElement now = dev.ferrite.api.entity.FerriteEntity.find("world.rule", request);
+            if (now != null && !now.isJsonNull()) {
+                value = rule.getType() == Boolean.class ? (Object) now.getAsBoolean() : (Object) now.getAsInt();
+            }
+        }
         return value == null ? rule.getDefaultValue() : (T) value;
+    }
+
+    private <M, L> L legacyValue(dev.ferrite.api.registry.FerriteGameRule.Legacy<M, L> rule) {
+        return rule.toLegacy(getGameRuleValue(rule.modern()));
     }
 
     @Override
     public boolean setGameRuleValue(String rule, String value) {
         Objects.requireNonNull(rule, "rule");
         Objects.requireNonNull(value, "value");
-        Object current = gameRules.get(rule);
-        if (current instanceof Boolean) {
+        GameRule<?> found = gameRule(rule);
+        if (found == null) {
+            return false;
+        }
+        if (found.getType() == Boolean.class) {
             if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
                 return false;
             }
-            gameRules.put(rule, Boolean.parseBoolean(value));
-            return true;
+            return storeGameRule(found, Boolean.parseBoolean(value));
         }
-        if (current instanceof Integer) {
-            try {
-                gameRules.put(rule, Integer.parseInt(value));
-                return true;
-            } catch (NumberFormatException invalidNumber) {
-                return false;
-            }
+        try {
+            return storeGameRule(found, Integer.parseInt(value));
+        } catch (NumberFormatException invalidNumber) {
+            return false;
         }
-        // Rules the facade does not track (and unknown names) cannot be written.
-        return false;
     }
 
     @Override
     public <T> boolean setGameRule(GameRule<T> rule, T newValue) {
         Objects.requireNonNull(rule, "rule");
         Objects.requireNonNull(newValue, "newValue");
-        gameRules.put(rule.getName(), newValue);
+        if (rule instanceof dev.ferrite.api.registry.FerriteGameRule.Legacy<?, T> legacy) {
+            return storeGameRule(legacy.modern(), legacy.toModern(newValue));
+        }
+        return storeGameRule(rule, newValue);
+    }
+
+    /** Keeps the value and has the server take it over: its rules hold for every world. */
+    private boolean storeGameRule(GameRule<?> rule, Object value) {
+        gameRules.put(rule.getName(), value);
+        changed(rule.getName(), value);
+        dev.ferrite.api.server.FerriteConsole.run("gamerule " + rule.getName() + " " + value);
         return true;
     }
 
     @Override
     public boolean getPVP() {
-        return pvp;
+        return spec.hosted() ? Boolean.parseBoolean(getGameRuleValue("pvp")) : pvp;
     }
 
     @Override
     public void setPVP(boolean pvp) {
         this.pvp = pvp;
+        if (spec.hosted()) {
+            setGameRuleValue("pvp", String.valueOf(pvp));
+        }
     }
 
     @Override
     public org.bukkit.Difficulty getDifficulty() {
-        return difficulty;
+        if (recent("difficulty") instanceof org.bukkit.Difficulty set) {
+            return set;
+        }
+        JsonObject state = hostState();
+        return state == null ? difficulty : org.bukkit.Difficulty.values()[state.get("difficulty").getAsInt()];
     }
+
+    /** Remembers what a plugin set until the server has taken it over. */
+    private void changed(String what, Object value) {
+        this.changed.put(what, new Changed(value, runtime.currentTick()));
+    }
+
+    /** What a plugin set a moment ago; {@code null} when the server knows better. */
+    private Object recent(String what) {
+        Changed last = this.changed.get(what);
+        return last != null && runtime.currentTick() - last.tick() <= 2 ? last.value() : null;
+    }
+
+    private record Changed(Object value, int tick) {}
 
     @Override
     public void setDifficulty(org.bukkit.Difficulty difficulty) {
         this.difficulty = Objects.requireNonNull(difficulty, "difficulty");
+        if (spec.hosted()) {
+            changed("difficulty", difficulty);
+            dev.ferrite.api.server.FerriteConsole.run("difficulty " + difficulty.name().toLowerCase(java.util.Locale.ROOT));
+        }
     }
 
     @Override
@@ -1288,15 +1265,15 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     @Override
     public org.bukkit.entity.LightningStrike strikeLightning(Location loc) {
         Objects.requireNonNull(loc, "loc");
-        forwardLightningToHost(loc.getX(), loc.getY(), loc.getZ());
-        return null;
+        return (org.bukkit.entity.LightningStrike) spawnEntity(loc, EntityType.LIGHTNING_BOLT);
     }
 
     @Override
     public org.bukkit.entity.LightningStrike strikeLightningEffect(Location loc) {
         Objects.requireNonNull(loc, "loc");
         forwardLightningToHost(loc.getX(), loc.getY(), loc.getZ());
-        return null;
+        return (org.bukkit.entity.LightningStrike)
+                entities.make(EntityType.LIGHTNING_BOLT, loc, UUID.randomUUID(), Map.of("ferrite", Map.of("effect", 1)));
     }
 
     @Override
@@ -1344,36 +1321,51 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     public Entity spawnEntity(Location loc, EntityType type, boolean randomizeData) {
         Objects.requireNonNull(loc, "loc");
         Objects.requireNonNull(type, "type");
-        UUID uuid = UUID.randomUUID();
-        String key = type.getKey().asString();
-        Entity entity = FerriteEntitySnapshot.create(
-                this,
-                uuid,
+        return spawn(
                 type,
-                type.name(),
+                loc,
+                UUID.randomUUID(),
+                Map.of(),
                 null,
-                loc.getX(),
-                loc.getY(),
-                loc.getZ(),
-                loc.getYaw(),
-                loc.getPitch(),
-                0.0,
-                0.0,
-                0.0,
-                type.isAlive() ? 20.0 : null,
-                Math.abs(uuid.hashCode()));
-        if (entity instanceof org.bukkit.entity.LivingEntity living && runtime.isPrimaryThread()) {
-            org.bukkit.event.entity.CreatureSpawnEvent spawnEvent =
-                    new org.bukkit.event.entity.CreatureSpawnEvent(
-                            living, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CUSTOM);
-            runtime.plugins().callEvent(spawnEvent);
-            if (spawnEvent.isCancelled()) {
-                return entity;
-            }
+                org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CUSTOM);
+    }
+
+    /** Brings a new entity with this saved data into the world, once {@code before} has seen it. */
+    public Entity spawn(
+            EntityType type,
+            Location at,
+            UUID uuid,
+            Map<String, Object> saved,
+            java.util.function.Consumer<? super Entity> before,
+            org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason reason) {
+        return entities.spawn(type, at, uuid, saved, before, reason);
+    }
+
+    private org.bukkit.entity.Item spawnItem(
+            Location at,
+            ItemStack item,
+            org.bukkit.util.Vector velocity,
+            java.util.function.Consumer<? super org.bukkit.entity.Item> function) {
+        Objects.requireNonNull(at, "location");
+        Objects.requireNonNull(item, "item");
+        if (item.getType().isAir()) {
+            throw new IllegalArgumentException("Cannot drop air");
         }
-        worldEntities.put(uuid, entity);
-        forwardSpawnEntityToHost(key, loc.getX(), loc.getY(), loc.getZ(), uuid);
-        return entity;
+        Map<String, Object> saved = new LinkedHashMap<>();
+        saved.put("Item", FerriteItemNbt.itemTree(item));
+        saved.put("PickupDelay", (short) 10);
+        saved.put("Motion", List.of(velocity.getX(), velocity.getY(), velocity.getZ()));
+        return (org.bukkit.entity.Item) spawn(
+                EntityType.ITEM,
+                at,
+                UUID.randomUUID(),
+                saved,
+                function == null ? null : entity -> function.accept((org.bukkit.entity.Item) entity),
+                org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CUSTOM);
+    }
+
+    private static double thrown() {
+        return java.util.concurrent.ThreadLocalRandom.current().nextDouble() * 0.2 - 0.1;
     }
 
     @Override
@@ -1381,17 +1373,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             Location location,
             ItemStack item,
             java.util.function.Consumer<? super org.bukkit.entity.Item> function) {
-        Objects.requireNonNull(location, "location");
-        Objects.requireNonNull(item, "item");
-        forwardDropItemToHost(
-                item.getType().getKey().asString(),
-                Math.max(1, Math.min(99, item.getAmount())),
-                location.getX(),
-                location.getY(),
-                location.getZ(),
-                false,
-                UUID.randomUUID());
-        return null;
+        return spawnItem(location, item, new org.bukkit.util.Vector(thrown(), 0.2, thrown()), function);
     }
 
     @Override
@@ -1400,55 +1382,16 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             ItemStack item,
             java.util.function.Consumer<? super org.bukkit.entity.Item> function) {
         Objects.requireNonNull(location, "location");
-        Objects.requireNonNull(item, "item");
-        forwardDropItemToHost(
-                item.getType().getKey().asString(),
-                Math.max(1, Math.min(99, item.getAmount())),
-                location.getX(),
-                location.getY(),
-                location.getZ(),
-                true,
-                UUID.randomUUID());
-        return null;
-    }
-
-    private void forwardSpawnEntityToHost(String kind, double x, double y, double z, UUID uuid) {
-        try {
-            Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
-            req.put("kind", kind);
-            req.put("x", x);
-            req.put("y", y);
-            req.put("z", z);
-            req.put("uuid", uuid.toString());
-            Bootstrap.worldSpawnEntity(new com.google.gson.Gson().toJson(req));
-        } catch (Throwable ignored) {
-            // Pure-Java unit tests have no native Rust HostBridge attached.
-        }
-    }
-
-    private void forwardDropItemToHost(
-            String item, int amount, double x, double y, double z, boolean natural, UUID uuid) {
-        try {
-            Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
-            req.put("item", item);
-            req.put("amount", amount);
-            req.put("x", x);
-            req.put("y", y);
-            req.put("z", z);
-            req.put("natural", natural);
-            req.put("uuid", uuid.toString());
-            Bootstrap.worldDropItem(new com.google.gson.Gson().toJson(req));
-        } catch (Throwable ignored) {
-            // Pure-Java unit tests have no native Rust HostBridge attached.
-        }
+        java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
+        Location at = location.clone()
+                .add(random.nextDouble(-0.25, 0.25), random.nextDouble(-0.25, 0.25) - 0.125, random.nextDouble(-0.25, 0.25));
+        return dropItem(at, item, function);
     }
 
     private void forwardLightningToHost(double x, double y, double z) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("x", x);
             req.put("y", y);
             req.put("z", z);
@@ -1462,7 +1405,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             double x, double y, double z, float power, boolean fire, boolean breaks) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("x", x);
             req.put("y", y);
             req.put("z", z);
@@ -1478,7 +1421,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private void forwardTimeToHost(long ticks) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("time", ticks);
             Bootstrap.worldTimeSet(new com.google.gson.Gson().toJson(req));
         } catch (Throwable ignored) {
@@ -1489,7 +1432,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
     private void forwardWeatherToHost(boolean hasStorm, boolean isThunder, int duration) {
         try {
             Map<String, Object> req = new LinkedHashMap<>();
-            req.put("world", spec.name());
+            req.put("world", hostWorldKey());
             req.put("storm", hasStorm);
             req.put("thunder", isThunder);
             req.put("duration", Math.max(1, duration));
@@ -1589,6 +1532,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public NamespacedKey getKey() {
+        if (spec.hosted()) {
+            return NamespacedKey.fromString(hostWorldKey());
+        }
         String path = spec.name().toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9/._-]", "_");
         return NamespacedKey.minecraft(path);
     }
@@ -1695,7 +1641,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public boolean isClearWeather() {
-        return !storm && !thundering;
+        return !hasStorm() && !isThundering();
     }
 
     @Override
@@ -1727,7 +1673,9 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public void save(boolean flush) {
-        // Facade state is already in-memory; save succeeds without native disk wait.
+        if (spec.hosted()) {
+            dev.ferrite.api.server.FerriteConsole.run(flush ? "save-all flush" : "save-all");
+        }
     }
 
     @Override
@@ -1829,10 +1777,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         if (rule == null || rule.isEmpty()) {
             return false;
         }
-        if (gameRules.containsKey(rule)) {
-            return true;
-        }
-        return GameRule.getByName(rule) != null;
+        return gameRule(rule) != null;
     }
 
     @Override
@@ -2692,12 +2637,17 @@ public final class FerriteWorld extends UnsupportedWorldBase {
 
     @Override
     public <T extends org.bukkit.entity.Entity> T createEntity(Location location, Class<T> clazz) {
-        return spawn(location, clazz);
+        return clazz.cast(entities.make(WorldEntities.type(clazz), location, UUID.randomUUID(), Map.of()));
     }
 
     @Override
     public <T extends org.bukkit.entity.Entity> T addEntity(T entity) {
-        return Objects.requireNonNull(entity, "entity");
+        Objects.requireNonNull(entity, "entity");
+        if (entity.isInWorld()) {
+            throw new IllegalArgumentException("The entity has already been added to a world");
+        }
+        entities.add(entity, org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.CUSTOM);
+        return entity;
     }
 
     @Override
@@ -2707,11 +2657,15 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             java.util.function.Consumer<? super T> function,
             org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason reason)
             throws IllegalArgumentException {
-        T entity = spawn(location, clazz);
-        if (function != null && entity != null) {
-            function.accept(entity);
-        }
-        return entity;
+        Objects.requireNonNull(location, "location");
+        Objects.requireNonNull(clazz, "clazz");
+        return clazz.cast(spawn(
+                WorldEntities.type(clazz),
+                location,
+                UUID.randomUUID(),
+                Map.of(),
+                function == null ? null : entity -> function.accept(clazz.cast(entity)),
+                reason));
     }
 
     @Override
@@ -2749,11 +2703,20 @@ public final class FerriteWorld extends UnsupportedWorldBase {
         Objects.requireNonNull(location, "location");
         Objects.requireNonNull(direction, "direction");
         Objects.requireNonNull(clazz, "clazz");
-        T arrow = spawn(location, clazz);
-        if (arrow != null && direction.lengthSquared() > 0) {
-            arrow.setVelocity(direction.clone().normalize().multiply(speed));
-        }
-        return arrow;
+        return spawn(
+                location,
+                clazz,
+                arrow -> {
+                    if (direction.lengthSquared() > 0) {
+                        java.util.Random random = java.util.concurrent.ThreadLocalRandom.current();
+                        double off = 0.0075 * spread;
+                        org.bukkit.util.Vector way = direction.clone().normalize();
+                        way.add(new org.bukkit.util.Vector(
+                                random.nextGaussian() * off, random.nextGaussian() * off, random.nextGaussian() * off));
+                        arrow.setVelocity(way.multiply(speed));
+                    }
+                },
+                org.bukkit.event.entity.CreatureSpawnEvent.SpawnReason.DEFAULT);
     }
 
     @Override
@@ -2780,7 +2743,7 @@ public final class FerriteWorld extends UnsupportedWorldBase {
             throws IllegalArgumentException {
         Objects.requireNonNull(location, "location");
         Objects.requireNonNull(data, "data");
-        return spawn(location, org.bukkit.entity.FallingBlock.class);
+        return spawn(location, org.bukkit.entity.FallingBlock.class, block -> block.setBlockData(data));
     }
 
     @Override

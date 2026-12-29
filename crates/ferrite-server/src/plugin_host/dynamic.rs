@@ -724,6 +724,7 @@ impl ServerHooks for DynamicPluginHooks {
         let action_code = match action {
             InteractAction::LeftClickBlock => 0,
             InteractAction::RightClickBlock => 1,
+            InteractAction::LeftClickAir | InteractAction::RightClickAir => return Ok(true),
         };
         Ok(self.manager.dispatch_player_interact(
             id,

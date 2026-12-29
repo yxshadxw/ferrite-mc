@@ -162,7 +162,7 @@ impl RustGenerator {
     pub(super) fn base_block(&self, dimension: Dimension, x: i32, y: i32, z: i32) -> u16 {
         static CACHE: std::sync::OnceLock<Columns> = std::sync::OnceLock::new();
         let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
-        let key = (self.seed, dimension as u8, cx, cz);
+        let key = (self.cache_key, dimension.index() as u8, cx, cz);
         let hit = CACHE
             .get_or_init(Default::default)
             .lock()

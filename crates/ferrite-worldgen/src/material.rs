@@ -178,7 +178,7 @@ impl TemperatureModel {
                     continue;
                 };
                 let frozen = json["temperature_modifier"].as_str() == Some("frozen");
-                let id = (r.biome_id)(&format!("minecraft:{stem}"));
+                let id = (r.biome_id)(&crate::data_name::id_of(stem));
                 max_id = max_id.max(id as usize);
                 raw_biomes.push((id as usize, (temperature as f32, frozen)));
             }
@@ -918,10 +918,8 @@ fn read_json(path: &Path) -> Option<Value> {
 }
 
 fn reference_path(dir: &Path, kind: &str, name: &str) -> std::path::PathBuf {
-    dir.join(kind).join(format!(
-        "{}.json",
-        name.strip_prefix("minecraft:").unwrap_or(name)
-    ))
+    dir.join(kind)
+        .join(format!("{}.json", crate::data_name::file_name(name)))
 }
 
 fn compile_rule(value: &Value, r: &Resolver, c: &mut Compiler, depth: u32) -> Option<Rule> {
@@ -2748,8 +2746,11 @@ pub fn load_for_generator(
     block_state: &dyn Fn(&str) -> u16,
     states: SurfaceStates,
 ) -> Option<MaterialSystem> {
-    let settings =
-        read_json(&worldgen_dir.join(format!("noise_settings/{noise_settings_file}.json")))?;
+    let settings = read_json(&reference_path(
+        worldgen_dir,
+        "noise_settings",
+        noise_settings_file,
+    ))?;
     let resolver = Resolver {
         worldgen_dir,
         biome_id,

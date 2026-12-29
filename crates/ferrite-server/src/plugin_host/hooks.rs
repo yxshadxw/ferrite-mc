@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::game::plugin_types::{
-    BlockBreak, BlockInteract, BlockPosition, CommandSender, Error, InteractAction, MessageContent,
-    PlayerCommand, PlayerDeath, PlayerDeathOutcome, PlayerMove, PluginCommand, PluginCommandResult,
-    PluginMessage, ServerHooks,
+    BlockBreak, BlockInteract, BlockPosition, CommandSender, Error, EventAnswer, InteractAction,
+    MessageContent, PlayerCommand, PlayerMove, PluginCommand, PluginCommandResult, PluginMessage,
+    ServerHooks,
 };
 
 /// Upper bound on deferred block events, so a stalled tick loop cannot grow without limit.
@@ -76,12 +76,6 @@ impl HostHooks {
         }
     }
 
-    fn fire(&self, name: &'static str, payload: Value) {
-        if let Err(error) = self.host.fire_event(name, &payload) {
-            tracing::warn!(%error, event = name, "plugin event failed");
-        }
-    }
-
     fn defer(&self, name: &'static str, payload: Value) {
         let mut queue = self
             .deferred
@@ -98,433 +92,90 @@ impl HostHooks {
     }
 }
 
+/// What a player does reaches the plugins through [`ServerHooks::ask`]; the hooks of those events
+/// are for plugins that are not Bukkit's.
 impl ServerHooks for HostHooks {
-    fn player_joined(&self, id: uuid::Uuid, name: &str) -> Result<(), Error> {
+    fn listens(&self, event: &str) -> bool {
+        self.host.has_event_listener(event)
+    }
+
+    fn ask(&self, event: &'static str, data: Value) -> Result<EventAnswer, Error> {
+        let outcome = self
+            .host
+            .fire_event(event, &data)
+            .map_err(|error| Error::InvalidEvent(error.to_string()))?;
+        Ok(EventAnswer {
+            cancelled: outcome.cancelled,
+            changes: outcome.changes,
+        })
+    }
+
+    fn tell(&self, event: &'static str, data: Value) {
+        self.defer(event, data);
+    }
+
+    fn player_joined(&self, id: uuid::Uuid, _name: &str) -> Result<(), Error> {
         self.online_players
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id);
-        self.fire(
-            "player_join",
-            json!({"player_uuid": id.to_string(), "player_name": name}),
-        );
         Ok(())
     }
 
-    fn player_left(&self, id: uuid::Uuid, name: &str) -> Result<(), Error> {
+    fn player_left(&self, id: uuid::Uuid, _name: &str) -> Result<(), Error> {
         self.online_players
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&id);
-        self.fire(
-            "player_quit",
-            json!({"player_uuid": id.to_string(), "player_name": name}),
-        );
         Ok(())
     }
 
-    fn chat(&self, id: uuid::Uuid, name: &str, message: &str) -> Result<Option<String>, Error> {
-        if !self.host.has_event_listener("player_chat") {
-            return Ok(Some(message.to_owned()));
-        }
-        match self.host.fire_event(
-            "player_chat",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "message": message,
-            }),
-        ) {
-            Ok(outcome) if outcome.cancelled => Ok(None),
-            Ok(_) => Ok(Some(message.to_owned())),
-            Err(error) => {
-                tracing::warn!(%error, "plugin chat event failed; passing message through");
-                Ok(Some(message.to_owned()))
-            }
-        }
+    fn chat(&self, _id: uuid::Uuid, _name: &str, message: &str) -> Result<Option<String>, Error> {
+        Ok(Some(message.to_owned()))
     }
 
     fn player_moved(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        movement: &PlayerMove,
+        _id: uuid::Uuid,
+        _name: &str,
+        _movement: &PlayerMove,
     ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("player_move") {
-            return Ok(true);
-        }
-        // Only cross the JVM boundary when a player crosses a block boundary so stationary/look
-        // packets incur zero JNI overhead.
-        let from_block = (
-            movement.from[0].floor() as i32,
-            movement.from[1].floor() as i32,
-            movement.from[2].floor() as i32,
-        );
-        let to_block = (
-            movement.to[0].floor() as i32,
-            movement.to[1].floor() as i32,
-            movement.to[2].floor() as i32,
-        );
-        if from_block != to_block {
-            self.defer(
-                "player_move",
-                json!({
-                    "player_uuid": id.to_string(),
-                    "player_name": name,
-                    "from_x": movement.from[0],
-                    "from_y": movement.from[1],
-                    "from_z": movement.from[2],
-                    "to_x": movement.to[0],
-                    "to_y": movement.to[1],
-                    "to_z": movement.to[2],
-                    "yaw": movement.to_yaw,
-                    "pitch": movement.to_pitch,
-                }),
-            );
-        }
         Ok(true)
     }
 
     fn block_placed(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        block: BlockPosition,
-        face: u8,
-        placed: &str,
-        replaced: &str,
+        _id: uuid::Uuid,
+        _name: &str,
+        _block: BlockPosition,
+        _face: u8,
+        _placed: &str,
+        _replaced: &str,
     ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("block_place") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "block_place",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "x": block.x,
-                "y": block.y,
-                "z": block.z,
-                "face": face,
-                "placed": placed,
-                "replaced": replaced,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(error) => {
-                tracing::warn!(%error, "plugin block_place event failed; allowing placement");
-                Ok(true)
-            }
-        }
+        Ok(true)
     }
 
     fn block_broken(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        event: BlockBreak<'_>,
+        _id: uuid::Uuid,
+        _name: &str,
+        _event: BlockBreak<'_>,
     ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("block_break") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "block_break",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "world": event.world,
-                "x": event.block.x,
-                "y": event.block.y,
-                "z": event.block.z,
-                "material": event.material,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(error) => {
-                tracing::warn!(%error, "plugin block_break event failed; allowing break");
-                Ok(true)
-            }
-        }
+        Ok(true)
     }
 
     fn player_interacted(
         &self,
-        id: uuid::Uuid,
-        name: &str,
-        action: InteractAction,
-        event: BlockInteract<'_>,
+        _id: uuid::Uuid,
+        _name: &str,
+        _action: InteractAction,
+        _event: BlockInteract<'_>,
     ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("player_interact") {
-            return Ok(true);
-        }
-        let action = match action {
-            InteractAction::LeftClickBlock => "left_click_block",
-            InteractAction::RightClickBlock => "right_click_block",
-        };
-        match self.host.fire_event(
-            "player_interact",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "world": event.world,
-                "x": event.block.x,
-                "y": event.block.y,
-                "z": event.block.z,
-                "face": event.face,
-                "material": event.material,
-                "action": action,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(error) => {
-                tracing::warn!(%error, "plugin player_interact event failed; allowing interaction");
-                Ok(true)
-            }
-        }
+        Ok(true)
     }
 
-    fn player_command(&self, id: uuid::Uuid, name: &str, message: &str) -> Result<bool, Error> {
-        if !self.host.has_event_listener("player_command") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "player_command",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "message": message,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(error) => {
-                tracing::warn!(%error, "plugin command preprocess event failed; allowing command");
-                Ok(true)
-            }
-        }
-    }
-
-    fn entity_damaged(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        cause: &str,
-        amount: f64,
-    ) -> Result<f64, Error> {
-        if amount <= 0.0 || !self.host.has_event_listener("entity_damage") {
-            return Ok(amount);
-        }
-        match self.host.fire_event(
-            "entity_damage",
-            &json!({
-                "entity_uuid": id.to_string(),
-                "entity_name": name,
-                "cause": cause,
-                "amount": amount,
-            }),
-        ) {
-            Ok(outcome) if outcome.cancelled => Ok(0.0),
-            Ok(_) => Ok(amount),
-            Err(error) => {
-                tracing::warn!(%error, "plugin entity_damage event failed; preserving damage");
-                Ok(amount)
-            }
-        }
-    }
-
-    fn player_respawned(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        spawn: [f64; 3],
-        yaw: f32,
-        pitch: f32,
-    ) -> Result<[f64; 3], Error> {
-        if !self.host.has_event_listener("player_respawn") {
-            return Ok(spawn);
-        }
-        match self.host.fire_event(
-            "player_respawn",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "x": spawn[0],
-                "y": spawn[1],
-                "z": spawn[2],
-                "yaw": yaw,
-                "pitch": pitch,
-            }),
-        ) {
-            Ok(outcome) => Ok(outcome.respawn_pos.unwrap_or(spawn)),
-            Err(error) => {
-                tracing::warn!(%error, "plugin player_respawn event failed; using default spawn");
-                Ok(spawn)
-            }
-        }
-    }
-
-    fn player_died(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        cause: &str,
-        death: &PlayerDeath,
-    ) -> Result<PlayerDeathOutcome, Error> {
-        let mut out = PlayerDeathOutcome {
-            drops: death.drops.clone(),
-            dropped_exp: death.dropped_exp,
-            keep_inventory: death.keep_inventory,
-        };
-        if !self.host.has_event_listener("player_death") {
-            return Ok(out);
-        }
-        if let Ok(outcome) = self.host.fire_event(
-            "player_death",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "cause": cause,
-                "dropped_exp": death.dropped_exp,
-                "keep_inventory": death.keep_inventory,
-            }),
-        ) {
-            if let Some(keep) = outcome.keep_inventory {
-                out.keep_inventory = keep;
-                if keep {
-                    out.drops.clear();
-                }
-            }
-            if let Some(exp) = outcome.dropped_exp {
-                out.dropped_exp = exp.max(0);
-            }
-        }
-        Ok(out)
-    }
-
-    fn inventory_dragged(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        _old_cursor: &crate::game::plugin_types::ItemSnapshot,
-        _new_cursor: &crate::game::plugin_types::ItemSnapshot,
-        items: &[(i32, crate::game::plugin_types::ItemSnapshot)],
-    ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("inventory_drag") {
-            return Ok(true);
-        }
-        let slots: Vec<i32> = items.iter().map(|(slot, _)| *slot).collect();
-        match self.host.fire_event(
-            "inventory_drag",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "slots": slots,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(error) => {
-                tracing::warn!(%error, "plugin inventory_drag event failed; allowing drag");
-                Ok(true)
-            }
-        }
-    }
-
-    fn mob_spawn_allowed(&self, world: &str, x: i32, y: i32, z: i32) -> Result<bool, Error> {
-        if !self.host.has_event_listener("mob_spawn") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "mob_spawn",
-            &json!({ "world": world, "x": x, "y": y, "z": z }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(_) => Ok(true),
-        }
-    }
-
-    fn fire_spread_allowed(&self, world: &str, x: i32, y: i32, z: i32) -> Result<bool, Error> {
-        if !self.host.has_event_listener("fire_spread") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "fire_spread",
-            &json!({ "world": world, "x": x, "y": y, "z": z }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(_) => Ok(true),
-        }
-    }
-
-    fn entity_changed_block(
-        &self,
-        id: uuid::Uuid,
-        entity_kind: &str,
-        world: uuid::Uuid,
-        block: BlockPosition,
-        from_material: &str,
-        to_material: &str,
-    ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("entity_change_block") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "entity_change_block",
-            &json!({
-                "entity_uuid": id.to_string(),
-                "world": world.to_string(),
-                "entity_kind": entity_kind,
-                "x": block.x,
-                "y": block.y,
-                "z": block.z,
-                "from_material": from_material,
-                "to_material": to_material,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(_) => Ok(true),
-        }
-    }
-
-    fn inventory_clicked(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        slot: i32,
-        click: &str,
-        action: &str,
-    ) -> Result<bool, Error> {
-        if !self.host.has_event_listener("inventory_click") {
-            return Ok(true);
-        }
-        match self.host.fire_event(
-            "inventory_click",
-            &json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "slot": slot,
-                "click": click,
-                "action": action,
-            }),
-        ) {
-            Ok(outcome) => Ok(!outcome.cancelled),
-            Err(error) => {
-                tracing::warn!(%error, "plugin inventory_click event failed; allowing click");
-                Ok(true)
-            }
-        }
-    }
-
-    fn inventory_closed(&self, id: uuid::Uuid, name: &str) -> Result<(), Error> {
-        if !self.host.has_event_listener("inventory_close") {
-            return Ok(());
-        }
-        self.defer(
-            "inventory_close",
-            json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-            }),
-        );
-        Ok(())
+    fn player_command(&self, _id: uuid::Uuid, _name: &str, _message: &str) -> Result<bool, Error> {
+        Ok(true)
     }
 
     fn chunk_loaded(&self, world: uuid::Uuid, x: i32, z: i32, new: bool) -> Result<(), Error> {
@@ -557,36 +208,6 @@ impl ServerHooks for HostHooks {
         Ok(())
     }
 
-    fn blocks_exploded(
-        &self,
-        world: uuid::Uuid,
-        center: BlockPosition,
-        blocks: &[BlockPosition],
-        yield_rate: f32,
-    ) -> Result<Option<Vec<BlockPosition>>, Error> {
-        if !self.host.has_event_listener("blocks_exploded") {
-            return Ok(None);
-        }
-        match self.host.fire_event(
-            "blocks_exploded",
-            &json!({
-                "world": world.to_string(),
-                "x": center.x,
-                "y": center.y,
-                "z": center.z,
-                "count": blocks.len(),
-                "yield": yield_rate,
-            }),
-        ) {
-            Ok(outcome) if outcome.cancelled => Ok(Some(Vec::new())),
-            Ok(_) => Ok(None),
-            Err(error) => {
-                tracing::warn!(%error, "plugin blocks_exploded event failed");
-                Ok(None)
-            }
-        }
-    }
-
     fn weather_changing(&self, world: uuid::Uuid, to_weather_state: bool) -> Result<bool, Error> {
         if !self.host.has_event_listener("weather_changing") {
             return Ok(true);
@@ -604,43 +225,6 @@ impl ServerHooks for HostHooks {
                 Ok(true)
             }
         }
-    }
-
-    fn player_level_changed(
-        &self,
-        id: uuid::Uuid,
-        name: &str,
-        old_level: i32,
-        new_level: i32,
-    ) -> Result<i32, Error> {
-        if !self.host.has_event_listener("player_level_changed") {
-            return Ok(new_level);
-        }
-        self.defer(
-            "player_level_changed",
-            json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "old_level": old_level,
-                "new_level": new_level,
-            }),
-        );
-        Ok(new_level)
-    }
-
-    fn player_exp_changed(&self, id: uuid::Uuid, name: &str, amount: i32) -> Result<i32, Error> {
-        if !self.host.has_event_listener("player_exp_changed") {
-            return Ok(amount);
-        }
-        self.defer(
-            "player_exp_changed",
-            json!({
-                "player_uuid": id.to_string(),
-                "player_name": name,
-                "amount": amount,
-            }),
-        );
-        Ok(amount)
     }
 
     fn entity_died(

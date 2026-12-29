@@ -90,8 +90,24 @@ pub fn resolve_vanilla_generated_dir(
     rel
 }
 
-/// Locates `vanilla/26.3/generated` for both portable release binaries and workspace builds.
+static STAGED: OnceLock<PathBuf> = OnceLock::new();
+
+/// Makes [`vanilla_generated_dir`] answer `path`: a copy of the generated data with what data
+/// packs change in it. Only the first call counts, and it must come before anything is read.
+pub fn stage_generated_dir(path: PathBuf) -> bool {
+    STAGED.set(path).is_ok()
+}
+
+/// The generated data the server reads: the game's own, or the copy with data packs on top.
 pub fn vanilla_generated_dir(manifest_dir: Option<&Path>) -> PathBuf {
+    match STAGED.get() {
+        Some(staged) => staged.clone(),
+        None => original_generated_dir(manifest_dir),
+    }
+}
+
+/// Locates `vanilla/26.3/generated` for both portable release binaries and workspace builds.
+pub fn original_generated_dir(manifest_dir: Option<&Path>) -> PathBuf {
     let env_override = std::env::var_os("FERRITE_VANILLA_ROOT").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
     let exe_path = std::env::current_exe().ok();

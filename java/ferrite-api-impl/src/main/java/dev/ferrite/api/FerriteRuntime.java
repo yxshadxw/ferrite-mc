@@ -4,6 +4,8 @@ import dev.ferrite.api.command.FerriteCommandDispatcher;
 import dev.ferrite.api.command.FerriteConsoleSender;
 import dev.ferrite.api.command.FerriteHelpMap;
 import dev.ferrite.api.entity.FerritePlayer;
+import dev.ferrite.api.inventory.Flushed;
+import dev.ferrite.api.inventory.Mirror;
 import dev.ferrite.api.entity.PlayerState;
 import dev.ferrite.api.internal.FerriteContext;
 import dev.ferrite.api.internal.FerriteMainThread;
@@ -64,6 +66,11 @@ public final class FerriteRuntime {
     private final String minecraftVersion;
     private volatile int maxPlayers;
     private volatile int currentTick;
+    private volatile int moment;
+    /** By identity: two objects for the same slots may both have changes. */
+    private final Map<Flushed, Boolean> touched =
+            java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
+    private final List<Mirror> mirrors = new ArrayList<>();
     private final int port;
 
     private final FerriteMainThread mainThread;
@@ -83,8 +90,12 @@ public final class FerriteRuntime {
     private final FerriteScoreboardManager scoreboardManager;
     private final org.bukkit.plugin.ServicesManager servicesManager;
 
-    private final Map<String, FerriteWorld> worlds = new LinkedHashMap<>();
+    /** In the order plugins see them; replaced as a whole when a world comes. */
+    private volatile Map<String, FerriteWorld> worlds = Map.of();
+    private final dev.ferrite.api.entity.EntityNotes entityMetadata = new dev.ferrite.api.entity.EntityNotes();
     private final Map<UUID, FerritePlayer> players = new LinkedHashMap<>();
+    /** Players plugins have met before they came in. */
+    private final Map<UUID, FerritePlayer> arriving = new java.util.concurrent.ConcurrentHashMap<>();
 
     private boolean closed;
 
@@ -106,7 +117,7 @@ public final class FerriteRuntime {
         this.asyncScheduler = new FerriteAsyncScheduler(this.scheduler);
         this.scoreboardManager = new FerriteScoreboardManager();
         this.servicesManager = new org.bukkit.plugin.SimpleServicesManager();
-        this.server = new FerriteServer(this);
+        this.server = new org.bukkit.craftbukkit.CraftServer(this);
         this.commandDispatcher = new FerriteCommandDispatcher(this);
         this.helpMap = new FerriteHelpMap(this);
         this.messenger = new FerriteMessenger();
@@ -123,9 +134,20 @@ public final class FerriteRuntime {
             specs.add(WorldSpec.of("world", World.Environment.NORMAL));
         }
         for (WorldSpec spec : specs) {
-            FerriteWorld world = new FerriteWorld(this, spec);
-            this.worlds.put(world.getName().toLowerCase(Locale.ROOT), world);
+            addWorld(spec);
         }
+    }
+
+    /** What plugins note about entities other than players. */
+    public dev.ferrite.api.entity.EntityNotes entityMetadata() {
+        return entityMetadata;
+    }
+
+    /** Makes a world known to plugins. */
+    public void addWorld(WorldSpec spec) {
+        Map<String, FerriteWorld> added = new LinkedHashMap<>(this.worlds);
+        added.put(spec.name().toLowerCase(Locale.ROOT), new FerriteWorld(this, spec));
+        this.worlds = added;
     }
 
     public static Builder builder() {
@@ -263,7 +285,43 @@ public final class FerriteRuntime {
         requirePrimaryThread("FerriteRuntime#tick");
         ensureOpen();
         currentTick++;
+        nextMoment();
+        mainThread.runWaiting();
         scheduler.tick();
+        mirrors.removeIf(mirror -> !mirror.tick());
+        flush();
+    }
+
+    /** Counts the ticks and events: what was read of the players in another moment is old. */
+    public int moment() {
+        return moment;
+    }
+
+    public void nextMoment() {
+        moment++;
+    }
+
+    /** A plugin has stacks of this inventory in its hands and may change them. */
+    public void touched(Flushed inventory) {
+        touched.put(inventory, true);
+    }
+
+    /** The windows over slots that are kept elsewhere. */
+    public List<Mirror> mirrors() {
+        return mirrors;
+    }
+
+    /** Sends the server what plugins changed on the stacks they were given. */
+    public void flush() {
+        if (touched.isEmpty()) {
+            return;
+        }
+        List<Flushed> changed;
+        synchronized (touched) {
+            changed = List.copyOf(touched.keySet());
+            touched.clear();
+        }
+        changed.forEach(Flushed::flush);
     }
 
     public int currentTick() {
@@ -285,7 +343,15 @@ public final class FerriteRuntime {
         if (name == null) {
             return null;
         }
-        return worlds.get(name.toLowerCase(Locale.ROOT));
+        FerriteWorld named = worlds.get(name.toLowerCase(Locale.ROOT));
+        if (named == null && (name.indexOf(':') >= 0 || name.length() == 36)) {
+            for (FerriteWorld world : worlds.values()) {
+                if (world.getKey().asString().equals(name) || world.getUID().toString().equals(name)) {
+                    return world;
+                }
+            }
+        }
+        return named;
     }
 
     public FerriteWorld world(UUID uniqueId) {
@@ -349,6 +415,12 @@ public final class FerriteRuntime {
      * The host calls this when a connection finishes login; tests call it directly.
      */
     public FerritePlayer playerJoined(FerritePlayer player) {
+        joins(player, Component.text(player.getName() + " joined the game"));
+        return player;
+    }
+
+    /** Adds a player and returns what everyone is to read about it, {@code null} for nothing. */
+    public Component joins(FerritePlayer player, Component message) {
         requirePrimaryThread("FerriteRuntime#playerJoined");
         ensureOpen();
         Objects.requireNonNull(player, "player");
@@ -358,27 +430,65 @@ public final class FerriteRuntime {
         if (players.putIfAbsent(player.getUniqueId(), player) != null) {
             throw new IllegalStateException("Player " + player.getName() + " is already online");
         }
+        arriving.remove(player.getUniqueId());
         player.state().setOnline(true);
         player.state().touchLastPlayed();
-        pluginManager.callEvent(new PlayerJoinEvent(
-                player, Component.text(player.getName() + " joined the game")));
-        return player;
+        PlayerJoinEvent event = new PlayerJoinEvent(player, message);
+        pluginManager.callEvent(event);
+        return event.joinMessage();
+    }
+
+    /** The player of this id, who is made now unless a plugin has already met them on the way in. */
+    public FerritePlayer arriving(UUID uniqueId, String name) {
+        FerritePlayer online = players.get(uniqueId);
+        if (online != null) {
+            return online;
+        }
+        return arriving.computeIfAbsent(uniqueId, id -> {
+            FerriteWorld world = world("world");
+            org.bukkit.Location spawn = world.getSpawnLocation();
+            return createPlayer(
+                    name, id, false, GameMode.SURVIVAL, world, spawn.getX(), spawn.getY(), spawn.getZ());
+        });
+    }
+
+    /** Forgets a player who was not let in. */
+    public void forgetArrival(UUID uniqueId) {
+        FerritePlayer player = arriving.remove(uniqueId);
+        if (player != null) {
+            player.forgetPermissions();
+        }
     }
 
     /** Fire {@code PlayerQuitEvent} while the player is still online, then remove them. */
     public FerritePlayer playerQuit(UUID uniqueId) {
+        FerritePlayer player = players.get(uniqueId);
+        if (player != null) {
+            quits(uniqueId, Component.text(player.getName() + " left the game"));
+        }
+        return player;
+    }
+
+    /** Removes a player and returns what everyone is to read about it, {@code null} for nothing. */
+    public Component quits(UUID uniqueId, Component message) {
         requirePrimaryThread("FerriteRuntime#playerQuit");
         FerritePlayer player = players.get(uniqueId);
         if (player == null) {
-            return null;
+            return message;
         }
-        pluginManager.callEvent(new PlayerQuitEvent(
-                player, Component.text(player.getName() + " left the game")));
         player.closeInventory(org.bukkit.event.inventory.InventoryCloseEvent.Reason.DISCONNECT);
+        PlayerQuitEvent event = new PlayerQuitEvent(
+                player,
+                player.state().leaveMessage(message),
+                player.state().kicked()
+                        ? PlayerQuitEvent.QuitReason.KICKED
+                        : PlayerQuitEvent.QuitReason.DISCONNECTED);
+        pluginManager.callEvent(event);
         players.remove(uniqueId);
+        player.forgetPermissions();
         player.state().setOnline(false);
         player.state().touchLastPlayed();
-        return player;
+        return event.quitMessage();
     }
 
     /**
@@ -402,6 +512,21 @@ public final class FerriteRuntime {
         Objects.requireNonNull(jarFile, "jarFile");
         Objects.requireNonNull(dataFolder, "dataFolder");
         Objects.requireNonNull(classLoader, "classLoader");
+        if (plugin.getDescription() == null) {
+            initializePlugin(plugin, description, jarFile, dataFolder, classLoader);
+        }
+        pluginManager.registerPlugin(plugin);
+        FerriteContext.withPlugin(plugin.getName(), plugin::onLoad);
+        return plugin;
+    }
+
+    /** Gives a plugin its server, description and files. */
+    public void initializePlugin(
+            JavaPlugin plugin,
+            PluginDescriptionFile description,
+            File jarFile,
+            File dataFolder,
+            ClassLoader classLoader) {
         try {
             Files.createDirectories(dataFolder.toPath());
         } catch (IOException exception) {
@@ -410,9 +535,6 @@ public final class FerriteRuntime {
         }
         // Paper's init signature takes the data folder before the jar file.
         plugin.init(pluginLoader, server, description, dataFolder, jarFile, classLoader);
-        pluginManager.registerPlugin(plugin);
-        FerriteContext.withPlugin(plugin.getName(), plugin::onLoad);
-        return plugin;
     }
 
     public void enablePlugin(JavaPlugin plugin) {

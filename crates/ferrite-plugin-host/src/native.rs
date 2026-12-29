@@ -18,8 +18,8 @@ use crate::protocol::{self, CancelRequest, RpcError, ScheduleRequest};
 use crate::scheduler::{CancelOutcome, Scheduler, TaskId};
 use crate::state::{
     BlockGetRequest, BlockSetRequest, EntityDropChanceSetRequest, EntityEquipmentSetRequest,
-    HostStateProvider, MAX_PLUGIN_CHANNEL_LEN, MAX_PLUGIN_MESSAGE_BYTES, OpenInventoryItem,
-    PlayerInventorySetRequest, UuidRequest,
+    HostStateProvider, MAX_PLUGIN_CHANNEL_LEN, MAX_PLUGIN_MESSAGE_BYTES, PlayerInventorySetRequest,
+    UuidRequest,
 };
 
 /// The native state installed for the current host.
@@ -44,7 +44,7 @@ pub(crate) struct NativeState {
     plugin_channels: RwLock<PluginChannels>,
     provider: RwLock<Option<Arc<dyn HostStateProvider>>>,
     /// Bitmask of events with at least one registered Java listener (`u64::MAX` until synced).
-    event_mask: AtomicU64,
+    event_mask: [AtomicU64; protocol::EVENTS.len().div_ceil(64)],
     stopped: AtomicBool,
 }
 
@@ -67,7 +67,7 @@ impl NativeState {
             known_plugins: Mutex::new(known_plugins),
             plugin_channels: RwLock::new(PluginChannels::default()),
             provider: RwLock::new(None),
-            event_mask: AtomicU64::new(u64::MAX),
+            event_mask: std::array::from_fn(|_| AtomicU64::new(u64::MAX)),
             stopped: AtomicBool::new(false),
         }
     }
@@ -75,10 +75,10 @@ impl NativeState {
     /// Lock-free check whether any Java plugin currently listens to `name`.
     #[inline]
     pub(crate) fn has_event_listener(&self, name: &str) -> bool {
-        let Some(bit) = protocol::event_bit(name) else {
+        let Some((word, bit)) = protocol::event_bit(name) else {
             return false;
         };
-        (self.event_mask.load(Ordering::Relaxed) & bit) != 0
+        (self.event_mask[word].load(Ordering::Relaxed) & bit) != 0
     }
 
     pub(crate) fn set_provider(&self, provider: Arc<dyn HostStateProvider>) {
@@ -800,26 +800,6 @@ impl NativeState {
                     .map_err(RpcError::from)?;
                 Ok(json!({"sent": true}))
             }
-            "player.open_inventory" => {
-                let request: PlayerOpenInventoryRequest = parse_v2(request)?;
-                self.provider()?
-                    .open_player_inventory(
-                        &request.player_uuid,
-                        &request.title,
-                        request.rows,
-                        request.shulker,
-                        request.items,
-                    )
-                    .map_err(RpcError::from)?;
-                Ok(json!({"sent": true}))
-            }
-            "player.close_inventory" => {
-                let request: PlayerUuidOnlyRequest = parse_v2(request)?;
-                self.provider()?
-                    .close_player_inventory(&request.player_uuid)
-                    .map_err(RpcError::from)?;
-                Ok(json!({"sent": true}))
-            }
             "player.damage" => {
                 let request: PlayerDamageRequest = parse_v2(request)?;
                 self.provider()?
@@ -903,7 +883,13 @@ impl NativeState {
             }
             "host.event_mask_sync" => {
                 let request: HostEventMaskSyncRequest = parse_v2(request)?;
-                self.event_mask.store(request.mask, Ordering::Relaxed);
+                for (slot, bits) in self.event_mask.iter().zip(
+                    std::iter::once(request.mask)
+                        .chain(request.extra)
+                        .chain(std::iter::repeat(0)),
+                ) {
+                    slot.store(bits, Ordering::Relaxed);
+                }
                 Ok(json!({"mask": request.mask}))
             }
             "world.time_set" => {
@@ -932,6 +918,13 @@ impl NativeState {
                     .map_err(RpcError::from)?;
                 Ok(json!({"sent": true}))
             }
+            "server.console_command" => {
+                let request: ServerConsoleCommandRequest = parse_v2(request)?;
+                self.provider()?
+                    .run_console_command(&request.command)
+                    .map_err(RpcError::from)?;
+                Ok(json!({"sent": true}))
+            }
             "player.perform_command" => {
                 let request: PlayerPerformCommandRequest = parse_v2(request)?;
                 self.provider()?
@@ -939,10 +932,26 @@ impl NativeState {
                     .map_err(RpcError::from)?;
                 Ok(json!({"sent": true}))
             }
-            _ => Err(RpcError::new(
-                "unknown_op",
-                format!("unknown host op '{op}'"),
-            )),
+            "registry.blocks" => Ok(crate::block_registry::blocks_json()),
+            "registry.block_state" => {
+                let state = request.get("state").and_then(Value::as_u64);
+                state
+                    .and_then(|state| u32::try_from(state).ok())
+                    .and_then(crate::block_registry::state_json)
+                    .ok_or_else(|| RpcError::invalid("no such block state"))
+            }
+            _ => {
+                let provider = self.provider().ok();
+                let answer = provider.map(|provider| provider.call(op, request));
+                match answer {
+                    Some(Ok(value)) => Ok(value),
+                    Some(Err(error)) if error.code != "unsupported" => Err(error.into()),
+                    _ => Err(RpcError::new(
+                        "unknown_op",
+                        format!("unknown host op '{op}'"),
+                    )),
+                }
+            }
         }
     }
 }
@@ -1291,19 +1300,6 @@ fn default_true() -> bool {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlayerOpenInventoryRequest {
-    player_uuid: String,
-    #[serde(default)]
-    title: String,
-    rows: u8,
-    #[serde(default)]
-    shulker: bool,
-    #[serde(default)]
-    items: Vec<Option<OpenInventoryItem>>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PlayerUuidOnlyRequest {
     player_uuid: String,
 }
@@ -1391,6 +1387,8 @@ fn default_drop_amount() -> u8 {
 #[serde(deny_unknown_fields)]
 struct HostEventMaskSyncRequest {
     mask: u64,
+    #[serde(default)]
+    extra: Vec<u64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1418,6 +1416,12 @@ fn default_weather_duration() -> i32 {
 #[serde(deny_unknown_fields)]
 struct ServerBroadcastRequest {
     message: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerConsoleCommandRequest {
+    command: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1471,7 +1475,7 @@ pub(crate) fn call(op: &str, request: &Value) -> Result<Value, RpcError> {
 }
 
 /// Native method table for `dev.ferrite.host.HostBridge`.
-pub(crate) fn native_methods() -> [NativeMethod; 4] {
+pub(crate) fn native_methods() -> [NativeMethod; 5] {
     [
         NativeMethod::new(
             "call",
@@ -1485,13 +1489,18 @@ pub(crate) fn native_methods() -> [NativeMethod; 4] {
         ),
         NativeMethod::new(
             "blockGetFast",
-            "(Ljava/lang/String;III)I",
+            "(Ljava/lang/String;IIIZ)I",
             hostbridge_block_get_fast as *const () as *mut c_void,
         ),
         NativeMethod::new(
             "blockSetFast",
-            "(Ljava/lang/String;IIII)J",
+            "(Ljava/lang/String;IIIIZ)J",
             hostbridge_block_set_fast as *const () as *mut c_void,
+        ),
+        NativeMethod::new(
+            "chunkStatesFast",
+            "(Ljava/lang/String;IIZ)[I",
+            hostbridge_chunk_states_fast as *const () as *mut c_void,
         ),
     ]
 }
@@ -1504,6 +1513,7 @@ extern "system" fn hostbridge_block_get_fast(
     x: jni::sys::jint,
     y: jni::sys::jint,
     z: jni::sys::jint,
+    load: jni::sys::jboolean,
 ) -> jni::sys::jint {
     std::panic::catch_unwind(|| {
         // SAFETY: the JVM passes a valid environment for the duration of the native call.
@@ -1522,9 +1532,8 @@ extern "system" fn hostbridge_block_get_fast(
         let Ok(provider) = state.provider() else {
             return -1;
         };
-        let req = BlockGetRequest { world, x, y, z };
-        match provider.block_get(&req) {
-            Ok(snap) => snap.state_id as jni::sys::jint,
+        match provider.block_state(&world, [x, y, z], load != 0) {
+            Ok(state) => state as jni::sys::jint,
             Err(_) => -1,
         }
     })
@@ -1540,6 +1549,7 @@ extern "system" fn hostbridge_block_set_fast(
     y: jni::sys::jint,
     z: jni::sys::jint,
     state_id: jni::sys::jint,
+    updates: jni::sys::jboolean,
 ) -> jni::sys::jlong {
     std::panic::catch_unwind(|| {
         if state_id < 0 {
@@ -1568,6 +1578,7 @@ extern "system" fn hostbridge_block_set_fast(
             z,
             state_id: state_id as u32,
             expected_state_id: None,
+            no_updates: updates == 0,
         };
         match provider.block_set_async(&req) {
             Ok(accepted) => accepted.request_id as jni::sys::jlong,
@@ -1575,6 +1586,34 @@ extern "system" fn hostbridge_block_set_fast(
         }
     })
     .unwrap_or(-1)
+}
+
+/// The states of a whole chunk, from the bottom up, then by z and x; `null` when it is not loaded.
+extern "system" fn hostbridge_chunk_states_fast(
+    env: *mut jni::sys::JNIEnv,
+    _class: jni::sys::jclass,
+    world: jni::sys::jstring,
+    x: jni::sys::jint,
+    z: jni::sys::jint,
+    load: jni::sys::jboolean,
+) -> jni::sys::jintArray {
+    std::panic::catch_unwind(|| {
+        // SAFETY: the JVM passes a valid environment for the duration of the native call.
+        let mut env = unsafe { JNIEnv::from_raw(env) }.ok()?;
+        let world = read_jstring(&mut env, world).ok()?;
+        let state = current().filter(|state| !state.stopped.load(Ordering::SeqCst))?;
+        let states = state
+            .provider()
+            .ok()?
+            .chunk_states(&world, [x, z], load != 0);
+        let states: Vec<i32> = states.ok()?.into_iter().map(|state| state as i32).collect();
+        let array = env.new_int_array(i32::try_from(states.len()).ok()?).ok()?;
+        env.set_int_array_region(&array, 0, &states).ok()?;
+        Some(array.into_raw())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, value: jni::sys::jstring) -> jni::errors::Result<String> {

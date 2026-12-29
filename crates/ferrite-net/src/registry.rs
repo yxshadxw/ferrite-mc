@@ -46,10 +46,92 @@ const SYNCHRONIZED: &[&str] = &[
     "wolf_sound_variant",
     "zombie_nautilus_variant",
 ];
+
+/// The registries clients are sent, by the folder below `data/<namespace>`.
+pub fn synchronized() -> &'static [&'static str] {
+    SYNCHRONIZED
+}
+
+/// The entries of one registry in the order they are numbered, with the data of those that
+/// clients do not have from the game itself.
+pub type PackRegistry = Vec<(String, Option<ferrite_nbt::Tag>)>;
+
+static PACKS: OnceLock<BTreeMap<String, PackRegistry>> = OnceLock::new();
+
+/// Sets what data packs make of the synchronized registries they change. Only the first call
+/// counts, and it must come before the first login.
+pub fn install_pack_registries(registries: BTreeMap<String, PackRegistry>) -> bool {
+    PACKS.set(registries).is_ok()
+}
+
+/// The tags data packs left, with a number that is new each time. 0 stands for the game's own.
+static TAGS: parking_lot::RwLock<(u64, Option<Arc<UpdateTags>>)> =
+    parking_lot::RwLock::new((0, None));
+
+/// The number of the tags clients are to have.
+pub fn tags_version() -> u64 {
+    TAGS.read().0
+}
+
+/// The tags clients are to have and their number.
+pub fn current_tags() -> Result<(u64, Arc<UpdateTags>)> {
+    let (version, tags) = TAGS.read().clone();
+    Ok(match tags {
+        Some(tags) => (version, tags),
+        None => (version, Arc::clone(&cached_vanilla()?.tags)),
+    })
+}
+
+/// Replaces the tags clients are sent: the members of every tag by registry, or `None` for the
+/// game's own. Those who are playing must be told by the game loop.
+pub fn set_tags(tags: Option<&BTreeMap<String, BTreeMap<String, Vec<String>>>>) {
+    let mut now = TAGS.write();
+    if tags.is_none() && now.1.is_none() {
+        return;
+    }
+    *now = (now.0 + 1, tags.map(|tags| Arc::new(numbered(tags))));
+}
+
+fn numbered(tags: &BTreeMap<String, BTreeMap<String, Vec<String>>>) -> UpdateTags {
+    use ferrite_data::registries as data;
+    let mut registries = Vec::new();
+    for (registry, tags) in tags {
+        let ids: BTreeMap<&str, i32> = if let Some(entries) = data::entries(registry) {
+            (entries.iter())
+                .filter_map(|name| Some((*name, data::id(registry, name)?)))
+                .collect()
+        } else if SYNCHRONIZED.contains(&registry.as_str()) {
+            (data::data_entries(registry).unwrap_or_default().iter())
+                .enumerate()
+                .map(|(id, name)| (*name, id as i32))
+                .collect()
+        } else {
+            continue;
+        };
+        let tags: Vec<Tag> = (tags.iter())
+            .map(|(name, members)| Tag {
+                name: name.clone(),
+                entries: (members.iter())
+                    .filter_map(|member| ids.get(member.as_str()).copied().map(VarInt))
+                    .collect(),
+            })
+            .collect();
+        if !tags.is_empty() {
+            registries.push(RegistryTags {
+                registry: format!("minecraft:{registry}"),
+                tags,
+            });
+        }
+    }
+    UpdateTags { registries }
+}
+
 #[derive(Clone)]
 pub struct VanillaData {
     pub registries: BTreeMap<String, Vec<String>>,
-    pub tags: UpdateTags,
+    /// Data of the entries that data packs bring, in the order of `registries`.
+    pub entry_data: BTreeMap<String, Vec<Option<ferrite_nbt::Tag>>>,
+    pub tags: Arc<UpdateTags>,
 }
 fn json_files(base: &Path) -> Result<Vec<(String, PathBuf)>> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
@@ -146,7 +228,7 @@ fn load_vanilla_uncached() -> Result<VanillaData> {
         serde_json::from_slice(&fs::read(root.join("reports/registries.json"))?)?;
     // The 32 registry directories hold ~7,500 files. Walk them in parallel; a sequential
     // walk is long enough to dominate the first login's configuration phase.
-    let registries = std::thread::scope(|scope| {
+    let mut registries = std::thread::scope(|scope| {
         let mut tasks = Vec::with_capacity(SYNCHRONIZED.len());
         for name in SYNCHRONIZED {
             let dir = data.join(name);
@@ -174,6 +256,13 @@ fn load_vanilla_uncached() -> Result<VanillaData> {
         }
         anyhow::Ok(registries)
     })?;
+    let mut entry_data = BTreeMap::new();
+    for (name, entries) in PACKS.get().into_iter().flatten() {
+        let name = format!("minecraft:{name}");
+        let (ids, data) = entries.iter().cloned().unzip();
+        registries.insert(name.clone(), ids);
+        entry_data.insert(name, data);
+    }
     let mut maps = BTreeMap::<String, BTreeMap<String, i32>>::new();
     for (name, value) in report.as_object().context("registry report root")? {
         if let Some(entries) = value["entries"].as_object() {
@@ -208,6 +297,10 @@ fn load_vanilla_uncached() -> Result<VanillaData> {
             let Some(path) = registry.strip_prefix("minecraft:") else {
                 continue;
             };
+            if PACKS.get().is_some() {
+                // The tags are for other entries; the server brings its own with `set_tags`.
+                continue;
+            }
             tasks.push((
                 registry.clone(),
                 scope.spawn(move || -> Result<Option<RegistryTags>> {
@@ -275,9 +368,10 @@ fn load_vanilla_uncached() -> Result<VanillaData> {
     })?;
     Ok(VanillaData {
         registries,
-        tags: UpdateTags {
+        entry_data,
+        tags: Arc::new(UpdateTags {
             registries: registry_tags,
-        },
+        }),
     })
 }
 #[cfg(test)]

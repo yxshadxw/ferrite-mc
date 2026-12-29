@@ -57,78 +57,29 @@ fn trades() -> Option<&'static Trades> {
 }
 
 fn load() -> Option<Trades> {
-    let data = ferrite_protocol::vanilla_generated_dir(Some(std::path::Path::new(env!(
-        "CARGO_MANIFEST_DIR"
-    ))))
-    .join("data/minecraft");
     let mut offers = HashMap::new();
-    for (name, json) in json_files(&data.join("villager_trade")) {
+    for (name, json) in super::pack_startup::files("villager_trade") {
         match offer(&json) {
             Some(offer) => {
-                offers.insert(format!("minecraft:{name}"), offer);
+                offers.insert(name, offer);
             }
             None => tracing::warn!("ignoring the villager trade {name}: it cannot be read"),
         }
     }
-    let sets: HashMap<_, _> = json_files(&data.join("trade_set"))
+    let sets: HashMap<_, _> = super::pack_startup::files("trade_set")
         .into_iter()
         .filter_map(|(name, json)| {
-            let tag = json.get("trades")?.as_str()?.strip_prefix('#')?;
+            let tag = json.get("trades")?.as_str()?;
             Some((
-                name,
+                name.trim_start_matches("minecraft:").to_owned(),
                 Set {
                     amount: json.get("amount")?.as_u64()? as usize,
-                    trades: tag_values(&data, tag),
+                    trades: super::pack_startup::members("villager_trade", tag),
                 },
             ))
         })
         .collect();
     (!offers.is_empty() && !sets.is_empty()).then_some(Trades { offers, sets })
-}
-
-/// Every JSON file below `root`, by its path without the extension.
-fn json_files(root: &std::path::Path) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    let mut folders = vec![root.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                folders.push(path);
-            } else if let Ok(relative) = path.strip_prefix(root)
-                && relative.extension().is_some_and(|end| end == "json")
-                && let Some(json) = read_json(&path)
-            {
-                let name = relative.with_extension("");
-                out.push((name.to_string_lossy().replace('\\', "/"), json));
-            }
-        }
-    }
-    out
-}
-
-fn read_json(path: &std::path::Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
-}
-
-/// The entries of a `villager_trade` tag, in the order of the file.
-fn tag_values(data: &std::path::Path, tag: &str) -> Vec<String> {
-    let tag = tag.trim_start_matches("minecraft:");
-    let path = data.join(format!("tags/villager_trade/{tag}.json"));
-    let mut out = Vec::new();
-    for value in read_json(&path)
-        .as_ref()
-        .and_then(|json| json.get("values")?.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        match value.strip_prefix('#') {
-            Some(inner) => out.extend(tag_values(data, inner)),
-            None => out.push(value.to_owned()),
-        }
-    }
-    out
 }
 
 fn offer(json: &Value) -> Option<Offer> {

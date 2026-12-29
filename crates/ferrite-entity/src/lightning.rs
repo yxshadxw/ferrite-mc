@@ -39,6 +39,7 @@ pub fn new_lightning(pos: Vec3) -> EntityRecord {
 /// `LightningBolt.thunderHit`: 5 `lightning_bolt` damage, recorded so loot tables can see the
 /// source (the turtle's bowl needs `#minecraft:is_lightning`).
 fn strike_hurt(store: &mut EntityStore, key: EntityKey) {
+    store.blame(crate::guard::Blame::of("LIGHTNING"));
     if mob::hurt(store, key, STRIKE_DAMAGE, None).is_some() {
         mob::record_damage(
             store,

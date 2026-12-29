@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64 = "0.22"
+ferrite-data = { path = "../ferrite-data" }
 ferrite-jvm = { path = "../ferrite-jvm" }
 ferrite-plugin-meta = { path = "../ferrite-plugin-meta" }
 serde.workspace = true

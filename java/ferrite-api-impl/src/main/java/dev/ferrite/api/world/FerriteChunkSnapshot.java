@@ -1,8 +1,8 @@
 package dev.ferrite.api.world;
 
+import dev.ferrite.api.block.FerriteBlockData;
 import java.util.Objects;
 import net.kyori.adventure.key.Key;
-import org.bukkit.Bukkit;
 import org.bukkit.ChunkSnapshot;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -29,7 +29,8 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
     private final int z;
     private final int minY;
     private final int maxY;
-    private final Material[] blocks;
+    private final BlockData[] palette;
+    private final short[] blocks;
     private final Biome[] biomes;
     private final double[] biomeTemperatures;
     private final long captureFullTime;
@@ -41,7 +42,8 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
             int z,
             int minY,
             int maxY,
-            Material[] blocks,
+            BlockData[] palette,
+            short[] blocks,
             Biome[] biomes,
             double[] biomeTemperatures,
             long captureFullTime) {
@@ -51,6 +53,7 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
         this.z = z;
         this.minY = minY;
         this.maxY = maxY;
+        this.palette = palette;
         this.blocks = blocks;
         this.biomes = biomes;
         this.biomeTemperatures = biomeTemperatures;
@@ -63,23 +66,24 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
         int minY = world.getMinHeight();
         int maxY = world.getMaxHeight();
         int height = maxY - minY;
-        Material[] blocks = new Material[height * LAYER];
+        short[] blocks = new short[height * LAYER];
+        BlockData[] palette = world.blockStore().readChunk(x, z, minY, blocks);
         Biome[] biomes = includeBiome ? new Biome[blocks.length] : null;
         double[] temperatures = includeBiome && includeTempRain ? new double[blocks.length] : null;
         int baseX = x << 4;
         int baseZ = z << 4;
-        for (int y = minY; y < maxY; y++) {
+        for (int y = minY; biomes != null && y < maxY; y++) {
             int layer = (y - minY) * LAYER;
             for (int dz = 0; dz < HEIGHT; dz++) {
                 for (int dx = 0; dx < WIDTH; dx++) {
                     int index = layer + (dz << 4) + dx;
-                    blocks[index] = world.getBlockAt(baseX + dx, y, baseZ + dz).getType();
-                    if (biomes != null) {
-                        Biome biome = world.getBiome(baseX + dx, y, baseZ + dz);
-                        biomes[index] = biome;
-                        if (temperatures != null) {
-                            temperatures[index] = temperatureOf(biome);
-                        }
+                    // A biome covers a cube of four blocks; the first block of it asks the world.
+                    int first = (((y - minY) & ~3) * LAYER) + ((dz & ~3) << 4) + (dx & ~3);
+                    biomes[index] = index == first
+                            ? world.getBiome(baseX + dx, y, baseZ + dz)
+                            : biomes[first];
+                    if (temperatures != null) {
+                        temperatures[index] = temperatureOf(biomes[index]);
                     }
                 }
             }
@@ -91,6 +95,7 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
                 z,
                 minY,
                 maxY,
+                palette,
                 blocks,
                 biomes,
                 temperatures,
@@ -103,8 +108,8 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
         int minY = world.getMinHeight();
         int maxY = world.getMaxHeight();
         int size = (maxY - minY) * LAYER;
-        Material[] blocks = new Material[size];
-        java.util.Arrays.fill(blocks, Material.AIR);
+        BlockData[] palette = {FerriteBlockData.of(Material.AIR)};
+        short[] blocks = new short[size];
         Biome[] biomes = null;
         double[] temperatures = null;
         if (includeBiome) {
@@ -123,6 +128,7 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
                 z,
                 minY,
                 maxY,
+                palette,
                 blocks,
                 biomes,
                 temperatures,
@@ -166,12 +172,12 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
 
     @Override
     public Material getBlockType(int x, int y, int z) {
-        return blocks[index(x, y, z)];
+        return palette[blocks[index(x, y, z)]].getMaterial();
     }
 
     @Override
     public BlockData getBlockData(int x, int y, int z) {
-        return Bukkit.createBlockData(getBlockType(x, y, z));
+        return palette[blocks[index(x, y, z)]].clone();
     }
 
     @Override
@@ -198,7 +204,7 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
     public int getHighestBlockYAt(int x, int z) {
         checkColumn(x, z);
         for (int y = maxY - 1; y >= minY; y--) {
-            if (!blocks[((y - minY) << 8) | (z << 4) | x].isAir()) {
+            if (!palette[blocks[((y - minY) << 8) | (z << 4) | x]].getMaterial().isAir()) {
                 return y;
             }
         }
@@ -249,7 +255,7 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
         for (int y = Math.max(startY, minY); y < Math.min(endY, maxY); y++) {
             int layer = (y - minY) << 8;
             for (int index = layer; index < layer + LAYER; index++) {
-                if (!blocks[index].isAir()) {
+                if (!palette[blocks[index]].getMaterial().isAir()) {
                     return false;
                 }
             }
@@ -260,9 +266,8 @@ public final class FerriteChunkSnapshot implements ChunkSnapshot {
     @Override
     public boolean contains(BlockData block) {
         Objects.requireNonNull(block, "block");
-        Material material = block.getMaterial();
-        for (Material candidate : blocks) {
-            if (candidate == material) {
+        for (BlockData candidate : palette) {
+            if (candidate.matches(block)) {
                 return true;
             }
         }

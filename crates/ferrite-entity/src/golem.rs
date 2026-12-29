@@ -106,6 +106,7 @@ pub fn melts_in_biome(biome: Option<&str>) -> bool {
 /// Emits `MobEvent::SnowTrail` for each foot-corner air block resting on a solid block when
 /// `griefing` is enabled and the snow golem is on the ground.
 pub fn emit_snow_trail(
+    key: EntityKey,
     pos: Vec3,
     on_ground: bool,
     griefing: bool,
@@ -121,7 +122,7 @@ pub fn emit_snow_trail(
             .block_state(at[0], at[1] - 1, at[2])
             .is_some_and(crate::spawn::is_solid);
         if is_air && below_solid {
-            events.push(MobEvent::SnowTrail { at });
+            events.push(MobEvent::SnowTrail { key, at });
         }
     }
 }
