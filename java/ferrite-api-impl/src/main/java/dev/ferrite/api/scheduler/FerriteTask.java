@@ -3,6 +3,8 @@ package dev.ferrite.api.scheduler;
 import dev.ferrite.api.internal.FerriteContext;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
@@ -13,7 +15,7 @@ final class FerriteTask implements BukkitTask {
     private final FerriteScheduler scheduler;
     private final int taskId;
     private final Plugin owner;
-    private Runnable runnable;
+    private volatile Runnable runnable;
     private final boolean sync;
     private final boolean repeating;
     private final long period;
@@ -23,6 +25,12 @@ final class FerriteTask implements BukkitTask {
     private volatile boolean running;
     private volatile ScheduledFuture<?> future;
     private volatile long dueTick;
+    /** Where the task runs, or {@code null} for the thread of the plugins. */
+    private volatile Supplier<Place> where;
+    /** The chunk whose region was asked to run it and has not yet. */
+    private final AtomicReference<Place> posted = new AtomicReference<>();
+    private volatile long postedTick;
+    private final AtomicBoolean handedOver = new AtomicBoolean();
 
     FerriteTask(
             FerriteScheduler scheduler,
@@ -130,6 +138,37 @@ final class FerriteTask implements BukkitTask {
                 completed.set(true);
             }
         }
+    }
+
+    Supplier<Place> where() {
+        return where;
+    }
+
+    void setWhere(Supplier<Place> value) {
+        this.where = value;
+    }
+
+    void post(Place place, long tick) {
+        this.postedTick = tick;
+        this.posted.set(place);
+    }
+
+    long postedTick() {
+        return postedTick;
+    }
+
+    /** The chunk it was posted to, for the first who asks: that one runs it. */
+    Place claim() {
+        return this.posted.getAndSet(null);
+    }
+
+    /** Whether no other thread of the pool is about to run it. */
+    boolean handOver() {
+        return this.handedOver.compareAndSet(false, true);
+    }
+
+    void handedBack() {
+        this.handedOver.set(false);
     }
 
     boolean repeating() {

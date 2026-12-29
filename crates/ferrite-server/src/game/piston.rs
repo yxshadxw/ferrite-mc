@@ -1,9 +1,9 @@
 //! Piston movement planning.
 
 use ferrite_data::{block_props, blocks, piston_props};
-use ferrite_math::Direction;
+use ferrite_math::{AABB, Direction, Vec3};
 use ferrite_nbt::{Compound, Tag};
-use std::collections::HashSet;
+use ferrite_world::BlockEntity;
 
 /// Paper `unsupported-settings.allow-headless-pistons`, set once at startup. While false (the
 /// default) removing a piston head also removes the extended base it belonged to, so no headless
@@ -180,43 +180,6 @@ pub(super) fn within_height(dimension: super::Dimension, pos: [i32; 3]) -> bool 
     pos[1] >= dimension.min_y() && pos[1] < dimension.min_y() + dimension.height()
 }
 
-/// Whether `bbox` is clear of every collision shape in the region-owned blocks it covers.
-/// Vanilla piston pushes displace an entity into blocks with no collision (air, water, plants)
-/// but leave it in place when a solid shape overlaps its destination.
-pub fn entity_space_clear(world: &impl PistonWorld, bbox: ferrite_math::AABB) -> bool {
-    // Touching a block face is not an overlap, so exclude the boundary cell at the box maximum.
-    const EPSILON: f64 = 1.0e-7;
-    let min_x = bbox.min.x.floor() as i32;
-    let min_y = bbox.min.y.floor() as i32;
-    let min_z = bbox.min.z.floor() as i32;
-    let max_x = (bbox.max.x - EPSILON).floor() as i32;
-    let max_y = (bbox.max.y - EPSILON).floor() as i32;
-    let max_z = (bbox.max.z - EPSILON).floor() as i32;
-    for x in min_x..=max_x {
-        for y in min_y..=max_y {
-            for z in min_z..=max_z {
-                let Some(state) = world.block([x, y, z]) else {
-                    return false;
-                };
-                for shape in block_props::collision_shape(state) {
-                    let block = ferrite_math::AABB::new(
-                        f64::from(x) + shape[0],
-                        f64::from(y) + shape[1],
-                        f64::from(z) + shape[2],
-                        f64::from(x) + shape[3],
-                        f64::from(y) + shape[4],
-                        f64::from(z) + shape[5],
-                    );
-                    if block.intersects(bbox) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-    true
-}
-
 /// Check direct and quasi-connected power using the redstone engine's directional signal.
 pub fn powered(
     pos: [i32; 3],
@@ -305,12 +268,16 @@ fn displaced([x, y, z]: [i32; 3], direction: Direction, distance: i32) -> [i32; 
 }
 
 fn head_state(facing: Direction, sticky: bool) -> Option<u16> {
+    head_of(facing, sticky, false)
+}
+
+fn head_of(facing: Direction, sticky: bool, short: bool) -> Option<u16> {
     blocks::state_id(
         "piston_head",
         &[
             ("facing", facing_name(facing)),
             ("type", if sticky { "sticky" } else { "normal" }),
-            ("short", "false"),
+            ("short", if short { "true" } else { "false" }),
         ],
     )
 }
@@ -531,259 +498,536 @@ impl<W: PistonWorld> Resolver<'_, W> {
     }
 }
 
-/// Convert a movement plan into expected-state changes for an atomic block batch.
-pub fn changes(
-    world: &impl PistonWorld,
-    base: [i32; 3],
-    facing: Direction,
-    extending: bool,
-    plan: &Plan,
-) -> Option<Vec<([i32; 3], u32, u32)>> {
-    let base_state = world.block(base)?;
-    let (base_name, props) = blocks::state(base_state)?;
-    let name = base_name.strip_prefix("minecraft:").unwrap_or(base_name);
-    if !matches!(name, "piston" | "sticky_piston") {
-        return None;
-    }
-    let facing_name = facing_name(facing);
-    if !props.contains(&("facing", facing_name))
-        || !props.contains(&("extended", if extending { "false" } else { "true" }))
-    {
-        return None;
-    }
-    let next_base = blocks::state_id(
-        base_name,
-        &[
-            ("facing", facing_name),
-            ("extended", if extending { "true" } else { "false" }),
-        ],
-    )?;
-    let air = blocks::default_state("air")?;
-    let head = offset(base, facing);
-    if !extending {
-        let (head_name, head_props) = blocks::state(world.block(head)?)?;
-        if head_name.strip_prefix("minecraft:").unwrap_or(head_name) != "piston_head"
-            || !head_props.contains(&("facing", facing_name))
-        {
-            return None;
-        }
-    }
-    let mut desired = std::collections::BTreeMap::new();
-    desired.insert(base, next_base);
-    desired.insert(
-        head,
-        if extending {
-            head_state(facing, name == "sticky_piston")?
-        } else {
-            air
-        },
-    );
-    for &pos in plan.to_destroy.iter().chain(plan.to_move.iter()) {
-        desired.insert(pos, air);
-    }
-    let direction = if extending { facing } else { facing.opposite() };
-    for &pos in &plan.to_move {
-        desired.insert(offset(pos, direction), world.block(pos)?);
-    }
-    // The head takes precedence over a vacated source during extension.
-    if extending {
-        desired.insert(head, head_state(facing, name == "sticky_piston")?);
-    }
-    desired
-        .into_iter()
-        .map(|(pos, next)| Some((pos, u32::from(world.block(pos)?), u32::from(next))))
-        .collect()
-}
-
-/// One moved block, from the cell it occupied to the cell it will occupy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MovedBlock {
-    pub source: [i32; 3],
-    pub destination: [i32; 3],
-    pub state: u16,
-}
-
-/// A client-facing moving-piston animation, with the same state a vanilla
-/// `PistonMovingBlockEntity` keeps while the move settles.
+/// One block on its way with a piston: vanilla's `PistonMovingBlockEntity`. The cell it goes to
+/// holds a `moving_piston` block meanwhile, so nothing is powered, seen or stood on there but
+/// what the block itself lends.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MovingBlock {
-    pub source: [i32; 3],
-    pub destination: [i32; 3],
-    pub moved_state: u16,
+    pub pos: [i32; 3],
+    /// What is put down at the end.
+    pub state: u16,
+    /// Where the piston looks.
     pub facing: Direction,
     pub extending: bool,
+    /// The piston's own part: the head going out, or the base while the head comes back.
+    pub source: bool,
     pub progress: f32,
-    /// True for the moving piston head, whose two-cell movement starts at the base.
-    pub source_piston: bool,
+    /// `progress` before the last tick.
+    pub before: f32,
 }
+
 impl MovingBlock {
     pub fn new(
-        source: [i32; 3],
-        destination: [i32; 3],
-        moved_state: u16,
+        pos: [i32; 3],
+        state: u16,
         facing: Direction,
         extending: bool,
-        source_piston: bool,
+        source: bool,
     ) -> Self {
         Self {
-            source,
-            destination,
-            moved_state,
+            pos,
+            state,
             facing,
             extending,
+            source,
             progress: 0.0,
-            source_piston,
+            before: 0.0,
         }
     }
 
-    /// One server tick of a two-tick movement.
-    pub fn tick(&mut self) {
-        self.progress = (self.progress + 0.5).min(1.0);
+    /// Where the block goes.
+    pub fn direction(&self) -> Direction {
+        if self.extending {
+            self.facing
+        } else {
+            self.facing.opposite()
+        }
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.progress >= 1.0
+    fn is_base(&self) -> bool {
+        matches!(short_name(self.state), "piston" | "sticky_piston")
     }
 
-    pub fn overlaps(&self, affected: &HashSet<[i32; 3]>) -> bool {
-        affected.contains(&self.source) || affected.contains(&self.destination)
-    }
-
-    /// The `moving_piston` state the client puts at the destination.
-    pub fn moving_state(&self) -> Option<u16> {
-        let (name, properties) = blocks::state(self.moved_state)?;
-        let sticky = name.strip_prefix("minecraft:").unwrap_or(name) == "piston_head"
-            && properties
-                .iter()
-                .any(|&(key, value)| key == "type" && value == "sticky");
+    /// The `moving_piston` block in the cell.
+    pub fn block(&self) -> Option<u16> {
+        let sticky = match short_name(self.state) {
+            "sticky_piston" => self.source,
+            "piston_head" => blocks::state(self.state)?.1.contains(&("type", "sticky")),
+            _ => false,
+        };
         moving_state(self.facing, sticky)
     }
 
-    pub fn entity_nbt(&self) -> Option<Compound> {
-        moving_entity_nbt(
-            self.moved_state,
-            self.facing,
-            self.extending,
-            self.progress,
-            self.source_piston,
+    pub fn entity(&self) -> Option<BlockEntity> {
+        Some(BlockEntity {
+            type_id: u32::try_from(ferrite_data::registries::id(
+                "minecraft:block_entity_type",
+                "minecraft:piston",
+            )?)
+            .ok()?,
+            data: moving_entity_nbt(
+                self.state,
+                self.facing,
+                self.extending,
+                // The official server saves and sends the progress before the last tick.
+                self.before,
+                self.source,
+            )?,
+        })
+    }
+
+    pub fn of_entity(pos: [i32; 3], entity: &BlockEntity) -> Option<Self> {
+        static KIND: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+            let id =
+                ferrite_data::registries::id("minecraft:block_entity_type", "minecraft:piston");
+            id.and_then(|id| u32::try_from(id).ok())
+        });
+        if Some(entity.type_id) != *KIND {
+            return None;
+        }
+        let byte = |key: &str| match entity.data.get(key) {
+            Some(Tag::Byte(value)) => *value,
+            _ => 0,
+        };
+        let progress = match entity.data.get("progress") {
+            Some(Tag::Float(progress)) => *progress,
+            _ => 0.0,
+        };
+        Some(Self {
+            pos,
+            state: (entity.data.get("blockState"))
+                .and_then(block_state_of)
+                .unwrap_or(0),
+            facing: (Direction::ALL.into_iter())
+                .find(|&facing| facing_id(facing) == byte("facing"))
+                .unwrap_or(Direction::Down),
+            extending: byte("extending") != 0,
+            source: byte("source") != 0,
+            progress,
+            before: progress,
+        })
+    }
+
+    /// `getExtendedProgress`, along the piston's facing.
+    fn offset(&self) -> Vec3 {
+        let along = if self.extending {
+            self.progress - 1.0
+        } else {
+            1.0 - self.progress
+        };
+        let (dx, dy, dz) = self.facing.step();
+        let along = f64::from(along);
+        let [x, y, z] = self.pos.map(f64::from);
+        Vec3::new(
+            x + f64::from(dx) * along,
+            y + f64::from(dy) * along,
+            z + f64::from(dz) * along,
         )
     }
+
+    /// The block whose shape pushes entities (`getCollisionRelatedBlockState`), and its boxes
+    /// where the block is now.
+    fn pushing(&self) -> Vec<AABB> {
+        let state = if !self.extending && self.source && self.is_base() {
+            let sticky = short_name(self.state) == "sticky_piston";
+            head_of(self.facing, sticky, self.progress > 0.25).unwrap_or(self.state)
+        } else {
+            self.state
+        };
+        boxes(state, self.offset()).collect()
+    }
+
+    /// What an entity bumps into (`getCollisionShape`); `pushed` is the way a piston is moving
+    /// the entity right now, and what goes that way does not stop it.
+    pub fn collision(&self, pushed: Option<Direction>, out: &mut Vec<AABB>) {
+        let sticky = short_name(self.state) == "sticky_piston";
+        if !self.extending && self.source && self.is_base() {
+            let base = blocks::state_id(
+                if sticky { "sticky_piston" } else { "piston" },
+                &[("facing", facing_name(self.facing)), ("extended", "true")],
+            );
+            let [x, y, z] = self.pos.map(f64::from);
+            out.extend(
+                base.into_iter()
+                    .flat_map(|base| boxes(base, Vec3::new(x, y, z))),
+            );
+        }
+        if self.progress < 1.0 && pushed == Some(self.direction()) {
+            return;
+        }
+        let state = if self.source {
+            let short = self.extending != (1.0 - self.progress < 0.25);
+            head_of(self.facing, false, short).unwrap_or(self.state)
+        } else {
+            self.state
+        };
+        out.extend(boxes(state, self.offset()));
+    }
+
+    /// How far this block, going on to `progress`, pushes an entity (`moveCollidedEntities`).
+    pub fn push(&self, progress: f32, bounds: AABB) -> Option<f64> {
+        let step = f64::from(progress - self.progress);
+        let direction = self.direction();
+        let mut most = 0.0_f64;
+        for part in self.pushing() {
+            let swept = swept(part, direction, step);
+            if swept.intersects(bounds) {
+                most = most.max(overlap(swept, direction, bounds));
+                if most >= step {
+                    break;
+                }
+            }
+        }
+        (most > 0.0).then(|| most.min(step) + 0.01)
+    }
+
+    /// The area an entity has to touch to be pushed at all.
+    pub fn reach(&self, progress: f32) -> Option<AABB> {
+        let whole = self.pushing().into_iter().reduce(join)?;
+        let step = f64::from(progress - self.progress);
+        Some(join(swept(whole, self.direction(), step), whole))
+    }
+
+    /// `fixEntityWithinPistonBase`: how far an entity is pushed out of the base a head comes
+    /// back to.
+    pub fn out_of_base(&self, progress: f32, bounds: AABB) -> Option<f64> {
+        if self.extending || !self.source {
+            return None;
+        }
+        let [x, y, z] = self.pos.map(f64::from);
+        let base = AABB::new(x, y, z, x + 1.0, y + 1.0, z + 1.0);
+        if !base.intersects(bounds) {
+            return None;
+        }
+        let out = self.direction().opposite();
+        let inside = AABB::new(
+            bounds.min.x.max(base.min.x),
+            bounds.min.y.max(base.min.y),
+            bounds.min.z.max(base.min.z),
+            bounds.max.x.min(base.max.x),
+            bounds.max.y.min(base.max.y),
+            bounds.max.z.min(base.max.z),
+        );
+        let whole = overlap(base, out, bounds) + 0.01;
+        let part = overlap(base, out, inside) + 0.01;
+        ((whole - part).abs() < 0.01).then(|| whole.min(f64::from(progress - self.progress)) + 0.01)
+    }
+
+    /// `SlimeBlock` on the move throws what it touches: the speed along its way is this.
+    pub fn throws(&self) -> bool {
+        short_name(self.state) == "slime_block"
+    }
+
+    /// The area on top of moving honey, whose top carries what stands on it sideways.
+    pub fn carries(&self) -> Option<AABB> {
+        let (_, dy, _) = self.facing.step();
+        if short_name(self.state) != "honey_block" || dy != 0 {
+            return None;
+        }
+        let top = (block_props::collision_shape(self.state).iter())
+            .map(|b| b[4])
+            .reduce(f64::max)?;
+        Some(AABB::new(0.0, top, 0.0, 1.0, 1.500_001_000_000_000_1, 1.0).move_by(self.offset()))
+    }
 }
 
-/// Moving blocks that still need their client animation. The final world state is committed
-/// atomically before this overlay is sent; the overlay never changes collision or drops.
+fn short_name(state: u16) -> &'static str {
+    blocks::state(state).map_or("", |(name, _)| {
+        name.strip_prefix("minecraft:").unwrap_or(name)
+    })
+}
+
+/// The state a [`block_state_tag`] names.
+fn block_state_of(tag: &Tag) -> Option<u16> {
+    let tag = match tag {
+        Tag::String(name) => return blocks::default_state(name),
+        Tag::Compound(tag) => tag,
+        _ => return None,
+    };
+    let text = |tag: Option<&Tag>| match tag {
+        Some(Tag::String(text)) => Some(text.to_string()),
+        _ => None,
+    };
+    let name = text(tag.get("id").or_else(|| tag.get("Name")))?;
+    let properties = match tag.get("properties").or_else(|| tag.get("Properties")) {
+        Some(Tag::Compound(properties)) => (properties.iter())
+            .filter_map(|(key, value)| Some((key.to_string(), text(Some(value))?)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let properties: Vec<(&str, &str)> = (properties.iter())
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    blocks::state_id(&name, &properties)
+}
+
+fn boxes(state: u16, at: Vec3) -> impl Iterator<Item = AABB> {
+    (block_props::collision_shape(state).iter())
+        .map(move |b| AABB::new(b[0], b[1], b[2], b[3], b[4], b[5]).move_by(at))
+}
+
+fn join(a: AABB, b: AABB) -> AABB {
+    AABB::new(
+        a.min.x.min(b.min.x),
+        a.min.y.min(b.min.y),
+        a.min.z.min(b.min.z),
+        a.max.x.max(b.max.x),
+        a.max.y.max(b.max.y),
+        a.max.z.max(b.max.z),
+    )
+}
+
+/// `PistonMath.getMovementArea`: what the front of a box passes over in one step.
+fn swept(area: AABB, direction: Direction, step: f64) -> AABB {
+    let (mut min, mut max) = (area.min, area.max);
+    match direction {
+        Direction::West => (min.x, max.x) = (area.min.x - step, area.min.x),
+        Direction::East => (min.x, max.x) = (area.max.x, area.max.x + step),
+        Direction::Down => (min.y, max.y) = (area.min.y - step, area.min.y),
+        Direction::Up => (min.y, max.y) = (area.max.y, area.max.y + step),
+        Direction::North => (min.z, max.z) = (area.min.z - step, area.min.z),
+        Direction::South => (min.z, max.z) = (area.max.z, area.max.z + step),
+    }
+    AABB::new(min.x, min.y, min.z, max.x, max.y, max.z)
+}
+
+/// How deep `bounds` is in front of the far side of `area` (`getMovement`).
+fn overlap(area: AABB, direction: Direction, bounds: AABB) -> f64 {
+    match direction {
+        Direction::West => bounds.max.x - area.min.x,
+        Direction::East => area.max.x - bounds.min.x,
+        Direction::Down => bounds.max.y - area.min.y,
+        Direction::Up => area.max.y - bounds.min.y,
+        Direction::North => bounds.max.z - area.min.z,
+        Direction::South => area.max.z - bounds.min.z,
+    }
+}
+
+/// The blocks pistons are moving, in the order their block entities tick.
 #[derive(Debug, Default)]
-pub struct Animations {
+pub struct Moving {
     blocks: Vec<MovingBlock>,
 }
-impl Animations {
-    /// Replaces any animation that shares a source or destination with the new movement.
-    pub fn start(&mut self, blocks: Vec<MovingBlock>, affected: &HashSet<[i32; 3]>) {
-        self.blocks.retain(|block| !block.overlaps(affected));
-        self.blocks.extend(blocks);
+
+impl Moving {
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
     }
 
-    pub fn advance(&mut self) {
-        for block in &mut self.blocks {
-            block.tick();
-        }
-        self.blocks.retain(|block| !block.is_complete());
+    /// Adds a block; the cell holds no other.
+    pub fn start(&mut self, block: MovingBlock) {
+        self.blocks.retain(|old| old.pos != block.pos);
+        self.blocks.push(block);
     }
 
-    pub fn active(&self) -> &[MovingBlock] {
-        &self.blocks
+    pub fn at(&self, pos: [i32; 3]) -> Option<&MovingBlock> {
+        self.blocks.iter().find(|block| block.pos == pos)
+    }
+
+    pub fn at_mut(&mut self, pos: [i32; 3]) -> Option<&mut MovingBlock> {
+        self.blocks.iter_mut().find(|block| block.pos == pos)
+    }
+
+    pub fn take(&mut self, pos: [i32; 3]) -> Option<MovingBlock> {
+        let index = self.blocks.iter().position(|block| block.pos == pos)?;
+        Some(self.blocks.remove(index))
+    }
+
+    pub fn positions(&self) -> Vec<[i32; 3]> {
+        self.blocks.iter().map(|block| block.pos).collect()
     }
 
     pub fn merge(&mut self, other: Self) {
         for block in other.blocks {
-            self.blocks
-                .retain(|old| old.destination != block.destination);
-            self.blocks.push(block);
+            self.start(block);
         }
     }
 
-    /// Splits out animations whose destination is in the moving section set.
-    pub fn split(&mut self, keep: impl Fn([i32; 3]) -> bool) -> Self {
-        let mut moved = Vec::new();
-        self.blocks.retain(|block| {
-            if keep(block.destination) {
-                moved.push(block.clone());
-                false
-            } else {
-                true
-            }
-        });
-        Self { blocks: moved }
+    /// Takes out the blocks of the cells that go to another region.
+    pub fn split(&mut self, goes: impl Fn([i32; 3]) -> bool) -> Self {
+        let (blocks, stay) = std::mem::take(&mut self.blocks)
+            .into_iter()
+            .partition(|block| goes(block.pos));
+        self.blocks = stay;
+        Self { blocks }
     }
 }
 
-/// Expected block changes and blocks whose drops must be spawned after commit.
-pub struct Operation {
-    pub edits: Vec<([i32; 3], u32, u32)>,
-    pub destroyed: Vec<([i32; 3], u16)>,
-    /// Blocks that move together with the head (not including the head itself).
-    pub moves: Vec<MovedBlock>,
-    /// The extension head, which travels from the base to the head cell.
-    pub head: Option<MovedBlock>,
-    /// Cells occupied by the piston head or a moved block before entities are pushed.
-    pub entity_push_cells: Vec<[i32; 3]>,
+/// A block event of a piston (`PistonBaseBlock.triggerEvent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Event {
+    pub pos: [i32; 3],
+    pub kind: EventKind,
 }
 
-/// Prepare a complete operation without modifying the world.
-pub fn operation(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Extend,
+    Retract,
+    /// The block in front is still on its way out: the head leaves it there.
+    Drop,
+}
+
+/// What a piston changes when it starts to move.
+#[derive(Debug, Default)]
+pub struct Operation {
+    /// Every changed cell, with the state before and after.
+    pub edits: Vec<([i32; 3], u32, u32)>,
+    /// Blocks that broke, whose drops are still to come.
+    pub destroyed: Vec<([i32; 3], u16)>,
+    pub moving: Vec<MovingBlock>,
+    /// Cells whose neighbours are told, with what was there.
+    pub told: Vec<([i32; 3], u16)>,
+    /// Cells the clients are told about. They work the moving blocks out from the block event.
+    pub shown: Vec<[i32; 3]>,
+}
+
+impl Operation {
+    /// Everything but the piston itself: what a plugin is asked about.
+    pub fn touched(&self, base: [i32; 3]) -> Vec<[i32; 3]> {
+        let destroyed = self.destroyed.iter().map(|&(at, _)| at);
+        (self.moving.iter())
+            .filter(|block| !block.source)
+            .map(|block| offset(block.pos, block.direction().opposite()))
+            .chain(destroyed)
+            .filter(|&at| at != base)
+            .collect()
+    }
+}
+
+/// `PistonBaseBlock.moveBlocks`: the lines of `plan` leave their cells.
+fn carry(
     world: &impl PistonWorld,
-    base: [i32; 3],
+    plan: &Plan,
     facing: Direction,
     extending: bool,
-) -> Option<Operation> {
-    let (name, _) = blocks::state(world.block(base)?)?;
-    let sticky = name.strip_prefix("minecraft:").unwrap_or(name) == "sticky_piston";
-    let plan = if extending {
-        resolve(world, base, facing, true)?
-    } else if sticky {
-        resolve(world, base, facing, false).unwrap_or_default()
-    } else {
-        Plan::default()
-    };
-    let destroyed = plan
-        .to_destroy
-        .iter()
-        .map(|&pos| Some((pos, world.block(pos)?)))
-        .collect::<Option<Vec<_>>>()?;
+    desired: &mut std::collections::BTreeMap<[i32; 3], u16>,
+    operation: &mut Operation,
+) -> Option<()> {
+    let air = blocks::default_state("air")?;
     let direction = if extending { facing } else { facing.opposite() };
-    let moves = plan
-        .to_move
-        .iter()
-        .map(|&source| {
-            Some(MovedBlock {
-                source,
-                destination: offset(source, direction),
-                state: world.block(source)?,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let head = if extending {
-        Some(MovedBlock {
-            source: base,
-            destination: offset(base, facing),
-            state: head_state(facing, sticky)?,
-        })
-    } else {
-        None
+    for &pos in plan.to_destroy.iter().rev() {
+        let state = world.block(pos)?;
+        operation.destroyed.push((pos, state));
+        operation.told.push((pos, state));
+        operation.shown.push(pos);
+        desired.insert(pos, air);
+    }
+    for &pos in plan.to_move.iter().rev() {
+        desired.insert(pos, air);
+    }
+    for &pos in plan.to_move.iter().rev() {
+        let state = world.block(pos)?;
+        let block = MovingBlock::new(offset(pos, direction), state, facing, extending, false);
+        desired.insert(block.pos, block.block()?);
+        operation.told.push((pos, state));
+        operation.moving.push(block);
+    }
+    (operation.shown).extend((plan.to_move.iter()).filter(|pos| desired.get(*pos) == Some(&air)));
+    Some(())
+}
+
+/// The piston at `base` with its facing, whether it is sticky and whether it is extended.
+pub fn piston(state: u16) -> Option<(Direction, bool, bool)> {
+    let sticky = match short_name(state) {
+        "piston" => false,
+        "sticky_piston" => true,
+        _ => return None,
     };
-    let mut entity_push_cells = vec![offset(base, facing)];
-    entity_push_cells.extend(
-        plan.to_move
-            .iter()
-            .map(|&pos| if extending { offset(pos, facing) } else { pos }),
+    let (_, properties) = blocks::state(state)?;
+    let extended = properties.contains(&("extended", "true"));
+    Some((direction_of(properties)?, sticky, extended))
+}
+
+fn base_state(facing: Direction, sticky: bool, extended: bool) -> Option<u16> {
+    blocks::state_id(
+        if sticky { "sticky_piston" } else { "piston" },
+        &[
+            ("facing", facing_name(facing)),
+            ("extended", if extended { "true" } else { "false" }),
+        ],
+    )
+}
+
+fn finished(
+    world: &impl PistonWorld,
+    desired: std::collections::BTreeMap<[i32; 3], u16>,
+    mut operation: Operation,
+) -> Option<Operation> {
+    operation.edits = (desired.into_iter())
+        .map(|(pos, next)| Some((pos, u32::from(world.block(pos)?), u32::from(next))))
+        .collect::<Option<_>>()?;
+    Some(operation)
+}
+
+/// A piston pushes its head out, or `None` when something is in the way.
+pub fn extension(world: &impl PistonWorld, base: [i32; 3]) -> Option<Operation> {
+    let before = world.block(base)?;
+    let (facing, sticky, _) = piston(before)?;
+    let plan = resolve(world, base, facing, true)?;
+    let mut desired = std::collections::BTreeMap::new();
+    let mut operation = Operation::default();
+    carry(world, &plan, facing, true, &mut desired, &mut operation)?;
+    let front = offset(base, facing);
+    let head = MovingBlock::new(front, head_state(facing, sticky)?, facing, true, true);
+    desired.insert(front, head.block()?);
+    if !operation.destroyed.iter().any(|&(at, _)| at == front) {
+        operation.shown.retain(|&at| at != front);
+    }
+    if !operation.told.iter().any(|&(at, _)| at == front) {
+        operation.told.push((front, world.block(front)?));
+    }
+    operation.moving.push(head);
+    desired.insert(base, base_state(facing, sticky, true)?);
+    operation.told.push((base, before));
+    operation.shown.push(base);
+    finished(world, desired, operation)
+}
+
+/// A piston takes its head back. A sticky one that still finds its last block on the way
+/// leaves it (`dropped`).
+pub fn retraction(
+    world: &impl PistonWorld,
+    base: [i32; 3],
+    kind: EventKind,
+    dropped: bool,
+) -> Option<Operation> {
+    let before = world.block(base)?;
+    let (facing, sticky, _) = piston(before)?;
+    let air = blocks::default_state("air")?;
+    let front = offset(base, facing);
+    let mut desired = std::collections::BTreeMap::new();
+    let mut operation = Operation::default();
+    let body = MovingBlock::new(
+        base,
+        base_state(facing, sticky, false)?,
+        facing,
+        false,
+        true,
     );
-    Some(Operation {
-        edits: changes(world, base, facing, extending, &plan)?,
-        destroyed,
-        moves,
-        head,
-        entity_push_cells,
-    })
+    desired.insert(base, body.block()?);
+    operation.told.push((base, before));
+    operation.moving.push(body);
+    if sticky && dropped {
+        return finished(world, desired, operation);
+    }
+    let pulled = offset(front, facing);
+    let pulls = sticky
+        && kind == EventKind::Retract
+        && world
+            .block(pulled)
+            .is_some_and(|state| reaction(world, pulled, state) == Reaction::Move);
+    if pulls {
+        desired.insert(front, air);
+        if let Some(plan) = resolve(world, base, facing, false) {
+            carry(world, &plan, facing, false, &mut desired, &mut operation)?;
+        }
+    } else {
+        desired.insert(front, air);
+        operation.told.push((front, world.block(front)?));
+        operation.shown.push(front);
+    }
+    finished(world, desired, operation)
 }
 
 #[cfg(test)]
@@ -818,6 +1062,24 @@ mod tests {
         fn has_block_entity(&self, _: [i32; 3]) -> bool {
             false
         }
+    }
+    /// Carries `operation` out up to the moment its blocks arrive.
+    fn finish(grid: &mut Grid, operation: &Operation) {
+        for &(pos, before, next) in &operation.edits {
+            assert_eq!(grid.block(pos), u16::try_from(before).ok());
+            grid.0.insert(pos, u16::try_from(next).unwrap());
+        }
+        for block in &operation.moving {
+            assert_eq!(
+                grid.block(block.pos),
+                block.block(),
+                "a moving_piston is there"
+            );
+            grid.0.insert(block.pos, block.state);
+        }
+    }
+    fn retract(grid: &Grid, base: [i32; 3]) -> Option<Operation> {
+        retraction(grid, base, EventKind::Retract, false)
     }
     fn state(name: &str) -> u16 {
         ferrite_data::blocks::default_state(name).unwrap()
@@ -971,7 +1233,7 @@ mod tests {
         let held = HashMap::from([(ferrite_region::ChunkPos(0, 0), 1)]);
         let tracking = Arc::default();
         let world = super::super::fluid::RegionFluidWorld::new(&source, &held, &tracking);
-        assert!(operation(&world, [14, 70, 0], Direction::East, true).is_none());
+        assert!(extension(&world, [14, 70, 0]).is_none());
         assert_eq!(source.block(14, 70, 0), Some(u32::from(piston)));
         assert_eq!(source.block(15, 70, 0), Some(u32::from(stone)));
     }
@@ -999,12 +1261,14 @@ mod tests {
         let stone = state("stone");
         grid.0.insert(base, piston);
         grid.0.insert([1, 64, 0], stone);
-        let operation = operation(&grid, base, Direction::East, true).unwrap();
-        assert_eq!(operation.entity_push_cells, vec![[1, 64, 0], [2, 64, 0]]);
-        let plan = resolve(&grid, base, Direction::East, true).unwrap();
-        for (pos, _, next) in changes(&grid, base, Direction::East, true, &plan).unwrap() {
-            grid.0.insert(pos, u16::try_from(next).unwrap());
-        }
+        let operation = extension(&grid, base).unwrap();
+        assert_eq!(operation.touched(base), [[1, 64, 0]]);
+        assert_eq!(
+            operation.shown,
+            [base],
+            "clients move the blocks by themselves"
+        );
+        finish(&mut grid, &operation);
         assert_eq!(grid.block([2, 64, 0]), Some(stone));
         assert_eq!(
             grid.block([1, 64, 0]),
@@ -1031,10 +1295,8 @@ mod tests {
         grid.0.insert(base, piston);
         grid.0.insert([1, 64, 0], head);
         grid.0.insert([2, 64, 0], stone);
-        let plan = resolve(&grid, base, Direction::East, false).unwrap();
-        for (pos, _, next) in changes(&grid, base, Direction::East, false, &plan).unwrap() {
-            grid.0.insert(pos, u16::try_from(next).unwrap());
-        }
+        let operation = retract(&grid, base).unwrap();
+        finish(&mut grid, &operation);
         assert_eq!(grid.block([1, 64, 0]), Some(stone));
         assert_eq!(grid.block([2, 64, 0]), Some(state("air")));
         assert_eq!(
@@ -1059,10 +1321,8 @@ mod tests {
             blocks::state_id("piston_head", &[("facing", "east"), ("type", "sticky")]).unwrap(),
         );
         grid.0.insert([2, 64, 0], state("obsidian"));
-        let operation = operation(&grid, base, Direction::East, false).unwrap();
-        for (pos, _, next) in operation.edits {
-            grid.0.insert(pos, u16::try_from(next).unwrap());
-        }
+        let operation = retract(&grid, base).unwrap();
+        finish(&mut grid, &operation);
         assert_eq!(grid.block([1, 64, 0]), Some(state("air")));
         assert_eq!(grid.block([2, 64, 0]), Some(state("obsidian")));
     }
@@ -1080,10 +1340,8 @@ mod tests {
             blocks::state_id("piston_head", &[("facing", "east"), ("type", "normal")]).unwrap(),
         );
         grid.0.insert([2, 64, 0], state("stone"));
-        let operation = operation(&grid, base, Direction::East, false).unwrap();
-        for (pos, _, next) in operation.edits {
-            grid.0.insert(pos, u16::try_from(next).unwrap());
-        }
+        let operation = retract(&grid, base).unwrap();
+        finish(&mut grid, &operation);
         assert_eq!(grid.block([1, 64, 0]), Some(state("air")));
         assert_eq!(grid.block([2, 64, 0]), Some(state("stone")));
     }
@@ -1095,25 +1353,6 @@ mod tests {
         let plan = resolve(&grid, [0, 64, 0], Direction::East, true).unwrap();
         assert_eq!(plan.to_move.len(), 1);
         assert!(plan.to_destroy.is_empty());
-    }
-
-    #[test]
-    fn moving_block_progresses_and_completes_after_two_ticks() {
-        let mut block = MovingBlock::new(
-            [1, 64, 0],
-            [2, 64, 0],
-            state("stone"),
-            Direction::East,
-            true,
-            false,
-        );
-        assert_eq!(block.progress, 0.0);
-        block.tick();
-        assert_eq!(block.progress, 0.5);
-        assert!(!block.is_complete());
-        block.tick();
-        assert_eq!(block.progress, 1.0);
-        assert!(block.is_complete());
     }
 
     #[test]
@@ -1146,83 +1385,13 @@ mod tests {
             &[("facing", "east"), ("type", "sticky"), ("short", "false")],
         )
         .unwrap();
-        let block = MovingBlock::new([0, 64, 0], [1, 64, 0], head, Direction::East, true, true);
-        let state = block.moving_state().unwrap();
+        let block = MovingBlock::new([1, 64, 0], head, Direction::East, true, true);
+        let state = block.block().unwrap();
         let (name, properties) = blocks::state(state).unwrap();
         assert_eq!(name, "minecraft:moving_piston");
         assert!(properties.contains(&("facing", "east")));
         assert!(properties.contains(&("type", "sticky")));
         assert!(moving_state(Direction::East, false).is_some());
-    }
-
-    #[test]
-    fn animations_advance_to_completion_without_duplicates() {
-        let mut animations = Animations::default();
-        let block = MovingBlock::new(
-            [1, 64, 0],
-            [2, 64, 0],
-            state("stone"),
-            Direction::East,
-            true,
-            false,
-        );
-        animations.start(vec![block], &HashSet::from([[1, 64, 0], [2, 64, 0]]));
-        animations.advance();
-        assert_eq!(animations.active().len(), 1);
-        assert_eq!(animations.active()[0].progress, 0.5);
-        animations.advance();
-        assert!(animations.active().is_empty());
-    }
-
-    #[test]
-    fn overlapping_animation_is_replaced() {
-        let mut animations = Animations::default();
-        let first = MovingBlock::new(
-            [1, 64, 0],
-            [2, 64, 0],
-            state("stone"),
-            Direction::East,
-            true,
-            false,
-        );
-        animations.start(vec![first], &HashSet::from([[2, 64, 0]]));
-        let second = MovingBlock::new(
-            [1, 64, 0],
-            [2, 64, 0],
-            state("stone"),
-            Direction::East,
-            false,
-            false,
-        );
-        animations.start(vec![second.clone()], &HashSet::from([[1, 64, 0]]));
-        assert_eq!(animations.active(), &[second]);
-    }
-
-    #[test]
-    fn interrupted_extension_is_replaced_by_retraction() {
-        let mut animations = Animations::default();
-        let extension = MovingBlock::new(
-            [0, 64, 0],
-            [1, 64, 0],
-            state("stone"),
-            Direction::East,
-            true,
-            true,
-        );
-        animations.start(vec![extension], &HashSet::from([[0, 64, 0], [1, 64, 0]]));
-        let retraction = MovingBlock::new(
-            [2, 64, 0],
-            [1, 64, 0],
-            state("stone"),
-            Direction::East,
-            false,
-            false,
-        );
-        animations.start(
-            vec![retraction.clone()],
-            &HashSet::from([[1, 64, 0], [2, 64, 0]]),
-        );
-        assert_eq!(animations.active(), &[retraction]);
     }
 
     #[test]
@@ -1238,28 +1407,18 @@ mod tests {
         grid.0.insert(base, sticky);
         grid.0.insert([1, 64, 0], stone);
 
-        let extension = operation(&grid, base, Direction::East, true).unwrap();
-        assert_eq!(extension.head.unwrap().destination, [1, 64, 0]);
-        assert!(
-            extension
-                .moves
-                .iter()
-                .any(|moved| moved.source == [1, 64, 0] && moved.destination == [2, 64, 0])
-        );
-        for &(pos, _, next) in &extension.edits {
-            grid.0.insert(pos, u16::try_from(next).unwrap());
-        }
+        let out = extension(&grid, base).unwrap();
+        let cells = |operation: &Operation| {
+            (operation.moving.iter())
+                .map(|block| (block.pos, block.source))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(cells(&out), [([2, 64, 0], false), ([1, 64, 0], true)]);
+        finish(&mut grid, &out);
 
-        let retraction = operation(&grid, base, Direction::East, false).unwrap();
-        assert!(
-            retraction
-                .moves
-                .iter()
-                .any(|moved| moved.source == [2, 64, 0] && moved.destination == [1, 64, 0])
-        );
-        for &(pos, _, next) in &retraction.edits {
-            grid.0.insert(pos, u16::try_from(next).unwrap());
-        }
+        let back = retract(&grid, base).unwrap();
+        assert_eq!(cells(&back), [(base, true), ([1, 64, 0], false)]);
+        finish(&mut grid, &back);
         assert_eq!(grid.block([1, 64, 0]), Some(stone));
         assert_eq!(grid.block([2, 64, 0]), Some(state("air")));
         assert_eq!(
@@ -1289,13 +1448,13 @@ mod tests {
             blocks::state_id("piston_head", &[("facing", "east"), ("type", "sticky")]).unwrap(),
         );
         grid.0.insert([2, 64, 0], glazed);
-        let retraction = operation(&grid, base, Direction::East, false).unwrap();
-        assert!(retraction.moves.is_empty());
+        let back = retract(&grid, base).unwrap();
+        assert_eq!(back.moving.len(), 1, "only the base itself");
         assert_eq!(grid.block([2, 64, 0]), Some(glazed));
     }
 
     #[test]
-    fn retraction_requires_a_matching_piston_head() {
+    fn a_dropped_block_stays_where_the_head_left_it() {
         let mut grid = Grid::default();
         let base = [0, 64, 0];
         grid.0.insert(
@@ -1303,74 +1462,64 @@ mod tests {
             blocks::state_id("sticky_piston", &[("facing", "east"), ("extended", "true")]).unwrap(),
         );
         grid.0.insert([2, 64, 0], state("stone"));
-        assert!(operation(&grid, base, Direction::East, false).is_none());
-
-        grid.0.insert(
-            [1, 64, 0],
-            blocks::state_id("piston_head", &[("facing", "west"), ("type", "sticky")]).unwrap(),
-        );
-        assert!(operation(&grid, base, Direction::East, false).is_none());
-    }
-
-    #[test]
-    fn entity_space_clear_uses_collision_shapes() {
-        let mut grid = Grid::default();
-        grid.0.insert([1, 64, 0], state("stone"));
-        grid.0.insert([2, 64, 0], state("water"));
-        let box_at = |x: f64, y: f64, z: f64| {
-            ferrite_math::AABB::new(x + 0.2, y + 0.2, z + 0.2, x + 0.8, y + 1.8, z + 0.8)
-        };
-        assert!(!entity_space_clear(&grid, box_at(1.0, 64.0, 0.0)));
-        assert!(entity_space_clear(&grid, box_at(2.0, 64.0, 0.0)));
-        // Standing exactly on the stone is not an overlap.
-        assert!(entity_space_clear(
-            &grid,
-            ferrite_math::AABB::new(1.2, 65.0, 0.2, 1.8, 66.8, 0.8)
-        ));
-    }
-
-    #[test]
-    fn entity_space_clear_rejects_unowned_cells() {
-        struct Boundary;
-        impl PistonWorld for Boundary {
-            fn block(&self, pos: [i32; 3]) -> Option<u16> {
-                (pos != [3, 64, 0]).then_some(state("air"))
-            }
-            fn has_block_entity(&self, _: [i32; 3]) -> bool {
-                false
-            }
+        for (kind, dropped) in [(EventKind::Drop, false), (EventKind::Retract, true)] {
+            let operation = retraction(&grid, base, kind, dropped).unwrap();
+            assert_eq!(operation.moving.len(), 1, "only the base itself");
+            let mut after = Grid(grid.0.clone());
+            finish(&mut after, &operation);
+            assert_eq!(after.block([2, 64, 0]), Some(state("stone")));
         }
-        let bbox = ferrite_math::AABB::new(3.2, 64.2, 0.2, 3.8, 65.8, 0.8);
-        assert!(!entity_space_clear(&Boundary, bbox));
     }
 
     #[test]
-    fn animations_split_and_merge_with_a_region() {
-        let mut animations = Animations::default();
-        let near = MovingBlock::new(
-            [1, 64, 0],
-            [2, 64, 0],
-            state("stone"),
-            Direction::East,
-            true,
-            false,
+    fn a_moving_block_survives_its_block_entity() {
+        let stairs = blocks::state_id("oak_stairs", &[("facing", "east")]).unwrap();
+        for (state, extending, source) in [
+            (state("stone"), true, false),
+            (stairs, false, false),
+            (state("sticky_piston"), false, true),
+        ] {
+            let mut block =
+                MovingBlock::new([5, 64, -3], state, Direction::North, extending, source);
+            block.progress = 0.5;
+            block.before = 0.5;
+            let entity = block.entity().unwrap();
+            assert_eq!(MovingBlock::of_entity(block.pos, &entity), Some(block));
+        }
+    }
+
+    #[test]
+    fn a_moving_block_pushes_what_is_in_its_way_only() {
+        let block = MovingBlock::new([2, 64, 0], state("stone"), Direction::East, true, false);
+        let at = |x: f64| AABB::new(x, 64.0, 0.4, x + 0.25, 64.25, 0.65);
+        // The block starts a cell back, so its front is at x = 2 and goes on to 2.5.
+        assert_eq!(block.push(0.5, at(2.0)), Some(0.51));
+        assert_eq!(block.push(0.5, at(2.25)), Some(0.26));
+        assert_eq!(block.push(0.5, at(2.5)), None);
+        let mut boxes = Vec::new();
+        block.collision(Some(Direction::East), &mut boxes);
+        assert!(boxes.is_empty(), "what goes along does not bump into it");
+        block.collision(None, &mut boxes);
+        assert_eq!(boxes, [AABB::new(1.0, 64.0, 0.0, 2.0, 65.0, 1.0)]);
+    }
+
+    #[test]
+    fn moving_blocks_split_and_merge_with_a_region() {
+        let stone = |x| MovingBlock::new([x, 64, 0], state("stone"), Direction::East, true, false);
+        let mut moving = Moving::default();
+        moving.start(stone(2));
+        moving.start(stone(21));
+        moving.start(stone(2));
+        assert_eq!(
+            moving.positions(),
+            [[21, 64, 0], [2, 64, 0]],
+            "one block a cell"
         );
-        let far = MovingBlock::new(
-            [20, 64, 0],
-            [21, 64, 0],
-            state("stone"),
-            Direction::East,
-            true,
-            false,
-        );
-        animations.start(vec![near.clone(), far.clone()], &HashSet::new());
-        let moved = animations.split(|pos| pos[0] < 16);
-        assert_eq!(moved.active(), std::slice::from_ref(&near));
-        assert_eq!(animations.active(), std::slice::from_ref(&far));
-        animations.merge(moved);
-        assert_eq!(animations.active().len(), 2);
-        assert!(animations.active().contains(&near));
-        assert!(animations.active().contains(&far));
+        let mut gone = moving.split(|pos| pos[0] < 16);
+        assert_eq!(gone.positions(), [[2, 64, 0]]);
+        assert_eq!(moving.positions(), [[21, 64, 0]]);
+        moving.merge(std::mem::take(&mut gone));
+        assert_eq!(moving.positions(), [[21, 64, 0], [2, 64, 0]]);
     }
 
     #[test]
@@ -1431,7 +1580,7 @@ mod tests {
         let held = HashMap::from([(ferrite_region::ChunkPos(0, 0), 1)]);
         let tracking = Arc::default();
         let world = super::super::fluid::RegionFluidWorld::new(&source, &held, &tracking);
-        assert!(operation(&world, [13, 70, 14], Direction::East, true).is_none());
+        assert!(extension(&world, [13, 70, 14]).is_none());
     }
 
     #[tokio::test]
@@ -1454,16 +1603,10 @@ mod tests {
         let held = HashMap::from([(ferrite_region::ChunkPos(0, 0), 1)]);
         let tracking = Arc::default();
         let world = super::super::fluid::RegionFluidWorld::new(&source, &held, &tracking);
-        let operation = operation(&world, [14, 70, 0], Direction::East, false).unwrap();
-        assert!(operation.moves.is_empty());
-        assert_eq!(
-            operation
-                .edits
-                .iter()
-                .map(|&(pos, _, _)| pos)
-                .collect::<HashSet<_>>(),
-            HashSet::from([[14, 70, 0], [15, 70, 0]])
-        );
+        let operation = retraction(&world, [14, 70, 0], EventKind::Retract, false).unwrap();
+        assert_eq!(operation.moving.len(), 1, "only the base itself");
+        let edited: Vec<_> = operation.edits.iter().map(|&(pos, _, _)| pos).collect();
+        assert_eq!(edited, [[14, 70, 0], [15, 70, 0]]);
     }
 }
 
@@ -1610,10 +1753,17 @@ mod unsupported_settings_tests {
             let moved = state(name);
             grid.0.insert([0, 64, 0], base("east", "false"));
             grid.0.insert([1, 64, 0], moved);
-            let operation = operation(&grid, [0, 64, 0], Direction::East, true)
-                .unwrap_or_else(|| panic!("{name} can be pushed"));
-            for (pos, _, next) in operation.edits {
+            let operation =
+                extension(&grid, [0, 64, 0]).unwrap_or_else(|| panic!("{name} can be pushed"));
+            for &(pos, _, next) in &operation.edits {
                 grid.0.insert(pos, u16::try_from(next).unwrap());
+            }
+            assert!(
+                !grid.0.values().any(|&s| s == moved),
+                "{name}: it is on the move"
+            );
+            for block in operation.moving {
+                grid.0.insert(block.pos, block.state);
             }
             let copies = grid.0.values().filter(|&&s| s == moved).count();
             assert_eq!(copies, 1, "{name}: pushing must not duplicate the block");

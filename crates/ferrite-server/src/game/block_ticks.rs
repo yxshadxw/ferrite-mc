@@ -17,7 +17,8 @@ pub(super) enum BlockTick {
     ComposterReady,
     /// Vanilla `FrogspawnBlock.tick`: hatch tadpoles and remove the frogspawn.
     FrogspawnHatch,
-    /// `SugarCaneBlock.tick` and the like: a plant without its support breaks.
+    /// `SugarCaneBlock.tick` and the like: a plant without its support breaks. Scaffolding, leaves,
+    /// bubble columns and hanging spikes do what their own `tick` does.
     Unsupported,
     /// `CoralBlock.tick`: a coral without water dies.
     CoralDeath,
@@ -93,7 +94,9 @@ impl BlockTicks {
     pub(super) fn merge(&mut self, other: Self) {
         for (pos, due, kind) in other.due {
             if self.scheduled.insert((pos, kind)) {
-                self.due.push((pos, due, kind));
+                // The two clocks need not agree.
+                let left = due.saturating_sub(other.clock);
+                self.due.push((pos, self.clock.wrapping_add(left), kind));
             }
         }
     }
@@ -101,19 +104,21 @@ impl BlockTicks {
     /// Advances the queue by one tick and returns the entries that are due, in schedule order.
     pub(super) fn take_due(&mut self) -> Vec<(Pos, BlockTick)> {
         self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
         let mut due = Vec::new();
-        let mut index = 0;
-        while index < self.due.len() {
-            let (pos, at, kind) = self.due[index];
-            if at > self.clock {
-                index += 1;
-                continue;
+        self.due.retain(|&(pos, at, kind)| {
+            if at <= clock {
+                due.push((pos, at, kind));
             }
-            self.due.swap_remove(index);
-            self.scheduled.remove(&(pos, kind));
-            due.push((pos, kind));
+            at > clock
+        });
+        due.sort_by_key(|&(_, at, _)| at);
+        let due: Vec<_> = (due.into_iter())
+            .map(|(pos, _, kind)| (pos, kind))
+            .collect();
+        for entry in &due {
+            self.scheduled.remove(entry);
         }
-        due.sort_by_key(|&(pos, kind)| (self.clock, pos, kind as u8));
         due
     }
 }

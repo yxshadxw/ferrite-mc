@@ -25,7 +25,9 @@ pub const GRAVITY: f64 = 0.05;
 /// Vanilla `LlamaSpit` gravity per tick.
 pub const LLAMA_SPIT_GRAVITY: f64 = 0.06;
 /// Vanilla arrow drag (`0.99`).
-pub const DRAG: f64 = 0.99;
+pub const DRAG: f64 = 0.99_f32 as f64;
+/// The drag of thrown things in water.
+const WATER_DRAG: f64 = 0.8_f32 as f64;
 /// Vanilla `AbstractArrow` despawn age (`1200` ticks).
 pub const LIFETIME: u32 = 1200;
 /// Vanilla full-draw arrow speed.
@@ -352,8 +354,8 @@ pub fn new_arrow(
 ) -> EntityRecord {
     let mut data = EntityData::new(allocate_id(), random_uuid(), arrow_type(), WIDTH, HEIGHT);
     let horizontal = (vel.x * vel.x + vel.z * vel.z).sqrt();
-    data.yaw = (-vel.x).atan2(vel.z).to_degrees() as f32;
-    data.pitch = (-vel.y).atan2(horizontal).to_degrees() as f32;
+    data.yaw = vel.x.atan2(vel.z).to_degrees() as f32;
+    data.pitch = vel.y.atan2(horizontal).to_degrees() as f32;
     data.head_yaw = data.yaw;
     define_projectile_metadata(&mut data.metadata, Kind::Arrow, false);
     data.arrow = Some(ArrowState {
@@ -820,7 +822,7 @@ pub fn tick_thrown(
                 let in_water = store
                     .bbox(key)
                     .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
-                let drag = if in_water { 0.8 } else { DRAG };
+                let drag = if in_water { WATER_DRAG } else { DRAG };
                 vel.y -= store.gravity(key, POTION_GRAVITY);
                 vel.x *= drag;
                 vel.y *= drag;
@@ -830,7 +832,7 @@ pub fn tick_thrown(
                 let in_water = store
                     .bbox(key)
                     .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
-                let drag = if in_water { 0.8 } else { DRAG };
+                let drag = if in_water { WATER_DRAG } else { DRAG };
                 vel.y -= store.gravity(key, EXPERIENCE_BOTTLE_GRAVITY);
                 vel.x *= drag;
                 vel.y *= drag;
@@ -840,7 +842,7 @@ pub fn tick_thrown(
                 let in_water = store
                     .bbox(key)
                     .is_some_and(|area| physics::fluid_height(blocks, area, false) > 0.0);
-                let drag = if in_water { 0.8 } else { DRAG };
+                let drag = if in_water { WATER_DRAG } else { DRAG };
                 vel.y -= store.gravity(key, THROWN_GRAVITY);
                 vel.x *= drag;
                 vel.y *= drag;
@@ -849,13 +851,16 @@ pub fn tick_thrown(
         }
         store.set_vel(key, vel);
         let from = store.pos(key).unwrap_or_default();
-        physics::move_entity(store, key, vel, blocks);
-        let pos = store.pos(key).unwrap_or_default();
+        // `ThrowableProjectile.tick`: it flies along a line up to the first block.
+        let wall = block_on_path(blocks, from, from + vel);
+        let pos = wall.as_ref().map_or(from + vel, |wall| wall.at);
+        store.set_pos(key, pos);
+        turn(store, key, vel);
         if shot && kind != Kind::ShulkerBullet {
             // `ThrowableProjectile.tick` moves it before `Projectile.tick` tells of the shot.
             post_shot(store, key, state.owner);
         }
-        let block = store.bbox(key).map(|bbox| collision_block(pos, vel, bbox));
+        let block = wall.as_ref().map(|wall| wall.block);
         let cell = [
             pos.x.floor() as i32,
             pos.y.floor() as i32,
@@ -942,20 +947,14 @@ pub fn tick_thrown(
             HitTarget::Mob(target) | HitTarget::Thing(target) => allows(Meets::Entity(target)),
             HitTarget::Block { .. } => true,
         });
-        if hit.is_none()
-            && store.flags(key).is_some_and(|flags| {
-                flags.has(Flags::HORIZONTAL_COLLISION) || flags.has(Flags::VERTICAL_COLLISION)
-            })
-            && {
-                let (at, face) = match block_on_path(blocks, from, from + vel) {
-                    Some(wall) => (wall.block, Some(wall.face)),
-                    None => (block.unwrap_or(cell), None),
-                };
-                // The edge of the loaded world stops it too, but is no block.
-                blocks.block_state(at[0], at[1], at[2]).is_none() || allows(Meets::Block(at, face))
-            }
+        // The edge of the loaded world stops it too, but is no block.
+        if let Some(wall) = wall.filter(|_| hit.is_none())
+            && let at = wall.block
+            && (blocks.block_state(at[0], at[1], at[2]).is_none()
+                || allows(Meets::Block(at, Some(wall.face))))
         {
-            let adjacent = cell;
+            let (dx, dy, dz) = wall.face.step();
+            let adjacent = [at[0] + dx, at[1] + dy, at[2] + dz];
             land(store, &mut landings, HitTarget::Block { adjacent }, block);
             continue;
         }
@@ -1146,31 +1145,25 @@ fn remove(store: &mut EntityStore, key: EntityKey) {
     }
 }
 
-/// The block cell a collision stopped a projectile in. The entity's center can still sit in the
-/// air cell before a partial collision shape such as a decorated pot, so use the leading bbox
-/// face along the movement axis (with a tiny inset on the negative axes).
-fn collision_block(pos: Vec3, vel: Vec3, bbox: AABB) -> [i32; 3] {
-    let mut block = [
-        pos.x.floor() as i32,
-        pos.y.floor() as i32,
-        pos.z.floor() as i32,
-    ];
-    const EPSILON: f64 = 1.0e-6;
-    if vel.x > EPSILON {
-        block[0] = bbox.max.x.floor() as i32;
-    } else if vel.x < -EPSILON {
-        block[0] = (bbox.min.x - EPSILON).floor() as i32;
-    } else if vel.z > EPSILON {
-        block[2] = bbox.max.z.floor() as i32;
-    } else if vel.z < -EPSILON {
-        block[2] = (bbox.min.z - EPSILON).floor() as i32;
-    }
-    if vel.y > EPSILON {
-        block[1] = bbox.max.y.floor() as i32;
-    } else if vel.y < -EPSILON {
-        block[1] = (bbox.min.y - EPSILON).floor() as i32;
-    }
-    block
+/// `Projectile.updateRotation`: it turns a fifth of the way towards where it flies.
+fn turn(store: &mut EntityStore, key: EntityKey, vel: Vec3) {
+    let Some(data) = store.data_mut(key) else {
+        return;
+    };
+    let nearer = |from: f32, to: f64| {
+        let to = to.to_degrees() as f32;
+        let from = if to - from < -180.0 {
+            from - 360.0
+        } else if to - from >= 180.0 {
+            from + 360.0
+        } else {
+            from
+        };
+        from + 0.2 * (to - from)
+    };
+    data.pitch = nearer(data.pitch, vel.y.atan2(vel.x.hypot(vel.z)));
+    data.yaw = nearer(data.yaw, vel.x.atan2(vel.z));
+    data.head_yaw = data.yaw;
 }
 
 /// Where the segment `from..to` first meets a block (`Level.clip` with the collision shapes).
@@ -1422,9 +1415,17 @@ pub fn tick_arrows_with_parts_blocks_and_anger(
         let scale = |vel: Vec3, drag: f64| Vec3::new(vel.x * drag, vel.y * drag, vel.z * drag);
         let mut vel = store.vel(key).unwrap_or_default();
         if in_water {
-            vel = scale(vel, if kind == Kind::Trident { DRAG } else { 0.6 });
+            vel = scale(
+                vel,
+                if kind == Kind::Trident {
+                    DRAG
+                } else {
+                    f64::from(0.6_f32)
+                },
+            );
         }
         store.set_vel(key, vel);
+        turn(store, key, vel);
         // `AbstractArrow.stepMoveAndHit`: the path of this tick is a line; the nearest thing on it
         // is hit, however fast the arrow flies.
         let from = store.pos(key).unwrap_or_default();

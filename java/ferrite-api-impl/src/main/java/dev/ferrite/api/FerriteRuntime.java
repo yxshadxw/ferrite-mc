@@ -20,6 +20,7 @@ import dev.ferrite.api.scheduler.FerriteAsyncScheduler;
 import dev.ferrite.api.scheduler.FerriteGlobalRegionScheduler;
 import dev.ferrite.api.scheduler.FerriteRegionScheduler;
 import dev.ferrite.api.scheduler.FerriteScheduler;
+import dev.ferrite.api.scheduler.Regions;
 import dev.ferrite.api.scoreboard.FerriteScoreboardManager;
 import dev.ferrite.api.server.FerriteServer;
 import dev.ferrite.api.world.FerriteWorld;
@@ -67,10 +68,15 @@ public final class FerriteRuntime {
     private volatile int maxPlayers;
     private volatile int currentTick;
     private volatile int moment;
+    private final java.util.concurrent.atomic.AtomicInteger moments =
+            new java.util.concurrent.atomic.AtomicInteger();
     /** By identity: two objects for the same slots may both have changes. */
     private final Map<Flushed, Boolean> touched =
             java.util.Collections.synchronizedMap(new java.util.IdentityHashMap<>());
-    private final List<Mirror> mirrors = new ArrayList<>();
+    private final List<Mirror> mirrors = new java.util.concurrent.CopyOnWriteArrayList<>();
+    /** Set on the threads of regions while they run a task of a plugin. */
+    private final ThreadLocal<InRegion> region = new ThreadLocal<>();
+    private volatile Regions regions = Regions.HOSTED;
     private final int port;
 
     private final FerriteMainThread mainThread;
@@ -93,7 +99,8 @@ public final class FerriteRuntime {
     /** In the order plugins see them; replaced as a whole when a world comes. */
     private volatile Map<String, FerriteWorld> worlds = Map.of();
     private final dev.ferrite.api.entity.EntityNotes entityMetadata = new dev.ferrite.api.entity.EntityNotes();
-    private final Map<UUID, FerritePlayer> players = new LinkedHashMap<>();
+    /** In the order they came; replaced as a whole on the thread of the plugins. */
+    private volatile Map<UUID, FerritePlayer> players = Map.of();
     /** Players plugins have met before they came in. */
     private final Map<UUID, FerritePlayer> arriving = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -242,8 +249,68 @@ public final class FerriteRuntime {
         return servicesManager;
     }
 
+    /**
+     * Whether this thread may use everything of the API: the one thread of the plugins, or that of
+     * a region which runs a task for a plugin.
+     */
     public boolean isPrimaryThread() {
-        return mainThread.isPrimaryThread();
+        return mainThread.isPrimaryThread() || inRegion();
+    }
+
+    /** Whether this is the thread of a region that runs a task for a plugin. */
+    public boolean inRegion() {
+        return region.get() != null;
+    }
+
+    public Regions regions() {
+        return regions;
+    }
+
+    public void setRegions(Regions value) {
+        regions = Objects.requireNonNull(value, "value");
+    }
+
+    /** What a region has read and changed during one task, apart from all other threads. */
+    private static final class InRegion {
+        private final int moment;
+        private final Map<Flushed, Boolean> touched = new java.util.IdentityHashMap<>();
+
+        private InRegion(int moment) {
+            this.moment = moment;
+        }
+    }
+
+    /** Runs a task of a plugin on the thread of a region. */
+    public void runInRegion(Runnable task) {
+        region.set(new InRegion(moments.incrementAndGet()));
+        try {
+            task.run();
+            flush();
+        } finally {
+            region.remove();
+        }
+    }
+
+    /**
+     * Runs something on the one thread of the plugins, from the thread of a region too. The region
+     * waits for it, which is safe because the thread of the plugins never waits for a region.
+     */
+    public <T> T callOnPluginThread(Callable<T> action) {
+        Objects.requireNonNull(action, "action");
+        if (mainThread.isPrimaryThread()) {
+            return callUnchecked(action);
+        }
+        flush();
+        Future<T> future = mainThread.submit(() -> {
+            nextMoment();
+            try {
+                return action.call();
+            } finally {
+                flush();
+            }
+        });
+        regions.wake();
+        return await(future);
     }
 
     public void requirePrimaryThread(String operation) {
@@ -260,7 +327,10 @@ public final class FerriteRuntime {
         if (isPrimaryThread()) {
             return callUnchecked(action);
         }
-        Future<T> future = mainThread.submit(action);
+        return await(mainThread.submit(action));
+    }
+
+    private static <T> T await(Future<T> future) {
         try {
             return future.get();
         } catch (InterruptedException exception) {
@@ -288,22 +358,26 @@ public final class FerriteRuntime {
         nextMoment();
         mainThread.runWaiting();
         scheduler.tick();
-        mirrors.removeIf(mirror -> !mirror.tick());
+        if (!mirrors.isEmpty()) {
+            mirrors.removeIf(mirror -> !mirror.tick());
+        }
         flush();
     }
 
     /** Counts the ticks and events: what was read of the players in another moment is old. */
     public int moment() {
-        return moment;
+        InRegion here = region.get();
+        return here == null ? moment : here.moment;
     }
 
     public void nextMoment() {
-        moment++;
+        moment = moments.incrementAndGet();
     }
 
     /** A plugin has stacks of this inventory in its hands and may change them. */
     public void touched(Flushed inventory) {
-        touched.put(inventory, true);
+        InRegion here = region.get();
+        (here == null ? touched : here.touched).put(inventory, true);
     }
 
     /** The windows over slots that are kept elsewhere. */
@@ -313,6 +387,13 @@ public final class FerriteRuntime {
 
     /** Sends the server what plugins changed on the stacks they were given. */
     public void flush() {
+        InRegion here = region.get();
+        if (here != null) {
+            List<Flushed> changed = List.copyOf(here.touched.keySet());
+            here.touched.clear();
+            changed.forEach(Flushed::flush);
+            return;
+        }
         if (touched.isEmpty()) {
             return;
         }
@@ -427,15 +508,22 @@ public final class FerriteRuntime {
         if (player.getServer() != server) {
             throw new IllegalArgumentException("player belongs to another Ferrite runtime");
         }
-        if (players.putIfAbsent(player.getUniqueId(), player) != null) {
+        if (players.containsKey(player.getUniqueId())) {
             throw new IllegalStateException("Player " + player.getName() + " is already online");
         }
+        changePlayers(online -> online.put(player.getUniqueId(), player));
         arriving.remove(player.getUniqueId());
         player.state().setOnline(true);
         player.state().touchLastPlayed();
         PlayerJoinEvent event = new PlayerJoinEvent(player, message);
         pluginManager.callEvent(event);
         return event.joinMessage();
+    }
+
+    private void changePlayers(java.util.function.Consumer<Map<UUID, FerritePlayer>> change) {
+        Map<UUID, FerritePlayer> online = new LinkedHashMap<>(players);
+        change.accept(online);
+        players = online;
     }
 
     /** The player of this id, who is made now unless a plugin has already met them on the way in. */
@@ -484,7 +572,7 @@ public final class FerriteRuntime {
                         ? PlayerQuitEvent.QuitReason.KICKED
                         : PlayerQuitEvent.QuitReason.DISCONNECTED);
         pluginManager.callEvent(event);
-        players.remove(uniqueId);
+        changePlayers(online -> online.remove(uniqueId));
         player.forgetPermissions();
         player.state().setOnline(false);
         player.state().touchLastPlayed();

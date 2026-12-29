@@ -23,12 +23,12 @@ public final class FerriteGlobalRegionScheduler implements GlobalRegionScheduler
 
     @Override
     public ScheduledTask run(Plugin plugin, Consumer<ScheduledTask> task) {
-        return scheduler.scheduleSyncFolia(plugin, task, 1L, 0L);
+        return scheduler.scheduleSyncFolia(null, plugin, task, 1L, 0L);
     }
 
     @Override
     public ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> task, long delayTicks) {
-        return scheduler.scheduleSyncFolia(plugin, task, Math.max(1L, delayTicks), 0L);
+        return scheduler.scheduleSyncFolia(null, plugin, task, Math.max(1L, delayTicks), 0L);
     }
 
     @Override
@@ -38,7 +38,7 @@ public final class FerriteGlobalRegionScheduler implements GlobalRegionScheduler
             long initialDelayTicks,
             long periodTicks) {
         return scheduler.scheduleSyncFolia(
-                plugin, task, Math.max(1L, initialDelayTicks), Math.max(1L, periodTicks));
+                null, plugin, task, Math.max(1L, initialDelayTicks), Math.max(1L, periodTicks));
     }
 
     @Override

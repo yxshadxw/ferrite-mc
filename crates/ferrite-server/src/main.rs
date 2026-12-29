@@ -575,7 +575,7 @@ Ferrite Server
 USAGE:
   ferrite-server [OPTIONS]
   ferrite-server fetch [version] [--force] [--root <dir>]
-  ferrite-server convert <anvil-to-fworld|fworld-to-anvil|snapshot|verify|recompress> ...
+  ferrite-server convert <upgrade|anvil-to-fworld|fworld-to-anvil|snapshot|verify|recompress> ...
   ferrite-server plugin-convert <inspect|scaffold|auto-build|scan-dir> ...
 
 OPTIONS:
@@ -1101,6 +1101,9 @@ async fn run_server(
             .or(config.world)
             .unwrap_or_else(|| std::path::PathBuf::from("world")),
     );
+    if let Some(world) = &effective_world {
+        ferrite_world::upgrade::check_world(world)?;
+    }
     if let Some(world) = &effective_world
         && world.join("level.dat").is_file()
     {

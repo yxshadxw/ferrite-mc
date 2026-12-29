@@ -28,6 +28,17 @@ pub trait BlockGetter {
     fn rain_at(&self, _x: i32, _y: i32, _z: i32) -> Option<bool> {
         None
     }
+
+    /// Adds the world-space boxes of the block a piston is moving through a cell.
+    fn moving_boxes(&self, _x: i32, _y: i32, _z: i32, _out: &mut Vec<AABB>) {}
+
+    /// Adds the boxes of entities that stand in the way within `area`.
+    fn entity_boxes(&self, _area: AABB, _out: &mut Vec<AABB>) {}
+
+    /// Whether lava flows as fast as in the Nether (`EnvironmentAttributes.FAST_LAVA`).
+    fn fast_lava(&self) -> bool {
+        false
+    }
 }
 
 fn state_props(state: Option<u16>) -> Option<&'static block_props::BlockProps> {
@@ -43,6 +54,28 @@ pub(crate) fn shape(state: Option<u16>) -> &'static [[f64; 6]] {
         Some(state) => block_props::collision_shape(state),
         None => &FULL,
     }
+}
+
+/// Whether a block is on its way with a piston (`minecraft:moving_piston`); what is in the way
+/// then comes from [`BlockGetter::moving_boxes`].
+pub fn is_moving(state: Option<u16>) -> bool {
+    static STATES: std::sync::LazyLock<std::ops::RangeInclusive<u16>> =
+        std::sync::LazyLock::new(|| {
+            let of = |id: u16| {
+                ferrite_data::blocks::state(id)
+                    .is_some_and(|(name, _)| name == "minecraft:moving_piston")
+            };
+            let mut ids = (0..ferrite_data::blocks::STATE_COUNT as u16).filter(|&id| of(id));
+            let first = ids.next().expect("vanilla has a moving piston");
+            first..=ids.next_back().unwrap_or(first)
+        });
+    state.is_some_and(|state| STATES.contains(&state))
+}
+
+/// How far a box gets towards `delta` (`Entity.collide` without a step up).
+pub fn collide(blocks: &impl BlockGetter, bounds: AABB, delta: Vec3) -> Vec3 {
+    let shapes = collision_boxes(blocks, bounds.expand_towards(delta));
+    collide_with_step(bounds, delta, &shapes, 0.0)
 }
 
 /// The top of a block's collision shape, `None` for a block without one.
@@ -71,6 +104,18 @@ fn collision_boxes_into(blocks: &impl BlockGetter, area: AABB, out: &mut Vec<AAB
                 }
                 let boxes = shape(state);
                 if boxes.is_empty() {
+                    if is_moving(state) {
+                        let before = out.len();
+                        blocks.moving_boxes(x, y, z, out);
+                        let mut index = before;
+                        while index < out.len() {
+                            if out[index].intersects(area) {
+                                index += 1;
+                            } else {
+                                out.remove(index);
+                            }
+                        }
+                    }
                     continue;
                 }
                 let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
@@ -83,6 +128,7 @@ fn collision_boxes_into(blocks: &impl BlockGetter, area: AABB, out: &mut Vec<AAB
             }
         }
     }
+    blocks.entity_boxes(area, out);
 }
 
 /// Whether `area` overlaps no block collision box (vanilla `noCollision`), without heap
@@ -99,6 +145,13 @@ pub fn no_collision(blocks: &impl BlockGetter, area: AABB) -> bool {
                 }
                 let boxes = shape(state);
                 if boxes.is_empty() {
+                    if is_moving(state) {
+                        let mut moving = Vec::new();
+                        blocks.moving_boxes(x, y, z, &mut moving);
+                        if moving.iter().any(|b| b.intersects(area)) {
+                            return false;
+                        }
+                    }
                     continue;
                 }
                 let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
@@ -111,7 +164,9 @@ pub fn no_collision(blocks: &impl BlockGetter, area: AABB) -> bool {
             }
         }
     }
-    true
+    let mut entities = Vec::new();
+    blocks.entity_boxes(area, &mut entities);
+    entities.is_empty()
 }
 
 /// Vanilla `Mth.equal`.
@@ -123,10 +178,87 @@ fn block_pos(v: Vec3) -> (i32, i32, i32) {
     (v.x.floor() as i32, v.y.floor() as i32, v.z.floor() as i32)
 }
 
+/// How far below its feet the block lies that affects how an entity moves.
+pub const BELOW: f64 = 0.500_001_f32 as f64;
+
 /// Vanilla `getOnPos(offset)` without a supporting-block search: the block `offset` below the
 /// feet.
 pub fn on_pos(pos: Vec3, offset: f64) -> (i32, i32, i32) {
     block_pos(Vec3::new(pos.x, pos.y - offset, pos.z))
+}
+
+/// `Entity.getOnPos` with the block that carries the entity (`mainSupportingBlockPos`): of all
+/// blocks under its box the one whose centre is nearest.
+pub fn carrying_pos(
+    blocks: &impl BlockGetter,
+    bounds: AABB,
+    pos: Vec3,
+    moved: Vec3,
+    offset: f64,
+) -> (i32, i32, i32) {
+    let straight = on_pos(pos, offset);
+    let carrying = carrying_block(blocks, bounds, pos).or_else(|| {
+        // It went over the edge just now: what it stood on still counts for this tick.
+        let back = Vec3::new(-moved.x, 0.0, -moved.z);
+        (back != Vec3::ZERO)
+            .then(|| carrying_block(blocks, bounds.move_by(back), pos))
+            .flatten()
+    });
+    match carrying {
+        // A fence or a wall counts itself, though it is higher than a block.
+        Some(at) if offset <= 0.5 && at.1 < straight.1 && high(blocks, at) => at,
+        Some((x, _, z)) => (x, straight.1, z),
+        None => straight,
+    }
+}
+
+/// Whether a block has a shape higher than itself.
+fn high(blocks: &impl BlockGetter, (x, y, z): (i32, i32, i32)) -> bool {
+    (shape(blocks.block_state(x, y, z)).iter()).any(|b| b[4] > 1.0)
+}
+
+/// `CollisionGetter.findSupportingBlock`: of the blocks under a box the one nearest to `pos`.
+fn carrying_block(blocks: &impl BlockGetter, bounds: AABB, pos: Vec3) -> Option<(i32, i32, i32)> {
+    let sole = AABB::new(
+        bounds.min.x,
+        bounds.min.y - 1.0E-6,
+        bounds.min.z,
+        bounds.max.x,
+        bounds.min.y,
+        bounds.max.z,
+    );
+    let carries = |(x, y, z): (i32, i32, i32)| {
+        let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+        (shape(blocks.block_state(x, y, z)).iter()).any(|b| {
+            AABB::new(b[0], b[1], b[2], b[3], b[4], b[5])
+                .move_by(offset)
+                .intersects(sole)
+        })
+    };
+    // Mostly the block right under the middle is there, and then none is nearer.
+    let middle = block_pos(Vec3::new(pos.x, sole.min.y, pos.z));
+    if carries(middle) {
+        return Some(middle);
+    }
+    let mut best: Option<(f64, (i32, i32, i32))> = None;
+    let (lo, hi) = (block_pos(sole.min), block_pos(sole.max));
+    for y in lo.1 - 1..=hi.1 {
+        for z in lo.2..=hi.2 {
+            for x in lo.0..=hi.0 {
+                let (dx, dy, dz) = (
+                    f64::from(x) + 0.5 - pos.x,
+                    f64::from(y) + 0.5 - pos.y,
+                    f64::from(z) + 0.5 - pos.z,
+                );
+                let distance = dx * dx + dy * dy + dz * dz;
+                // Of two that are as near the later one counts.
+                if best.is_none_or(|(least, _)| distance <= least) && carries((x, y, z)) {
+                    best = Some((distance, (x, y, z)));
+                }
+            }
+        }
+    }
+    best.map(|(_, at)| at)
 }
 
 /// Friction of the block at `at`; unloaded blocks count as ordinary blocks.
@@ -150,7 +282,7 @@ fn speed_factor(blocks: &impl BlockGetter, at: (i32, i32, i32)) -> f64 {
 ///
 /// Both heights come from one pass over the area: each block state is read and classified once
 /// instead of repeating the scan for water and lava separately.
-pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
+pub fn fluid_heights(blocks: &impl BlockGetter, bounds: AABB) -> (f64, f64) {
     enum Fluid {
         Water(u8),
         Lava(u8),
@@ -169,8 +301,11 @@ pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
     };
     let mut water_height: f64 = 0.0;
     let mut lava_height: f64 = 0.0;
+    // `Entity.getFluidInteractionBox`: touching a side is not being inside.
+    let area = bounds.deflate_all(0.001);
     let (x0, y0, z0) = block_pos(area.min);
-    let (x1, y1, z1) = block_pos(area.max);
+    let hi = |v: f64| v.ceil() as i32 - 1;
+    let (x1, y1, z1) = (hi(area.max.x), hi(area.max.y), hi(area.max.z));
     for x in x0..=x1 {
         for z in z0..=z1 {
             let mut water_top: Option<(i32, u8, bool)> = None;
@@ -208,15 +343,25 @@ pub fn fluid_heights(blocks: &impl BlockGetter, area: AABB) -> (f64, f64) {
                 }
             }
             if let Some((y, amount, full)) = water_top {
-                let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
+                let top = f64::from(y)
+                    + if full {
+                        1.0
+                    } else {
+                        f64::from(f32::from(amount) / 9.0)
+                    };
                 if top >= area.min.y {
-                    water_height = water_height.max(top - area.min.y);
+                    water_height = water_height.max(top - bounds.min.y);
                 }
             }
             if let Some((y, amount, full)) = lava_top {
-                let top = f64::from(y) + if full { 1.0 } else { f64::from(amount) / 9.0 };
+                let top = f64::from(y)
+                    + if full {
+                        1.0
+                    } else {
+                        f64::from(f32::from(amount) / 9.0)
+                    };
                 if top >= area.min.y {
-                    lava_height = lava_height.max(top - area.min.y);
+                    lava_height = lava_height.max(top - bounds.min.y);
                 }
             }
         }
@@ -230,121 +375,232 @@ pub fn fluid_height(blocks: &impl BlockGetter, area: AABB, lava: bool) -> f64 {
     if lava { lava_height } else { water }
 }
 
-/// Horizontal flow direction pushed onto an entity intersecting flowing water (or lava),
-/// matching vanilla `FlowingFluid.getFlow` averaged across overlapping fluid cells.
-pub fn fluid_push(blocks: &impl BlockGetter, area: AABB, lava: bool) -> Vec3 {
-    let fluid_level = |x: i32, y: i32, z: i32| -> Option<f64> {
-        let state = blocks.block_state(x, y, z)?;
-        if state == 0 {
-            return None;
-        }
-        let (kind, amount, _) = state_props(Some(state))?.fluid?;
-        let matches = match kind {
-            FluidKind::Water | FluidKind::FlowingWater => !lava,
-            FluidKind::Lava | FluidKind::FlowingLava => lava,
-            FluidKind::Other(_) => false,
-        };
-        if !matches {
-            return None;
-        }
-        let above_same = blocks
-            .block_state(x, y + 1, z)
-            .and_then(|s| state_props(Some(s)))
-            .and_then(|p| p.fluid)
-            .is_some_and(|(k, _, _)| match k {
-                FluidKind::Water | FluidKind::FlowingWater => !lava,
-                FluidKind::Lava | FluidKind::FlowingLava => lava,
-                FluidKind::Other(_) => false,
-            });
-        Some(if above_same {
-            1.0
-        } else {
-            f64::from(amount) / 9.0
-        })
+/// `Fluid.getOwnHeight` of the matching fluid at a block, 0 without any and `None` for the other
+/// fluid, with whether it is falling.
+fn own_height(state: Option<u16>, lava: bool) -> Option<(f32, bool)> {
+    if state == Some(0) {
+        return Some((0.0, false));
+    }
+    let Some((kind, amount, falling)) = state_props(state).and_then(|p| p.fluid) else {
+        return Some((0.0, false));
     };
-    let mut sum_x = 0.0;
-    let mut sum_z = 0.0;
+    let matches = match kind {
+        FluidKind::Water | FluidKind::FlowingWater => !lava,
+        FluidKind::Lava | FluidKind::FlowingLava => lava,
+        FluidKind::Other(_) => false,
+    };
+    matches.then(|| (f32::from(amount) / 9.0, falling))
+}
+
+/// The height of the water in a cell (`FluidState.getHeight`) and whether it is a source.
+pub(crate) fn water_in(blocks: &impl BlockGetter, x: i32, y: i32, z: i32) -> Option<(f32, bool)> {
+    let state = blocks.block_state(x, y, z);
+    let (own, _) = own_height(state, false).filter(|(height, _)| *height > 0.0)?;
+    let above = own_height(blocks.block_state(x, y + 1, z), false);
+    let height = if above.is_some_and(|(height, _)| height > 0.0) {
+        1.0
+    } else {
+        own
+    };
+    let source = state_props(state)
+        .and_then(|props| props.fluid)
+        .is_some_and(|(kind, ..)| kind == FluidKind::Water);
+    Some((height, source))
+}
+
+/// Whether the horizontal face of a block towards (`dx`, `dz`) is closed, so water falling along
+/// it pulls down (`FlowingFluid.isSolidFace`).
+fn closed_face(state: Option<u16>, dx: i32, dz: i32) -> bool {
+    let Some(props) = state_props(state) else {
+        return false;
+    };
+    let name = state
+        .and_then(ferrite_data::blocks::state)
+        .map_or("", |(name, _)| name);
+    if matches!(name, "minecraft:ice" | "minecraft:frosted_ice") {
+        return false;
+    }
+    if props.full_collision {
+        return true;
+    }
+    let boxes = shape(state);
+    let touches = |b: &[f64; 6]| match (dx, dz) {
+        (1, _) => b[3] >= 1.0,
+        (-1, _) => b[0] <= 0.0,
+        (_, 1) => b[5] >= 1.0,
+        _ => b[2] <= 0.0,
+    };
+    let (low, high) = if dx == 0 { (0, 3) } else { (2, 5) };
+    boxes.iter().any(touches)
+        && (0..256).all(|cell| {
+            let u = (f64::from(cell % 16) + 0.5) / 16.0;
+            let v = (f64::from(cell / 16) + 0.5) / 16.0;
+            boxes
+                .iter()
+                .any(|b| touches(b) && b[low] <= u && u <= b[high] && b[1] <= v && v <= b[4])
+        })
+}
+
+/// `FlowingFluid.getFlow` of the fluid with height `own` at a block.
+fn flow(blocks: &impl BlockGetter, at: (i32, i32, i32), own: (f32, bool), lava: bool) -> Vec3 {
+    const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+    let (x, y, z) = at;
+    let (own, falling) = own;
+    let (mut flow_x, mut flow_z) = (0.0_f64, 0.0_f64);
+    for (dx, dz) in SIDES {
+        let state = blocks.block_state(x + dx, y, z + dz);
+        let Some((height, _)) = own_height(state, lava) else {
+            continue;
+        };
+        let mut drop = 0.0_f32;
+        if height == 0.0 {
+            let closed = state != Some(0)
+                && (state_props(state).is_none_or(|p| p.blocks_motion)
+                    || state
+                        .and_then(ferrite_data::blocks::state)
+                        .is_some_and(|(name, _)| name.ends_with("_sign")));
+            if !closed
+                && let Some((below, _)) =
+                    own_height(blocks.block_state(x + dx, y - 1, z + dz), lava)
+                && below > 0.0
+            {
+                drop = own - (below - 0.888_888_9_f32);
+            }
+        } else {
+            drop = own - height;
+        }
+        if drop != 0.0 {
+            flow_x += f64::from(dx as f32 * drop);
+            flow_z += f64::from(dz as f32 * drop);
+        }
+    }
+    let mut flow = Vec3::new(flow_x, 0.0, flow_z);
+    if falling {
+        let same = |state| own_height(state, lava).is_some_and(|(height, _)| height > 0.0);
+        let closed = |y: i32, dx: i32, dz: i32| {
+            let state = blocks.block_state(x + dx, y, z + dz);
+            !same(state) && closed_face(state, dx, dz)
+        };
+        if SIDES
+            .iter()
+            .any(|&(dx, dz)| closed(y, dx, dz) || closed(y + 1, dx, dz))
+        {
+            flow = flow.normalize();
+            flow.y -= 6.0;
+        }
+    }
+    flow.normalize()
+}
+
+/// Where the current of the fluid an entity stands in goes (`EntityFluidInteraction`): every
+/// cell of the fluid counts, less while the entity is less than 0.4 deep. Only players feel how
+/// strong it is, everything else is pushed evenly.
+fn mean_current(blocks: &impl BlockGetter, bounds: AABB, lava: bool) -> Vec3 {
+    let area = bounds.deflate_all(0.001);
+    let mut depth = 0.0_f64;
+    let mut sum = Vec3::ZERO;
     let (x0, y0, z0) = block_pos(area.min);
-    let (x1, y1, z1) = block_pos(area.max);
+    let hi = |v: f64| v.ceil() as i32 - 1;
+    let (x1, y1, z1) = (hi(area.max.x), hi(area.max.y), hi(area.max.z));
     for x in x0..=x1 {
-        for z in z0..=z1 {
-            for y in y0..=y1 {
-                let Some(my_h) = fluid_level(x, y, z) else {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let Some(own) = own_height(blocks.block_state(x, y, z), lava) else {
                     continue;
                 };
-                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    let (nx, nz) = (x + dx, z + dz);
-                    if let Some(nb_h) = fluid_level(nx, y, nz) {
-                        let diff = my_h - nb_h;
-                        if diff != 0.0 {
-                            sum_x += f64::from(dx) * diff;
-                            sum_z += f64::from(dz) * diff;
-                        }
-                    } else if blocks
-                        .block_state(nx, y, nz)
-                        .is_none_or(|s| !ferrite_data::block_props::get(s).blocks_motion)
-                        && let Some(below_h) = fluid_level(nx, y - 1, nz)
-                    {
-                        let diff = my_h - (below_h - 1.0);
-                        sum_x += f64::from(dx) * diff;
-                        sum_z += f64::from(dz) * diff;
-                    }
+                if own.0 == 0.0 {
+                    continue;
                 }
+                let above = own_height(blocks.block_state(x, y + 1, z), lava);
+                let height = if above.is_some_and(|(height, _)| height > 0.0) {
+                    1.0
+                } else {
+                    f64::from(own.0)
+                };
+                let top = f64::from(y) + height;
+                if top < area.min.y {
+                    continue;
+                }
+                depth = depth.max(top - bounds.min.y);
+                let mut current = flow(blocks, (x, y, z), own, lava);
+                if depth < 0.4 {
+                    current = current * depth;
+                }
+                sum += current;
             }
         }
     }
-    let len = sum_x.hypot(sum_z);
-    if len > 1e-6 {
-        Vec3::new(sum_x / len, 0.0, sum_z / len)
-    } else {
-        Vec3::ZERO
+    if sum.length_sqr() < f64::from(1.0E-5_f32) {
+        return Vec3::ZERO;
     }
+    sum.normalize()
 }
 
-/// How much of its fall speed an entity keeps when it lands at `pos`
-/// (`Block.updateEntityMovementAfterFallOn` of the block 0.2 below the feet): a slime block
-/// rebounds it (`SlimeBlock.bounceUp`, 1.0 for a living entity and 0.8 otherwise), a bed at
-/// 0.66 of that (`BedBlock.bounceUp`), anything else absorbs it.
-pub fn landing_restitution(blocks: &impl BlockGetter, pos: Vec3, living: bool) -> f64 {
-    let (x, y, z) = on_pos(pos, 0.2);
+/// The speed of an entity after the current of the water, or without any the lava, it stands in
+/// (`Entity.updateFluidInteraction`).
+pub fn drift(blocks: &impl BlockGetter, bounds: AABB, vel: Vec3) -> Vec3 {
+    let (water, lava) = fluid_heights(blocks, bounds);
+    drift_at(blocks, bounds, vel, water, lava)
+}
+
+/// [`drift`] with the depths already known.
+pub fn drift_at(blocks: &impl BlockGetter, bounds: AABB, vel: Vec3, water: f64, lava: f64) -> Vec3 {
+    const LEAST: f64 = 0.004_500_000_000_000_000_5;
+    let strength = if water > 0.0 {
+        0.014
+    } else if lava <= 0.0 {
+        return vel;
+    } else if blocks.fast_lava() {
+        0.007
+    } else {
+        0.002_333_333_333_333_333_5
+    };
+    let current = mean_current(blocks, bounds, water <= 0.0);
+    if current == Vec3::ZERO {
+        return vel;
+    }
+    let mut push = current * strength;
+    if vel.x.abs() < 0.003 && vel.z.abs() < 0.003 && push.length() < LEAST {
+        push = push.normalize() * LEAST;
+    }
+    vel + push
+}
+
+/// How much of its fall speed an entity gets back when it lands on the block at `at`
+/// (`Entity.getBlockBounciness`): all of it on slime, three quarters on a bed or a shelf
+/// mushroom, and what is not alive a fifth less.
+pub fn landing_restitution(
+    blocks: &impl BlockGetter,
+    (x, y, z): (i32, i32, i32),
+    living: bool,
+) -> f64 {
     let Some(state) = blocks.block_state(x, y, z) else {
         return 0.0;
     };
-    if state == 0 {
-        return 0.0;
-    }
-    // O(1) lookup table (0 = normal, 1 = slime_block, 2 = *_bed) avoids string lookups on every
-    // grounded mob on every tick.
-    static BOUNCE_TABLE: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
-    let table = BOUNCE_TABLE.get_or_init(|| {
-        let mut t = vec![0u8; ferrite_data::blocks::STATE_COUNT];
-        for (id, slot) in t.iter_mut().enumerate() {
-            if let Some((name, _)) = ferrite_data::blocks::state(id as u16) {
-                if name == "minecraft:slime_block" {
-                    *slot = 1;
-                } else if name.ends_with("_bed") {
-                    *slot = 2;
-                }
-            }
-        }
-        t.into_boxed_slice()
+    // A table avoids string lookups on every grounded mob on every tick.
+    static BOUNCE: std::sync::OnceLock<Box<[f32]>> = std::sync::OnceLock::new();
+    let table = BOUNCE.get_or_init(|| {
+        (0..ferrite_data::blocks::STATE_COUNT)
+            .map(|id| match ferrite_data::blocks::state(id as u16) {
+                Some(("minecraft:slime_block", _)) => 1.0,
+                Some(("minecraft:shelf_mushroom", _)) => 0.75,
+                Some((name, _)) if name.ends_with("_bed") => 0.75,
+                _ => 0.0,
+            })
+            .collect()
     });
-    match table.get(usize::from(state)).copied().unwrap_or(0) {
-        1 => {
-            if living {
-                1.0
-            } else {
-                0.8
-            }
-        }
-        2 => {
-            if living {
-                0.66
-            } else {
-                0.66 * 0.8
-            }
-        }
-        _ => 0.0,
+    let bounce = table.get(usize::from(state)).copied().unwrap_or(0.0);
+    f64::from(if living { bounce } else { bounce * 0.8 })
+}
+
+/// `Entity.getGravity` of what a kind of entity falls with.
+fn own_gravity(data: &crate::store::EntityData) -> f64 {
+    if data.mob.is_some() {
+        0.08
+    } else if data.orb.is_some() {
+        0.03
+    } else {
+        0.04
     }
 }
 
@@ -373,6 +629,14 @@ pub fn move_entity_with_step(
         flags.set(Flags::VERTICAL_COLLISION, false);
         store.set_flags_at(dense, flags);
         return;
+    }
+    let mut delta = delta;
+    let stuck = store.data_slice()[dense].stuck;
+    if stuck.length_sqr() > 1.0E-7 {
+        // `Entity.stuckSpeedMultiplier`: a web lets it creep on and takes all its speed.
+        delta = Vec3::new(delta.x * stuck.x, delta.y * stuck.y, delta.z * stuck.z);
+        store.data_at_mut(dense).stuck = Vec3::ZERO;
+        store.set_vel_at(dense, Vec3::ZERO);
     }
     thread_local! {
         static COLLISION_SCRATCH: std::cell::RefCell<Vec<AABB>> =
@@ -434,24 +698,45 @@ pub fn move_entity_with_step(
             vel.z = 0.0;
         }
         if vertical {
-            // `Block.updateEntityMovementAfterFallOn`: stop, except on a bouncy block.
-            let living = store.data_slice()[dense].mob.is_some();
-            let restitution = if delta.y < 0.0 {
-                landing_restitution(blocks, pos, living)
+            // `Entity.restituteMovementAfterCollisions`: stop, except on a bouncy block, which
+            // throws it back with what is left of the tick.
+            let data = &store.data_slice()[dense];
+            let gravity = if flags.has(Flags::NO_GRAVITY) {
+                0.0
+            } else {
+                own_gravity(data)
+            };
+            let restitution = if -vel.y > gravity && delta.y < 0.0 {
+                let ground = carrying_pos(blocks, store.boxes()[dense], pos, movement, 0.2);
+                landing_restitution(blocks, ground, data.mob.is_some())
             } else {
                 0.0
             };
             vel.y = if restitution > 0.0 {
-                -delta.y * restitution
+                let part = movement.y / delta.y;
+                let drag = 1.0 + part * (f64::from(0.98_f32) - 1.0);
+                (part * gravity - vel.y) * drag * restitution
             } else {
                 0.0
             };
         }
     }
-    if vel.x != 0.0 || vel.z != 0.0 {
+    // `AbstractMinecart.getBlockSpeedFactor`: what lies under a rail does not slow a cart.
+    let on_rail = || {
+        let (x, y, z) = block_pos(pos);
+        store.data_slice()[dense].minecart.is_some()
+            && blocks
+                .block_state(x, y, z)
+                .and_then(ferrite_data::blocks::state)
+                .is_some_and(|(name, _)| name.ends_with("rail"))
+    };
+    if (vel.x != 0.0 || vel.z != 0.0) && !on_rail() {
         let here = speed_factor(blocks, block_pos(pos));
         let factor = if here == 1.0 {
-            speed_factor(blocks, on_pos(pos, 0.999_999))
+            speed_factor(
+                blocks,
+                carrying_pos(blocks, store.boxes()[dense], pos, movement, BELOW),
+            )
         } else {
             here
         };
@@ -462,7 +747,167 @@ pub fn move_entity_with_step(
     store.set_flags_at(dense, flags);
 }
 
-/// Moves an entity by `delta` with zero step-up.
+/// What the blocks an entity went through did to it, besides its motion.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Touched {
+    pub lava: bool,
+    pub water: bool,
+    /// The damage of the fire.
+    pub fire: f32,
+    pub cactus: bool,
+}
+
+/// `Entity.applyEffectsFromBlocks` of what is not alive and came from `from`: webs and powder
+/// snow hold it, honey slows its slide, bubbles lift or pull it.
+pub fn touch_blocks(
+    store: &mut EntityStore,
+    key: EntityKey,
+    from: Vec3,
+    blocks: &impl BlockGetter,
+) -> Touched {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        None,
+        Web,
+        Snow,
+        Honey,
+        BubblesUp,
+        BubblesDown,
+        Fire,
+        SoulFire,
+        Cactus,
+        Fluid,
+    }
+    static KINDS: std::sync::OnceLock<Box<[Kind]>> = std::sync::OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        (0..ferrite_data::blocks::STATE_COUNT)
+            .map(|id| match ferrite_data::blocks::state(id as u16) {
+                Some(("minecraft:cobweb", _)) => Kind::Web,
+                Some(("minecraft:powder_snow", _)) => Kind::Snow,
+                Some(("minecraft:honey_block", _)) => Kind::Honey,
+                Some(("minecraft:bubble_column", props)) => {
+                    if props.contains(&("drag", "true")) {
+                        Kind::BubblesDown
+                    } else {
+                        Kind::BubblesUp
+                    }
+                }
+                Some(("minecraft:fire", _)) => Kind::Fire,
+                Some(("minecraft:soul_fire", _)) => Kind::SoulFire,
+                Some(("minecraft:cactus", _)) => Kind::Cactus,
+                _ if block_props::get(id as u16).fluid.is_some() => Kind::Fluid,
+                _ => Kind::None,
+            })
+            .collect()
+    });
+    let mut touched = Touched::default();
+    let Some(dense) = store.dense(key) else {
+        return touched;
+    };
+    let pos = store.positions()[dense];
+    let now = store.boxes()[dense].deflate_all(f64::from(1.0E-5_f32));
+    let before = now.move_by(from - pos);
+    let on_ground = store.all_flags()[dense].has(Flags::ON_GROUND);
+    let half = store.data_slice()[dense].width / 2.0;
+    let mut vel = store.velocities()[dense];
+    let mut stuck = store.data_slice()[dense].stuck;
+    let way = now.union(before);
+    let far = (pos - from).length_sqr() > 1.0;
+    let (lo, hi) = (block_pos(way.min), block_pos(way.max));
+    for y in lo.1..=hi.1 {
+        for x in lo.0..=hi.0 {
+            for z in lo.2..=hi.2 {
+                let Some(state) = blocks.block_state(x, y, z).filter(|&state| state != 0) else {
+                    continue;
+                };
+                let kind = kinds.get(usize::from(state)).copied().unwrap_or(Kind::None);
+                if kind == Kind::None {
+                    continue;
+                }
+                let cell = AABB::new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0).move_by(Vec3::new(
+                    f64::from(x),
+                    f64::from(y),
+                    f64::from(z),
+                ));
+                let stays = now.intersects(cell);
+                // A long way is walked in steps that miss no block.
+                let passed = || {
+                    before.intersects(cell)
+                        || far
+                            && (1..32).any(|step| {
+                                let part = f64::from(step) / 32.0;
+                                before.move_by((pos - from) * part).intersects(cell)
+                            })
+                };
+                if !stays && !passed() {
+                    continue;
+                }
+                match kind {
+                    Kind::Web => stuck = Vec3::new(0.25, f64::from(0.05_f32), 0.25),
+                    Kind::Snow => {
+                        stuck = Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32));
+                    }
+                    Kind::Honey => {
+                        // `HoneyBlock.isSlidingDown` and `doSlideMovement`.
+                        const DRAG: f64 = 0.98_f32 as f64;
+                        let old = vel.y / DRAG + 0.08;
+                        let reach = 0.4375 + half;
+                        let beside =
+                            |at: i32, own: f64| (f64::from(at) + 0.5 - own).abs() + 1.0E-7 > reach;
+                        if !on_ground
+                            && pos.y <= f64::from(y) + 0.9375 - 1.0E-7
+                            && old < -0.08
+                            && (beside(x, pos.x) || beside(z, pos.z))
+                        {
+                            if old < -0.13 {
+                                vel.x *= -0.05 / old;
+                                vel.z *= -0.05 / old;
+                            }
+                            vel.y = (-0.05 - 0.08) * DRAG;
+                        }
+                    }
+                    Kind::BubblesUp | Kind::BubblesDown if stays => {
+                        let above = blocks.block_state(x, y + 1, z);
+                        let open = shape(above).is_empty()
+                            && state_props(above).is_none_or(|props| props.fluid.is_none());
+                        vel.y = match (kind == Kind::BubblesDown, open) {
+                            (true, true) => (vel.y - 0.03).max(-0.9),
+                            (true, false) => (vel.y - 0.03).max(-0.3),
+                            (false, true) => (vel.y + 0.1).min(1.8),
+                            (false, false) => (vel.y + 0.06).min(0.7),
+                        };
+                        touched.water = true;
+                    }
+                    Kind::BubblesUp | Kind::BubblesDown => touched.water = true,
+                    Kind::Fire => touched.fire = touched.fire.max(1.0),
+                    Kind::SoulFire => touched.fire = touched.fire.max(2.0),
+                    Kind::Cactus => touched.cactus = true,
+                    Kind::Fluid => {
+                        let lava = own_height(Some(state), true).is_some_and(|(h, _)| h > 0.0);
+                        let own = own_height(Some(state), lava).map_or(0.0, |(h, _)| h);
+                        let above = own_height(blocks.block_state(x, y + 1, z), lava);
+                        let height = if above.is_some_and(|(h, _)| h > 0.0) {
+                            1.0
+                        } else {
+                            f64::from(own)
+                        };
+                        if way.min.y < f64::from(y) + height {
+                            touched.lava |= lava;
+                            touched.water |= !lava;
+                        }
+                    }
+                    Kind::None => {}
+                }
+            }
+        }
+    }
+    store.set_vel_at(dense, vel);
+    if stuck != Vec3::ZERO {
+        store.data_at_mut(dense).stuck = stuck;
+    }
+    touched
+}
+
 /// `Entity.checkFallDamage` of what is no mob: things that drop are heard when they land.
 fn post_landing(store: &EntityStore, key: EntityKey, dense: usize, blocks: &impl BlockGetter) {
     let data = &store.data_slice()[dense];
@@ -475,6 +920,7 @@ fn post_landing(store: &EntityStore, key: EntityKey, dense: usize, blocks: &impl
     game_event::post_from(game_event::Event::HitGround, store, key, ground);
 }
 
+/// Moves an entity by `delta` with zero step-up.
 pub fn move_entity(
     store: &mut EntityStore,
     key: EntityKey,
@@ -588,7 +1034,7 @@ pub(crate) mod tests {
         both.blocks.insert((0, 65, 0), water);
         let (water_depth, lava_depth) = fluid_heights(&both, mixed);
         assert!((water_depth - 2.0).abs() < 1e-12, "{water_depth}");
-        assert!((lava_depth - 8.0 / 9.0).abs() < 1e-12, "{lava_depth}");
+        assert!((lava_depth - 8.0 / 9.0).abs() < 1e-7, "{lava_depth}");
         assert!((friction(&world, (0, 63, 0)) - 0.6).abs() < 1e-6);
     }
 
@@ -603,11 +1049,14 @@ pub(crate) mod tests {
             (5, 63, 0),
             ferrite_data::blocks::default_state("red_bed").unwrap(),
         );
-        let at = |x: f64| Vec3::new(x, 64.0, 0.5);
-        assert_eq!(landing_restitution(&world, at(0.5), true), 1.0);
-        assert_eq!(landing_restitution(&world, at(0.5), false), 0.8);
-        assert!((landing_restitution(&world, at(5.5), true) - 0.66).abs() < 1e-9);
-        assert_eq!(landing_restitution(&world, at(9.5), true), 0.0);
+        let at = |x: i32| (x, 63, 0);
+        assert_eq!(landing_restitution(&world, at(0), true), 1.0);
+        assert_eq!(
+            landing_restitution(&world, at(0), false),
+            f64::from(0.8_f32)
+        );
+        assert_eq!(landing_restitution(&world, at(5), true), 0.75);
+        assert_eq!(landing_restitution(&world, at(9), true), 0.0);
 
         // A zombie falling at 0.9 b/t onto slime leaves with +0.9, onto stone with 0.
         let drop = |x: f64| {
@@ -622,8 +1071,25 @@ pub(crate) mod tests {
             move_entity_with_step(&mut store, key, fall, &world, 0.6);
             store.vel(key).unwrap().y
         };
-        assert!((drop(0.5) - 0.9).abs() < 1e-9);
-        assert!((drop(5.5) - 0.594).abs() < 1e-9);
+        // A third of the tick's way was left, so a third of the gravity and drag counts.
+        let back = (0.9 + 0.08 / 3.0) * (1.0 - 0.02 / 3.0);
+        assert!((drop(0.5) - back).abs() < 1e-7, "{}", drop(0.5));
+        // The bed is lower: 0.7375 of the 0.9 were fallen.
+        let part = 0.7375 / 0.9;
+        let back = (0.9 + 0.08 * part) * (1.0 - 0.02 * part) * 0.75;
+        assert!((drop(5.5) - back).abs() < 1e-7, "{}", drop(5.5));
         assert_eq!(drop(9.5), 0.0);
+    }
+
+    #[test]
+    fn what_went_over_an_edge_still_counts_as_standing_on_it() {
+        let mut world = TestWorld::flat(0);
+        let ice = ferrite_data::blocks::default_state("ice").unwrap();
+        world.blocks.insert((0, 63, 0), ice);
+        let feet = Vec3::new(1.2, 64.0, 0.5);
+        let bounds = AABB::new(1.075, 64.0, 0.375, 1.325, 64.25, 0.625);
+        let on = |moved| carrying_pos(&world, bounds, feet, moved, BELOW);
+        assert_eq!(on(Vec3::new(0.3, 0.0, 0.0)), (0, 63, 0));
+        assert_eq!(on(Vec3::ZERO), (1, 63, 0));
     }
 }

@@ -111,6 +111,8 @@ pub struct EntityData {
     pub effects: ActiveEffects,
     /// Block state carried by a falling block (vanilla `FallingBlockEntity.blockState`).
     pub block_state: Option<u16>,
+    /// How that falling block falls and what becomes of it.
+    pub falling: Option<Box<crate::falling::Falling>>,
     /// Remaining fuse ticks of a primed TNT entity (vanilla `PrimedTnt.fuse`).
     pub fuse: Option<i32>,
     /// Creator/owner UUID for traceable non-mob entities (`PrimedTnt.owner`, `AreaEffectCloud.owner`).
@@ -140,6 +142,8 @@ pub struct EntityData {
     pub minecart: Option<crate::vehicle::MinecartState>,
     /// `Entity.remainingFireTicks` of a vehicle; mobs keep theirs in their own state.
     pub burning: i32,
+    /// `Entity.stuckSpeedMultiplier`: how much of its next step a web leaves it.
+    pub stuck: Vec3,
     /// The last paddle input a client sent for a boat.
     pub boat: Option<crate::vehicle::BoatState>,
     /// Scoreboard tags (`/tag`), which entity selectors match with `tag=`.
@@ -209,6 +213,7 @@ impl EntityData {
             spawn_data: 0,
             effects: ActiveEffects::default(),
             block_state: None,
+            falling: None,
             fuse: None,
             origin_owner: None,
             firework: None,
@@ -223,6 +228,7 @@ impl EntityData {
             absorbed: Vec::new(),
             minecart: None,
             burning: 0,
+            stuck: Vec3::ZERO,
             boat: None,
             tags: BTreeSet::new(),
             extra: ferrite_nbt::Compound::new(),
@@ -255,6 +261,7 @@ impl EntityData {
             spawn_data: self.spawn_data,
             effects: self.effects.clone(),
             block_state: self.block_state,
+            falling: self.falling.clone(),
             fuse: self.fuse,
             origin_owner: self.origin_owner,
             firework: self.firework.clone(),
@@ -269,6 +276,7 @@ impl EntityData {
             absorbed: self.absorbed.clone(),
             minecart: self.minecart.clone(),
             burning: self.burning,
+            stuck: self.stuck,
             boat: self.boat,
             tags: self.tags.clone(),
             extra: self.extra.clone(),

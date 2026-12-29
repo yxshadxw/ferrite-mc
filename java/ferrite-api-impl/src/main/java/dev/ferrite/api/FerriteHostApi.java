@@ -67,7 +67,7 @@ import org.bukkit.plugin.java.JavaPlugin;
  */
 public final class FerriteHostApi implements HostApi {
     private HostContext context;
-    private FerriteRuntime runtime;
+    private volatile FerriteRuntime runtime;
     private NmsHost nmsHost;
     private NmsHandleProvider nmsProvider;
     private boolean tickPumpScheduled;
@@ -175,6 +175,9 @@ public final class FerriteHostApi implements HostApi {
                 classLoader));
         try {
             JavaPlugin bukkitPlugin = preparation.create(classLoader, spec.main());
+            if (spec.foliaSupported()) {
+                activeRuntime.plugins().supportsRegions(bukkitPlugin);
+            }
             activeRuntime.attachPlugin(
                     bukkitPlugin,
                     description,
@@ -217,6 +220,32 @@ public final class FerriteHostApi implements HostApi {
             return answer == null ? sessionEvent(activeRuntime, name, payload) : answer;
         } finally {
             activeRuntime.flush();
+        }
+    }
+
+    @Override
+    public void runRegionTask(long task, boolean owned) {
+        FerriteRuntime activeRuntime = runtime;
+        if (activeRuntime == null) {
+            return;
+        }
+        if (owned) {
+            activeRuntime.scheduler().runPosted((int) task);
+            return;
+        }
+        activeRuntime.nextMoment();
+        try {
+            activeRuntime.scheduler().runWithoutRegion((int) task);
+        } finally {
+            activeRuntime.flush();
+        }
+    }
+
+    @Override
+    public void runWaiting() {
+        FerriteRuntime activeRuntime = runtime;
+        if (activeRuntime != null) {
+            activeRuntime.mainThread().runWaiting();
         }
     }
 

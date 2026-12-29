@@ -174,15 +174,27 @@ public class FerriteInventory implements Inventory, Flushed {
     }
 
     /** The slots, as the server has them now unless a plugin changed them. */
-    private synchronized ItemStack[] contents() {
-        if (reading || !source.remote() || readAt == runtime.moment()) {
+    private ItemStack[] contents() {
+        if (upToDate()) {
+            return slots;
+        }
+        // Another object for the same slots may have changes of this call. This one is not locked
+        // meanwhile: the thread of another region may be writing the two the other way round.
+        flush();
+        runtime.flush();
+        return read();
+    }
+
+    private synchronized boolean upToDate() {
+        return reading || !source.remote() || readAt == runtime.moment();
+    }
+
+    private synchronized ItemStack[] read() {
+        if (upToDate()) {
             return slots;
         }
         reading = true;
         try {
-            // Another object for the same slots may have changes of this call.
-            flush();
-            runtime.flush();
             readAt = runtime.moment();
             JsonObject filled = source.read();
             if (filled != null) {

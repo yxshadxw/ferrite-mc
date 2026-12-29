@@ -452,6 +452,39 @@ impl PluginHost {
         Ok(())
     }
 
+    /// Runs a task that plugins gave a region, on the calling thread: the one of that region.
+    pub fn run_region_task(&self, task: i64) -> Result<()> {
+        match self.inner.jvm {
+            Some(jvm) if self.is_running() => protocol::call_java_task(jvm, task, true),
+            _ => Ok(()),
+        }
+    }
+
+    /// Has the thread of the plugins run a task for a region that is not there. Does not wait.
+    pub fn run_task_without_region(&self, task: i64) {
+        self.post(move |jvm| protocol::call_java_task(jvm, task, false));
+    }
+
+    /// Has the thread of the plugins do what other threads wait for, before the next tick.
+    /// Does not wait.
+    pub fn wake(&self) {
+        self.post(|jvm| {
+            jvm.call_static::<()>("dev/ferrite/host/Bootstrap", "runWaiting", "()V", &[])
+                .map_err(|error| HostError::Jvm(error.to_string()))
+        });
+    }
+
+    fn post(&self, work: impl FnOnce(Jvm) -> Result<()> + Send + 'static) {
+        let (Some(jvm), Some(thread)) = (self.inner.jvm, &self.inner.host_thread) else {
+            return;
+        };
+        thread.post(Box::new(move || {
+            if let Err(error) = work(jvm) {
+                tracing::warn!(%error, "work of the plugins failed");
+            }
+        }));
+    }
+
     /// Installs the server-owned world/region state adapter.
     ///
     /// The adapter can be installed after the host has started: STARTUP plugins load before the
@@ -1082,6 +1115,14 @@ impl HostThread {
                 millis: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             }),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(HostError::HostThreadStopped),
+        }
+    }
+
+    /// Queues a job without waiting for it; a stopped thread drops it.
+    fn post(&self, job: Job) {
+        let jobs = self.jobs.lock();
+        if let Some(sender) = &*jobs.unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            let _ = sender.send(job);
         }
     }
 

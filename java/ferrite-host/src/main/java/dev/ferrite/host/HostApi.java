@@ -41,6 +41,17 @@ public interface HostApi {
         return EventResult.pass();
     }
 
+    /**
+     * Runs a task that was given to a region. {@code owned} says that this is the thread of the
+     * region; it may then run at the same time as anything else.
+     */
+    default void runRegionTask(long task, boolean owned) {
+    }
+
+    /** Runs what other threads sent to the thread of the plugins, which is this one. */
+    default void runWaiting() {
+    }
+
     /** Runs a plugin command. Returning {@code notHandled()} leaves it to the server. */
     default CommandResult runCommand(CommandOrigin origin, String line) throws Exception {
         return CommandResult.notHandled();

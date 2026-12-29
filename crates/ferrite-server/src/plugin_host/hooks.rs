@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::game::plugin_types::{
     BlockBreak, BlockInteract, BlockPosition, CommandSender, Error, EventAnswer, InteractAction,
     MessageContent, PlayerCommand, PlayerMove, PluginCommand, PluginCommandResult, PluginMessage,
-    ServerHooks,
+    RegionTask, ServerHooks,
 };
 
 /// Upper bound on deferred block events, so a stalled tick loop cannot grow without limit.
@@ -309,6 +309,20 @@ impl ServerHooks for HostHooks {
             }),
         );
         Ok(true)
+    }
+
+    fn take_region_tasks(&self) -> Vec<RegionTask> {
+        super::regions::take()
+    }
+
+    fn run_region_task(&self, task: RegionTask) -> Result<(), Error> {
+        self.host
+            .run_region_task(task.id)
+            .map_err(|error| Error::InvalidEvent(error.to_string()))
+    }
+
+    fn region_task_without_region(&self, task: RegionTask) {
+        self.host.run_task_without_region(task.id);
     }
 
     fn tick(&self) -> Result<(), Error> {

@@ -1631,7 +1631,8 @@ fn summon_action(ctx: &CommandContext<Source>, with_pos: bool) -> Result<i32, Co
     // A bolt is a strike of its own, not an entity a later command could want.
     if key != "minecraft:lightning_bolt" {
         let hard = state.difficulty == 3;
-        let made = super::entity_save::summoned(key, pos, &nbt, uuid, hard);
+        let made =
+            ferrite_entity::sketch(|| super::entity_save::summoned(key, pos, &nbt, uuid, hard));
         let Some(made) = made else {
             drop(state);
             // `ItemEntity` without an item: vanilla makes one and drops it at once.

@@ -819,8 +819,18 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
                 );
             }
         }
-        if let Some(item) = ferrite_entity::arrow::pickup_stack(data).and_then(|s| s.to_nbt().ok())
-        {
+        use ferrite_entity::arrow::Kind;
+        let plain = match ferrite_entity::arrow::kind_of(data) {
+            Some(Kind::Snowball | Kind::Egg | Kind::EnderPearl | Kind::ExperienceBottle) => {
+                Some(props.key)
+            }
+            Some(Kind::Fireball | Kind::SmallFireball) => Some("minecraft:fire_charge"),
+            _ => None,
+        };
+        let item = ferrite_entity::arrow::pickup_stack(data)
+            .or_else(|| ferrite_item::item_id(plain?).map(ferrite_item::ItemStack::new))
+            .and_then(|stack| stack.to_nbt().ok());
+        if let Some(item) = item {
             c.insert(
                 if abstract_arrow { "item" } else { "Item" }.into(),
                 Tag::Compound(item),
@@ -1230,6 +1240,16 @@ fn own_fields(record: &EntityRecord) -> Option<Compound> {
     }
     if let Some(state) = data.block_state {
         c.insert("BlockState".into(), Tag::Int(i32::from(state)));
+    }
+    if let Some(falling) = &data.falling {
+        let flag = |on: bool| Tag::Byte(i8::from(on));
+        c.insert("Time".into(), Tag::Int(falling.time));
+        c.insert("fall_distance".into(), Tag::Double(falling.fell));
+        c.insert("DropItem".into(), flag(falling.drop_item));
+        c.insert("CancelDrop".into(), flag(falling.cancel_drop));
+        c.insert("HurtEntities".into(), flag(falling.hurts));
+        c.insert("FallHurtAmount".into(), Tag::Float(falling.damage));
+        c.insert("FallHurtMax".into(), Tag::Int(falling.most));
     }
     if super::entity_chest::slots(props.key).is_some() {
         super::entity_chest::save(data.uuid, &mut c);
@@ -2015,7 +2035,19 @@ fn build(saved: &Compound) -> Option<EntityRecord> {
                 .then(|| ferrite_data::blocks::default_state("minecraft:sand"))
                 .flatten()
         });
-    if data.block_state.is_some() {
+    if let Some(state) = data.block_state {
+        // An anvil that is summoned hurts, but for nothing unless it is told how much.
+        let falling = ferrite_entity::falling::Falling::of(state);
+        let flag = |key: &str, or: bool| int(c, key).map_or(or, |value| value != 0);
+        data.falling = Some(Box::new(ferrite_entity::falling::Falling {
+            time: int(c, "Time").unwrap_or(0),
+            fell: number(c, "fall_distance").unwrap_or(0.0),
+            drop_item: flag("DropItem", true),
+            cancel_drop: flag("CancelDrop", false),
+            hurts: flag("HurtEntities", falling.hurts),
+            damage: float(c, "FallHurtAmount").unwrap_or(0.0),
+            most: int(c, "FallHurtMax").unwrap_or(40),
+        }));
         use ferrite_protocol::packets::play::MetaValue;
         let start_pos = ferrite_protocol::types::BlockPos::new(
             pos.x.floor() as i32,

@@ -445,6 +445,10 @@ impl ServerHooks for ProfiledHooks {
         self.inner.run_region_task(task)
     }
 
+    fn region_task_without_region(&self, task: RegionTask) {
+        self.inner.region_task_without_region(task);
+    }
+
     fn take_entity_tasks(&self) -> Vec<EntityTask> {
         self.inner.take_entity_tasks()
     }

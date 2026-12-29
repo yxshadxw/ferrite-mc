@@ -7,6 +7,7 @@
 
 use crate::metadata::{boat as boat_meta, minecart as minecart_meta, vehicle as vehicle_meta};
 use crate::physics::{self, BlockGetter};
+use crate::push::{self, Riders};
 use crate::store::{EntityData, EntityRecord, EntityStore, Flags};
 use crate::{allocate_id, random_uuid};
 use ferrite_math::Vec3;
@@ -65,19 +66,33 @@ pub const ALL_MINECART_TYPES: [&str; 7] = [
 pub const FUEL_TICKS_PER_ITEM: i32 = 3600;
 /// Vanilla `MinecartFurnace.MAX_FUEL_TICKS`.
 pub const MAX_FUEL_TICKS: i32 = 32000;
-/// Vanilla `MinecartFurnace.getMaxSpeed`: half an ordinary minecart's rail speed.
-pub const FURNACE_MAX_SPEED: f64 = 0.2;
 
 /// The last paddle input a client sent for a boat (`ServerboundPaddleBoatPacket`).
 /// Vanilla stores this on `AbstractBoat` and mirrors it into the paddle metadata.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BoatState {
     pub left: bool,
     pub right: bool,
-    /// Whether the hull was in water last tick (`AbstractBoat.oldStatus`).
+    /// Whether the hull was in water last tick.
     pub afloat: bool,
+    /// Where the hull was last tick (`AbstractBoat.status`), `None` before the first.
+    pub status: Option<BoatStatus>,
+    /// `AbstractBoat.lastYd`: the vertical speed of the last move.
+    pub last_fall: f64,
     /// Ticks with water over the whole hull (`AbstractBoat.outOfControlTicks`).
     pub out_of_control: u8,
+}
+
+/// `AbstractBoat.Status`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoatStatus {
+    /// The surface is at this height.
+    InWater(f64),
+    UnderWater,
+    UnderFlowingWater,
+    /// The mean friction of the ground.
+    OnLand(f32),
+    InAir,
 }
 
 /// `AbstractBoat.outOfControlTicks` from which a sunken boat throws its riders out.
@@ -107,11 +122,15 @@ pub struct MinecartState {
     pub hopper_off: bool,
     /// `Entity.fallDistance`; only a TNT cart cares.
     pub fall_distance: f64,
+    /// `Entity.wasTouchingWater`: water slows a cart from the next tick on.
+    pub in_water: bool,
+    /// `AbstractMinecart.flipped`: the cart looks against the way it rolls.
+    pub flipped: bool,
 }
 
 impl MinecartState {
     /// Vanilla `MinecartFurnace.addFuel`: accepts one item while the cart stays at or below the
-    /// 32000-tick cap, and aims the push from the player towards the cart.
+    /// 32000-tick cap, and a lit one is pushed away from the player.
     pub fn add_furnace_fuel(&mut self, cart: Vec3, from: Vec3) -> bool {
         if self.fuel + FUEL_TICKS_PER_ITEM > MAX_FUEL_TICKS {
             return false;
@@ -270,9 +289,9 @@ pub fn tick_vehicles(store: &mut EntityStore, blocks: &impl BlockGetter) {
 pub fn tick_vehicles_with_riders(
     store: &mut EntityStore,
     blocks: &impl BlockGetter,
-    has_rider: &impl Fn(uuid::Uuid) -> bool,
+    riders: &impl Riders,
 ) {
-    let _ = tick_vehicles_full(store, blocks, has_rider);
+    let _ = tick_vehicles_full(store, blocks, riders);
 }
 
 /// [`tick_vehicles_with_riders`] plus functional minecart side effects (`tnt_minecart`
@@ -281,9 +300,9 @@ pub fn tick_vehicles_with_riders(
 pub fn tick_vehicles_full(
     store: &mut EntityStore,
     blocks: &impl BlockGetter,
-    has_rider: &impl Fn(uuid::Uuid) -> bool,
+    riders: &impl Riders,
 ) -> Vec<VehicleEvent> {
-    tick_vehicles_full_with_speed(store, blocks, has_rider, 8.0)
+    tick_vehicles_full_with_speed(store, blocks, riders, 8.0)
 }
 
 /// [`tick_vehicles_full`] with the `max_minecart_speed` game rule. The rule is in blocks per
@@ -291,7 +310,7 @@ pub fn tick_vehicles_full(
 pub fn tick_vehicles_full_with_speed(
     store: &mut EntityStore,
     blocks: &impl BlockGetter,
-    has_rider: &impl Fn(uuid::Uuid) -> bool,
+    riders: &impl Riders,
     max_minecart_speed: f64,
 ) -> Vec<VehicleEvent> {
     let mut events = Vec::new();
@@ -314,34 +333,26 @@ pub fn tick_vehicles_full_with_speed(
             recover(data);
         }
         if is_boat_name(key_name) {
-            count_sunken(store, key, blocks);
-            if has_rider(uuid) {
-                animate_paddles(store, key);
-            } else {
-                tick_boat(store, key, blocks);
-                clear_paddles(store, key);
-            }
+            let from = store.pos(key).unwrap_or_default();
+            tick_boat(store, key, blocks, riders);
+            hold(store, key, from, blocks);
             touch_blocks(store, key, blocks, &mut events);
+            push::boat_meets(store, key, riders);
         } else if is_minecart_name(key_name) {
             let short_name = bare(key_name);
-            touch_blocks(store, key, blocks, &mut events);
-            tick_minecart(
+            let ridden = riders.crew(uuid) > 0;
+            let activator = tick_minecart(
                 store,
                 key,
                 blocks,
                 short_name,
                 max_minecart_speed,
-                has_rider(uuid),
+                riders,
                 &mut events,
             );
-            let activator = store
-                .pos(key)
-                .and_then(|pos| rail_below(blocks, pos))
-                .filter(|(rail_name, _)| *rail_name == "activator_rail")
-                .map(|(_, props)| props.iter().any(|&(k, v)| k == "powered" && v == "true"));
             if short_name == "minecart" && activator == Some(true) {
                 // `Minecart.activateMinecart`: riders get off and the cart shakes.
-                if has_rider(uuid) {
+                if ridden {
                     events.push(VehicleEvent::Eject { vehicle: uuid });
                 }
                 if let Some(data) = store.data_mut(key)
@@ -368,10 +379,8 @@ pub fn tick_vehicles_full_with_speed(
                     events.push(VehicleEvent::HopperSuck { cart: key });
                 }
             } else if short_name == "command_block_minecart"
+                && activator == Some(true)
                 && let Some(pos) = store.pos(key)
-                && let Some((rail_name, props)) = rail_below(blocks, pos)
-                && rail_name == "activator_rail"
-                && props.iter().any(|&(k, v)| k == "powered" && v == "true")
             {
                 // Vanilla `MinecartCommandBlock.activateMinecart`: a powered activator rail
                 // runs the command at most once every four ticks.
@@ -502,6 +511,13 @@ fn recover(data: &mut EntityData) {
     }
 }
 
+/// Webs, honey and the like act twice a tick on a vehicle.
+fn hold(store: &mut EntityStore, key: crate::EntityKey, from: Vec3, blocks: &impl BlockGetter) {
+    for _ in 0..2 {
+        physics::touch_blocks(store, key, from, blocks);
+    }
+}
+
 /// `Entity.baseTick` and the `entityInside` of the blocks the vehicle stands in: it burns, and
 /// lava, fire and cacti hurt it.
 fn touch_blocks(
@@ -620,22 +636,6 @@ fn tick_tnt(
     }
 }
 
-/// `AbstractBoat.tick`: counts how long water has been over the hull.
-fn count_sunken(store: &mut EntityStore, key: crate::EntityKey, blocks: &impl BlockGetter) {
-    let Some(bbox) = store.bbox(key) else {
-        return;
-    };
-    let sunken = physics::fluid_height(blocks, bbox, false) > bbox.max.y - bbox.min.y + 0.001;
-    if let Some(data) = store.data_mut(key) {
-        let boat = data.boat.get_or_insert_default();
-        boat.out_of_control = if sunken {
-            boat.out_of_control.saturating_add(1)
-        } else {
-            0
-        };
-    }
-}
-
 /// Alternates a steered boat's paddle metadata, as `AbstractBoat` does while rowing.
 fn animate_paddles(store: &mut EntityStore, key: crate::EntityKey) {
     let Some(data) = store.data_mut(key) else {
@@ -646,7 +646,6 @@ fn animate_paddles(store: &mut EntityStore, key: crate::EntityKey) {
         .set(boat_meta::PADDLE_LEFT, MetaValue::Boolean(input.left));
     data.metadata
         .set(boat_meta::PADDLE_RIGHT, MetaValue::Boolean(input.right));
-    data.tick_count += 1;
 }
 
 fn clear_paddles(store: &mut EntityStore, key: crate::EntityKey) {
@@ -661,57 +660,226 @@ fn clear_paddles(store: &mut EntityStore, key: crate::EntityKey) {
     }
 }
 
-fn tick_boat(store: &mut EntityStore, key: crate::EntityKey, blocks: &impl BlockGetter) {
-    let Some(bbox) = store.bbox(key) else {
+/// `AbstractBoat.tick` up to its move.
+fn tick_boat(
+    store: &mut EntityStore,
+    key: crate::EntityKey,
+    blocks: &impl BlockGetter,
+    riders: &impl Riders,
+) {
+    let (Some(bbox), Some(uuid)) = (store.bbox(key), store.data(key).map(|data| data.uuid)) else {
         return;
     };
-    let fluid = physics::fluid_height(blocks, bbox, false);
-    let mut vel = store.vel(key).unwrap_or_default();
-    let was_afloat = store
+    let mut boat = store
         .data(key)
         .and_then(|data| data.boat)
-        .is_some_and(|boat| boat.afloat);
-    if fluid > 0.0
-        && !was_afloat
-        && let Some(pos) = store.pos(key)
-    {
-        // `floatBoat`: a hull that comes from the air is set on the surface at once.
-        let surface = water_surface(blocks, pos, fluid);
-        store.set_pos(key, Vec3::new(pos.x, surface - BOAT_HEIGHT + 0.101, pos.z));
-        vel.y = 0.0;
-    } else {
-        let on_ground = store
-            .flags(key)
-            .is_some_and(|flags| flags.has(Flags::ON_GROUND));
-        vel = boat_buoyancy(vel, fluid, on_ground);
-    }
+        .unwrap_or_default();
+    let before = boat.status;
+    let status = boat_status(blocks, bbox);
+    boat.status = Some(status);
+    boat.out_of_control = match status {
+        BoatStatus::UnderWater | BoatStatus::UnderFlowingWater => {
+            boat.out_of_control.saturating_add(1)
+        }
+        _ => 0,
+    };
+    boat.afloat = matches!(
+        status,
+        BoatStatus::InWater(_) | BoatStatus::UnderWater | BoatStatus::UnderFlowingWater
+    );
+    // `Entity.baseTick`: the current takes the boat along.
+    let vel = physics::drift(blocks, bbox, store.vel(key).unwrap_or_default());
     store.set_vel(key, vel);
-    physics::move_entity(store, key, vel, blocks);
     if let Some(data) = store.data_mut(key) {
-        data.boat.get_or_insert_default().afloat = fluid > 0.0;
         data.tick_count += 1;
+    }
+    if riders.steered(uuid) {
+        // The rider's client moves it.
+        store.set_vel(key, Vec3::ZERO);
+        store.data_mut(key).unwrap().boat = Some(boat);
+        animate_paddles(store, key);
+        return;
+    }
+    float_boat(store, key, blocks, &mut boat, before);
+    let vel = store.vel(key).unwrap_or_default();
+    boat.last_fall = vel.y;
+    let among = push::Among::new(store, key, vel, blocks, riders);
+    physics::move_entity(store, key, vel, &among);
+    store.data_mut(key).unwrap().boat = Some(boat);
+    clear_paddles(store, key);
+}
+
+/// The blocks from the one `low` is in to the last below `high`.
+fn cells(low: f64, high: f64) -> std::ops::Range<i32> {
+    low.floor() as i32..high.ceil() as i32
+}
+
+/// `AbstractBoat.getStatus`.
+fn boat_status(blocks: &impl BlockGetter, hull: ferrite_math::AABB) -> BoatStatus {
+    // `isUnderwater`
+    let top = hull.max.y + 0.001;
+    let mut under = false;
+    for x in cells(hull.min.x, hull.max.x) {
+        for y in cells(hull.max.y, top) {
+            for z in cells(hull.min.z, hull.max.z) {
+                if let Some((height, source)) = physics::water_in(blocks, x, y, z)
+                    && top < f64::from(y as f32 + height)
+                {
+                    if !source {
+                        return BoatStatus::UnderFlowingWater;
+                    }
+                    under = true;
+                }
+            }
+        }
+    }
+    if under {
+        return BoatStatus::UnderWater;
+    }
+    // `checkInWater`
+    let (mut level, mut inside) = (f64::MIN, false);
+    for x in cells(hull.min.x, hull.max.x) {
+        for y in cells(hull.min.y, hull.min.y + 0.001) {
+            for z in cells(hull.min.z, hull.max.z) {
+                if let Some((height, _)) = physics::water_in(blocks, x, y, z) {
+                    let surface = f64::from(y as f32 + height);
+                    level = level.max(surface);
+                    inside |= hull.min.y < surface;
+                }
+            }
+        }
+    }
+    if inside {
+        return BoatStatus::InWater(level);
+    }
+    let friction = ground_friction(blocks, hull);
+    if friction > 0.0 {
+        BoatStatus::OnLand(friction)
+    } else {
+        BoatStatus::InAir
     }
 }
 
-/// The top of the water column a hull at `pos` with `fluid` blocks of water above its keel is in.
-fn water_surface(blocks: &impl BlockGetter, pos: Vec3, fluid: f64) -> f64 {
-    let mut surface = pos.y + fluid;
-    for _ in 0..4 {
-        let above = ferrite_math::AABB::new(
-            pos.x - 0.01,
-            surface + 0.01,
-            pos.z - 0.01,
-            pos.x + 0.01,
-            surface + 0.02,
-            pos.z + 0.01,
-        );
-        let height = physics::fluid_height(blocks, above, false);
-        if height <= 0.0 {
-            break;
+/// `AbstractBoat.getGroundFriction`: the mean of the blocks right under the hull, not a number
+/// without any.
+fn ground_friction(blocks: &impl BlockGetter, hull: ferrite_math::AABB) -> f32 {
+    let sole = ferrite_math::AABB::new(
+        hull.min.x,
+        hull.min.y - 0.001,
+        hull.min.z,
+        hull.max.x,
+        hull.min.y,
+        hull.max.z,
+    );
+    let wide = |low: f64, high: f64| low.floor() as i32 - 1..high.ceil() as i32 + 1;
+    let (xs, ys, zs) = (
+        wide(sole.min.x, sole.max.x),
+        wide(sole.min.y, sole.max.y),
+        wide(sole.min.z, sole.max.z),
+    );
+    let (mut sum, mut count) = (0.0_f32, 0_u32);
+    for x in xs.clone() {
+        for z in zs.clone() {
+            let edges = u8::from(x == xs.start || x == xs.end - 1)
+                + u8::from(z == zs.start || z == zs.end - 1);
+            if edges == 2 {
+                continue;
+            }
+            for y in ys.clone() {
+                if edges > 0 && (y == ys.start || y == ys.end - 1) {
+                    continue;
+                }
+                let state = blocks.block_state(x, y, z);
+                let offset = Vec3::new(f64::from(x), f64::from(y), f64::from(z));
+                let touches = physics::shape(state).iter().any(|b| {
+                    let b = ferrite_math::AABB::new(b[0], b[1], b[2], b[3], b[4], b[5])
+                        .move_by(offset)
+                        .deflate_all(1.0E-7);
+                    b.intersects(sole)
+                });
+                let lily = || {
+                    state
+                        .and_then(ferrite_data::blocks::state)
+                        .is_some_and(|(name, _)| name == "minecraft:lily_pad")
+                };
+                if touches && !lily() {
+                    sum += physics::friction(blocks, (x, y, z)) as f32;
+                    count += 1;
+                }
+            }
         }
-        surface = above.min.y + height;
     }
-    surface
+    sum / count as f32
+}
+
+/// `AbstractBoat.getWaterLevelAbove`: the surface over a hull that fell into the water.
+fn water_level_above(blocks: &impl BlockGetter, hull: ferrite_math::AABB, last_fall: f64) -> f32 {
+    let rows = cells(hull.max.y, hull.max.y - last_fall);
+    let end = rows.end;
+    for y in rows {
+        let mut level = 0.0_f32;
+        'row: for x in cells(hull.min.x, hull.max.x) {
+            for z in cells(hull.min.z, hull.max.z) {
+                if let Some((height, _)) = physics::water_in(blocks, x, y, z) {
+                    level = level.max(height);
+                }
+                if level >= 1.0 {
+                    break 'row;
+                }
+            }
+        }
+        if level < 1.0 {
+            return y as f32 + level;
+        }
+    }
+    (end + 1) as f32
+}
+
+/// `AbstractBoat.floatBoat`.
+fn float_boat(
+    store: &mut EntityStore,
+    key: crate::EntityKey,
+    blocks: &impl BlockGetter,
+    boat: &mut BoatState,
+    before: Option<BoatStatus>,
+) {
+    let (Some(hull), Some(pos), Some(status)) = (store.bbox(key), store.pos(key), boat.status)
+    else {
+        return;
+    };
+    let mut vel = store.vel(key).unwrap_or_default();
+    if before == Some(BoatStatus::InAir)
+        && !matches!(status, BoatStatus::InAir | BoatStatus::OnLand(_))
+    {
+        // A hull that comes from the air is set on the surface at once.
+        let level = water_level_above(blocks, hull, boat.last_fall);
+        let y = f64::from(level - BOAT_HEIGHT as f32) + 0.101;
+        if physics::no_collision(blocks, hull.move_by(Vec3::new(0.0, y - pos.y, 0.0))) {
+            store.set_pos(key, Vec3::new(pos.x, y, pos.z));
+            store.set_vel(key, Vec3::new(vel.x, 0.0, vel.z));
+            boat.last_fall = 0.0;
+        }
+        boat.status = Some(BoatStatus::InWater(pos.y + BOAT_HEIGHT));
+        return;
+    }
+    let mut gravity = store.gravity(key, GRAVITY);
+    let (drag, buoyancy) = match status {
+        BoatStatus::InWater(level) => (0.9_f32, (level - pos.y) / BOAT_HEIGHT),
+        BoatStatus::UnderFlowingWater => {
+            gravity = 7.0E-4;
+            (0.9, 0.0)
+        }
+        BoatStatus::UnderWater => (0.45, f64::from(0.01_f32)),
+        BoatStatus::InAir => (0.9, 0.0),
+        BoatStatus::OnLand(friction) => (friction, 0.0),
+    };
+    vel.x *= f64::from(drag);
+    vel.z *= f64::from(drag);
+    vel.y -= gravity;
+    if buoyancy > 0.0 {
+        vel.y = (vel.y + buoyancy * (GRAVITY / 0.65)) * 0.75;
+    }
+    store.set_vel(key, vel);
 }
 
 /// Applies a client's paddle input to the boat with this UUID. Returns `false` when the UUID is
@@ -737,56 +905,49 @@ pub fn set_boat_input(store: &mut EntityStore, uuid: uuid::Uuid, left: bool, rig
     true
 }
 
-/// One tick of `AbstractBoat.floatBoat`: a hull settles 0.366 blocks deep, where its buoyancy
-/// (depth over height, times gravity over 0.65) equals gravity. A hull with water above it sinks
-/// slowly, and one on land is held back by the ground.
-pub fn boat_buoyancy(mut vel: Vec3, fluid: f64, on_ground: bool) -> Vec3 {
-    let (drag, buoyancy) = if fluid >= BOAT_HEIGHT {
-        (0.45, 0.01)
-    } else if fluid > 0.0 {
-        (0.9, fluid / BOAT_HEIGHT)
-    } else if on_ground {
-        (0.6, 0.0)
-    } else {
-        (0.9, 0.0)
-    };
-    vel.x *= drag;
-    vel.z *= drag;
-    vel.y -= GRAVITY;
-    if buoyancy > 0.0 {
-        vel.y = (vel.y + buoyancy * (GRAVITY / 0.65)) * 0.75;
-    }
-    vel
-}
-
 /// `AbstractMinecart.getDefaultGravity` and `AbstractBoat.getDefaultGravity`.
 const GRAVITY: f64 = 0.04;
 
+/// `AbstractMinecart.tick` and `OldMinecartBehavior.tick`. Returns whether the activator rail the
+/// cart was on is powered, `None` without one.
 fn tick_minecart(
     store: &mut EntityStore,
     key: crate::EntityKey,
     blocks: &impl BlockGetter,
     name: &str,
     max_minecart_speed: f64,
-    ridden: bool,
+    riders: &impl Riders,
     events: &mut Vec<VehicleEvent>,
-) {
+) -> Option<bool> {
     let pos = store.pos(key).unwrap_or(Vec3::ZERO);
     let mut vel = store.vel(key).unwrap_or_default();
     let furnace = name == "furnace_minecart";
-    let (mut fuel, mut push) = if furnace {
-        store
-            .data(key)
-            .and_then(|data| data.minecart.as_ref())
-            .map_or((0, Vec3::ZERO), |state| (state.fuel, state.push))
-    } else {
-        (0, Vec3::ZERO)
+    let (uuid, yaw, state) = {
+        let data = store.data(key)?;
+        (data.uuid, data.yaw, data.minecart.as_ref())
     };
-    // Blocks per tick (`max_minecart_speed` is in blocks per second, 8 by default).
-    let max = (max_minecart_speed.max(0.0) / 20.0).max(0.0);
-    vel.y -= store.gravity(key, GRAVITY);
-    if let Some(rail) = rail_at(blocks, pos) {
-        push = roll_on_rail(store, key, blocks, &rail, pos, vel, push, max, ridden);
+    let (mut fuel, push, in_water, mut flipped) = state
+        .map_or((0, Vec3::ZERO, false, false), |state| {
+            (state.fuel, state.push, state.in_water, state.flipped)
+        });
+    let mut roll = Roll {
+        push: if furnace { push } else { Vec3::ZERO },
+        furnace,
+        in_water,
+        ridden: riders.crew(uuid) > 0,
+        // Blocks per tick (`max_minecart_speed` is in blocks per second, 8 by default).
+        max: (max_minecart_speed.max(0.0) / 20.0)
+            * if in_water { 0.5 } else { 1.0 }
+            * match (furnace, in_water) {
+                (true, true) => 0.75,
+                (true, false) => 0.5,
+                (false, _) => 1.0,
+            },
+    };
+    vel.y -= store.gravity(key, if in_water { 0.005 } else { GRAVITY });
+    let rail = rail_at(blocks, pos);
+    if let Some(rail) = &rail {
+        roll_on_rail(store, key, blocks, rail, pos, vel, &mut roll, riders);
         if let Some(cart) = store.data_mut(key).and_then(|data| data.minecart.as_mut()) {
             cart.fall_distance = 0.0;
         }
@@ -795,13 +956,14 @@ fn tick_minecart(
         let on_ground = store
             .flags(key)
             .is_some_and(|flags| flags.has(Flags::ON_GROUND));
-        vel.x = vel.x.clamp(-max, max);
-        vel.z = vel.z.clamp(-max, max);
+        vel.x = vel.x.clamp(-roll.max, roll.max);
+        vel.z = vel.z.clamp(-roll.max, roll.max);
         if on_ground {
             vel = vel * 0.5;
         }
         store.set_vel(key, vel);
-        physics::move_entity(store, key, vel, blocks);
+        let among = push::Among::new(store, key, vel, blocks, riders);
+        physics::move_entity(store, key, vel, &among);
         let on_ground = store
             .flags(key)
             .is_some_and(|flags| flags.has(Flags::ON_GROUND));
@@ -820,41 +982,91 @@ fn tick_minecart(
             }
         }
         if !on_ground {
-            let vel = store.vel(key).unwrap_or_default() * 0.95;
+            let vel = store.vel(key).unwrap_or_default() * f64::from(0.95_f32);
             store.set_vel(key, vel);
         }
     }
+    hold(store, key, pos, blocks);
+    touch_blocks(store, key, blocks, events);
+    // The cart looks along its way, never turning around on the spot.
+    let now = store.pos(key).unwrap_or(pos);
+    let (dx, dz) = (pos.x - now.x, pos.z - now.z);
+    let mut turned = yaw % 360.0;
+    if dx * dx + dz * dz > 0.001 {
+        turned = (dz.atan2(dx) * 180.0 / std::f64::consts::PI) as f32;
+        if flipped {
+            turned += 180.0;
+        }
+    }
+    let change = wrap_degrees(turned - yaw);
+    if !(-170.0..170.0).contains(&change) {
+        turned += 180.0;
+        flipped = !flipped;
+    }
+    if let Some(data) = store.data_mut(key) {
+        data.pitch = 0.0;
+        data.yaw = turned % 360.0;
+        data.head_yaw = data.yaw;
+    }
+    push::cart_meets(store, key, riders);
+    // `Entity.updateFluidInteraction`: the current takes the cart along.
+    let (mut water, mut vel) = (0.0, store.vel(key).unwrap_or_default());
+    if let Some(bounds) = store.bbox(key) {
+        let lava;
+        (water, lava) = physics::fluid_heights(blocks, bounds);
+        vel = physics::drift_at(blocks, bounds, vel, water, lava);
+    }
+    store.set_vel(key, vel);
     if let Some(data) = store.data_mut(key) {
         data.tick_count += 1;
         if furnace {
-            if fuel > 0 {
-                fuel -= 1;
-            }
-            if fuel <= 0 {
-                push = Vec3::ZERO;
-            }
-            if let Some(state) = &mut data.minecart {
-                state.fuel = fuel;
-                state.push = push;
+            fuel = (fuel - 1).max(0);
+            if fuel == 0 {
+                roll.push = Vec3::ZERO;
             }
             data.metadata
                 .set(minecart_meta::FURNACE_FUEL, MetaValue::Boolean(fuel > 0));
         }
+        if let Some(state) = &mut data.minecart {
+            state.in_water = water > 0.0;
+            state.flipped = flipped;
+            if furnace {
+                state.fuel = fuel;
+                state.push = roll.push;
+            }
+        }
+    }
+    rail.filter(|rail| rail.name == "activator_rail")
+        .map(|rail| rail.powered)
+}
+
+/// `Mth.wrapDegrees`.
+fn wrap_degrees(angle: f32) -> f32 {
+    let angle = angle % 360.0;
+    if angle >= 180.0 {
+        angle - 360.0
+    } else if angle < -180.0 {
+        angle + 360.0
+    } else {
+        angle
     }
 }
 
-/// Vanilla `MinecartFurnace.calculateNewPushAlong`: keep the push's length but turn it onto the
-/// cart's current heading once both are large enough to give a stable direction.
+/// What besides the track decides how a cart rolls.
+struct Roll {
+    /// The push of a furnace.
+    push: Vec3,
+    furnace: bool,
+    in_water: bool,
+    ridden: bool,
+    max: f64,
+}
+
+/// `MinecartFurnace.calculateNewPushAlong`: keep the push's length but turn it onto the cart's
+/// heading.
 fn calculate_furnace_push(push: Vec3, vel: Vec3) -> Vec3 {
     if push.horizontal_distance_sqr() > 1.0e-4 && vel.horizontal_distance_sqr() > 0.001 {
-        let dot = push.dot(vel);
-        let projected = if dot.abs() > 1.0e-6 {
-            vel * (dot / vel.length_sqr())
-        } else {
-            // Perpendicular turn (e.g. 90-degree rail curve): keep propulsion along the new heading.
-            vel
-        };
-        projected.normalize() * push.length()
+        (vel * (push.dot(vel) / vel.length_sqr())).normalize() * push.length()
     } else {
         push
     }
@@ -882,16 +1094,6 @@ fn rail_at(blocks: &impl BlockGetter, pos: Vec3) -> Option<Rail> {
             powered: value("powered") == Some("true"),
         })
     })
-}
-
-/// The rail under a cart, if any.
-fn rail_below(
-    blocks: &impl BlockGetter,
-    pos: Vec3,
-) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
-    let [x, y, z] = rail_at(blocks, pos)?.at;
-    let (name, props) = ferrite_data::blocks::state(blocks.block_state(x, y, z)?)?;
-    Some((name.strip_prefix("minecraft:").unwrap_or(name), props))
 }
 
 /// `AbstractMinecart.EXITS`: the two neighbours a rail shape connects.
@@ -950,7 +1152,7 @@ fn on_track(blocks: &impl BlockGetter, pos: Vec3) -> Option<Vec3> {
     ))
 }
 
-/// `OldMinecartBehavior.moveAlongTrack`. Returns the furnace push, turned along the track.
+/// `OldMinecartBehavior.moveAlongTrack`.
 #[allow(clippy::too_many_arguments)]
 fn roll_on_rail(
     store: &mut EntityStore,
@@ -959,19 +1161,18 @@ fn roll_on_rail(
     rail: &Rail,
     pos: Vec3,
     mut vel: Vec3,
-    mut push: Vec3,
-    max: f64,
-    ridden: bool,
-) -> Vec3 {
-    const SLOPE: f64 = 0.007_812_5;
+    roll: &mut Roll,
+    riders: &impl Riders,
+) {
+    let slope = 0.007_812_5 * if roll.in_water { 0.2 } else { 1.0 };
     let [bx, by, bz] = rail.at;
     let before = on_track(blocks, pos);
     let mut y = f64::from(by);
     match rail.shape {
-        "ascending_east" => vel.x -= SLOPE,
-        "ascending_west" => vel.x += SLOPE,
-        "ascending_north" => vel.z += SLOPE,
-        "ascending_south" => vel.z -= SLOPE,
+        "ascending_east" => vel.x -= slope,
+        "ascending_west" => vel.x += slope,
+        "ascending_north" => vel.z += slope,
+        "ascending_south" => vel.z -= slope,
         _ => {}
     }
     if rail.shape.starts_with("ascending_") {
@@ -987,8 +1188,23 @@ fn roll_on_rail(
     vel.x = speed * dx / length;
     vel.z = speed * dz / length;
     let powered_rail = rail.name == "powered_rail";
-    if powered_rail && !rail.powered {
-        // An unpowered rail brakes.
+    let mut brakes = powered_rail && !rail.powered;
+    if roll.ridden
+        && let Some(uuid) = store.data(key).map(|data| data.uuid)
+    {
+        // A player that walks against a slow cart sets it off.
+        let intent = riders.intent(uuid);
+        if intent.length_sqr() > 0.0 {
+            let way = intent.normalize();
+            if way.length_sqr() > 0.0 && vel.horizontal_distance_sqr() < 0.01 {
+                vel.x += intent.x * 0.001;
+                vel.z += intent.z * 0.001;
+                brakes = false;
+            }
+        }
+    }
+    if brakes {
+        let speed = vel.horizontal_distance();
         if speed < 0.03 {
             vel = Vec3::ZERO;
         } else {
@@ -1010,17 +1226,14 @@ fn roll_on_rail(
     };
     store.set_pos(key, Vec3::new(x0 + tx * along, y, z0 + tz * along));
     store.set_vel(key, vel);
-    let scale = if ridden { 0.75 } else { 1.0 };
-    physics::move_entity(
-        store,
-        key,
-        Vec3::new(
-            (vel.x * scale).clamp(-max, max),
-            0.0,
-            (vel.z * scale).clamp(-max, max),
-        ),
-        blocks,
+    let scale = if roll.ridden { 0.75 } else { 1.0 };
+    let step = Vec3::new(
+        (vel.x * scale).clamp(-roll.max, roll.max),
+        0.0,
+        (vel.z * scale).clamp(-roll.max, roll.max),
     );
+    let among = push::Among::new(store, key, step, blocks, riders);
+    physics::move_entity(store, key, step, &among);
     let mut at = store.pos(key).unwrap_or(pos);
     for exit in [a, b] {
         if exit[1] != 0
@@ -1032,17 +1245,23 @@ fn roll_on_rail(
         }
     }
     let mut vel = store.vel(key).unwrap_or_default();
-    // `MinecartFurnace.applyNaturalSlowdown`: while burning, the push drives the cart.
-    if push.horizontal_distance_sqr() > 1.0e-7 {
-        push = calculate_furnace_push(push, vel);
-        vel = Vec3::new(vel.x * 0.8 + push.x, 0.0, vel.z * 0.8 + push.z);
-        let speed = vel.horizontal_distance();
-        if speed > FURNACE_MAX_SPEED {
-            vel = vel * (FURNACE_MAX_SPEED / speed);
+    if roll.furnace {
+        // `MinecartFurnace.applyNaturalSlowdown`: while burning, the push drives the cart.
+        if roll.push.length_sqr() > 1.0e-7 {
+            roll.push = calculate_furnace_push(roll.push, vel);
+            vel = Vec3::new(vel.x * 0.8, 0.0, vel.z * 0.8) + roll.push;
+            if roll.in_water {
+                vel = vel * 0.1;
+            }
+        } else {
+            vel = Vec3::new(vel.x * 0.98, 0.0, vel.z * 0.98);
         }
     }
-    let slowdown = if ridden { 0.997 } else { 0.96 };
+    let slowdown = if roll.ridden { 0.997 } else { 0.96 };
     vel = Vec3::new(vel.x * slowdown, 0.0, vel.z * slowdown);
+    if roll.in_water {
+        vel = vel * f64::from(0.95_f32);
+    }
     if let (Some(before), Some(after)) = (before, on_track(blocks, at)) {
         // Height turns into speed and back.
         let gained = (before.y - after.y) * 0.05;
@@ -1083,7 +1302,6 @@ fn roll_on_rail(
         }
     }
     store.set_vel(key, vel);
-    push
 }
 
 #[cfg(test)]
@@ -1109,7 +1327,7 @@ mod tests {
         world.blocks.insert((0, 64, 0), water);
         let mut store = EntityStore::default();
         let boat =
-            store.insert(new_boat("minecraft:oak_boat", Vec3::new(0.5, 64.0, 0.5), 0.0).unwrap());
+            store.insert(new_boat("minecraft:oak_boat", Vec3::new(0.5, 66.0, 0.5), 0.0).unwrap());
         let cart =
             store.insert(new_minecart("minecraft:minecart", Vec3::new(4.5, 70.0, 0.5)).unwrap());
         for _ in 0..80 {
@@ -1213,7 +1431,115 @@ mod tests {
                 .get(boat_meta::BUBBLE_TIME),
             Some(&MetaValue::Int(0))
         );
-        assert_eq!(boat_buoyancy(Vec3::ZERO, 0.0, false).y, -0.04);
+    }
+
+    #[test]
+    fn a_boat_under_water_sinks_and_one_on_ice_glides() {
+        let mut world = TestWorld::flat(64);
+        let block = |name| ferrite_data::blocks::default_state(name).unwrap();
+        for x in -2..3 {
+            for z in -2..3 {
+                for y in 64..68 {
+                    world.blocks.insert((x, y, z), block("water"));
+                }
+            }
+        }
+        for x in 19..29 {
+            world.blocks.insert((x, 64, 0), block("ice"));
+        }
+        let mut store = EntityStore::default();
+        let mut boat = |x: f64, y| {
+            store.insert(new_boat("minecraft:oak_boat", Vec3::new(x, y, 0.5), 0.0).unwrap())
+        };
+        let (sunk, glides) = (boat(0.5, 64.5), boat(21.5, 65.0));
+        store.set_vel(glides, Vec3::new(0.3, 0.0, 0.0));
+        tick_vehicles(&mut store, &world);
+        // Both numbers come from a 26.3 server.
+        assert!((store.vel(sunk).unwrap().y + 0.029_538_461_5).abs() < 1e-9);
+        assert_eq!(store.vel(glides).unwrap().x, 0.294_000_005_722_045_9);
+    }
+
+    #[test]
+    fn vehicles_that_touch_push_each_other() {
+        let world = TestWorld::flat(64);
+        let mut store = EntityStore::default();
+        let mut boat = |x: f64, z| {
+            store.insert(new_boat("minecraft:oak_boat", Vec3::new(x, 64.0, z), 0.0).unwrap())
+        };
+        let (left, right) = (boat(0.5, 0.5), boat(1.3, 0.8));
+        tick_vehicles(&mut store, &world);
+        let (left, right) = (store.vel(left).unwrap(), store.vel(right).unwrap());
+        assert!(left.x < -0.05 && left.z < 0.0, "{left:?}");
+        assert!(right.x > 0.05 && right.z > 0.0, "{right:?}");
+    }
+
+    #[test]
+    fn a_rolling_minecart_takes_in_an_animal_but_pushes_a_player() {
+        struct Track {
+            seated: std::cell::RefCell<Vec<(uuid::Uuid, uuid::Uuid)>>,
+            people: Vec<push::Person>,
+        }
+        impl Riders for Track {
+            fn crew(&self, vehicle: uuid::Uuid) -> usize {
+                let seated = self.seated.borrow();
+                seated.iter().filter(|(_, on)| *on == vehicle).count()
+            }
+            fn vehicle_of(&self, rider: uuid::Uuid) -> Option<uuid::Uuid> {
+                let seated = self.seated.borrow();
+                seated.iter().find(|(who, _)| *who == rider).map(|s| s.1)
+            }
+            fn board(&self, rider: uuid::Uuid, vehicle: uuid::Uuid, _: &str) -> bool {
+                self.seated.borrow_mut().push((rider, vehicle));
+                true
+            }
+            fn people(&self) -> &[push::Person] {
+                &self.people
+            }
+        }
+        let world = TestWorld::flat(64);
+        let mut store = EntityStore::default();
+        let mut track = Track {
+            seated: Default::default(),
+            people: Vec::new(),
+        };
+        let cart =
+            store.insert(new_minecart("minecraft:minecart", Vec3::new(0.5, 64.0, 0.5)).unwrap());
+        let cow = crate::mob::new_mob(
+            crate::mob::MobKind::Cow,
+            Vec3::new(1.95, 64.0, 0.5),
+            &mut crate::Rng::new(1),
+        );
+        let cow = store.insert(cow);
+        // The cart stops 0.11 blocks short of the cow.
+        store.set_vel(cart, Vec3::new(0.5, 0.0, 0.0));
+        tick_vehicles_with_riders(&mut store, &world, &track);
+        assert_eq!(
+            track.vehicle_of(store.data(cow).unwrap().uuid),
+            Some(store.data(cart).unwrap().uuid)
+        );
+        let pos = store.pos(cart).unwrap() + Vec3::new(-0.9, 0.0, 0.0);
+        track.people.push(push::Person {
+            uuid: uuid::Uuid::from_u128(1),
+            pos,
+            bounds: ferrite_math::AABB::new(
+                pos.x - 0.3,
+                64.0,
+                pos.z - 0.3,
+                pos.x + 0.3,
+                65.8,
+                pos.z + 0.3,
+            ),
+        });
+        store.set_vel(cart, Vec3::ZERO);
+        let person = track.people[0];
+        push::person_pushes(&mut store, person, &track);
+        assert_eq!(store.vel(cart).unwrap(), Vec3::ZERO, "out of reach");
+        let near = push::Person {
+            bounds: person.bounds.move_by(Vec3::new(0.2, 0.0, 0.0)),
+            ..person
+        };
+        push::person_pushes(&mut store, near, &track);
+        assert!(store.vel(cart).unwrap().x > 0.04);
     }
 
     /// Speeds compared with a 26.3 server: a powered rail holds a cart at 0.4 blocks per tick,
@@ -1349,9 +1675,10 @@ mod tests {
     }
 
     #[test]
-    fn furnace_push_survives_perpendicular_turn() {
-        let pushed = calculate_furnace_push(Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.2));
-        assert!(pushed.z > 0.19 && pushed.x.abs() < 1e-6, "got {pushed:?}");
+    fn a_furnace_push_turns_with_the_cart() {
+        let pushed = calculate_furnace_push(Vec3::new(0.2, 0.0, 0.0), Vec3::new(0.1, 0.0, 0.1));
+        assert!((pushed.x - pushed.z).abs() < 1e-12, "got {pushed:?}");
+        assert!((pushed.length() - 0.2).abs() < 1e-12, "got {pushed:?}");
     }
 
     #[test]

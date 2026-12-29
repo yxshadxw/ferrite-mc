@@ -40,6 +40,7 @@ public final class WorldPlugin extends JavaPlugin {
         TileChecks.register(this);
         RecipeChecks.register(this);
         SettingChecks.register(this);
+        new RegionChecks(this).register();
         check("shortcut", () -> {});
     }
 
@@ -70,6 +71,10 @@ public final class WorldPlugin extends JavaPlugin {
 
     @Override
     public boolean onCommand(CommandSender sender, Command command, String label, String[] arguments) {
+        if (arguments[0].equals("nothing")) {
+            // Comes from the regions while another check is running.
+            return true;
+        }
         this.running = arguments[0];
         this.waiting = false;
         step(this.checks.get(this.running));

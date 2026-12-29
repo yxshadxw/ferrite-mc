@@ -16,7 +16,7 @@ import java.util.Set;
 public final class HostRuntime {
     private static final Set<String> EVENTS = Set.copyOf(HostEvents.NAMES);
 
-    private static HostRuntime instance;
+    private static volatile HostRuntime instance;
 
     private final HostConfig config;
     private final HostApi api;
@@ -302,6 +302,19 @@ public final class HostRuntime {
                     "server",
                     "plugin command failed: " + errorSummary(error) + "\n" + stack);
             return errorResponse("java_exception", errorSummary(error), stack);
+        }
+    }
+
+    /** Hands the API work that no answer is expected of; nothing happens once the host stopped. */
+    static void withApi(java.util.function.Consumer<HostApi> work) {
+        HostRuntime runtime = instance;
+        if (runtime == null) {
+            return;
+        }
+        try {
+            work.accept(runtime.api);
+        } catch (Throwable error) {
+            logSafely(4, "server", "work of the plugins failed\n" + stackTrace(error));
         }
     }
 

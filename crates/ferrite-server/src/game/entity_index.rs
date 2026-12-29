@@ -623,6 +623,9 @@ impl EntityIndex {
                 snap.data.orb = data.orb;
                 snap.data.bobber = data.bobber;
                 snap.data.block_state = data.block_state;
+                if data.falling.is_some() {
+                    snap.data.falling.clone_from(&data.falling);
+                }
                 snap.data.fuse = data.fuse;
                 snap.data.burning = data.burning;
                 if !data.effects.is_empty() {
