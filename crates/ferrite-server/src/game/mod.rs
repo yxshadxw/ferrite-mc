@@ -3206,6 +3206,15 @@ async fn run(
     // The locator bar is O(players²); it runs on its own thread from a snapshot each tick.
     let locator = {
         let mut locator = waypoints::Locator::default();
+        let encoder = settings
+            .shared_compression
+            .map(|(threshold, level, skip_incompressible)| {
+                Arc::new(ferrite_protocol::FrameEncoder::new_compressed(
+                    threshold,
+                    level,
+                    skip_incompressible,
+                ))
+            });
         offload::Latest::spawn(
             "ferrite-locator",
             move |(online, styles, spectators, ranges, extra, disabled): (
@@ -3218,25 +3227,18 @@ async fn run(
             )| {
                 locator.ranges = ranges;
                 locator.disabled = disabled;
-                let packets = locator.sync(&online, &styles, &spectators, &extra);
-                if online.len() >= 512 {
-                    // At this size the per-viewer batches are large enough that writers fall
-                    // behind and the 16 MiB outbound queues fill; keep individual sends so the
-                    // writer drains continuously instead of in 100k-packet bursts.
-                    for (receiver, bytes) in packets {
+                locator.sync_with(
+                    &online,
+                    &styles,
+                    &spectators,
+                    &extra,
+                    encoder.as_deref(),
+                    &mut |receiver, message| {
                         if let Some(player) = online.get(&receiver) {
-                            let _ = player.outbound.send(Outbound::Packet(bytes));
+                            let _ = player.outbound.send(message);
                         }
-                    }
-                } else {
-                    // The locator emits packets in sender order; collect them per receiver so a
-                    // crowded sync sends one channel message per viewer instead of ~85.
-                    for (receiver, batch) in waypoints::group_by_receiver(packets) {
-                        if let Some(player) = online.get(&receiver) {
-                            let _ = player.outbound.send(Outbound::Batch(batch));
-                        }
-                    }
-                }
+                    },
+                );
             },
         )
     };
@@ -4844,10 +4846,7 @@ async fn run(
                                  (
                                      game.more.waypoints.clone(),
                                      game.more.spectators.clone(),
-                                     online
-                                         .keys()
-                                         .map(|uuid| (*uuid, waypoints::player_ranges(&game.more.attributes, *uuid, hidden.contains(uuid))))
-                                         .collect::<HashMap<_, _>>(),
+                                     waypoints::all_player_ranges(&game.more.attributes, online.keys(), &hidden),
                                      waypoints::non_player_transmitters(&game.more.attributes, &index, |uuid| online.contains_key(uuid)),
                                  )
                              };

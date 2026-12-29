@@ -82,9 +82,36 @@ struct Bot {
     placed: [f64; 3],
     entity_id: i32,
     health: f32,
+    /// Packets received by id, printed for all bots together with `BOTS_PACKETS=1`.
+    packets: [u64; 160],
     /// Fails a read the server never answers. Re-armed only now and then: a timer per read made
     /// the bots contend on the runtime's timer lock and dominate the measured CPU.
     watchdog: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+static PACKETS_RX: [std::sync::atomic::AtomicU64; 160] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 160];
+impl Drop for Bot {
+    fn drop(&mut self) {
+        for (total, count) in PACKETS_RX.iter().zip(self.packets) {
+            total.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+/// The most frequent packets all finished bots received, as `id=count`.
+fn print_packets() {
+    let mut counts: Vec<(u64, usize)> = PACKETS_RX
+        .iter()
+        .enumerate()
+        .map(|(id, count)| (count.load(std::sync::atomic::Ordering::Relaxed), id))
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    counts.sort_unstable_by(|a, b| b.cmp(a));
+    let list: Vec<String> = counts
+        .iter()
+        .take(12)
+        .map(|(count, id)| format!("{id}={count}"))
+        .collect();
+    println!("PACKETS: {}", list.join(" "));
 }
 impl Bot {
     async fn send<P: Packet>(&mut self, p: &P) {
@@ -135,6 +162,9 @@ impl Bot {
             };
             let mut body = frame;
             let id = VarInt::decode(&mut body).unwrap().0;
+            if let Some(count) = self.packets.get_mut(id as usize) {
+                *count += 1;
+            }
             let rest = if id == 73 || id == 124 {
                 body.to_vec()
             } else if id == ChunkData::ID {
@@ -212,6 +242,7 @@ impl Bot {
             placed: [0.0; 3],
             entity_id: 0,
             health: 20.0,
+            packets: [0; 160],
             watchdog: Box::pin(tokio::time::sleep(READ_TIMEOUT + READ_TIMEOUT_SLACK)),
         };
         b.send(&Intention {
@@ -1079,6 +1110,9 @@ async fn run_external(addr: std::net::SocketAddr, n: usize) {
     let elapsed = start.elapsed().as_secs_f64();
     let received = BYTES_RX.load(std::sync::atomic::Ordering::Relaxed);
     print_dist("external bot join time", join_ms.lock().unwrap().clone());
+    if std::env::var("BOTS_PACKETS").as_deref() == Ok("1") {
+        print_packets();
+    }
     if explore.is_some() || spread_radius.is_some() {
         print_explored(&explored.lock().unwrap(), walk_secs);
     }

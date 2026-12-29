@@ -458,9 +458,54 @@ fn thread_count() -> u64 {
 
 /// The Prometheus text of the running world, or `None` when no world is up.
 pub fn render() -> Option<String> {
-    Some(ferrite_profiler::prometheus::render_metrics(
-        current()?.monitor(),
-    ))
+    let profiler = current()?;
+    let mut out = ferrite_profiler::prometheus::render_metrics(profiler.monitor());
+    render_regions(&profiler, &mut out);
+    Some(out)
+}
+
+/// `ferrite_mspt_10s` is the global tick alone; players, mobs and blocks tick in the regions.
+/// These gauges describe the region with the slowest mean tick, and time spent per tick stage.
+fn render_regions(profiler: &Profiler, out: &mut String) {
+    use std::fmt::Write as _;
+    let regions = profiler.current_regions();
+    let _ = writeln!(
+        out,
+        "# HELP ferrite_regions Regions that ticked recently.\n# TYPE ferrite_regions gauge\nferrite_regions {}",
+        regions.len()
+    );
+    if let Some((mspt, _)) = regions.iter().max_by(|a, b| a.0.avg.total_cmp(&b.0.avg)) {
+        let _ = writeln!(
+            out,
+            "# HELP ferrite_region_mspt_10s Milliseconds per tick of the slowest region over the last 10s.\n# TYPE ferrite_region_mspt_10s gauge"
+        );
+        for (stat, value) in [
+            ("avg", mspt.avg),
+            ("p50", mspt.p50),
+            ("p95", mspt.p95),
+            ("p99", mspt.p99),
+            ("max", mspt.max),
+        ] {
+            let _ = writeln!(out, "ferrite_region_mspt_10s{{stat=\"{stat}\"}} {value:.3}");
+        }
+        let slowest = regions.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
+        let _ = writeln!(
+            out,
+            "# HELP ferrite_region_tps_5s Lowest ticks per second of any region.\n# TYPE ferrite_region_tps_5s gauge\nferrite_region_tps_5s {slowest:.3}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "# HELP ferrite_stage_self_ms_total Time spent in each tick stage, without nested stages.\n# TYPE ferrite_stage_self_ms_total counter"
+    );
+    for row in profiler.timings().report_all(50.0).rows {
+        let _ = writeln!(
+            out,
+            "ferrite_stage_self_ms_total{{stage=\"{}\"}} {:.3}",
+            row.path.replace(['"', '\\', '\n'], "_"),
+            row.self_ms
+        );
+    }
 }
 
 /// The HTTP response for a raw request head: `/metrics` serves the gauges, other paths 404.
