@@ -4432,21 +4432,18 @@ async fn run(
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::Punch}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Animate{action:0});}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ClientInfo(info)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){if let Some(hooks) = settings.plugins.as_deref() { plugin_sessions::settings_changed(hooks, uuid); } let server_view = server_view_distances.get(&uuid).copied().unwrap_or(10); let next_view = chunk_level::effective_view(Some(i32::from(info.view_distance)), i32::from(server_view)); if let Some(player)=online.get_mut(&uuid){player.view=next_view;} m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetViewDistance(next_view));}}
                   GameMessage::Input{session,uuid,packet:ServerboundPlay::ChangeGameMode(pkt)}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){let mode = pkt.mode.0; if (0..=3).contains(&mode) && permissions.get(&uuid).copied().unwrap_or(0) >= 2 { let changed = { let more = &mut command_state.lock().unwrap_or_else(|e| e.into_inner()).more; if mode == 3 { more.spectators.insert(uuid) } else { more.spectators.remove(&uuid) } }; if changed { command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev = command_state.lock().unwrap_or_else(|e| e.into_inner()).more.waypoints_rev.wrapping_add(1); } m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::SetMode(mode, "GAMEMODE_SWITCHER")); worlds.schedule_global(move |g| g.set_mode(uuid, mode)); }}}
-                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChunkBatchReceived(rate)}=>{if mailboxes.get(&uuid).is_some_and(|m| m.0 == session) && rate.is_finite() {
-                      if let Some(op) = online.get(&uuid) {
+                  GameMessage::Input{session,uuid,packet:ServerboundPlay::ChunkBatchReceived(rate)}=>{
+                      if let Some((_, mailbox, _)) = mailboxes.get(&uuid).filter(|m| m.0 == session) && rate.is_finite() {
                           let world = player_worlds.get(&uuid).copied().unwrap_or(WorldId::Vanilla(Dimension::Overworld));
-                          let chunk = ferrite_region::ChunkPos((op.pos[0].floor() as i32).div_euclid(16), (op.pos[2].floor() as i32).div_euclid(16));
-                          worlds.schedule_immediate_at_world_chunk(world, chunk, move |r| {
-                              if let Some(p) = r.players.get_mut(&uuid) && p.session == session {
-                                  p.rate = rate.clamp(1.0, 64.0);
-                                  p.awaiting_batch = false;
-                                  p.chunks_tick(&mut r.generator, r.moving_pistons.active());
-                              }
-                          });
-                      } else if let Some((_, m, _)) = mailboxes.get(&uuid).filter(|m| m.0 == session) {
-                          m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Input(ServerboundPlay::ChunkBatchReceived(rate)));
+                          let chunk = online.get(&uuid).map(|op| ferrite_region::ChunkPos((op.pos[0].floor() as i32).div_euclid(16), (op.pos[2].floor() as i32).div_euclid(16)));
+                          let mailbox = mailbox.clone();
+                          // A task for a chunk nobody holds yet would wait for it for good.
+                          match chunk.filter(|&chunk| worlds.owner_world(world, chunk).is_some()) {
+                              Some(chunk) => worlds.schedule_immediate_at_world_chunk(world, chunk, move |r| r.batch_received(uuid, session, rate, &mailbox)),
+                              None => mailbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Input(ServerboundPlay::ChunkBatchReceived(rate))),
+                          }
                       }
-                  }},
+                  },
                   GameMessage::Input{session,uuid,packet}=>{if let Some((_,m,_))=mailboxes.get(&uuid).filter(|m| m.0 == session){m.lock().unwrap_or_else(|e| e.into_inner()).push_back(Command::Input(packet));}},
                   GameMessage::Left{session,uuid}=>{if in_flight_preloads.contains(&(uuid, session)) { aborted_preloads.insert((uuid, session)); admissions.remove(&(uuid, session)); continue; } preloaded_joins.remove(&(uuid, session)); admissions.remove(&(uuid, session)); if matches!(pending.get(&uuid), Some(GameMessage::Joined { session: id, .. }) if *id == session) { pending.remove(&uuid); }
                     // The region forgets the rides after saving the player; with no region to ask, do it now.

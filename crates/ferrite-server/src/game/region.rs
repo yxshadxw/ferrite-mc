@@ -29557,6 +29557,30 @@ impl Region {
         }
     }
 
+    /// The client has the chunks of the last batch, so the next one goes out without waiting for
+    /// the tick. `/tp` moves a player on paper before the regions hand them over, so they may not
+    /// be here (yet); their mailbox finds them then, or they would never get another chunk.
+    pub(super) fn batch_received(
+        &mut self,
+        uuid: Uuid,
+        session: u64,
+        rate: f32,
+        mailbox: &Mutex<VecDeque<Command>>,
+    ) {
+        if let Some(player) = self.players.get_mut(&uuid)
+            && player.session == session
+        {
+            player.rate = rate.clamp(1.0, 64.0);
+            player.awaiting_batch = false;
+            player.chunks_tick(&mut self.generator, self.moving_pistons.active());
+        } else {
+            mailbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(Command::Input(ServerboundPlay::ChunkBatchReceived(rate)));
+        }
+    }
+
     /// Refreshes the cached positions of ticking block entities in held chunks whenever either
     /// `source.block_entity_rev()` or `self.held_epoch` changed.
     fn refresh_block_entity_cache(&mut self, source: &super::anvil::AnvilChunkSource) {
@@ -38367,6 +38391,32 @@ mod tests {
         assert_eq!([player.pos[0], player.pos[2]], [8.5, 8.5]);
         assert_eq!(player.yaw, 90.0);
         assert!(!drain_packets::<PositionSync>(&mut rx).is_empty());
+    }
+
+    /// `/tp` across regions: the answer to a chunk batch reaches the target region before the
+    /// player does. It was lost there, and the player never got another chunk.
+    #[test]
+    fn a_batch_answer_finds_a_player_who_is_between_regions() {
+        let ctx = tick_context();
+        let uuid = Uuid::from_u128(0xA2310);
+        let mut player = test_player(uuid, 4004, [4.5, 65.0, 4.5], 0, &ctx);
+        player.awaiting_batch = true;
+        let (session, mailbox) = (player.session, player.mailbox.clone());
+        let mut target = Region::default();
+        target.batch_received(uuid, session, 32.0, &mailbox);
+        assert_eq!(mailbox.lock().unwrap().len(), 1);
+        target.players.insert(uuid, player);
+        target.tick(&ctx);
+        assert_eq!(target.players[&uuid].rate, 32.0);
+        assert!(mailbox.lock().unwrap().is_empty());
+
+        // One of an earlier session changes nothing for this one.
+        target.players.get_mut(&uuid).unwrap().awaiting_batch = true;
+        target.batch_received(uuid, session + 1, 8.0, &Mutex::default());
+        assert!(target.players[&uuid].awaiting_batch);
+        target.batch_received(uuid, session, 16.0, &mailbox);
+        assert_eq!(target.players[&uuid].rate, 16.0);
+        assert!(mailbox.lock().unwrap().is_empty());
     }
 
     #[test]
