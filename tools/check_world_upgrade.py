@@ -56,7 +56,8 @@ def server(args, folder, jar, commands, *, force=False):
     shutil.copyfile(args.eula, folder / "eula.txt")
     (folder / "server.properties").write_text(
         "server-ip=127.0.0.1\nserver-port=0\nonline-mode=false\nlevel-seed=1234\n"
-        "level-type=flat\nview-distance=2\nsimulation-distance=2\ngenerate-structures=false\n"
+        "level-type=flat\nview-distance=2\nsimulation-distance=2\nspawn-protection=0\n"
+        f"generate-structures={str(args.rich_117).lower()}\n"
     )
     command = [args.java, "-XX:ActiveProcessorCount=2", "-Xmx1200m", "-jar", str(jar.resolve()), "nogui"]
     if force:
@@ -117,11 +118,15 @@ def run_console(folder, command, ready, commands):
 
 def compare(args, root, jar):
     original = root / "original"
-    server(args, original, jar,
-           'setworldspawn 0 72 0\n'
-           'setblock 1 70 1 minecraft:chest{Items:[{Slot:0b,id:"minecraft:apple",count:3,Count:3b}]}\n'
-           'summon minecraft:armor_stand 2 71 2 {NoGravity:1b,Tags:["test"]}\n'
-           'scoreboard objectives add upgrade dummy\nscoreboard players set Test upgrade 5')
+    if args.rich_117:
+        from upgrade_fixture_117 import populate
+        populate(lambda commands: server(args, original, jar, commands), original / "world")
+    else:
+        server(args, original, jar,
+               'setworldspawn 0 72 0\n'
+               'setblock 1 70 1 minecraft:chest{Items:[{Slot:0b,id:"minecraft:apple",count:3,Count:3b}]}\n'
+               'summon minecraft:armor_stand 2 71 2 {NoGravity:1b,Tags:["test"]}\n'
+               'scoreboard objectives add upgrade dummy\nscoreboard players set Test upgrade 5')
     source = original / "world"
     before = digest(source)
     reference = root / "reference"
@@ -162,6 +167,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--eula", required=True, type=Path)
     cli.add_argument("--target", default=Path("vanilla/26.3/server.jar"), type=Path)
+    cli.add_argument("--rich-117", action="store_true", help="1.17.1 village, dimensions and items (needs nbtlib)")
     cli.add_argument("--repeat", action="store_true", help="compare two independent force upgrades")
     cli.add_argument("--java", default="java")
     cli.add_argument("--ferrite", default=Path("target/debug/ferrite-server"), type=Path)
