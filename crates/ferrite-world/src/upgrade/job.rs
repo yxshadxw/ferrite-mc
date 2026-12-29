@@ -234,6 +234,13 @@ impl Job {
                 || rel.starts_with("dimensions") && folder == "minecraft")
         {
             let (root_name, mut root) = read_dat(&source)?;
+            if path == Path::new("data/idcounts.dat") && !root.contains_key("data") {
+                let mut ids = std::mem::take(&mut root);
+                if let Some(Tag::Short(n)) = ids.get("map") {
+                    ids.insert("map".into(), i32::from(*n).into());
+                }
+                root.insert("data".into(), ids.into());
+            }
             let v = fixes::record(&mut root, self.version, &mut issues)?;
             if v < DATA_VERSION
                 && let Some(Tag::Compound(data)) = root.get_mut("data")
@@ -256,6 +263,16 @@ impl Job {
                     companions::command_state(data),
                 )?;
             }
+            write_dat(&dest, &root_name, root)?;
+        } else if rel.starts_with("generated")
+            && rel.extension().is_some_and(|ext| ext == "nbt")
+            && rel
+                .components()
+                .nth(2)
+                .is_some_and(|c| c.as_os_str() == "structure")
+        {
+            let (root_name, mut root) = read_dat(&source)?;
+            fixes::record(&mut root, self.version, &mut issues)?;
             write_dat(&dest, &root_name, root)?;
         } else if path != Path::new("session.lock")
             && !(name.ends_with(".mcc") && matches!(folder, "region" | "entities" | "poi"))
@@ -410,8 +427,14 @@ fn read_dat(path: &Path) -> io::Result<(String, Compound)> {
     if fs::metadata(path)?.len() > 64 << 20 {
         return Err(err("oversize .dat"));
     }
+    let bytes = fs::read(path)?;
+    let compression = if bytes.starts_with(&[31, 139]) {
+        Compression::Gzip
+    } else {
+        Compression::None
+    };
     let (name, Tag::Compound(root)) =
-        binary::read_compressed(&fs::read(path)?, Compression::Gzip).map_err(io::Error::other)?
+        binary::read_compressed(&bytes, compression).map_err(io::Error::other)?
     else {
         return Err(err("non-compound .dat"));
     };
@@ -450,6 +473,25 @@ mod tests {
             temp,
             vec![src.display().to_string(), out.display().to_string()],
         )
+    }
+    #[test]
+    fn uncompressed_map_counter() {
+        let (_temp, args) = setup();
+        let src = Path::new(&args[0]);
+        fs::create_dir(src.join("data")).unwrap();
+        let root = ferrite_nbt::snbt::parse("{map:12s}").unwrap();
+        fs::write(
+            src.join("data/idcounts.dat"),
+            binary::write_named("", &root).unwrap(),
+        )
+        .unwrap();
+        run(&args).unwrap();
+        let (_, root) =
+            read_dat(&Path::new(&args[1]).join("data/minecraft/maps/last_id.dat")).unwrap();
+        let Tag::Compound(data) = &root["data"] else {
+            panic!()
+        };
+        assert_eq!(data["map"], Tag::Int(12));
     }
     #[test]
     fn source_safety() {

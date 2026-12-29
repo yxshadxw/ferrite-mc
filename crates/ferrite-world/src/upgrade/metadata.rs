@@ -10,11 +10,24 @@ const END: &str = "dimensions/minecraft/the_end";
 const NETHER: &str = "dimensions/minecraft/the_nether";
 
 pub(super) fn destination(path: &Path) -> PathBuf {
+    if path == Path::new("resources.zip") {
+        return "resourcepacks/resources.zip".into();
+    }
+    if let Ok(rest) = path.strip_prefix("generated") {
+        let mut parts = rest.components();
+        if let Some(namespace) = parts.next()
+            && let Ok(file) = parts.as_path().strip_prefix("structures")
+        {
+            return Path::new("generated")
+                .join(namespace)
+                .join("structure")
+                .join(file);
+        }
+    }
     for (old, new) in [
         ("playerdata", "players/data"),
         ("stats", "players/stats"),
         ("advancements", "players/advancements"),
-        ("resources.zip", "resourcepacks/resources.zip"),
     ] {
         if let Ok(rest) = path.strip_prefix(old) {
             return Path::new(new).join(rest);
@@ -272,11 +285,25 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
             .shift_remove("GameRules")
             .or_else(|| d.shift_remove("game_rules"))
         {
-            save(
-                "",
-                "game_rules",
-                rules.into_iter().map(|(k, v)| rule(&k, v)).collect(),
-            );
+            use ferrite_command::gamerule::{RuleValue, specs};
+            let mut converted: Compound = specs()
+                .iter()
+                .map(|spec| {
+                    let value = match spec.default {
+                        RuleValue::Boolean(b) => Tag::from(b),
+                        RuleValue::Integer(n) => Tag::Int(n),
+                    };
+                    (format!("minecraft:{}", spec.name), value)
+                })
+                .collect();
+            for (key, value) in rules {
+                let (id, val) = rule(&key, value);
+                if !converted.contains_key(&id) {
+                    issues.add("unknown game rule", &id);
+                }
+                converted.insert(id, val);
+            }
+            save("", "game_rules", converted);
         }
         let mut border = fields(
             d,
@@ -396,6 +423,15 @@ mod tests {
             ("data/map_2.dat", "data/minecraft/maps/2.dat"),
             ("data/m.dat", "data/m.dat"),
             (
+                "generated/test/structures/a.nbt",
+                "generated/test/structure/a.nbt",
+            ),
+            ("resources.zip", "resourcepacks/resources.zip"),
+            (
+                "DIM-1/data/raids_nether.dat",
+                "dimensions/minecraft/the_nether/data/minecraft/raids.dat",
+            ),
+            (
                 "region/r.0.0.mca",
                 "dimensions/minecraft/overworld/region/r.0.0.mca",
             ),
@@ -413,6 +449,7 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(rules["minecraft:raids"], Tag::Byte(0));
+        assert_eq!(rules["minecraft:random_tick_speed"], Tag::Int(3));
         assert_eq!(rules["minecraft:advance_time"], Tag::Byte(0));
         let Tag::Compound(spawn) = &d["spawn"] else {
             panic!()

@@ -1,6 +1,6 @@
 """Build disposable Java fixtures and compare Ferrite against 26.3 --forceUpgrade.
 
-Provide local official jars, a previously accepted eula.txt and the two Rust
+Provide local official jars, a previously accepted eula.txt and the Rust
 binaries. Never modifies the jar directory or writes a new acceptance statement.
 """
 import argparse
@@ -78,6 +78,7 @@ def compare(args, root, jar):
     if digest(source) != before:
         raise RuntimeError("source changed")
     report = json.loads(subprocess.check_output([args.compare, reference / "world", world]))
+    subprocess.run([args.check, world], check=True)
     report["source_sha256"] = before
     report["issues"] = [json.loads(line) for line in
                         (world / "ferrite-upgrade.jsonl").read_text().splitlines()[1:]]
@@ -93,6 +94,7 @@ def main():
     cli.add_argument("--java", default="java")
     cli.add_argument("--ferrite", default=Path("target/debug/ferrite-server"), type=Path)
     cli.add_argument("--compare", default=Path("target/debug/examples/compare_upgrade"), type=Path)
+    cli.add_argument("--check", default=Path("target/debug/examples/check_upgrade_fixture"), type=Path)
     cli.add_argument("--reports", default=Path("vanilla/upgrade-reports"), type=Path)
     cli.add_argument("jars", nargs="+", type=Path, help="version-named local source server jars")
     args = cli.parse_args()
