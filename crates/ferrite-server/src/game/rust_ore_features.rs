@@ -3744,15 +3744,35 @@ impl Features {
     /// overworld biome order of the multi-noise `report`.
     /// Extracts the ordered, deduplicated list of biome IDs from a biome-parameters report JSON.
     pub(super) fn extract_biomes(report: &Path) -> Option<Vec<String>> {
-        let parameters = read_json(report)?;
-        let arr = parameters["biomes"].as_array()?;
+        // Only the order of biome names is used here. Keeping the full climate
+        // parameter tree in the feature JSON cache costs much more than the names.
+        #[derive(serde::Deserialize)]
+        struct Report {
+            biomes: Vec<Entry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            biome: String,
+        }
+        static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, Vec<String>>>> =
+            std::sync::LazyLock::new(Default::default);
+        if let Some(names) = CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(report).cloned())
+        {
+            return Some(names);
+        }
+        let data: Report = serde_json::from_slice(&std::fs::read(report).ok()?).ok()?;
         let mut seen = HashSet::with_capacity(64);
         let mut biomes = Vec::with_capacity(64);
-        for item in arr {
-            let name = item["biome"].as_str()?;
-            if seen.insert(name) {
-                biomes.push(name.to_owned());
+        for item in &data.biomes {
+            if seen.insert(&item.biome) {
+                biomes.push(item.biome.clone());
             }
+        }
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.insert(report.to_owned(), biomes.clone());
         }
         Some(biomes)
     }
