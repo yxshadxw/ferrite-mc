@@ -205,6 +205,15 @@ fn inner(pixel: u8) -> bool {
 /// The only side from which a block looks whether it is still held (`updateShape`), for blocks
 /// that ask for nothing else there.
 pub(super) fn holder(state: u16) -> Option<Direction> {
+    static TABLE: std::sync::LazyLock<Box<[Option<Direction>]>> = std::sync::LazyLock::new(|| {
+        (0..ferrite_data::blocks::STATE_COUNT)
+            .map(|state| holder_by_name(state as u16))
+            .collect()
+    });
+    TABLE.get(usize::from(state)).copied().flatten()
+}
+
+fn holder_by_name(state: u16) -> Option<Direction> {
     let name = block_name(state)?;
     if name.ends_with("wall_torch")
         || name.ends_with("_wall_sign") && !name.ends_with("_hanging_sign")
@@ -240,10 +249,15 @@ fn facing_of(state: u16) -> Option<Direction> {
 
 /// Vanilla `Block.canSupportRigidBlock`: the support shape fills the outer two pixels of the top.
 pub(super) fn supports_rigid(state: u16) -> bool {
-    let rim = |pixel: u8| !(2..14).contains(&pixel);
+    static RIM: std::sync::LazyLock<Box<[bool]>> = std::sync::LazyLock::new(|| {
+        let rim = |pixel: u8| !(2..14).contains(&pixel);
+        (0..ferrite_data::blocks::STATE_COUNT)
+            .map(|state| collision_covers(state as u16, Direction::Up, |u, v| rim(u) || rim(v)))
+            .collect()
+    });
     sturdy(state, Direction::Up)
-        || !block_name(state).is_some_and(|name| tagged("leaves", name))
-            && collision_covers(state, Direction::Up, |u, v| rim(u) || rim(v))
+        || RIM.get(usize::from(state)).copied().unwrap_or(false)
+            && !block_name(state).is_some_and(|name| tagged("leaves", name))
 }
 
 /// Whether the collision boxes of `state` together cover the pixels of `face` in `asked`.
@@ -1051,13 +1065,55 @@ pub(super) fn settled_shape(state: u16, pos: [i32; 3], world: &impl BlockWorld) 
     state
 }
 
-fn toward_is_no_matter(state: u16, toward: Direction) -> bool {
-    static TABLE: std::sync::LazyLock<Box<[Option<Direction>]>> = std::sync::LazyLock::new(|| {
+/// Blocks that never do anything when a shape beside them changes. Not all of them are here:
+/// these are the ones that stand beside redstone, so that a pulse passes them quickly.
+fn is_plain(state: u16) -> bool {
+    static TABLE: std::sync::LazyLock<Box<[bool]>> = std::sync::LazyLock::new(|| {
+        let plain = |name: &str| {
+            matches!(
+                name,
+                "air"
+                    | "cave_air"
+                    | "void_air"
+                    | "stone"
+                    | "cobblestone"
+                    | "smooth_stone"
+                    | "deepslate"
+                    | "obsidian"
+                    | "bedrock"
+                    | "barrier"
+                    | "glass"
+                    | "quartz_block"
+                    | "iron_block"
+                    | "slime_block"
+                    | "honey_block"
+                    | "redstone_block"
+                    | "redstone_lamp"
+                    | "target"
+                    | "tnt"
+                    | "piston"
+                    | "sticky_piston"
+                    | "observer"
+                    | "dispenser"
+                    | "dropper"
+                    | "crafter"
+                    | "hopper"
+            ) || name.ends_with("_planks")
+                || name.ends_with("_wool")
+                || name.ends_with("_concrete")
+                || name.ends_with("terracotta")
+                || name.ends_with("_stained_glass")
+                || name.ends_with("copper_bulb")
+        };
         (0..ferrite_data::blocks::STATE_COUNT)
-            .map(|state| holder(state as u16))
+            .map(|state| block_name(state as u16).is_some_and(plain))
             .collect()
     });
-    (TABLE.get(usize::from(state)).copied().flatten()).is_some_and(|held| held != toward)
+    TABLE.get(usize::from(state)).copied().unwrap_or(false)
+}
+
+fn toward_is_no_matter(state: u16, toward: Direction) -> bool {
+    holder(state).is_some_and(|held| held != toward)
 }
 
 /// `BlockState.updateShape` in a running world: [`generated_shape`] plus the blocks that only
@@ -1093,6 +1149,10 @@ fn live_shape(
         } else {
             state
         };
+    }
+    // Rails ask what they lie on only when they are told of a change.
+    if tagged("rails", name) {
+        return state;
     }
     // Scaffolding and leaves work out how far they are in a tick of their own.
     if name == "scaffolding" || tagged("leaves", name) || is_bubble_cell(state) {
@@ -2168,6 +2228,8 @@ pub struct Updates {
     placed: Vec<([i32; 3], bool)>,
     /// Living corals that no water touches.
     dry: Vec<[i32; 3]>,
+    /// Blocks that took another shape, for the observers beside them.
+    shaped: Vec<[i32; 3]>,
     /// Sponges that were placed (true) or heard of a change beside them.
     thirsty: Vec<([i32; 3], bool)>,
 }
@@ -2307,6 +2369,10 @@ impl Updates {
         let mut deferred = std::mem::take(&mut self.deferred);
         deferred.retain(|(pos, _)| waiting.insert(*pos));
         deferred
+    }
+
+    pub(super) fn take_shaped(&mut self) -> Vec<[i32; 3]> {
+        std::mem::take(&mut self.shaped)
     }
 
     /// The corals that begin to die (`tryScheduleDieTick`).
@@ -2474,6 +2540,9 @@ impl Updates {
                 if itself {
                     self.heard(target, state, false);
                 }
+                if is_plain(state) || toward_is_no_matter(state, direction.opposite()) {
+                    continue;
+                }
                 if dies_dry(state, target, world).is_some() {
                     self.dry.push(target);
                 }
@@ -2487,6 +2556,7 @@ impl Updates {
                 }
                 if shaped != air {
                     world.set_block(target[0], target[1], target[2], shaped);
+                    self.shaped.push(target);
                     self.queue.push_back((target, Origin::Here));
                     continue;
                 }
@@ -2815,9 +2885,8 @@ mod tests {
             &'static [(&'static str, &'static str)],
             [i32; 3],
         );
-        let cases: [Case; 15] = [
-            ("rail", &[], floor),
-            ("powered_rail", &[], floor),
+        // Rails are the redstone's: they look only when they are told.
+        let cases: [Case; 13] = [
             ("torch", &[], floor),
             ("redstone_torch", &[], floor),
             ("wall_torch", &[NORTH], wall),

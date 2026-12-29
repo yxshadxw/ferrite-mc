@@ -157,3 +157,50 @@ fn a_repeater_set_beside_power_waits_for_its_own_tick() {
     // Nobody told it: `DiodeBlock.setPlacedBy` is for players.
     assert!(!property_bool(grid.state(at), "powered"));
 }
+
+#[test]
+fn a_wire_set_over_a_wire_waits_to_be_told() {
+    let mut grid = Grid::new();
+    let mut redstone = Redstone::default();
+    let at = [0, 64, 0];
+    let wire = make("redstone_wire", &[]);
+    command(&mut redstone, &mut grid, at, wire);
+    command(
+        &mut redstone,
+        &mut grid,
+        [0, 64, 1],
+        make("redstone_block", &[]),
+    );
+    assert_eq!(power_of_wire(grid.state(at)), 15);
+    tick(&mut redstone, &mut grid, 1);
+    // A command works the sides out before it sets the wire.
+    let dark = with_wire_shape(wire, 0, &grid, at).unwrap();
+    command(&mut redstone, &mut grid, at, dark);
+    assert_eq!(power_of_wire(grid.state(at)), 0);
+    command(&mut redstone, &mut grid, [1, 64, 0], make("stone", &[]));
+    assert_eq!(power_of_wire(grid.state(at)), 15);
+}
+
+#[test]
+fn a_rail_in_the_air_stays_until_it_is_told() {
+    let mut grid = Grid::new();
+    let mut redstone = Redstone::default();
+    let rail = [0, 64, 0];
+    grid.add([0, 63, 0], AIR);
+    grid.add(rail, make("rail", &[]));
+    tick(&mut redstone, &mut grid, 2);
+    assert_ne!(grid.state(rail), AIR, "nothing told it");
+    command(&mut redstone, &mut grid, [1, 64, 0], make("stone", &[]));
+    assert_eq!(grid.state(rail), AIR);
+}
+
+#[test]
+fn an_observer_sees_a_shape_that_changed_beside_it() {
+    let mut grid = Grid::new();
+    let mut redstone = Redstone::default();
+    let at = [0, 64, 0];
+    grid.add(at, observer("east"));
+    redstone.shapes_changed(&grid, &[[1, 64, 0]]);
+    tick(&mut redstone, &mut grid, 2);
+    assert!(property_bool(grid.state(at), "powered"));
+}

@@ -61,6 +61,7 @@ use the tables below to find the document for a task. The only open work queue i
 | [`../README.md`](../README.md) · [`../README.ko.md`](../README.ko.md) | Project overview: key results, quick start, highlights, architecture, vanilla parity, crate map. |
 | [`BACKLOG.md`](BACKLOG.md) | The single open work queue, including optimization candidates. |
 | [`COMMANDS-STATUS.md`](COMMANDS-STATUS.md) | Command-tree parity and remaining command blockers. |
+| [`mechanics-oracle.md`](mechanics-oracle.md) | Redstone and physics compared with the official server: how, results, known differences. |
 | [`manual-checklist.md`](manual-checklist.md) | Checks that need a real Minecraft 26.3 client. |
 
 ## Release notes

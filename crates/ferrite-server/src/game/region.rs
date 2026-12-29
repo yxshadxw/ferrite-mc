@@ -22725,6 +22725,8 @@ impl Region {
                 .with_signals(&ctx.signals);
         let before = removed.len();
         self.updates.apply(&mut world, removed);
+        let shaped = self.updates.take_shaped();
+        self.redstone.shapes_changed(&world, &shaped);
         for (pos, ticks) in self.updates.take_deferred() {
             self.block_ticks
                 .schedule(pos, super::block_ticks::BlockTick::Unsupported, ticks);
@@ -23030,12 +23032,8 @@ impl Region {
             if !super::gravity::is_gravity(state) {
                 continue;
             }
-            let below = source
-                .block(target[0], target[1] - 1, target[2])
-                .and_then(|s| u16::try_from(s).ok());
-            if super::gravity::is_free(below) {
-                self.gravity.schedule(target, state);
-            }
+            // It looks for its hold only when the time is up.
+            self.gravity.schedule(target, state);
         }
         self.scratch_gravity_seen = seen;
         self.scratch_gravity_targets = targets;
@@ -23100,19 +23098,11 @@ impl Region {
         if removed.is_empty() {
             return;
         }
-        for pos in &removed {
-            self.updates.block_changed(*pos);
-            self.wake_fluid(ctx, *pos);
-        }
         // Vanilla `FallingBlock.updateShape` schedules the block above a vacated cell, so a
         // stack falls one block per two ticks instead of leaving the upper blocks hanging.
-        self.schedule_gravity(source, &removed);
-        let mut broken = Vec::new();
-        self.apply_neighbor_updates(source, ctx, &mut broken);
-        for (pos, state) in broken {
-            self.spawn_block_drops(source, pos, state);
-            self.wake_fluid(ctx, pos);
-        }
+        let cells: Vec<_> = removed.iter().map(|&(pos, _)| pos).collect();
+        self.blocks_moved(ctx, source, removed, &cells);
+        self.redstone_outcome(ctx, source);
     }
 
     /// Ticks the falling block entities against this region's blocks.
