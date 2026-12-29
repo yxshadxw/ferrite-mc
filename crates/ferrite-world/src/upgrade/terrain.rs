@@ -40,9 +40,11 @@ fn padded(old: &[i64], bits: usize, count: usize, offset: u64) -> io::Result<Vec
 fn biome(id: i32, issues: &mut Issues) -> &'static str {
     match id {
         0 => "ocean",
-        1 | 129 => "plains",
+        1 => "plains",
+        129 => "sunflower_plains",
         2 | 17 | 130 => "desert",
-        3 | 20 | 131 => "windswept_hills",
+        3 | 20 => "windswept_hills",
+        131 => "windswept_gravelly_hills",
         4 | 18 => "forest",
         5 | 19 | 133 => "taiga",
         6 | 134 => "swamp",
@@ -106,7 +108,7 @@ fn biomes(ids: &[i32], y: i8, issues: &mut Issues) -> Tag {
         let idx = if ids.len() == 256 {
             (i % 4) * 4 + (i / 4 % 4) * 64
         } else {
-            (i as i32 + 64 * i32::from(y)).clamp(0, 1023) as usize
+            (i as i32 / 16 + 4 * i32::from(y)).clamp(0, 63) as usize * 16 + i % 16
         };
         let name = biome(ids.get(idx).copied().unwrap_or(1), issues);
         let index = palette.iter().position(|v| *v == name).unwrap_or_else(|| {
@@ -151,7 +153,7 @@ fn legacy(c: &mut Compound, overworld: bool, issues: &mut Issues) -> io::Result<
         rename(s, "Starts", "starts");
     }
     let min = if overworld { -4 } else { 0 };
-    c.insert("yPos".into(), Tag::Int(min));
+    legacy::masks(c, overworld)?;
     let ids = match c.shift_remove("Biomes") {
         Some(Tag::IntArray(ids)) => ids,
         Some(Tag::ByteArray(ids)) => ids.into_iter().map(|n| i32::from(n as u8)).collect(),
@@ -171,7 +173,7 @@ fn legacy(c: &mut Compound, overworld: bool, issues: &mut Issues) -> io::Result<
             .position(|s| s.get("Y") == Some(&Tag::Byte(y)))
             .unwrap_or_else(|| {
                 let mut s = Compound::new();
-                s.insert("Y".into(), Tag::Byte(y));
+                s.insert("Y".into(), Tag::Int(i32::from(y)));
                 sections.push(s);
                 sections.len() - 1
             });
@@ -201,10 +203,16 @@ fn legacy(c: &mut Compound, overworld: bool, issues: &mut Issues) -> io::Result<
         s.insert("block_states".into(), states.into());
         s.insert("biomes".into(), biomes(&ids, y, issues));
     }
-    sections.sort_by_key(|s| match s.get("Y") {
-        Some(Tag::Byte(y)) => *y,
-        _ => 0,
-    });
+    legacy::scheduled(c, &sections, overworld)?;
+    if matches!(c.get("Entities"), Some(Tag::List(List::End)))
+        || matches!(c.get("Entities"), Some(Tag::List(List::Compound(e))) if e.is_empty())
+        || !matches!(
+            text(c, "Status"),
+            "full" | "postprocessed" | "fullchunk" | "finalized"
+        )
+    {
+        rename(c, "Entities", "entities");
+    }
     c.insert("sections".into(), Tag::List(List::Compound(sections)));
     if let Some(Tag::Compound(maps)) = c.get_mut("Heightmaps") {
         for tag in maps.values_mut() {
@@ -370,6 +378,21 @@ mod tests {
         assert!(padded(&[], 5, 4096, 0).is_err());
     }
     #[test]
+    fn legacy_biomes_extend_vertical_edge_without_smearing_columns() {
+        let mut old = vec![1; 1024];
+        old[1] = 2;
+        old[1022] = 2;
+        for (y, x) in [(-4, 1), (17, 14)] {
+            let Tag::Compound(p) = biomes(&old, y, &mut Issues::default()) else {
+                panic!()
+            };
+            let Tag::LongArray(bits) = &p["data"] else {
+                panic!()
+            };
+            assert_eq!(bits[0] as u64, 0x0001000100010001_u64 << x);
+        }
+    }
+    #[test]
     fn legacy_height_and_biomes() {
         let Tag::Compound(mut c) =
             ferrite_nbt::snbt::parse("{Level:{Status:fullchunk,Sections:[],Biomes:[I;2]}}")
@@ -383,6 +406,7 @@ mod tests {
             panic!()
         };
         assert_eq!(s.len(), 24);
-        assert_eq!(s[0]["Y"], Tag::Byte(-4));
+        assert_eq!(s[0]["Y"], Tag::Int(-4));
+        assert!(!c.contains_key("yPos"));
     }
 }

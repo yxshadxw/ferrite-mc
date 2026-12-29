@@ -18,6 +18,23 @@ pub enum ChunkNbtError {
     #[error(transparent)]
     Palette(#[from] crate::PaletteError),
 }
+// The offline Java upgrader inserts Int section coordinates alongside
+// original Byte coordinates until the chunk is saved during gameplay.
+fn section_y(y: Option<&Tag>) -> Option<i8> {
+    match y {
+        Some(Tag::Byte(v)) => Some(*v),
+        Some(Tag::Int(v)) => i8::try_from(*v).ok(),
+        _ => None,
+    }
+}
+fn section_y_ref(y: Option<ferrite_nbt::binary::TagRef<'_>>) -> Option<i8> {
+    use ferrite_nbt::binary::TagRef;
+    match y {
+        Some(TagRef::Byte(v)) => Some(v),
+        Some(TagRef::Int(v)) => i8::try_from(v).ok(),
+        _ => None,
+    }
+}
 fn compound(tag: &Tag) -> Result<&Compound, ChunkNbtError> {
     if let Tag::Compound(c) = tag {
         Ok(c)
@@ -244,8 +261,8 @@ fn strip_source_nbt(root: &Compound, min_sec: i32, max_sec: i32) -> Option<Compo
                 if let Tag::List(List::Compound(sections)) = v {
                     let mut kept = Vec::new();
                     for sec in sections {
-                        let sy = match sec.get("Y") {
-                            Some(Tag::Byte(b)) => i32::from(*b),
+                        let sy = match section_y(sec.get("Y")) {
+                            Some(b) => i32::from(b),
                             _ => {
                                 kept.push(sec.clone());
                                 continue;
@@ -307,8 +324,8 @@ pub fn chunk_from_nbt(
         _ => return Err(ChunkNbtError::Invalid("missing sections")),
     };
     for section in sections {
-        let sy = match section.get("Y") {
-            Some(Tag::Byte(v)) => i32::from(*v),
+        let sy = match section_y(section.get("Y")) {
+            Some(v) => i32::from(v),
             _ => return Err(ChunkNbtError::Invalid("section Y")),
         };
         let idx = sy - min_y.div_euclid(16);
@@ -724,8 +741,8 @@ fn strip_source_nbt_ref(
                             continue;
                         };
                         let in_range = matches!(
-                            s.get("Y"),
-                            Some(TagRef::Byte(y))
+                            section_y_ref(s.get("Y")),
+                            Some(y)
                                 if i32::from(y) >= min_sec && i32::from(y) < max_sec
                         );
                         if !in_range {
@@ -861,8 +878,8 @@ fn decode_chunk_bytes(
                 break;
             }
         }
-        let sy = match y_tag {
-            Some(TagRef::Byte(v)) => i32::from(v),
+        let sy = match section_y_ref(y_tag) {
+            Some(v) => i32::from(v),
             _ => return Err(ChunkNbtError::Invalid("section Y")),
         };
         if let Some(light) = light.as_deref_mut() {
@@ -1114,8 +1131,8 @@ pub fn chunk_to_nbt(
     let mut in_range_old: Vec<Option<Compound>> = vec![None; chunk.sections.len()];
     let mut out_of_range_old = Vec::new();
     for sec in old_sections {
-        if let Some(Tag::Byte(y)) = sec.get("Y") {
-            let yi = i32::from(*y);
+        if let Some(y) = section_y(sec.get("Y")) {
+            let yi = i32::from(y);
             if yi >= min_sec && yi < max_sec {
                 let slot = (yi - min_sec) as usize;
                 if slot < in_range_old.len() {
@@ -1330,6 +1347,27 @@ mod tests {
     }
 
     #[test]
+    fn offline_java_integer_section_y() {
+        let reg = TinyReg::new();
+        let mut orig = Chunk::new(0, 16, 0, 0, 15, 6).unwrap();
+        orig.set_block(1, 2, 3, 1, &reg).unwrap();
+        let mut tag = chunk_to_nbt(&orig, &reg).unwrap();
+        let Tag::Compound(root) = &mut tag else {
+            panic!()
+        };
+        let Some(Tag::List(List::Compound(secs))) = root.get_mut("sections") else {
+            panic!()
+        };
+        secs[0].insert("Y".into(), Tag::Int(0));
+        let owned = chunk_from_nbt(&tag, 0, 16, &reg).unwrap();
+        let bytes = ferrite_nbt::binary::write_named("", &tag).unwrap();
+        let borrowed = chunk_from_nbt_bytes(&bytes, 0, 16, &reg).unwrap();
+        for chunk in [owned, borrowed] {
+            assert_eq!(chunk.block(1, 2, 3), Some(1));
+        }
+        assert_eq!(section_y(Some(&Tag::Int(256))), None);
+    }
+    #[test]
     fn chunk_from_nbt_bytes_matches_owned_tag_loader() {
         let reg = TinyReg::new();
         let mut orig = Chunk::new(0, 16, 0, 0, 15, 6).unwrap();
@@ -1474,7 +1512,7 @@ mod tests {
                 let TagRef::Compound(section) = item else {
                     continue;
                 };
-                let Some(TagRef::Byte(y)) = section.get("Y") else {
+                let Some(y) = section_y_ref(section.get("Y")) else {
                     continue;
                 };
                 let idx = i32::from(y) + 1;

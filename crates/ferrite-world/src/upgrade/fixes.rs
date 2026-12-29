@@ -209,6 +209,29 @@ fn equipment(c: &mut Compound) {
     }
 }
 fn current(c: &mut Compound) {
+    if c.contains_key("Pos") && c.contains_key("Motion") {
+        if c.get("HurtByTimestamp") == Some(&Tag::Int(0)) {
+            c.shift_remove("HurtByTimestamp");
+        }
+        c.entry("current_impulse_context_reset_grace_time".into())
+            .or_insert(Tag::Int(0));
+        if text(c, "id") == "minecraft:armor_stand" {
+            let attr: Compound = [
+                ("id".into(), Tag::from("minecraft:movement_speed")),
+                ("base".into(), Tag::Double(0.7)),
+            ]
+            .into_iter()
+            .collect();
+            let attrs = c.entry("attributes".into()).or_insert(Tag::List(List::End));
+            if matches!(attrs, Tag::List(List::End)) {
+                *attrs = Tag::List(List::Compound(vec![attr]));
+            } else if let Tag::List(List::Compound(items)) = attrs
+                && items.is_empty()
+            {
+                items.push(attr);
+            }
+        }
+    }
     if c.contains_key("Items") && c.contains_key("x") && c.contains_key("id") {
         c.entry("components".into())
             .or_insert_with(|| Compound::new().into());
@@ -325,6 +348,26 @@ mod tests {
     fn opaque_mod_compound() {
         let c = fix(r#"{id:"mod:sign",Text1:"raw",UUIDMost:1L,UUIDLeast:2L}"#);
         assert!(c.contains_key("Text1") && c.contains_key("UUIDLeast"));
+    }
+    #[test]
+    fn armor_stand_defaults_do_not_replace_explicit_attributes() {
+        let Tag::Compound(mut c) = ferrite_nbt::snbt::parse(
+            r#"{id:"minecraft:armor_stand",Pos:[],Motion:[],attributes:[],HurtByTimestamp:0}"#,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        current(&mut c);
+        assert!(!c.contains_key("HurtByTimestamp"));
+        assert_eq!(c["current_impulse_context_reset_grace_time"], Tag::Int(0));
+        let Tag::List(List::Compound(attrs)) = c.get_mut("attributes").unwrap() else {
+            panic!()
+        };
+        assert_eq!(attrs[0]["base"], Tag::Double(0.7));
+        attrs[0].insert("base".into(), Tag::Double(0.5));
+        let expected = c.clone();
+        current(&mut c);
+        assert_eq!(c, expected);
     }
     #[test]
     fn uuid_halves() {

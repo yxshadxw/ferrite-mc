@@ -6,6 +6,7 @@ use ferrite_nbt::{Compound, Tag, binary};
 mod companions;
 mod fixes;
 mod job;
+mod legacy;
 mod metadata;
 mod player;
 mod terrain;
