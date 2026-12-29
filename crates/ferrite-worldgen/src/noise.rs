@@ -1730,20 +1730,32 @@ const GRADIENTS: [[f32; 4]; 16] = [
     [0.0, -1.0, -1.0, 0.0],
 ];
 
-/// Gradient components as bytes (`0xFF` = -1), indexed by `hash & 15` and replicated in both
-/// 128-bit lanes for `vpshufb`-based lookups.
-const GRAD_X_I8: [u8; 32] = [
-    1, 255, 1, 255, 1, 255, 1, 255, 0, 0, 0, 0, 1, 0, 255, 0, 1, 255, 1, 255, 1, 255, 1, 255, 0, 0,
-    0, 0, 1, 0, 255, 0,
-];
-const GRAD_Y_I8: [u8; 32] = [
-    1, 1, 255, 255, 0, 0, 0, 0, 1, 255, 1, 255, 1, 255, 1, 255, 1, 1, 255, 255, 0, 0, 0, 0, 1, 255,
-    1, 255, 1, 255, 1, 255,
-];
-const GRAD_Z_I8: [u8; 32] = [
-    0, 0, 0, 0, 1, 1, 255, 255, 1, 1, 255, 255, 0, 1, 0, 255, 0, 0, 0, 0, 1, 1, 255, 255, 1, 1,
-    255, 255, 0, 1, 0, 255,
-];
+/// Duplicate each component table in both 128-bit halves for vpshufb.
+/// The byte packs the sign and the seven set exponent bits of +/-1.
+#[cfg(target_arch = "x86_64")]
+const fn gradient_bytes(axis: usize) -> [u8; 32] {
+    let mut out = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        let v = GRADIENTS[i & 15][axis];
+        out[i] = if v < 0.0 {
+            0xff
+        } else if v > 0.0 {
+            0x7f
+        } else {
+            0
+        };
+        i += 1;
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+const GRAD_X: [u8; 32] = gradient_bytes(0);
+#[cfg(target_arch = "x86_64")]
+const GRAD_Y: [u8; 32] = gradient_bytes(1);
+#[cfg(target_arch = "x86_64")]
+const GRAD_Z: [u8; 32] = gradient_bytes(2);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1758,20 +1770,18 @@ unsafe fn grad_dot8_avx2(
     tz: core::arch::x86_64::__m256i,
 ) -> core::arch::x86_64::__m256 {
     use core::arch::x86_64::*;
-    // Byte 0 holds `hash & 15`; bytes 1..3 hold `0x80`, which `vpshufb` maps to zero.
-    let idx = _mm256_or_si256(
-        _mm256_and_si256(hash, _mm256_set1_epi32(15)),
-        _mm256_set1_epi32(0x8080_8000u32 as i32),
-    );
-    let gx = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<24>(
-        _mm256_shuffle_epi8(tx, idx),
-    )));
-    let gy = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<24>(
-        _mm256_shuffle_epi8(ty, idx),
-    )));
-    let gz = _mm256_cvtepi32_ps(_mm256_srai_epi32::<24>(_mm256_slli_epi32::<24>(
-        _mm256_shuffle_epi8(tz, idx),
-    )));
+    // Lookup in the high byte of each lane. Arithmetic shift duplicates
+    // the sign and puts the exponent at bit 23. Clear bit 30 and discard
+    // the low bytes, leaving exactly 0, 0x3f800000 or 0xbf800000.
+    let idx = _mm256_slli_epi32::<24>(_mm256_and_si256(hash, _mm256_set1_epi32(15)));
+    let component = |table| {
+        let bits = _mm256_srai_epi32::<1>(_mm256_shuffle_epi8(table, idx));
+        _mm256_castsi256_ps(_mm256_and_si256(
+            bits,
+            _mm256_set1_epi32((-1.0f32).to_bits() as i32),
+        ))
+    };
+    let (gx, gy, gz) = (component(tx), component(ty), component(tz));
     _mm256_add_ps(
         _mm256_add_ps(_mm256_mul_ps(gx, rx), _mm256_mul_ps(gy, ry)),
         _mm256_mul_ps(gz, rz),
@@ -1929,9 +1939,9 @@ impl FloatPerlin {
             smooth8(ry_v)
         };
         let az_v = smooth8(rz_v);
-        let tx = unsafe { _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i) };
-        let ty = unsafe { _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i) };
-        let tz = unsafe { _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i) };
+        let tx = unsafe { _mm256_loadu_si256(GRAD_X.as_ptr() as *const __m256i) };
+        let ty = unsafe { _mm256_loadu_si256(GRAD_Y.as_ptr() as *const __m256i) };
+        let tz = unsafe { _mm256_loadu_si256(GRAD_Z.as_ptr() as *const __m256i) };
         let onef = _mm256_set1_ps(1.0);
         let rx1 = _mm256_sub_ps(rx_v, onef);
         let ry1 = _mm256_sub_ps(ry_v, onef);
@@ -2089,9 +2099,9 @@ impl FloatPerlin {
                 _mm256_set1_ps(rz),
                 _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
             );
-            let tx = _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i);
-            let ty = _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i);
-            let tz = _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i);
+            let tx = _mm256_loadu_si256(GRAD_X.as_ptr() as *const __m256i);
+            let ty = _mm256_loadu_si256(GRAD_Y.as_ptr() as *const __m256i);
+            let tz = _mm256_loadu_si256(GRAD_Z.as_ptr() as *const __m256i);
             let dots = grad_dot8_avx2(h, rx_v, ry_v, rz_v, tx, ty, tz);
             // Smooth all three coordinate fractions in one SSE vector (same operation order).
             let t = _mm_set_ps(0.0, rz, orig_ry, rx);
@@ -2153,9 +2163,9 @@ impl FloatPerlin {
             let x1 = _mm256_sub_ps(_mm256_set1_ps(rx1), dx);
             let y1 = _mm256_sub_ps(_mm256_set1_ps(ry1), dy);
             let z1 = _mm256_sub_ps(_mm256_set1_ps(rz1), dz);
-            let tx = _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i);
-            let ty = _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i);
-            let tz = _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i);
+            let tx = _mm256_loadu_si256(GRAD_X.as_ptr() as *const __m256i);
+            let ty = _mm256_loadu_si256(GRAD_Y.as_ptr() as *const __m256i);
+            let tz = _mm256_loadu_si256(GRAD_Z.as_ptr() as *const __m256i);
             let dots0 = grad_dot8_avx2(h0, x0, y0, z0, tx, ty, tz);
             let dots1 = grad_dot8_avx2(h1, x1, y1, z1, tx, ty, tz);
 
@@ -2526,9 +2536,9 @@ impl FloatPerlin {
         };
         let ax_v = smooth8(rx_v);
         let az_v = smooth8(rz_v);
-        let tx = unsafe { _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i) };
-        let ty = unsafe { _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i) };
-        let tz = unsafe { _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i) };
+        let tx = unsafe { _mm256_loadu_si256(GRAD_X.as_ptr() as *const __m256i) };
+        let ty = unsafe { _mm256_loadu_si256(GRAD_Y.as_ptr() as *const __m256i) };
+        let tz = unsafe { _mm256_loadu_si256(GRAD_Z.as_ptr() as *const __m256i) };
         let onef = _mm256_set1_ps(1.0);
         let rx1 = _mm256_sub_ps(rx_v, onef);
         let ry1 = _mm256_sub_ps(ry_v, onef);
@@ -2748,9 +2758,9 @@ impl FloatPerlin {
         let ax_v = smooth8(rx_v);
         let ay_v = smooth8(ry_v);
         let az_v = smooth8(rz_v);
-        let tx = unsafe { _mm256_loadu_si256(GRAD_X_I8.as_ptr() as *const __m256i) };
-        let ty = unsafe { _mm256_loadu_si256(GRAD_Y_I8.as_ptr() as *const __m256i) };
-        let tz = unsafe { _mm256_loadu_si256(GRAD_Z_I8.as_ptr() as *const __m256i) };
+        let tx = unsafe { _mm256_loadu_si256(GRAD_X.as_ptr() as *const __m256i) };
+        let ty = unsafe { _mm256_loadu_si256(GRAD_Y.as_ptr() as *const __m256i) };
+        let tz = unsafe { _mm256_loadu_si256(GRAD_Z.as_ptr() as *const __m256i) };
         let onef = _mm256_set1_ps(1.0);
         let rx1 = _mm256_sub_ps(rx_v, onef);
         let ry1 = _mm256_sub_ps(ry_v, onef);
@@ -3496,6 +3506,38 @@ impl LegacyNetherNoise {
 #[cfg(test)]
 mod float_perlin_batch_tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_gradients_match_scalar_for_every_permutation_byte() {
+        use core::arch::x86_64::*;
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for i in (0..256).step_by(8) {
+            for (x, y, z) in [(0.25, -0.75, 0.125), (-0.0, 0.0, -0.0), (0.0, -0.0, 0.0)] {
+                let hashes: [i32; 8] = std::array::from_fn(|lane| i + lane as i32);
+                let mut out = [0.0f32; 8];
+                // SAFETY: runtime AVX2 check above and all buffers are 32 bytes.
+                unsafe {
+                    let dots = grad_dot8_avx2(
+                        _mm256_loadu_si256(hashes.as_ptr().cast()),
+                        _mm256_set1_ps(x),
+                        _mm256_set1_ps(y),
+                        _mm256_set1_ps(z),
+                        _mm256_loadu_si256(GRAD_X.as_ptr().cast()),
+                        _mm256_loadu_si256(GRAD_Y.as_ptr().cast()),
+                        _mm256_loadu_si256(GRAD_Z.as_ptr().cast()),
+                    );
+                    _mm256_storeu_ps(out.as_mut_ptr(), dots);
+                }
+                assert_eq!(
+                    out.map(f32::to_bits),
+                    hashes.map(|h| FloatPerlin::grad_dot(h, x, y, z).to_bits())
+                );
+            }
+        }
+    }
 
     #[test]
     fn float_perlin_and_legacy_nether_batch_xz_are_bit_identical_to_scalar() {
