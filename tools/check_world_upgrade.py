@@ -47,7 +47,7 @@ def server(args, folder, jar, commands, *, force=False):
             process.stdin.write("forceload add 0 0\n")
             process.stdin.flush()
             time.sleep(3)
-            process.communicate(commands + "\nsave-all flush\nstop\n", timeout=120)
+            process.communicate(commands + "\nstop\n", timeout=120)
             if process.returncode:
                 raise RuntimeError(log.read_text(errors="replace")[-3000:])
         finally:
