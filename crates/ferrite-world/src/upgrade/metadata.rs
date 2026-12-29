@@ -323,7 +323,7 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
         if let Some(Tag::Compound(boss)) = d.shift_remove("CustomBossEvents") {
             save("", "custom_boss_events", boss);
         }
-        if let Some(Tag::Compound(rules)) = d
+        if let Some(Tag::Compound(mut rules)) = d
             .shift_remove("GameRules")
             .or_else(|| d.shift_remove("game_rules"))
         {
@@ -338,12 +338,41 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
                     (format!("minecraft:{}", spec.name), value)
                 })
                 .collect();
+            let away = rules
+                .shift_remove("allowFireTicksAwayFromPlayer")
+                .is_some_and(|v| matches!(v, Tag::Byte(1)) || v == Tag::from("true"));
+            if away
+                && !rules
+                    .get("doFireTick")
+                    .is_some_and(|v| v == &Tag::Byte(0) || v == &Tag::from("false"))
+            {
+                converted.insert(
+                    "minecraft:fire_spread_radius_around_player".into(),
+                    Tag::Int(-1),
+                );
+                rules.shift_remove("doFireTick");
+            }
+            // Vanilla rejects the whole saved data file on an unknown registry key.
+            let mut retained = Compound::new();
             for (key, value) in rules {
+                let original = value.clone();
                 let (id, val) = rule(&key, value);
                 if !converted.contains_key(&id) {
-                    issues.add("unknown game rule", &id);
+                    issues.add(
+                        if key == "spawnChunkRadius" {
+                            "retired game rule"
+                        } else {
+                            "unknown game rule"
+                        },
+                        &id,
+                    );
+                    retained.insert(key, original);
+                    continue;
                 }
                 converted.insert(id, val);
+            }
+            if !retained.is_empty() {
+                d.insert("ferrite:legacy_game_rules".into(), Tag::Compound(retained));
             }
             save("", "game_rules", converted);
         }
@@ -491,6 +520,41 @@ mod tests {
             rule("commandBlocksEnabled", "false".into()),
             ("minecraft:command_blocks_work".into(), Tag::Byte(0))
         );
+    }
+    #[test]
+    fn legacy_fire_and_removed_rules() {
+        for (enabled, away, radius) in [(true, true, -1), (true, false, 128), (false, true, 0)] {
+            let mut d = Compound::new();
+            let old: Compound = [
+                ("doFireTick".into(), Tag::from(enabled.to_string())),
+                (
+                    "allowFireTicksAwayFromPlayer".into(),
+                    Tag::from(away.to_string()),
+                ),
+                ("spawnChunkRadius".into(), Tag::from("2")),
+                ("example:custom".into(), Tag::from("001")),
+            ]
+            .into_iter()
+            .collect();
+            d.insert("GameRules".into(), old.into());
+            let files = level(&mut d, 4440, &mut Issues::default());
+            let rules = &files
+                .iter()
+                .find(|(p, _)| p.ends_with("game_rules.dat"))
+                .unwrap()
+                .1;
+            assert_eq!(
+                rules["minecraft:fire_spread_radius_around_player"],
+                Tag::Int(radius)
+            );
+            assert!(!rules.contains_key("minecraft:allow_fire_ticks_away_from_player"));
+            assert!(!rules.contains_key("minecraft:spawn_chunk_radius"));
+            let Tag::Compound(saved) = &d["ferrite:legacy_game_rules"] else {
+                panic!()
+            };
+            assert_eq!(saved["example:custom"], Tag::from("001"));
+            assert_eq!(saved["spawnChunkRadius"], Tag::from("2"));
+        }
     }
     #[test]
     fn split_level() {
