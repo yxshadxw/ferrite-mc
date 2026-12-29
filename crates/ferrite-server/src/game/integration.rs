@@ -206,6 +206,17 @@ impl Bot {
         }
         (id, rest)
     }
+    /// Tells the server that the client shows the world and waits until it knows. Up to then,
+    /// or for 60 ticks, nothing hurts the player, not even `/kill`, and a command that comes
+    /// from elsewhere can overtake the packet.
+    async fn loaded(&mut self) {
+        use ferrite_protocol::packets::play::{AwardStats, PlayerLoaded, ServerboundClientCommand};
+        self.send(&PlayerLoaded).await;
+        // Answered in order after the packet above.
+        self.send(&ServerboundClientCommand { action: VarInt(1) })
+            .await;
+        self.until(AwardStats::ID).await;
+    }
     pub(super) async fn until(&mut self, id: i32) -> Vec<u8> {
         // A loaded CI runner can take minutes to tick a region. Keep the wait bounded so a
         // genuinely missing packet still fails, but do not turn scheduler starvation into a
@@ -1361,6 +1372,7 @@ async fn kill_command_shows_the_death_screen_even_in_creative() {
     alice.until(46).await;
     bob.until(46).await;
 
+    bob.loaded().await;
     alice.raw(7, "kill Bob").await;
     // `DamageTypes.GENERIC_KILL` is in `bypasses_invulnerability`, so creative mode dies too;
     // the client gets `ClientboundPlayerCombatKillPacket`, not a disconnect.
@@ -5583,6 +5595,7 @@ async fn survival_kill_death_screen_and_keep_inventory_respawn() {
     let body = bot.until(SetExperience::ID).await;
     let xp = SetExperience::decode(&mut body.as_slice()).unwrap();
     assert_eq!(xp.level.0, 10);
+    bot.loaded().await;
     world.console_command("kill Victim".into()).await.unwrap();
     // Vanilla `ClientboundPlayerCombatKillPacket` opens the death screen.
     let body = bot.until(PlayerCombatKill::ID).await;
@@ -6121,6 +6134,7 @@ async fn totem_of_undying_prevents_death_with_bot() {
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    bot.loaded().await;
     world
         .console_command("damage Lucky 1000".into())
         .await
@@ -6179,6 +6193,7 @@ async fn survival_death_drops_experience_that_is_picked_up_after_respawn() {
     let body = bot.until(SetExperience::ID).await;
     let xp = SetExperience::decode(&mut body.as_slice()).unwrap();
     assert_eq!((xp.level.0, xp.total.0), (2, 0));
+    bot.loaded().await;
     world.console_command("kill Soul".into()).await.unwrap();
     bot.until(PlayerCombatKill::ID).await;
     let body = bot.until(SetHealth::ID).await;
