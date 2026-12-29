@@ -2834,8 +2834,10 @@ impl NoiseChunkGenerator {
     ) -> (Chunk, usize, Vec<CarvedFluid>) {
         let _ = (sea_level, max_solid_y);
         let top_gen_y = min_y + gen_height - 1;
-        // The aquifer keeps the terrain cache borrowed until the carvers are done.
         let mut surface_cache = take_eval_cache(self.cache_count);
+        if let Some(aquifer) = aquifer {
+            aquifer.swap_cache(&mut surface_cache);
+        }
         let biomes_timer = crate::stage::enter(crate::stage::Stage::Biomes);
         // Populate 4x4x4 biome cells (fast 2D path when climate does not depend on Y) and
         // capture 4x4 surface biome ids for biome-aware surface material placement.
