@@ -2180,7 +2180,11 @@ impl MaterialSystem {
                 if below_high >= min_y {
                     if self.rule_below_context_free {
                         below_highs[col] = below_high as i16;
-                        for group in &mut below_groups {
+                        // Groups descend from the build ceiling. Skip those entirely
+                        // above this column before probing any blocks or biome cells.
+                        let first =
+                            below_groups.partition_point(|g| below_y[g.rows.end - 1] > below_high);
+                        for group in &mut below_groups[first..] {
                             let rows = &below_y[group.rows.clone()];
                             let solid = |chunk: &ChunkColumns<'_>, y: i32| {
                                 let old = chunk.blocks[index(y, col)];
