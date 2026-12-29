@@ -1170,7 +1170,7 @@ mod tests {
             moved.dimension = super::super::Dimension::Nether;
             index.insert(moved);
         }
-        let steps = plan(&state);
+        let steps = steps_for(&state, rider, vehicle);
         assert_eq!(
             steps,
             vec![Step::Detach { vehicle }],
@@ -1193,7 +1193,7 @@ mod tests {
                 index.insert(moved);
             }
         }
-        let steps = plan(&state);
+        let steps = steps_for(&state, rider, vehicle);
         assert!(
             matches!(
                 steps.as_slice(),
