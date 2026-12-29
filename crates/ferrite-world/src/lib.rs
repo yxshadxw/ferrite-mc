@@ -1,8 +1,8 @@
 //! Chunk storage primitives.
 
 pub mod convert;
-pub mod upgrade;
 pub mod section_intern;
+pub mod upgrade;
 use std::sync::Arc;
 pub mod simd_heightmap;
 
