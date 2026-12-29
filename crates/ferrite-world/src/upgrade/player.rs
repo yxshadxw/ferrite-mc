@@ -105,7 +105,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let Tag::Compound(mut c)=ferrite_nbt::snbt::parse(r#"{Pos:[1.0d,70.0d,2.0d],Inventory:[{id:"minecraft:apple",Count:3b,Slot:0b},{id:"minecraft:shield",Count:1b,Slot:-106b}]}"#).unwrap() else{panic!()};
         let mut issues = Issues::default();
-        fixes::record(&mut c, 2860, &mut issues).unwrap();
+        fixes::record(&mut c, fixes::Root::Player, 2860, &mut issues).unwrap();
         export(dir.path(), "u.dat", &c, &mut issues).unwrap();
         let j: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("playerdata/u.json")).unwrap())

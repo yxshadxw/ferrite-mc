@@ -14,10 +14,8 @@ pub(super) fn command_state(data: &Compound) -> Compound {
                     "" => "dummy",
                     s => s,
                 };
-                let display = match text(obj, "DisplayName") {
-                    "" => name,
-                    s => s,
-                };
+                let label = records::message::flat(obj.get("DisplayName"));
+                let display = if label.is_empty() { name } else { &label };
                 let render = i32::from(text(obj, "RenderType") == "hearts");
                 [
                     ("name".into(), name.into()),

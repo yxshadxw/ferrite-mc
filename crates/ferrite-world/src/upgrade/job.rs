@@ -1,6 +1,9 @@
 //! Each input file owns a private output tree and a report. Rename commits a checkpoint.
 //! Only a complete, collision-free assembly is exposed at the requested destination.
-use super::{fixes::Issues, *};
+use super::{
+    fixes::{Issues, Root},
+    *,
+};
 use crate::{RegionCompression, RegionFile};
 use ferrite_nbt::{List, binary::Compression};
 use sha2::{Digest, Sha256};
@@ -239,7 +242,7 @@ impl Job {
             let Some(Tag::Compound(d)) = root.get_mut("Data") else {
                 return Err(err("invalid Data"));
             };
-            fixes::record(d, self.version, &mut issues)?;
+            fixes::record(d, Root::Data, self.version, &mut issues)?;
             for (out, data) in metadata::level(d, self.version, &mut issues) {
                 let saved = [
                     ("DataVersion".into(), DATA_VERSION.into()),
@@ -261,11 +264,16 @@ impl Job {
                 }
                 root.insert("data".into(), ids.into());
             }
-            let v = fixes::record(&mut root, self.version, &mut issues)?;
+            let kind = if rel.starts_with("players/data") {
+                Root::Player
+            } else {
+                Root::Data
+            };
+            let v = fixes::record(&mut root, kind, self.version, &mut issues)?;
             if v < DATA_VERSION
                 && let Some(Tag::Compound(data)) = root.get_mut("data")
             {
-                metadata::saved(name, data);
+                metadata::saved(&rel, data, v);
             }
             if rel.starts_with("players/data") {
                 player::export(&dir, name, &root, &mut issues)?;
@@ -292,8 +300,14 @@ impl Job {
                 .is_some_and(|c| c.as_os_str() == "structure")
         {
             let (root_name, mut root) = read_dat(&source)?;
-            fixes::record(&mut root, self.version, &mut issues)?;
+            fixes::record(&mut root, Root::Data, self.version, &mut issues)?;
             write_dat(&dest, &root_name, root)?;
+        } else if name.ends_with(".json")
+            && let Some(kind) = ["stats", "advancements"]
+                .into_iter()
+                .find(|k| rel.starts_with(Path::new("players").join(k)))
+        {
+            progress_file(&source, &dest, kind, self.version, &mut issues)?;
         } else if name.ends_with(".mcc")
             && matches!(folder, "region" | "entities" | "poi")
             && rel.starts_with("dimensions")
@@ -358,7 +372,10 @@ impl Job {
                 else {
                     return Err(err("non-compound chunk"));
                 };
-                let v = fixes::record(&mut c, self.version, &mut issues)?;
+                let v = fixes::record(&mut c, Root::Data, self.version, &mut issues)?;
+                if parent.ends_with("poi") {
+                    records::progress::points(&mut c, v);
+                }
                 if terrain {
                     terrain::upgrade(&mut c, v, overworld, &mut issues)?;
                     if c.get("xPos") != Some(&Tag::Int(x)) || c.get("zPos") != Some(&Tag::Int(z)) {
@@ -480,6 +497,29 @@ fn write_chunk(file: &RegionFile, x: i32, z: i32, name: &str, c: Compound) -> io
     let bytes = binary::write_named(name, &Tag::Compound(c)).map_err(io::Error::other)?;
     file.write_chunk(x, z, &bytes, RegionCompression::Zlib)
         .map_err(io::Error::other)
+}
+
+fn progress_file(
+    source: &Path,
+    dest: &Path,
+    kind: &str,
+    fallback: i32,
+    issues: &mut Issues,
+) -> io::Result<()> {
+    let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&fs::read(source)?) else {
+        issues.add("copied unreadable player progress", kind);
+        fs::copy(source, dest)?;
+        return Ok(());
+    };
+    let v = root
+        .get("DataVersion")
+        .and_then(serde_json::Value::as_i64)
+        .map_or(fallback, |v| v as i32);
+    if v < DATA_VERSION {
+        root = records::progress::json(kind, root, v);
+        root["DataVersion"] = DATA_VERSION.into();
+    }
+    fs::write(dest, serde_json::to_vec(&root)?)
 }
 
 #[cfg(test)]

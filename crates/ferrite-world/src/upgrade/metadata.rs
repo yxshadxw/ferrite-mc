@@ -1,5 +1,6 @@
 use super::{
     fixes::{Issues, rename, text},
+    records::progress,
     *,
 };
 use ferrite_nbt::List;
@@ -418,6 +419,7 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
                     .collect(),
             );
         }
+        progress::scheduled_events(records::value::entries_mut(d, "ScheduledEvents"));
         save(
             "",
             "scheduled_events",
@@ -435,7 +437,8 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
                 ],
             ),
         );
-        if let Some(Tag::Compound(boss)) = d.shift_remove("CustomBossEvents") {
+        if let Some(Tag::Compound(mut boss)) = d.shift_remove("CustomBossEvents") {
+            progress::boss_bars(&mut boss, v);
             save("", "custom_boss_events", boss);
         }
         if let Some(Tag::Compound(mut rules)) = d
@@ -523,16 +526,7 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
             end.shift_remove("DragonFight")
         });
         if let Some(Tag::Compound(mut dragon)) = dragon {
-            for (a, b) in [
-                ("Gateways", "gateways"),
-                ("DragonKilled", "dragon_killed"),
-                ("PreviouslyKilled", "previously_killed"),
-                ("NeedsStateScanning", "needs_state_scanning"),
-                ("ExitPortalLocation", "exit_portal_location"),
-                ("Dragon", "dragon"),
-            ] {
-                rename(&mut dragon, a, b);
-            }
+            progress::dragon_fight(&mut dragon);
             save(END, "ender_dragon_fight", dragon);
         }
     }
@@ -552,47 +546,18 @@ pub(super) fn level(d: &mut Compound, v: i32, issues: &mut Issues) -> Vec<(PathB
     files
 }
 
-pub(super) fn saved(name: &str, data: &mut Compound) {
-    match name {
-        "raids.dat" => {
-            for (a, b) in [
-                ("Raids", "raids"),
-                ("NextAvailableID", "next_id"),
-                ("Tick", "tick"),
-            ] {
-                rename(data, a, b);
-            }
+/// Convert the `data` of one saved data file, named by its new path.
+pub(super) fn saved(path: &Path, data: &mut Compound, v: i32) {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if path.starts_with("data/minecraft/maps") {
+        if name != "last_id" {
+            progress::map(data, v);
         }
-        "chunk_tickets.dat" => {
-            if let Some(Tag::LongArray(ids)) = data.shift_remove("Forced") {
-                let tickets = ids
-                    .into_iter()
-                    .map(|id| {
-                        [
-                            (
-                                "chunk_pos".into(),
-                                Tag::IntArray(vec![id as i32, (id >> 32) as i32]),
-                            ),
-                            ("level".into(), 31.into()),
-                            ("type".into(), "minecraft:forced".into()),
-                        ]
-                        .into_iter()
-                        .collect()
-                    })
-                    .collect();
-                data.insert("tickets".into(), Tag::List(List::Compound(tickets)));
-            }
-        }
-        "scoreboard.dat" => {
-            if let Some(Tag::List(List::Compound(objs))) = data.get_mut("Objectives") {
-                for obj in objs {
-                    if let Some(Tag::String(s)) = obj.get_mut("DisplayName") {
-                        *s = fixes::plain(s);
-                    }
-                }
-            }
-        }
-        _ => {}
+    } else {
+        progress::saved(name, data, v);
     }
 }
 #[cfg(test)]
@@ -713,7 +678,11 @@ mod tests {
     fn forced_chunk_signed() {
         let mut data = Compound::new();
         data.insert("Forced".into(), Tag::LongArray(vec![-1]));
-        saved("chunk_tickets.dat", &mut data);
+        saved(
+            Path::new("data/minecraft/chunk_tickets.dat"),
+            &mut data,
+            2860,
+        );
         let Tag::List(List::Compound(tickets)) = &data["tickets"] else {
             panic!()
         };

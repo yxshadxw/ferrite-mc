@@ -4,15 +4,21 @@ use std::{fs, io, path::Path};
 use crate::DATA_VERSION;
 use ferrite_nbt::{Compound, Tag, binary};
 mod companions;
-mod contents;
 mod fixes;
 mod job;
 mod legacy;
 mod metadata;
 mod player;
+mod records;
 mod structures;
 mod terrain;
 pub(crate) use job::run;
+
+/// Convert one record as the official converter would. Only for `examples/compare_records.rs`.
+#[doc(hidden)]
+pub fn convert_record(kind: &str, tag: Tag, version: i32) -> Option<Tag> {
+    records::single(kind, tag, version)
+}
 
 const DAMAGE: &str = "FERRITE-INCOMPLETE.txt";
 

@@ -16,7 +16,7 @@ impl Semantic {
     pub fn difference(&mut self, key: &str, pos: &str, n: usize) {
         *self.differences.entry(key.into()).or_default() += n as u64;
         let samples = self.samples.entry(key.into()).or_default();
-        if samples.len() < 5 {
+        if samples.len() < 40 {
             samples.push(pos.into());
         }
     }
@@ -101,7 +101,8 @@ impl Semantic {
             };
             self.checked(field, 1);
             if left != other && normalized(left) != normalized(other) {
-                self.difference(field, &loc, 1);
+                let detail = changes(&normalized(left), &normalized(other));
+                self.difference(field, &format!("{loc}: {detail}"), 1);
             }
             self.items(&loc, left, other);
         }
@@ -117,7 +118,7 @@ impl Semantic {
         if stack(a) || stack(b) {
             self.checked("items", 1);
             if a != b {
-                self.difference("items", pos, 1);
+                self.difference("items", &format!("{pos}: {}", changes(a, b)), 1);
             }
         }
         let empty = Compound::new();
@@ -146,6 +147,44 @@ impl Semantic {
             }
         }
     }
+}
+/// The changed fields with both values, so that a sample shows what is wrong.
+fn changes(a: &Compound, b: &Compound) -> String {
+    fn walk(path: &str, a: Option<&Tag>, b: Option<&Tag>, out: &mut Vec<String>) {
+        if a == b {
+            return;
+        }
+        if let (Some(Tag::Compound(x)), Some(Tag::Compound(y))) = (a, b) {
+            for key in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
+                walk(&format!("{path}.{key}"), x.get(key), y.get(key), out);
+            }
+            return;
+        }
+        if let (Some(Tag::List(List::Compound(x))), Some(Tag::List(List::Compound(y)))) = (a, b)
+            && x.len() == y.len()
+        {
+            for (i, (l, r)) in x.iter().zip(y).enumerate() {
+                let (l, r) = (Tag::Compound(l.clone()), Tag::Compound(r.clone()));
+                walk(&format!("{path}[{i}]"), Some(&l), Some(&r), out);
+            }
+            return;
+        }
+        let show = |t: Option<&Tag>| {
+            t.map_or_else(
+                || "none".into(),
+                |t| format!("{t:?}").chars().take(160).collect::<String>(),
+            )
+        };
+        out.push(format!("{path}: {} -> {}", show(a), show(b)));
+    }
+    let mut out = Vec::new();
+    walk(
+        "",
+        Some(&Tag::Compound(a.clone())),
+        Some(&Tag::Compound(b.clone())),
+        &mut out,
+    );
+    out.join("; ")
 }
 fn entries(v: Option<&Tag>) -> &[Compound] {
     match v {
