@@ -693,12 +693,18 @@ pub mod tags {
 
     /// Every tag as data packs left them, per registry. Names lack `minecraft:`.
     #[derive(Debug, Default)]
-    pub struct Live(std::collections::HashMap<String, std::collections::HashMap<String, Members>>);
+    pub struct Live {
+        tags: std::collections::HashMap<String, std::collections::HashMap<String, Members>>,
+        path_table: BlockTable,
+    }
+
+    /// One byte for each block state, worked out from block tags on first use.
+    pub type BlockTable = std::sync::OnceLock<Box<[u8]>>;
 
     impl Live {
         /// Puts the tag `name` of `registry` in, with full ids for members.
         pub fn insert(&mut self, registry: &str, name: &str, members: Members) {
-            self.0
+            self.tags
                 .entry(super::key(registry).to_owned())
                 .or_default()
                 .insert(super::key(name).to_owned(), members);
@@ -706,7 +712,7 @@ pub mod tags {
 
         /// The members of a tag, or `None` when there is no such tag.
         pub fn members(&self, registry: &str, name: &str) -> Option<&Members> {
-            self.0.get(super::key(registry))?.get(super::key(name))
+            self.tags.get(super::key(registry))?.get(super::key(name))
         }
 
         fn contains(&self, registry: &str, name: &str, entry: &str) -> bool {
@@ -749,6 +755,28 @@ pub mod tags {
             return live.contains(registry, name, entry);
         }
         get(registry, name).is_some_and(|tag| tag.contains(entry))
+    }
+
+    /// The entry of `state` in the table path finding keeps, or 0 for an unknown state. `built_in`
+    /// holds the table for the built-in tags; tags from data packs keep their own, so a reload
+    /// starts a new one. `build` gets the tags to ask, as `(tag, block)`, and must use only those.
+    pub fn path_entry(
+        built_in: &BlockTable,
+        state: u16,
+        build: fn(&dyn Fn(&str, &str) -> bool) -> Box<[u8]>,
+    ) -> u8 {
+        let read = |table: &[u8]| table.get(usize::from(state)).copied().unwrap_or(0);
+        if HAS_LIVE.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(live) = &*LIVE.load()
+        {
+            return read(
+                live.path_table
+                    .get_or_init(|| build(&|name, block| live.contains("block", name, block))),
+            );
+        }
+        read(built_in.get_or_init(|| {
+            build(&|name, block| get("block", name).is_some_and(|tag| tag.contains(block)))
+        }))
     }
 
     /// Whether the tag `name` in `registry` contains the entry with the bare name `entry`, e.g.

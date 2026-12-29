@@ -395,17 +395,17 @@ fn walkable_ground(state: u16) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Hazard {
     /// Nothing special.
-    None,
+    None = 0,
     /// `PathType.DAMAGING` (cactus, sweet berry bush): blocked.
-    Damaging,
+    Damaging = 1,
     /// `PathType.POWDER_SNOW`: blocked.
-    PowderSnow,
+    PowderSnow = 2,
     /// `PathType.LAVA`: blocked.
-    Lava,
+    Lava = 3,
     /// `PathType.FIRE` (fire, magma, lit campfire, lava cauldron): malus 16.
-    Fire,
+    Fire = 4,
     /// `PathType.STICKY_HONEY`: malus 8.
-    Honey,
+    Honey = 5,
 }
 
 /// Malus of `PathType.FIRE`, in tenths of a block.
@@ -413,7 +413,48 @@ const FIRE_COST: u32 = 160;
 /// Malus of the 8-valued types (honey, and the `*_IN_NEIGHBOR` / `WATER_BORDER` types).
 const NEIGHBOR_COST: u32 = 80;
 
+/// The bit of an entry of the table for `PathType.FENCE`; the bits below it hold the [`Hazard`].
+const FENCE_LIKE: u8 = 8;
+
+/// The hazard of `state` and whether it is a fence, from a table: a search asks this for up to
+/// 27 blocks around every node, and looking tags up by name took most of its time.
+#[inline]
+fn path_entry(state: u16) -> u8 {
+    static BUILT_IN: ferrite_data::tags::BlockTable = ferrite_data::tags::BlockTable::new();
+    ferrite_data::tags::path_entry(&BUILT_IN, state, |tagged| {
+        (0..blocks::STATE_COUNT)
+            .map(|state| {
+                let state = state as u16;
+                let fence = if is_fence_like_in(state, tagged) {
+                    FENCE_LIKE
+                } else {
+                    0
+                };
+                hazard_in(state, tagged) as u8 | fence
+            })
+            .collect()
+    })
+}
+
+#[inline]
 fn hazard(state: u16) -> Hazard {
+    match path_entry(state) & !FENCE_LIKE {
+        1 => Hazard::Damaging,
+        2 => Hazard::PowderSnow,
+        3 => Hazard::Lava,
+        4 => Hazard::Fire,
+        5 => Hazard::Honey,
+        _ => Hazard::None,
+    }
+}
+
+/// `PathType.FENCE`: fences, walls and closed fence gates are never entered.
+#[inline]
+fn is_fence_like(state: u16) -> bool {
+    path_entry(state) & FENCE_LIKE != 0
+}
+
+fn hazard_in(state: u16, tagged: &dyn Fn(&str, &str) -> bool) -> Hazard {
     let Some((name, props)) = blocks::state(state) else {
         return Hazard::None;
     };
@@ -431,20 +472,19 @@ fn hazard(state: u16) -> Hazard {
                 Hazard::None
             }
         }
-        _ if ferrite_data::tags::contains("block", "fire", name) => Hazard::Fire,
+        _ if tagged("fire", name) => Hazard::Fire,
         _ if is_lava(state) => Hazard::Lava,
         _ => Hazard::None,
     }
 }
 
-/// `PathType.FENCE`: fences, walls and closed fence gates are never entered.
-fn is_fence_like(state: u16) -> bool {
+fn is_fence_like_in(state: u16, tagged: &dyn Fn(&str, &str) -> bool) -> bool {
     let Some((name, props)) = blocks::state(state) else {
         return false;
     };
     let name = name.strip_prefix("minecraft:").unwrap_or(name);
-    ferrite_data::tags::contains("block", "fences", name)
-        || ferrite_data::tags::contains("block", "walls", name)
+    tagged("fences", name)
+        || tagged("walls", name)
         || (name.ends_with("_fence_gate")
             && !props.iter().any(|(k, v)| *k == "open" && *v == "true"))
 }
@@ -1159,6 +1199,26 @@ mod tests {
             }
             blocks::default_state(if y < self.floor { "stone" } else { "air" })
         }
+    }
+
+    #[test]
+    fn the_path_table_answers_as_the_tags_do() {
+        let tagged = |name: &str, block: &str| ferrite_data::tags::contains("block", name, block);
+        for state in 0..blocks::STATE_COUNT as u16 {
+            assert_eq!(hazard(state), hazard_in(state, &tagged), "{state}");
+            assert_eq!(
+                is_fence_like(state),
+                is_fence_like_in(state, &tagged),
+                "{state}"
+            );
+        }
+        let id = |name| blocks::default_state(name).unwrap();
+        assert_eq!(hazard(id("minecraft:soul_fire")), Hazard::Fire);
+        assert_eq!(hazard(id("minecraft:lava")), Hazard::Lava);
+        assert_eq!(hazard(id("minecraft:honey_block")), Hazard::Honey);
+        assert_eq!(hazard(u16::MAX), Hazard::None);
+        assert!(is_fence_like(id("minecraft:oak_fence")));
+        assert!(!is_fence_like(id("minecraft:stone")));
     }
 
     #[test]
