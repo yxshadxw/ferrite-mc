@@ -479,6 +479,9 @@ pub fn can_survive(state: u16, pos: [i32; 3], world: &impl BlockWorld) -> bool {
     let Some(name) = block_name(state) else {
         return true;
     };
+    if matches!(name, "farmland" | "dirt_path") {
+        return neighbor(world, pos, Direction::Up).is_none_or(|above| stays_worked(name, above));
+    }
     // TorchBlock / WallTorchBlock, including soul, redstone and copper variants.
     if name.ends_with("wall_torch") {
         return wall_support(world, pos, state);
@@ -1968,8 +1971,23 @@ pub fn breaks_by_tick(state: u16) -> bool {
                 | "weeping_vines_plant"
                 | "twisting_vines"
                 | "twisting_vines_plant"
+                | "farmland"
+                | "dirt_path"
         )
     })
+}
+
+/// `FarmlandBlock.canSurvive` and `PathBlock.canSurvive`: whether `above` lets the tilled or
+/// trodden `ground` stay what it is.
+pub fn stays_worked(ground: &str, above: u16) -> bool {
+    !is_solid(above)
+        || block_name(above).is_some_and(|name| {
+            if ground == "farmland" {
+                tagged("maintains_farmland", name)
+            } else {
+                tagged("fence_gates", name)
+            }
+        })
 }
 
 /// `canSurvive` of a freshly set block: [`can_survive`] plus the blocks other systems look after
@@ -2003,7 +2021,9 @@ pub fn left_behind(state: u16, air: u16) -> u16 {
             block_name(state),
             Some("kelp" | "kelp_plant" | "seagrass" | "tall_seagrass" | "bubble_column")
         );
-    if wet {
+    if matches!(block_name(state), Some("farmland" | "dirt_path")) {
+        ferrite_data::blocks::default_state("dirt").unwrap_or(air)
+    } else if wet {
         ferrite_data::blocks::default_state("water").unwrap_or(air)
     } else {
         air
@@ -2450,6 +2470,26 @@ mod tests {
         assert!(can_survive(berries, [2, 64, 0], &grid));
         grid.set([2, 63, 0], "air");
         assert!(!can_survive(berries, [2, 64, 0], &grid));
+    }
+
+    /// `FarmlandBlock.updateShape`: a solid block on top turns it to dirt a tick later.
+    #[test]
+    fn farmland_and_paths_do_not_stay_under_solid_blocks() {
+        for (ground, above, stays) in [
+            ("farmland", "stone", false),
+            ("farmland", "oak_fence_gate", true),
+            ("farmland", "torch", true),
+            ("dirt_path", "stone", false),
+            ("dirt_path", "oak_fence_gate", true),
+            ("dirt_path", "air", true),
+        ] {
+            assert_eq!(
+                stays_worked(ground, state(above)),
+                stays,
+                "{ground} {above}"
+            );
+        }
+        assert_eq!(left_behind(state("farmland"), 0), state("dirt"));
     }
 
     #[test]

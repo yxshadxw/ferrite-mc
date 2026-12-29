@@ -801,18 +801,10 @@ impl<W: BlockWorld> Context<'_, W> {
             }
             "farmland" | "dirt_path" => {
                 let above = self.beside(Direction::Up);
-                let covered = super::neighbors::is_solid(above)
-                    && !block_name(above).is_some_and(|name| {
-                        if block == "farmland" {
-                            tagged("maintains_farmland", name)
-                        } else {
-                            tagged("fence_gates", name)
-                        }
-                    });
-                if covered {
-                    ferrite_data::blocks::default_state("dirt")?
-                } else {
+                if super::neighbors::stays_worked(block, above) {
                     state
+                } else {
+                    ferrite_data::blocks::default_state("dirt")?
                 }
             }
             "potent_sulfur" => self.potent_sulfur(state),
