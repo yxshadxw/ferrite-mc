@@ -10,6 +10,7 @@ mod job;
 mod legacy;
 mod metadata;
 mod player;
+mod structures;
 mod terrain;
 pub(crate) use job::run;
 

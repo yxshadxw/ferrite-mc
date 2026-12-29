@@ -255,6 +255,9 @@ pub(super) fn upgrade(
     if v < 2860 {
         legacy(c, overworld, issues)?;
     }
+    if v < 3105 {
+        structures::upgrade(c, issues);
+    }
     if !matches!(
         c.get("sections"),
         Some(Tag::List(List::Compound(_) | List::End))
