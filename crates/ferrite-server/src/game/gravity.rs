@@ -16,6 +16,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Vanilla `FallingBlock.getDelay`.
 pub const FALL_DELAY: u32 = 2;
 
+/// How long a block of this kind hangs in the air.
+fn delay(state: u16) -> u32 {
+    let egg = ferrite_data::blocks::default_state("dragon_egg");
+    if Some(state) == egg { 5 } else { FALL_DELAY }
+}
+
 const GRAVITY_FLAG_FALLS: u8 = 1 << 0;
 const GRAVITY_FLAG_FREE: u8 = 1 << 1;
 
@@ -141,7 +147,7 @@ type FrozenChecks = HashMap<(i32, i32), Vec<([i32; 3], u32)>>;
 #[derive(Debug, Default)]
 pub(super) struct Gravity {
     clock: u32,
-    /// Pending checks ordered by due time (a fixed delay keeps pushes in order; `merge` re-sorts),
+    /// Pending checks ordered by due time,
     /// so a tick looks only at the front instead of scanning every entry.
     due: VecDeque<([i32; 3], u32)>,
     /// Checks waiting in chunks outside the simulation distance, grouped by chunk so a steady
@@ -154,11 +160,12 @@ pub(super) struct Gravity {
 }
 
 impl Gravity {
-    /// Vanilla `Level.scheduleTick(pos, block, 2)`.
-    pub fn schedule(&mut self, pos: [i32; 3]) {
+    /// Vanilla `Level.scheduleTick(pos, block, getDelayAfterPlace())` for the block `state`.
+    pub fn schedule(&mut self, pos: [i32; 3], state: u16) {
         if self.scheduled.insert(pos) {
-            self.due
-                .push_back((pos, self.clock.wrapping_add(FALL_DELAY)));
+            let due = self.clock.wrapping_add(delay(state));
+            let after = self.due.partition_point(|&(_, other)| other <= due);
+            self.due.insert(after, (pos, due));
         }
     }
 
@@ -226,7 +233,7 @@ impl Gravity {
         tracking: &Tracking,
         entities: &mut EntityStore,
         ticking: &super::chunk_level::TickingChunks,
-    ) -> Vec<[i32; 3]> {
+    ) -> Vec<([i32; 3], u16)> {
         self.clock = self.clock.wrapping_add(1);
         let generation = ticking.generation();
         let ticking_changed = self.frozen_generation != generation;
@@ -305,7 +312,7 @@ impl Gravity {
                 ),
                 state,
             ));
-            removed.push(pos);
+            removed.push((pos, state));
         }
         if let Some(mut world) = world {
             world.flush_updates();
@@ -338,7 +345,7 @@ mod tests {
         source.set_block(0, 70, 0, sand).unwrap();
         source.set_block(0, 69, 0, u32::from(air)).unwrap();
         let mut gravity = Gravity::default();
-        gravity.schedule([0, 70, 0]);
+        gravity.schedule([0, 70, 0], state("sand"));
         let held = HashMap::from([(ChunkPos(0, 0), 1)]);
         let tracking = std::sync::Arc::default();
         let mut entities = EntityStore::default();
@@ -354,7 +361,11 @@ mod tests {
         assert_eq!(entities.len(), 0);
         let near = crate::game::chunk_level::TickingChunks::around(&held, &[(0, 0)]);
         let removed = gravity.tick(&source, &held, &tracking, &mut entities, &near);
-        assert_eq!(removed, vec![[0, 70, 0]], "it falls once a player is close");
+        assert_eq!(
+            removed,
+            vec![([0, 70, 0], state("sand"))],
+            "it falls once a player is close"
+        );
     }
 
     /// Converted blocks are written at once and the viewers of the chunk get them as one batch
@@ -372,7 +383,7 @@ mod tests {
         for x in 0..3 {
             source.set_block(x, 70, 0, sand).unwrap();
             source.set_block(x, 69, 0, air).unwrap();
-            gravity.schedule([x, 70, 0]);
+            gravity.schedule([x, 70, 0], state("sand"));
         }
         let held = HashMap::from([(ChunkPos(0, 0), 1)]);
         let (tx, mut rx) = OutboundSender::channel(1 << 20);
@@ -499,7 +510,7 @@ mod tests {
             clock: 10,
             ..Gravity::default()
         };
-        right.schedule([1, 70, 0]);
+        right.schedule([1, 70, 0], state("sand"));
         left.merge(right);
         assert_eq!(left.due, vec![([1, 70, 0], 102)]);
     }
@@ -512,14 +523,14 @@ mod tests {
             clock: 5,
             ..Gravity::default()
         };
-        left.schedule([1, 70, 0]);
+        left.schedule([1, 70, 0], state("sand"));
         left.clock = 6;
-        left.schedule([2, 70, 0]);
+        left.schedule([2, 70, 0], state("sand"));
         let mut right = Gravity {
             clock: 50,
             ..Gravity::default()
         };
-        right.schedule([3, 70, 0]);
+        right.schedule([3, 70, 0], state("sand"));
         left.merge(right);
         let times: Vec<u32> = left.due.iter().map(|&(_, due)| due).collect();
         assert!(times.windows(2).all(|pair| pair[0] <= pair[1]), "{times:?}");
@@ -542,7 +553,7 @@ mod tests {
         source.set_block(0, 70, 0, sand).unwrap();
         source.set_block(0, 69, 0, air).unwrap();
         let mut gravity = Gravity::default();
-        gravity.schedule([0, 70, 0]);
+        gravity.schedule([0, 70, 0], state("sand"));
         let held = HashMap::from([(ChunkPos(0, 0), 1)]);
         let tracking = std::sync::Arc::default();
         let mut entities = EntityStore::default();
@@ -564,7 +575,7 @@ mod tests {
             &mut entities,
             &crate::game::chunk_level::TickingChunks::default(),
         );
-        assert_eq!(removed, vec![[0, 70, 0]]);
+        assert_eq!(removed, vec![([0, 70, 0], state("sand"))]);
         assert_eq!(source.block(0, 70, 0), Some(air));
         assert_eq!(entities.len(), 1);
         let key = entities.keys()[0];

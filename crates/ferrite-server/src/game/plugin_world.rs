@@ -238,12 +238,7 @@ pub(super) fn apply(
             pending.done(dimension, &writes);
             for change in &updated {
                 let at = ferrite_protocol::types::BlockPos::unpack(change.location);
-                let _ = signals.send(Signal::FluidChange {
-                    dimension,
-                    x: at.x,
-                    y: at.y,
-                    z: at.z,
-                });
+                region.wake_fluids(&signals, dimension, [at.x, at.y, at.z]);
             }
             region.queue_command_updates(&updated);
         });
@@ -285,6 +280,8 @@ fn write_all(
         let change = Change {
             location: ferrite_protocol::types::BlockPos::new(x, y, z).pack(),
             state,
+            settled: false,
+            before: old,
         };
         shown.push(change);
         if write.updates {

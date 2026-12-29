@@ -34,6 +34,11 @@ pub trait FluidWorld {
     fn forms(&mut self, _at: Position, state: u32) -> Option<u32> {
         Some(state)
     }
+    /// The cells more than one step away that heard of what the last [`Self::set_block`] took
+    /// away. They hear of it before the cells beside it.
+    fn missed(&mut self) -> Vec<Position> {
+        Vec::new()
+    }
     /// Whether the lava source conversion game rule is enabled.
     fn lava_conversion(&self) -> bool {
         false

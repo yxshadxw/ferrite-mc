@@ -6,15 +6,19 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.PriorityQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.PriorityBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
@@ -32,21 +36,33 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     private final FerriteRuntime runtime;
     private final AtomicInteger nextTaskId = new AtomicInteger(1);
     private final Map<Integer, FerriteTask> tasks = new ConcurrentHashMap<>();
-    private final PriorityQueue<FerriteTask> syncQueue = new PriorityQueue<>(
+    /** Any thread may add to it; only the tick takes from it. */
+    private final PriorityBlockingQueue<FerriteTask> syncQueue = new PriorityBlockingQueue<>(
+            11,
             Comparator.comparingLong(FerriteTask::dueTick).thenComparingInt(FerriteTask::getTaskId));
     private final AtomicInteger asyncWorkerId = new AtomicInteger(1);
-    private final ScheduledExecutorService asyncExecutor = Executors.newScheduledThreadPool(
-            2,
-            runnable -> {
-                Thread thread = new Thread(runnable, "Ferrite-Async-" + asyncWorkerId.getAndIncrement());
-                thread.setDaemon(true);
-                return thread;
-            });
+    /** Tasks may wait for as long as they like, so each gets a thread. */
+    private final ExecutorService asyncExecutor = Executors.newCachedThreadPool(
+            runnable -> daemon(runnable, "Ferrite-Async-" + asyncWorkerId.getAndIncrement()));
+    private final ScheduledThreadPoolExecutor asyncTimer = new ScheduledThreadPoolExecutor(
+            1, runnable -> daemon(runnable, "Ferrite-Async-Timer"));
+    /** What the regions were asked to run. */
+    private final Map<Integer, FerriteTask> posted = new ConcurrentHashMap<>();
 
-    private long currentTick;
+    /** After this many ticks the region is not going to run a task, such as when it was unloaded. */
+    private static final int LOST = 100;
+
+    private volatile long currentTick;
 
     public FerriteScheduler(FerriteRuntime runtime) {
         this.runtime = runtime;
+        this.asyncTimer.setRemoveOnCancelPolicy(true);
+    }
+
+    private static Thread daemon(Runnable runnable, String name) {
+        Thread thread = new Thread(runnable, name);
+        thread.setDaemon(true);
+        return thread;
     }
 
     public long currentTick() {
@@ -60,7 +76,14 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     /** Run one server tick of synchronous tasks. Host-only, main thread only. */
     public void tick() {
         runtime.requirePrimaryThread("BukkitScheduler#tick");
-        currentTick++;
+        currentTick = currentTick + 1;
+        if (currentTick % 20 == 0 && !posted.isEmpty()) {
+            for (FerriteTask task : posted.values()) {
+                if (task.postedTick() + LOST <= currentTick) {
+                    runWithoutRegion(task.getTaskId());
+                }
+            }
+        }
         int guard = 0;
         while (true) {
             FerriteTask next = syncQueue.peek();
@@ -75,12 +98,8 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
                 finish(next);
                 continue;
             }
-            next.runSync();
-            if (next.repeating() && !next.isCancelled() && next.getOwner().isEnabled()) {
-                next.reschedule(currentTick + next.period());
-                syncQueue.add(next);
-            } else {
-                finish(next);
+            if (!post(next)) {
+                run(next);
             }
             if (++guard > 1_000_000) {
                 throw new IllegalStateException(
@@ -89,15 +108,83 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
         }
     }
 
+    private void run(FerriteTask task) {
+        task.runSync();
+        if (task.repeating() && !task.isCancelled() && task.getOwner().isEnabled()) {
+            // A region runs it a little later than it was due, which must not add up.
+            task.reschedule(Math.max(task.dueTick() + task.period(), currentTick + 1));
+            syncQueue.add(task);
+        } else {
+            finish(task);
+        }
+    }
+
+    /** Has a region run a due task; {@code false} if it is for the thread of the plugins. */
+    private boolean post(FerriteTask task) {
+        if (task.where() == null || !runtime.plugins().isRegional(task.getOwner())) {
+            return false;
+        }
+        Place place = task.where().get();
+        if (place == null) {
+            return false;
+        }
+        task.post(place, currentTick);
+        posted.put(task.getTaskId(), task);
+        if (runtime.regions().post(task.getTaskId(), place.world(), place.chunkX(), place.chunkZ())) {
+            return true;
+        }
+        posted.remove(task.getTaskId());
+        return task.claim() == null;
+    }
+
+    /** Runs a task on the region it was given to, whose thread this is. */
+    public void runPosted(int id) {
+        FerriteTask task = posted.remove(id);
+        Place asked = task == null ? null : task.claim();
+        if (asked == null) {
+            return;
+        }
+        if (task.isCancelled() || !task.getOwner().isEnabled()) {
+            finish(task);
+            return;
+        }
+        runtime.runInRegion(() -> {
+            Place now = task.where().get();
+            if (now != null && !now.equals(asked)
+                    && !runtime.regions().owns(
+                            now.world(), now.chunkX(), now.chunkZ(), now.chunkX(), now.chunkZ())) {
+                // The entity went to another region meanwhile, which gets the task next.
+                syncQueue.add(task);
+                return;
+            }
+            run(task);
+        });
+    }
+
+    /** Runs a task on the thread of the plugins because there is no region for it. */
+    public void runWithoutRegion(int id) {
+        FerriteTask task = posted.remove(id);
+        if (task == null || task.claim() == null) {
+            return;
+        }
+        if (task.isCancelled() || !task.getOwner().isEnabled()) {
+            finish(task);
+            return;
+        }
+        run(task);
+    }
+
     public void shutdown() {
         for (FerriteTask task : new ArrayList<>(tasks.values())) {
             finish(task);
         }
+        asyncTimer.shutdownNow();
         asyncExecutor.shutdownNow();
     }
 
     void taskCancelled(FerriteTask task) {
         tasks.remove(task.getTaskId());
+        posted.remove(task.getTaskId());
     }
 
     private void finish(FerriteTask task) {
@@ -106,72 +193,92 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     }
 
     private FerriteTask scheduleSync(Plugin plugin, Runnable runnable, long delay, long period) {
-        Objects.requireNonNull(plugin, "plugin");
         Objects.requireNonNull(runnable, "runnable");
-        long effectiveDelay = Math.max(1, delay);
-        long effectivePeriod = period <= 0 ? 0 : Math.max(1, period);
-        FerriteTask task = new FerriteTask(
-                this,
-                nextTaskId.getAndIncrement(),
-                plugin,
-                runnable,
-                true,
-                effectivePeriod > 0,
-                effectivePeriod,
-                currentTick + effectiveDelay);
+        return start(create(plugin, true, period), task -> runnable, delay);
+    }
+
+    private FerriteTask scheduleSync(
+            Plugin plugin, Consumer<? super BukkitTask> consumer, long delay, long period) {
+        Objects.requireNonNull(consumer, "consumer");
+        return start(create(plugin, true, period), task -> () -> consumer.accept(task), delay);
+    }
+
+    private FerriteTask scheduleAsync(Plugin plugin, Runnable runnable, long delay, long period) {
+        Objects.requireNonNull(runnable, "runnable");
+        return startAsync(
+                create(plugin, false, period * 50L), task -> runnable, delay * 50L, TimeUnit.MILLISECONDS);
+    }
+
+    private FerriteTask scheduleAsync(
+            Plugin plugin, Consumer<? super BukkitTask> consumer, long delay, long period) {
+        Objects.requireNonNull(consumer, "consumer");
+        return startAsync(
+                create(plugin, false, period * 50L),
+                task -> () -> consumer.accept(task),
+                delay * 50L,
+                TimeUnit.MILLISECONDS);
+    }
+
+    private FerriteTask create(Plugin plugin, boolean sync, long period) {
+        Objects.requireNonNull(plugin, "plugin");
+        return new FerriteTask(
+                this, nextTaskId.getAndIncrement(), plugin, () -> {}, sync, period > 0, Math.max(0, period), 0);
+    }
+
+    private FerriteTask start(FerriteTask task, Function<FerriteTask, Runnable> body, long delay) {
+        task.bindRunnable(body.apply(task));
+        task.reschedule(currentTick + Math.max(1, delay));
         tasks.put(task.getTaskId(), task);
         syncQueue.add(task);
         return task;
     }
 
-    private FerriteTask scheduleAsync(Plugin plugin, Runnable runnable, long delay, long period) {
-        Objects.requireNonNull(plugin, "plugin");
-        Objects.requireNonNull(runnable, "runnable");
-        long effectivePeriod = period <= 0 ? 0 : Math.max(1, period);
-        FerriteTask task = new FerriteTask(
-                this,
-                nextTaskId.getAndIncrement(),
-                plugin,
-                runnable,
-                false,
-                effectivePeriod > 0,
-                effectivePeriod,
-                0);
+    private FerriteTask startAsync(
+            FerriteTask task, Function<FerriteTask, Runnable> body, long delay, TimeUnit unit) {
+        task.bindRunnable(body.apply(task));
         tasks.put(task.getTaskId(), task);
-        long delayMillis = Math.max(0, delay) * 50L;
-        if (effectivePeriod > 0) {
-            task.setFuture(asyncExecutor.scheduleAtFixedRate(
-                    () -> runAsync(task), delayMillis, effectivePeriod * 50L, TimeUnit.MILLISECONDS));
+        Runnable hand = () -> handOver(task);
+        long first = Math.max(0, delay);
+        if (task.repeating()) {
+            task.setFuture(asyncTimer.scheduleAtFixedRate(hand, first, task.period(), unit));
+        } else if (first == 0) {
+            hand.run();
         } else {
-            task.setFuture(asyncExecutor.schedule(
-                    () -> runAsync(task), delayMillis, TimeUnit.MILLISECONDS));
+            task.setFuture(asyncTimer.schedule(hand, first, unit));
         }
         return task;
     }
 
+    /** Gives an async task a thread, unless it still runs from the time before. */
+    private void handOver(FerriteTask task) {
+        if (!task.handOver()) {
+            return;
+        }
+        try {
+            asyncExecutor.execute(() -> {
+                try {
+                    runAsync(task);
+                } finally {
+                    task.handedBack();
+                }
+            });
+        } catch (RejectedExecutionException stopped) {
+            finish(task);
+        }
+    }
+
+    /** {@code where} is the place whose region runs the task, {@code null} for no region. */
     FerriteScheduledTask scheduleSyncFolia(
+            Supplier<Place> where,
             Plugin plugin,
             Consumer<io.papermc.paper.threadedregions.scheduler.ScheduledTask> consumer,
             long delayTicks,
             long periodTicks) {
-        Objects.requireNonNull(plugin, "plugin");
         Objects.requireNonNull(consumer, "task");
-        long effectiveDelay = Math.max(1L, delayTicks);
-        long effectivePeriod = periodTicks <= 0L ? 0L : Math.max(1L, periodTicks);
-        FerriteTask task = new FerriteTask(
-                this,
-                nextTaskId.getAndIncrement(),
-                plugin,
-                () -> {
-                },
-                true,
-                effectivePeriod > 0L,
-                effectivePeriod,
-                currentTick + effectiveDelay);
+        FerriteTask task = create(plugin, true, periodTicks);
+        task.setWhere(where);
         FerriteScheduledTask scheduled = new FerriteScheduledTask(task);
-        task.bindRunnable(() -> consumer.accept(scheduled));
-        tasks.put(task.getTaskId(), task);
-        syncQueue.add(task);
+        start(task, ignored -> () -> consumer.accept(scheduled), delayTicks);
         return scheduled;
     }
 
@@ -181,31 +288,11 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
             long delay,
             long period,
             TimeUnit unit) {
-        Objects.requireNonNull(plugin, "plugin");
         Objects.requireNonNull(consumer, "task");
         Objects.requireNonNull(unit, "unit");
-        long effectiveDelay = Math.max(0L, delay);
-        long effectivePeriod = period <= 0L ? 0L : Math.max(1L, period);
-        FerriteTask task = new FerriteTask(
-                this,
-                nextTaskId.getAndIncrement(),
-                plugin,
-                () -> {
-                },
-                false,
-                effectivePeriod > 0L,
-                effectivePeriod,
-                0L);
+        FerriteTask task = create(plugin, false, period);
         FerriteScheduledTask scheduled = new FerriteScheduledTask(task);
-        task.bindRunnable(() -> consumer.accept(scheduled));
-        tasks.put(task.getTaskId(), task);
-        if (effectivePeriod > 0L) {
-            task.setFuture(asyncExecutor.scheduleAtFixedRate(
-                    () -> runAsync(task), effectiveDelay, effectivePeriod, unit));
-        } else {
-            task.setFuture(asyncExecutor.schedule(
-                    () -> runAsync(task), effectiveDelay, unit));
-        }
+        startAsync(task, ignored -> () -> consumer.accept(scheduled), delay, unit);
         return scheduled;
     }
 
@@ -325,9 +412,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
 
     @Override
     public void runTask(Plugin plugin, Consumer<? super BukkitTask> consumer) {
-        Objects.requireNonNull(consumer, "consumer");
-        consumer.accept(runTask(plugin, () -> {
-        }));
+        scheduleSync(plugin, consumer, 0, 0);
     }
 
     @Override
@@ -342,9 +427,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
 
     @Override
     public void runTaskAsynchronously(Plugin plugin, Consumer<? super BukkitTask> consumer) {
-        Objects.requireNonNull(consumer, "consumer");
-        consumer.accept(runTaskAsynchronously(plugin, () -> {
-        }));
+        scheduleAsync(plugin, consumer, 0, 0);
     }
 
     @Override
@@ -359,9 +442,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
 
     @Override
     public void runTaskLater(Plugin plugin, Consumer<? super BukkitTask> consumer, long delay) {
-        Objects.requireNonNull(consumer, "consumer");
-        consumer.accept(runTaskLater(plugin, () -> {
-        }, delay));
+        scheduleSync(plugin, consumer, delay, 0);
     }
 
     @Override
@@ -377,9 +458,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     @Override
     public void runTaskLaterAsynchronously(
             Plugin plugin, Consumer<? super BukkitTask> consumer, long delay) {
-        Objects.requireNonNull(consumer, "consumer");
-        consumer.accept(runTaskLaterAsynchronously(plugin, () -> {
-        }, delay));
+        scheduleAsync(plugin, consumer, delay, 0);
     }
 
     @Override
@@ -395,9 +474,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     @Override
     public void runTaskTimer(
             Plugin plugin, Consumer<? super BukkitTask> consumer, long delay, long period) {
-        Objects.requireNonNull(consumer, "consumer");
-        consumer.accept(runTaskTimer(plugin, () -> {
-        }, delay, period));
+        scheduleSync(plugin, consumer, delay, period);
     }
 
     @Override
@@ -414,9 +491,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     @Override
     public void runTaskTimerAsynchronously(
             Plugin plugin, Consumer<? super BukkitTask> consumer, long delay, long period) {
-        Objects.requireNonNull(consumer, "consumer");
-        consumer.accept(runTaskTimerAsynchronously(plugin, () -> {
-        }, delay, period));
+        scheduleAsync(plugin, consumer, delay, period);
     }
 
     @Override
@@ -429,7 +504,7 @@ public final class FerriteScheduler extends UnsupportedBukkitSchedulerBase {
     public Executor getMainThreadExecutor(Plugin plugin) {
         Objects.requireNonNull(plugin, "plugin");
         return command -> {
-            if (runtime.isPrimaryThread()) {
+            if (runtime.mainThread().isPrimaryThread()) {
                 command.run();
             } else {
                 runtime.mainThread().execute(command);

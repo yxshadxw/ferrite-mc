@@ -115,6 +115,8 @@ pub enum WorldCommand {
         nbt: Option<Tag>,
         /// Whether `strict` was passed (suppresses neighbor/fluid/golem side effects).
         strict: bool,
+        /// The properties the command names: the blocks around do not change those.
+        given: Vec<String>,
     },
     Fill {
         from: Coordinates,
@@ -124,6 +126,8 @@ pub enum WorldCommand {
         filter: Option<BlockFilter>,
         /// Whether `strict` was passed (suppresses neighbor/fluid/golem side effects).
         strict: bool,
+        /// The properties the command names: the blocks around do not change those.
+        given: Vec<String>,
     },
     Clone {
         begin: Coordinates,
@@ -161,6 +165,10 @@ pub struct Origin {
 pub struct Change {
     pub location: i64,
     pub state: u32,
+    /// Whether the state fits the blocks around it already ([`settled`]).
+    pub settled: bool,
+    /// What was there, where the command knows it.
+    pub before: Option<u32>,
 }
 
 /// The writes a command performed and the feedback line to send.
@@ -503,6 +511,16 @@ fn block_argument(ctx: &CommandContext<Source>, name: &str) -> Result<u16, Comma
     }
 }
 
+/// The properties a block argument names.
+fn given_properties(ctx: &CommandContext<Source>) -> Vec<String> {
+    match ctx.argument("block") {
+        Some(ferrite_command::ArgumentValue::BlockState(value)) => {
+            (value.properties.iter().map(|(name, _)| name.clone())).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// The `{...}` block entity tag of a block argument (`/setblock ... {Command:...}`).
 fn nbt_argument(ctx: &CommandContext<Source>) -> Result<Option<Tag>, CommandError> {
     match ctx.argument("block") {
@@ -546,6 +564,7 @@ fn setblock_execute(
         let pos = position(ctx, "pos")?;
         let block = block_argument(ctx, "block")?;
         let nbt = nbt_argument(ctx)?;
+        let given = given_properties(ctx);
         dispatch(
             ctx.source(),
             WorldCommand::SetBlock {
@@ -554,6 +573,7 @@ fn setblock_execute(
                 mode,
                 nbt,
                 strict,
+                given,
             },
         )
     }
@@ -623,6 +643,7 @@ fn fill_execute(
         let from = position(ctx, "from")?;
         let to = position(ctx, "to")?;
         let block = block_argument(ctx, "block")?;
+        let given = given_properties(ctx);
         let filter = if filtered {
             Some(filter_argument(ctx)?)
         } else {
@@ -637,6 +658,7 @@ fn fill_execute(
                 mode,
                 filter,
                 strict,
+                given,
             },
         )
     }
@@ -996,19 +1018,29 @@ pub fn execute_with_limit(
             block,
             mode,
             nbt,
-            strict: _,
-        } => set_block(resolve(pos, origin), *block, *mode, nbt.as_ref(), world),
+            strict,
+            given,
+        } => set_block(
+            resolve(pos, origin),
+            *block,
+            (!strict).then_some(given),
+            *mode,
+            nbt.as_ref(),
+            world,
+        ),
         WorldCommand::Fill {
             from,
             to,
             block,
             mode,
             filter,
-            strict: _,
+            strict,
+            given,
         } => fill(
             resolve(from, origin),
             resolve(to, origin),
             *block,
+            (!strict).then_some(given),
             *mode,
             filter.as_ref(),
             world,
@@ -1054,6 +1086,8 @@ pub fn execute_with_limit(
                     changes.push(Change {
                         location: BlockPos::new(x, y, z).pack(),
                         state: u32::from(*state),
+                        settled: false,
+                        before: None,
                     });
                 }
             }
@@ -1142,6 +1176,8 @@ fn fix_template_edges<W: WorldBlocks + ?Sized>(
             changes.push(Change {
                 location: BlockPos::new(at[0], at[1], at[2]).pack(),
                 state: u32::from(air),
+                settled: false,
+                before: None,
             });
         }
     };
@@ -1271,9 +1307,28 @@ fn destroyed_block(destroys: bool, pos: [i32; 3], old: u32) -> Option<([i32; 3],
         .flatten()
 }
 
+/// `BlockInput.place`: what a block becomes between the blocks around it. One that would break
+/// stays as it was asked for, and so do the properties the command names.
+fn settled(block: u16, given: &[String], pos: [i32; 3], world: &dyn WorldBlocks) -> u16 {
+    let shaped = super::neighbors::settled_shape(block, pos, &Support(world));
+    let air = ferrite_data::blocks::state(shaped).is_none_or(|(name, _)| name == "minecraft:air");
+    if shaped == block || air {
+        return block;
+    }
+    let Some((_, asked)) = ferrite_data::blocks::state(block) else {
+        return block;
+    };
+    (asked.iter())
+        .filter(|(name, _)| given.iter().any(|given| given == name))
+        .fold(shaped, |state, (name, value)| {
+            super::neighbors::with_property(state, name, value).unwrap_or(state)
+        })
+}
+
 fn set_block(
     pos: [i32; 3],
     block: u16,
+    given: Option<&Vec<String>>,
     mode: SetMode,
     nbt: Option<&Tag>,
     world: &dyn WorldBlocks,
@@ -1291,10 +1346,15 @@ fn set_block(
         return Err("The target block is not a block entity".into());
     }
     let entity = nbt.and_then(|_| world.block_entity_at(pos));
+    let destroyed = destroyed_block(mode == SetMode::Destroy, pos, old);
+    let settles = given.is_some();
+    if destroyed.is_some() {
+        world.set_block(x, y, z, u32::from(air()));
+    }
+    let block = given.map_or(block, |given| settled(block, given, pos, world));
     if !world.set_block(x, y, z, u32::from(block)) {
         return Err("That position is not loaded".into());
     }
-    let destroyed = destroyed_block(mode == SetMode::Destroy, pos, old);
     if old == u32::from(block) && nbt.is_none() && destroyed.is_none() {
         return Err("Could not set the block".into());
     }
@@ -1311,6 +1371,8 @@ fn set_block(
         changes: vec![Change {
             location: BlockPos::new(x, y, z).pack(),
             state: u32::from(block),
+            settled: settles,
+            before: Some(old),
         }],
         destroyed: destroyed.into_iter().collect(),
         message: format!("Changed the block at {x}, {y}, {z}"),
@@ -1318,10 +1380,12 @@ fn set_block(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill(
     from: [i32; 3],
     to: [i32; 3],
     block: u16,
+    given: Option<&Vec<String>>,
     mode: FillMode,
     filter: Option<&BlockFilter>,
     world: &dyn WorldBlocks,
@@ -1361,6 +1425,10 @@ fn fill(
                     FillMode::Outline if shell => block,
                     FillMode::Outline => continue,
                 };
+                let target = match given {
+                    Some(given) if target == block => settled(target, given, [x, y, z], world),
+                    _ => target,
+                };
                 let broken = destroyed_block(mode == FillMode::Destroy, [x, y, z], old);
                 // `FillCommand.fillBlocks` counts a cell only when it changed.
                 if old == u32::from(target) && broken.is_none() {
@@ -1375,6 +1443,8 @@ fn fill(
                     changes.push(Change {
                         location: BlockPos::new(x, y, z).pack(),
                         state: u32::from(target),
+                        settled: given.is_some(),
+                        before: Some(old),
                     });
                 }
             }
@@ -1492,7 +1562,12 @@ pub fn clone_read_with_limit(
 fn note_change(at: [i32; 3], state: u32, changes: &mut Vec<Change>) {
     let location = BlockPos::new(at[0], at[1], at[2]).pack();
     changes.retain(|change: &Change| change.location != location);
-    changes.push(Change { location, state });
+    changes.push(Change {
+        location,
+        state,
+        settled: false,
+        before: None,
+    });
 }
 
 /// `move`: the copied source blocks become air.
@@ -1793,6 +1868,7 @@ mod tests {
                 mode: SetMode::Replace,
                 nbt: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &TestWorld::new(),
@@ -1813,6 +1889,7 @@ mod tests {
                 mode: SetMode::Replace,
                 nbt: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1830,6 +1907,7 @@ mod tests {
                 mode: SetMode::Keep,
                 nbt: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1845,6 +1923,7 @@ mod tests {
                 mode: SetMode::Keep,
                 nbt: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1913,6 +1992,7 @@ mod tests {
                 mode: FillMode::Replace,
                 filter: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1933,6 +2013,7 @@ mod tests {
                 mode: FillMode::Keep,
                 filter: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1948,6 +2029,7 @@ mod tests {
                 mode: FillMode::Hollow,
                 filter: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1965,6 +2047,7 @@ mod tests {
                 mode: FillMode::Outline,
                 filter: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -1992,6 +2075,7 @@ mod tests {
                     .unwrap(),
                 ),
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -2008,6 +2092,7 @@ mod tests {
                 mode: FillMode::Replace,
                 filter: None,
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &world,
@@ -2026,6 +2111,7 @@ mod tests {
             mode: FillMode::Replace,
             filter: None,
             strict: false,
+            given: Vec::new(),
         };
         let error = execute_with_limit(&command, &origin(), &world, 4).unwrap_err();
         assert!(
@@ -2451,6 +2537,7 @@ mod tests {
                 mode: SetMode::Replace,
                 nbt: Some(ferrite_nbt::snbt::parse("{Command:\"x\"}").unwrap()),
                 strict: false,
+                given: Vec::new(),
             },
             &origin(),
             &TestWorld::new(),
@@ -2505,6 +2592,7 @@ mod tests {
                     mode: SetMode::Replace,
                     nbt: None,
                     strict: false,
+                    given: Vec::new(),
                 },
                 &origin()
             )
@@ -2776,6 +2864,7 @@ mod tests {
                     mode: SetMode::Replace,
                     nbt: tag.map(|text| ferrite_nbt::snbt::parse(text).unwrap()),
                     strict: false,
+                    given: Vec::new(),
                 },
                 &origin(),
                 source,
@@ -2866,6 +2955,7 @@ mod tests {
                     mode: SetMode::Replace,
                     nbt: None,
                     strict: false,
+                    given: Vec::new(),
                 };
                 apply_world_result(&command, &origin(), &*source, &tracking).is_ok()
             };
@@ -2902,6 +2992,7 @@ mod tests {
                 mode: SetMode::Replace,
                 nbt: None,
                 strict: false,
+                given: Vec::new(),
             };
             apply_world_result(&command, &origin(), &*source, &tracking).unwrap();
             assert!(source.block_entity(7, 71, 5).is_none());

@@ -8,7 +8,10 @@ import java.util.function.Consumer;
 import org.bukkit.entity.Entity;
 import org.bukkit.plugin.Plugin;
 
-/** Paper/Folia {@link EntityScheduler} scoped to one live entity and its retired callback. */
+/**
+ * Folia's {@link EntityScheduler} of one entity. The tasks of plugins that say {@code
+ * folia-supported} run on the thread of the region that has the entity when they are due.
+ */
 public final class FerriteEntityScheduler implements EntityScheduler {
 
     private final FerriteScheduler scheduler;
@@ -60,6 +63,7 @@ public final class FerriteEntityScheduler implements EntityScheduler {
         }
         AtomicBoolean retiredRan = new AtomicBoolean();
         return scheduler.scheduleSyncFolia(
+                () -> Place.of(entity),
                 plugin,
                 scheduledTask -> {
                     if (!entity.isValid()) {

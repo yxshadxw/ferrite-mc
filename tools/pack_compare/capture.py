@@ -90,7 +90,7 @@ class Client:
         packet, at = read_varint(data, 0)
         return packet, data[at:]
 
-    def join(self, name):
+    def join(self, name, view=4):
         """Goes through login and configuration. Returns the registries and tags that came."""
         self.send(0, varint(PROTOCOL) + string("localhost") + struct.pack(">H", self.port) + varint(2))
         self.send(0, string(name) + uuid.uuid3(uuid.NAMESPACE_DNS, name).bytes)
@@ -104,7 +104,7 @@ class Client:
                 break
             else:
                 raise SystemExit(f"login packet {packet}: {body[:200]}")
-        self.send(0, string("en_us") + bytes([4]) + varint(0) + b"\1\x7f" + varint(1) + b"\0\1" + varint(0))
+        self.send(0, string("en_us") + bytes([view]) + varint(0) + b"\1\x7f" + varint(1) + b"\0\1" + varint(0))
         while True:
             packet, body = self.read()
             if packet == 15:

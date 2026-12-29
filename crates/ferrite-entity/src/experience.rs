@@ -26,7 +26,7 @@ const HEIGHT: f64 = 0.5;
 /// `ExperienceOrb.getDefaultGravity`.
 const GRAVITY: f64 = 0.03;
 /// `ExperienceOrb.getAirDrag`; friction multiplies it on the ground.
-const AIR_DRAG: f64 = 0.98;
+const AIR_DRAG: f64 = 0.98_f32 as f64;
 /// `ExperienceOrb.MAX_FOLLOW_DIST`.
 const FOLLOW_DIST: f64 = 8.0;
 
@@ -236,30 +236,26 @@ fn tick_orb(
     // The level increments `tickCount` before ticking (`ServerLevel.tickNonPassenger`).
     data.tick_count += 1;
     let tick_count = data.tick_count;
-    let Some(orb) = data.orb.as_mut() else {
-        return;
-    };
-    orb.age += 1;
-    if orb.age >= LIFETIME {
-        if let Some(flags) = store.flags_mut(key) {
-            flags.set(Flags::REMOVED, true);
-        }
+    if data.orb.is_none() {
         return;
     }
     let old_pos = store.pos(key).unwrap();
     let bbox = store.bbox(key).unwrap();
     let blocked = !physics::no_collision(blocks, bbox.deflate_all(1.0E-7));
     let mut vel = store.vel(key).unwrap();
-    if physics::fluid_height(blocks, bbox, false) > 0.1 {
-        // `setUnderwaterMovement`: slow drag, a little buoyancy, and flowing-water push.
-        let push = physics::fluid_push(blocks, bbox, false);
-        vel = Vec3::new(
-            vel.x * 0.99 + push.x * 0.014,
-            vel.y + if vel.y < 0.06 { 5.0E-4 } else { 0.0 },
-            vel.z * 0.99 + push.z * 0.014,
-        );
+    let (water_depth, lava_depth) = physics::fluid_heights(blocks, bbox);
+    vel = physics::drift_at(blocks, bbox, vel, water_depth, lava_depth);
+    // `isEyeInFluid`: the eyes are at 0.85 of the height.
+    if water_depth > (bbox.max.y - bbox.min.y) * 0.85 {
+        // `setUnderwaterMovement`: slow drag and a little buoyancy.
+        let drag = f64::from(0.99_f32);
+        let rise = (vel.y + f64::from(5.0E-4_f32)).min(f64::from(0.06_f32));
+        vel = Vec3::new(vel.x * drag, rise, vel.z * drag);
     } else if !blocked {
         vel.y -= store.gravity(key, GRAVITY);
+    }
+    if tick_count % 20 == 1 {
+        merge_nearby(store, key);
     }
     // `followNearbyPlayer`: accelerate toward the nearest player within eight blocks.
     if let Some(target) = nearest_player(players, old_pos) {
@@ -276,23 +272,36 @@ fn tick_orb(
         let center = Vec3::new(old_pos.x, (bbox.min.y + bbox.max.y) / 2.0, old_pos.z);
         physics::move_towards_closest_space(store, key, center, blocks, rng);
     }
+    let vel = store.vel(key).unwrap();
     physics::move_entity(store, key, vel, blocks);
-    let pos = store.pos(key).unwrap();
+    physics::touch_blocks(store, key, old_pos, blocks);
     let on_ground = store.flags(key).unwrap().has(Flags::ON_GROUND);
     let drag = if on_ground {
-        AIR_DRAG * physics::friction(blocks, physics::on_pos(pos, 0.999_999))
+        let below = physics::carrying_pos(
+            blocks,
+            store.bbox(key).unwrap(),
+            store.pos(key).unwrap(),
+            store.pos(key).unwrap() - old_pos,
+            physics::BELOW,
+        );
+        crate::item::drag_on(physics::friction(blocks, below))
     } else {
         AIR_DRAG
     };
-    let mut vel = store.vel(key).unwrap();
-    vel = Vec3::new(vel.x * drag, vel.y * AIR_DRAG, vel.z * drag);
-    // Vanilla orbs lose 60% of their downward speed on landing instead of stopping.
-    if on_ground && vel.y < 0.0 {
-        vel.y *= -0.4;
+    let fell = vel.y;
+    let mut vel = store.vel(key).unwrap() * drag;
+    // An orb that lands is thrown back with two fifths of its speed.
+    if on_ground && fell < -store.gravity(key, GRAVITY) {
+        vel.y = -fell * 0.4;
     }
     store.set_vel(key, vel);
-    if tick_count % 20 == 1 {
-        merge_nearby(store, key);
+    if let Some(orb) = store.data_mut(key).and_then(|data| data.orb.as_mut()) {
+        orb.age += 1;
+        if orb.age >= LIFETIME
+            && let Some(flags) = store.flags_mut(key)
+        {
+            flags.set(Flags::REMOVED, true);
+        }
     }
 }
 

@@ -288,12 +288,7 @@ fn wake(
 ) {
     for change in changes {
         let at = ferrite_protocol::types::BlockPos::unpack(change.location);
-        let _ = signals.send(Signal::FluidChange {
-            dimension,
-            x: at.x,
-            y: at.y,
-            z: at.z,
-        });
+        region.wake_fluids_by_command(signals, dimension, [at.x, at.y, at.z]);
     }
     region.queue_command_updates(changes);
 }
@@ -308,12 +303,7 @@ fn settle(
 ) {
     for change in &outcome.changes {
         let at = ferrite_protocol::types::BlockPos::unpack(change.location);
-        let _ = signals.send(Signal::FluidChange {
-            dimension,
-            x: at.x,
-            y: at.y,
-            z: at.z,
-        });
+        region.wake_fluids_by_command(signals, dimension, [at.x, at.y, at.z]);
     }
     if !command.is_strict() {
         region.queue_command_updates(&outcome.changes);

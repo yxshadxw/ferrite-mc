@@ -110,7 +110,7 @@ impl Redstone {
         if is_hook(state) {
             // `TripWireHookBlock.setPlacedBy`: not for `/setblock`.
             if flags(state) == (false, false)
-                && !self.set_by_command.contains(&pos)
+                && !self.set_by_command.contains_key(&pos)
                 && let Some(direction) = facing(state)
             {
                 self.settle_line(

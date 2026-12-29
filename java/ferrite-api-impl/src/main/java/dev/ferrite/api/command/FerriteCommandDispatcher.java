@@ -86,6 +86,9 @@ public final class FerriteCommandDispatcher {
         Objects.requireNonNull(sender, "sender");
         Objects.requireNonNull(line, "line");
         runtime.requirePrimaryThread("Bukkit command dispatch");
+        if (runtime.inRegion()) {
+            return runtime.callOnPluginThread(() -> dispatch(sender, line, askServer));
+        }
 
         String message = line.startsWith("/") ? line.substring(1) : line;
         message = message.trim();

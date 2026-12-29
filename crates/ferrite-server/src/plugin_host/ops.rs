@@ -69,6 +69,7 @@ pub(super) fn call(provider: &WorldStateProvider, op: &str, request: &Value) -> 
         op if op.starts_with("recipe.") || op == "advancement.all" => {
             super::recipes::call(op, request)
         }
+        op if op.starts_with("region.") => super::regions::call(op, request),
         "player.recipes" | "player.recipes_change" => {
             super::recipes::of_player(provider, op, request)
         }

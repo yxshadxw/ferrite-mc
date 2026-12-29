@@ -161,61 +161,74 @@ public class FerriteServer extends UnsupportedServerBase {
         return runtime.asyncScheduler();
     }
 
+    /** The thread of the plugins may use every chunk: what it changes goes to the owning region. */
+    private boolean owned(World world, int minX, int minZ, int maxX, int maxZ) {
+        Objects.requireNonNull(world, "world");
+        return runtime.mainThread().isPrimaryThread()
+                || runtime.inRegion() && runtime.regions().owns(world, minX, minZ, maxX, maxZ);
+    }
+
     @Override
     public boolean isOwnedByCurrentRegion(World world, io.papermc.paper.math.Position position) {
-        Objects.requireNonNull(world, "world");
-        Objects.requireNonNull(position, "position");
-        return runtime.isPrimaryThread();
+        return isOwnedByCurrentRegion(world, position, 0);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(
             World world, io.papermc.paper.math.Position position, int squareRadiusChunks) {
-        Objects.requireNonNull(world, "world");
         Objects.requireNonNull(position, "position");
-        return runtime.isPrimaryThread();
+        return isOwnedByCurrentRegion(
+                world, position.blockX() >> 4, position.blockZ() >> 4, squareRadiusChunks);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(org.bukkit.Location location) {
-        Objects.requireNonNull(location, "location");
-        return runtime.isPrimaryThread();
+        return isOwnedByCurrentRegion(location, 0);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(org.bukkit.Location location, int squareRadiusChunks) {
         Objects.requireNonNull(location, "location");
-        return runtime.isPrimaryThread();
+        return isOwnedByCurrentRegion(
+                location.getWorld(),
+                location.getBlockX() >> 4,
+                location.getBlockZ() >> 4,
+                squareRadiusChunks);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ) {
-        Objects.requireNonNull(world, "world");
-        return runtime.isPrimaryThread();
+        return owned(world, chunkX, chunkZ, chunkX, chunkZ);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(World world, int chunkX, int chunkZ, int squareRadiusChunks) {
-        Objects.requireNonNull(world, "world");
-        return runtime.isPrimaryThread();
+        if (squareRadiusChunks < 0) {
+            throw new IllegalArgumentException("The radius must not be negative");
+        }
+        return owned(
+                world,
+                chunkX - squareRadiusChunks,
+                chunkZ - squareRadiusChunks,
+                chunkX + squareRadiusChunks,
+                chunkZ + squareRadiusChunks);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(
             World world, int minChunkX, int minChunkZ, int maxChunkX, int maxChunkZ) {
-        Objects.requireNonNull(world, "world");
-        return runtime.isPrimaryThread();
+        return owned(world, minChunkX, minChunkZ, maxChunkX, maxChunkZ);
     }
 
     @Override
     public boolean isOwnedByCurrentRegion(org.bukkit.entity.Entity entity) {
         Objects.requireNonNull(entity, "entity");
-        return runtime.isPrimaryThread();
+        return isOwnedByCurrentRegion(entity.getLocation());
     }
 
     @Override
     public boolean isGlobalTickThread() {
-        return runtime.isPrimaryThread();
+        return runtime.mainThread().isPrimaryThread();
     }
 
     @Override

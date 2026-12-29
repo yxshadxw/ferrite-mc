@@ -17,7 +17,7 @@ pub const CREEPER_POWER: f32 = 3.0;
 pub const CHARGED_CREEPER_POWER: f32 = 6.0;
 
 /// Vanilla `Explosion` steps 0.3 blocks per ray and subtracts `(resistance + 0.3) * 0.3`.
-const RAY_STEP: f64 = 0.3;
+const RAY_STEP: f64 = 0.3_f32 as f64;
 const RAY_DECAY: f32 = 0.3 * 0.75;
 
 // [PATCH NOTE] Precomputed O(1) explosion resistance LUT indexed by block state id.
@@ -258,7 +258,8 @@ fn sees(world: &impl BlockWorld, from: Vec3, to: Vec3) -> bool {
             }
         },
     )
-    .is_none()
+    // `AABB.clip` counts no box that the ray only reaches with its very end.
+    .is_none_or(|hit| (hit.location - from).length() >= distance - 1.0E-9)
 }
 
 /// Vanilla `Explosion.getSeenPercent`: samples a grid over the entity's box and counts the
@@ -271,38 +272,33 @@ pub fn seen_percent(world: &impl BlockWorld, center: [f64; 3], bbox: AABB) -> f3
         bbox.max.z - bbox.min.z,
     ];
     let step = size.map(|extent| 1.0 / (extent * 2.0 + 1.0));
-    let offset = [0, 1, 2].map(|axis| {
-        let count = (1.0 / step[axis]).floor();
-        (1.0 - count * step[axis]) / 2.0
-    });
+    if step.iter().any(|step| *step < 0.0) {
+        return 0.0;
+    }
+    // The grid is centred across the box only, and by a part of a block, not of the box.
+    let centred = |step: f64| (1.0 - (1.0 / step).floor() * step) / 2.0;
+    let (shift_x, shift_z) = (centred(step[0]), centred(step[2]));
+    let steps = |step: f64| {
+        std::iter::successors(Some(0.0), move |at| Some(at + step)).take_while(|at| *at <= 1.0)
+    };
     let mut total = 0u32;
     let mut visible = 0u32;
-    let mut x = offset[0];
-    while x <= 1.0 {
-        let mut y = offset[1];
-        while y <= 1.0 {
-            let mut z = offset[2];
-            while z <= 1.0 {
+    for x in steps(step[0]) {
+        for y in steps(step[1]) {
+            for z in steps(step[2]) {
                 let sample = Vec3::new(
-                    bbox.min.x + size[0] * x,
+                    bbox.min.x + size[0] * x + shift_x,
                     bbox.min.y + size[1] * y,
-                    bbox.min.z + size[2] * z,
+                    bbox.min.z + size[2] * z + shift_z,
                 );
                 total += 1;
-                if sees(world, from, sample) {
+                if sees(world, sample, from) {
                     visible += 1;
                 }
-                z += step[2];
             }
-            y += step[1];
         }
-        x += step[0];
     }
-    if total == 0 {
-        1.0
-    } else {
-        visible as f32 / total as f32
-    }
+    visible as f32 / total as f32
 }
 
 /// Explosion damage falls with distance and the exposed fraction of the entity's bounds.
@@ -336,36 +332,36 @@ pub(super) fn hurt_mob(
     ferrite_entity::mob::hurt_with(store, key, damage, None, bypass)
 }
 
-/// Vanilla `Explosion` entity push: `(1 - distanceSqr / radius²) * getSeenPercent()` along the
-/// direction from the blast center. Returns the velocity delta to add to the entity.
+/// Vanilla `Explosion` entity push: `(1 - distance / (2 * radius)) * getSeenPercent()`, with the
+/// distance to the entity's feet, along the line from the blast center to its `eye` (its feet for
+/// primed TNT). Returns the velocity delta to add to the entity.
 pub fn impulse(
     world: &impl BlockWorld,
     center: [f64; 3],
     power: f32,
     feet: Vec3,
+    eye: Vec3,
     bbox: AABB,
 ) -> Option<[f64; 3]> {
-    if power <= 0.0 {
+    if power < 1.0E-5 {
         return None;
     }
-    let dx = feet.x - center[0];
-    let dy = feet.y - center[1];
-    let dz = feet.z - center[2];
-    let distance_sqr = dx * dx + dy * dy + dz * dz;
-    let scaled = distance_sqr / f64::from(power * power);
-    if scaled > 1.0 {
+    let from = Vec3::new(center[0], center[1], center[2]);
+    let distance = (feet - from).length() / f64::from(power * 2.0);
+    if distance > 1.0 {
         return None;
     }
-    let distance = distance_sqr.sqrt();
-    if distance == 0.0 {
+    let toward = eye - from;
+    let length = toward.length();
+    // `Vec3.normalize` gives no direction to a shorter line.
+    if length < f64::from(1.0E-5_f32) {
         return None;
     }
-    let seen = f64::from(seen_percent(world, center, bbox));
-    let strength = (1.0 - scaled) * seen;
+    let strength = (1.0 - distance) * f64::from(seen_percent(world, center, bbox));
     Some([
-        dx / distance * strength,
-        dy / distance * strength,
-        dz / distance * strength,
+        toward.x / length * strength,
+        toward.y / length * strength,
+        toward.z / length * strength,
     ])
 }
 
@@ -482,15 +478,18 @@ pub(super) mod tests {
             [0.5, 1.0, 0.5],
             TNT_POWER,
             Vec3::new(0.5, 1.0, 1.3),
+            Vec3::new(0.5, 1.0, 1.3),
             clear,
         )
         .expect("inside the blast");
-        assert!(push[2] > 0.0);
+        // 0.8 of the 8 blocks a TNT blast pushes over, all of it seen.
+        assert!((push[2] - 0.9).abs() < 1.0e-9, "{push:?}");
         assert!(
             impulse(
                 &world,
                 [0.5, 1.0, 0.5],
                 TNT_POWER,
+                Vec3::new(0.5, 1.0, 10.0),
                 Vec3::new(0.5, 1.0, 10.0),
                 hidden
             )

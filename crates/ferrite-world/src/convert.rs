@@ -13,6 +13,7 @@ const USAGE: &str = "\
 Ferrite World Converter & Maintenance Tool (Anvil .mca <-> .fworld FWRD v3)
 
 USAGE:
+  ferrite-server convert upgrade        <WORLD_DIR> <NEW_DIR> [--resume]
   ferrite-server convert anvil-to-fworld <WORLD_DIR> <OUT_FWORLD> [--compression <lz4|zlib|gzip|none>]
   ferrite-server convert fworld-to-anvil <IN_FWORLD> <WORLD_DIR>  [--compression <zlib|lz4|gzip|none>]
   ferrite-server convert snapshot        <IN_FWORLD> <BACKUP_DIR> [--keep <N>]
@@ -106,7 +107,7 @@ fn parse_region_compression(s: &str) -> Result<RegionCompression, String> {
     }
 }
 
-fn parse_mca_coords(name: &str) -> Option<(i32, i32)> {
+pub(crate) fn parse_mca_coords(name: &str) -> Option<(i32, i32)> {
     let rest = name.strip_prefix("r.")?.strip_suffix(".mca")?;
     let (rx, rz) = rest.split_once('.')?;
     Some((rx.parse().ok()?, rz.parse().ok()?))
@@ -415,6 +416,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let mode = args[0].as_str();
+    if mode == "upgrade" {
+        return crate::upgrade::run(&args[1..]).map_err(|e| e.to_string());
+    }
     let mut positional: Vec<&str> = Vec::new();
     let mut compression_arg: Option<&str> = None;
     let mut keep_arg: Option<usize> = None;

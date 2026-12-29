@@ -218,3 +218,24 @@ fn advance_processes_one_relative_tick() {
     ticks.advance(&mut w);
     assert_eq!(fluid_state(w.block(1, 0, 0)).kind, FluidKind::Water);
 }
+
+/// `LevelTicks` keeps a tick for the fluid it was asked for: a source that is taken away leaves
+/// nothing to do for the water that flows in there before the tick comes.
+#[test]
+fn a_tick_for_a_source_does_nothing_to_water_that_flowed_in_since() {
+    let mut world = world();
+    let mut ticks = FluidTicks::default();
+    let water = |level: &str| {
+        let state = ferrite_data::blocks::default_state("water").unwrap();
+        u32::from(state) + level.parse::<u32>().unwrap()
+    };
+    world.set_block(0, 0, 0, water("0"));
+    ticks.wake(&mut world, (0, 0, 0));
+    world.set_block(0, 0, 0, water("3"));
+    ticks.run_until(&mut world, 5);
+    assert_eq!(world.block(0, 0, 0), water("3"));
+    // One asked for the flowing water dries it up.
+    ticks.wake(&mut world, (0, 0, 0));
+    ticks.run_until(&mut world, 10);
+    assert_eq!(world.block(0, 0, 0), 0);
+}

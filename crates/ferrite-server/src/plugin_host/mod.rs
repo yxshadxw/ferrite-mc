@@ -8,6 +8,7 @@ mod interpreted;
 mod ops;
 mod profiler;
 mod recipes;
+mod regions;
 mod state;
 
 pub use composite::CompositeHooks;

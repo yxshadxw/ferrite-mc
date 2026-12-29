@@ -115,6 +115,16 @@ pub struct RegionFile {
     lock: Arc<Mutex<RegionInner>>,
 }
 impl RegionFile {
+    /// The offline converter owns each path exclusively. Avoid registering an unbounded
+    /// number of paths in the live server cache during a streaming traversal.
+    pub(crate) fn offline(path: &Path, rx: i32, rz: i32) -> Self {
+        Self {
+            path: path.to_owned(),
+            rx,
+            rz,
+            lock: Arc::new(Mutex::new(RegionInner::default())),
+        }
+    }
     pub fn open(path: impl AsRef<Path>, rx: i32, rz: i32) -> Result<Self, RegionError> {
         let path = path.as_ref();
         let parent = path.parent().unwrap_or(Path::new("."));
@@ -208,9 +218,11 @@ impl RegionFile {
         }
         let sector = (location >> 8) as u64;
         let sectors = (location & 255) as usize;
+        // The vanilla server pads the last sector only when it closes the file. After a crash the
+        // last chunk is complete but the file ends inside its sector.
         if sector < 2
             || sectors == 0
-            || sector * SECTOR as u64 + sectors as u64 * SECTOR as u64 > inner.file_len
+            || sector + sectors as u64 > inner.file_len.div_ceil(SECTOR as u64)
         {
             return Err(RegionError::Invalid("invalid sector location"));
         }

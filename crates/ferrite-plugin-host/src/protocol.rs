@@ -603,6 +603,17 @@ pub(crate) fn call_java_strings2(
     .map_err(jvm_error)
 }
 
+/// Runs a task that plugins gave a region.
+pub(crate) fn call_java_task(jvm: Jvm, task: i64, owned: bool) -> Result<()> {
+    jvm.with_env(|env| {
+        let arguments = [JValue::Long(task), JValue::Bool(owned.into())];
+        let class = "dev/ferrite/host/Bootstrap";
+        env.call_static_method(class, "runRegionTask", "(JZ)V", &arguments)?;
+        Ok(())
+    })
+    .map_err(jvm_error)
+}
+
 /// Calls `class.method(long) -> String`.
 pub(crate) fn call_java_long(jvm: Jvm, class: &str, method: &str, value: i64) -> Result<String> {
     jvm.with_env(|env| {

@@ -100,3 +100,28 @@ fn write_compressed_batch_roundtrips_and_cleans_sidecars() {
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The vanilla server pads the last sector only on a clean close, so a killed server leaves a
+/// complete last chunk in a file that ends inside its sector.
+#[test]
+fn reads_the_last_chunk_of_a_file_that_was_not_padded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r.0.0.mca");
+    let file = RegionFile::open(&path, 0, 0).unwrap();
+    file.write_chunk(0, 0, b"first", RegionCompression::None)
+        .unwrap();
+    file.write_chunk(1, 0, b"last", RegionCompression::None)
+        .unwrap();
+    drop(file);
+    let end = 3 * 4096 + 5 + 4;
+    let raw = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    raw.set_len(end).unwrap();
+    let file = RegionFile::open(&path, 0, 0).unwrap();
+    assert_eq!(file.read_chunk(1, 0).unwrap().unwrap(), b"last");
+    drop(file);
+    // A payload that is really cut short is still an error.
+    raw.set_len(end - 1).unwrap();
+    let file = RegionFile::open(&path, 0, 0).unwrap();
+    assert!(file.read_chunk(1, 0).is_err());
+    assert_eq!(file.read_chunk(0, 0).unwrap().unwrap(), b"first");
+}

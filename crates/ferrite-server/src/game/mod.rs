@@ -23,6 +23,7 @@ mod plugin_entities;
 pub mod plugin_events;
 pub(crate) mod plugin_menus;
 pub(crate) mod plugin_recipes;
+pub(crate) mod plugin_regions;
 mod plugin_sessions;
 pub mod plugin_types;
 pub mod plugin_world;
@@ -1391,6 +1392,7 @@ mod observers;
 pub mod piston;
 mod placement;
 mod raid;
+mod rails;
 mod random_tick;
 mod redstone;
 mod region;
@@ -2510,8 +2512,7 @@ fn create_world_scheduler(
         region
             .timings
             .get_or_insert_with(|| Arc::clone(region_profiler.timings()));
-        region.tick(&ctx);
-        if tick_control.simulating() {
+        region.tick_with(&ctx, |region| {
             let rules = ctx.rules.lock().unwrap_or_else(|error| error.into_inner());
             let water_conversion = rules.get_bool("water_source_conversion").unwrap_or(true);
             let lava_conversion = rules.get_bool("lava_source_conversion").unwrap_or(false);
@@ -2553,7 +2554,7 @@ fn create_world_scheduler(
                     max_snow_height,
                 },
             );
-        }
+        });
         let elapsed = now.elapsed();
         tick_control.record_mspt(elapsed.as_secs_f64() * 1000.0);
         region_profiler.record_region(slot, elapsed);
@@ -3408,7 +3409,7 @@ async fn run(
                     for (dx,dy,dz) in [(0,0,0),(1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1)] {
                       let (Some(x),Some(y),Some(z))=(x.checked_add(dx),y.checked_add(dy),z.checked_add(dz)) else {continue;};
                       let chunk=ChunkPos(x.div_euclid(16),z.div_euclid(16));
-                      if worlds.owner(dimension,chunk).is_some(){worlds.schedule_at_chunk(dimension,chunk,move |r|r.schedule_fluid((x,y,z)));}
+                      if worlds.owner(dimension,chunk).is_some(){worlds.schedule_at_chunk(dimension,chunk,move |r|r.wake_fluid_at((x,y,z)));}
                     }
                   },
                   Signal::NeighborUpdate{dimension,origin,target}=>{
@@ -3701,7 +3702,7 @@ async fn run(
                          let chunk = ferrite_region::ChunkPos((op.pos[0].floor() as i32).div_euclid(16), (op.pos[2].floor() as i32).div_euclid(16));
                          worlds.schedule_immediate_at_world_chunk(world, chunk, move |r| {
                              if let Some(p) = r.players.get_mut(&uuid) && !p.awaiting_batch && !p.queue.is_empty() {
-                                 p.chunks_tick(&mut r.generator, r.moving_pistons.active());
+                                 p.chunks_tick(&mut r.generator);
                              }
                          });
                      }
@@ -4022,7 +4023,7 @@ async fn run(
                    online_membership_rev = online_membership_rev.wrapping_add(1);
                    positions.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, start_pos);
                    tracking.lock().unwrap_or_else(|e| e.into_inner()).insert(uuid, (start_world, Arc::new(Default::default()), outbound.clone()));
-                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_carried:Vec::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,stats:playerdata::join_statistics(saved.as_ref(),settings.playerdata.as_deref(),&uuid),attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
+                   let mut player=Player{mirrored_effects:Default::default(), leads_mob: false,input:0,uuid,name:name.clone(),permission,plugins:settings.plugins.clone(),plugin_event_errors:settings.plugin_event_errors,session,entity,broken:Vec::new(),ignited:Vec::new(),placed_pumpkins:Vec::new(),dimension:start_dimension,world_id:start_world,sleeping:None,spawn:None,explosions:Vec::new(),button_press:Vec::new(),pending_block_ticks:Vec::new(),rng:ferrite_entity::Rng::new(uuid.as_u128() as u64 ^ 0x51ed_2701_c4e5_9b3d),editing_sign:None,changed_blocks:Vec::new(),primed_tnt:Vec::new(),firework_launches:Vec::new(),eye_throws:Vec::new(),bobber_cast:None,last_death:saved.as_ref().and_then(|s|s.last_death.clone()),enchant_seed:saved.as_ref().and_then(|s|s.enchant_seed).unwrap_or_else(||uuid::Uuid::new_v4().as_u128() as i32),crystals:Vec::new(),tracking:tracking.clone(),positions:positions.clone(),source:Some(start_source),playerdata:settings.playerdata.clone(),effects:Default::default(),pos:start_pos,yaw:start_yaw,pitch:start_pitch,ground:true,gliding:false,flying:false,chunk:start_chunk,mailbox,outbound:outbound.clone(),signals:signal_tx.clone(),biome,gamemode:start_mode,spectators_generate_chunks:game_rules.lock().unwrap_or_else(|e|e.into_inner()).get_bool("spectators_generate_chunks").unwrap_or(true),experience_level:0,experience_progress:0.0,experience_total:0,xp_commands:0,inventory:start_inventory,menus:Default::default(),breaking:None,view:chunk_level::effective_view(ferrite_net::settings::get(uuid).map(|s| i32::from(s.view_distance)), i32::from(view_distance)),simulation_sent:chunk_level::server_simulation(settings.simulation_distance),pending_teleport:Some(1),next_teleport:2,loaded:Default::default(),queue:VecDeque::new(),prefetched:0,awaiting_batch:false,rate:12.0,survival:Default::default(),rules:game_rules.clone(),recipe_state:command_state.clone(),dimension_type:start_dimension.dimension_type_id(),dimensions:dimensions.clone(),published_vitals:None,spawn_forced:false,dragon_bar:None,wither_bar:None,portal_ticks:0,portal_cooldown:0,portal_pending:None,gateway_used:None,maps_carried:Vec::new(),seen_credits:playerdata::credits_seen(saved.as_ref(),settings.disable_end_credits),watching_credits:false,shoulder_loaded:false,batch_chunk_holders:Arc::clone(&batch_chunk_holders),seed,flat,respawn_requested:false,attacks:Vec::new(),uses:Vec::new(),pick_entities:Vec::new(),boat_paddle:None,stats:playerdata::join_statistics(saved.as_ref(),settings.playerdata.as_deref(),&uuid),attack_ticks:0,blocking:false,shield_disabled:0,bow_charge:0,using_bow:false,trident_draw:false,vehicle_moves:Vec::new(),boost_ride:None,open_animal_chest:false,sneaking:false,spin_ticks:0,spin_damage:0.0,spin_hit:Vec::new(),bow_released:false,using_kinetic:false,kinetic_ticks:0,stab_cooldowns:Vec::new(),player_stab_cooldowns:Vec::new(),velocity:[0.0;3],note_blocks:Vec::new(),piglin_alerts:Vec::new(),hive_harvests:Vec::new(),broken_hives:Vec::new(),look:Default::default(),swimming:false};player.init_inventory_menu();player.refresh_chunks();if let Some(src)=player.source.clone(){let count=player.queue.len().min(25);let slice=&player.queue.make_contiguous()[..count];let (_,accepted)=src.prefetch_batch(slice,player.biome);player.prefetched=accepted;}
                    player.survival.moved_too_quickly_multiplier = settings.moved_too_quickly_multiplier;
                    player.survival.moved_wrongly_threshold = settings.moved_wrongly_threshold;
                    player.survival.spawn_protection = settings.spawn_protection;
@@ -4034,7 +4035,7 @@ async fn run(
                    if let Some(vitals)=saved.as_ref().and_then(|s|s.vitals.clone()){player.apply_vitals(&vitals);}
                    player.look.loading = region::look::LOADING_TICKS;
                    let look_shared = Arc::clone(&player.look.shared);
-                   worlds.add_chunk_world(start_world,player.chunk);worlds.schedule_immediate_at_world_chunk(start_world,player.chunk,move |r|{r.hold_chunk(player.chunk);player.chunks_tick(&mut r.generator, r.moving_pistons.active());r.players.insert(uuid,player);});
+                   worlds.add_chunk_world(start_world,player.chunk);worlds.schedule_immediate_at_world_chunk(start_world,player.chunk,move |r|{r.hold_chunk(player.chunk);player.chunks_tick(&mut r.generator);r.players.insert(uuid,player);});
                    names.insert(uuid, name.clone());
                    if let Some(plugins) = &settings.plugins {
                        let snapshot = crate::game::plugin_types::PlayerSnapshot {
@@ -5139,30 +5140,7 @@ async fn run(
                          if let Err(error) = plugins.tick() {
                              tracing::warn!(%error, "plugin tick failed");
                          }
-                         // Paper's / Folia's region scheduler: run each due task on the thread owning its chunk.
-                         for task in plugins.take_region_tasks() {
-                             let target = if task.world == crate::game::plugin_types::default_world_id().to_string() {
-                                 WorldId::Vanilla(Dimension::Overworld)
-                             } else if let Some(dimension) = Dimension::from_key(&task.world) {
-                                 WorldId::Vanilla(dimension)
-                             } else if let Ok(uuid) = Uuid::parse_str(&task.world) {
-                                 WorldId::Runtime(uuid)
-                             } else {
-                                 tracing::debug!(world = %task.world, "plugin region task for an unknown world");
-                                 continue;
-                             };
-                             if !worlds.schedulers.contains_key(&target) {
-                                 tracing::debug!(world = %task.world, "plugin region task for an unloaded world");
-                                 continue;
-                             }
-                             let chunk = ChunkPos(task.chunk_x, task.chunk_z);
-                             let plugins = Arc::clone(plugins);
-                             worlds.schedule_at_world_chunk(target, chunk, move |_| {
-                                 if let Err(error) = plugins.run_region_task(task) {
-                                     tracing::warn!(%error, "plugin region task failed");
-                                 }
-                             });
-                         }
+                         plugin_regions::run_due(&worlds, plugins);
                          // Paper's entity scheduler: the only entities plugins hold are players, whose
                          // mailbox is drained by whichever region owns them, hand-offs included.
                          for task in plugins.take_entity_tasks() {
@@ -6952,12 +6930,11 @@ impl CommandRuntime<'_> {
                                             let at = ferrite_protocol::types::BlockPos::unpack(
                                                 change.location,
                                             );
-                                            let _ = signals.send(Signal::FluidChange {
+                                            region.wake_fluids_by_command(
+                                                &signals,
                                                 dimension,
-                                                x: at.x,
-                                                y: at.y,
-                                                z: at.z,
-                                            });
+                                                [at.x, at.y, at.z],
+                                            );
                                         }
                                         if !strict {
                                             region.queue_command_updates(&outcome.changes);

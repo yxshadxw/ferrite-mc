@@ -119,3 +119,37 @@ fn the_slope_search_does_not_walk_through_a_waterloggable_block() {
         "the slab stays dry"
     );
 }
+
+/// Flowing water that takes the place of a redstone torch: `affectNeighborsAfterRemoval` tells the
+/// water two steps away, which then ticks although nothing beside it changed.
+#[test]
+fn water_two_steps_from_a_washed_away_torch_ticks() {
+    struct Torch(World, Vec<(i32, i32, i32)>);
+    impl FluidWorld for Torch {
+        fn block(&self, x: i32, y: i32, z: i32) -> u32 {
+            self.0.block(x, y, z)
+        }
+        fn set_block(&mut self, x: i32, y: i32, z: i32, state: u32) {
+            if self.0.block(x, y, z) == id("redstone_torch") {
+                self.1.push((x + 2, y, z));
+            }
+            self.0.set_block(x, y, z, state);
+        }
+        fn ultrawarm(&self) -> bool {
+            false
+        }
+        fn missed(&mut self) -> Vec<(i32, i32, i32)> {
+            std::mem::take(&mut self.1)
+        }
+    }
+    let mut w = Torch(world(), Vec::new());
+    w.0.set_block(0, 0, 0, id("water"));
+    w.0.set_block(1, 0, 0, id("redstone_torch"));
+    let flowing = u32::from(blocks::state_id("water", &[("level", "3")]).unwrap());
+    w.0.set_block(3, 0, 0, flowing);
+    let mut t = FluidTicks::default();
+    t.schedule((0, 0, 0), 0);
+    t.run_until(&mut w, 1);
+    assert_eq!(fluid_state(w.block(1, 0, 0)).kind, FluidKind::Water);
+    assert!(t.contains((3, 0, 0)), "it heard of the torch");
+}

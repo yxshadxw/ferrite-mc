@@ -2,6 +2,7 @@
 
 pub mod convert;
 pub mod section_intern;
+pub mod upgrade;
 use std::sync::Arc;
 pub mod simd_heightmap;
 

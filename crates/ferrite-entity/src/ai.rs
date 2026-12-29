@@ -5620,16 +5620,10 @@ pub fn tick_full_with_scratch(
             }
         }
         // Vanilla `Entity.updateFluidHeightAndDoFluidPushing`: flowing water/lava pushes mobs.
-        if let Some(area) = bbox {
-            if in_water {
-                let push = physics::fluid_push(blocks, area, false);
-                vel.x += push.x * 0.014;
-                vel.z += push.z * 0.014;
-            } else if in_lava && kind != MobKind::Strider {
-                let push = physics::fluid_push(blocks, area, true);
-                vel.x += push.x * 0.002_333_333_333_333_333_5;
-                vel.z += push.z * 0.002_333_333_333_333_333_5;
-            }
+        if let Some(area) = bbox
+            && (in_water || (in_lava && kind != MobKind::Strider))
+        {
+            vel = physics::drift(blocks, area, vel);
         }
         // Vanilla `WebBlock`, `SweetBerryBushBlock`, `PowderSnowBlock` inside-block slowdowns.
         let feet_block = blocks
