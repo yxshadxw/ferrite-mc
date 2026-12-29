@@ -1024,6 +1024,7 @@ async fn run_server(
     if startup_cancelled(&cancelled) {
         return Ok(());
     }
+    game::region_panic::record_causes();
     let (config, _created) = load_config()?;
     let (rcon_tx, mut rcon_rx) =
         tokio::sync::mpsc::unbounded_channel::<(String, std::sync::mpsc::Sender<String>)>();
@@ -1538,6 +1539,7 @@ async fn run_server(
         threads: effective_threads,
         lighting_pool: launch.lighting_pool.unwrap_or(config.lighting_pool),
         prepare_spawn: true,
+        crash_reports: Some("crash-reports".into()),
         shared_compression: Some((
             shared_threshold,
             network.compression_level,

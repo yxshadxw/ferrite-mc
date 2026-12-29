@@ -1395,6 +1395,7 @@ mod raid;
 mod random_tick;
 mod redstone;
 mod region;
+pub mod region_panic;
 mod selectors;
 mod survival;
 mod trades;
@@ -1834,6 +1835,8 @@ pub struct WorldSettings {
     /// `server.properties` `spawn-protection`: the radius around the world spawn that
     /// non-operators may not modify (default 16; 0 disables it).
     pub spawn_protection: i32,
+    /// Where a report goes when the tick of a region panics (default: none is written).
+    pub crash_reports: Option<std::path::PathBuf>,
 }
 impl WorldSettings {
     fn permission(&self, uuid: Uuid) -> u8 {
@@ -1870,6 +1873,7 @@ impl Default for WorldSettings {
             moved_too_quickly_multiplier: movement::DEFAULT_MULTIPLIER,
             moved_wrongly_threshold: movement::DEFAULT_MOVED_WRONGLY_THRESHOLD,
             spawn_protection: 16,
+            crash_reports: None,
         }
     }
 }
@@ -3028,6 +3032,10 @@ async fn run(
             tree: Some(Arc::clone(tree)),
             hooks: Some(Arc::clone(&shared_hooks)),
         };
+    let losses = Arc::new(region_panic::Losses::new(
+        stop_tx.clone(),
+        settings.crash_reports.clone(),
+    ));
     let command_speed = Arc::clone(&random_tick_speed);
     let tick_control = command_state
         .lock()
@@ -3043,8 +3051,10 @@ async fn run(
         let samples = Arc::clone(&tick_samples);
         let threads = settings.threads;
         let shared_compression = settings.shared_compression;
-        Arc::new(move |ctx, owns_global_region| {
-            create_world_scheduler(
+        let losses = Arc::clone(&losses);
+        Arc::new(move |ctx: TickContext, owns_global_region| {
+            let watcher = losses.watcher(&ctx);
+            let scheduler = create_world_scheduler(
                 ctx,
                 Arc::clone(&profiler),
                 Arc::clone(&speed),
@@ -3053,7 +3063,9 @@ async fn run(
                 owns_global_region,
                 threads,
                 shared_compression,
-            )
+            );
+            scheduler.on_panic(watcher);
+            scheduler
         })
     };
     let lighting_pool_enabled = settings.lighting_pool;
@@ -4747,7 +4759,7 @@ async fn run(
                   GameMessage::Shutdown{complete}=>{let _=stop_tx.send(true);if let Some(world) = &entity_world { let clock = command_state.lock().unwrap_or_else(|e| e.into_inner()).world_clock(); if let Err(error) = anvil::write_clock(world, &clock) { tracing::error!(%error, "could not save world time and weather"); } let level = command_state.lock().unwrap_or_else(|e| e.into_inner()).difficulty; if let Err(error) = anvil::write_difficulty(world, level) { tracing::error!(%error, "could not save difficulty"); }
                          if let Err(error) = command_save::save_spawn_and_state(world, &command_state.lock().unwrap_or_else(|e| e.into_inner())) { tracing::error!(%error, "could not save command state"); } }let (ack_tx,ack_rx)=oneshot::channel();worlds.schedule_global(move |g|{g.shutdown();let _=ack_tx.send(());});let _=ack_rx.await;let mut stopped = worlds.shutdown(); for shutdown in stopped.values_mut() { for region in &mut shutdown.regions { for player in region.players.values_mut() { player.save_on_exit(); } } } while let Ok(signal) = signals.try_recv() { if let Signal::Transfer { mut player, .. } | Signal::ChangeDimension { mut player, .. } = signal { player.save_on_exit(); } }let _ = tokio::task::spawn_blocking(|| { playerdata::finish_saves(); map::flush_stores(); }).await;let mut result = runtime_persist::persist_shutdown(stopped, entity_world.as_deref(), &dimensions, &runtime_world_catalog).await; if let Some(source) = &source && !Arc::ptr_eq(source, dimensions.source(Dimension::Overworld)) && let Err(error) = source.flush_and_compact().await { let error = format!("failed to save world chunks during shutdown: {error:#}"); result = Err(match result { Err(previous) => format!("{previous}; {error}"), Ok(()) => error }); }
                     if let Some(lists) = &admin { flush_admin(lists); }
-                    let _=complete.send(result);break;}
+                    let _=complete.send(losses.result(result));break;}
                  }},
                  _tick = clock.tick() => {
                      locator_ticks = locator_ticks.wrapping_add(1);
