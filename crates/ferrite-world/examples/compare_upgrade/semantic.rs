@@ -25,6 +25,10 @@ impl Semantic {
         };
         self.checked(kind, 1);
         if kind == "region" {
+            if a.contains_key("Level") || b.contains_key("Level") {
+                self.difference("unconverted legacy terrain", pos, 1);
+                return Ok(());
+            }
             let mut other = sections(b)?;
             for (y, s) in sections(a)? {
                 let loc = format!("{pos} section {y}");
@@ -44,7 +48,7 @@ impl Semantic {
                     let l = Cells::read(x, count)?;
                     let r = Cells::read(z, count)?;
                     self.checked(field, count);
-                    if l == r {
+                    if l == r && l.data.is_empty() {
                         continue;
                     }
                     let mut changed = 0;
