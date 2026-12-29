@@ -882,8 +882,14 @@ fn live_shape(
         return AIR;
     }
     // `FireBlock.updateShape`, `SoulFireBlock.updateShape`.
-    if matches!(name, "fire" | "soul_fire") && !survives_where_set(state, pos, world) {
-        return AIR;
+    if matches!(name, "fire" | "soul_fire") {
+        if !survives_where_set(state, pos, world) {
+            return AIR;
+        }
+        if name == "fire" {
+            let block = |[x, y, z]: [i32; 3]| world.block(pos[0] + x, pos[1] + y, pos[2] + z);
+            return super::fire::shaped(super::fire::age(state), block).unwrap_or(state);
+        }
     }
     // `NetherPortalBlock.updateShape`: a portal goes out with its frame.
     if name == "nether_portal" {

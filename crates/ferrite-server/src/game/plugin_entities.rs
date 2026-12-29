@@ -177,6 +177,12 @@ pub(super) struct Targets {
 }
 
 impl Targets {
+    /// Whether plugins just kept `mob` from going after `target`. It picks one and strikes in the
+    /// same tick, before they are asked.
+    pub(super) fn refuses(&self, mob: EntityKey, target: Uuid) -> bool {
+        (self.refused.get(&mob)).is_some_and(|&(refused, _)| refused == target)
+    }
+
     /// `EntityTargetEvent` for each mob whose target is another one than before.
     pub(super) fn check(
         &mut self,

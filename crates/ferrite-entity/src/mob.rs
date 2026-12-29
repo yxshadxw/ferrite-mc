@@ -1222,6 +1222,8 @@ pub struct MobState {
     /// The llama this one trails in a caravan (`Llama.caravanHead`).
     pub caravan: Option<uuid::Uuid>,
     /// Ticks until the mob vanishes without loot (a wandering trader and its llamas); 0 for never.
+    /// Skeleton horses: one more than the ticks a trap has waited, zero when it is none
+    /// (`SkeletonHorse.isTrap` and `trapTime`).
     pub lifetime: u32,
     /// Whether a tamed animal was told to sit.
     pub sitting: bool,
@@ -2478,7 +2480,7 @@ pub const fn can_use_equipment_slot(kind: MobKind, slot: crate::EquipmentSlot) -
 
 /// Sets one of the eight equipment slots on `data` directly (used by [`set_equipment_stack`]
 /// and spawn initialization).
-pub(crate) fn set_equipment_stack_on_data(
+pub fn set_equipment_stack_on_data(
     data: &mut EntityData,
     slot: crate::EquipmentSlot,
     item: Option<ferrite_item::ItemStack>,

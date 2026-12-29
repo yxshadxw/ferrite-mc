@@ -340,6 +340,12 @@ pub mod block_props {
         pub light_opacity: u8,
         /// The id of vanilla's `MapColor`: what the block looks like on a map (0 is nothing).
         pub map_color: u8,
+        /// Lava nearby may set the air beside the block on fire.
+        pub ignited_by_lava: bool,
+        /// `FireBlock.getIgniteOdds`: how readily fire spreads beside the block, 0 for never.
+        pub ignite_odds: u8,
+        /// `FireBlock.getBurnOdds`: how readily fire destroys the block.
+        pub burn_odds: u8,
         pub can_occlude: bool,
         pub use_shape_for_light_occlusion: bool,
         pub propagates_skylight_down: bool,

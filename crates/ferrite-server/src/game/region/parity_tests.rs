@@ -160,3 +160,43 @@ async fn a_bolt_powers_the_rod_and_hurts_players() {
     // A bolt that flashes for long hits twice.
     assert!((4.0..=15.0).contains(&lowest), "{lowest}");
 }
+
+/// `SkeletonTrapGoal`: a player who comes close meets four skeletons on horses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skeleton_horse_trap_springs_near_a_player() {
+    let source = loaded_source().await;
+    let (mut region, ctx) = quiet_place(&source, &[]);
+    let mut horse = mob::new_mob(
+        MobKind::SkeletonHorse,
+        Vec3::new(8.5, 64.0, 8.5),
+        &mut region.rng,
+    );
+    horse.data.mob.as_mut().unwrap().lifetime = 1;
+    let horse = region.entities.insert(horse);
+    let count = |region: &Region, kind: MobKind| {
+        let keys = region.entities.keys().iter();
+        keys.filter(|&&key| mob::state(&region.entities, key).is_some_and(|m| m.kind == kind))
+            .count()
+    };
+    region.tick(&ctx);
+    assert_eq!(count(&region, MobKind::Skeleton), 0, "nobody is near");
+    let player = test_player(WHO, 900, [8.5, 64.0, 14.5], 1, &ctx);
+    region.players.insert(WHO, player);
+    region.tick(&ctx);
+    assert_eq!(count(&region, MobKind::Skeleton), 4);
+    assert_eq!(count(&region, MobKind::SkeletonHorse), 4);
+    let state = mob::state(&region.entities, horse).unwrap();
+    assert!(state.lifetime == 0 && state.owner.is_some());
+    // The bolt that comes with it is only for show.
+    assert!(state.last_damage.is_none());
+    let riders = (region.entities.keys().iter())
+        .filter_map(|&key| {
+            let data = region.entities.data(key)?;
+            let skeleton = data.mob?.kind == MobKind::Skeleton;
+            let helmet = data.equipment.get(ferrite_entity::EquipmentSlot::Head)?;
+            assert_eq!(helmet.name(), Some("minecraft:iron_helmet"));
+            crate::game::ride::vehicle_of(data.uuid).filter(|_| skeleton)
+        })
+        .count();
+    assert_eq!(riders, 4);
+}

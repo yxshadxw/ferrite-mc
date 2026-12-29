@@ -664,6 +664,12 @@ fn split(key: &'static str, data: &EntityData, mut raw: Compound) -> (Compound, 
                 let left = i32::from(mob.special_timer);
                 raw.insert("ConversionTime".into(), Tag::Int(left));
             }
+            MobKind::SkeletonHorse => {
+                let trap = mob.lifetime > 0;
+                raw.insert("SkeletonTrap".into(), Tag::Byte(i8::from(trap)));
+                let time = mob.lifetime.saturating_sub(1) as i32;
+                raw.insert("SkeletonTrapTime".into(), Tag::Int(time));
+            }
             MobKind::Axolotl => {
                 raw.insert(
                     "Variant".into(),
@@ -1004,6 +1010,11 @@ pub(super) fn finish(
                 MobKind::ZombieVillager => {
                     let left = int(saved, "ConversionTime").unwrap_or(-1);
                     mob.special_timer = left.clamp(0, i32::from(u16::MAX)) as u16;
+                }
+                MobKind::SkeletonHorse => {
+                    let trap = matches!(saved.get("SkeletonTrap"), Some(Tag::Byte(1)));
+                    let time = int(saved, "SkeletonTrapTime").unwrap_or(0).max(0) as u32;
+                    mob.lifetime = if trap { time + 1 } else { 0 };
                 }
                 MobKind::Axolotl => {
                     mob.variant = int(saved, "Variant").and_then(|v| u8::try_from(v).ok());
