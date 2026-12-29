@@ -83,19 +83,6 @@ impl SeenSet {
     }
 }
 
-/// The viewer that stands for everyone in the hidden pairs: a body that has turned to dust.
-const EVERYONE: Uuid = Uuid::nil();
-/// The viewer that stands for everyone but spectators.
-const NOT_SPECTATORS: Uuid = Uuid::max();
-
-/// Whether `target` is not shown to `viewer`.
-fn is_hidden(hidden: &super::fx::FxSet<(Uuid, Uuid)>, viewer: Uuid, target: Uuid) -> bool {
-    hidden.contains(&(viewer, target))
-        || hidden.contains(&(EVERYONE, target))
-        || (hidden.contains(&(NOT_SPECTATORS, target))
-            && !hidden.contains(&(NOT_SPECTATORS, viewer)))
-}
-
 /// Minimal per-player snapshot copied for parallel entity tracking ticks.
 #[derive(Clone, Copy)]
 struct TickPlayer {
@@ -108,9 +95,15 @@ struct TickPlayer {
     ground: bool,
     dimension: Dimension,
     world_id: WorldId,
+    gone: bool,
+    spectator: bool,
 }
 
 impl TickPlayer {
+    /// Whether some players do not get to see this one, whatever plugins say.
+    fn hides(&self) -> bool {
+        self.gone || self.spectator
+    }
     fn from_player(p: &GlobalPlayer, slot: u32) -> Self {
         Self {
             uuid: p.uuid,
@@ -122,6 +115,8 @@ impl TickPlayer {
             ground: p.ground,
             dimension: p.dimension,
             world_id: p.world_id,
+            gone: p.gone,
+            spectator: p.game_mode == 3,
         }
     }
 }
@@ -184,6 +179,8 @@ pub struct GlobalPlayer {
     pub display_name: Option<String>,
     pub properties: Vec<Property>,
     pub game_mode: i32,
+    /// Dead for so long that the body has turned to dust.
+    gone: bool,
     pub outbound: OutboundSender,
     /// What a player who starts to see this one is told after the entity itself.
     pub look: super::region::look::SharedLook,
@@ -225,6 +222,7 @@ impl GlobalPlayer {
             display_name: None,
             properties,
             game_mode: 0,
+            gone: false,
             outbound,
             look: Default::default(),
             join_message: None,
@@ -304,6 +302,8 @@ struct TickInput {
     moved_any: bool,
     /// Viewer/target pairs hidden via Bukkit `hidePlayer`.
     hidden: super::fx::FxSet<(Uuid, Uuid)>,
+    /// Whether anyone may be in range of a player and still not be shown to them.
+    any_hidden: bool,
     /// The player count changed, so the old visible maps cannot be updated incrementally.
     full_scan: bool,
     /// Single contiguous pre-framed wire buffer for all moved targets this tick (when
@@ -340,6 +340,8 @@ struct CellInfo {
     byte_end: usize,
     mask_first_word: usize,
     slot_mask: Vec<u64>,
+    /// Whether someone in it [`TickPlayer::hides`].
+    hides: bool,
 }
 
 #[inline]
@@ -407,6 +409,17 @@ struct WorkerScratch {
     /// Reused per-observer batch for unframed `Outbound::Packet` fan-out when `shared_encoder`
     /// is absent, turning O(N) `OutboundSender::send` lock acquisitions into 1 `Outbound::Batch`.
     raw_batch: Vec<Arc<[u8]>>,
+}
+
+impl TickInput {
+    /// Whether `target` is not shown to `viewer`: a body that is gone, a spectator to anyone
+    /// but spectators (`ServerPlayer.broadcastToPlayer`), or a player a plugin hides.
+    #[inline]
+    fn is_hidden(&self, viewer: &TickPlayer, target: &TickPlayer) -> bool {
+        target.gone
+            || (target.spectator && !viewer.spectator)
+            || (!self.hidden.is_empty() && self.hidden.contains(&(viewer.uuid, target.uuid)))
+    }
 }
 
 impl Default for WorkerScratch {
@@ -708,6 +721,7 @@ fn run_tracking_chunk(
         scratch.in_range_stamp.resize(n_players, 0);
     }
     let has_hidden = !input.hidden.is_empty();
+    let any_hidden = input.any_hidden;
     let has_framed = !input.framed_moves.is_empty();
     let full_scan = input.full_scan;
     for (offset, seen) in chunk.iter_mut().enumerate() {
@@ -726,11 +740,7 @@ fn run_tracking_chunk(
         // consume the shared movement run as-is; moving observers consume it via
         // `SharedFramedExclude` (skipping their own byte slice) with zero copies or allocations.
         // At 800 bots this turns 800 observers x 800 targets into 800 O(1) channel sends.
-        if input.all_pairs_in_range
-            && input.hidden.is_empty()
-            && has_framed
-            && seen.count + 1 == n_players
-        {
+        if input.all_pairs_in_range && !any_hidden && has_framed && seen.count + 1 == n_players {
             if let Some(shared) = &input.all_moves_arc {
                 let (skip_start, skip_len) = input.framed_moves[observer_index];
                 if skip_len == 0 {
@@ -751,7 +761,6 @@ fn run_tracking_chunk(
         raw_batch.clear();
         let mut run_start = 0usize;
         let mut run_end = 0usize;
-        let obs_uuid = observer.uuid;
         let obs_world = observer.world_id;
         let obs_x = observer.pos[0];
         let obs_y = observer.pos[1];
@@ -775,7 +784,7 @@ fn run_tracking_chunk(
                         continue;
                     }
                     let target = &input.players[ti];
-                    let hidden = has_hidden && is_hidden(&input.hidden, obs_uuid, target.uuid);
+                    let hidden = any_hidden && input.is_hidden(observer, target);
                     let inside = !hidden && obs_world == target.world_id && {
                         let dx = obs_x - target.pos[0];
                         let dy = obs_y - target.pos[1];
@@ -873,7 +882,7 @@ fn run_tracking_chunk(
                         }
                         stamps[ti] = epoch;
                         let target = &input.players[ti];
-                        let hidden = has_hidden && is_hidden(&input.hidden, obs_uuid, target.uuid);
+                        let hidden = any_hidden && input.is_hidden(observer, target);
                         let inside = !hidden && obs_world == target.world_id && {
                             let dx = obs_x - target.pos[0];
                             let dy = obs_y - target.pos[1];
@@ -934,7 +943,7 @@ fn run_tracking_chunk(
                         }
                         stamps[ti] = epoch;
                         let target = &input.players[ti];
-                        let hidden = has_hidden && is_hidden(&input.hidden, obs_uuid, target.uuid);
+                        let hidden = any_hidden && input.is_hidden(observer, target);
                         let inside = !hidden && obs_world == target.world_id && {
                             let dx = obs_x - target.pos[0];
                             let dy = obs_y - target.pos[1];
@@ -1021,7 +1030,8 @@ fn run_tracking_chunk(
                 let fx = (obs_x - cell.min_x).abs().max((obs_x - cell.max_x).abs());
                 let fy = (obs_y - cell.min_y).abs().max((obs_y - cell.max_y).abs());
                 let fz = (obs_z - cell.min_z).abs().max((obs_z - cell.max_z).abs());
-                let all_inside = !has_hidden && (fx * fx + fy * fy + fz * fz <= 48.0 * 48.0);
+                let all_inside =
+                    !has_hidden && !cell.hides && (fx * fx + fy * fy + fz * fz <= 48.0 * 48.0);
                 if all_inside && has_framed && cell_all_seen(seen, cell, obs_slot) {
                     let obs_in_cell =
                         observer_index >= cell.ti_start && observer_index < cell.ti_end;
@@ -1087,8 +1097,7 @@ fn run_tracking_chunk(
                             let dy = obs_y - py[ti];
                             let dz = obs_z - pz[ti];
                             dx * dx + dy * dy + dz * dz <= 48.0 * 48.0
-                        } && !(has_hidden
-                            && is_hidden(&input.hidden, obs_uuid, input.players[ti].uuid)));
+                        } && !(any_hidden && input.is_hidden(observer, &input.players[ti])));
                     if !inside {
                         continue;
                     }
@@ -1621,9 +1630,9 @@ impl GlobalRegion {
     }
     pub fn set_mode(&mut self, id: Uuid, mode: i32) {
         if let Some(player) = self.players.get_mut(&id) {
+            self.hidden_dirty |= (player.game_mode == 3) != (mode == 3);
             player.game_mode = mode;
         }
-        self.set_mark(NOT_SPECTATORS, id, mode == 3);
         let update = packet(&PlayerGameMode {
             uuid: id,
             game_mode: VarInt(mode),
@@ -1632,18 +1641,12 @@ impl GlobalRegion {
             let _ = player.outbound.send(update.clone());
         }
     }
-    /// `ServerPlayer.broadcastToPlayer`: spectators are only shown to spectators.
-    fn set_mark(&mut self, viewer: Uuid, target: Uuid, on: bool) {
-        let changed = if on {
-            self.hidden.insert((viewer, target))
-        } else {
-            self.hidden.remove(&(viewer, target))
-        };
-        self.hidden_dirty |= changed;
-    }
     /// A dead player's body is gone, or the player is back (`LivingEntity.tickDeath`).
     pub fn set_gone(&mut self, id: Uuid, gone: bool) {
-        self.set_mark(EVERYONE, id, gone);
+        if let Some(player) = self.players.get_mut(&id) {
+            self.hidden_dirty |= player.gone != gone;
+            player.gone = gone;
+        }
     }
     /// The state that knows the teams, which show in the names of their players.
     pub fn read_names_from(&mut self, state: Arc<std::sync::Mutex<super::commands::GameState>>) {
@@ -2089,6 +2092,7 @@ impl GlobalRegion {
                 let mut max_z = f64::NEG_INFINITY;
                 let mut min_word = usize::MAX;
                 let mut max_word = 0usize;
+                let mut hides = false;
                 while i < input.players.len() && cell_of(&input.players[i]) == key {
                     let p = &input.players[i];
                     input.slot_to_ti[p.slot as usize] = i as u32;
@@ -2097,6 +2101,7 @@ impl GlobalRegion {
                     input.pz.push(p.pos[2]);
                     input.pworld.push(p.world_id);
                     input.pslot.push(p.slot);
+                    hides |= p.hides();
                     min_x = min_x.min(p.pos[0]);
                     max_x = max_x.max(p.pos[0]);
                     min_y = min_y.min(p.pos[1]);
@@ -2136,6 +2141,7 @@ impl GlobalRegion {
                     byte_end: 0,
                     mask_first_word: min_word,
                     slot_mask,
+                    hides,
                 });
             }
             input.full_scan = self.hidden_dirty || self.last_pose_count != input.players.len();
@@ -2150,6 +2156,8 @@ impl GlobalRegion {
             if !self.hidden.is_empty() {
                 input.hidden.extend(self.hidden.iter().copied());
             }
+            input.any_hidden =
+                !input.hidden.is_empty() || input.cells.iter().any(|cell| cell.hides);
             self.hidden_dirty = false;
             // Every index is assigned in the loop below, so only the length has to be right;
             // clearing first made this a second full pass over the dirty flags each tick.
@@ -2242,7 +2250,7 @@ impl GlobalRegion {
         // 12 cores made the 1.1.1 walk tail 226 ms late even though average MSPT was fine.
         let max_threads = avail.saturating_sub(2).clamp(1, 12);
         let dense_fast = self.tick_input.all_pairs_in_range
-            && self.tick_input.hidden.is_empty()
+            && !self.tick_input.any_hidden
             && !self.tick_input.framed_moves.is_empty();
         // Dense clusters only perform O(1) shared-frame channel sends per observer — running them
         // inline avoids waking 5-9 worker threads via condvar every tick. Otherwise scale modestly
@@ -2421,6 +2429,50 @@ mod tests {
         );
         assert!(level_events(&mut br).is_empty());
         assert!(level_events(&mut cr).is_empty());
+    }
+
+    #[test]
+    fn the_gone_and_spectators_are_tracked_only_by_who_may_see_them() {
+        // Enough players for the worker threads, in one cell and in several.
+        for spacing in [0.1, 0.5] {
+            let mut g = GlobalRegion::default();
+            let ids: Vec<_> = (1..=100).map(Uuid::from_u128).collect();
+            let mut queues = Vec::new();
+            for (i, &id) in ids.iter().enumerate() {
+                let (outbound, queue) = OutboundSender::channel(1 << 24);
+                queues.push(queue);
+                let entity = i as i32 + 1;
+                let mut p =
+                    GlobalPlayer::new(id, entity, "P".into(), vec![], outbound, false, 1, 0);
+                p.pos = [i as f64 * spacing, 64.0, 0.0];
+                // The first two watch from the start.
+                p.game_mode = if i < 2 { 3 } else { 0 };
+                g.join(p);
+            }
+            let check = |g: &GlobalRegion, unseen: &dyn Fn(usize, usize) -> bool| {
+                for (a, viewer) in ids.iter().enumerate() {
+                    for (b, target) in ids.iter().enumerate() {
+                        let near = (a as f64 - b as f64).abs() * spacing <= 48.0;
+                        let seen = g.visible[g.player_slots[viewer] as usize]
+                            .contains(g.player_slots[target] as usize);
+                        assert_eq!(seen, a != b && near && !unseen(a, b), "{a} sees {b}");
+                    }
+                }
+            };
+            let spectator = |a: usize, b: usize| b < 2 && a >= 2;
+            g.tick();
+            check(&g, &spectator);
+            g.set_gone(ids[50], true);
+            g.tick();
+            check(&g, &|a, b| spectator(a, b) || b == 50);
+            // Someone else moves meanwhile, which takes the way without a full scan.
+            g.update(ids[60], [30.1, 64.0, 0.0], 0.0, 0.0, true);
+            g.tick();
+            g.set_gone(ids[50], false);
+            g.set_mode(ids[1], 0);
+            g.tick();
+            check(&g, &|a, b| b == 0 && a != 0);
+        }
     }
 
     #[test]
