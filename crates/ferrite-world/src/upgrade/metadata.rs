@@ -9,7 +9,46 @@ pub(super) const OVERWORLD: &str = "dimensions/minecraft/overworld";
 const END: &str = "dimensions/minecraft/the_end";
 const NETHER: &str = "dimensions/minecraft/the_nether";
 
+pub(super) fn known_saved_data(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if dir == Path::new("data/minecraft/maps") {
+        return name == "last_id.dat"
+            || name
+                .strip_suffix(".dat")
+                .is_some_and(|s| s.parse::<i32>().is_ok());
+    }
+    if dir == Path::new("data/minecraft") {
+        return matches!(
+            name,
+            "world_gen_settings.dat"
+                | "scoreboard.dat"
+                | "game_rules.dat"
+                | "world_clocks.dat"
+                | "custom_boss_events.dat"
+                | "random_sequences.dat"
+                | "scheduled_events.dat"
+                | "stopwatches.dat"
+                | "wandering_trader.dat"
+                | "weather.dat"
+        );
+    }
+    dir.starts_with("dimensions")
+        && dir.ends_with("data/minecraft")
+        && matches!(
+            name,
+            "raids.dat" | "world_border.dat" | "chunk_tickets.dat" | "ender_dragon_fight.dat"
+        )
+}
+
 pub(super) fn destination(path: &Path) -> PathBuf {
+    if path.starts_with("playerdata") && path.extension().is_some_and(|ext| ext == "json") {
+        return path.into();
+    }
     if path == Path::new("resources.zip") {
         return "resourcepacks/resources.zip".into();
     }

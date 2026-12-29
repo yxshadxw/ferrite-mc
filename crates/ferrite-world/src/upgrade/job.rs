@@ -127,6 +127,14 @@ pub(crate) fn run(args: &[String]) -> io::Result<()> {
     };
     job.process()?;
     let ready = job.assemble(&hash)?;
+    let mut totals = std::collections::BTreeMap::<String, u64>::new();
+    let reader = io::BufReader::new(File::open(ready.join(REPORT))?);
+    for line in io::BufRead::lines(reader).skip(1) {
+        let entry: serde_json::Value = serde_json::from_str(&line?)?;
+        if let (Some(kind), Some(count)) = (entry["kind"].as_str(), entry["count"].as_u64()) {
+            *totals.entry(kind.into()).or_default() += count;
+        }
+    }
     if fingerprint(&job.source)? != hash {
         return Err(err("source changed during conversion"));
     }
@@ -135,6 +143,9 @@ pub(crate) fn run(args: &[String]) -> io::Result<()> {
         fs::remove_dir(&output)?;
     }
     fs::rename(ready, &output)?;
+    for (kind, count) in totals {
+        eprintln!("upgrade: {kind}: {count}");
+    }
     drop(lock);
     fs::remove_dir_all(&job.stage)?;
     println!(
@@ -229,9 +240,7 @@ impl Job {
             }
             write_dat(&dest, &name, root)?;
         } else if name.ends_with(".dat")
-            && (rel.starts_with("players/data")
-                || rel.starts_with("data/minecraft")
-                || rel.starts_with("dimensions") && folder == "minecraft")
+            && (rel.starts_with("players/data") || metadata::known_saved_data(&rel))
         {
             let (root_name, mut root) = read_dat(&source)?;
             if path == Path::new("data/idcounts.dat") && !root.contains_key("data") {
@@ -274,9 +283,17 @@ impl Job {
             let (root_name, mut root) = read_dat(&source)?;
             fixes::record(&mut root, self.version, &mut issues)?;
             write_dat(&dest, &root_name, root)?;
-        } else if path != Path::new("session.lock")
-            && !(name.ends_with(".mcc") && matches!(folder, "region" | "entities" | "poi"))
+        } else if name.ends_with(".mcc")
+            && matches!(folder, "region" | "entities" | "poi")
+            && rel.starts_with("dimensions")
         {
+            // RegionFile reads any referenced external payload and writes a new sidecar
+            // only if recompression still exceeds the sector count limit.
+            issues.add(
+                "external payload handled by region; orphan not imported",
+                name,
+            );
+        } else if path != Path::new("session.lock") {
             fs::copy(source, &dest)?;
             issues.add("copied opaque file", name);
         }
@@ -473,6 +490,18 @@ mod tests {
             temp,
             vec![src.display().to_string(), out.display().to_string()],
         )
+    }
+    #[test]
+    fn preserve_unknown_saved_data_as_bytes() {
+        let (_temp, args) = setup();
+        let rel = "data/minecraft/plugin.dat";
+        let src = Path::new(&args[0]).join(rel);
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(src, b"plugin data").unwrap();
+        run(&args).unwrap();
+        let out = Path::new(&args[1]);
+        assert_eq!(fs::read(out.join(rel)).unwrap(), b"plugin data");
+        assert!(fs::read_to_string(out.join(REPORT)).unwrap().contains(rel));
     }
     #[test]
     fn uncompressed_map_counter() {

@@ -87,7 +87,15 @@ fn stack(c: &mut Compound) {
     let Some(Tag::Compound(mut old)) = c.shift_remove("tag") else {
         return;
     };
-    let mut parts = Compound::new();
+    let mut parts = match c.shift_remove("components") {
+        Some(Tag::Compound(parts)) => parts,
+        Some(other) => {
+            c.insert("components".into(), other);
+            c.insert("tag".into(), old.into());
+            return;
+        }
+        None => Compound::new(),
+    };
     for (a, b) in [
         ("Damage", "damage"),
         ("RepairCost", "repair_cost"),
@@ -242,6 +250,12 @@ impl Issues {
     }
 }
 fn visit(c: &mut Compound, v: i32, issues: &mut Issues) {
+    let item = c.contains_key("Count") || c.contains_key("count");
+    let id = text(c, "id");
+    if !item && id.contains(':') && !id.starts_with("minecraft:") {
+        issues.add("custom id", id);
+        return;
+    }
     for (key, tag) in c.iter_mut() {
         if key.contains(':') && !key.starts_with("minecraft:") {
             issues.add("custom key", key);
@@ -265,6 +279,15 @@ fn visit(c: &mut Compound, v: i32, issues: &mut Issues) {
         if v < at {
             fix(c);
         }
+    }
+    if v < 3837
+        && let Some(Tag::Compound(parts)) = c.get("components")
+        && parts.contains_key("minecraft:custom_data")
+    {
+        issues.add(
+            "legacy item tags kept as custom data",
+            "minecraft:custom_data",
+        );
     }
     let id = text(c, "id");
     if !id.is_empty() {
@@ -297,6 +320,11 @@ mod tests {
         };
         record(&mut c, 1519, &mut Issues::default()).unwrap();
         c
+    }
+    #[test]
+    fn opaque_mod_compound() {
+        let c = fix(r#"{id:"mod:sign",Text1:"raw",UUIDMost:1L,UUIDLeast:2L}"#);
+        assert!(c.contains_key("Text1") && c.contains_key("UUIDLeast"));
     }
     #[test]
     fn uuid_halves() {
