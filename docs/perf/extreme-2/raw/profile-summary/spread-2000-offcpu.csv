@@ -1,0 +1,8 @@
+thread_name,paired_switch_outs,preempted_offcpu_s,other_offcpu_s
+ferrite-advance,153,0.026,8.954
+ferrite-chunk-g,8983,12.561,121.000
+ferrite-locator,4876,2.270,3.163
+ferrite-region-,198139,8.548,685.152
+ferrite-tracker,4393,0.231,138.791
+ferrite-trackin,11518,10.591,119.881
+tokio-rt-worker,183942,31.725,164.209
