@@ -2578,12 +2578,12 @@ impl AnvilChunkSource {
                             // A read lock: chunk loads go on while the blob is written, and
                             // `flush_lock` already keeps two writes of it apart.
                             let world = store.world.read().unwrap();
-                            if compact {
-                                // The atomic replacement includes both the old journal and
-                                // this batch. No need to commit this batch twice.
+                            // Commit the delta before the potentially slow replacement.
+                            // On ENOSPC or a killed shutdown the old blob and journal
+                            // must still recover the final edits.
+                            let saved = world.save(&store.blob_path)?;
+                            if compact && saved != ferrite_world::SaveKind::Rewritten {
                                 world.compact(&store.blob_path)?;
-                            } else {
-                                world.save(&store.blob_path)?;
                             }
                             Ok(())
                         })
@@ -4831,7 +4831,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_close_keeps_the_previous_journal_and_retries_all_prepared_columns() {
+    async fn failed_close_recovers_final_edits_from_the_journal_before_retry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("world.fworld");
         let registry = Arc::new(
@@ -4856,7 +4856,6 @@ mod tests {
         }
         source.flush_all().await.unwrap();
         let journal = ferrite_world::fworld_journal_path(&path);
-        let before = std::fs::read(&journal).unwrap();
         let old = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
         for x in 0..16 {
             source.set_block(x * 16 + 1, 70, 0, 1).unwrap();
@@ -4864,17 +4863,11 @@ mod tests {
         let tmp = path.with_extension("fworld.tmp");
         std::fs::create_dir(&tmp).unwrap();
         assert!(source.flush_and_compact().await.is_err());
-        assert_eq!(std::fs::read(&journal).unwrap(), before);
-        std::fs::remove_dir(&tmp).unwrap();
-        std::fs::write(&tmp, b"FWRD").unwrap();
-        source.flush_and_compact().await.unwrap();
-        assert!(!journal.exists());
-        let new = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        let recovered = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
         for x in 0..16 {
-            let raw = new.get_raw(x, 0).unwrap().unwrap();
-            assert_ne!(raw, old.get_raw(x, 0).unwrap().unwrap());
+            assert_ne!(recovered.get_raw(x, 0).unwrap(), old.get_raw(x, 0).unwrap());
             assert_eq!(
-                Some(raw),
+                recovered.get_raw(x, 0).unwrap(),
                 source
                     .fworld
                     .as_ref()
@@ -4885,6 +4878,15 @@ mod tests {
                     .get_raw(x, 0)
                     .unwrap()
             );
+        }
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, b"FWRD").unwrap();
+        source.flush_and_compact().await.unwrap();
+        assert!(!journal.exists());
+        let new = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        for x in 0..16 {
+            let raw = new.get_raw(x, 0).unwrap().unwrap();
+            assert_eq!(Some(raw), recovered.get_raw(x, 0).unwrap());
         }
     }
 
