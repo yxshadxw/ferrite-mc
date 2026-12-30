@@ -13,3 +13,7 @@
 - 기준 실행 세션 `90130`은 빌드 잠금 해제 후 순서대로 진행한다. 종료 코드는 `target/extreme-2/baseline-run.log`, 성능 로그와 CSV는 `target/extreme-2/raw/`에 있다. 빌드 세션 `62301` 로그는 `/tmp/extreme-2-build.log`에 있다.
 - Python 구문 검사와 Bash 구문 검사를 통과했다. 이전 PR 43 측정 바이너리로 TNT 부하와 25청크 미리 생성의 실행 경로를 확인했다. 그 출력은 기준 성능 표본에서 제외한다.
 - `perf`의 cycles 및 switch-event 기록은 쓸 수 있다. 커널 tracepoint의 futex 이벤트는 일반 계정으로 읽을 수 없었다. CPU 표본, 기존 구간 계측, 스레드 전환 기록을 함께 읽고 대기 분류의 한계를 기록할 예정이다.
+
+- 시작 커밋 release 빌드가 끝났다. `target/extreme-2/baseline/`에 바이너리 5개를 별도로 보관했고 [SHA-256](raw/baseline.sha256)을 남겼다.
+- 새 월드, 시야 10, warm cache의 [441청크 수신 5회](raw/first-441.csv)는 중앙값 1,541.6ms, 범위 1,498.1–1,621.6ms였다. 목표는 1,000ms다.
+- 세션 `82873`은 `90130` 이후 fixture 추가 표본, perf, 리전 부하, `tools/check.sh`를 실행한다. 빌드가 측정과 겹치지 않게 순서를 고정했다.
