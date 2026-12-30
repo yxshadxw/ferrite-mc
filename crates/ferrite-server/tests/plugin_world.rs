@@ -626,6 +626,11 @@ async fn plugins_decide_about_hits_deaths_and_explosions() {
         };
     }
     says!("gamerule spawn_mobs false", "spawn_mobs");
+    // The player stays hurt until the check below, however slow the machine.
+    says!(
+        "gamerule natural_health_regeneration false",
+        "natural_health_regeneration"
+    );
     says!("check combat", "check combat: ok");
     bot.during(tokio::time::sleep(Duration::from_secs(4))).await;
 
@@ -687,6 +692,9 @@ async fn plugins_decide_about_hits_deaths_and_explosions() {
         "summon zombie 8.5 101 9.5",
         "heard EntityDamageByEntityEvent PLAYER ENTITY_ATTACK ZOMBIE/ZOMBIE."
     );
+    // The hit lands once the plugin has answered.
+    bot.during(tokio::time::sleep(Duration::from_millis(500)))
+        .await;
     says!("kill @e[type=!player]", "Killed");
     says!("execute if entity @a[nbt={Health:20.0f}]", "Test failed");
 
