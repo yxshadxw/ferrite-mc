@@ -3,8 +3,8 @@ use super::{Dimension, generator::ChunkGenerator};
 use ferrite_command::gamerule::GameRules;
 use ferrite_nbt::{List, Tag, binary};
 use ferrite_world::{
-    BlobCompression, BlockStateRegistry, Chunk, FworldColdStore, LightData, LightSection,
-    RegionCompression, RegionFile, RuntimeRegistry, chunk_and_light_from_nbt_bytes,
+    BlobCompression, BlockStateRegistry, Chunk, CompressedChunkRecord, FworldColdStore, LightData,
+    LightSection, RegionCompression, RegionFile, RuntimeRegistry, chunk_and_light_from_nbt_bytes,
     encode_chunk_packet_into,
 };
 use std::path::Path;
@@ -1518,7 +1518,8 @@ impl AnvilChunkSource {
             &self.registry,
         )?;
         if let Some(fworld) = &self.fworld {
-            fworld.world.write().unwrap().insert_raw(x, z, &bytes)?;
+            let record = CompressedChunkRecord::compress(&bytes, fworld.compression)?;
+            fworld.world.write().unwrap().store_record((x, z), record);
             fworld.has_chunks.store(true, Ordering::Release);
             fworld.dirty.store(true, Ordering::Release);
         } else if let Some(path) = &self.path {
@@ -2467,7 +2468,8 @@ impl AnvilChunkSource {
             let bytes =
                 serialize_column_nbt(x, z, &chunk, &light, source.dimension, &source.registry)?;
             if let Some(fworld) = &source.fworld {
-                fworld.world.write().unwrap().insert_raw(x, z, &bytes)?;
+                let record = CompressedChunkRecord::compress(&bytes, fworld.compression)?;
+                fworld.world.write().unwrap().store_record((x, z), record);
                 fworld.has_chunks.store(true, Ordering::Release);
                 fworld.dirty.store(true, Ordering::Release);
             } else if let Some(path) = &source.path {
@@ -2594,66 +2596,54 @@ impl AnvilChunkSource {
                 let source = Arc::clone(self);
                 let store = Arc::clone(fworld);
                 tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let workers = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1)
-                        .min(batch.len())
-                        .max(1);
-                    let raw_entries: Vec<((i32, i32), Vec<u8>)> = if workers <= 1 || batch.len() < 4
-                    {
-                        let mut out = Vec::with_capacity(batch.len());
-                        for (x, z, chunk, light, _) in &batch {
-                            let bytes = serialize_column_nbt(
-                                *x,
-                                *z,
+                    // Keep just one raw column per worker. Complete the whole batch before
+                    // publishing any records, so an encoding failure leaves it retryable.
+                    let encode = |slice: &[PendingBatchItem]| -> anyhow::Result<Vec<_>> {
+                        let mut raw = Vec::new();
+                        let mut records = Vec::with_capacity(slice.len());
+                        for (x, z, chunk, light, _) in slice {
+                            raw.clear();
+                            ferrite_world::chunk_to_nbt_bytes(
                                 chunk,
+                                &*source.registry,
+                                (*x, *z),
                                 light,
-                                source.dimension,
-                                &source.registry,
+                                source.dimension.min_y().div_euclid(16) - 1,
+                                &mut raw,
                             )?;
-                            out.push(((*x, *z), bytes));
+                            records.push((
+                                (*x, *z),
+                                CompressedChunkRecord::compress(&raw, store.compression)?,
+                            ));
                         }
-                        out
-                    } else {
-                        type NbtBatchResult = anyhow::Result<Vec<((i32, i32), Vec<u8>)>>;
-                        let chunk_size = batch.len().div_ceil(workers);
-                        let mut results: Vec<NbtBatchResult> =
-                            (0..batch.len().div_ceil(chunk_size))
-                                .map(|_| Ok(Vec::new()))
-                                .collect();
-                        std::thread::scope(|s| {
-                            for (slot, slice) in results.iter_mut().zip(batch.chunks(chunk_size)) {
-                                let reg = &source.registry;
-                                let dim = source.dimension;
-                                s.spawn(move || {
-                                    let mut local = Vec::with_capacity(slice.len());
-                                    for (x, z, chunk, light, _) in slice {
-                                        match serialize_column_nbt(*x, *z, chunk, light, dim, reg) {
-                                            Ok(bytes) => local.push(((*x, *z), bytes)),
-                                            Err(e) => {
-                                                *slot = Err(e);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    *slot = Ok(local);
-                                });
-                            }
-                        });
-                        let mut out = Vec::with_capacity(batch.len());
-                        for res in results {
-                            out.extend(res?);
-                        }
-                        out
+                        Ok(records)
                     };
-                    store
-                        .world
-                        .write()
-                        .unwrap()
-                        .insert_raw_batch(&raw_entries)?;
-                    if !raw_entries.is_empty() {
-                        store.has_chunks.store(true, Ordering::Release);
+                    let workers = if batch.len() < 4 {
+                        1
+                    } else {
+                        std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .min(batch.len())
+                    };
+                    let groups = if workers == 1 {
+                        vec![encode(&batch)?]
+                    } else {
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch
+                                .chunks(batch.len().div_ceil(workers))
+                                .map(|slice| scope.spawn(move || encode(slice)))
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|handle| handle.join().unwrap())
+                                .collect::<anyhow::Result<Vec<_>>>()
+                        })?
+                    };
+                    let mut world = store.world.write().unwrap();
+                    for (key, record) in groups.into_iter().flatten() {
+                        world.store_record(key, record);
                     }
+                    store.has_chunks.store(true, Ordering::Release);
                     store.dirty.store(true, Ordering::Release);
                     Ok(())
                 })

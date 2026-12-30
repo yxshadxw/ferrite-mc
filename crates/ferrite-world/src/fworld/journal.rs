@@ -457,4 +457,26 @@ mod tests {
         std::fs::write(fworld_journal_path(&path), [0xff; 64]).unwrap();
         assert_eq!(value(&load(&path), 0), Some(1));
     }
+
+    #[test]
+    fn prepared_records_survive_a_failed_append_and_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut store) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let good = std::fs::read(&journal).unwrap();
+        let record = CompressedChunkRecord::compress(&[9; 4096], store.compression).unwrap();
+        store.store_record((0, 0), record);
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert!(store.save(&path).is_err());
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, &good).unwrap();
+        assert!(matches!(store.save(&path).unwrap(), SaveKind::Appended(_)));
+        let bytes = std::fs::read(&journal).unwrap();
+        assert_eq!(value(&load(&path), 0), Some(9));
+        for cut in good.len()..bytes.len() {
+            std::fs::write(&journal, &bytes[..cut]).unwrap();
+            assert_eq!(value(&load(&path), 0), Some(2));
+        }
+    }
 }

@@ -182,7 +182,9 @@ impl FworldColdStore {
         }
     }
 
-    fn store_record(&mut self, key: (i32, i32), record: CompressedChunkRecord) {
+    /// Installs a record prepared with this store's compression and marks it unsaved.
+    /// Callers can serialize and compress outside the shared store's write lock.
+    pub fn store_record(&mut self, key: (i32, i32), record: CompressedChunkRecord) {
         self.chunks.insert(key, record);
         let state = self.save_state.get_mut().unwrap_or_else(|e| e.into_inner());
         state.unsaved.insert(key);
