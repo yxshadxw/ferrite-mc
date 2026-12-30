@@ -2524,6 +2524,10 @@ impl AnvilChunkSource {
     }
 
     pub async fn flush_all(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.flush(false).await
+    }
+
+    async fn flush(self: &Arc<Self>, compact: bool) -> anyhow::Result<()> {
         if self.path.is_none() && self.fworld.is_none() {
             return Ok(());
         }
@@ -2568,12 +2572,19 @@ impl AnvilChunkSource {
                     items
                 };
                 if batch.is_empty() {
-                    if fworld.dirty.swap(false, Ordering::AcqRel) {
+                    if fworld.dirty.swap(false, Ordering::AcqRel) || compact {
                         let store = Arc::clone(fworld);
                         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                             // A read lock: chunk loads go on while the blob is written, and
                             // `flush_lock` already keeps two writes of it apart.
-                            store.world.read().unwrap().save(&store.blob_path)?;
+                            let world = store.world.read().unwrap();
+                            if compact {
+                                // The atomic replacement includes both the old journal and
+                                // this batch. No need to commit this batch twice.
+                                world.compact(&store.blob_path)?;
+                            } else {
+                                world.save(&store.blob_path)?;
+                            }
                             Ok(())
                         })
                         .await;
@@ -2819,15 +2830,7 @@ impl AnvilChunkSource {
     /// [`Self::flush_all`] for a world that is closing: a `.fworld` blob then holds everything
     /// itself, without its journal.
     pub async fn flush_and_compact(self: &Arc<Self>) -> anyhow::Result<()> {
-        self.flush_all().await?;
-        let Some(fworld) = &self.fworld else {
-            return Ok(());
-        };
-        let _guard = self.flush_lock.lock().await;
-        let store = Arc::clone(fworld);
-        tokio::task::spawn_blocking(move || store.world.read().unwrap().compact(&store.blob_path))
-            .await??;
-        Ok(())
+        self.flush(true).await
     }
 
     /// Flush after callers have stopped scheduling loads and mutations for this source.
@@ -4825,6 +4828,64 @@ mod tests {
         let _ = ready(&third, 0, 0, 0).await;
         assert_eq!(third.block(3, 70, 5), Some(1));
         assert_eq!(third.block(4, 70, 5), Some(1));
+    }
+
+    #[tokio::test]
+    async fn failed_close_keeps_the_previous_journal_and_retries_all_prepared_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.fworld");
+        let registry = Arc::new(
+            RuntimeRegistry::load(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated"),
+            )
+            .unwrap(),
+        );
+        let source = AnvilChunkSource::with_fworld(
+            path.clone(),
+            registry,
+            None,
+            Dimension::Overworld,
+            BlobCompression::Zstd,
+            [0, 65, 0],
+        )
+        .unwrap();
+        source.flush_all().await.unwrap();
+        for x in 0..16 {
+            let _ = ready(&source, x, 0, 0).await;
+            source.set_block(x * 16, 70, 0, 1).unwrap();
+        }
+        source.flush_all().await.unwrap();
+        let journal = ferrite_world::fworld_journal_path(&path);
+        let before = std::fs::read(&journal).unwrap();
+        let old = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        for x in 0..16 {
+            source.set_block(x * 16 + 1, 70, 0, 1).unwrap();
+        }
+        let tmp = path.with_extension("fworld.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(source.flush_and_compact().await.is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, b"FWRD").unwrap();
+        source.flush_and_compact().await.unwrap();
+        assert!(!journal.exists());
+        let new = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        for x in 0..16 {
+            let raw = new.get_raw(x, 0).unwrap().unwrap();
+            assert_ne!(raw, old.get_raw(x, 0).unwrap().unwrap());
+            assert_eq!(
+                Some(raw),
+                source
+                    .fworld
+                    .as_ref()
+                    .unwrap()
+                    .world
+                    .read()
+                    .unwrap()
+                    .get_raw(x, 0)
+                    .unwrap()
+            );
+        }
     }
 
     /// Regression: the dragon fight was never saved on `.fworld` worlds, so every restart in the

@@ -172,7 +172,7 @@ impl FworldColdStore {
         file.write_all(&batch)?;
         file.sync_all()?;
         if start == 0 {
-            sync_parent(path);
+            sync_parent(path)?;
         }
         state.journal_len += written;
         state.unsaved.clear();
@@ -196,17 +196,17 @@ impl FworldColdStore {
 
     fn rewrite(&self, path: &Path, state: &mut SaveState) -> Result<SaveKind, BlobError> {
         self.write_file_atomic(path)?;
-        // The new blob has to be in the directory for good before the journal goes.
-        sync_parent(path);
-        // Set before the removal: if that fails, the next append starts the journal over
-        // instead of adding to one that names the old blob.
-        state.base = Some(BaseId::of(self));
-        state.journal_len = 0;
-        state.unsaved.clear();
+        // A rename has happened. Until both directory sync and journal cleanup
+        // succeed, retry a full rewrite rather than append against a stale base.
+        state.base = None;
+        sync_parent(path)?;
         match std::fs::remove_file(fworld_journal_path(path)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
+        state.base = Some(BaseId::of(self));
+        state.journal_len = 0;
+        state.unsaved.clear();
         Ok(SaveKind::Rewritten)
     }
 
@@ -286,19 +286,18 @@ fn next_batch(data: &[u8]) -> Option<&[u8]> {
 
 /// Makes a rename or a new file in `path`'s directory durable. Windows cannot open a directory
 /// for this and journals its metadata itself.
-fn sync_parent(path: &Path) {
+fn sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-            tracing::warn!(%error, "could not sync the world directory");
-        }
+        std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -478,5 +477,23 @@ mod tests {
             std::fs::write(&journal, &bytes[..cut]).unwrap();
             assert_eq!(value(&load(&path), 0), Some(2));
         }
+    }
+
+    #[test]
+    fn failed_journal_cleanup_forces_a_retry_even_without_new_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut store) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let stale = std::fs::read(&journal).unwrap();
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        chunk(&mut store, 0, 8);
+        assert!(store.compact(&path).is_err());
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, &stale[..stale.len() - 1]).unwrap();
+        assert_eq!(value(&load(&path), 0), Some(8));
+        assert_eq!(store.save(&path).unwrap(), SaveKind::Rewritten);
+        assert!(!journal.exists());
+        assert_eq!(value(&load(&path), 0), Some(8));
     }
 }
