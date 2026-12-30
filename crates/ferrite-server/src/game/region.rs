@@ -40394,10 +40394,18 @@ mod tests {
                 ferrite_math::Vec3::new(0.5, 65.0, 0.5),
                 &mut region.rng,
             ));
-            // The bow is drawn for 20 ticks before the arrow leaves, then the arrow flies.
-            for _ in 0..40 {
+            // It takes a random time to notice the player, then the bow is drawn for 20 ticks and
+            // the arrow flies.
+            for _ in 0..400 {
                 region.tick_mobs(&ctx, &blocks);
                 region.tick_arrows(&ctx);
+                if region.players[&victim]
+                    .effects
+                    .get(expected_effect)
+                    .is_some()
+                {
+                    break;
+                }
             }
             let p = region.players.get(&victim).unwrap();
             let eff = p.effects.get(expected_effect).unwrap_or_else(|| {
