@@ -1,0 +1,11 @@
+rep,binary,samples,region,network,alloc,tick,save
+1,baseline-memory,4905,1544,1533,204,491,0
+1,fixed,5013,1594,1546,183,439,0
+2,baseline-memory,5139,1630,1552,182,490,0
+2,fixed,4927,1522,1444,180,440,0
+3,baseline-memory,5074,1578,1537,193,466,0
+3,fixed,5001,1649,1519,173,456,0
+4,baseline-memory,5004,1581,1558,148,480,0
+4,fixed,4895,1550,1559,211,450,0
+5,baseline-memory,4682,1504,1390,179,462,0
+5,fixed,4740,1547,1405,166,469,0

@@ -1628,6 +1628,7 @@ dependencies = [
  "ferrite-item",
  "ferrite-nbt",
  "flate2",
+ "libc",
  "lz4_flex",
  "serde",
  "serde_json",

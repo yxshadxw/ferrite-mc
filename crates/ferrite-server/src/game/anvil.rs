@@ -3,8 +3,8 @@ use super::{Dimension, generator::ChunkGenerator};
 use ferrite_command::gamerule::GameRules;
 use ferrite_nbt::{List, Tag, binary};
 use ferrite_world::{
-    BlobCompression, BlockStateRegistry, Chunk, FworldColdStore, LightData, LightSection,
-    RegionCompression, RegionFile, RuntimeRegistry, chunk_and_light_from_nbt_bytes,
+    BlobCompression, BlockStateRegistry, Chunk, CompressedChunkRecord, FworldColdStore, LightData,
+    LightSection, RegionCompression, RegionFile, RuntimeRegistry, chunk_and_light_from_nbt_bytes,
     encode_chunk_packet_into,
 };
 use std::path::Path;
@@ -1518,7 +1518,8 @@ impl AnvilChunkSource {
             &self.registry,
         )?;
         if let Some(fworld) = &self.fworld {
-            fworld.world.write().unwrap().insert_raw(x, z, &bytes)?;
+            let record = CompressedChunkRecord::compress(&bytes, fworld.compression)?;
+            fworld.world.write().unwrap().store_record((x, z), record);
             fworld.has_chunks.store(true, Ordering::Release);
             fworld.dirty.store(true, Ordering::Release);
         } else if let Some(path) = &self.path {
@@ -2467,7 +2468,8 @@ impl AnvilChunkSource {
             let bytes =
                 serialize_column_nbt(x, z, &chunk, &light, source.dimension, &source.registry)?;
             if let Some(fworld) = &source.fworld {
-                fworld.world.write().unwrap().insert_raw(x, z, &bytes)?;
+                let record = CompressedChunkRecord::compress(&bytes, fworld.compression)?;
+                fworld.world.write().unwrap().store_record((x, z), record);
                 fworld.has_chunks.store(true, Ordering::Release);
                 fworld.dirty.store(true, Ordering::Release);
             } else if let Some(path) = &source.path {
@@ -2522,6 +2524,10 @@ impl AnvilChunkSource {
     }
 
     pub async fn flush_all(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.flush(false).await
+    }
+
+    async fn flush(self: &Arc<Self>, compact: bool) -> anyhow::Result<()> {
         if self.path.is_none() && self.fworld.is_none() {
             return Ok(());
         }
@@ -2566,12 +2572,19 @@ impl AnvilChunkSource {
                     items
                 };
                 if batch.is_empty() {
-                    if fworld.dirty.swap(false, Ordering::AcqRel) {
+                    if fworld.dirty.swap(false, Ordering::AcqRel) || compact {
                         let store = Arc::clone(fworld);
                         let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
                             // A read lock: chunk loads go on while the blob is written, and
                             // `flush_lock` already keeps two writes of it apart.
-                            store.world.read().unwrap().save(&store.blob_path)?;
+                            let world = store.world.read().unwrap();
+                            // Commit the delta before the potentially slow replacement.
+                            // On ENOSPC or a killed shutdown the old blob and journal
+                            // must still recover the final edits.
+                            let saved = world.save(&store.blob_path)?;
+                            if compact && saved != ferrite_world::SaveKind::Rewritten {
+                                world.compact(&store.blob_path)?;
+                            }
                             Ok(())
                         })
                         .await;
@@ -2594,66 +2607,54 @@ impl AnvilChunkSource {
                 let source = Arc::clone(self);
                 let store = Arc::clone(fworld);
                 tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                    let workers = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1)
-                        .min(batch.len())
-                        .max(1);
-                    let raw_entries: Vec<((i32, i32), Vec<u8>)> = if workers <= 1 || batch.len() < 4
-                    {
-                        let mut out = Vec::with_capacity(batch.len());
-                        for (x, z, chunk, light, _) in &batch {
-                            let bytes = serialize_column_nbt(
-                                *x,
-                                *z,
+                    // Keep just one raw column per worker. Complete the whole batch before
+                    // publishing any records, so an encoding failure leaves it retryable.
+                    let encode = |slice: &[PendingBatchItem]| -> anyhow::Result<Vec<_>> {
+                        let mut raw = Vec::new();
+                        let mut records = Vec::with_capacity(slice.len());
+                        for (x, z, chunk, light, _) in slice {
+                            raw.clear();
+                            ferrite_world::chunk_to_nbt_bytes(
                                 chunk,
+                                &*source.registry,
+                                (*x, *z),
                                 light,
-                                source.dimension,
-                                &source.registry,
+                                source.dimension.min_y().div_euclid(16) - 1,
+                                &mut raw,
                             )?;
-                            out.push(((*x, *z), bytes));
+                            records.push((
+                                (*x, *z),
+                                CompressedChunkRecord::compress(&raw, store.compression)?,
+                            ));
                         }
-                        out
-                    } else {
-                        type NbtBatchResult = anyhow::Result<Vec<((i32, i32), Vec<u8>)>>;
-                        let chunk_size = batch.len().div_ceil(workers);
-                        let mut results: Vec<NbtBatchResult> =
-                            (0..batch.len().div_ceil(chunk_size))
-                                .map(|_| Ok(Vec::new()))
-                                .collect();
-                        std::thread::scope(|s| {
-                            for (slot, slice) in results.iter_mut().zip(batch.chunks(chunk_size)) {
-                                let reg = &source.registry;
-                                let dim = source.dimension;
-                                s.spawn(move || {
-                                    let mut local = Vec::with_capacity(slice.len());
-                                    for (x, z, chunk, light, _) in slice {
-                                        match serialize_column_nbt(*x, *z, chunk, light, dim, reg) {
-                                            Ok(bytes) => local.push(((*x, *z), bytes)),
-                                            Err(e) => {
-                                                *slot = Err(e);
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    *slot = Ok(local);
-                                });
-                            }
-                        });
-                        let mut out = Vec::with_capacity(batch.len());
-                        for res in results {
-                            out.extend(res?);
-                        }
-                        out
+                        Ok(records)
                     };
-                    store
-                        .world
-                        .write()
-                        .unwrap()
-                        .insert_raw_batch(&raw_entries)?;
-                    if !raw_entries.is_empty() {
-                        store.has_chunks.store(true, Ordering::Release);
+                    let workers = if batch.len() < 4 {
+                        1
+                    } else {
+                        std::thread::available_parallelism()
+                            .map_or(1, usize::from)
+                            .min(batch.len())
+                    };
+                    let groups = if workers == 1 {
+                        vec![encode(&batch)?]
+                    } else {
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = batch
+                                .chunks(batch.len().div_ceil(workers))
+                                .map(|slice| scope.spawn(move || encode(slice)))
+                                .collect();
+                            handles
+                                .into_iter()
+                                .map(|handle| handle.join().unwrap())
+                                .collect::<anyhow::Result<Vec<_>>>()
+                        })?
+                    };
+                    let mut world = store.world.write().unwrap();
+                    for (key, record) in groups.into_iter().flatten() {
+                        world.store_record(key, record);
                     }
+                    store.has_chunks.store(true, Ordering::Release);
                     store.dirty.store(true, Ordering::Release);
                     Ok(())
                 })
@@ -2829,15 +2830,7 @@ impl AnvilChunkSource {
     /// [`Self::flush_all`] for a world that is closing: a `.fworld` blob then holds everything
     /// itself, without its journal.
     pub async fn flush_and_compact(self: &Arc<Self>) -> anyhow::Result<()> {
-        self.flush_all().await?;
-        let Some(fworld) = &self.fworld else {
-            return Ok(());
-        };
-        let _guard = self.flush_lock.lock().await;
-        let store = Arc::clone(fworld);
-        tokio::task::spawn_blocking(move || store.world.read().unwrap().compact(&store.blob_path))
-            .await??;
-        Ok(())
+        self.flush(true).await
     }
 
     /// Flush after callers have stopped scheduling loads and mutations for this source.
@@ -4835,6 +4828,66 @@ mod tests {
         let _ = ready(&third, 0, 0, 0).await;
         assert_eq!(third.block(3, 70, 5), Some(1));
         assert_eq!(third.block(4, 70, 5), Some(1));
+    }
+
+    #[tokio::test]
+    async fn failed_close_recovers_final_edits_from_the_journal_before_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("world.fworld");
+        let registry = Arc::new(
+            RuntimeRegistry::load(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated"),
+            )
+            .unwrap(),
+        );
+        let source = AnvilChunkSource::with_fworld(
+            path.clone(),
+            registry,
+            None,
+            Dimension::Overworld,
+            BlobCompression::Zstd,
+            [0, 65, 0],
+        )
+        .unwrap();
+        source.flush_all().await.unwrap();
+        for x in 0..16 {
+            let _ = ready(&source, x, 0, 0).await;
+            source.set_block(x * 16, 70, 0, 1).unwrap();
+        }
+        source.flush_all().await.unwrap();
+        let journal = ferrite_world::fworld_journal_path(&path);
+        let old = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        for x in 0..16 {
+            source.set_block(x * 16 + 1, 70, 0, 1).unwrap();
+        }
+        let tmp = path.with_extension("fworld.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(source.flush_and_compact().await.is_err());
+        let recovered = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        for x in 0..16 {
+            assert_ne!(recovered.get_raw(x, 0).unwrap(), old.get_raw(x, 0).unwrap());
+            assert_eq!(
+                recovered.get_raw(x, 0).unwrap(),
+                source
+                    .fworld
+                    .as_ref()
+                    .unwrap()
+                    .world
+                    .read()
+                    .unwrap()
+                    .get_raw(x, 0)
+                    .unwrap()
+            );
+        }
+        std::fs::remove_dir(&tmp).unwrap();
+        std::fs::write(&tmp, b"FWRD").unwrap();
+        source.flush_and_compact().await.unwrap();
+        assert!(!journal.exists());
+        let new = FworldColdStore::read_file(&path, BlobCompression::Zstd).unwrap();
+        for x in 0..16 {
+            let raw = new.get_raw(x, 0).unwrap().unwrap();
+            assert_eq!(Some(raw), recovered.get_raw(x, 0).unwrap());
+        }
     }
 
     /// Regression: the dragon fight was never saved on `.fworld` worlds, so every restart in the

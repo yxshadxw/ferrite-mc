@@ -172,7 +172,7 @@ impl FworldColdStore {
         file.write_all(&batch)?;
         file.sync_all()?;
         if start == 0 {
-            sync_parent(path);
+            sync_parent(path)?;
         }
         state.journal_len += written;
         state.unsaved.clear();
@@ -196,17 +196,17 @@ impl FworldColdStore {
 
     fn rewrite(&self, path: &Path, state: &mut SaveState) -> Result<SaveKind, BlobError> {
         self.write_file_atomic(path)?;
-        // The new blob has to be in the directory for good before the journal goes.
-        sync_parent(path);
-        // Set before the removal: if that fails, the next append starts the journal over
-        // instead of adding to one that names the old blob.
-        state.base = Some(BaseId::of(self));
-        state.journal_len = 0;
-        state.unsaved.clear();
+        // A rename has happened. Until both directory sync and journal cleanup
+        // succeed, retry a full rewrite rather than append against a stale base.
+        state.base = None;
+        sync_parent(path)?;
         match std::fs::remove_file(fworld_journal_path(path)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
             _ => {}
         }
+        state.base = Some(BaseId::of(self));
+        state.journal_len = 0;
+        state.unsaved.clear();
         Ok(SaveKind::Rewritten)
     }
 
@@ -284,26 +284,56 @@ fn next_batch(data: &[u8]) -> Option<&[u8]> {
     (len > 0 && xxh32(body, 0) == checksum).then_some(body)
 }
 
+#[cfg(unix)]
+fn directory_sync_unsupported(error: &std::io::Error) -> bool {
+    // ENOTSUP and EOPNOTSUPP are aliases on some platforms.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
+    })
+}
+
 /// Makes a rename or a new file in `path`'s directory durable. Windows cannot open a directory
 /// for this and journals its metadata itself.
-fn sync_parent(path: &Path) {
+fn sync_parent(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
-            tracing::warn!(%error, "could not sync the world directory");
+        if let Err(error) = std::fs::File::open(parent)?.sync_all() {
+            if !directory_sync_unsupported(&error) {
+                return Err(error);
+            }
+            tracing::warn!(%error, directory = %parent.display(), "directory sync unsupported");
         }
     }
     #[cfg(not(unix))]
     let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_unsupported_directory_sync_errors_are_tolerated() {
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(directory_sync_unsupported(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::EROFS] {
+            assert!(!directory_sync_unsupported(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!directory_sync_unsupported(&std::io::Error::other(
+            "sync failed"
+        )));
+    }
 
     fn chunk(store: &mut FworldColdStore, x: i32, value: u8) {
         store.insert_raw(x, 0, &vec![value; 4096]).unwrap();
@@ -456,5 +486,45 @@ mod tests {
         let (path, _) = journalled(dir.path());
         std::fs::write(fworld_journal_path(&path), [0xff; 64]).unwrap();
         assert_eq!(value(&load(&path), 0), Some(1));
+    }
+
+    #[test]
+    fn prepared_records_survive_a_failed_append_and_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut store) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let good = std::fs::read(&journal).unwrap();
+        let record = CompressedChunkRecord::compress(&[9; 4096], store.compression).unwrap();
+        store.store_record((0, 0), record);
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        assert!(store.save(&path).is_err());
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, &good).unwrap();
+        assert!(matches!(store.save(&path).unwrap(), SaveKind::Appended(_)));
+        let bytes = std::fs::read(&journal).unwrap();
+        assert_eq!(value(&load(&path), 0), Some(9));
+        for cut in good.len()..bytes.len() {
+            std::fs::write(&journal, &bytes[..cut]).unwrap();
+            assert_eq!(value(&load(&path), 0), Some(2));
+        }
+    }
+
+    #[test]
+    fn failed_journal_cleanup_forces_a_retry_even_without_new_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut store) = journalled(dir.path());
+        let journal = fworld_journal_path(&path);
+        let stale = std::fs::read(&journal).unwrap();
+        std::fs::remove_file(&journal).unwrap();
+        std::fs::create_dir(&journal).unwrap();
+        chunk(&mut store, 0, 8);
+        assert!(store.compact(&path).is_err());
+        std::fs::remove_dir(&journal).unwrap();
+        std::fs::write(&journal, &stale[..stale.len() - 1]).unwrap();
+        assert_eq!(value(&load(&path), 0), Some(8));
+        assert_eq!(store.save(&path).unwrap(), SaveKind::Rewritten);
+        assert!(!journal.exists());
+        assert_eq!(value(&load(&path), 0), Some(8));
     }
 }
