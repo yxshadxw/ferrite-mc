@@ -40,3 +40,29 @@
 - 흩어짐의 `Locator::sync_with`와 `run_tracking_chunk`는 사용자 사이클의 11.11%와 7.13%였다. 할당기 기호로 확인되는 자체 사이클은 흩어짐 약 3.31%, 전투 약 3.80%다. 인라인과 미해결 기호에 들어간 비용은 분리하지 못했다.
 - 스레드 전환 쌍에서 선점된 리전 스레드의 off-CPU 합은 흩어짐 8.55초, 전투 2.92초였다. 나머지 off-CPU에는 유휴 대기, 락 대기, 깨우기 지연이 섞여 있다. 이 계정으로 futex 커널 tracepoint를 읽을 수 없어 락 대기 비중을 분리하지 못했다.
 - 몹 2,116마리, 떨어진 아이템 4,096개, 호퍼 4,096개, 레드스톤, TNT 연쇄, 유체, 야간 경로 탐색의 기준 실행을 완료했다. 부하별로 새 월드를 만들고 초기 배치를 채운 뒤 측정했다. [리전 부하 CSV](raw/region) · [부하 재현 도구](region_load.py)
+
+## 재현
+
+저장소 루트에서 실행한다. `BASE`에는 위 SHA-256의 release 바이너리, `OUT`에는 새 출력 경로를 지정한다. EULA와 바닐라 추출본은 이미 준비한 로컬 파일을 사용한다. 공식 서버 JAR은 검증에만 필요하다.
+
+```bash
+export FERRITE_VANILLA_ROOT="$PWD/vanilla/26.3/generated"
+export BOTS_FIXTURE_WORLD="$PWD/vanilla/26.3/fixture-world/world"
+mkdir -p "$OUT"
+ulimit -n 65535
+for scenario in group spread combat; do
+    python3 tools/external_load.py "$OUT/external" --scenario "$scenario" --loads 2000 \
+        --seconds 22 --settle 4 --reps 5 --bots-nice 15 \
+        --server "$BASE/ferrite-server" --bots "$BASE/ferrite-bench"
+done
+ONLY="fix800v10 storm" REPS=5 FIX800_REPS=5 BENCH_BIN="$BASE/ferrite-bench" \
+    bash tools/bench_matrix_v1_2_20.sh "$OUT/matrix"
+BENCH_START_VIEW=10 python3 tools/bench_start.py "$OUT/first-441.csv" 5 "baseline=$BASE/ferrite-server"
+python3 docs/perf/worldgen-structure-choice/compare.py \
+    "$BASE/worldgen_1t" "$BASE/worldgen_1t" "$OUT/worldgen.csv" 3
+python3 docs/perf/extreme-2/storage.py "$OUT/storage" "$BASE/ferrite-server"
+python3 docs/perf/extreme-2/region_load.py "$BASE/ferrite-server" "$OUT/region"
+python3 docs/perf/extreme-2/load_summary.py "$OUT" "$OUT/summary"
+```
+
+두 빌드를 비교할 땐 external에 `--baseline-server`를 지정한다. 매트릭스는 `ONLY="fix800v10 storm" FIX800_REPS=1 REPS=5`와 기준 `BASE_BIN`, 후보 `BENCH_BIN`으로 `tools/bench_matrix_v1_3_0.sh`를 실행한다. 프로파일은 별도 회차의 `--profile`을 사용한다. 전체 검사 전에는 벤치마크 환경을 해제하고, worktree 밖의 기본 임시 디렉터리를 사용한다.
