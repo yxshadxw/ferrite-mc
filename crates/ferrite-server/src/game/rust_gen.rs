@@ -4058,10 +4058,11 @@ impl RustGenerator {
         {
             let workers = std::thread::available_parallelism()
                 .map_or(1, usize::from)
-                .min(12);
+                .min(6);
             return std::thread::scope(|scope| {
                 for _ in 1..workers {
-                    scope.spawn(|| while self.do_missing_work(&work) {});
+                    let _ = std::thread::Builder::new()
+                        .spawn_scoped(scope, || while self.do_missing_work(&work) {});
                 }
                 self.finish_decorations(&work);
             });
