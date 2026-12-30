@@ -149,11 +149,123 @@ pub fn load_multi_noise_biomes<F: Fn(&str) -> u32>(
         path: report_path.to_path_buf(),
         source,
     })?;
-    let val: Value = serde_json::from_str(&raw).map_err(|source| LoaderError::Json {
+    parse_report(&raw, resolve_biome).map_err(|source| LoaderError::Json {
         path: report_path.to_path_buf(),
         source,
-    })?;
-    Ok(multi_noise_biomes(&val, resolve_biome))
+    })
+}
+
+/// Deserialize only the known report shape. Serde also accepts positional
+/// arrays for structs, but those are not objects in the original Value reader.
+struct Object<T>(T);
+
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Map<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Map<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a biome report object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Map(std::marker::PhantomData))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    biomes: Vec<Object<ReportEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportEntry {
+    biome: String,
+    parameters: Object<ClimateParameters>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClimateParameters {
+    temperature: Value,
+    humidity: Value,
+    continentalness: Value,
+    erosion: Value,
+    depth: Value,
+    weirdness: Value,
+    offset: Value,
+}
+
+fn parse_report(
+    raw: &str,
+    resolve: impl Fn(&str) -> u32,
+) -> Result<MultiNoiseBiomeSource, serde_json::Error> {
+    // Keep the general reader for unusual or broken files, including its
+    // missing-field defaults, duplicate-key handling and error positions.
+    let Ok(Object(report)) = serde_json::from_str::<Object<Report>>(raw) else {
+        return Ok(multi_noise_biomes(&serde_json::from_str(raw)?, resolve));
+    };
+    let entries = report
+        .biomes
+        .into_iter()
+        .map(|Object(entry)| {
+            let Object(p) = entry.parameters;
+            (
+                ParameterPoint {
+                    temperature: parse_param(&p.temperature),
+                    humidity: parse_param(&p.humidity),
+                    continentalness: parse_param(&p.continentalness),
+                    erosion: parse_param(&p.erosion),
+                    depth: parse_param(&p.depth),
+                    weirdness: parse_param(&p.weirdness),
+                    offset: p.offset.as_f64().unwrap_or(0.0) as f32,
+                },
+                resolve(&entry.biome),
+            )
+        })
+        .collect();
+    Ok(MultiNoiseBiomeSource::new(entries))
+}
+
+#[test]
+fn report_entries_and_errors_match_value_reader() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vanilla/26.3/generated/reports/biome_parameters/minecraft/overworld.json");
+    let report = std::fs::read_to_string(path).unwrap();
+    assert!(serde_json::from_str::<Object<Report>>(&report).is_ok());
+    for raw in [
+        &report[..],
+        r#"{"biomes":[{"biome":"a"},["b",{}]]}"#,
+        r#"{"biomes":[{"biome":"a","biome":"b"}]}"#,
+        r#"{"biomes":[}"#,
+    ] {
+        let read = |fast| {
+            let mut ids = Vec::new();
+            let names = std::cell::RefCell::new(Vec::new());
+            let resolve = |name: &str| {
+                names.borrow_mut().push(name.to_owned());
+                names.borrow().len() as u32
+            };
+            let result = if fast {
+                parse_report(raw, resolve)
+            } else {
+                serde_json::from_str(raw).map(|v| multi_noise_biomes(&v, resolve))
+            };
+            let error = result
+                .map(|source| ids = source.entries)
+                .err()
+                .map(|e| e.to_string());
+            (names.into_inner(), ids, error)
+        };
+        assert_eq!(read(true), read(false));
+    }
 }
 
 /// The biome source of a parameter list: `biomes`, each with its `biome` and `parameters`.

@@ -12,6 +12,7 @@ stage-timers = []
 ferrite-world.workspace = true
 ferrite-data.workspace = true
 thiserror.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 md-5 = "0.10"
