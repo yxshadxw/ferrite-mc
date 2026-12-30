@@ -1,0 +1,10 @@
+server=purpur
+bots=400
+status=ok
+boot_s=11.02
+wall_s=61.09
+ticks_before=4550
+ticks_after=32496
+clk_tck=100
+rss_peak_kb=2986504
+load=2.72

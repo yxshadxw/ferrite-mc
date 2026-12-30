@@ -1,0 +1,10 @@
+server=folia
+bots=400
+status=failed
+boot_s=10.21
+wall_s=300.03
+ticks_before=4320
+ticks_after=67345
+clk_tck=100
+rss_peak_kb=1959808
+load=2.05
