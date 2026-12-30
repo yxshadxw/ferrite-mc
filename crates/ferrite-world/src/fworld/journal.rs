@@ -284,6 +284,14 @@ fn next_batch(data: &[u8]) -> Option<&[u8]> {
     (len > 0 && xxh32(body, 0) == checksum).then_some(body)
 }
 
+#[cfg(unix)]
+fn directory_sync_unsupported(error: &std::io::Error) -> bool {
+    // ENOTSUP and EOPNOTSUPP are aliases on some platforms.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS].contains(&code)
+    })
+}
+
 /// Makes a rename or a new file in `path`'s directory durable. Windows cannot open a directory
 /// for this and journals its metadata itself.
 fn sync_parent(path: &Path) -> std::io::Result<()> {
@@ -293,7 +301,12 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::File::open(parent)?.sync_all()?;
+        if let Err(error) = std::fs::File::open(parent)?.sync_all() {
+            if !directory_sync_unsupported(&error) {
+                return Err(error);
+            }
+            tracing::warn!(%error, directory = %parent.display(), "directory sync unsupported");
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -303,6 +316,24 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_unsupported_directory_sync_errors_are_tolerated() {
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert!(directory_sync_unsupported(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::EROFS] {
+            assert!(!directory_sync_unsupported(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        assert!(!directory_sync_unsupported(&std::io::Error::other(
+            "sync failed"
+        )));
+    }
 
     fn chunk(store: &mut FworldColdStore, x: i32, value: u8) {
         store.insert_raw(x, 0, &vec![value; 4096]).unwrap();
