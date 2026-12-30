@@ -16,6 +16,12 @@ def read(path):
 def external(directory):
     for samples in sorted(directory.glob("*/**/samples.csv")):
         folder = samples.parent
+        load_path = folder / "load.csv"
+        if not load_path.is_file():
+            continue
+        load = read(load_path)
+        if len(load) != 2:
+            continue
         rows = read(samples)
         text = (folder / "bots.log").read_text()
         done = re.search(r"^DONE: bots=(\d+),.*\(([\d.]+) KiB/s per bot\)", text, re.M)
@@ -24,7 +30,6 @@ def external(directory):
         if walking:
             begin = float(walking[0]["s"]) + 10
             active = [row for row in walking if float(row["s"]) >= begin and row["region_tps_5s"]]
-        load = read(folder / "load.csv")
         scenario = samples.relative_to(directory).parts[0]
         cpu = average = p99 = tps = ""
         if len(active) >= 2:
