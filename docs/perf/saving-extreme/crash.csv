@@ -1,0 +1,6 @@
+binary,port,kills,saves,crashes_with_journal,positions,lost
+baseline-saving,31371,7,139,7,72,0
+fixed,31611,47,1024,47,72,0
+fixed,31612,50,963,50,72,0
+fixed,31613,47,1034,47,72,0
+fixed,31614,50,989,50,72,0

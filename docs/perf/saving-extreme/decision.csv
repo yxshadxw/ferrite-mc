@@ -1,0 +1,5 @@
+rep,binary,case,phase,ms,cpu_ms,write_bytes,delta_kib,load1,load5,load15,avg,p99,max
+1,fused,close,close,115.737,120,5353472,860,2.34,2.13,2.8,,,
+1,closing,close,close,84.994,130,3465216,520,2.72,2.22,2.82,,,
+2,closing,close,close,91.526,120,3411968,32,2.82,2.25,2.83,,,
+2,fused,close,close,96.678,130,5349376,848,2.59,2.22,2.81,,,

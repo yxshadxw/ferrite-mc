@@ -1,0 +1,5 @@
+rep,binary,case,phase,ms,cpu_ms,write_bytes,delta_kib,load1,load5,load15,avg,p99,max
+1,baseline-saving,equal,pregen,3640.531,19910,5873664,382144,3.8,3.36,4.2,,,
+1,baseline-saving,equal,stop,74.733,10,20480,508,3.8,3.36,4.2,,,
+1,fixed,equal,pregen,3607.63,20100,5873664,377588,4.3,3.47,4.23,,,
+1,fixed,equal,stop,66.095,10,20480,576,4.3,3.47,4.23,,,
