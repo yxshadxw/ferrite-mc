@@ -1,5 +1,6 @@
 """Linux view-10 load probe. Run from the repository root after a release build."""
 import argparse
+from contextlib import nullcontext
 import csv
 import os
 from pathlib import Path
@@ -105,12 +106,19 @@ metrics-bind = "127.0.0.1:{metrics}"
                 raise TimeoutError("server startup")
             if redstone:
                 external_redstone_load.prepare(server.stdin, folder / "server.log")
-            with (folder / "bots.log").open("w") as client, (folder / "samples.csv").open("w") as output, (folder / "hostile.log").open("w") as attack_log:
+            stage_output = (folder / "profile-stages.csv").open("w", newline="") if profile else nullcontext()
+            with ((folder / "bots.log").open("w") as client,
+                  (folder / "samples.csv").open("w") as output,
+                  (folder / "hostile.log").open("w") as attack_log,
+                  stage_output as stage_stream):
                 writer = csv.writer(output)
                 writer.writerow(["s", "server_cpu_s", "server_peak_kib", "bot_cpu_s",
                                  "bot_peak_kib", "avg_10s_ms", "p99_10s_ms", "walking",
                                  "region_avg_10s_ms", "region_p99_10s_ms", "region_tps_5s",
                                  "server_rss_kib"])
+                stage_writer = csv.writer(stage_stream) if stage_stream else None
+                if stage_writer:
+                    stage_writer.writerow(["s", "stage", "self_ms_total"])
                 bots = subprocess.Popen(["nice", "-n", str(bots_nice), bots_bin, "--cli", str(n)], env=env, stdout=client,
                                         stderr=subprocess.STDOUT)
                 start = time.monotonic()
@@ -174,6 +182,11 @@ metrics-bind = "127.0.0.1:{metrics}"
                         if walking and stages:
                             first_stages = first_stages or (elapsed, stages)
                             last_stages = (elapsed, stages)
+                            if stage_writer:
+                                stage_writer.writerows(
+                                    (round(elapsed, 2), key.split('"')[1], value)
+                                    for key, value in stages.items()
+                                )
                         output.flush()
                         time.sleep(1)
                     if bots.returncode or f"DONE: bots={n}," not in (folder / "bots.log").read_text(errors="replace"):
