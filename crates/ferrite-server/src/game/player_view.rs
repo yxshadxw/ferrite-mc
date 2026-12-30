@@ -1,8 +1,8 @@
 //! What plugins read of the players, and the changes they make to them.
 //!
 //! A region leaves a copy of what plugins ask for about its players at the end of each tick and
-//! before each event, in a cell of the player that no other region touches. Without plugins
-//! nothing is copied.
+//! before each event, in a cell of the player that no other region touches. Without a plugin host
+//! that reads players nothing is copied.
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, Weak};
 
@@ -100,7 +100,11 @@ impl Player {
 
     /// Leaves the present state of the player for plugins to read.
     pub(super) fn show(&mut self) {
-        if self.plugins.is_some() {
+        if self
+            .plugins
+            .as_deref()
+            .is_some_and(|plugins| plugins.reads_players())
+        {
             self.look.shown.cell.get_or_insert_with(|| {
                 let cell = Arc::default();
                 let mut cells = CELLS.write().unwrap_or_else(PoisonError::into_inner);

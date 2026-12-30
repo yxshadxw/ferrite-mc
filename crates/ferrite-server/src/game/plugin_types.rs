@@ -1248,6 +1248,11 @@ pub trait ServerHooks: Send + Sync {
     fn listens(&self, _event: &str) -> bool {
         false
     }
+    /// Whether a plugin can read players between events. Only then does each region leave a
+    /// copy of its players at the end of every tick.
+    fn reads_players(&self) -> bool {
+        false
+    }
     /// Fires an event and waits for its listeners. Only call it when [`Self::listens`] says so,
     /// and never while holding a lock: a listener may read the world.
     fn ask(&self, _event: &'static str, _data: serde_json::Value) -> Result<EventAnswer, Error> {
