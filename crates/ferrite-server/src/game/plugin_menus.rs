@@ -672,6 +672,14 @@ impl Player {
     }
 
     /// What is in the ender chest of the player, also while they look into it.
+    /// No menu shows the ender chest, so that `ender_chest` holds what is in it.
+    pub(super) fn ender_is_shut(&self) -> bool {
+        !matches!(
+            (&self.menus.open_at, &self.menus.open),
+            (Some(OpenAt::EnderChest(_)), Some(_))
+        )
+    }
+
     pub(super) fn ender_items(&self) -> &[ItemStack] {
         match (&self.menus.open_at, &self.menus.open) {
             (Some(OpenAt::EnderChest(_)), Some(menu)) => menu.container(),
@@ -691,6 +699,7 @@ impl Player {
         }
         if items.len() == self.menus.ender_chest.len() {
             self.menus.ender_chest.clone_from_slice(&items);
+            self.menus.ender_changes += 1;
         }
         self.sync_containers();
     }

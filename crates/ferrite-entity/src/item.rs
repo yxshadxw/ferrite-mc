@@ -591,6 +591,19 @@ pub struct Picker<'a> {
     pub infinite: bool,
 }
 
+impl Picker<'_> {
+    /// What the player touches (`Player.aiStep`).
+    pub(crate) fn area(&self) -> AABB {
+        let p = self.pos;
+        AABB::new(p.x - 0.3, p.y, p.z - 0.3, p.x + 0.3, p.y + 1.8, p.z + 0.3).inflate(1.0, 0.5, 1.0)
+    }
+
+    /// Whether the player touches any entity, so that one look is enough where there is none.
+    pub fn reaches_any(&self, store: &EntityStore) -> bool {
+        store.query_any(self.area(), |_| true)
+    }
+}
+
 /// One stack a player picked up, for the advancement triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pickup {
@@ -617,9 +630,7 @@ pub fn pick_up_items(
     picker: &mut Picker<'_>,
     sink: &mut Sink<'_>,
 ) -> Vec<Pickup> {
-    let p = picker.pos;
-    let area = AABB::new(p.x - 0.3, p.y, p.z - 0.3, p.x + 0.3, p.y + 1.8, p.z + 0.3)
-        .inflate(1.0, 0.5, 1.0);
+    let area = picker.area();
     let kind = item_type();
     let mut picked = Vec::new();
     for key in store.query_vec(area) {

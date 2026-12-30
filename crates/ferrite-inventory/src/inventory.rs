@@ -81,6 +81,14 @@ impl PlayerInventory {
         self.revision
     }
 
+    /// Takes over the contents of another inventory, as a change like any other: the revision goes
+    /// on from here, so that nobody takes the new contents for those it has seen.
+    pub fn replace(&mut self, other: Self) {
+        let revision = self.revision.wrapping_add(1);
+        *self = other;
+        self.revision = revision;
+    }
+
     /// Every slot, in vanilla order.
     pub fn slots(&self) -> &[ItemStack] {
         &self.slots

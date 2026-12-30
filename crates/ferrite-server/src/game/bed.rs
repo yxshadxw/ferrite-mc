@@ -177,6 +177,9 @@ pub struct SleepStatus {
 /// A player no region reported for this long has left the world.
 const STALE_TICKS: i64 = 40;
 
+/// How often an awake player is reported while nothing about it changes.
+pub const REPORT_TICKS: i64 = 10;
+
 impl SleepStatus {
     /// Takes in one player; `asleep` is how long it has slept, `None` when it is awake.
     pub fn report(&mut self, player: Uuid, spectator: bool, asleep: Option<u16>, now: i64) {

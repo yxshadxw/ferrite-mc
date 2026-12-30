@@ -91,7 +91,8 @@ impl Actions<'_> {
                 let nbt = if let Some(target) = player(query.entity.0) {
                     self.state.lock().ok().and_then(|state| {
                         let p = state.players.iter().find(|p| p.uuid == target)?;
-                        let Tag::Compound(data) = commands_data::player_tag(p) else {
+                        let Tag::Compound(data) = commands_data::player_tag(p, state.game_time)
+                        else {
                             return None;
                         };
                         Some(data)

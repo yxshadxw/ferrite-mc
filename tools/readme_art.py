@@ -2,7 +2,7 @@
 """Draw every README graphic as SVG in one visual style.
 
   docs/assets/ferrite-hero.svg, ferrite-architecture.svg
-  docs/perf/v1.2.22/{improvement,compare,ticks,join,resources,worldgen}.svg  (from metrics.json)
+  docs/perf/v1.3.0/{improvement,compare,ticks,join,resources,worldgen}.svg  (from metrics.json)
 
 Usage: python3 tools/readme_art.py
 """
@@ -13,7 +13,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
-PERF = ROOT / "docs" / "perf" / "v1.2.22"
+PERF = ROOT / "docs" / "perf" / "v1.3.0"
 ASSETS = ROOT / "docs" / "assets"
 
 # One light surface that reads the same on GitHub's light and dark themes.
@@ -189,8 +189,8 @@ def improvement(m):
     ext = {(r["server"], r["bots"]): r for r in m["compare"]}
     rows = []
     for bots in (100, 400):
-        a, b = ext[("ferrite1221", bots)], ext[("ferrite", bots)]
-        rows += [(f"Worst tick p99, {bots} bots (ms)", a["tickP99Worst"], b["tickP99Worst"], False),
+        a, b = ext[("ferrite1223", bots)], ext[("ferrite", bots)]
+        rows += [(f"Worst global tick p99, {bots} bots (ms)", a["tickP99Worst"], b["tickP99Worst"], False),
                  (f"Join p50, {bots} bots (ms)", a["joinP50"], b["joinP50"], False),
                  (f"Join p99, {bots} bots (ms)", a["joinP99"], b["joinP99"], False),
                  (f"Server peak RSS, {bots} bots (MiB)", a["rssPeakMb"], b["rssPeakMb"], False),
@@ -202,9 +202,9 @@ def improvement(m):
     rows += [("Overworld worldgen, 1 thread (chunks/s)", wa["scaling"]["1"], wb["scaling"]["1"], True),
              (f"Overworld worldgen, {top_threads} threads (chunks/s)",
               wa["scaling"][top_threads], wb["scaling"][top_threads], True)]
-    svg = Svg(112 + 46 * len(rows) + 20, "Ferrite 1.2.22 against 1.2.21 on the same host")
-    svg.title("1.2.21 → 1.2.22", "Same host, alternating runs, same bot client. Each row has its own scale.")
-    svg.legend([("1.2.21", OLD), ("1.2.22", NEW)])
+    svg = Svg(112 + 46 * len(rows) + 20, "Ferrite 1.3.0 against 1.2.23 on the same host")
+    svg.title("1.2.23 → 1.3.0", "Same host, alternating runs, same bot client. Each row has its own scale.")
+    svg.legend([("1.2.23", OLD), ("1.3.0", NEW)])
     for i, (label, a, b, higher) in enumerate(rows):
         y = 100 + i * 46
         svg.line(32, y - 4, W - 32, y - 4)
@@ -219,7 +219,7 @@ def improvement(m):
 
 def compare(m):
     by = {(r["server"], r["bots"]): r for r in m["compare"]}
-    servers = [("ferrite", "Ferrite 1.2.22"), ("paper", "Paper"), ("folia", "Folia"),
+    servers = [("ferrite", "Ferrite 1.3.0"), ("paper", "Paper"), ("folia", "Folia"),
                ("purpur", "Purpur"), ("leaf", "Leaf")]
     panels = [("joinP50", "Join p50 (ms)"), ("rssPeakMb", "Peak RSS (MiB)"), ("cpuPct", "Process CPU (%)")]
     block = 46 + len(servers) * 40
@@ -265,9 +265,9 @@ def worldgen(m):
     dims = [d for d in ("Overworld", "Nether", "End") if d in new["dimensions"]]
     first = 100
     second = first + 40 * len(threads) + 56
-    svg = Svg(second + 46 * len(dims) * 1 + 12, "World generation speed, 1.2.22 against 1.2.21")
+    svg = Svg(second + 46 * len(dims) * 1 + 12, "World generation speed, 1.3.0 against 1.2.23")
     svg.title("World generation", "Chunks per second, full generation, alternating runs on one host. Higher is better.")
-    svg.legend([("1.2.21", OLD), ("1.2.22", NEW)])
+    svg.legend([("1.2.23", OLD), ("1.3.0", NEW)])
     top = max(max(new["scaling"].values()), max(old["scaling"].values()))
     for i, t in enumerate(threads):
         y = first + i * 40
@@ -296,16 +296,16 @@ def charts():
     m = json.loads(path.read_text())
     improvement(m)
     compare(m)
-    both = [("Average 1.2.22", NEW), ("p99 1.2.22", OLD)]
+    both = [("Average 1.3.0", NEW), ("p99 1.3.0", OLD)]
     scenarios(m, "ticks.svg", "Tick time across 13 scenarios (ms)",
-              "1.2.22, server and bots in one process. The budget is 50 ms. Lower is better.",
+              "1.3.0, server and bots in one process. The budget is 50 ms. Lower is better.",
               [("new", "avgMspt", NEW), ("new", "p99Mspt", OLD)], both)
     scenarios(m, "join.svg", "Join latency across 13 scenarios (ms)",
-              "1.2.22, first connect to play-ready. Lower is better.",
+              "1.3.0, first connect to play-ready. Lower is better.",
               [("new", "joinP50", NEW), ("new", "joinP99", OLD)], [("p50", NEW), ("p99", OLD)])
     scenarios(m, "resources.svg", "Peak memory across 13 scenarios (MiB)",
               "Server and bot clients together in one process. Lower is better.",
-              [("base", "rssPeakMb", OLD), ("new", "rssPeakMb", NEW)], [("1.2.21", OLD), ("1.2.22", NEW)])
+              [("base", "rssPeakMb", OLD), ("new", "rssPeakMb", NEW)], [("1.2.23", OLD), ("1.3.0", NEW)])
     worldgen(m)
 
 

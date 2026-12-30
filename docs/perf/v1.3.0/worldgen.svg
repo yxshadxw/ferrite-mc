@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="786" viewBox="0 0 1200 786" role="img" aria-label="World generation speed, 1.3.0 against 1.2.23">
+<rect x="0.5" y="0.5" width="1199" height="785" rx="6" fill="#ffffff" stroke="#d8dde3"/>
+<text x="32.0" y="46.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="24" font-weight="700" fill="#11161c" text-anchor="start" letter-spacing="-0.4">World generation</text>
+<text x="32.0" y="72.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#59636f" text-anchor="start">Chunks per second, full generation, alternating runs on one host. Higher is better.</text>
+<text x="1168.0" y="46.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="400" fill="#59636f" text-anchor="end">1.3.0</text>
+<rect x="1110.0" y="36.0" width="12.0" height="12.0" rx="2" fill="#d9480f"/>
+<text x="1088.0" y="46.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="13" font-weight="400" fill="#59636f" text-anchor="end">1.2.23</text>
+<rect x="1022.4" y="36.0" width="12.0" height="12.0" rx="2" fill="#8f99a6"/>
+<line x1="32" y1="96" x2="1168" y2="96" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="122.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 1 thread</text>
+<rect x="240.0" y="104.0" width="139.6" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="387.6" y="113.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">53.3</text>
+<rect x="240.0" y="120.0" width="152.2" height="10.0" rx="1" fill="#d9480f"/>
+<text x="400.2" y="129.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">58.1</text>
+<line x1="32" y1="136" x2="1168" y2="136" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="162.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 2 threads</text>
+<rect x="240.0" y="144.0" width="219.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="467.0" y="153.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">83.6</text>
+<rect x="240.0" y="160.0" width="247.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="495.0" y="169.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">94.3</text>
+<line x1="32" y1="176" x2="1168" y2="176" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="202.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 3 threads</text>
+<rect x="240.0" y="184.0" width="303.6" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="551.6" y="193.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">116</text>
+<rect x="240.0" y="200.0" width="326.1" height="10.0" rx="1" fill="#d9480f"/>
+<text x="574.1" y="209.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">124</text>
+<line x1="32" y1="216" x2="1168" y2="216" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="242.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 4 threads</text>
+<rect x="240.0" y="224.0" width="439.3" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="687.3" y="233.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">168</text>
+<rect x="240.0" y="240.0" width="473.3" height="10.0" rx="1" fill="#d9480f"/>
+<text x="721.3" y="249.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">181</text>
+<line x1="32" y1="256" x2="1168" y2="256" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="282.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 5 threads</text>
+<rect x="240.0" y="264.0" width="513.1" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="761.1" y="273.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">196</text>
+<rect x="240.0" y="280.0" width="551.4" height="10.0" rx="1" fill="#d9480f"/>
+<text x="799.4" y="289.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">210</text>
+<line x1="32" y1="296" x2="1168" y2="296" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="322.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 6 threads</text>
+<rect x="240.0" y="304.0" width="566.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="814.0" y="313.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">216</text>
+<rect x="240.0" y="320.0" width="595.4" height="10.0" rx="1" fill="#d9480f"/>
+<text x="843.4" y="329.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">227</text>
+<line x1="32" y1="336" x2="1168" y2="336" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="362.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 7 threads</text>
+<rect x="240.0" y="344.0" width="631.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="879.0" y="353.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">241</text>
+<rect x="240.0" y="360.0" width="680.2" height="10.0" rx="1" fill="#d9480f"/>
+<text x="928.2" y="369.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">260</text>
+<line x1="32" y1="376" x2="1168" y2="376" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="402.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 8 threads</text>
+<rect x="240.0" y="384.0" width="646.4" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="894.4" y="393.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">247</text>
+<rect x="240.0" y="400.0" width="706.4" height="10.0" rx="1" fill="#d9480f"/>
+<text x="954.4" y="409.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">270</text>
+<line x1="32" y1="416" x2="1168" y2="416" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="442.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 9 threads</text>
+<rect x="240.0" y="424.0" width="679.2" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="927.2" y="433.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">259</text>
+<rect x="240.0" y="440.0" width="715.6" height="10.0" rx="1" fill="#d9480f"/>
+<text x="963.6" y="449.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">273</text>
+<line x1="32" y1="456" x2="1168" y2="456" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="482.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 10 threads</text>
+<rect x="240.0" y="464.0" width="709.6" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="957.6" y="473.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">271</text>
+<rect x="240.0" y="480.0" width="755.1" height="10.0" rx="1" fill="#d9480f"/>
+<text x="1003.1" y="489.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">288</text>
+<line x1="32" y1="496" x2="1168" y2="496" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="522.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 11 threads</text>
+<rect x="240.0" y="504.0" width="752.8" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="1000.8" y="513.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">287</text>
+<rect x="240.0" y="520.0" width="824.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="1072.0" y="529.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">315</text>
+<line x1="32" y1="536" x2="1168" y2="536" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="562.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 12 threads</text>
+<rect x="240.0" y="544.0" width="766.9" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="1014.9" y="553.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">293</text>
+<rect x="240.0" y="560.0" width="840.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="1088.0" y="569.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">321</text>
+<text x="32.0" y="620.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="16" font-weight="700" fill="#11161c" text-anchor="start">By dimension, most threads (own scale per row)</text>
+<line x1="32" y1="632" x2="1168" y2="632" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="660.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Overworld, 12 threads</text>
+<rect x="240.0" y="642.0" width="800.3" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="1048.3" y="651.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">198</text>
+<rect x="240.0" y="660.0" width="840.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="1088.0" y="669.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">208</text>
+<line x1="32" y1="678" x2="1168" y2="678" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="706.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">Nether, 12 threads</text>
+<rect x="240.0" y="688.0" width="822.2" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="1070.2" y="697.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">486</text>
+<rect x="240.0" y="706.0" width="840.0" height="10.0" rx="1" fill="#d9480f"/>
+<text x="1088.0" y="715.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">497</text>
+<line x1="32" y1="724" x2="1168" y2="724" stroke="#d8dde3" stroke-width="1.0"/>
+<text x="32.0" y="752.0" font-family="Inter,'Segoe UI',system-ui,-apple-system,'Helvetica Neue',Arial,sans-serif" font-size="14" font-weight="400" fill="#11161c" text-anchor="start">End, 12 threads</text>
+<rect x="240.0" y="734.0" width="840.0" height="10.0" rx="1" fill="#8f99a6"/>
+<text x="1088.0" y="743.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">3,541</text>
+<rect x="240.0" y="752.0" width="826.6" height="10.0" rx="1" fill="#d9480f"/>
+<text x="1074.6" y="761.5" font-family="ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace" font-size="12" font-weight="400" fill="#11161c" text-anchor="start">3,484</text>
+</svg>

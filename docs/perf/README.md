@@ -1,9 +1,9 @@
 > **2,000 bots: [`2026-12-30-2000-bots`](2026-12-30-2000-bots/README.md).** Region ticks measured for the first time; earlier 2,000-player figures cover only the global tick.
 >
-> **Latest full report: [`v1.2.22/README.md`](v1.2.22/README.md) (2026-12-26).** Bot matrix and external comparison for 1.2.21 and 1.2.22 in alternating runs, and worldgen with an empty generator per repetition.
-> Worldgen figures in earlier reports mostly measured cached chunks and are not comparable.
+> **Latest full report: [`v1.3.0/README.md`](v1.3.0/README.md) (2026-12-30).** Bot matrix, Java servers, 800 and 2,000 bots with region ticks, start and worldgen, 1.2.23 and 1.3.0 in alternating runs.
+> Worldgen figures before 1.2.22 mostly measured cached chunks and are not comparable.
 >
-> **Archives (reference links only):** [`v1.2.20`](v1.2.20/README.md), [`v1.2.19`](v1.2.19/README.md), [`v1.2.18`](v1.2.18/README.md),
+> **Archives (reference links only):** [`v1.2.23`](v1.2.23/README.md), [`v1.2.22`](v1.2.22/README.md), [`v1.2.20`](v1.2.20/README.md), [`v1.2.19`](v1.2.19/README.md), [`v1.2.18`](v1.2.18/README.md),
 > [`v1.2.17`](v1.2.17/README.md), [`v1.2.16`](v1.2.16/README.md),
 > [`v1.2.15`](v1.2.15/README.md),
 > [`v1.2.14`](v1.2.14/README.md), [`v1.2.13`](v1.2.13/README.md), [`v1.2.12`](v1.2.12/README.md),

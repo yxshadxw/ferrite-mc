@@ -69,7 +69,8 @@ impl EntityFacts {
     pub(super) fn of(state: &GameState, uuid: Uuid) -> Option<Self> {
         let index = state.entities.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(player) = state.players.iter().find(|player| player.uuid == uuid) {
-            let Tag::Compound(nbt) = super::commands_data::player_tag(player) else {
+            let Tag::Compound(nbt) = super::commands_data::player_tag(player, state.game_time)
+            else {
                 return None;
             };
             let items = match index.player_slots_of(uuid) {
