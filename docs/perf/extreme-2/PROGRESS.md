@@ -7,3 +7,9 @@
 - 12 논리 CPU Xeon Platinum 8358의 Linux에서 기본 release LTO로 빌드한다. PGO나 CPU 전용 플래그를 추가하지 않았다.
 - 비교 시작 전에 동일 바이너리를 `target/extreme-2/baseline`에 보관한다. 1.2.23은 무작위 틱과 유체를 측정 구간 바깥에서 실행했다. 게임플레이는 가장 느린 리전의 `ferrite_region_mspt_10s`를 사용한다.
 - 다음 실행은 2,000봇 모임·흩어짐·전투, 800봇 fixture 시야 10, 400봇 접속 폭주, 4개 원점 월드 생성, 441청크, 1만 미리 생성, 3만 기존 월드 cold 시작·종료다. 제품 코드 채택·기각은 아직 없다.
+
+기준 입력은 시야 10의 실제 소켓 부하(2,000봇, 22초, 준비 4초, 봇 niceness 15), 기존 fixture 매트릭스 설정, 시드 0의 `.fworld`, `worldgen_1t`의 맞닿은 16×16 두 구역이다.
+
+- 기준 실행 세션 `90130`은 빌드 잠금 해제 후 순서대로 진행한다. 종료 코드는 `target/extreme-2/baseline-run.log`, 성능 로그와 CSV는 `target/extreme-2/raw/`에 있다. 빌드 세션 `62301` 로그는 `/tmp/extreme-2-build.log`에 있다.
+- Python 구문 검사와 Bash 구문 검사를 통과했다. 이전 PR 43 측정 바이너리로 TNT 부하와 25청크 미리 생성의 실행 경로를 확인했다. 그 출력은 기준 성능 표본에서 제외한다.
+- `perf`의 cycles 및 switch-event 기록은 쓸 수 있다. 커널 tracepoint의 futex 이벤트는 일반 계정으로 읽을 수 없었다. CPU 표본, 기존 구간 계측, 스레드 전환 기록을 함께 읽고 대기 분류의 한계를 기록할 예정이다.
