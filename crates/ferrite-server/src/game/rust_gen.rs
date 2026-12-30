@@ -294,6 +294,69 @@ fn zoomed_quart(zoom_seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
     )
 }
 
+// Keep a working set of recently built or unpacked chunks. Weak handles let
+// forget_finished release the interior immediately, even before the FIFO turns.
+type TerrainSlot = std::sync::OnceLock<parking_lot::Mutex<CachedTerrain>>;
+
+struct CachedTerrain {
+    terrain: Arc<Terrain>,
+    // Only present while the slot owns the sole Terrain reference.
+    packed: Option<(usize, Box<[u16]>)>,
+}
+
+impl CachedTerrain {
+    fn pack(&mut self) {
+        let Some(terrain) = Arc::get_mut(&mut self.terrain) else {
+            return;
+        };
+        let blocks = &mut terrain.blocks;
+        if blocks.is_empty() || Arc::strong_count(blocks) != 1 {
+            return;
+        }
+        // A horizontal run of eight equal states needs only one word.
+        // Reserve MAX as an escape, including for eight literal MAX states.
+        let (rows, tail) = blocks.as_chunks::<8>();
+        if !tail.is_empty() {
+            return;
+        }
+        let mut packed = Vec::with_capacity(rows.len() * 9);
+        for row in rows {
+            if row[0] != u16::MAX && *row == [row[0]; 8] {
+                packed.push(row[0]);
+            } else {
+                packed.push(u16::MAX);
+                packed.extend_from_slice(row);
+            }
+        }
+        if packed.len() < blocks.len() {
+            self.packed = Some((blocks.len(), packed.into_boxed_slice()));
+            *blocks = Arc::default();
+        }
+    }
+
+    fn unpack(&mut self) -> bool {
+        let Some((len, packed)) = self.packed.take() else {
+            return false;
+        };
+        let mut blocks = Vec::with_capacity(len);
+        let mut words = packed.as_ref();
+        while let Some((&state, rest)) = words.split_first() {
+            if state == u16::MAX {
+                blocks.extend_from_slice(&rest[..8]);
+                words = &rest[8..];
+            } else {
+                blocks.extend_from_slice(&[state; 8]);
+                words = rest;
+            }
+        }
+        debug_assert_eq!(blocks.len(), len);
+        Arc::get_mut(&mut self.terrain)
+            .expect("packed terrain is private")
+            .blocks = Arc::new(blocks);
+        true
+    }
+}
+
 /// The raw terrain of an overworld chunk (before any feature) and its ocean floor heights.
 struct Terrain {
     min_y: i32,
@@ -301,7 +364,7 @@ struct Terrain {
     floors: [i32; 256],
     /// `WORLD_SURFACE` of `blocks` (structures, portals and their spills included): one past
     /// the highest non-air block, used as the scan bound for live neighbour heightmaps.
-    world_surface: [i32; 256],
+    world_surface: Option<Box<[i32; 256]>>,
     /// `WORLD_SURFACE_WG` of the bare terrain before structures: frozen before `FEATURES`, so
     /// neighbour worldgen heightmap modifiers never see pieces or features.
     world_surface_wg: [i32; 256],
@@ -337,35 +400,31 @@ type LastTerrain = ((i32, i32), *const Terrain);
 /// The biome names present in one chunk, shared between decoration steps.
 type BiomeNames = Arc<FxSet<String>>;
 
-const BIOME_ID_CACHE_LEN: usize = 65536;
+const BIOME_ID_CACHE_LEN: usize = 1 << 16;
 
-#[derive(Clone, Copy)]
-struct BiomeIdCacheEntry {
-    key: u64,
-    id: u32,
-}
-
-impl Default for BiomeIdCacheEntry {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            key: 0,
-            id: u32::MAX,
-        }
-    }
+// The xor-shift is reversible and the multiplier odd, so this permutation
+// loses no key bits. The slot supplies the upper 16 bits, leaving room for
+// the biome ID plus one (zero denotes a vacant slot).
+fn biome_slot(key: u64) -> (usize, u64) {
+    let mixed = (key ^ (key >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    ((mixed >> 48) as usize, mixed << 16)
 }
 
 struct BiomeIdCache {
     /// [`RustGenerator::cache_key`] of the world the entries are of.
     world: u64,
-    entries: Vec<BiomeIdCacheEntry>,
+    entries: Vec<u64>,
 }
 
 thread_local! {
+    // Both terrain and decoration need a full-height workspace. Taking
+    // ownership also lets recursive generation use a separate buffer.
+    static TERRAIN_SCRATCH: std::cell::Cell<Vec<u16>> = const { std::cell::Cell::new(Vec::new()) };
+
     /// Direct-mapped cache of [`OreHost::biome_id`] results. The nine origins around a chunk
     /// query the same biome-modifier positions, so the zoom search and terrain lookup are
     /// repeated many times without it. Positions are packed into one exact `u64` key (the
-    /// world bounds fit) so a hit is one comparison and the entry is one 16-byte slot.
+    /// world bounds fit) and each entry takes eight bytes.
     static BIOME_ID_CACHE: std::cell::RefCell<BiomeIdCache> =
         const {
             std::cell::RefCell::new(BiomeIdCache {
@@ -534,14 +593,17 @@ impl ore_features::Host for OreHost<'_> {
     fn biome_id(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         let zoom_seed = self.generator.zoom_seed;
         let key = biome_cache_key(x, y, z);
-        let slot = ((key ^ (key >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd) >> 48) as usize;
+        let (slot, tag) = biome_slot(key);
         let cached = BIOME_ID_CACHE.with(|cache| {
             let cache = cache.borrow();
             if cache.world != self.generator.cache_key {
                 return None;
             }
-            let e = cache.entries.get(slot)?;
-            (e.id != u32::MAX && e.key == key).then_some(e.id)
+            let &entry = cache.entries.get(slot)?;
+            if entry & !0xffff != tag {
+                return None;
+            }
+            u32::from(entry as u16).checked_sub(1)
         });
         if let Some(id) = cached {
             return Some(id);
@@ -567,23 +629,21 @@ impl ore_features::Host for OreHost<'_> {
                     .unwrap_or_default();
                 self.generator.registry.biome_id(&name)
             });
-        if let Some(id) = result {
+        if let Some(id) = result.filter(|&id| id < u32::from(u16::MAX)) {
             BIOME_ID_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
                 if cache.world != self.generator.cache_key {
                     cache.world = self.generator.cache_key;
                     if cache.entries.len() == BIOME_ID_CACHE_LEN {
-                        cache.entries.fill(BiomeIdCacheEntry::default());
+                        cache.entries.fill(0);
                     } else {
                         cache.entries.clear();
                     }
                 }
                 if cache.entries.len() < BIOME_ID_CACHE_LEN {
-                    cache
-                        .entries
-                        .resize(BIOME_ID_CACHE_LEN, BiomeIdCacheEntry::default());
+                    cache.entries.resize(BIOME_ID_CACHE_LEN, 0);
                 }
-                cache.entries[slot] = BiomeIdCacheEntry { key, id };
+                cache.entries[slot] = tag | u64::from(id + 1);
             });
         }
         result
@@ -616,7 +676,15 @@ impl ore_features::Host for OreHost<'_> {
     fn block_top_y(&self, x: i32, z: i32) -> Option<i32> {
         let chunk = (x >> 4, z >> 4);
         let column = (((z & 15) << 4) | (x & 15)) as usize;
-        self.with_terrain(chunk, |terrain| Some(terrain.world_surface[column] - 1))
+        self.with_terrain(chunk, |terrain| {
+            Some(
+                terrain
+                    .world_surface
+                    .as_deref()
+                    .unwrap_or(&terrain.world_surface_wg)[column]
+                    - 1,
+            )
+        })
     }
 
     fn world_surface_wg(&self, x: i32, z: i32) -> Option<i32> {
@@ -1614,7 +1682,8 @@ pub struct RustGenerator {
     /// `OCEAN_FLOOR_WG` heights (first free y) of overworld chunks, for the ore probes.
     /// 16-way sharded `OnceLock` cache so concurrent chunk workers share a single terrain
     /// computation per `(x, z)` without global mutex contention or whole-cache clear cliffs.
-    floors: ShardedOnceCache<(i32, i32), Arc<Terrain>>,
+    floors: ShardedOnceCache<(i32, i32), parking_lot::Mutex<CachedTerrain>>,
+    recent_terrain: parking_lot::Mutex<std::collections::VecDeque<std::sync::Weak<TerrainSlot>>>,
     /// Chunks whose raw terrain some worker has taken on (see `build_unclaimed_terrain`).
     claimed_terrain: ClaimedJobs,
     /// Decorations some worker has started (see `decorate_around`).
@@ -3622,6 +3691,7 @@ impl RustGenerator {
             // all-or-nothing, so size these for a full 16×16 generation batch (plus its border)
             // instead of clearing half-built neighbours under concurrent workers.
             floors: ShardedOnceCache::new(4096),
+            recent_terrain: Default::default(),
             claimed_terrain: ShardedMap::new(4096),
             claimed_decorations: ShardedMap::new(8192),
             missing_work: parking_lot::Mutex::new(Vec::new()),
@@ -3819,15 +3889,17 @@ impl RustGenerator {
     /// The terrain of an overworld chunk, generating it when unseen.
     fn terrain_of(&self, x: i32, z: i32) -> Arc<Terrain> {
         let slot = self.floors.slot((x, z));
-        if let Some(done) = slot.get() {
-            return Arc::clone(done);
+        let mut fresh = false;
+        if slot.get().is_none() {
+            self.claim_terrain(Dimension::Overworld, x, z);
         }
-        self.claim_terrain(Dimension::Overworld, x, z);
-        Arc::clone(slot.get_or_init(|| {
+        let entry = slot.get_or_init(|| {
+            fresh = true;
             let beardifier = stage::time(Stage::Beardifier, || {
                 self.beardifier_for_chunk(Dimension::Overworld, x, z)
             });
-            let mut buffer = Vec::new();
+            // Reuse the full-height workspace. Only active sections enter the cache.
+            let mut buffer = TERRAIN_SCRATCH.take();
             let (chunk, active, carved) = self.overworld.generate_chunk_into_u16_with(
                 x,
                 z,
@@ -3838,21 +3910,48 @@ impl RustGenerator {
             let _post_timer = stage::enter(Stage::TerrainPost);
             let min_y = chunk.min_y();
             let biomes = chunk_biomes(&chunk);
-            buffer.truncate(active * 4096);
-            // The terrain stays cached: drop the unused top of the full-height buffer.
-            buffer.shrink_to_fit();
+            let active_blocks = buffer[..active * 4096].to_vec();
+            TERRAIN_SCRATCH.set(buffer);
+            let buffer = active_blocks;
             let (floors, world_surface_wg) = self.ocean_and_world_surface_of(&buffer, min_y);
             self.prebuilt
                 .insert((Dimension::Overworld, x, z), Prebuilt { chunk });
-            self.terrain_from(
+            let terrain = self.terrain_from(
                 Arc::new(buffer),
                 floors,
                 min_y,
                 biomes.into(),
                 world_surface_wg,
                 carved.into(),
-            )
-        }))
+            );
+            parking_lot::Mutex::new(CachedTerrain {
+                terrain,
+                packed: None,
+            })
+        });
+        let mut cached = entry.lock();
+        let restored = cached.unpack();
+        let terrain = Arc::clone(&cached.terrain);
+        drop(cached);
+        if fresh || restored {
+            // Never hold a slot while taking another slot or the queue lock.
+            let oldest = {
+                let mut queue = self.recent_terrain.lock();
+                queue.push_back(Arc::downgrade(&slot));
+                if queue.len() > 768 {
+                    queue.pop_front()
+                } else {
+                    None
+                }
+            };
+            if let Some(old) = oldest.and_then(|weak| weak.upgrade())
+                && let Some(entry) = old.get()
+                && let Some(mut cached) = entry.try_lock()
+            {
+                cached.pack();
+            }
+        }
+        terrain
     }
 
     /// The world of a dimension: its lowest block and its height.
@@ -4065,13 +4164,11 @@ impl RustGenerator {
             self.blocks_before(dimension, (x + dx, z + dz), turn)
         });
         let air = self.deco.air as u16;
-        let whole = |blocks: &[u16]| {
-            let mut out = Vec::with_capacity(height_blocks as usize * 256);
-            out.extend_from_slice(blocks);
-            out.resize(height_blocks as usize * 256, air);
-            out
-        };
-        let mut raw_blocks = whole(&around[4]);
+        let mut raw_blocks = TERRAIN_SCRATCH.take();
+        raw_blocks.clear();
+        raw_blocks.reserve(height_blocks as usize * 256);
+        raw_blocks.extend_from_slice(&around[4]);
+        raw_blocks.resize(height_blocks as usize * 256, air);
         let scan_timer = stage::enter(Stage::HeightScan);
         let mut surface_h = [0u16; 256];
         ferrite_world::simd_heightmap::scan_surface_heights_u16_air2(
@@ -4107,14 +4204,18 @@ impl RustGenerator {
                     if i == 4 || Arc::ptr_eq(blocks, &terrain.blocks) {
                         terrain
                     } else {
-                        self.terrain_from(
-                            Arc::clone(blocks),
-                            terrain.floors,
+                        // Decoration changes the live heights but leaves the frozen
+                        // terrain heights and all quart biomes unchanged.
+                        Arc::new(Terrain {
+                            blocks: Arc::clone(blocks),
+                            floors: terrain.floors,
                             min_y,
-                            Arc::clone(&terrain.biomes),
-                            terrain.world_surface_wg,
-                            Box::default(),
-                        )
+                            biomes: Arc::clone(&terrain.biomes),
+                            biome_mask: terrain.biome_mask,
+                            world_surface_wg: terrain.world_surface_wg,
+                            world_surface: Some(Box::new(self.world_surface_of(blocks, min_y))),
+                            carved: Box::default(),
+                        })
                     },
                 );
             }
@@ -4456,6 +4557,7 @@ impl RustGenerator {
                 (pos, state, entity)
             })
             .collect();
+        TERRAIN_SCRATCH.set(raw_blocks);
         Decoration {
             writes: out.into(),
             ends,
@@ -4534,7 +4636,6 @@ impl RustGenerator {
         world_surface_wg: [i32; 256],
         carved: Box<[CarvedFluid]>,
     ) -> Arc<Terrain> {
-        let world_surface = self.world_surface_of(&blocks, min_y);
         let biome_mask = biomes
             .iter()
             .try_fold((0u64, 0u64), |(mut lo, mut hi), &id| {
@@ -4550,7 +4651,7 @@ impl RustGenerator {
         Arc::new(Terrain {
             min_y,
             floors,
-            world_surface,
+            world_surface: None,
             world_surface_wg,
             biomes,
             biome_mask,
@@ -8189,6 +8290,72 @@ mod tests {
             .unwrap();
         assert_eq!(entity.type_id, brushable);
         assert_eq!(entity.data.get("LootTableSeed"), Some(&Tag::Long(5)));
+    }
+
+    #[test]
+    fn packed_terrain_preserves_literal_and_escape_rows() {
+        let mut blocks = vec![7; 256];
+        blocks[..8].fill(u16::MAX);
+        blocks[8..16].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, u16::MAX]);
+        let mut cached = CachedTerrain {
+            terrain: Arc::new(Terrain {
+                blocks: Arc::new(blocks.clone()),
+                min_y: 0,
+                floors: [0; 256],
+                world_surface: None,
+                world_surface_wg: [0; 256],
+                biomes: Arc::default(),
+                biome_mask: None,
+                carved: Box::default(),
+            }),
+            packed: None,
+        };
+        cached.pack();
+        assert!(cached.unpack());
+        assert_eq!(*cached.terrain.blocks, blocks);
+        assert!(!cached.unpack());
+    }
+
+    #[test]
+    fn packed_biome_tag_and_slot_preserve_the_entire_key() {
+        for key in [
+            0,
+            1,
+            u64::MAX,
+            biome_cache_key(-30_000_000, -64, 30_000_000),
+        ] {
+            let (slot, tag) = biome_slot(key);
+            assert!(slot < BIOME_ID_CACHE_LEN);
+            assert_eq!(tag as u16, 0);
+            let mixed = ((slot as u64) << 48) | (tag >> 16);
+            assert_eq!(
+                mixed,
+                (key ^ (key >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd)
+            );
+        }
+    }
+
+    #[test]
+    fn cold_terrain_round_trips_without_changing_live_readers() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vanilla/26.3/generated");
+        let Ok(registry) = RuntimeRegistry::load(&base) else {
+            return;
+        };
+        let g = RustGenerator::with_vanilla_data(12345, Arc::new(registry), &base);
+        let live = g.terrain_of(0, 0);
+        let original = live.blocks.as_ref().clone();
+        let slot = g.floors.slot((0, 0));
+        let entry = slot.get().unwrap();
+        entry.lock().pack();
+        assert!(entry.lock().packed.is_none());
+        drop(live);
+        entry.lock().pack();
+        assert!(entry.lock().packed.is_some());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(*g.terrain_of(0, 0).blocks, original));
+            }
+        });
     }
 
     /// The terrain and decorations in the middle of a generated area are dropped, the ones along

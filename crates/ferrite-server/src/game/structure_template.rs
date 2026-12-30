@@ -78,6 +78,9 @@ pub struct TemplateEntity {
     pub nbt: Compound,
 }
 
+// Most template blocks have no block entity. Keep only a pointer for NBT.
+type TemplateBlock = ([i32; 3], usize, Option<Box<Compound>>);
+
 /// A parsed template: its palette as global state ids (`None` for unknown blocks).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
@@ -86,7 +89,7 @@ pub struct Template {
     palettes: Vec<Vec<Option<u16>>>,
     /// In the order vanilla places them (`StructureTemplate.buildInfoList`): full blocks, the
     /// others, then those with NBT, each sorted by y, x and z.
-    blocks: Vec<([i32; 3], usize, Option<Compound>)>,
+    blocks: Box<[TemplateBlock]>,
     /// The jigsaw blocks among them, by position, and what they become.
     jigsaws: Vec<([i32; 3], u16)>,
     entities: Vec<TemplateEntity>,
@@ -196,7 +199,7 @@ impl Template {
                 index = usize::MAX;
             }
             let nbt = match block.get("nbt") {
-                Some(Tag::Compound(nbt)) if nbt.get("id").is_some() => Some(nbt.clone()),
+                Some(Tag::Compound(nbt)) if nbt.get("id").is_some() => Some(Box::new(nbt.clone())),
                 _ => None,
             };
             blocks.push((class, (pos, index, nbt)));
@@ -258,7 +261,7 @@ impl Template {
             } else {
                 palette.get(*index).copied().flatten()
             }?;
-            Some((*pos, state, nbt.as_ref()))
+            Some((*pos, state, nbt.as_deref()))
         })
     }
 
@@ -345,7 +348,7 @@ impl Template {
             };
             out.push(([x, y, z], transform_state(state, rotation, mirror)));
             if let Some(nbt) = nbt {
-                entities.push(([x, y, z], nbt.clone()));
+                entities.push(([x, y, z], (**nbt).clone()));
             }
         }
         (out, entities)
