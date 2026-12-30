@@ -91,7 +91,7 @@ impl Candidate {
         let uuid = self.selected.uuid;
         if self.selected.player {
             let player = state.players.iter().find(|player| player.uuid == uuid)?;
-            return Some(super::commands_data::player_tag(player));
+            return Some(super::commands_data::player_tag(player, state.game_time));
         }
         entities
             .visible_nbt_of(uuid)

@@ -871,7 +871,7 @@ fn condition_data(
                 .and_then(|entities| {
                     let first = entities.first()?;
                     if let Some(player) = state.players.iter().find(|p| p.uuid == first.uuid) {
-                        return Some(player_tag(player));
+                        return Some(player_tag(player, state.game_time));
                     }
                     let index = state.entities.lock().unwrap();
                     index
@@ -1060,7 +1060,7 @@ fn write_store(
                 else {
                     return Err(CommandError::failed("No player was found"));
                 };
-                let mut root = player_tag(&state.players[index]);
+                let mut root = player_tag(&state.players[index], state.game_time);
                 path.set(&mut root, &value).map_err(CommandError::failed)?;
                 apply_player_tag(&mut state.players[index], &root);
             } else {

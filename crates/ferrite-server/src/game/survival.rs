@@ -840,6 +840,12 @@ impl Survival {
             || current.2.to_bits() != self.last_synced.2.to_bits()
     }
 
+    /// Whether `environment_tick` can find a landing at height `y`: without a drop there is none.
+    pub fn may_land(&self, y: f64) -> bool {
+        let from = (self.fall_steps.last()).map_or(self.last_pos[1], |step| step.from);
+        self.fall_distance > 0.0 || self.fall_steps.len() > 1 || y < from
+    }
+
     /// `Player.tick` environmental hazards. `eye_in_water` and `feet_in_lava` come from the
     /// block fluids at the eye and feet; `fire_block` is a fire/soul-fire block at the feet.
     ///

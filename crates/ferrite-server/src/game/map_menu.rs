@@ -149,6 +149,10 @@ impl Player {
     /// `ServerPlayer.synchronizeSpecialItemUpdates`. A map in a hand also draws the land around.
     pub(super) fn tick_maps(&mut self, game_time: impl FnOnce() -> i64) {
         // Most players carry no map, and this runs every tick for every player.
+        let revision = self.inventory.revision();
+        if self.look.no_maps_in == Some(revision) && self.maps_carried.is_empty() {
+            return;
+        }
         let hands = [self.inventory.selected_slot(), ferrite_inventory::OFFHAND];
         let mut carried: Vec<(i32, usize, bool)> = Vec::new();
         for slot in 0..ferrite_inventory::SIZE {
@@ -163,6 +167,7 @@ impl Player {
                 }
             }
         }
+        self.look.no_maps_in = carried.is_empty().then_some(revision);
         if carried.is_empty() && self.maps_carried.is_empty() {
             return;
         }

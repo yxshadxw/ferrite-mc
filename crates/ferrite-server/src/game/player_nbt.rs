@@ -22,7 +22,10 @@ pub struct Numbers {
     pub seen_credits: bool,
     /// The flags of the abilities packet, with the two speeds.
     pub abilities: (u8, f32, f32),
-    pub warnings: (u8, u16, u16),
+    pub warnings: (u8, u16),
+    /// The game time of the last warden warning. How long ago that is grows every tick, and would
+    /// make the view of every player a new one each time.
+    pub warned: Option<i64>,
 }
 
 impl Default for Numbers {
@@ -38,7 +41,8 @@ impl Default for Numbers {
             enchant_seed: 0,
             seen_credits: false,
             abilities: (0, 0.05, 0.1),
-            warnings: (0, 0, 0),
+            warnings: (0, 0),
+            warned: None,
         }
     }
 }
@@ -48,7 +52,7 @@ fn flag(value: bool) -> Tag {
 }
 
 impl Numbers {
-    pub(super) fn of(player: &Player) -> Self {
+    pub(super) fn of(player: &Player, game_time: i64) -> Self {
         let survival = &player.survival;
         let abilities = player.abilities();
         Self {
@@ -68,16 +72,13 @@ impl Numbers {
                 abilities.flying_speed,
                 abilities.walking_speed,
             ),
-            warnings: (
-                survival.shrieker_warning,
-                survival.shrieker_cooldown,
-                survival.since_warning,
-            ),
+            warnings: (survival.shrieker_warning, survival.shrieker_cooldown),
+            warned: Some(game_time - i64::from(survival.since_warning)),
         }
     }
 
     /// Adds the numbers to a player's save data.
-    pub(super) fn write(&self, map: &mut Compound, game_mode: i32) {
+    pub(super) fn write(&self, map: &mut Compound, game_mode: i32, game_time: i64) {
         let mut put = |key: &str, tag: Tag| map.insert(key.to_owned(), tag);
         put("foodExhaustionLevel", Tag::Float(self.exhaustion));
         put("foodTickTimer", Tag::Int(self.food_timer));
@@ -104,12 +105,15 @@ impl Numbers {
         abilities.insert("flySpeed".into(), Tag::Float(fly));
         abilities.insert("walkSpeed".into(), Tag::Float(walk));
         put("abilities", Tag::Compound(abilities));
-        let (level, cooldown, since) = self.warnings;
+        let (level, cooldown) = self.warnings;
+        let since = self
+            .warned
+            .map_or(0, |at| (game_time - at).clamp(0, 12_000));
         let mut tracker = Compound::new();
         for (key, value) in [
             ("warning_level", i32::from(level)),
             ("cooldown_ticks", i32::from(cooldown)),
-            ("ticks_since_last_warning", i32::from(since)),
+            ("ticks_since_last_warning", since as i32),
         ] {
             tracker.insert(key.into(), Tag::Int(value));
         }
@@ -122,6 +126,8 @@ impl Numbers {
 pub struct Kept {
     attributes: u64,
     ender: Vec<ItemStack>,
+    /// `Containers::ender_changes` when `ender` was last found to be up to date.
+    ender_changes: Option<u64>,
     last_death: Option<(String, [i32; 3])>,
     spawn: Option<(super::Dimension, [i32; 3], bool)>,
     /// Effects were part of the last view.
@@ -198,6 +204,8 @@ impl Player {
             .spawn
             .map(|(world, pos)| (world, pos, self.spawn_forced));
         let effects = !self.effects.is_empty();
+        // An open ender chest changes without being counted.
+        let ender_changes = self.ender_is_shut().then_some(self.menus.ender_changes);
         let kept = &self.look.kept;
         if self.published_vitals.is_some()
             && !effects
@@ -205,13 +213,16 @@ impl Player {
             && kept.attributes == self.look.attribute_changes
             && kept.last_death == self.last_death
             && kept.spawn == spawn
-            && kept.ender == self.ender_items()
+            && (ender_changes.is_some() && kept.ender_changes == ender_changes
+                || kept.ender == self.ender_items())
         {
+            self.look.kept.ender_changes = ender_changes;
             return None;
         }
         let kept = Kept {
             attributes: self.look.attribute_changes,
             ender: self.ender_items().to_vec(),
+            ender_changes,
             last_death: self.last_death.clone(),
             spawn,
             effects,

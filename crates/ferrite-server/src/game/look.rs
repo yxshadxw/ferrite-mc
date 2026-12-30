@@ -187,6 +187,19 @@ pub struct Look {
     pub(in super::super) clicked: Option<super::super::block_use::Click>,
     /// The dragon's breath is within reach of a bottle.
     pub(in super::super) breath_near: bool,
+    /// The world and game time of the last report that the player is awake, and whether it was
+    /// a spectator then.
+    pub(super) awake_told: Option<(super::super::WorldId, bool, i64)>,
+    /// The inventory revision and slot that `main_hand_item` was read from.
+    main_hand_seen: Option<(u64, usize)>,
+    /// The Frost Walker level of the boots, and the inventory revision it was read from.
+    pub(in super::super) frost_walker: Option<(u64, i32)>,
+    /// The revision of the inventory in which no map was found.
+    pub(in super::super) no_maps_in: Option<u64>,
+    /// `ferrite_net::settings::revision` when the next two were read.
+    settings_seen: Option<u64>,
+    left_handed: bool,
+    skin_parts: u8,
     /// What keeps blocks out around a player who is about to place one.
     pub(super) obstacles: Vec<ferrite_math::AABB>,
     /// Arrows sticking in the body, and the ticks until one falls out.
@@ -510,10 +523,13 @@ impl Player {
     /// Empties the attack strength if the arm swung or the held item changed, before the tick
     /// adds to it.
     pub(super) fn settle_attack_strength(&mut self) {
-        let held = self.inventory.selected_item();
-        let item = (!held.is_empty()).then_some(held.item);
-        let changed = item != self.look.main_hand_item;
-        self.look.main_hand_item = item;
+        let seen = Some((self.inventory.revision(), self.inventory.selected_slot()));
+        let changed = self.look.main_hand_seen != seen && {
+            self.look.main_hand_seen = seen;
+            let held = self.inventory.selected_item();
+            let item = (!held.is_empty()).then_some(held.item);
+            std::mem::replace(&mut self.look.main_hand_item, item) != item
+        };
         if std::mem::take(&mut self.look.swung) || changed {
             self.attack_ticks = 0;
         }
@@ -989,7 +1005,12 @@ impl Player {
         self.update_swimming();
         let pose = self.pose();
         self.survival.sent_pose = pose;
-        let settings = ferrite_net::settings::get(self.uuid);
+        let revision = ferrite_net::settings::revision();
+        if self.look.settings_seen != Some(revision) {
+            self.look.settings_seen = Some(revision);
+            (self.look.left_handed, self.look.skin_parts) =
+                ferrite_net::settings::appearance(self.uuid).unwrap_or_default();
+        }
         let particles_now = self.effects.particles();
         let flags = u8::from(self.survival.fire_ticks > 0)
             | (u8::from(self.sneaking) << 1)
@@ -1014,8 +1035,8 @@ impl Player {
             bed: self
                 .sleeping
                 .map(|at| ferrite_protocol::types::BlockPos::new(at[0], at[1], at[2]).pack()),
-            main_hand: settings.as_ref().map_or(1, |s| i32::from(!s.left_handed)),
-            skin_parts: settings.as_ref().map_or(0, |s| s.skin_parts),
+            main_hand: i32::from(!self.look.left_handed),
+            skin_parts: self.look.skin_parts,
             absorption: self.survival.absorption,
             arrows: self.look.arrows,
         };

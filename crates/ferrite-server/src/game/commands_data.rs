@@ -73,7 +73,7 @@ enum Target {
 
 /// [`player_tag`] with the recipe book.
 fn player_data(state: &super::commands::GameState, player: &PlayerEntry) -> Tag {
-    let mut tag = player_tag(player);
+    let mut tag = player_tag(player, state.game_time);
     if let Tag::Compound(map) = &mut tag {
         let book = super::player_nbt::recipe_book(&state.more, player.uuid);
         map.insert("recipeBook".to_owned(), book);
@@ -81,8 +81,8 @@ fn player_data(state: &super::commands::GameState, player: &PlayerEntry) -> Tag 
     tag
 }
 
-/// The NBT a player exposes to `/data`.
-pub fn player_tag(player: &PlayerEntry) -> Tag {
+/// The NBT a player exposes to `/data` at `game_time`.
+pub fn player_tag(player: &PlayerEntry, game_time: i64) -> Tag {
     let mut map = Compound::new();
     let id = player.uuid.as_u128();
     map.insert(
@@ -147,7 +147,7 @@ pub fn player_tag(player: &PlayerEntry) -> Tag {
         "SelectedItemSlot".to_owned(),
         Tag::Int(player.selected_slot),
     );
-    player.numbers.write(&mut map, player.game_mode);
+    player.numbers.write(&mut map, player.game_mode, game_time);
     map.extend(player.kept.clone());
     for (key, tag) in [
         // `Player.travel` runs on the client; the server only knows the pull of the ground.
